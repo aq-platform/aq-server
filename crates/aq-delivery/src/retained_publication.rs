@@ -320,11 +320,7 @@ pub async fn queued_first(
                       AND p.request#>>'{result_ready,result_id}'=q.report_id::text
                       AND p.created_at_ms>=(extract(epoch FROM q.created_at)*1000)::bigint
                     ORDER BY p.created_at_ms DESC,p.operation_id DESC LIMIT 1) o
-<<<<<<< HEAD
-              WHERE o.status='refused' AND o.request->>'answer_note'='publication_not_dispatched')
-=======
               WHERE o.status='refused' AND split_part(o.request->>'answer_note', ':', 1)='publication_not_dispatched')
->>>>>>> refs/remotes/central/main
          FROM retained_publication_redispatch_requests q
          WHERE q.report_id=$1 AND q.publication_operation_id IS NULL
            AND NOT EXISTS(SELECT 1 FROM retained_publication_dispatches d WHERE d.report_id=q.report_id)

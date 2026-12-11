@@ -70,7 +70,7 @@ lineage could therefore be treated as new work. `hold_observation`'s
 `recovery_running` is the replacement attempt's session, not a separate recovery
 owner; preventing that new attempt prevents that recovery session too.
 
-Migration 0266 preserves owner gates on ordinary claim release and refuses new
+Migration 0267 preserves owner gates on ordinary claim release and refuses new
 attempt inserts under an uncleared gate. Its `task_owner_hold_reason` also reads
 owner-gated delivery decisions after claim release, before a scheduling hold has
 been projected. Historical `hold_expired` abandonments do not count as explicit
@@ -635,3 +635,89 @@ No commit, push, queue mutation or result-client submission was performed.
 Full CI and Docker smoke were not run; Git rebase and comparative main checks
 remain unavailable. PostgreSQL 15.19 and synthetic worker peers were used, not
 a physical worker restart. Local run times do not establish CI job timings.
+
+## Required-check and integration repair (2026-12-11, retained 53ef8760)
+
+The supplied CI result for run 48821912967 names
+`native_offers::holds::hold_records_race_free_and_post_their_stored_comment_once`.
+Its last phase inserted an attempt while `lineage_retry_budget_exhausted` was
+still active, expecting the insert to clear that hold. That expectation conflicts
+with this task's authoritative hold trigger: insertion must fail with SQLSTATE
+23514 until an explicit release is recorded. This is the same admission boundary
+that prevents the S8 and fb0874d5 relaunch paths described above.
+
+The test now first asserts that an unauthorized insert fails, leaves the attempt
+count unchanged and preserves the visible hold. It records an explicit owner
+retry through `holds::record_override`, checks the stored authorization and
+`owner_override` clearance, then admits the next synthetic attempt. The original
+concurrent comment/replay and stale-attempt-count assertions remain; a fresh
+hold against the new count still produces its own comment. Production hold
+semantics were not relaxed to satisfy the old fixture.
+
+The integrated tree also supplied `0266_playbook_source_children.sql`, so the
+owner-hold migration is now `0267_authoritative_owner_holds.sql`, with format
+267 in its SQL and both machine-control and history-attestation boundaries.
+The attestation's boundary regression derives its versions from that constant.
+`task_holds_migration.rs` has no hard-coded migration number or filename to
+rewrite. Earlier sections' 0266 references describe prior retained revisions.
+The two supplied delivery conflicts keep main's `split_part(answer_note, ':', 1)`
+matching, preserving recognition of publication refusal notes with extra detail.
+
+This workspace has neither Git metadata nor the advertised `/aq/main` copy, so
+this repairs the supplied integrated files rather than performing a Git rebase.
+The migration catalog verifies unique contiguous numbers locally; comparison
+against live main remains a delivery check. Build output, downloads, logs and
+the PostgreSQL 15.19 cluster are under `/tmp`. As in the earlier attempt,
+PostgreSQL alone uses a temporary UID/stat shim because the sandbox cannot
+switch Unix users. Tests connect normally over loopback without the shim.
+
+Checks for this repair use `CARGO_TARGET_DIR=/tmp/aq-target` and
+`CARGO_HOME=/tmp/aq-cargo-home`; database checks use
+`DATABASE_URL=postgresql://postgres@127.0.0.1:55432/postgres`, and nextest is on
+`PATH` from `/tmp/aq-tools`. These results supersede the earlier local results.
+
+| Exact command | Outcome |
+| --- | --- |
+| `cargo test -p aq-history-caps -p aq-machine-control -p aq-playbook-domain --locked --lib` | Passed: 6 + 32 + 109 = 147 tests. |
+| `cargo test -p aq-server --locked --test it_native native_offers::holds::` | Passed: all 23 tests, including the supplied CI failure and restart/reconnect regression; 400 filtered out. |
+| `cargo nextest run -p aq-server --locked --no-fail-fast --test it_schema -E 'test(/^task_holds_migration::/)'` | Passed: 2 tests, 118 filtered out. |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed. |
+| `cargo fmt --all --check` | Initial run reported formatting in the added assertions; passed after `cargo fmt --all`. |
+| `python3 scripts/migration_catalog.py` | Passed: 267 contiguous migrations. |
+| `PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-migration-catalog.py` | Passed: 2 tests. |
+| `PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-renumber-migrations.py` | Passed: 7 tests. |
+| `python3 scripts/renumber-migrations.py --check` | Exit 2: no Git metadata / origin/main. Migration collision repaired against the supplied integrated tree. |
+| `python3 scripts/build-budget.py` | Passed ceilings: 74 binaries; aq-server 141315 library lines; aq-delivery 34328. No origin/main comparison. |
+| `cargo clippy -p aq-server --locked --features recovery-test-support --lib --test it_server -- -D warnings` | Passed. |
+| `cargo clippy -p aq-updater --all-targets --locked --features test-verifier -- -D warnings` | Passed. |
+
+The current CI delivery/environment filter ran exactly as follows:
+
+```sh
+cargo nextest run --locked --profile ci -p aq-server --features project_environments --test it_playbook --test it_access --test it_native --test it_profiled -E 'test(/^playbook_host9::delivery::/) | test(/^playbook_delivery_document::/) | test(/^repository_onboarding::/) | test(/^playbook_environments::/) | test(/^playbook_host9::environments::/) | test(/^worker_environments::/) | test(/^agent_access::environment_try::/) | test(=agent_route_grants::route_contracts_publish_the_grant_each_route_checks) | test(/^native_offers::environments::/) | test(=native_offers::handoff::workspace_service_falls_back_then_resumes_with_provider_under_the_same_pinned_role) | test(=native_offers::handoff::workspace_requests::unavailable_service_request_is_refused_without_recording_or_checkpointing) | test(/^granted_closure::attested::/) | test(/::successor_needs_requires_an_exact_quiescent_predecessor$/) | test(/^profiled_results::auto_settlement56::playbook::/)'
+```
+
+Result: **261 passed**, 1329 filtered out. This includes
+`an_owner_gated_hold_survives_restarts_and_never_returns_its_task` and the three
+publication-claim regressions named in the previous repair section. In
+particular, the resolved publication-note matching conflicts retain queued and
+unreachable publication waits, and held results still need an explicit owner
+retry before replacement.
+
+The recovery-feature CI filter also ran:
+
+```sh
+cargo nextest run -p aq-server --locked --no-fail-fast --profile ci --features recovery-test-support --test it_server -E 'test(/^execution::/) | test(/^readiness::/)'
+```
+
+Result: **37 passed**, 159 filtered out. All check processes completed and their
+exit statuses were read. The Rust diff and this final evidence section were
+reviewed. Generated nextest JUnit/store files were moved from the worktree to
+`/tmp/aq-nextest-output-after-repair` after the runs completed.
+
+This completes the scoped source repair; full CI, Docker smoke and a physical
+worker-process restart were not run here. The restart/reconnect evidence uses
+production store reopening and mounted routes with synthetic worker peers.
+There is no live-main/Git comparison, Git merge/rebase, commit, push, PR/queue
+mutation or result-client submission. The runner retains the source and submits
+the final response; no external task completion is claimed.

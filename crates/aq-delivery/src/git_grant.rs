@@ -313,11 +313,7 @@ async fn publication_wait(
            EXISTS(SELECT 1 FROM task_limit_overrides v WHERE v.task_id=a.task_id
              AND v.attempt_id=a.attempt_id),
            COALESCE((SELECT o.status='refused' AND o.output->>'reason'='unreachable'
-<<<<<<< HEAD
-               AND o.request->>'answer_note' IS NOT DISTINCT FROM 'publication_not_dispatched'
-=======
                AND split_part(o.request->>'answer_note', ':', 1) IS NOT DISTINCT FROM 'publication_not_dispatched'
->>>>>>> refs/remotes/central/main
              FROM playbook_host_operations o WHERE o.subject_id=a.task_id::text
                AND o.command_name='branch.publish'
                AND o.request#>>'{result_ready,result_id}'=h.report_id::text

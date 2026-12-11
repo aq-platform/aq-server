@@ -220,13 +220,13 @@ pub fn attested_index_rows() -> Vec<serde_json::Value> {
 }
 
 // Keep this boundary in sync with the owner-hold migration and aq-machine-control.
-const OWNER_HOLDS_FORMAT: u32 = 266;
+const OWNER_HOLDS_FORMAT: u32 = 267;
 
 /// The R6 hold-clearing trigger and its function at the supported format.
-/// Migration 0266 makes owner gates survive ordinary claim release.
+/// Migration 0267 makes owner gates survive ordinary claim release.
 pub fn attested_trigger_rows(supported: u32) -> Vec<serde_json::Value> {
     let sql = if supported >= OWNER_HOLDS_FORMAT {
-        include_str!("../../aq-server/migrations/0266_authoritative_owner_holds.sql")
+        include_str!("../../aq-server/migrations/0267_authoritative_owner_holds.sql")
     } else {
         include_str!("../../aq-server/migrations/0106_task_holds.sql")
     };

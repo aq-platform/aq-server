@@ -896,7 +896,7 @@ async fn global_supervisor_can_retry_quarantine_with_a_reason() {
 
 /// I1, I3, M7: a hold is recorded only against the attempt count its decision saw, racing
 /// recorders write one row and one comment, a lost mark is repaired without a second comment,
-/// and a new attempt clears the hold in the view and the swarm alike.
+/// and only an explicit owner retry allows a new attempt past the hold.
 #[tokio::test]
 async fn hold_records_race_free_and_post_their_stored_comment_once() {
     let (c, predecessor) = failed_once(None).await;
@@ -955,19 +955,62 @@ async fn hold_records_race_free_and_post_their_stored_comment_once() {
         None
     );
 
+    // A new attempt cannot itself authorize retrying held work.
+    let refused = sqlx::query("INSERT INTO execution_attempts(attempt_id,task_id,node_id,offer_id,session_id,holds_task,state) VALUES($1,$2,$3,$4,$5,FALSE,'{}')")
+        .bind(Uuid::new_v4()).bind(task).bind(c.env.env.node).bind(Uuid::new_v4()).bind(Uuid::new_v4())
+        .execute(&pool).await;
+    assert!(
+        matches!(refused, Err(sqlx::Error::Database(ref e)) if e.code().as_deref()==Some("23514")),
+        "{refused:?}"
+    );
+    assert_eq!(holds::attempts(&pool, task).await, Some(1));
+    assert_eq!(
+        agree(&c, &[task]).await,
+        1,
+        "the refused insert keeps the hold"
+    );
+
+    // Record the explicit retry through the same helper as the owner command. Comment
+    // posting is tested above; this fixture only needs the durable authorization.
+    let authorization = holds::Override {
+        operation_id: Uuid::new_v4(),
+        attempt_id: predecessor,
+        hold_code: "lineage_retry_budget_exhausted".into(),
+        reason: "owner authorizes another attempt".into(),
+        actor: "owner@localhost".into(),
+        recorded_at_ms: at.timestamp_millis(),
+        spent_microunits: Some(0),
+    };
+    holds::record_override(&mut conn, task, &authorization, at)
+        .await
+        .unwrap();
+    assert_eq!(
+        holds::overrides(&mut conn, task).await.unwrap(),
+        [authorization]
+    );
+    assert_eq!(
+        hold_rows(&c, task).await[0].3.as_deref(),
+        Some("owner_override")
+    );
+    assert_eq!(
+        agree(&c, &[task]).await,
+        0,
+        "explicit retry clears both reads"
+    );
+
     // I1: B counts the task's attempts (1), node A then publishes attempt 2, then B records
-    // its decision. The new attempt cleared the hold, and B's decision is not recorded.
+    // its decision. B's decision against the old count must not recreate the hold.
     let seen = holds::attempts(&pool, task).await;
     assert_eq!(seen, Some(1));
     sqlx::query("INSERT INTO execution_attempts(attempt_id,task_id,node_id,offer_id,session_id,holds_task,state) VALUES($1,$2,$3,$4,$5,FALSE,'{}')")
         .bind(Uuid::new_v4()).bind(task).bind(c.env.env.node).bind(Uuid::new_v4()).bind(Uuid::new_v4())
         .execute(&pool).await.unwrap();
     let rows = hold_rows(&c, task).await;
-    assert_eq!(rows[0].3.as_deref(), Some("new_attempt"), "{rows:?}");
+    assert_eq!(rows[0].3.as_deref(), Some("owner_override"), "{rows:?}");
     assert_eq!(
         agree(&c, &[task]).await,
         0,
-        "a new attempt clears both reads"
+        "the authorized attempt leaves both reads clear"
     );
     let stale = decision(&c, "lineage_retry_budget_exhausted", 1).unwrap();
     assert_eq!(
