@@ -457,7 +457,7 @@ pub fn check(grants: &GrantSet, holder: Holder, request: GrantRequest<'_>) -> De
 /// the registry command it maps to (spec 0006 §9). The graph and message
 /// routes keep checking their agent-access-1 profile capability.
 pub const AGENT_ROUTE_GRANTS: [(&str, &str, &str);
-    17 + 2 * cfg!(feature = "project_environments") as usize] = [
+    18 + 2 * cfg!(feature = "project_environments") as usize] = [
     (
         "/v1/agent/workspace/withdraw",
         "task.workspace.withdraw",
@@ -500,6 +500,7 @@ pub const AGENT_ROUTE_GRANTS: [(&str, &str, &str);
     ("/v1/agent/waits/ack", "wait.ack", op::WAIT_ACK),
     ("/v1/agent/waits/list", "wait.list", op::WAIT_READ),
     ("/v1/agent/waits/show", "wait.show", op::WAIT_READ),
+    ("/v1/agent/results/present", "result.present", op::TASK_READ),
     (
         "/v1/agent/results/list",
         "result.review.list",

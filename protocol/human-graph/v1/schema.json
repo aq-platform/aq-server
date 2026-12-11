@@ -71,6 +71,112 @@
   "additionalProperties": false,
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "AQ human Graph read projection v1",
+  "$defs": {
+    "CapturePolicy": {
+      "type": "object",
+      "properties": {
+        "requirements": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CaptureRequirement"
+          }
+        },
+        "revision": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]{0,18})$"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "revision",
+        "requirements"
+      ]
+    },
+    "CaptureRequirement": {
+      "type": "object",
+      "properties": {
+        "applicability": {
+          "type": "string"
+        },
+        "count": {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "environment": {
+          "type": "string"
+        },
+        "gate_binding": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "policy_revision": {
+          "type": "string"
+        },
+        "required": {
+          "type": "boolean"
+        },
+        "scenario": {
+          "type": "string"
+        },
+        "steps": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "viewport": {
+          "$ref": "#/$defs/Viewport"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "policy_revision",
+        "kind",
+        "scenario",
+        "steps",
+        "viewport",
+        "environment",
+        "count",
+        "required",
+        "applicability",
+        "gate_binding"
+      ]
+    },
+    "Viewport": {
+      "type": "object",
+      "properties": {
+        "dpr_milli": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "height_css": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "width_css": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "width_css",
+        "height_css",
+        "dpr_milli"
+      ]
+    }
+  },
   "components": {
     "schemas": {
       "HumanGraph": {
@@ -1439,6 +1545,19 @@
       "HumanWork": {
         "type": "object",
         "properties": {
+          "milestone": {
+            "type": "boolean"
+          },
+          "capture_policy": {
+            "anyOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/$defs/CapturePolicy"
+              }
+            ]
+          },
           "task_id": {
             "type": "string",
             "format": "uuid"
