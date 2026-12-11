@@ -926,42 +926,88 @@ async fn guard_thread(
     }
     Ok(())
 }
-/// Freeze bounded feed membership before issuing a G1 cursor. Every returned
-/// item is subsequently revalidated through the native retained-report owner.
-#[allow(clippy::too_many_arguments)]
+/// The per-attempt feed's filters.
+pub(super) struct FeedFilter<'a> {
+    pub mode: &'a str,
+    pub project: Option<Uuid>,
+    pub task: Option<Uuid>,
+    pub media: &'a str,
+    pub since: Option<i64>,
+    pub until: Option<i64>,
+}
+/// A feed position: the last item's submitted time and report ID.
+pub(super) type FeedKey = (i64, Uuid);
+/// Rows one `needs_review` request inspects before it returns a short page
+/// with a cursor, so a sparse filter never turns into an unbounded scan.
+const REVIEW_SCAN: usize = 1000;
+/// Items rebuilt at once; each rebuild is several short queries.
+const DETAIL_CONCURRENCY: usize = 8;
+async fn feed_rows(
+    state: &AppState,
+    user: &User,
+    f: &FeedFilter<'_>,
+    after: Option<FeedKey>,
+    limit: usize,
+) -> Result<Vec<Pin>> {
+    let now = (state.clock)().timestamp_millis();
+    let rows=sqlx::query("SELECT p.* FROM result_revision_pins p WHERE NOT EXISTS(SELECT 1 FROM profiled_result_reports newer WHERE newer.supersedes=p.report_id) AND ($1::uuid IS NULL OR p.project_id=$1) AND ($2::uuid IS NULL OR p.task_id=$2) AND ($3::bigint IS NULL OR p.submitted_at_ms>=$3) AND ($4::bigint IS NULL OR p.submitted_at_ms<=$4) AND ($5='any' OR ($5<>'none')=EXISTS(SELECT 1 FROM result_media_intents m WHERE m.report_id=p.report_id AND m.report_revision=p.report_revision AND m.state='retained' AND m.cleanup_state='none' AND m.withheld_at_ms IS NULL AND m.retain_until_ms>$6 AND ($5='none' OR m.rendering_policy=CASE $5 WHEN 'video' THEN 'aq.mp4.passthrough-v1' ELSE 'aq.png.rgba8-srgb-v1' END))) AND ($7<>'following' OR EXISTS(SELECT 1 FROM result_follows f WHERE f.result_id=p.result_id AND f.actor_id=$8 AND f.following) OR EXISTS(SELECT 1 FROM result_thread_follows f JOIN result_threads t ON t.id=f.thread_id JOIN result_revision_pins old ON old.report_id=t.report_id WHERE old.result_id=p.result_id AND f.actor_id=$8 AND f.following)) AND ($9::bigint IS NULL OR (p.submitted_at_ms,p.report_id)<($9,$10::uuid)) ORDER BY p.submitted_at_ms DESC,p.report_id DESC LIMIT $11")
+ .bind(f.project).bind(f.task).bind(f.since).bind(f.until).bind(f.media).bind(now).bind(f.mode).bind(user.id)
+ .bind(after.map(|a| a.0)).bind(after.map(|a| a.1)).bind(limit as i64)
+ .fetch_all(&state.store.pool).await?;
+    rows.into_iter().map(Pin::decode).collect()
+}
+async fn details(state: &AppState, user: &User, pins: &[Pin]) -> Result<Vec<Detail>> {
+    use futures_util::{StreamExt, TryStreamExt};
+    futures_util::stream::iter(pins.iter().cloned())
+        .map(|p| async move { detail(state, user, &p).await })
+        .buffered(DETAIL_CONCURRENCY)
+        .try_collect()
+        .await
+}
+/// One newest-first page, paged in SQL after `after`. Returns the items and
+/// the position to continue from when more may follow.
 pub(super) async fn feed(
     state: &AppState,
     user: &User,
-    mode: &str,
-    project: Option<Uuid>,
-    task: Option<Uuid>,
-    media: &str,
-    since: Option<i64>,
-    until: Option<i64>,
-) -> Result<Vec<(Uuid, String)>> {
+    f: &FeedFilter<'_>,
+    after: Option<FeedKey>,
+    limit: usize,
+) -> Result<(Vec<Detail>, Option<FeedKey>)> {
     principal(state, user).await?;
-    let now = (state.clock)().timestamp_millis();
-    let rows=sqlx::query("SELECT p.* FROM result_revision_pins p WHERE NOT EXISTS(SELECT 1 FROM profiled_result_reports newer WHERE newer.supersedes=p.report_id) AND ($1::uuid IS NULL OR p.project_id=$1) AND ($2::uuid IS NULL OR p.task_id=$2) AND ($3::bigint IS NULL OR p.submitted_at_ms>=$3) AND ($4::bigint IS NULL OR p.submitted_at_ms<=$4) AND ($5='any' OR ($5<>'none')=EXISTS(SELECT 1 FROM result_media_intents m WHERE m.report_id=p.report_id AND m.report_revision=p.report_revision AND m.state='retained' AND m.cleanup_state='none' AND m.withheld_at_ms IS NULL AND m.retain_until_ms>$6 AND ($5='none' OR m.rendering_policy=CASE $5 WHEN 'video' THEN 'aq.mp4.passthrough-v1' ELSE 'aq.png.rgba8-srgb-v1' END))) AND ($7<>'following' OR EXISTS(SELECT 1 FROM result_follows f WHERE f.result_id=p.result_id AND f.actor_id=$8 AND f.following) OR EXISTS(SELECT 1 FROM result_thread_follows f JOIN result_threads t ON t.id=f.thread_id JOIN result_revision_pins old ON old.report_id=t.report_id WHERE old.result_id=p.result_id AND f.actor_id=$8 AND f.following)) ORDER BY p.submitted_at_ms DESC,p.report_id DESC LIMIT 1001")
- .bind(project).bind(task).bind(since).bind(until).bind(media).bind(now).bind(mode).bind(user.id).fetch_all(&state.store.pool).await?;
-    if rows.len() > 1000 {
-        return Err(ApiError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "query_scope_too_large",
-            "Narrow the project, task or time filters",
-        ));
+    if f.mode != "needs_review" {
+        let mut pins = feed_rows(state, user, f, after, limit + 1).await?;
+        let more = pins.len() > limit;
+        pins.truncate(limit);
+        let next = more
+            .then(|| pins.last().map(|p| (p.submitted, p.report)))
+            .flatten();
+        return Ok((details(state, user, &pins).await?, next));
     }
-    let mut pins = Vec::new();
-    for row in rows {
-        let p = Pin::decode(row)?;
-        if mode == "needs_review" {
-            let d = detail(state, user, &p).await?;
-            if !d.assessment.unresolved_review && d.assessment.evidence.satisfied {
-                continue;
+    // Review state is derived per item, so scan bounded chunks.
+    let chunk = (limit + 1).max(32);
+    let mut out = Vec::new();
+    let mut position = after;
+    let mut scanned = 0;
+    loop {
+        let pins = feed_rows(state, user, f, position, chunk).await?;
+        let exhausted = pins.len() < chunk;
+        for (p, d) in pins.iter().zip(details(state, user, &pins).await?) {
+            if out.len() == limit {
+                return Ok((out, position));
+            }
+            position = Some((p.submitted, p.report));
+            scanned += 1;
+            if d.assessment.unresolved_review || !d.assessment.evidence.satisfied {
+                out.push(d);
             }
         }
-        pins.push((p.report, p.revision));
+        if exhausted {
+            return Ok((out, None));
+        }
+        if scanned >= REVIEW_SCAN {
+            return Ok((out, position));
+        }
     }
-    Ok(pins)
 }
 pub(super) async fn effect_pin(state: &AppState, user: &User, id: Uuid) -> Result<Option<Pin>> {
     principal(state, user).await?;
