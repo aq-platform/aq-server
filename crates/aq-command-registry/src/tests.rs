@@ -824,6 +824,7 @@ fn owner_commands_follow_the_supervisor_route_policy() {
         "result.show",
         "result.detail",
         "attempt.show",
+        "session.supervisor.telemetry",
         "message.send",
         "message.inbox",
         "message.body",
@@ -2021,4 +2022,57 @@ fn published_workspace_withdraw_matches_registry() {
             .clone()
     };
     assert_eq!(entry(&generated), entry(&published));
+}
+
+#[test]
+fn supervisor_telemetry_is_discoverable_and_forwards_its_window() {
+    let registry = Registry::new(&actions()).unwrap();
+    let name = "session.supervisor.telemetry";
+    let spec = registry.get(name).unwrap();
+    assert!(spec.agent.is_none());
+    let conversation = uuid::Uuid::new_v4();
+    let request = serde_json::from_value(json!({"params":{
+        "conversation_id":conversation,"after_sequence":1,"through_sequence":3,
+        "from_ms":10,"until_ms":20,"limit":2
+    }}))
+    .unwrap();
+    for principal in [Principal::Owner, Principal::Supervisor] {
+        let discovery = registry.discovery(Some(principal), None, false);
+        assert!(
+            discovery["commands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["name"] == name)
+        );
+        let route = spec.route(principal).unwrap();
+        let schema = params_schema(route, &Default::default(), name);
+        assert_eq!(schema["required"], json!(["conversation_id"]));
+        let forward = spec.forward(route, &request, None).unwrap();
+        assert_eq!(forward.method, "GET");
+        assert!(forward.uri.contains(&format!("/{conversation}/telemetry?")));
+        for param in [
+            "after_sequence=1",
+            "through_sequence=3",
+            "from_ms=10",
+            "until_ms=20",
+            "limit=2",
+        ] {
+            assert!(forward.uri.contains(param), "{}", forward.uri);
+        }
+    }
+
+    let published: Value =
+        serde_json::from_str(include_str!("../../../protocol/commands/v1/commands.json")).unwrap();
+    let generated = document(&registry, &Default::default());
+    let command = |catalog: &Value| {
+        catalog["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(command(&generated), command(&published));
 }
