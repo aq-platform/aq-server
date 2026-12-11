@@ -510,7 +510,10 @@ async fn eight_attempts_upload_while_an_observation_batch_holds_their_rows() {
         let state = f.state.clone();
         let pool = pool.clone();
         let node = f.node.node_id;
-        let mut sessions: Vec<_> = terminals.iter().map(|t| t.terminal.session.clone()).collect();
+        let mut sessions: Vec<_> = terminals
+            .iter()
+            .map(|t| t.terminal.session.clone())
+            .collect();
         sessions.sort_by_key(|s| match s {
             aq_session_protocol::SessionIdentity::Remote { attempt_id, .. } => *attempt_id,
             _ => unreachable!(),
@@ -582,4 +585,46 @@ async fn eight_attempts_upload_while_an_observation_batch_holds_their_rows() {
         admission.terminal_upload_refusals()
     );
     assert!(admission.terminal_upload_refusals().is_empty());
+
+    // A row held past the upload's lock budget still sheds the upload: typed
+    // reason, Retry-After, and the same upload is delivered when retried.
+    let aq_session_protocol::SessionIdentity::Remote { attempt_id, .. } = &r.terminal.session
+    else {
+        unreachable!()
+    };
+    let mut holder = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM execution_attempts WHERE attempt_id=$1 FOR UPDATE")
+        .bind(*attempt_id)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let mut upload = empty_upload(&r, 0);
+    upload.frames = vec![aq_session_protocol::OutputFrame {
+        sequence: 3,
+        ..output_frame(&r, &[3; 64])
+    }];
+    let send = || {
+        Request::post("/v1/terminal-relay/upload")
+            .header("authorization", format!("Bearer {}", f.credential))
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&upload).unwrap()))
+            .unwrap()
+    };
+    let shed = app.clone().oneshot(send()).await.unwrap();
+    assert_eq!(shed.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(shed.headers()["retry-after"], "5");
+    assert_eq!(
+        admission.terminal_upload_refusals(),
+        [("database_busy", 1)].into()
+    );
+    holder.rollback().await.unwrap();
+    assert_eq!(app.oneshot(send()).await.unwrap().status(), StatusCode::OK);
+    let last: i64 = sqlx::query_scalar(
+        "SELECT last_output_sequence FROM terminal_sessions WHERE terminal_id=$1",
+    )
+    .bind(r.terminal.terminal_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(last, 3);
 }
