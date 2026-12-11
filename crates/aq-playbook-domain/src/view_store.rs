@@ -21,7 +21,7 @@ impl ViewStore<'_> {
         artifact: &Artifact,
         now: i64,
     ) -> Result<()> {
-        let graph = graph_for_storage(&artifact.content.playbook)?;
+        let graph = graph_for_storage(artifact)?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
             .bind(format!(
                 "aq.playbook.definitions/{}/{}",

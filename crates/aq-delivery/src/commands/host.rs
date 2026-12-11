@@ -579,6 +579,7 @@ pub async fn run_step(
                     {
                         // Preserve first-dispatch eligibility for an explicit
                         // publication request of the held result.
+                        completion.detail = completion.diagnostic.map(str::to_owned);
                         completion.diagnostic = Some("publication_not_dispatched");
                     }
                     return Ok(blocked);
@@ -640,8 +641,8 @@ pub async fn run_step(
                         }
                     }
                     step
-                } else if identity.prepare_source(delivery, target).await.is_err() {
-                    Step::Retry("prepare the retained checkpoint".into())
+                } else if let Err(step) = identity.prepare_source(delivery, target).await {
+                    step
                 } else if !explicit
                     && request["expected_old"].is_string()
                     && result_guard::owner_draft(delivery, target, identity.task_id).await?
@@ -654,10 +655,9 @@ pub async fn run_step(
                         now_ms,
                     )
                     .await?;
-                    Step::Done(Completion {
-                        diagnostic: Some("publication_not_dispatched"),
-                        ..Completion::refused("unreachable")
-                    })
+                    Step::Done(retained_publication::pre_dispatch_refusal(
+                        result_guard::OWNER_DRAFT,
+                    ))
                 } else if !crate::retained_publication::reserve(pool, frozen, target).await? {
                     Step::Done(
                         crate::retained_publication::recover_step(

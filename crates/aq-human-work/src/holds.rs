@@ -27,6 +27,10 @@ pub async fn holding_executions(
     .await?;
     // Spec 0014 §7.1: what each attempt ran with, from its own record.
     let ran_with = aq_role_settings::attempts::ran_with_rows(pool, &rows).await;
+    let ids = rows.iter().map(|row| row.try_get("attempt_id"));
+    let services =
+        crate::service_provisioning::by_attempt(pool, &ids.collect::<Result<Vec<Uuid>, _>>()?)
+            .await?;
     rows.iter()
         .map(|row| {
             let attempt: Uuid = row.try_get("attempt_id")?;
@@ -45,6 +49,9 @@ pub async fn holding_executions(
             });
             if let Some(summary) = ran_with.get(&attempt) {
                 execution["ran_with"] = json!(summary);
+            }
+            if let Some(reports) = services.get(&attempt) {
+                execution["service_provisioning"] = reports.clone();
             }
             Ok(execution)
         })

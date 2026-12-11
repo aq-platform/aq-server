@@ -1,0 +1,69 @@
+{
+  "name": "rebuilt",
+  "situation": "The new base builds and the builds are admitted",
+  "start": {
+    "kind": "entry",
+    "entry": "main",
+    "input": {
+      "project": "project-1"
+    }
+  },
+  "returns": {
+    "environment.build": [
+      {
+        "outcome": "built",
+        "output": {
+          "builds": [
+            {
+              "name": "rust-base",
+              "digest": "sha256-build-1",
+              "recipe_hash": "recipe-1",
+              "toolchains": [
+                {
+                  "name": "rust",
+                  "version": "1.96.1"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    ],
+    "environment.admit": [
+      {
+        "outcome": "admitted",
+        "output": {}
+      }
+    ]
+  },
+  "expect": {
+    "outcome": "rebuilt",
+    "calls": [
+      {
+        "command": "environment.build",
+        "input": {
+          "project": "project-1"
+        }
+      },
+      {
+        "command": "environment.admit",
+        "input": {
+          "project": "project-1",
+          "builds": [
+            {
+              "name": "rust-base",
+              "digest": "sha256-build-1",
+              "recipe_hash": "recipe-1",
+              "toolchains": [
+                {
+                  "name": "rust",
+                  "version": "1.96.1"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    ]
+  }
+}

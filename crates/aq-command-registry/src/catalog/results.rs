@@ -2,6 +2,10 @@
 use super::*;
 
 pub(super) const COMMANDS: &[CommandSpec] = &[
+    agent(mutation("result.present", op::TASK_READ, TargetRule::AttemptTask,
+        "Hand in an executive headline, summary, HTTPS demo URL and requirement-labelled PNG/MP4 files for this attempt"),
+        Route::post("/v1/agent/results/present", Body::Versioned,
+        Params::Inline(r#"{"type":"object","additionalProperties":false,"required":["headline","summary"],"properties":{"attempt_id":{"type":"string","format":"uuid"},"headline":{"type":"string"},"summary":{"type":"string"},"demo_url":{"type":["string","null"]},"files":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["requirement_id","filename","data_base64"],"properties":{"requirement_id":{"type":"string"},"filename":{"type":"string"},"data_base64":{"type":"string"}}}}}}"#))),
     owner_write(
         "result.integration.check",
         "result.integration.check",

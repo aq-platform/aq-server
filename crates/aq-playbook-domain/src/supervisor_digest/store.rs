@@ -203,9 +203,14 @@ pub async fn gather(
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .execute(&mut *tx)
         .await?;
-    sqlx::query("SELECT set_config('statement_timeout','10s',true)")
-        .execute(&mut *tx)
-        .await?;
+    // A dedicated reporting pool can impose a tighter session budget.
+    sqlx::query(
+        "SELECT set_config('statement_timeout',
+            LEAST(COALESCE(NULLIF(setting::int, 0), 10000), 10000)::text, true)
+         FROM pg_settings WHERE name = 'statement_timeout'",
+    )
+    .execute(&mut *tx)
+    .await?;
     let db = &mut *tx;
     let active = ACTIVE.replace("{progress}", aq_stall_ladder::evidence::PROGRESS_SQL);
     let active = sqlx::query(&active)

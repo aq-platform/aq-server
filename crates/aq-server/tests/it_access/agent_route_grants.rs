@@ -15,7 +15,7 @@ mod workspace_targets;
 
 const WORKSPACE_ROUTE: &str = "/v1/agent/workspace/request";
 const WORKSPACE_WITHDRAW_ROUTE: &str = "/v1/agent/workspace/withdraw";
-const ROUTES: [(&str, &str, &str); 17] = [
+const ROUTES: [(&str, &str, &str); 18] = [
     (
         WORKSPACE_WITHDRAW_ROUTE,
         "task.workspace.withdraw",
@@ -50,6 +50,7 @@ const ROUTES: [(&str, &str, &str); 17] = [
     ("/v1/agent/waits/ack", "wait.ack", "wait.ack"),
     ("/v1/agent/waits/list", "wait.list", "wait.read"),
     ("/v1/agent/waits/show", "wait.show", "wait.read"),
+    ("/v1/agent/results/present", "result.present", "task.read"),
     (
         "/v1/agent/results/list",
         "result.review.list",
@@ -247,6 +248,7 @@ fn route_contracts_publish_the_grant_each_route_checks() {
         "task.workspace.request",
         "task.workspace.targets",
         "task.workspace.withdraw",
+        "result.present",
     ] {
         let command = commands["commands"]
             .as_array()
@@ -417,4 +419,28 @@ async fn workspace_targets_refuses_foreign_scope_and_task_selectors() {
     )
     .await;
     assert!(status.is_client_error());
+}
+
+#[tokio::test]
+async fn milestone_present_refuses_another_attempt_through_both_channels() {
+    let e = setup_with(Some(
+        json!([{"operation":"task.read","scope":"project:self"}]),
+    ))
+    .await;
+    let params = json!({"attempt_id":Uuid::new_v4(),"headline":"Customers can order","summary":"Customers can now complete their purchase themselves. This eliminates a manual handoff."});
+    let mut direct = params.clone();
+    direct["api_version"] = json!(1);
+    assert_eq!(
+        status_only(&e, "/v1/agent/results/present", &direct).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        status_only(
+            &e,
+            "/api/v1/commands/result.present",
+            &json!({"params":params})
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
 }

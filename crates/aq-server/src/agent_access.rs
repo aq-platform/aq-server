@@ -11,6 +11,7 @@ mod workspace;
 pub use messaging::global as supervisor_conversation;
 mod mutations;
 pub(crate) mod native_binding;
+mod presentation;
 pub mod questions;
 pub mod results;
 pub mod scheduling;
@@ -385,6 +386,7 @@ pub fn machine_routes(state: AppState) -> Router<AppState> {
         .merge(questions::machine_routes())
         .merge(human::comments::machine_routes())
         .merge(results::machine_routes())
+        .merge(presentation::routes())
         .merge(agent_tasks::machine_routes())
         .merge(workspace::routes())
         .route("/v1/agent/context", get(context))

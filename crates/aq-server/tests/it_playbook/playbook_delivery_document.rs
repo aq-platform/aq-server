@@ -36,6 +36,8 @@ use std::{collections::BTreeMap, os::unix::fs::PermissionsExt, sync::Arc};
 use tower::ServiceExt;
 use uuid::Uuid;
 
+mod children;
+
 const DOCUMENT: &str = "When a task has a result, read the task and settle its result.\n";
 const PATH: &str = "/api/settings/delivery-document";
 /// A playbook that reads the task its trigger names and holds that result.
@@ -152,7 +154,7 @@ async fn assert_delivery_authoring_request(pool: &sqlx::PgPool, environments: bo
     };
     assert_eq!(record["events"], events);
     let catalog: Value = serde_json::from_str(&files["catalog.json"]).unwrap();
-    assert_eq!(catalog["commands"]["work.read"]["version"], "2.9.0");
+    assert_eq!(catalog["commands"]["work.read"]["version"], "2.12.0");
     for command in [
         "judgment.assess",
         "work.complete",

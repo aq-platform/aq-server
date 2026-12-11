@@ -34,7 +34,11 @@ pub use aq_playbook_domain::inspection::{
 };
 use aq_playbook_domain::inspection::{effect, project_page, receipt, run};
 fn bounded<T: Serialize>(v: T) -> Result<Json<T>> {
-    if serde_json::to_vec(&v).map_err(|_| Error::Unknown)?.len() > MAX_BYTES {
+    bounded_to(v, MAX_BYTES)
+}
+
+fn bounded_to<T: Serialize>(v: T, limit: usize) -> Result<Json<T>> {
+    if serde_json::to_vec(&v).map_err(|_| Error::Unknown)?.len() > limit {
         return Err(Error::Overloaded);
     }
     Ok(Json(v))

@@ -8,6 +8,9 @@ pub const PLACEHOLDER_SUMMARY: &str = "Dashboard action (protocol/dashboard-acti
 
 pub fn action_summary(kind: &str) -> Option<&'static str> {
     Some(match kind {
+        "task.milestone.set" => {
+            "Set or clear a task milestone and its required image or video captures"
+        }
         "comment.revise" => {
             "Add a corrected revision to a result comment (earlier revisions are kept)"
         }

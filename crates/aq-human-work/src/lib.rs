@@ -10,6 +10,7 @@ pub mod history;
 pub mod knowledge_actions;
 pub mod overview;
 pub mod projection;
+pub mod service_provisioning;
 pub mod subtree_activation;
 pub mod task_git_author;
 pub mod task_graph;

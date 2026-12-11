@@ -2828,6 +2828,77 @@
         {
           "properties": {
             "kind": {
+              "const": "task.milestone.set"
+            },
+            "payload": {
+              "$defs": {
+                "MilestoneCaptureInput": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "count": {
+                      "format": "uint16",
+                      "maximum": 65535,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "description": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "description",
+                    "count"
+                  ],
+                  "type": "object"
+                }
+              },
+              "$id": "urn:aq:dashboard-actions:1:task.milestone.set:payload",
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {
+                "expected_version": {
+                  "type": "string"
+                },
+                "operation_id": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "project_id": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "requirements": {
+                  "description": "null clears the milestone; [] means summary only.",
+                  "items": {
+                    "$ref": "#/$defs/MilestoneCaptureInput"
+                  },
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "operation_id",
+                "project_id",
+                "expected_version"
+              ],
+              "title": "Set",
+              "type": "object"
+            }
+          },
+          "required": [
+            "kind",
+            "payload"
+          ]
+        },
+        {
+          "properties": {
+            "kind": {
               "const": "task.reopen"
             },
             "payload": {
@@ -3876,6 +3947,29 @@
         }
       ],
       "description": "One scalar run input."
+    },
+    "MilestoneCaptureInput": {
+      "additionalProperties": false,
+      "properties": {
+        "count": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "description": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "description",
+        "count"
+      ],
+      "type": "object"
     },
     "Observation": {
       "additionalProperties": false,

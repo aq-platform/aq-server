@@ -1,6 +1,6 @@
 //! Resolve authored calls against the active engine catalog and protect callers' interfaces.
 use crate::{Server, SourceRecord, save::Refusal};
-use aq_playbooks_model::{Artifact, CallableDependency, DependencySelection, interface_compatible};
+use aq_playbooks_model::{Artifact, CallableDependency, interface_compatible};
 use sqlx::{PgExecutor, PgPool, Postgres, Transaction, types::Json};
 use std::collections::{BTreeMap, BTreeSet};
 use tokio::sync::{Mutex, MutexGuard};
@@ -32,8 +32,16 @@ impl Context {
         record: &SourceRecord,
         artifact: &Artifact,
     ) -> Result<(), Refusal> {
-        verify_pending(artifact, record, &self.pending)?;
+        self.verify_pending_interfaces(record, artifact)?;
         verify_callers(artifact, &self.callers)
+    }
+
+    pub(crate) fn verify_pending_interfaces(
+        &self,
+        record: &SourceRecord,
+        artifact: &Artifact,
+    ) -> Result<(), Refusal> {
+        verify_pending(artifact, record, &self.pending)
     }
 }
 
@@ -73,22 +81,8 @@ pub(crate) async fn callables(
     Ok(artifacts
         .into_iter()
         .map(|(binding, artifact)| {
-            let content = artifact.content;
-            let dependency = CallableDependency {
-                binding: binding.clone(),
-                artifact: artifact.digest,
-                selection: DependencySelection::Catalog {
-                    allowed_artifacts: BTreeSet::new(),
-                },
-                interfaces: content.playbook.entries,
-                scope: content.playbook.scope,
-                capabilities: content.playbook.required_capabilities,
-                dependencies: content
-                    .dependencies
-                    .into_values()
-                    .flat_map(|dep| std::iter::once(dep.artifact).chain(dep.dependencies))
-                    .collect(),
-            };
+            let mut dependency = aq_playbooks_compiler::draft::callable(&artifact);
+            dependency.binding.clone_from(&binding);
             (binding, dependency)
         })
         .collect())

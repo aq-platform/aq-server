@@ -1,15 +1,24 @@
-use super::{FACTS_CHANGED, Now, author, deploy, fail, prune};
-use crate::{ActiveRun, Config, Ended, Error, Finished, Result, Run, Server, active, finish, save};
+use super::{FACTS_CHANGED, Now, author, deploy, fail, family, prune, rollback_target};
+use crate::{
+    ActiveRun, Config, Ended, Error, Finished, Result, Run, Server, active, finish, runs, save,
+};
+use aq_playbooks_compiler::draft;
 use aq_playbooks_model::Artifact;
-use aq_playbooks_simulation::cases::Case;
+use aq_playbooks_simulation::{SavedChild, cases::Case};
 use serde_json::{Value, json};
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 use std::time::Duration;
 
 pub(super) struct Claim {
     pub(super) draft: Value,
     pub(super) cases: Vec<Case>,
     pub(super) artifact: String,
+    pub(super) children: Vec<SavedChild>,
+}
+
+struct Checked {
+    parent: save::Saved,
+    children: Vec<family::CheckedChild>,
 }
 
 /// How many of the source's newest runs, one after another, were refused
@@ -35,13 +44,12 @@ pub(super) async fn saved<S: Server>(s: &S, run: &Run, now: Now, claim: Claim) -
     }
     let cannot_deploy =
         "The playbook cannot be put into effect because playbooks are not running on this server.";
-    if let Err(e) = s.ensure_grant(source, &now.record.capabilities).await {
-        tracing::warn!(source, error = %e, "no grant for an authored playbook");
-        fail(pool, run.id, Ended::Refused, cannot_deploy).await?;
-        return Ok(());
-    }
     let (_gate, callee_changes) = crate::calls::lock(pool).await?;
     let in_effect = active(pool, source).await?;
+    let previous_children = match &in_effect {
+        Some(active) if !claim.children.is_empty() => family::previous(pool, active.id).await?,
+        _ => vec![],
+    };
     let inputs = inputs_for(
         s,
         run,
@@ -51,8 +59,13 @@ pub(super) async fn saved<S: Server>(s: &S, run: &Run, now: Now, claim: Claim) -
     )?;
     let calls = crate::calls::Context::read(s, &inputs.record).await?;
     let markdown = inputs.markdown.clone();
-    let claimed = claim.artifact;
-    let checked = check(config, claim.draft, claim.cases, inputs, calls).await;
+    let record = inputs.record.clone();
+    let claimed = claim.artifact.clone();
+    let deadline = Duration::from_millis(config.check_deadline_ms);
+    let checked = bounded(deadline, move || {
+        check_set(&config, claim, &inputs, &calls, previous_children)
+    })
+    .await;
     let checked = match checked {
         Ok(checked) => checked,
         Err(refused) if !refused.regressed.is_empty() => {
@@ -78,20 +91,48 @@ pub(super) async fn saved<S: Server>(s: &S, run: &Run, now: Now, claim: Claim) -
             return prune(s, source).await;
         }
     };
-    if checked.artifact.digest != claimed {
+    if checked.parent.artifact.digest != claimed {
         // The agent's digest is a claim; the server's artifact is what counts.
         tracing::warn!(
             source,
             "the agent's artifact digest differs from the server's"
         );
     }
-    if let Err(e) = s.install(&checked.artifact).await {
+    if let Err(e) = s.ensure_grant(source, &record.capabilities).await {
+        tracing::warn!(source, error = %e, "no grant for an authored playbook");
+        fail(pool, run.id, Ended::Refused, cannot_deploy).await?;
+        return Ok(());
+    }
+    let known = family::bindings(pool, source).await?;
+    if !checked.children.is_empty() || !known.is_empty() {
+        let saved = SavedSet {
+            checked,
+            markdown,
+            record,
+            known,
+            in_effect,
+        };
+        if let Err(e) = saved.publish(s, run, callee_changes).await {
+            match e {
+                Error::Invalid(owner) => {
+                    fail(pool, run.id, Ended::Refused, &owner).await?;
+                }
+                other => return Err(other),
+            }
+        }
+        return prune(s, source).await;
+    }
+    if let Err(e) = s.install(&checked.parent.artifact).await {
         tracing::warn!(source, error = %e, "authored artifact not installed");
         let owner = "The playbook passed its checks but could not be installed.";
         fail(pool, run.id, Ended::Refused, owner).await?;
         return prune(s, source).await;
     }
-    let finished = SavedRun { checked, markdown }.finished(in_effect.as_ref())?;
+    let finished = SavedRun {
+        checked: checked.parent,
+        markdown: Some(markdown),
+    }
+    .finished(in_effect.as_ref())?;
     // Review focus 2: a superseded run is not recorded as saved, so its
     // artifact is never activated.
     if !finish(pool, run.id, &finished).await? {
@@ -104,6 +145,76 @@ pub(super) async fn saved<S: Server>(s: &S, run: &Run, now: Now, claim: Claim) -
         tracing::error!(source, error = %e, "authored artifact recorded active but not activated yet");
     }
     prune(s, source).await
+}
+
+struct SavedSet {
+    checked: Checked,
+    markdown: String,
+    record: crate::SourceRecord,
+    known: Vec<String>,
+    in_effect: Option<ActiveRun>,
+}
+
+impl SavedSet {
+    async fn publish(
+        self,
+        s: &impl Server,
+        run: &Run,
+        mut tx: Transaction<'_, Postgres>,
+    ) -> Result<()> {
+        let Self {
+            checked,
+            markdown,
+            record,
+            known,
+            in_effect,
+        } = self;
+        let artifact = checked.parent.artifact.clone();
+        let same_parent = in_effect
+            .as_ref()
+            .is_some_and(|a| a.artifact_digest == artifact.digest);
+        let previous = if let Some(active) = &in_effect {
+            let prior = family::previous(&mut *tx, active.id).await?;
+            let same_children = prior.len() == checked.children.len()
+                && prior.iter().all(|(name, child)| {
+                    checked.children.iter().any(|c| {
+                        &c.name == name && c.checked.artifact.digest == child.artifact.digest
+                    })
+                });
+            if same_parent && same_children {
+                rollback_target(&mut *tx, &record.id, false)
+                    .await?
+                    .map(|(id, _, _)| id)
+            } else {
+                Some(active.id)
+            }
+        } else {
+            None
+        };
+        let mut finished = SavedRun {
+            checked: checked.parent,
+            markdown: Some(markdown.clone()),
+        }
+        .finished(None)?;
+        finished.previous_digest = None;
+        if !runs::finish_in(&mut tx, run.id, &finished).await? {
+            return Ok(());
+        }
+        for child in checked.children {
+            family::record_child(&mut tx, run, &markdown, child).await?;
+        }
+        family::switch_children(&mut tx, &record.id, run.id).await?;
+        sqlx::query(
+            "UPDATE playbook_authoring_runs SET previous_run_id=$2,deployed=TRUE WHERE id=$1",
+        )
+        .bind(run.id)
+        .bind(previous)
+        .execute(&mut *tx)
+        .await?;
+        family::publish(s, &mut *tx, &record, run.id, artifact, known).await?;
+        tx.commit().await?;
+        Ok(())
+    }
 }
 
 async fn restart_for_facts<S: Server>(s: &S, run: &Run, limit: usize) -> Result<()> {
@@ -159,27 +270,83 @@ async fn previous_cases(pool: &PgPool, in_effect: Option<&ActiveRun>) -> Result<
     }))
 }
 
-async fn check(
-    config: Config,
-    draft: Value,
-    cases: Vec<Case>,
-    inputs: save::Inputs,
-    calls: crate::calls::Context,
-) -> std::result::Result<save::Saved, save::Refusal> {
-    let deadline = Duration::from_millis(config.check_deadline_ms);
-    bounded(deadline, move || {
-        save::check_saved_inner(&draft, &cases, &inputs, &config, &calls)
-    })
-    .await
+fn check_set(
+    config: &Config,
+    claim: Claim,
+    inputs: &save::Inputs,
+    calls: &crate::calls::Context,
+    previous: Vec<family::PreviousChild>,
+) -> std::result::Result<Checked, save::Refusal> {
+    if claim.children.is_empty() {
+        let parent = save::check_saved_inner(&claim.draft, &claim.cases, inputs, config, calls)?;
+        return Ok(Checked {
+            parent,
+            children: vec![],
+        });
+    }
+    let ws = save::workspace(&claim.draft, inputs, calls)?;
+    let drafts: Vec<_> = claim
+        .children
+        .iter()
+        .map(|child| draft::ChildDraft {
+            name: child.name.clone(),
+            draft: child.draft.clone(),
+        })
+        .collect();
+    let sealed = draft::seal_family(&ws, &drafts)
+        .map_err(|(_, faults)| save::Refusal::new(save::DOES_NOT_CHECK, save::first(&faults)))?;
+    let mut children = Vec::with_capacity(drafts.len());
+    for (child, claim) in sealed.children.into_iter().zip(claim.children) {
+        let record = crate::SourceRecord {
+            id: child.workspace.record.id,
+            binding: child.workspace.record.binding,
+            purpose: child.artifact.content.playbook.purpose.clone(),
+            ..inputs.record.clone()
+        };
+        crate::http::source_name("child source id", &record.id)
+            .and_then(|()| crate::http::source_name("child binding", &record.binding))
+            .map_err(|e| save::Refusal::new(&e.to_string(), e.to_string()))?;
+        let mut child_inputs = inputs.clone();
+        child_inputs.record = record.clone();
+        let old = previous
+            .iter()
+            .find(|(name, _)| name == &child.name)
+            .map(|(_, p)| p);
+        child_inputs.previous = old.map(|p| p.artifact.clone());
+        child_inputs.previous_cases = old
+            .and_then(|p| serde_json::from_value(Value::Array(p.cases.clone())).ok())
+            .unwrap_or_default();
+        let checked = (|| {
+            save::verify(&child.artifact, &ws.catalog, &child_inputs)?;
+            calls.verify_pending_interfaces(&child_inputs.record, &child.artifact)?;
+            save::check_cases(child.artifact, &claim.cases, &child_inputs, config)
+        })()
+        .map_err(|mut refused| {
+            refused.owner = format!("Child playbook {}: {}", child.name, refused.owner);
+            refused
+        })?;
+        if checked.artifact.digest != claim.artifact {
+            tracing::warn!(child = %child.name, "the agent's child artifact digest differs from the server's");
+        }
+        children.push(family::CheckedChild {
+            name: child.name,
+            record,
+            checked,
+        });
+    }
+    save::verify(&sealed.artifact, &ws.catalog, inputs)?;
+    calls.verify_interfaces(&inputs.record, &sealed.artifact)?;
+    let parent = save::check_cases(sealed.artifact, &claim.cases, inputs, config)?;
+    Ok(Checked { parent, children })
 }
 
 /// Runs the server's check of a save on a blocking thread and gives up on it
 /// after `deadline`. A check that panics and one that is still running are
 /// different refusals: the second one is cured by raising `check_deadline_ms`.
-async fn bounded(
+async fn bounded<T: Send + 'static>(
     deadline: Duration,
-    check: impl FnOnce() -> std::result::Result<save::Saved, save::Refusal> + Send + 'static,
-) -> std::result::Result<save::Saved, save::Refusal> {
+    check: impl FnOnce() -> std::result::Result<T, save::Refusal> + Send + 'static,
+) -> std::result::Result<T, save::Refusal> {
     let running = tokio::task::spawn_blocking(check);
     match tokio::time::timeout(deadline, running).await {
         Ok(Ok(checked)) => checked,
@@ -198,13 +365,13 @@ async fn bounded(
     }
 }
 
-struct SavedRun {
-    checked: save::Saved,
-    markdown: String,
+pub(super) struct SavedRun {
+    pub(super) checked: save::Saved,
+    pub(super) markdown: Option<String>,
 }
 
 impl SavedRun {
-    fn finished(self, in_effect: Option<&ActiveRun>) -> Result<Finished> {
+    pub(super) fn finished(self, in_effect: Option<&ActiveRun>) -> Result<Finished> {
         let Self { checked, markdown } = self;
         let case_files = serde_json::to_value(&checked.case_files).map_err(|_| Error::Corrupt)?;
         let digest = checked.artifact.digest.clone();
@@ -222,7 +389,7 @@ impl SavedRun {
             previous_digest,
             comparison: checked.comparison,
             cases: Some(checked.cases),
-            markdown: Some(markdown),
+            markdown,
             case_files: Some(case_files),
             ..Finished::default()
         })
@@ -242,7 +409,9 @@ mod tests {
 
     #[test]
     fn a_check_that_panics_is_not_refused_as_a_deadline() {
-        let refused = block_on(bounded(Duration::from_secs(3600), || panic!("fixture")));
+        let refused = block_on(bounded::<()>(Duration::from_secs(3600), || {
+            panic!("fixture")
+        }));
         let refused = refused.unwrap_err();
         assert_eq!(refused.detail, "check panicked");
         assert!(refused.owner.contains("failed unexpectedly"), "{refused:?}");
@@ -255,7 +424,7 @@ mod tests {
         // refusal: the runtime waits for blocking work when it is dropped.
         let (release, held) = std::sync::mpsc::channel::<()>();
         let refused = block_on(async move {
-            let refused = bounded(Duration::from_millis(5), move || {
+            let refused = bounded::<()>(Duration::from_millis(5), move || {
                 let _ = held.recv();
                 Err(save::Refusal::new("finished", "finished"))
             })
@@ -274,7 +443,7 @@ mod tests {
 
     #[test]
     fn a_check_that_finishes_gives_its_own_answer() {
-        let refused = block_on(bounded(Duration::from_secs(3600), || {
+        let refused = block_on(bounded::<()>(Duration::from_secs(3600), || {
             Err(save::Refusal::new("its own", "its own detail"))
         }));
         assert_eq!(refused.unwrap_err().detail, "its own detail");

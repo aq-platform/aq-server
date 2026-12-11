@@ -289,3 +289,145 @@ async fn journal_heads_preserve_exact_phase_scope_and_require_original_start_rec
     assert!(sqlx::query("UPDATE profiled_owner_journals SET phase='started',revision=3,digest=$2 WHERE attempt_id=$1").bind(r.binding.attempt_id).bind(r.journal_digest.as_str()).execute(&pool).await.is_err());
     assert_eq!(state(&f, &r).await["stop"]["kind"], "unknown");
 }
+/// Task bd9a1c5e: optional `service_provisioning` evidence on the Started
+/// request is checked, kept out of the frozen request, recorded for the
+/// attempt and shown in task.work's execution and the attempt history.
+#[tokio::test]
+async fn started_service_provisioning_is_recorded_and_shown_for_the_attempt() {
+    use axum::{
+        body::Body,
+        http::{Request as HttpRequest, StatusCode},
+    };
+    use tower::ServiceExt;
+    let (f, r) = setup(true).await;
+    let pool = f.db.pool().await;
+    let router = aq_server::build_worker_router(f.state.clone());
+    let post = |body: serde_json::Value| {
+        let router = router.clone();
+        let credential = f.credential.clone();
+        async move {
+            let response = router
+                .oneshot(
+                    HttpRequest::builder()
+                        .method("POST")
+                        .uri("/v1/worker/profiled/started")
+                        .header("authorization", format!("Bearer {credential}"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap();
+            (status, String::from_utf8_lossy(&body).into_owned())
+        }
+    };
+    let mut document = json!(r);
+    // Malformed known fields are still refused before the attempt starts.
+    document["service_provisioning"] = json!({"workspace_required":true,"backend":"native",
+        "services":[{"service":"postgres","status":"lost"}]});
+    let (status, message) = post(document.clone()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(message.contains("unknown variant `lost`"), "{message}");
+    assert_eq!(state(&f, &r).await["stop"]["kind"], "unknown");
+    let evidence = json!({"workspace_required":true,"backend":"native","services":[
+        {"service":"postgres","status":"unavailable","reason":"postgres_capability_missing",
+         "detail":"the sandbox runtime has no PostgreSQL service"},
+        {"service":"redis","status":"provided","version":"7.2.4"}]});
+    document["service_provisioning"] = evidence.clone();
+    // Unknown envelope and service keys are ignored for forward compatibility.
+    document["service_provisioning"]["future"] = json!({"arbitrary":true});
+    document["service_provisioning"]["services"][0]["future"] = json!([1, 2]);
+    let (status, body) = post(document.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // The receipt is the frozen request's: the evidence is not in its digest.
+    aq_admission::started::decode_receipt(body.as_bytes(), &r).unwrap();
+    assert_eq!(state(&f, &r).await["stop"]["kind"], "running");
+    // A replay with other evidence keeps the receipt and the first evidence.
+    document["service_provisioning"] = json!({"workspace_required":false,"backend":"host","services":[{"service":"postgres","status":"provided"}]});
+    let (status, replay) = post(document).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(replay, body);
+    let row = sqlx::query(
+        "SELECT task_id,state->'offer'->'manifest'->'bindings'->>'project_id' AS project \
+         FROM execution_attempts WHERE attempt_id=$1",
+    )
+    .bind(r.binding.attempt_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    use sqlx::Row;
+    let task: uuid::Uuid = row.get("task_id");
+    let project: uuid::Uuid = row.get::<String, _>("project").parse().unwrap();
+    let expected = |shown: &serde_json::Value| {
+        let reports = shown["service_provisioning"].as_array().unwrap();
+        assert_eq!(reports.len(), 1, "{shown}");
+        assert_eq!(reports[0]["report"], "started");
+        assert!(reports[0]["recorded_at_ms"].as_i64().unwrap() > 0);
+        assert_eq!(reports[0]["services"], evidence["services"]);
+        assert_eq!(
+            reports[0]["workspace_required"],
+            evidence["workspace_required"]
+        );
+        assert_eq!(reports[0]["backend"], evidence["backend"]);
+    };
+    let executions = aq_human_work::holding_executions(&pool, project, &[task])
+        .await
+        .unwrap();
+    assert_eq!(executions.len(), 1);
+    assert_eq!(executions[0]["attempt_id"], json!(r.binding.attempt_id));
+    expected(&executions[0]);
+    let (attempts, _) = aq_human_work::history::attempts(&pool, project, task)
+        .await
+        .unwrap();
+    let attempt = attempts
+        .iter()
+        .find(|a| a["attempt_id"] == json!(r.binding.attempt_id))
+        .unwrap();
+    expected(attempt);
+    // The projection matches the published task.work/history schema.
+    let schema: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../protocol/human-graph/v1/schema.json"
+    ))
+    .unwrap();
+    let defs = &schema["components"]["schemas"];
+    assert!(aq_agent_api::check(
+        &schema,
+        &defs["HumanServiceProvisioning"],
+        &executions[0]["service_provisioning"]
+    ));
+}
+/// An old Started request without the member is accepted unchanged and
+/// records no evidence.
+#[tokio::test]
+async fn started_without_service_provisioning_records_none() {
+    use axum::{
+        body::Body,
+        http::{Request as HttpRequest, StatusCode},
+    };
+    use tower::ServiceExt;
+    let (f, r) = setup(true).await;
+    let response = aq_server::build_worker_router(f.state.clone())
+        .oneshot(
+            HttpRequest::builder()
+                .method("POST")
+                .uri("/v1/worker/profiled/started")
+                .header("authorization", format!("Bearer {}", f.credential))
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&r).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM attempt_service_provisioning WHERE attempt_id=$1")
+            .bind(r.binding.attempt_id)
+            .fetch_one(&f.db.pool().await)
+            .await
+            .unwrap();
+    assert_eq!(count, 0);
+}

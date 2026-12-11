@@ -363,6 +363,85 @@ impl Fixture {
     }
 }
 
+#[tokio::test]
+async fn milestone_command_sets_and_clears_capture_policy_in_work() {
+    let x = setup().await;
+    let task = Uuid::new_v4();
+    let node = node(task, x.workspace(), "task", 1);
+    x.put(node.clone());
+    x.graph.contexts.lock().unwrap().insert(
+        task,
+        json!({
+            "node":node,"nodes":[],"edges":[],"pinned_revisions":[],
+            "truncated":false,"omitted_relationships":{}
+        }),
+    );
+    let app = aq_server::build_admin_router(x.f.state.clone());
+    let work = format!("/api/human/projects/{}/tasks/{task}/work", x.project());
+    let send = |request: axum::http::request::Builder, body: Body| {
+        let app = app.clone();
+        async move {
+            let response = app
+                .oneshot(
+                    request
+                        .header("x-aq-dev-email", "owner@localhost")
+                        .header("x-aq-request", "1")
+                        .header("content-type", "application/json")
+                        .body(body)
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let body: Value =
+                serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body["data"].clone()
+        }
+    };
+    let original = send(Request::get(&work), Body::empty()).await;
+    assert_eq!(original["milestone"], false);
+    assert!(original["capture_policy"].is_null());
+
+    let set = |requirements: Value| {
+        send(
+            Request::post("/api/v1/commands/task.milestone.set"),
+            Body::from(
+                json!({
+                    "operation_id":Uuid::new_v4(),"params":{
+                        "task_id":task,"project_id":x.project(),"expected_version":"1",
+                        "requirements":requirements
+                    }
+                })
+                .to_string(),
+            ),
+        )
+    };
+    let set_result = set(json!([
+        {"kind":"image","description":"Show the finished checkout","count":1},
+        {"kind":"video","description":"Place an order","count":1}
+    ]))
+    .await;
+    assert_eq!(set_result["disposition"], "confirmed", "{set_result}");
+    let marked = send(Request::get(&work), Body::empty()).await;
+    assert_eq!(marked["milestone"], true);
+    let requirements = marked["capture_policy"]["requirements"].as_array().unwrap();
+    assert_eq!(requirements.len(), 2);
+    assert_eq!(requirements[0]["scenario"], "Show the finished checkout");
+    assert_eq!(requirements[1]["kind"], "video");
+    assert_eq!(requirements[1]["count"], 1);
+
+    let cleared_result = set(Value::Null).await;
+    assert_eq!(
+        cleared_result["disposition"], "confirmed",
+        "{cleared_result}"
+    );
+    let cleared = send(Request::get(&work), Body::empty()).await;
+    assert_eq!(cleared["milestone"], false);
+    assert!(cleared["capture_policy"].is_null());
+}
+
 mod history;
 mod knowledge;
 mod lifecycle;

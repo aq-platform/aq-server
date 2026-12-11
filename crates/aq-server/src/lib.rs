@@ -39,6 +39,7 @@ pub mod protected_storage;
 pub mod provider_accounts;
 mod pull_request_interventions;
 pub use aq_human_http::read_gate;
+pub mod milestones;
 pub mod readiness;
 pub mod repository_onboarding;
 #[cfg(feature = "research_loops")]

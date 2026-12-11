@@ -55,7 +55,9 @@ pub async fn attempts(
     let attempts_truncated = attempts.len() as i64 > ATTEMPT_LIMIT;
     let ran_with = aq_role_settings::attempts::ran_with_rows(pool, &attempts).await;
     let ids = attempts.iter().map(|row| row.try_get("attempt_id"));
-    let started = starts(pool, &ids.collect::<Result<Vec<Uuid>, _>>()?).await?;
+    let ids = ids.collect::<Result<Vec<Uuid>, _>>()?;
+    let started = starts(pool, &ids).await?;
+    let services = crate::service_provisioning::by_attempt(pool, &ids).await?;
     let attempts: Vec<Value> = attempts
         .iter()
         .take(ATTEMPT_LIMIT as usize)
@@ -72,6 +74,9 @@ pub async fn attempts(
             }
             if let Some(start) = started.get(&attempt) {
                 shown["started_by"] = start.view();
+            }
+            if let Some(reports) = services.get(&attempt) {
+                shown["service_provisioning"] = reports.clone();
             }
             Ok(shown)
         })

@@ -29,11 +29,9 @@ pub async fn readyz(State(state): State<AppState>, req: Request) -> Response {
         return AppError::NotFound("no such route".into()).into_response();
     }
     let info = version_info();
-    let db_ok = state
-        .store
-        .control_view()
-        .ping(Duration::from_secs(2))
-        .await;
+    // Its own pool: worker control traffic and source-export owners can hold
+    // every control connection while PostgreSQL answers (task d71e4a92).
+    let db_ok = state.store.probe_view().ping(Duration::from_secs(2)).await;
     let report = ReadinessReport {
         version: info
             .server_version
@@ -72,7 +70,7 @@ pub async fn dependency_readyz(State(state): State<AppState>, req: Request) -> R
     if !is_loopback(req).await {
         return AppError::NotFound("no such route".into()).into_response();
     }
-    let control = state.store.control_view();
+    let control = state.store.probe_view();
     let (db_ok, graph_ok, git_ok) = tokio::join!(
         control.ping(Duration::from_secs(2)),
         async {
