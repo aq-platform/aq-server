@@ -60,7 +60,14 @@ record!(ContinuationLookup {
     successor: Binding,
     fresh_offer_digest: Digest
 });
-record!(ContinuationIdentity { continuation_id: Option<Uuid> });
+/// An admitted launch has either the handoff UUID or an explicit null.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(extend("required" = ["continuation_id"]))]
+pub struct ContinuationIdentity {
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub continuation_id: Option<Uuid>,
+}
 record!(ContinuationRequest {
     continuation_id: Uuid,
     successor: Binding,
