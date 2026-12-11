@@ -8,4 +8,4 @@ CREATE TABLE project_execution_entries (
     )
 );
 
-UPDATE meta SET value='262' WHERE key='state_format_version';
+UPDATE meta SET value='265' WHERE key='state_format_version';

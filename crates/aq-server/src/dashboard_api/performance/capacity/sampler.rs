@@ -155,13 +155,7 @@ async fn ready(state: &AppState) -> Ready {
                 return Some(None);
             }
             let page = graph
-                .scheduling_ready_for_project(
-                    &record.binding,
-                    64,
-                    None,
-                    state.clock.as_ref(),
-                    &state.store.pool,
-                )
+                .scheduling_ready_for_project(&record, 64, None, state)
                 .await
                 .ok()?;
             Some(Some(page))
