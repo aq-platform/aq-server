@@ -23,6 +23,7 @@ on:
       - scripts/release-images.py
       - scripts/test-release-images.py
       - scripts/release-pair.py
+      - scripts/ms1-release.py
       - scripts/test-release-pair.py
       - Dockerfile.supervisor-fleet
       - Dockerfile
@@ -246,12 +247,21 @@ jobs:
         env:
           SERVER_DIGEST: ${{ needs.image.outputs.digest }}
           SUPERVISOR_DIGEST: ${{ needs.supervisor.outputs.digest }}
-        run: python3 -I scripts/release-pair.py record "$SERVER_DIGEST" "$SUPERVISOR_DIGEST" > "$RUNNER_TEMP/release.json"
+        run: |
+          python3 -I scripts/release-pair.py record "$SERVER_DIGEST" "$SUPERVISOR_DIGEST" > "$RUNNER_TEMP/release.json"
+          cp "$RUNNER_TEMP/release.json" "$RUNNER_TEMP/ms1-release.json"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ github.sha }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/release.json
+          if-no-files-found: error
+
+      # The installed host still looks up the legacy artifact and ZIP member.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ms1-release-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ms1-release.json
           if-no-files-found: error
 
       - name: Expose the uploaded image digests as text
