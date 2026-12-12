@@ -33,7 +33,7 @@ impl Service {
     /// cannot be decrypted): held `invalid`, listed, and delivery goes on.
     pub(crate) async fn retry_event(&self, actor: Uuid, id: Uuid, hold: bool) -> Result<()> {
         self.authorize_inspection(actor).await?;
-        let retried = sqlx::query("UPDATE playbook_outbox SET status=CASE WHEN $4 THEN 'unknown' WHEN engine_receipt IS NULL THEN 'pending' ELSE 'engine_accepted' END,held_reason=CASE WHEN $4 THEN 'invalid' END WHERE namespace_id=$1 AND generation=$2 AND event_id=$3 AND CASE WHEN $4 THEN status='pending' OR (status='engine_accepted' AND NOT fanout_complete) ELSE status='unknown' END").bind(self.namespace.namespace_id).bind(self.namespace.generation).bind(id).bind(hold).execute(&self.pool).await?;
+        let retried = sqlx::query("UPDATE playbook_outbox SET status=CASE WHEN $4 THEN 'unknown' WHEN engine_receipt IS NULL OR ($5 AND engine_receipt->>'key' IS NULL) THEN 'pending' ELSE 'engine_accepted' END,held_reason=CASE WHEN $4 THEN 'invalid' END WHERE namespace_id=$1 AND generation=$2 AND event_id=$3 AND CASE WHEN $4 THEN status='pending' OR (status='engine_accepted' AND NOT fanout_complete) ELSE status='unknown' END").bind(self.namespace.namespace_id).bind(self.namespace.generation).bind(id).bind(hold).bind(cfg!(feature = "scoped_playbooks")).execute(&self.pool).await?;
         (retried.rows_affected() == 1)
             .then_some(())
             .ok_or(Error::Conflict)
@@ -53,13 +53,13 @@ impl Service {
         let mut tx = self.tx().await?;
         Self::owner(&mut tx, actor).await?;
         self.namespace_locked(&mut tx).await?;
-        let (items, next_cursor) = ViewStore(&self.namespace)
+        let (items, next_cursor) = ViewStore(&self.execution_namespace())
             .admissions(&mut tx, after, limit)
             .await?;
         tx.commit().await?;
         Ok(Page {
             api_version: VERSION,
-            namespace: NamespaceView::from(&self.namespace),
+            namespace: NamespaceView::from(&self.execution_namespace()),
             server_time_ms: self.current_time(),
             revision: None,
             items,

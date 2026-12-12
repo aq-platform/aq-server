@@ -26,7 +26,7 @@ pub trait RoutingPort: Send + Sync {
     async fn environments(&self, project: Uuid) -> Result<host10::Environments>;
 }
 
-pub(super) async fn task_location(
+pub(in crate::playbooks) async fn task_location(
     db: impl PgExecutor<'_>,
     task: Uuid,
 ) -> Result<Option<(Uuid, Uuid)>> {
@@ -182,9 +182,10 @@ impl Service {
         let Ok(task) = Uuid::parse_str(text(subject, "id")?) else {
             return Ok(Err("unknown_task"));
         };
-        let own = (self.namespace.workspace_id, self.namespace.project_id);
+        let own = (self.workspace_id(), self.project_id());
         let (workspace, project) = ports.routing.located(task).await?.unwrap_or(own);
-        let outside = project != own.1 && !self.installation_routing;
+        let outside =
+            project != own.1 && !(self.installation_routing || cfg!(feature = "scoped_playbooks"));
         if outside || !ports.routing.on_router(project).await? {
             return Ok(Err("not_on_router"));
         }
@@ -353,7 +354,7 @@ impl Service {
         let Ok(task) = Uuid::parse_str(id) else {
             return refused("unknown_task");
         };
-        let own = (self.namespace.workspace_id, self.namespace.project_id);
+        let own = (self.workspace_id(), self.project_id());
         let fallback = ports.routing.located(task).await?.unwrap_or(own);
         let (latest, at, bound) = store::locate(&*self.delivery, task, fallback).await?;
         let Some(node) = ports.graph.node(at.0, task).await?.filter(|_| bound) else {
