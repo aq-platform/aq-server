@@ -155,4 +155,4 @@ state root. Records with
 shared source files retain the existing 60-second adoption and worker write-back
 behavior. `global.provider_limits.login_max_bytes` sets the upload size limit
 (default and maximum 65536 bytes); the transport envelope allows for JSON
-escaping. Migration 0275 adds that setting.
+escaping. Migration 0276 adds that setting.
