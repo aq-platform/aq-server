@@ -405,6 +405,19 @@ pub async fn mask_stale(
     };
     let stale = stale_logins(conn, loaded, now_ms).await?;
     let refused = rotation::needs_reload(conn, loaded).await?;
+    // An upload-only record has no version zero to deliver.
+    for (index, configured) in loaded.config.credentials.iter().enumerate() {
+        if configured.stored_login() {
+            let c = &loaded.credentials[index];
+            let base = loaded.fingerprints[index].as_deref().ok_or(Error::Store)?;
+            let lineage = read(&mut *conn, &identity(&c.profile), c.revision, base).await?;
+            if head(&lineage).is_none() {
+                for credential in credentials.iter_mut().filter(|x| x.profile == c.profile) {
+                    credential.provisionable = false;
+                }
+            }
+        }
+    }
     let unavailable = stale
         .iter()
         .map(|(index, _)| *index)

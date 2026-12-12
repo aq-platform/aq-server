@@ -124,7 +124,12 @@ fn google_login_generates_the_antigravity_definitions_harness_and_source() {
         loaded.credentials[0].kind,
         aq_selection::CredentialKind::SubscriptionLogin
     );
-    assert!(!loaded.credentials[0].provisionable, "no login stored yet");
+    assert!(
+        loaded.credentials[0].provisionable,
+        "server delivery is configured; selection masks the missing head"
+    );
+    assert!(loaded.config.credentials[0].stored_login());
+    assert!(loaded.fingerprints[0].is_some());
     assert!(composed.unobserved_harnesses().is_empty());
     // The inventory match: the worker's qualification finds the generated entry.
     assert_eq!(

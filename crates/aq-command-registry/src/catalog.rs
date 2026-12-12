@@ -305,7 +305,7 @@ fn environments() -> [CommandSpec; 2] {
 /// accounting sources from the harness catalog; a change applies at the next
 /// admission fence without a restart. Never granted to an agent.
 #[cfg(feature = "provider_records")]
-fn provider_records() -> [CommandSpec; 4] {
+fn provider_records() -> [CommandSpec; 5] {
     const GRANT: &str = "intelligence.admin";
     let list = read(
         "provider.list",
@@ -322,6 +322,16 @@ fn provider_records() -> [CommandSpec; 4] {
     )
     .with_owner(Some(Route::get("/api/provider-records/{record_id}", &[])));
     [
+        owner_write(
+            "provider.login.import",
+            GRANT,
+            "Import the provider CLI login file as the newest stored version; supersedes older leases (owner)",
+            post_route(
+                "/api/provider-records/login/import",
+                &[],
+                r#"{"type":"object","additionalProperties":false,"required":["operation_id","provider","login"],"properties":{"operation_id":{"type":"string","format":"uuid"},"provider":{"type":"string"},"record_id":{"type":"string","format":"uuid"},"login":{"type":"string","description":"Private provider CLI login file bytes, never journaled"}}}"#,
+            ),
+        ),
         owner_write(
             "provider.add",
             GRANT,

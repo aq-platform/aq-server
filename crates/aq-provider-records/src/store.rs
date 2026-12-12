@@ -14,12 +14,18 @@ pub struct Limits {
     pub max_records: u32,
     /// Machines one record lists.
     pub max_machines: u32,
+    #[serde(default = "default_login_max_bytes")]
+    pub login_max_bytes: u32,
+}
+fn default_login_max_bytes() -> u32 {
+    65536
 }
 impl Default for Limits {
     fn default() -> Self {
         Self {
             max_records: 16,
             max_machines: 64,
+            login_max_bytes: default_login_max_bytes(),
         }
     }
 }
@@ -29,9 +35,10 @@ impl Limits {
     pub fn validate(&self) -> Result<(), Error> {
         if !(1..=Self::MAX_RECORDS).contains(&self.max_records)
             || !(1..=Self::MAX_MACHINES).contains(&self.max_machines)
+            || !(1..=65536).contains(&self.login_max_bytes)
         {
             return Err(Error::Invalid(format!(
-                "max_records must be 1 to {} and max_machines 1 to {}",
+                "max_records must be 1 to {}, max_machines 1 to {}, and login_max_bytes 1 to 65536",
                 Self::MAX_RECORDS,
                 Self::MAX_MACHINES
             )));
@@ -92,7 +99,7 @@ pub async fn switches(conn: &mut PgConnection) -> sqlx::Result<Vec<(Uuid, String
 
 pub async fn limits(conn: &mut PgConnection) -> sqlx::Result<(i64, Limits)> {
     let row = sqlx::query(
-        "SELECT revision,max_records,max_machines FROM provider_record_settings WHERE singleton",
+        "SELECT revision,max_records,max_machines,login_max_bytes FROM provider_record_settings WHERE singleton",
     )
     .fetch_one(conn)
     .await?;
@@ -101,6 +108,7 @@ pub async fn limits(conn: &mut PgConnection) -> sqlx::Result<(i64, Limits)> {
         Limits {
             max_records: row.try_get::<i32, _>("max_records")? as u32,
             max_machines: row.try_get::<i32, _>("max_machines")? as u32,
+            login_max_bytes: row.try_get::<i32, _>("login_max_bytes")? as u32,
         },
     ))
 }
@@ -113,11 +121,12 @@ pub async fn set_limits(
     limits: &Limits,
 ) -> sqlx::Result<Option<i64>> {
     sqlx::query_scalar(
-        "UPDATE provider_record_settings SET revision=revision+1,max_records=$2,max_machines=$3 WHERE singleton AND revision=$1 RETURNING revision",
+        "UPDATE provider_record_settings SET revision=revision+1,max_records=$2,max_machines=$3,login_max_bytes=$4 WHERE singleton AND revision=$1 RETURNING revision",
     )
     .bind(expected)
     .bind(limits.max_records as i32)
     .bind(limits.max_machines as i32)
+    .bind(limits.login_max_bytes as i32)
     .fetch_optional(conn)
     .await
 }

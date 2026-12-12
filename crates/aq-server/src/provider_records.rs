@@ -85,6 +85,13 @@ pub fn build(config: &crate::config::Config, records: Vec<Record>) -> Result<Sna
         None
     } else {
         let composed = records::compose(configured, &records, &generated).map_err(refused)?;
+        let composed = composed.map(|mut config_registry| {
+            if config_registry.material_store.is_none() {
+                config_registry.material_store =
+                    Some(config.server.state_root.join("provider-logins"));
+            }
+            config_registry
+        });
         let loaded = composed.map(|c| c.load()).transpose().map_err(|e| {
             AppError::Conflict(format!(
                 "the registry with these provider records is refused: {e}"
@@ -181,6 +188,7 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/provider-records", get(list).post(add))
         .route("/api/provider-records/remove", post(remove))
+        .route("/api/provider-records/login/import", post(import_login))
         .route("/api/provider-records/{record_id}", get(show))
 }
 
@@ -460,4 +468,104 @@ async fn show(
         .find(|r| r.id == record_id)
         .ok_or_else(|| AppError::NotFound("no such provider record".into()))?;
     Ok(Json(view(record, &snapshot)))
+}
+
+/// Credential bytes are never serialized into a receipt or operation journal.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImportRequest {
+    operation_id: Uuid,
+    provider: String,
+    record_id: Option<Uuid>,
+    login: String,
+}
+
+async fn import_login(
+    State(state): State<AppState>,
+    RequireOwner(owner): RequireOwner,
+    request: Result<Json<ImportRequest>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, AppError> {
+    use aq_login_store::{
+        import::validate,
+        operator::{OperatorUpload, operator_replace_in},
+    };
+    if aq_supervisor_control::read::acting_supervisor().is_some() {
+        return Err(AppError::Forbidden(
+            "login imports require the owner".into(),
+        ));
+    }
+    let Json(request) =
+        request.map_err(|_| AppError::BadRequest("invalid login import request".into()))?;
+    let digest = payload_digest(&json!({"provider": request.provider,
+        "record_id": request.record_id, "login_digest": aq_admission::Digest::of(request.login.as_bytes())}))?;
+    let key = (owner.id, request.operation_id);
+    let (mut tx, replayed) = begin(&state, key, &digest).await?;
+    if let Some(response) = replayed {
+        return Ok(Json(response));
+    }
+    let (_, limits) = store::limits(&mut tx).await.map_err(db)?;
+    if request.login.is_empty() || request.login.len() > limits.login_max_bytes as usize {
+        return Err(AppError::BadRequest(format!(
+            "the login must be 1..={} bytes",
+            limits.login_max_bytes
+        )));
+    }
+    let snapshot = refresh(&state, &mut tx).await?.ok_or(AppError::Internal)?;
+    let candidates: Vec<_> = snapshot
+        .records
+        .iter()
+        .filter(|r| {
+            r.enabled
+                && r.spec.provider == request.provider
+                && request.record_id.is_none_or(|id| id == r.id)
+                && !matches!(r.spec.credential_kind.as_str(), "api_key" | "none")
+        })
+        .collect();
+    if candidates.len() != 1 {
+        return Err(AppError::BadRequest("select one enabled subscription-login provider record; use record_id when there are several".into()));
+    }
+    let record = candidates[0];
+    let registry = snapshot.registry.as_ref().ok_or(AppError::Internal)?;
+    let profile = record.profile().map_err(refused)?;
+    let index = registry
+        .credentials
+        .iter()
+        .position(|c| c.profile == profile)
+        .ok_or(AppError::Internal)?;
+    let bytes = validate(
+        registry,
+        index,
+        zeroize::Zeroizing::new(request.login.into_bytes()),
+    )
+    .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    let time = now(&state)?;
+    let version = operator_replace_in(
+        &mut tx,
+        registry,
+        OperatorUpload {
+            profile: &profile,
+            revision: registry.credentials[index].revision,
+            bytes: Arc::new(bytes),
+            now_ms: time,
+        },
+    )
+    .await
+    .map_err(|e| match e {
+        aq_login_store::operator::ReplaceError::Internal => AppError::Internal,
+        _ => AppError::BadRequest(e.to_string()),
+    })?;
+    let response =
+        json!({"record_id": record.id, "provider": record.spec.provider, "version": version});
+    store::record_operation(&mut tx, key, &digest, &response, time)
+        .await
+        .map_err(db)?;
+    tx.commit().await.map_err(db)?;
+    Ok(Json(response))
+}
+
+/// JSON string escaping can expand every login byte to six bytes on the wire.
+pub async fn import_request_limit(state: &AppState) -> Result<usize, AppError> {
+    let mut conn = state.store.pool.acquire().await.map_err(db)?;
+    let (_, limits) = store::limits(&mut conn).await.map_err(db)?;
+    Ok(limits.login_max_bytes as usize * 6 + 4096)
 }

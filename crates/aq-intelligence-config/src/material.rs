@@ -211,7 +211,9 @@ impl LoadedRegistry {
         if !cfg.permits_delivery(node, backend_kind) {
             return None;
         }
-        read_configured(self, index).ok()?;
+        if !cfg.stored_login() {
+            read_configured(self, index).ok()?;
+        }
         Some(owner.clone())
     }
     /// Deterministic eligible server login for owner-requested docker-local delivery.

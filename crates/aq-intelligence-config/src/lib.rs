@@ -227,8 +227,21 @@ impl SourcePolicy {
     }
 }
 impl CredentialConfig {
+    /// Provider-record subscription logins may be imported without a host file.
+    pub fn stored_login(&self) -> bool {
+        self.secret_file.is_none()
+            && self.kind == aq_selection::CredentialKind::SubscriptionLogin
+            && self
+                .credential
+                .profile
+                .id
+                .as_str()
+                .starts_with("aq.provider-record/")
+            && self.delivery_mode.is_some()
+    }
     fn valid_placement(&self) -> bool {
-        let file_present = self.delivery_mode.is_none() || self.secret_file.is_some();
+        let file_present =
+            self.delivery_mode.is_none() || self.secret_file.is_some() || self.stored_login();
         let credential_free =
             !self.local_endpoint || (self.secret_file.is_none() && self.delivery_mode.is_none());
         let valid_nodes = self.allowed_node_ids.len() <= 256
@@ -296,6 +309,9 @@ impl CredentialConfig {
             Some(path) => {
                 material::read_protected_file(path)?.map(|bytes| material::fingerprint(&bytes))
             }
+            None if self.stored_login() => Some(material::fingerprint(
+                format!("aq.stored-login:{}", credential.profile.digest.as_str()).as_bytes(),
+            )),
             None => None,
         };
         credential.provisionable =

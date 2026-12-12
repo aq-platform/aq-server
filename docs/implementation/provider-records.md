@@ -91,7 +91,8 @@ Writes replay by `(actor, operation_id)` and take the registry install lock
 the disabled record; with other settings it is refused.
 
 Limits: `provider_record_settings` holds `max_records` (default 16, at most
-32) and `max_machines` (default 64, at most 256). Both are owner-write Settings
+32), `max_machines` (default 64, at most 256), and `login_max_bytes`
+(default and maximum 65536). These are owner-write Settings
 under `global.provider_limits`. `global.rate_cards` owns the accounting card
 revisions (`cards`); existing configured cards are imported once into the database.
 Settings writes validate, journal and replay through the existing Settings service.
@@ -101,7 +102,7 @@ an address in `local_endpoints`.
 
 ## Not in this slice
 
-- `provider.login.import`, the config cutover (import of
+- The config cutover (import of
   `[[intelligence.credentials]]` and `[[intelligence.qualified_harnesses]]`
   at start, then refusal).
 - A login file that appears or changes after `provider.add` changes the
@@ -115,8 +116,43 @@ an address in `local_endpoints`.
 - `cargo test -p aq-provider-records`: catalog validation, generation for
   every harness, the identity rule, machine scope, local endpoints, limits.
 - `it_access`, module `intelligence::provider_records`, with
-  `--features provider_records`. One test needs no database: every generated
+  `--features provider_records`. Two tests need no database: upload-only lineage and default store checks, and every generated
   adapter passes the server's result-startup opt-in and its qualification
   passes the inventory match. The rest use the test database: add and replay,
   a second server view that applies the record at its fence, remove and
   masking, membership synchronization, owner Settings, machine scope, local endpoints and refusals.
+
+### Import a login from the owner's machine
+
+With `provider_records` enabled on the server, sign in using the provider's own
+CLI, then upload its file from the machine where that CLI runs:
+
+```sh
+aq provider login import google --file ~/.gemini/antigravity-cli/antigravity-oauth-token
+```
+
+The registered command is `provider.login.import`. It accepts `provider`, the
+UTF-8 file contents as `login`, an `operation_id`, and optionally `record_id`.
+Use `--record-id` when several enabled subscription records share a provider.
+Use `--operation-id` with the same file to replay an uncertain import safely.
+The command is restricted to the owner, including refusal through the supervisor
+owner bridge. The dashboard does not upload login bytes.
+
+Imports use the existing operator login lineage: each new operation appends the
+next version, supersedes leases from older versions, and wins over node
+write-backs. Receipts contain only record ID, provider and version; operation
+journals retain a request digest and that receipt. Format failures and account
+mismatches return fixed errors. Codex and Google imports must match the account
+of the existing login, when one exists. The first import establishes the account
+for a record without a source file. Claude tokens retain the existing trimming
+and format checks.
+
+A subscription record without a server-host source file has a stable upload-only
+lineage. Selection masks it until the first import. Stored bytes remain in the
+existing owner-only material store, with no additional source copy. When no
+`material_store` is configured, records use `provider-logins` under the server
+state root. Records with
+shared source files retain the existing 60-second adoption and worker write-back
+behavior. `global.provider_limits.login_max_bytes` sets the upload size limit
+(default and maximum 65536 bytes); the transport envelope allows for JSON
+escaping. Migration 0275 adds that setting.

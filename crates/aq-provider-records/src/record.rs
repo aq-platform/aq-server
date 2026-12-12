@@ -246,7 +246,8 @@ impl Record {
             Machines::All(_) => (Vec::new(), true),
             Machines::Only(list) => (list.clone(), false),
         };
-        let delivery = s.source_file.as_ref().map(|_| "server_material_v1");
+        let delivery = (s.source_file.is_some() || kind == "subscription-login")
+            .then_some("server_material_v1");
         let value = json!({
             "kind": kind,
             "credential": {

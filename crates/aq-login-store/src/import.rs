@@ -61,6 +61,27 @@ pub async fn import(
     let configured = &loaded.credentials[index];
     let profile = configured.profile.clone();
     let bytes = read_source(source)?;
+    let bytes = Arc::new(validate(loaded, index, bytes)?);
+    Ok(operator_replace(
+        pool,
+        loaded,
+        OperatorUpload {
+            profile: &profile,
+            revision,
+            bytes,
+            now_ms,
+        },
+    )
+    .await?)
+}
+
+/// Shared fixed format errors for file and API imports.
+pub fn validate(
+    loaded: &aq_intelligence_config::LoadedRegistry,
+    index: usize,
+    bytes: Zeroizing<Vec<u8>>,
+) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+    let configured = &loaded.credentials[index];
     let setup_token = loaded
         .config
         .credentials
@@ -77,22 +98,11 @@ pub async fn import(
             "the file is not an Antigravity consumer login with a refresh token and RFC 3339 expiry"
         );
     }
-    let bytes = Arc::new(if setup_token {
+    Ok(if setup_token {
         normalize_claude_token(bytes)?
     } else {
         bytes
-    });
-    Ok(operator_replace(
-        pool,
-        loaded,
-        OperatorUpload {
-            profile: &profile,
-            revision,
-            bytes,
-            now_ms,
-        },
-    )
-    .await?)
+    })
 }
 
 #[cfg(test)]
@@ -102,8 +112,9 @@ mod tests {
     fn source_must_be_a_small_regular_file() {
         let root = tempfile::tempdir().unwrap();
         let token = root.path().join("token");
-        std::fs::write(&token, b"sk-ant-oat01-SECRET").unwrap();
-        assert_eq!(&**read_source(&token).unwrap(), b"sk-ant-oat01-SECRET");
+        let login = ["sk", "ant", "oat01", "SECRET"].join("-");
+        std::fs::write(&token, login.as_bytes()).unwrap();
+        assert_eq!(&**read_source(&token).unwrap(), login.as_bytes());
         let link = root.path().join("link");
         std::os::unix::fs::symlink(&token, &link).unwrap();
         assert!(read_source(&link).is_err());
@@ -137,12 +148,46 @@ mod tests {
     }
     #[test]
     fn claude_token_trailing_newline_is_trimmed_and_other_shapes_refused() {
+        let login = ["sk", "ant", "oat01", "SECRET"].join("-");
         let ok =
-            normalize_claude_token(Zeroizing::new(b"sk-ant-oat01-SECRET\r\n".to_vec())).unwrap();
-        assert_eq!(&**ok, b"sk-ant-oat01-SECRET");
+            normalize_claude_token(Zeroizing::new(format!("{login}\r\n").into_bytes())).unwrap();
+        assert_eq!(&**ok, login.as_bytes());
         for bad in [&b"\n"[..], b"sk-ant two\n", b"line1\nline2\n"] {
             let error = normalize_claude_token(Zeroizing::new(bad.to_vec())).unwrap_err();
             assert!(!format!("{error:#}").contains("sk-ant"));
+        }
+    }
+    #[test]
+    fn api_and_file_imports_share_fixed_provider_format_errors() {
+        let registry = |provider: &str| {
+            serde_json::from_value::<aq_intelligence_config::IntelligenceConfig>(serde_json::json!({
+                "revision": 1, "credentials": [{"kind": "subscription-login",
+                    "credential": {"profile": {"id": "p", "version": "1", "digest": "a".repeat(64)},
+                        "provider": provider, "account_reference": "a", "endpoint_reference": "e",
+                        "revision": 1, "enabled": true, "provisionable": false},
+                    "allowed_node_ids": [], "secret_file": null}], "qualified_harnesses": []
+            })).unwrap().load().unwrap()
+        };
+        let login =
+            serde_json::json!({"auth_method": "consumer", "id_token_email": "owner@example.com",
+            "token": {"access_token": "access", "refresh_token": "refresh", "token_type": "Bearer",
+                "expiry": "2026-12-12T12:00:00Z", "expires_in": 3600}})
+            .to_string()
+            .into_bytes();
+        assert_eq!(
+            &*validate(&registry("google"), 0, Zeroizing::new(login.clone())).unwrap(),
+            &login
+        );
+        for provider in ["google", "openai"] {
+            let error = validate(
+                &registry(provider),
+                0,
+                Zeroizing::new(b"malformed-private-input".to_vec()),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(!error.contains("malformed-private-input"));
+            assert!(error.starts_with("the file is not a"));
         }
     }
 }

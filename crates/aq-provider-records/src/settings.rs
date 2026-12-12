@@ -19,7 +19,7 @@ const PATTERNS: &[Pattern] = &[
         class: Class::OwnerWrite,
         value_type: "object",
         summary: "Provider record limits",
-        grammar: "max_records and max_machines",
+        grammar: "max_records, max_machines and login_max_bytes",
         replaces: None,
     },
     Pattern {
