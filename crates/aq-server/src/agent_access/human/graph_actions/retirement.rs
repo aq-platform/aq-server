@@ -62,7 +62,10 @@ impl Reads for Runtime {
         Failed::App(refusal.map_or_else(unavailable, |_| invalid()))
     }
     fn newer(&self, newer: Newer) -> Failed {
-        tracing::info!(?newer, "epic retirement restore would discard newer content");
+        tracing::info!(
+            ?newer,
+            "epic retirement restore would discard newer content"
+        );
         Failed::Newer(newer)
     }
 }

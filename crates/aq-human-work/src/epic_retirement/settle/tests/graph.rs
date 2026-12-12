@@ -139,7 +139,9 @@ impl Graph {
         }
         // A duplicate structural link is a no-op.
         if self.live_edges(target).iter().any(|e| {
-            e["edge_type"] == op["edge_type"] && e["source"] == json!(source) && e["target"] == json!(target)
+            e["edge_type"] == op["edge_type"]
+                && e["source"] == json!(source)
+                && e["target"] == json!(target)
         }) {
             return Ok(());
         }
@@ -156,8 +158,10 @@ impl Graph {
         let incident: Vec<_> = self.live_edges(id);
         for edge in &incident {
             self.edges.get_mut(&id_of(&edge["id"]).unwrap()).unwrap()["deleted"] = json!(true);
-            self.edge_history.push(json!({"operation":"delete_node","id":edge["id"],"edge_type":edge["edge_type"],
-                "source":edge["source"],"target":edge["target"]}));
+            self.edge_history.push(
+                json!({"operation":"delete_node","id":edge["id"],"edge_type":edge["edge_type"],
+                "source":edge["source"],"target":edge["target"]}),
+            );
         }
         self.nodes.get_mut(&id).unwrap()["deleted"] = json!(true);
         self.bump(id);

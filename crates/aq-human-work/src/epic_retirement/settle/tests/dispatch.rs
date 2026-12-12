@@ -34,7 +34,10 @@ impl crate::epic_retirement::dispatch::Reads for Served<'_> {
         refusal.unwrap_or("unavailable").into()
     }
     fn newer(&self, newer: Newer) -> String {
-        format!("newer content: revision {} current {}", newer.revision, newer.current)
+        format!(
+            "newer content: revision {} current {}",
+            newer.revision, newer.current
+        )
     }
 }
 
@@ -140,7 +143,13 @@ async fn restore_names_both_revisions_when_it_would_discard_newer_content() {
     let subject = f.graph.get(f.registration);
     let r = Served(&f.graph, f.workspace);
     let restore = f.restore(verified);
-    let refused = plan(r.reads(&pool), f.scope(), &subject, Action::Restore(&restore)).await;
+    let refused = plan(
+        r.reads(&pool),
+        f.scope(),
+        &subject,
+        Action::Restore(&restore),
+    )
+    .await;
     assert_eq!(
         refused.unwrap_err(),
         format!("newer content: revision {verified} current {current}")

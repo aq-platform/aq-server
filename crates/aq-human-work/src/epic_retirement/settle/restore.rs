@@ -37,7 +37,11 @@ impl Restore {
         let deleted = version(tombstone)?;
         let edge = Uuid::new_v5(
             &reg.id,
-            format!("parent-child/{}/{}/restored/{deleted}", reg.epic, reg.closure).as_bytes(),
+            format!(
+                "parent-child/{}/{}/restored/{deleted}",
+                reg.epic, reg.closure
+            )
+            .as_bytes(),
         );
         Ok(vec![
             guard(&reg.node),

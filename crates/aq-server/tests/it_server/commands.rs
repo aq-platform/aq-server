@@ -590,7 +590,8 @@ fn task_parent_set_is_discovered_and_described_for_the_supervisor() {
         .find(|c| c["name"] == "task.parent.set")
         .unwrap()
         .clone();
-    let schema = &actions()["$defs"]["ActionRequest"]["oneOf"]
+    let actions = actions();
+    let schema = &actions["$defs"]["ActionRequest"]["oneOf"]
         .as_array()
         .unwrap()
         .iter()

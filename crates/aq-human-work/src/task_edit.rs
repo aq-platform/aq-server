@@ -257,7 +257,10 @@ impl TaskParentSet {
         if parent["retired"] != false {
             return Some("parent_retired");
         }
-        if matches!(parent["task_state"].as_str(), Some("completed" | "canceled")) {
+        if matches!(
+            parent["task_state"].as_str(),
+            Some("completed" | "canceled")
+        ) {
             return Some("parent_closed");
         }
         let task = task["id"].as_str().and_then(|t| t.parse().ok())?;
@@ -375,7 +378,10 @@ mod parent_tests {
         };
         assert_eq!(refusal(Some(p), Some(&parent), &none), None);
         assert_eq!(refusal(None, None, &none), None);
-        assert_eq!(refusal(Some(t), Some(&subject), &none), Some("parent_is_task"));
+        assert_eq!(
+            refusal(Some(t), Some(&subject), &none),
+            Some("parent_is_task")
+        );
         assert_eq!(refusal(Some(p), None, &none), Some("parent_not_in_project"));
         let elsewhere = task(p, workspace, Uuid::new_v4());
         assert_eq!(

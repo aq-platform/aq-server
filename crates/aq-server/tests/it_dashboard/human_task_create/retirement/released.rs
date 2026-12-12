@@ -42,14 +42,20 @@ impl At<'_> {
         assert_eq!(disposition(&registered), "confirmed", "{registered}");
         let closure = Uuid::new_v5(&ids.registration, b"closure-gate");
         let verified = self.node(closure).await["content_revision"].clone();
-        self.edit(closure, json!({"body":"Supervisor checklist","acceptance_criteria":"Newer criteria"}))
-            .await;
+        self.edit(
+            closure,
+            json!({"body":"Supervisor checklist","acceptance_criteria":"Newer criteria"}),
+        )
+        .await;
         let gate = self.node(closure).await;
         let delete = json!({"project_id":project,"task_id":closure,"expected_version":gate["version"].to_string()});
         let (_, deleted) = owner_command(self.app, "task.delete", delete, OWNER).await;
         assert_eq!(disposition(&deleted), "confirmed", "{deleted}");
         let tombstone = self.node(closure).await;
-        let registration = Registration { at: self, ids: &ids };
+        let registration = Registration {
+            at: self,
+            ids: &ids,
+        };
         let (_, refused) = registration
             .command("epic.retirement.restore", json!({"revision":verified}))
             .await;

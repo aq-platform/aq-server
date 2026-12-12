@@ -322,7 +322,9 @@ fn restore_reuses_the_gate_identity_parent_and_verification() {
     // History shows the edge added again after the deletion removed it.
     assert_eq!(
         f.graph.edge_history[deleted_at..],
-        [json!({"operation":"add_edge","id":parent,"edge_type":"parent-child","source":f.epic,"target":f.closure})]
+        [
+            json!({"operation":"add_edge","id":parent,"edge_type":"parent-child","source":f.epic,"target":f.closure})
+        ]
     );
     // The registration and its protected state are unchanged.
     assert_eq!(f.state(), before);
@@ -362,8 +364,10 @@ fn restore_refuses_to_discard_gate_content_newer_than_the_revision() {
     // A supervisor rewrites the gate, then it is deleted again.
     let gate = f.graph.get(f.closure);
     f.graph
-        .apply(&[json!({"op":"update_node","id":f.closure,"expected_version":gate["version"],
-            "patch":{"body":"Newer checklist","acceptance_criteria":"Newer criteria"}})])
+        .apply(&[
+            json!({"op":"update_node","id":f.closure,"expected_version":gate["version"],
+            "patch":{"body":"Newer checklist","acceptance_criteria":"Newer criteria"}}),
+        ])
         .unwrap();
     let gate = f.graph.get(f.closure);
     f.graph

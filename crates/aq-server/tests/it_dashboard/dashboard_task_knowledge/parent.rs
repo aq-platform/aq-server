@@ -55,8 +55,7 @@ async fn owner_sets_replaces_and_clears_a_task_parent_idempotently() {
     let x = setup().await;
     let task = x.project_task(1, vec![]);
     let (first, second) = (x.project_task(1, vec![]), x.project_task(1, vec![]));
-    let mut expected = 1;
-    for parent in [Some(first), Some(second), None] {
+    for (expected, parent) in (1u64..).zip([Some(first), Some(second), None]) {
         let version = expected.to_string();
         let request = x.parent_set((task, &version), parent);
         x.moved(task, expected + 1);
@@ -79,7 +78,6 @@ async fn owner_sets_replaces_and_clears_a_task_parent_idempotently() {
         let (_, replay) = x.act(&request).await;
         assert_eq!(replay["data"], body["data"]);
         assert_eq!(x.posts().len(), posts + 1);
-        expected += 1;
     }
     // A stale expected version is a conflict naming the current one.
     let request = x.parent_set((task, "1"), Some(first));
@@ -111,7 +109,10 @@ async fn parent_set_refuses_cycles_self_other_projects_and_closed_parents() {
         x.ancestry(
             grandchild,
             node,
-            vec![parent_child(w, child, grandchild), parent_child(w, task, child)],
+            vec![
+                parent_child(w, child, grandchild),
+                parent_child(w, task, child),
+            ],
         );
     }
     let variant = |change: &dyn Fn(&mut Value)| {
@@ -160,8 +161,7 @@ async fn supervisor_sets_a_task_parent_through_its_action_route() {
     let (task, epic) = (x.project_task(7, vec![]), x.project_task(3, vec![]));
     let request = x.parent_set((task, "7"), Some(epic));
     x.moved(task, 8);
-    let (status, body) =
-        supervisors::machine(&x, &token, "/api/v1/actions", Some(&request)).await;
+    let (status, body) = supervisors::machine(&x, &token, "/api/v1/actions", Some(&request)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["data"]["disposition"], "confirmed", "{body}");
     assert_eq!(
