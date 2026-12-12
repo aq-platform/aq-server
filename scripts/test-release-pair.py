@@ -177,7 +177,7 @@ class ReleaseTests(unittest.TestCase):
         for case, have_artifact, receipt_fields, error in (
             ("missing", False, {}, "missing or ambiguous release receipt"),
             ("wrong SHA", True, {"commit": "7" * 40}, "receipt identity or feature set"),
-            ("wrong features", True, {"features": "supervisor_full_access"}, "receipt identity or feature set"),
+            ("wrong features", True, {"features": "supervisor_full_access"}, "receipt feature set mismatch"),
         ):
             with self.subTest(case=case):
                 world = World()
@@ -190,6 +190,24 @@ class ReleaseTests(unittest.TestCase):
                 self.assertEqual(stdout.getvalue(), "")
                 self.assertIn(error, stderr.getvalue())
                 self.assertEqual(world.docker_calls, [])
+
+    def test_pre_cutover_host_refuses_feature_on_release_with_actionable_stderr(self):
+        for command in ("pull", "check-image"):
+            with self.subTest(command=command):
+                world = World()
+                args = (["pull", COMMIT, PRE_CUTOVER_FEATURES] if command == "pull" else
+                        ["check-image", "server", SERVER, COMMIT, PRE_CUTOVER_FEATURES])
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with patch.object(release, "command", world.command), redirect_stdout(stdout), redirect_stderr(stderr):
+                    self.assertEqual(release.main(args), 1)
+                self.assertEqual(stdout.getvalue(), "")
+                self.assertIn("feature set mismatch", stderr.getvalue())
+                self.assertIn(f"expected {PRE_CUTOVER_FEATURES!r}, got {FEATURES!r}", stderr.getvalue())
+                if command == "pull":
+                    self.assertEqual(world.docker_calls, [])
+                else:
+                    self.assertEqual([call[:3] for call in world.docker_calls],
+                                     [("docker", "pull", "--quiet"), ("docker", "image", "inspect")])
 
     def test_both_images_must_match_the_receipt_and_expected_labels(self):
         for image in (SERVER_ID, BASE_ID):
