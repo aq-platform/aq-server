@@ -27,9 +27,22 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use uuid::Uuid;
 
+mod cutover;
+pub(crate) use cutover::LegacySections;
+pub use cutover::initialize;
+
 /// The live view, shared by every clone of the configuration.
 #[derive(Clone, Default)]
-pub struct Live(Arc<RwLock<Option<Arc<Snapshot>>>>);
+pub struct Live {
+    snapshot: Arc<RwLock<Option<Arc<Snapshot>>>>,
+    // Ephemeral authenticated control reports: installed digests are never persisted.
+    bundles: Arc<RwLock<std::collections::HashMap<Uuid, BundleReport>>>,
+}
+#[derive(Clone)]
+pub struct BundleReport {
+    pub machine: String,
+    pub harnesses: Vec<aq_protocol::HarnessBundleStatus>,
+}
 impl std::fmt::Debug for Live {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let records = self.get().map_or(0, |s| s.records.len());
@@ -37,11 +50,77 @@ impl std::fmt::Debug for Live {
     }
 }
 impl Live {
+    pub fn report_bundles(
+        &self,
+        node: Uuid,
+        machine: String,
+        harnesses: Vec<aq_protocol::HarnessBundleStatus>,
+    ) {
+        if let Ok(mut reports) = self.bundles.write() {
+            reports.insert(node, BundleReport { machine, harnesses });
+        }
+    }
+    pub fn forget_bundles(&self, node: Uuid) {
+        if let Ok(mut reports) = self.bundles.write() {
+            reports.remove(&node);
+        }
+    }
+    pub fn bundle_report(&self, node: Uuid) -> Option<BundleReport> {
+        self.bundles.read().ok()?.get(&node).cloned()
+    }
+    pub fn node_harnesses(&self, node: Uuid) -> Option<Vec<aq_selection::AdvertisedHarness>> {
+        let report = self.bundle_report(node)?;
+        Some(
+            report
+                .harnesses
+                .iter()
+                .filter(|status| {
+                    aq_harness_catalog::catalog().harnesses.iter().any(|h| {
+                        let desired = aq_protocol::DesiredHarness {
+                            name: h.name.clone(),
+                            version: h.cli_version.clone(),
+                            bundle_digest: h.bundle.archive_sha256.clone(),
+                        };
+                        aq_machine_control::harness_bundles::installed_as_desired(&desired, status)
+                    })
+                })
+                .map(|status| aq_selection::AdvertisedHarness {
+                    harness: status.name.clone(),
+                    version: status.version.clone(),
+                })
+                .collect(),
+        )
+    }
+    pub fn bundle_refusal(
+        &self,
+        node: Uuid,
+        harnesses: &[String],
+    ) -> Option<aq_role_settings::refusals::OfferRefusal> {
+        let report = self.bundle_report(node)?;
+        let installed = self.node_harnesses(node)?;
+        if harnesses.is_empty() || installed.iter().any(|h| harnesses.contains(&h.harness)) {
+            return None;
+        }
+        let cli = harnesses.first()?.clone();
+        let reason = report
+            .harnesses
+            .iter()
+            .find(|s| s.name == cli)
+            .and_then(|s| s.waiting.as_ref())
+            .map_or("verified bundle not installed".into(), |w| w.to_string());
+        Some(
+            aq_role_settings::refusals::OfferRefusal::NodeHarnessBundleUnavailable {
+                machine: report.machine,
+                cli,
+                reason,
+            },
+        )
+    }
     pub fn get(&self) -> Option<Arc<Snapshot>> {
-        self.0.read().ok().and_then(|s| s.clone())
+        self.snapshot.read().ok().and_then(|s| s.clone())
     }
     fn set(&self, snapshot: Arc<Snapshot>) {
-        if let Ok(mut current) = self.0.write() {
+        if let Ok(mut current) = self.snapshot.write() {
             *current = Some(snapshot);
         }
     }
@@ -169,6 +248,14 @@ pub async fn mask(
     }
     let switches = store::switches(conn).await.map_err(db)?;
     for credential in credentials {
+        if let Some((_, _, enabled)) = switches.iter().find(|(_, profile, _)| {
+            profile
+                .as_ref()
+                .is_some_and(|profile| profile.0 == credential.profile)
+        }) {
+            credential.enabled &= enabled;
+            continue;
+        }
         let Some(id) = Record::id_of_profile(credential.profile.id.as_str()) else {
             continue;
         };
@@ -306,7 +393,7 @@ async fn add(
                     limits.max_records
                 )));
             }
-            store::insert(&mut tx, Uuid::new_v4(), &spec, time)
+            store::insert(&mut tx, Uuid::new_v4(), &spec, None, time)
                 .await
                 .map_err(db)?
         }

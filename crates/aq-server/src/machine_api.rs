@@ -121,7 +121,7 @@ async fn control(
     if !schemas.contains(&req.schema_version) {
         return Err(AppError::BadRequest("schema_version".into()));
     }
-    // Spec 0022: the bundle report is checked, never stored.
+    // Spec 0022: validate before publishing the ephemeral node bundle report.
     if !req.harnesses.is_empty() && req.schema_version < aq_protocol::NODE_HARNESSES_SCHEMA_VERSION
     {
         return Err(AppError::BadRequest(
@@ -161,11 +161,32 @@ async fn control(
     } else {
         (None, None)
     };
+    // The service's primary link reports the host's bundles for every sibling
+    // slot node. Placement and the fence run under each slot's node identity.
+    #[cfg(feature = "provider_records")]
+    let bundle_nodes: Vec<uuid::Uuid> =
+        sqlx::query_scalar("SELECT id FROM nodes WHERE machine_key=$1 AND revoked_at IS NULL")
+            .bind(&key)
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(crate::error::db)?;
     drop(conn);
     state
         .store
         .record_heartbeat(node.id, &node.worker_version, node.protocol_version, now)
         .await?;
+    #[cfg(feature = "provider_records")]
+    for bundle_node in bundle_nodes {
+        if req.schema_version == aq_protocol::NODE_HARNESSES_SCHEMA_VERSION {
+            state.config.provider_records.report_bundles(
+                bundle_node,
+                key.clone(),
+                req.harnesses.clone(),
+            );
+        } else {
+            state.config.provider_records.forget_bundles(bundle_node);
+        }
+    }
     Ok(Json(ControlResponse {
         schema_version: req.schema_version,
         machine_key: key,

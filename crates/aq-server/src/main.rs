@@ -82,6 +82,12 @@ enum Command {
         #[arg(long)]
         source: PathBuf,
     },
+    /// Import the old provider config before deploying the cutover release.
+    #[cfg(feature = "provider_records")]
+    ImportProviderConfig {
+        #[arg(long, env = "AQ_VAULT_DIR")]
+        vault: PathBuf,
+    },
     /// Print this binary's canonical release manifest (the bytes that get signed).
     Manifest(Manifest),
 }
@@ -144,6 +150,8 @@ async fn main() {
             revision,
             source,
         } => import_login(vault, &credential, revision, &source).await,
+        #[cfg(feature = "provider_records")]
+        Command::ImportProviderConfig { vault } => import_provider_config(vault).await,
         Command::Manifest(manifest) => manifest.write(),
     };
     if let Err(e) = result {
@@ -235,7 +243,17 @@ async fn import_login(
     source: &std::path::Path,
 ) -> anyhow::Result<()> {
     let (config, store) = connect(&vault).await?;
-    let Some(loaded) = config.intelligence.clone() else {
+    #[cfg(feature = "provider_records")]
+    let loaded = {
+        let config = aq_server::provider_records::initialize(config, &store).await?;
+        config
+            .provider_records
+            .get()
+            .and_then(|snapshot| snapshot.registry.clone())
+    };
+    #[cfg(not(feature = "provider_records"))]
+    let loaded = config.intelligence;
+    let Some(loaded) = loaded else {
         bail!("[intelligence] is not configured");
     };
     use aq_server::intelligence::login_import::{self, LoginFile};
@@ -250,8 +268,21 @@ async fn import_login(
     Ok(())
 }
 
+#[cfg(feature = "provider_records")]
+async fn import_provider_config(vault: PathBuf) -> anyhow::Result<()> {
+    let (config, store) = connect(&vault).await?;
+    aq_server::provider_records::initialize(config, &store).await?;
+    println!("Provider config cutover complete.");
+    Ok(())
+}
+
+#[cfg(not(feature = "provider_records"))]
+use aq_server::config::load as load_config;
+#[cfg(feature = "provider_records")]
+use aq_server::config::load_for_start as load_config;
+
 async fn connect(vault: &std::path::Path) -> anyhow::Result<(aq_server::config::Config, Store)> {
-    let config = aq_server::config::load(vault)?;
+    let config = load_config(vault)?;
     aq_machine_control::limits::configure(config.workers.limits);
     // Checked before touching the database so a misconfigured production
     // deployment fails fast.
@@ -294,7 +325,7 @@ impl Manifest {
 /// Admin port from the vault, or 8080 when it cannot be read.
 fn admin_port(vault: Option<PathBuf>) -> u16 {
     vault
-        .and_then(|v| aq_server::config::load(&v).ok())
+        .and_then(|v| load_config(&v).ok())
         .map(|c| c.server.admin_bind.port())
         .unwrap_or(8080)
 }
