@@ -512,8 +512,10 @@ Remaining owner/host steps, in order (no redeploy for diagnosis):
    wrapper log for the operation ID above. Identify the installed host-control
    binary revision, its configured `build` argv and the adapter's expected
    feature string. Preserve the installed scripts, with secrets omitted from
-   evidence. The sandbox's `aq operation show` returned 404, and neither `gh`
-   nor Docker was installed, so the original host failure remains unverified.
+   evidence. The predecessor reported that its sandbox's `aq operation show`
+   returned 404 and neither `gh` nor Docker was installed. This local fixture
+   reproduction does not verify the original host failure; collecting those
+   host artifacts is not a prerequisite for completing the local diagnosis.
 2. Using the host service's existing read identities, download the receipt
    from run `49005512275` using the
    [production qualification procedure](supervisor-base.md#production-qualification).
