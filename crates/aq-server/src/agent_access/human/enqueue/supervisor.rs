@@ -1,7 +1,7 @@
 //! F1b credentials authorize only creation, with a session-private journal.
 use super::super::graph_actions::{
-    DependencyAdd, DependencyRemove, GraphAction, TaskEdit, TaskReprioritize, TaskRoleSet,
-    TaskRouteClear, TaskRouteSet,
+    DependencyAdd, DependencyRemove, GraphAction, TaskEdit, TaskParentSet, TaskReprioritize,
+    TaskRoleSet, TaskRouteClear, TaskRouteSet,
 };
 use super::*;
 use crate::agent_access::supervisor_conversation::reply::{
@@ -150,6 +150,7 @@ fn registry(state: &AppState, p: SupervisorPrincipal) -> ApiResult<Registry> {
     r.register(adapter!(TaskRouteClear))?;
     r.register(adapter!(DependencyAdd))?;
     r.register(adapter!(DependencyRemove))?;
+    r.register(adapter!(TaskParentSet))?;
     Ok(r)
 }
 pub(crate) fn routes() -> Router<AppState> {

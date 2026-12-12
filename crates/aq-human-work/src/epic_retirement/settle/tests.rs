@@ -296,6 +296,13 @@ fn restore_reuses_the_gate_identity_parent_and_verification() {
     assert_eq!(operations[2]["op"], "restore_node");
     assert_eq!(operations[2]["id"], json!(f.closure));
     assert_eq!(operations[2]["include_lifecycle"], true);
+    // The epic's edge comes back in the same batch: restoring the tombstone
+    // does not reactivate it.
+    assert_eq!(operations[3]["op"], "add_edge");
+    assert_eq!(operations[3]["edge_type"], "parent-child");
+    assert_eq!(operations[3]["source"], json!(f.epic));
+    assert_eq!(operations[3]["target"], json!(f.closure));
+    let deleted_at = f.graph.edge_history.len();
     f.graph.apply(&operations).unwrap();
     let gate = f.graph.get(f.closure);
     assert_eq!(gate["deleted"], false);
@@ -306,20 +313,88 @@ fn restore_reuses_the_gate_identity_parent_and_verification() {
         gate["metadata"][META],
         json!({"registration":f.registration,"role":"closure_gate"})
     );
-    let parent = Uuid::new_v5(
-        &f.registration,
-        format!("parent-child/{}/{}", f.epic, f.closure).as_bytes(),
-    );
-    assert!(
-        f.graph
-            .live_edges(f.closure)
-            .iter()
-            .any(|e| e["id"] == json!(parent) && e["source"] == json!(f.epic))
+    let parent = operations[3]["id"].clone();
+    let edges = f.graph.live_edges(f.closure);
+    assert_eq!(edges.len(), 1, "{edges:?}");
+    assert_eq!(edges[0]["id"], parent);
+    assert_eq!(edges[0]["edge_type"], "parent-child");
+    assert_eq!(edges[0]["source"], json!(f.epic));
+    // History shows the edge added again after the deletion removed it.
+    assert_eq!(
+        f.graph.edge_history[deleted_at..],
+        [json!({"operation":"add_edge","id":parent,"edge_type":"parent-child","source":f.epic,"target":f.closure})]
     );
     // The registration and its protected state are unchanged.
     assert_eq!(f.state(), before);
     // A repeated restore finds a live gate: nothing to undelete.
     assert!(f.plan_restore(f.guarded).is_err());
+    // The restored gate serves the settlement as the registered one did.
+    f.decide(1, Choice::Approve).unwrap();
+}
+
+#[test]
+fn a_gate_deleted_twice_restores_from_its_latest_verified_revision() {
+    let mut f = fixture();
+    f.graph.apply(&f.plan_restore(f.guarded).unwrap()).unwrap();
+    let gate = f.graph.get(f.closure);
+    let verified = gate["content_revision"].as_i64().unwrap();
+    f.graph
+        .apply(&[json!({"op":"delete_node","id":f.closure,"expected_version":gate["version"]})])
+        .unwrap();
+    let operations = f.plan_restore(verified).unwrap();
+    // A fresh identity: the first restore's edge is a deleted edge now.
+    assert_ne!(
+        operations[3]["id"],
+        f.graph.revision(f.closure, verified)["links"][0]["id"]
+    );
+    f.graph.apply(&operations).unwrap();
+    let edges = f.graph.live_edges(f.closure);
+    assert_eq!(edges.len(), 1);
+    assert_eq!(edges[0]["source"], json!(f.epic));
+    assert_eq!(f.graph.get(f.closure)["verification"], "verified");
+}
+
+#[test]
+fn restore_refuses_to_discard_gate_content_newer_than_the_revision() {
+    let mut f = fixture();
+    f.graph.apply(&f.plan_restore(f.guarded).unwrap()).unwrap();
+    let verified = f.graph.get(f.closure)["content_revision"].as_i64().unwrap();
+    // A supervisor rewrites the gate, then it is deleted again.
+    let gate = f.graph.get(f.closure);
+    f.graph
+        .apply(&[json!({"op":"update_node","id":f.closure,"expected_version":gate["version"],
+            "patch":{"body":"Newer checklist","acceptance_criteria":"Newer criteria"}})])
+        .unwrap();
+    let gate = f.graph.get(f.closure);
+    f.graph
+        .apply(&[json!({"op":"delete_node","id":f.closure,"expected_version":gate["version"]})])
+        .unwrap();
+    let tombstone = f.graph.get(f.closure);
+    assert_eq!(f.plan_restore(verified), Err(NEWER_CONTENT));
+    let reg = f.load().unwrap();
+    let snapshot = f.graph.revision(f.closure, verified);
+    let gate = GateRevision {
+        tombstone: &tombstone,
+        snapshot: &snapshot,
+    };
+    assert_eq!(
+        f.restore(verified).newer(gate),
+        Some(Newer {
+            revision: verified,
+            current: tombstone["content_revision"].as_i64().unwrap(),
+        })
+    );
+    // Nothing was written: the newer content stays in the tombstone.
+    assert!(reg.closure == f.closure && f.graph.get(f.closure)["body"] == "Newer checklist");
+    // An unchanged gate has nothing newer to lose.
+    let f = fixture();
+    let tombstone = f.graph.get(f.closure);
+    let snapshot = f.graph.revision(f.closure, f.guarded);
+    let gate = GateRevision {
+        tombstone: &tombstone,
+        snapshot: &snapshot,
+    };
+    assert_eq!(f.restore(f.guarded).newer(gate), None);
 }
 
 #[test]

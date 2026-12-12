@@ -1,10 +1,10 @@
 use super::*;
 
-async fn supervisor_token(x: &Fixture) -> String {
+pub(super) async fn supervisor_token(x: &Fixture) -> String {
     crate::common::supervisor::supervisor_token(&x.f.state, &x.f.db.pool().await, None).await
 }
 
-async fn machine(
+pub(super) async fn machine(
     x: &Fixture,
     token: &str,
     path: &str,

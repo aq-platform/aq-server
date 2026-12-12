@@ -202,8 +202,7 @@ impl<P: GraphPayload> Dispatch<'_, P> {
                 &subject.node,
                 action,
             )
-            .await
-            .map(Ok);
+            .await;
         }
         if P::ACTIVATE_SUBTREE {
             return subtree::plan(rt, subject.workspace, subject.id, subject.version).await;
@@ -219,6 +218,12 @@ impl<P: GraphPayload> Dispatch<'_, P> {
         };
         if let Some(reason) = payload.refusal(&current) {
             return Ok(Err(Outcome::refused(reason)));
+        }
+        if let Some(parent) = payload.parent_set() {
+            let at = (subject.workspace, &subject.node);
+            if let Some(reason) = parent::refusal(self.state, rt, at, parent).await? {
+                return Ok(Err(Outcome::refused(reason)));
+            }
         }
         payload.operations(&current).map(Ok).map_err(|_| invalid())
     }

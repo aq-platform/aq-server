@@ -4,6 +4,8 @@ pub(super) struct Graph {
     pub(super) nodes: BTreeMap<Uuid, Value>,
     edges: BTreeMap<Uuid, Value>,
     pub(super) revisions: BTreeMap<(Uuid, i64), Value>,
+    /// Edge history entries, `{operation, id, edge_type, source, target}`.
+    pub(super) edge_history: Vec<Value>,
 }
 
 impl Graph {
@@ -135,7 +137,15 @@ impl Graph {
         if self.nodes[&source]["deleted"] == true || self.nodes[&target]["deleted"] == true {
             return Err("deleted endpoint".into());
         }
-        self.edges.insert(id, json!({"id":id,"edge_type":op["edge_type"],"source":source,"target":target,"deleted":false}));
+        // A duplicate structural link is a no-op.
+        if self.live_edges(target).iter().any(|e| {
+            e["edge_type"] == op["edge_type"] && e["source"] == json!(source) && e["target"] == json!(target)
+        }) {
+            return Ok(());
+        }
+        let edge = json!({"id":id,"edge_type":op["edge_type"],"source":source,"target":target,"deleted":false});
+        self.edge_history.push(json!({"operation":"add_edge","id":id,"edge_type":op["edge_type"],"source":source,"target":target}));
+        self.edges.insert(id, edge);
         self.bump(source);
         self.bump(target);
 
@@ -146,6 +156,8 @@ impl Graph {
         let incident: Vec<_> = self.live_edges(id);
         for edge in &incident {
             self.edges.get_mut(&id_of(&edge["id"]).unwrap()).unwrap()["deleted"] = json!(true);
+            self.edge_history.push(json!({"operation":"delete_node","id":edge["id"],"edge_type":edge["edge_type"],
+                "source":edge["source"],"target":edge["target"]}));
         }
         self.nodes.get_mut(&id).unwrap()["deleted"] = json!(true);
         self.bump(id);
@@ -186,9 +198,14 @@ impl Graph {
 
         Ok(())
     }
+    /// As production Graph did for a827402b: restoring a tombstone brings
+    /// back the links it is the source of, not an incoming parent-child edge.
     fn restore_links(&mut self, id: Uuid, links: &Value) -> Result<Vec<Uuid>, String> {
         let mut others = vec![];
-        for link in links.as_array().unwrap() {
+        for link in (links.as_array().unwrap())
+            .iter()
+            .filter(|l| l["source"] == json!(id))
+        {
             let other = [
                 id_of(&link["source"]).unwrap(),
                 id_of(&link["target"]).unwrap(),

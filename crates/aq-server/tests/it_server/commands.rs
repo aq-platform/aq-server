@@ -562,3 +562,50 @@ fn milestone_commands_are_published_with_their_scoped_routes() {
         );
     }
 }
+
+/// `task.parent.set` is discovered by the supervisor (`aq_discover`) and
+/// described with its params schema (`aq_describe` reads the published
+/// entry), on the supervisor's own action route, with task.create.subtask.
+#[test]
+fn task_parent_set_is_discovered_and_described_for_the_supervisor() {
+    use aq_command_registry::Principal;
+    let registry = aq_server::commands::registry();
+    let command = registry.get("task.parent.set").unwrap();
+    assert_eq!(command.grant, Some("task.create.subtask"));
+    assert_eq!(command.supervisor.unwrap().path, "/api/v1/actions");
+    assert!(command.agent.is_none());
+    let discovered = registry.discovery(Some(Principal::Supervisor), None, false);
+    assert!(
+        discovered["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["name"] == "task.parent.set")
+    );
+    let document = aq_server::commands::document();
+    let entry = document["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "task.parent.set")
+        .unwrap()
+        .clone();
+    let schema = &actions()["$defs"]["ActionRequest"]["oneOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| k["properties"]["kind"]["const"] == "task.parent.set")
+        .unwrap()["properties"]["payload"];
+    for field in ["parent_id", "expected_version", "project_id"] {
+        assert!(schema["properties"].get(field).is_some(), "{field}");
+    }
+    assert_eq!(entry["principals"]["supervisor"]["subject"]["type"], "task");
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../protocol/commands/v1/commands.json");
+    let published: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert!(
+        published["commands"].as_array().unwrap().contains(&entry),
+        "task.parent.set is missing from commands.json or has drifted"
+    );
+}
