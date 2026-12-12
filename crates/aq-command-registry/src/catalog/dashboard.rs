@@ -226,7 +226,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "attempt.activity",
         "dashboard.read",
         P,
-        "Fresh activity evidence for this project's own task attempts before you nudge or stop one: last provider progress and observation with their ages, terminal output and peer contact times (never progress), declared waits, nudges, stop and replacement start. The worker slot and boot ID identify the original assignment for diagnosis. Without a filter, the attempts holding a task; with task_id, that task's attempts",
+        "Fresh activity evidence for this project's own task attempts before you nudge or stop one: last provider progress and observation with their ages, terminal output and peer contact times (never progress; a live peer without telemetry is running_unobserved, not a stall), an ingest refusal of the newest observation source, declared waits, nudges, stop and replacement start. The worker slot and boot ID identify the original assignment for diagnosis. Without a filter, the attempts holding a task; with task_id, that task's attempts",
     )
     .with_owner(Some(Route::get(
         "/api/projects/{project}/attempt-activity",

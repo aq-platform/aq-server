@@ -6,8 +6,9 @@
 //! a manual session and a task none of this project's launches ran are never
 //! read. Activity comes from the observation ledger with the stall ladder's
 //! own windows. Terminal peer contact and output time are reported apart:
-//! peer contact proves a connected worker, never provider progress, and
-//! neither changes the `assessment`. No terminal bytes, message bodies,
+//! peer contact proves a connected worker, never provider progress. Output
+//! never changes the `assessment`; live peer contact only turns missing
+//! telemetry into `running_unobserved`. No terminal bytes, message bodies,
 //! question text or credentials are read.
 use super::*;
 use crate::{
@@ -46,7 +47,8 @@ const ATTEMPTS: &str = "SELECT e.attempt_id,e.task_id,e.session_id,e.node_id,e.h
  (extract(epoch FROM n.last_seen_at)*1000)::bigint AS worker_seen_ms,n.machine_key,slots.slot,\
  l.launch_binding#>>'{session,boot_id}' AS launch_boot_id,\
  se.rung,ns.count AS nudges,ns.last_ms AS nudged_ms,ns.inbox_only AS nudge_inbox_only,\
- r.attempt_id AS replacement_id,r.started_ms AS replacement_started_ms,r.holds_task AS replacement_holds \
+ r.attempt_id AS replacement_id,r.started_ms AS replacement_started_ms,r.holds_task AS replacement_holds,\
+ rf.reason AS refusal_reason,rf.refused_at_ms AS refused_ms \
  FROM execution_attempts e \
  JOIN profiled_launches l ON l.attempt_id=e.attempt_id \
  JOIN admission_source_observations o ON o.observation_id=l.source_observation_id \
@@ -75,6 +77,10 @@ const ATTEMPTS: &str = "SELECT e.attempt_id,e.task_id,e.session_id,e.node_id,e.h
  AND (x.holds_task OR (convert_from(xr.receipt_bytes,'UTF8')::jsonb->>'recorded_at_ms')::bigint>\
  COALESCE((convert_from(sr.receipt_bytes,'UTF8')::jsonb->>'recorded_at_ms')::bigint,0)) \
  ORDER BY x.holds_task DESC,started_ms DESC NULLS LAST LIMIT 1) r ON TRUE \
+ LEFT JOIN LATERAL (SELECT x.reason,x.refused_at_ms FROM observation_source_refusals x \
+ JOIN observation_sources xs USING(node_id,source_id,generation) WHERE xs.attempt_id=e.attempt_id \
+ AND xs.generation=(SELECT max(g.generation) FROM observation_sources g WHERE g.attempt_id=e.attempt_id) \
+ ORDER BY x.refused_at_ms DESC,x.sequence DESC LIMIT 1) rf ON TRUE \
  WHERE COALESCE(l.execution_spec#>>'{lifecycle,project_id}',o.project_id::text)=$1 \
  AND ($2::uuid IS NULL OR e.attempt_id=$2) AND ($3::uuid IS NULL OR e.task_id=$3) \
  AND (e.holds_task OR $2::uuid IS NOT NULL OR $3::uuid IS NOT NULL) \
@@ -166,13 +172,16 @@ pub(super) async fn read(
     })))
 }
 
-/// What the evidence supports, from provider observations and declared waits
-/// only. Peer contact and terminal output never make a session `working`.
+/// What the evidence supports, from provider observations and declared waits.
+/// Peer contact and terminal output never make a session `working`. A live
+/// terminal peer only tells missing telemetry apart: `running_unobserved` is a
+/// connected worker still relaying the attempt whose provider telemetry is
+/// absent, which is a monitoring gap, not a stall; `telemetry_missing` has no
+/// recent peer contact either.
 fn assessment(
     facts: &window::Facts,
     state: window::State,
-    stopped: bool,
-    waiting: bool,
+    (stopped, waiting, peer_live): (bool, bool, bool),
     (policy, now): (&ExecutionPolicy, u64),
 ) -> (&'static str, &'static str) {
     let telemetry = match (state, facts.last_observation_ms) {
@@ -191,6 +200,8 @@ fn assessment(
         "telemetry_degraded"
     } else if state == window::State::Quiet {
         "quiet"
+    } else if peer_live {
+        "running_unobserved"
     } else {
         "telemetry_missing"
     };
@@ -211,8 +222,17 @@ fn item(
         .iter()
         .any(|w| w["due_at_ms"].as_u64().is_some_and(|due| due > now));
     let stopped = ms("stopped_ms").is_some();
+    // Within the grace window the ladder gives observations: the worker is
+    // still relaying this attempt's terminal.
+    let peer_live = ms("peer_ms").is_some_and(|at| now.saturating_sub(at) <= policy.grace_ms);
     let (state, reason) = window::state_with_ingress(facts, policy, now, recently_refused);
-    let (assessment, telemetry) = assessment(facts, state, stopped, open_wait, (policy, now));
+    let flags = (stopped, open_wait, peer_live);
+    let (assessment, telemetry) = assessment(facts, state, flags, (policy, now));
+    // The newest source generation's durable refusal (parser, provenance,
+    // binding): its records were dropped at ingest, so no event will arrive.
+    let refusal = row
+        .get::<Option<String>, _>("refusal_reason")
+        .map(|reason| json!({"reason": reason, "refused_at_ms": ms("refused_ms")}));
     let output = ms("output_ms");
     let replacement = row.get::<Option<Uuid>, _>("replacement_id").map(|id| {
         json!({"attempt_id":id,"holds_task":row.get::<Option<bool>,_>("replacement_holds"),
@@ -240,6 +260,7 @@ fn item(
             "reason": reason,
             "telemetry": telemetry,
             "observation_source": facts.enrolled,
+            "observation_refusal": refusal,
             "last_progress_at_ms": facts.last_progress_ms,
             "progress_age_ms": age(facts.last_progress_ms),
             "last_observation_at_ms": facts.last_observation_ms,
@@ -249,6 +270,7 @@ fn item(
             "output_recent": output.is_some_and(|at| now.saturating_sub(at) <= policy.evidence_window_ms),
             "peer_seen_at_ms": ms("peer_ms"),
             "peer_age_ms": age(ms("peer_ms")),
+            "peer_live": peer_live,
         },
         "declared_waits": waits,
         "recovery": {
