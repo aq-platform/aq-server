@@ -895,7 +895,7 @@ async fn control_sends_node_count_only_to_schema_two_and_counts_are_per_node() {
 
 /// Spec 0022 (aq-protocol 0.1.7): a schema-3 control request may report the node's harness
 /// bundles with or without `bundle_digest`. The report is checked, not stored, and the reply
-/// carries the schema-2 fields and no desired set.
+/// carries the schema-2 fields and, with provider records, the desired set.
 #[tokio::test]
 async fn control_accepts_a_schema_three_bundle_report_and_refuses_a_malformed_one() {
     let h = harness().await;
@@ -930,7 +930,11 @@ async fn control_accepts_a_schema_three_bundle_report_and_refuses_a_malformed_on
         assert_eq!(body["schema_version"], 3);
         assert_eq!(body["slots"], two["slots"], "{body}");
         assert_eq!(body["limits"], two["limits"], "{body}");
-        assert!(body.get("harnesses").is_none(), "{body}");
+        if cfg!(feature = "provider_records") {
+            assert_eq!(body["harnesses"]["harnesses"], json!([]), "{body}");
+        } else {
+            assert!(body.get("harnesses").is_none(), "{body}");
+        }
     }
     let upper = digest.to_uppercase();
     for refused in [
@@ -941,5 +945,102 @@ async fn control_accepts_a_schema_three_bundle_report_and_refuses_a_malformed_on
     ] {
         let (status, body) = control(refused.clone()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{refused} -> {body}");
+    }
+}
+
+/// A persisted scope change must be visible to the same router on its very
+/// next reply, without an admission request refreshing the registry first.
+#[cfg(feature = "provider_records")]
+#[tokio::test]
+async fn control_desired_harnesses_follow_machine_scope_without_restart() {
+    use aq_provider_records::{Machines, Spec, store};
+    let h = harness().await;
+    let a = enroll(&h).await;
+    let b = enroll(&h).await;
+    for (node, key) in [(&a, "scope-a"), (&b, "scope-b")] {
+        let (status, body) = post_slots(&h, Some(&node.credential), slots_body(key, 1)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let pool = h._db.pool().await;
+    let mut conn = pool.acquire().await.unwrap();
+    let mut spec = Spec {
+        provider: "google".into(),
+        credential_kind: "antigravity_oauth_token".into(),
+        account_reference: "owner".into(),
+        endpoint_reference: "cloud".into(),
+        machines: Machines::Only(vec![a.node_id]),
+        source_file: None,
+        local_endpoints: vec![],
+    };
+    let record = store::insert(&mut conn, uuid::Uuid::new_v4(), &spec, None, 1)
+        .await
+        .unwrap();
+    let control = |credential| {
+        send(
+            &h.worker,
+            "POST",
+            "/v1/worker/control",
+            Some(credential),
+            Some(json!({"schema_version":3})),
+        )
+    };
+    let harness = aq_harness_catalog::catalog()
+        .harness("antigravity")
+        .unwrap();
+    let expected = json!([{"name":harness.name, "version":harness.cli_version,
+        "bundle_digest":harness.bundle.archive_sha256}]);
+    for (credential, want) in [
+        (&a.credential, expected.clone()),
+        (&b.credential, json!([])),
+    ] {
+        let (status, body) = control(credential).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["harnesses"]["harnesses"], want);
+        serde_json::from_value::<aq_protocol::ControlResponse>(body)
+            .unwrap()
+            .harnesses
+            .unwrap()
+            .validate()
+            .unwrap();
+    }
+    spec.machines = Machines::Only(vec![b.node_id]);
+    sqlx::query("UPDATE provider_records SET spec=$1 WHERE record_id=$2")
+        .bind(json!(spec))
+        .bind(record.id)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    // Settings values are read again too; no schema migration is needed.
+    sqlx::query("UPDATE role_settings SET node_limits=$1 WHERE singleton")
+        .bind(json!({"sandbox_headroom_bytes":0,"build_cache_keys_kept":2,
+            "admission_deferral_attention_ms":1000,"harness_fetch_timeout_ms":1234,
+            "harness_max_bundle_bytes":5678}))
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    for (credential, want) in [(&a.credential, json!([])), (&b.credential, expected)] {
+        let (status, body) = control(credential).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["harnesses"]["harnesses"], want);
+        assert_eq!(body["harnesses"]["fetch_timeout_ms"], 1234);
+        assert_eq!(body["harnesses"]["max_bundle_bytes"], 5678);
+    }
+    store::set_enabled(&mut conn, record.id, false, 2)
+        .await
+        .unwrap();
+    let (status, body) = control(&b.credential).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["harnesses"]["harnesses"], json!([]));
+    for schema in [1, 2] {
+        let (status, body) = send(
+            &h.worker,
+            "POST",
+            "/v1/worker/control",
+            Some(&b.credential),
+            Some(json!({"schema_version":schema})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.get("harnesses").is_none(), "{body}");
     }
 }

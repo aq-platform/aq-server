@@ -5,6 +5,12 @@
 use serde::{Deserialize, Serialize};
 
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+fn harness_fetch_timeout_ms() -> u64 {
+    5 * 60 * 1000
+}
+fn harness_max_bundle_bytes() -> u64 {
+    1024 * 1024 * 1024
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -16,6 +22,12 @@ pub struct NodeLimits {
     pub build_cache_keys_kept: u64,
     /// How long a node may defer sandbox admission before it needs attention.
     pub admission_deferral_attention_ms: u64,
+    /// Maximum duration of one harness bundle fetch.
+    #[serde(default = "harness_fetch_timeout_ms")]
+    pub harness_fetch_timeout_ms: u64,
+    /// Maximum archive or extracted executable size for one harness bundle.
+    #[serde(default = "harness_max_bundle_bytes")]
+    pub harness_max_bundle_bytes: u64,
 }
 impl Default for NodeLimits {
     fn default() -> Self {
@@ -23,6 +35,8 @@ impl Default for NodeLimits {
             sandbox_headroom_bytes: 32 * 1024 * 1024 * 1024,
             build_cache_keys_kept: 2,
             admission_deferral_attention_ms: 30 * 60 * 1000,
+            harness_fetch_timeout_ms: harness_fetch_timeout_ms(),
+            harness_max_bundle_bytes: harness_max_bundle_bytes(),
         }
     }
 }
@@ -30,6 +44,18 @@ impl NodeLimits {
     /// Every value in its range; the message names the first that is not.
     pub fn validate(&self) -> Result<(), String> {
         let fields = [
+            (
+                "harness_fetch_timeout_ms",
+                self.harness_fetch_timeout_ms,
+                1,
+                DAY_MS,
+            ),
+            (
+                "harness_max_bundle_bytes",
+                self.harness_max_bundle_bytes,
+                1,
+                i64::MAX as u64,
+            ),
             (
                 "sandbox_headroom_bytes",
                 self.sandbox_headroom_bytes,
@@ -87,5 +113,32 @@ mod tests {
             ..Default::default()
         };
         assert!(never.validate().is_err());
+        for limits in [
+            NodeLimits {
+                harness_fetch_timeout_ms: 0,
+                ..Default::default()
+            },
+            NodeLimits {
+                harness_max_bundle_bytes: 0,
+                ..Default::default()
+            },
+        ] {
+            assert!(limits.validate().is_err());
+        }
+        // Existing saved Settings gain the bundle defaults without a migration.
+        let old: NodeLimits = serde_json::from_value(serde_json::json!({
+            "sandbox_headroom_bytes": 0, "build_cache_keys_kept": 3,
+            "admission_deferral_attention_ms": 1000,
+        }))
+        .unwrap();
+        assert_eq!(
+            old.harness_fetch_timeout_ms,
+            NodeLimits::default().harness_fetch_timeout_ms
+        );
+        assert_eq!(
+            old.harness_max_bundle_bytes,
+            NodeLimits::default().harness_max_bundle_bytes
+        );
+        assert_eq!(old.build_cache_keys_kept, 3);
     }
 }

@@ -488,7 +488,7 @@ fn bundle_reports_require_verified_catalog_digest_and_explain_fetch_waits() {
     use aq_server::provider_records::Live;
     let live = Live::default();
     let node = Uuid::new_v4();
-    assert_eq!(live.node_harnesses(node), None);
+    assert_eq!(live.node_harnesses(node), Some(vec![]));
     let harness = aq_harness_catalog::catalog()
         .harnesses
         .iter()
@@ -539,9 +539,9 @@ fn bundle_reports_require_verified_catalog_digest_and_explain_fetch_waits() {
     // Explicitly empty schema-3 reports never fall back to template pins.
     live.report_bundles(node, "desktop".into(), vec![]);
     assert_eq!(live.node_harnesses(node), Some(vec![]));
-    assert_eq!(live.node_harnesses(Uuid::new_v4()), None);
+    assert_eq!(live.node_harnesses(Uuid::new_v4()), Some(vec![]));
     live.forget_bundles(node);
-    assert_eq!(live.node_harnesses(node), None);
+    assert_eq!(live.node_harnesses(node), Some(vec![]));
 }
 
 fn frozen_choice() -> aq_selection::ConcreteChoice {
@@ -562,6 +562,106 @@ fn frozen_choice() -> aq_selection::ConcreteChoice {
         "max_output_tokens":1,"estimate":null
     }))
     .unwrap()
+}
+
+#[cfg(feature = "provider_records")]
+#[test]
+fn desired_scope_never_substitutes_for_installed_node_harnesses() {
+    use aq_provider_records::{Machines, Record, Spec};
+    use aq_server::provider_records::{Live, desired_harnesses};
+    let node = Uuid::new_v4();
+    let other = Uuid::new_v4();
+    let mut record = Record {
+        id: Uuid::new_v4(),
+        sequence: 1,
+        enabled: true,
+        imported_credential: None,
+        spec: Spec {
+            provider: "openai".into(),
+            credential_kind: "codex_chatgpt_auth".into(),
+            account_reference: "owner".into(),
+            endpoint_reference: "cloud".into(),
+            machines: Machines::Only(vec![node]),
+            source_file: None,
+            local_endpoints: vec![],
+        },
+    };
+    let desired = |record: &Record, node| desired_harnesses(std::slice::from_ref(record), node);
+    let want = desired(&record, node);
+    assert_eq!(want.len(), 1);
+    assert_eq!(want[0].name, "codex");
+    assert!(desired(&record, other).is_empty());
+    assert_eq!(
+        desired_harnesses(&[record.clone(), record.clone()], node),
+        want
+    );
+    record.spec.machines = Machines::Only(vec![other]);
+    assert!(desired(&record, node).is_empty());
+    assert_eq!(desired(&record, other), want);
+    record.spec.machines = Machines::all();
+    assert_eq!(desired(&record, node), want);
+    record.enabled = false;
+    assert!(desired(&record, node).is_empty());
+    record.enabled = true;
+    record.spec.provider = "ollama".into();
+    record.spec.credential_kind = aq_provider_records::NONE_KIND.into();
+    record.spec.local_endpoints = vec![aq_provider_records::LocalEndpoint {
+        machine: node,
+        host: "localhost".into(),
+        port: 11434,
+    }];
+    assert_eq!(desired(&record, node)[0].name, "opencode");
+    assert!(desired(&record, other).is_empty());
+
+    let live = Live::default();
+    let mut choice = frozen_choice();
+    choice.cli_version = want[0].version.clone();
+    let mut facts: aq_selection::Placement = serde_json::from_value(serde_json::json!({
+        "capabilities":[], "required_capabilities":[],
+        "templates":[{"digest":choice.environment.digest,
+            "harnesses":[{"harness":"codex","version":choice.cli_version}]}],
+        "environment_templates":[{"environment":"ci", "template":choice.environment.digest}],
+        "ceiling":null,"preferred_peer":null
+    }))
+    .unwrap();
+    for report in [
+        None,
+        Some(vec![]),
+        Some(vec![aq_protocol::HarnessBundleStatus {
+            name: want[0].name.clone(),
+            version: want[0].version.clone(),
+            bundle_digest: Some(want[0].bundle_digest.clone()),
+            installed: false,
+            waiting: None,
+        }]),
+    ] {
+        if let Some(report) = report {
+            live.report_bundles(node, "desktop".into(), report);
+        }
+        facts.node_harnesses = live.node_harnesses(node);
+        assert_eq!(
+            refusal(recheck(Some(&facts), Some(&facts), &choice)),
+            Some("node_missing_selected_harness_version".into())
+        );
+    }
+    live.report_bundles(
+        node,
+        "desktop".into(),
+        vec![aq_protocol::HarnessBundleStatus {
+            name: want[0].name.clone(),
+            version: want[0].version.clone(),
+            bundle_digest: Some(want[0].bundle_digest.clone()),
+            installed: true,
+            waiting: None,
+        }],
+    );
+    facts.node_harnesses = live.node_harnesses(node);
+    assert_eq!(refusal(recheck(Some(&facts), Some(&facts), &choice)), None);
+    facts.node_harnesses = live.node_harnesses(other);
+    assert_eq!(
+        refusal(recheck(Some(&facts), Some(&facts), &choice)),
+        Some("node_missing_selected_harness_version".into())
+    );
 }
 
 #[test]

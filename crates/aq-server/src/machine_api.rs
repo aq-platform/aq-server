@@ -147,19 +147,36 @@ async fn control(
     let handoff = mc::pending_handoffs(&mut conn, &key)
         .await
         .map_err(mapped)?;
-    let (slots, limits) = if req.schema_version >= 2 {
+    let (slots, limits, harnesses) = if req.schema_version >= 2 {
         let limits = aq_role_settings::node_limits(&mut conn)
             .await
             .map_err(crate::error::db)?
             .0;
+        #[cfg(feature = "provider_records")]
+        let harnesses = if req.schema_version == aq_protocol::NODE_HARNESSES_SCHEMA_VERSION {
+            // Read stored scope on every reply, including changes made by another
+            // server process. Never use this desired set as placement evidence.
+            let records = aq_provider_records::store::load(&mut conn)
+                .await
+                .map_err(crate::error::db)?;
+            Some(aq_protocol::DesiredHarnessSet {
+                harnesses: crate::provider_records::desired_harnesses(&records, node.id),
+                fetch_timeout_ms: limits.harness_fetch_timeout_ms,
+                max_bundle_bytes: limits.harness_max_bundle_bytes,
+            })
+        } else {
+            None
+        };
+        #[cfg(not(feature = "provider_records"))]
+        let harnesses = None;
         let limits = aq_protocol::NodeLimits {
             sandbox_headroom_bytes: limits.sandbox_headroom_bytes,
             build_cache_keys_kept: u32::try_from(limits.build_cache_keys_kept).unwrap_or(u32::MAX),
         };
         let count = mc::slots::count(&mut conn, node.id).await.map_err(mapped)?;
-        (Some(count), Some(limits))
+        (Some(count), Some(limits), harnesses)
     } else {
-        (None, None)
+        (None, None, None)
     };
     // The service's primary link reports the host's bundles for every sibling
     // slot node. Placement and the fence run under each slot's node identity.
@@ -196,8 +213,7 @@ async fn control(
         qualification: None,
         slots,
         limits,
-        // No desired set yet: a schema-3 node keeps running its harnesses from the image.
-        harnesses: None,
+        harnesses,
     }))
 }
 
