@@ -3,6 +3,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 
@@ -93,6 +94,32 @@ def test_release_reader_keeps_configured_receipt_names(monkeypatch):
     monkeypatch.setattr(release, "command", world.command)
     assert release.load_receipt(fixture.COMMIT, fixture.FEATURES) == world.receipt
     assert any("name=ms1-release-" in endpoint for endpoint in world.gh_calls)
+
+
+def test_legacy_release_entry_point_pulls_with_legacy_names(monkeypatch, capsys):
+    # Keep the environment changes made by the wrapper inside this test.
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    monkeypatch.delenv("AQ_RELEASE_ARTIFACT_PREFIX", raising=False)
+    monkeypatch.delenv("AQ_RELEASE_RECEIPT_FILE", raising=False)
+    fixture = load("test-release-pair")
+    world = fixture.World(receipt_prefix="ms1-release", receipt_file="ms1-release.json")
+    script = SCRIPTS / "ms1-release.py"
+
+    def check_output(args, *, input):
+        return world.command(*args, data=input)
+
+    monkeypatch.setattr(sys, "argv", [str(script), "pull", fixture.COMMIT, fixture.FEATURES])
+    monkeypatch.setattr(subprocess, "check_output", check_output)
+    with pytest.raises(SystemExit) as result:
+        runpy.run_path(str(script), run_name="__main__")
+
+    assert result.value.code == 0
+    output = capsys.readouterr()
+    assert output.err == ""
+    pair = json.loads(output.out)
+    assert pair["server_ref"] == world.refs["server"]
+    assert pair["supervisor_base_ref"] == world.refs["supervisor"]
+    assert f"runs/15/artifacts?name={world.artifact['name']}" in world.gh_calls
 
 
 def test_profile_binding_keeps_existing_environment(monkeypatch, tmp_path):
