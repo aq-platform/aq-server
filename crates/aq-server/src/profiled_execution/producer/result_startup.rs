@@ -106,31 +106,23 @@ fn recipe_matches(opt: &OptIn, adapter: &ArtifactRef) -> Result<bool, AppError> 
                     INTERACTIVE_RECIPE_DIGEST,
                 )?
         }
-        profile => {
-            #[cfg(feature = "provider_records")]
-            if aq_harness_catalog::catalog().harnesses.iter().any(|h| {
-                h.result_profile == profile
-                    && h.adapter_id == adapter.id.as_str()
-                    && h.bundle_recipe.id == recipe.id.as_str()
-                    && h.bundle_recipe.version == recipe.version.as_str()
-                    && h.bundle_recipe.digest == recipe.digest.as_str()
-            }) {
-                return Ok(true);
-            }
-            version_one
-                && DOCKER_LOCAL_PROFILES
-                    .iter()
-                    .filter(|p| p.profile == profile && p.adapter == adapter.id.as_str())
-                    .any(|p| pins_recipe(p, recipe))
-        }
+        profile => DOCKER_LOCAL_PROFILES
+            .iter()
+            .filter(|p| p.profile == profile && p.adapter == adapter.id.as_str())
+            .any(|p| pins_recipe(p, recipe)),
     })
 }
 /// The docker-local profile pins `recipe`'s id and, where it has one, digest.
 fn pins_recipe(sandbox: &DockerLocalProfile, recipe: &ArtifactRef) -> bool {
-    sandbox.recipe_id == recipe.id.as_str()
-        && sandbox
-            .recipe_digest
-            .is_none_or(|d| d == recipe.digest.as_str())
+    let (id, version, digest) = (
+        recipe.id.as_str(),
+        recipe.version.as_str(),
+        recipe.digest.as_str(),
+    );
+    if cfg!(feature = "provider_records") && sandbox.bundle_recipe == (id, version, digest) {
+        return true;
+    }
+    version == "1" && sandbox.recipe_id == id && sandbox.recipe_digest.is_none_or(|d| d == digest)
 }
 /// The exact public startup instruction, by pinned reference and length.
 fn startup_instruction(definitions: &[Definition]) -> Result<(ArtifactRef, String), AppError> {
@@ -291,6 +283,19 @@ mod tests {
             let reporting = from_definitions(&adapter, &defs).unwrap().unwrap();
             assert!(!reporting.interactive && reporting.long_phase);
             assert!(interactive_runtime(&reference("runtime-code"), &defs).unwrap());
+            let (id, version, digest) = sandbox.bundle_recipe;
+            let bundle = ArtifactRef {
+                version: Text::new(version).unwrap(),
+                ..public_reference(id, digest).unwrap()
+            };
+            let (adapter, defs) = select(sandbox.adapter, bundle);
+            assert_eq!(
+                from_definitions(&adapter, &defs).is_ok(),
+                cfg!(feature = "provider_records"),
+                "{} {}",
+                sandbox.harness,
+                sandbox.cli_version
+            );
             for (adapter, recipe) in [
                 // Another recipe body under the same profile is refused.
                 (sandbox.adapter, reference(sandbox.recipe_id)),

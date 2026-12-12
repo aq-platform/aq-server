@@ -17,7 +17,7 @@ The server reads harness facts from one vendored copy of aq-worker's
 
 | Location | What comes from the catalog |
 | --- | --- |
-| `aq-admission::DOCKER_LOCAL_PROFILES` | One row per catalog harness in catalog order (Claude, Codex, OpenCode, Antigravity), followed by the previous Codex image pin during rollout: CLI version, adapter id, result profile, recipe id and recipe digest. `crates/aq-admission/build.rs` generates it. |
+| `aq-admission::DOCKER_LOCAL_PROFILES` | `crates/aq-admission/build.rs` generates one row per catalog harness in catalog order (Claude, Codex, OpenCode, Antigravity), followed by the previous Codex row during rollout. Each row pins the CLI version, adapter ID, result profile, image recipe and bundle recipe. |
 | `aq-selection::harness_catalog` | `<HARNESS>_VERSION` and `<HARNESS>_ADAPTER` for each harness, Antigravity's bundle pin (`ANTIGRAVITY_ARCHIVE_*`, `ANTIGRAVITY_BINARY_SHA256`) and `ANTIGRAVITY_MODELS` (`crates/aq-selection/build.rs`). The required capabilities and the OpenCode and Antigravity route resolution are read at run time. `placement::NODE_SANDBOX_*_ADAPTER` and `is_node_sandbox_adapter` use the catalog's adapters. |
 | `aq-profiles::roles` | `harness_supports` reads the catalog's reasoning levels. `provider_fits_harness` reads the route providers: a harness whose routes all name one provider runs only that provider, and other harnesses take any provider. `HARNESSES` is the catalog's names plus `gemini`. Gemini has no executor, so it has no catalog entry, and a unit test keeps the list equal to the catalog. |
 | `aq-intelligence-config::worker_observed_provider` | The single provider of the harness's catalog observation sources. It replaces the former `WORKER_OBSERVED_PROVIDERS` table. |
@@ -92,7 +92,9 @@ server follows it:
 The current image recipe is `78a73f84885dc2831af173eca344c269e8191025055b89c00c3d352d4d19564c`.
 The previous Codex 0.166.0 image recipe,
 `453e000ecaa7f18d8c575fe37e03e2bcb875e45e94abcd4b55f789478111bbd9`,
-remains explicitly admitted alongside it. Profile and adapter IDs stay unchanged.
+remains explicitly admitted alongside it. With `provider_records`, startup also
+accepts the previous and current bundle recipes. Profile and adapter IDs stay
+unchanged.
 Both current preparation families admit the two CLI versions; the historical
 one-hour dialect retains its original version rules and receipt digests.
 The existing manifest refusal reason is unchanged for unlisted versions.

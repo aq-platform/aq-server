@@ -47,11 +47,15 @@ configuration, rather than checked into this repository. Their deployment
 revisions must advance when that configuration is regenerated, as required by
 the existing stack generator's revision setting. No live vault was changed.
 
-During rollout the previous Codex image recipe remains explicitly pinned.
+During rollout the previous Codex image and bundle recipes remain explicitly
+pinned. Bundle recipes still require the `provider_records` feature.
 The two current long-phase preparation policies accept exactly 0.166.0 and 0.177.3 for
 Codex. An unlisted version retains the existing manifest refusal text:
 `long execution requires explicit interactive Codex or docker-local Claude or Codex manifest`.
-This checkout has no separately named harness-version skew reason.
+Placement still requires the exact selected CLI version in the node's bundle
+advertisement or, for legacy nodes, in the template. A mismatch retains
+`node_missing_selected_harness_version` or
+`template_missing_selected_harness_version`, respectively.
 Historical one-hour receipt validation keeps its original rules.
 
 Image/template deployment, helper installation, node updates and live Astra

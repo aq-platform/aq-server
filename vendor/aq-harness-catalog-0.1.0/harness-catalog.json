@@ -87,11 +87,6 @@
         "version": "2",
         "digest": "eded195b6b01b2120f168a5a8a77ab9e0907f3a8e9135c635fcb476b67f78ee4"
       },
-      "bundle_recipe": {
-        "id": "aq.codex-docker-local-result-local-recipe",
-        "version": "2",
-        "digest": "5cdcd45db9c1859d206cae3499f8ac244f88b639fb2cf1768e3809dcb3f6fae8"
-      },
       "routes": [
         {
           "provider": "openai",
