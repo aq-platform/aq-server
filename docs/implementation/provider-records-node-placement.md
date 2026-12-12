@@ -4,14 +4,19 @@ With `provider_records`, authenticated schema-3 control requests publish an
 in-memory node bundle report for every sibling slot of the reporting machine.
 Selection and the admission recheck use installed
 catalog versions with matching verified archive digests, independently of the
-template's harness pins. An explicit empty report means no bundles. Workers
-that have not sent a schema-3 report retain per-template placement. A fence
-cannot fall back to template evidence if its original selection used a bundle
-report and that report was lost (for example after a server restart).
+template's harness pins. Empty or absent reports mean no eligible bundles,
+including after a server restart. Desired bundles never establish eligibility.
 
 Bundle failures and missing installations produce a work readiness refusal
 naming the machine and CLI. Digests are not persisted and no migration is added.
-Desired-set derivation and machine-scope reconciliation remain in task 0685447d.
+Schema-3 control replies read provider records on every request and return the
+catalog union for enabled records in the requesting node's machine scope.
+Local endpoints also require an address for that node. Scope changes and provider
+removal therefore apply on the next reply without restarting either process.
+Schema-1 and schema-2 replies omit the desired set. The existing
+`global.node_limits` Setting supplies `harness_fetch_timeout_ms` (default five
+minutes) and `harness_max_bundle_bytes` (default 1 GiB), read on every reply.
+Previously saved node limits gain those defaults without a migration.
 
 The worker source pin is merged commit
 `0342db018a654e005098aaa7bbf5714f969b56f8` (#247), including #246's empty-template

@@ -69,10 +69,12 @@ impl Live {
         self.bundles.read().ok()?.get(&node).cloned()
     }
     pub fn node_harnesses(&self, node: Uuid) -> Option<Vec<aq_selection::AdvertisedHarness>> {
-        let report = self.bundle_report(node)?;
+        // Missing reports must not restore eligibility from a template or a desired set.
+        let report = self
+            .bundle_report(node)
+            .map_or_else(Vec::new, |r| r.harnesses);
         Some(
             report
-                .harnesses
                 .iter()
                 .filter(|status| {
                     aq_harness_catalog::catalog().harnesses.iter().any(|h| {
@@ -136,6 +138,29 @@ pub struct Snapshot {
     pub generated: Generated,
     pub rate_revision: i64,
     pub rate_cards: Vec<aq_accounting::pricing::RateCardRevision>,
+}
+
+/// Desired bundles are independent of installed reports. Catalog order makes
+/// the union stable and duplicate provider accounts never duplicate a bundle.
+pub fn desired_harnesses(records: &[Record], node: Uuid) -> Vec<aq_protocol::DesiredHarness> {
+    aq_harness_catalog::catalog()
+        .harnesses
+        .iter()
+        .filter(|h| {
+            records.iter().any(|r| {
+                r.enabled
+                    && r.spec.machines.admits(node)
+                    && (!r.spec.is_local_endpoint()
+                        || r.spec.local_endpoints.iter().any(|e| e.machine == node))
+                    && r.spec.harnesses().any(|enabled| enabled.name == h.name)
+            })
+        })
+        .map(|h| aq_protocol::DesiredHarness {
+            name: h.name.clone(),
+            version: h.cli_version.clone(),
+            bundle_digest: h.bundle.archive_sha256.clone(),
+        })
+        .collect()
 }
 
 fn refused(error: records::Error) -> AppError {
