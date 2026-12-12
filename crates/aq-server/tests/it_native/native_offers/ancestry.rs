@@ -1180,7 +1180,7 @@ async fn missing_merge_refreshes_fresh_cache_and_an_independent_sibling_can_offe
 }
 
 #[tokio::test]
-async fn a_new_blocker_releases_the_unlinked_export_and_replay_keeps_the_published_offer() {
+async fn a_new_blocker_preserves_the_unlinked_export_and_replay_keeps_the_published_offer() {
     let mut f = Fixture::new(true, false).await;
     f.insert_merges(true).await;
     f.late_blockers.store(true, Ordering::SeqCst);
@@ -1199,28 +1199,36 @@ async fn a_new_blocker_releases_the_unlinked_export_and_replay_keeps_the_publish
         assert_eq!(refusal["wait"]["reason"], expected_wait);
         assert_eq!(refusal["wait"]["base"], OLD);
     }
-    // Retry on the same head after release. The final Graph read introduces the
-    // blocker again, and the new reservation is also released.
+    let exports = || async {
+        sqlx::query_as::<_, (Uuid, String, String, i64)>(
+            "SELECT operation_id, state, convert_from(request_bytes,'UTF8')::jsonb #>> '{base,hex}' AS base,
+                    charged_bytes
+             FROM profiled_source_exports ORDER BY base",
+        )
+        .fetch_all(&f.case.env.env.pool)
+        .await
+        .unwrap()
+    };
+    let initial_exports = exports().await;
+    let [(_, state, base, charged)] = initial_exports.as_slice() else {
+        panic!("expected one export, got {initial_exports:?}");
+    };
+    assert_eq!(state, "verified");
+    assert_eq!(base, OLD);
+    assert!(*charged > 0);
+
+    // The same head can reuse the export even if the blocker reappears at the final Graph read.
     f.context_reads.store(0, Ordering::SeqCst);
     let (status, body) = poll(&f.case).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["body"]["offers"], json!([]));
     assembled(&f.case).await;
-    assert_eq!(f.operations("artifact.export").len(), 2);
-    let retained = || async {
-        sqlx::query_as::<_, (String, String)>("SELECT state, convert_from(request_bytes,'UTF8')::jsonb #>> '{base,hex}' FROM profiled_source_exports ORDER BY 2")
-            .fetch_all(&f.case.env.env.pool).await.unwrap()
-    };
-    assert_eq!(
-        retained().await,
-        [
-            ("released".into(), OLD.into()),
-            ("released".into(), OLD.into())
-        ]
-    );
+    assert_eq!(f.context_reads.load(Ordering::SeqCst), 2);
+    assert_eq!(f.affected_attempts().await, 0);
+    assert_eq!(f.operations("artifact.export").len(), 1);
+    assert_eq!(exports().await, initial_exports);
 
     // aq-git may not know the prerequisite object until it syncs from origin.
-    f.unavailable_on_old_base.store(true, Ordering::SeqCst);
     *f.remote.lock().unwrap() = NEW;
     let offered = f.offer().await;
     assert_eq!(
@@ -1232,26 +1240,24 @@ async fn a_new_blocker_releases_the_unlinked_export_and_replay_keeps_the_publish
             .iter()
             .map(|params| &params["base"]["hex"])
             .collect::<Vec<_>>(),
-        vec![&json!(OLD), &json!(OLD), &json!(NEW)]
+        vec![&json!(OLD), &json!(NEW)]
     );
-    assert_eq!(
-        retained().await,
-        [
-            ("released".into(), OLD.into()),
-            ("released".into(), OLD.into()),
-            ("verified".into(), NEW.into())
-        ]
-    );
-    let offered_base: String = sqlx::query_scalar(
-        "SELECT convert_from(e.request_bytes,'UTF8')::jsonb #>> '{base,hex}'
-         FROM profiled_launch_source_exports l JOIN profiled_source_exports e USING(operation_id)
-         WHERE l.attempt_id=$1",
+    let current_exports = exports().await;
+    let [old, (operation, state, base, charged)] = current_exports.as_slice() else {
+        panic!("expected two exports, got {current_exports:?}");
+    };
+    assert_eq!(old, &initial_exports[0]);
+    assert_eq!(state, "verified");
+    assert_eq!(base, NEW);
+    assert!(*charged > 0);
+    let linked_operation: Uuid = sqlx::query_scalar(
+        "SELECT operation_id FROM profiled_launch_source_exports WHERE attempt_id=$1",
     )
     .bind(offered.offered.lifecycle_binding.attempt_id)
     .fetch_one(&f.case.env.env.pool)
     .await
     .unwrap();
-    assert_eq!(offered_base, NEW);
+    assert_eq!(linked_operation, *operation);
     assert_eq!(f.granted_base(&offered).await.as_deref(), Some(NEW));
     for sha in [MERGE, SECOND_MERGE] {
         assert!(
