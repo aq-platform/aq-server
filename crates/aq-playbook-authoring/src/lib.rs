@@ -15,6 +15,8 @@ pub mod continuity;
 pub mod deploy;
 pub mod document;
 pub mod http;
+#[cfg(feature = "scoped_playbooks")]
+pub mod library;
 pub mod request;
 pub mod runs;
 pub mod save;

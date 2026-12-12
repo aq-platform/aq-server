@@ -573,5 +573,6 @@ mod recovery;
 mod registration;
 mod requests;
 mod results;
+mod scoped;
 mod settings_sources;
 mod supersession;
