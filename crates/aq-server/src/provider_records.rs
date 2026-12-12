@@ -27,9 +27,22 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use uuid::Uuid;
 
+mod cutover;
+pub(crate) use cutover::LegacySections;
+pub use cutover::initialize;
+
 /// The live view, shared by every clone of the configuration.
 #[derive(Clone, Default)]
-pub struct Live(Arc<RwLock<Option<Arc<Snapshot>>>>);
+pub struct Live {
+    snapshot: Arc<RwLock<Option<Arc<Snapshot>>>>,
+    // Ephemeral authenticated control reports: installed digests are never persisted.
+    bundles: Arc<RwLock<std::collections::HashMap<Uuid, BundleReport>>>,
+}
+#[derive(Clone)]
+pub struct BundleReport {
+    pub machine: String,
+    pub harnesses: Vec<aq_protocol::HarnessBundleStatus>,
+}
 impl std::fmt::Debug for Live {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let records = self.get().map_or(0, |s| s.records.len());
@@ -37,11 +50,79 @@ impl std::fmt::Debug for Live {
     }
 }
 impl Live {
+    pub fn report_bundles(
+        &self,
+        node: Uuid,
+        machine: String,
+        harnesses: Vec<aq_protocol::HarnessBundleStatus>,
+    ) {
+        if let Ok(mut reports) = self.bundles.write() {
+            reports.insert(node, BundleReport { machine, harnesses });
+        }
+    }
+    pub fn forget_bundles(&self, node: Uuid) {
+        if let Ok(mut reports) = self.bundles.write() {
+            reports.remove(&node);
+        }
+    }
+    pub fn bundle_report(&self, node: Uuid) -> Option<BundleReport> {
+        self.bundles.read().ok()?.get(&node).cloned()
+    }
+    pub fn node_harnesses(&self, node: Uuid) -> Option<Vec<aq_selection::AdvertisedHarness>> {
+        // Missing reports must not restore eligibility from a template or a desired set.
+        let report = self
+            .bundle_report(node)
+            .map_or_else(Vec::new, |r| r.harnesses);
+        Some(
+            report
+                .iter()
+                .filter(|status| {
+                    aq_harness_catalog::catalog().harnesses.iter().any(|h| {
+                        let desired = aq_protocol::DesiredHarness {
+                            name: h.name.clone(),
+                            version: h.cli_version.clone(),
+                            bundle_digest: h.bundle.archive_sha256.clone(),
+                        };
+                        aq_machine_control::harness_bundles::installed_as_desired(&desired, status)
+                    })
+                })
+                .map(|status| aq_selection::AdvertisedHarness {
+                    harness: status.name.clone(),
+                    version: status.version.clone(),
+                })
+                .collect(),
+        )
+    }
+    pub fn bundle_refusal(
+        &self,
+        node: Uuid,
+        harnesses: &[String],
+    ) -> Option<aq_role_settings::refusals::OfferRefusal> {
+        let report = self.bundle_report(node)?;
+        let installed = self.node_harnesses(node)?;
+        if harnesses.is_empty() || installed.iter().any(|h| harnesses.contains(&h.harness)) {
+            return None;
+        }
+        let cli = harnesses.first()?.clone();
+        let reason = report
+            .harnesses
+            .iter()
+            .find(|s| s.name == cli)
+            .and_then(|s| s.waiting.as_ref())
+            .map_or("verified bundle not installed".into(), |w| w.to_string());
+        Some(
+            aq_role_settings::refusals::OfferRefusal::NodeHarnessBundleUnavailable {
+                machine: report.machine,
+                cli,
+                reason,
+            },
+        )
+    }
     pub fn get(&self) -> Option<Arc<Snapshot>> {
-        self.0.read().ok().and_then(|s| s.clone())
+        self.snapshot.read().ok().and_then(|s| s.clone())
     }
     fn set(&self, snapshot: Arc<Snapshot>) {
-        if let Ok(mut current) = self.0.write() {
+        if let Ok(mut current) = self.snapshot.write() {
             *current = Some(snapshot);
         }
     }
@@ -57,6 +138,29 @@ pub struct Snapshot {
     pub generated: Generated,
     pub rate_revision: i64,
     pub rate_cards: Vec<aq_accounting::pricing::RateCardRevision>,
+}
+
+/// Desired bundles are independent of installed reports. Catalog order makes
+/// the union stable and duplicate provider accounts never duplicate a bundle.
+pub fn desired_harnesses(records: &[Record], node: Uuid) -> Vec<aq_protocol::DesiredHarness> {
+    aq_harness_catalog::catalog()
+        .harnesses
+        .iter()
+        .filter(|h| {
+            records.iter().any(|r| {
+                r.enabled
+                    && r.spec.machines.admits(node)
+                    && (!r.spec.is_local_endpoint()
+                        || r.spec.local_endpoints.iter().any(|e| e.machine == node))
+                    && r.spec.harnesses().any(|enabled| enabled.name == h.name)
+            })
+        })
+        .map(|h| aq_protocol::DesiredHarness {
+            name: h.name.clone(),
+            version: h.cli_version.clone(),
+            bundle_digest: h.bundle.archive_sha256.clone(),
+        })
+        .collect()
 }
 
 fn refused(error: records::Error) -> AppError {
@@ -85,6 +189,13 @@ pub fn build(config: &crate::config::Config, records: Vec<Record>) -> Result<Sna
         None
     } else {
         let composed = records::compose(configured, &records, &generated).map_err(refused)?;
+        let composed = composed.map(|mut config_registry| {
+            if config_registry.material_store.is_none() {
+                config_registry.material_store =
+                    Some(config.server.state_root.join("provider-logins"));
+            }
+            config_registry
+        });
         let loaded = composed.map(|c| c.load()).transpose().map_err(|e| {
             AppError::Conflict(format!(
                 "the registry with these provider records is refused: {e}"
@@ -169,6 +280,14 @@ pub async fn mask(
     }
     let switches = store::switches(conn).await.map_err(db)?;
     for credential in credentials {
+        if let Some((_, _, enabled)) = switches.iter().find(|(_, profile, _)| {
+            profile
+                .as_ref()
+                .is_some_and(|profile| profile.0 == credential.profile)
+        }) {
+            credential.enabled &= enabled;
+            continue;
+        }
         let Some(id) = Record::id_of_profile(credential.profile.id.as_str()) else {
             continue;
         };
@@ -181,6 +300,7 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/provider-records", get(list).post(add))
         .route("/api/provider-records/remove", post(remove))
+        .route("/api/provider-records/login/import", post(import_login))
         .route("/api/provider-records/{record_id}", get(show))
 }
 
@@ -306,7 +426,7 @@ async fn add(
                     limits.max_records
                 )));
             }
-            store::insert(&mut tx, Uuid::new_v4(), &spec, time)
+            store::insert(&mut tx, Uuid::new_v4(), &spec, None, time)
                 .await
                 .map_err(db)?
         }
@@ -460,4 +580,104 @@ async fn show(
         .find(|r| r.id == record_id)
         .ok_or_else(|| AppError::NotFound("no such provider record".into()))?;
     Ok(Json(view(record, &snapshot)))
+}
+
+/// Credential bytes are never serialized into a receipt or operation journal.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImportRequest {
+    operation_id: Uuid,
+    provider: String,
+    record_id: Option<Uuid>,
+    login: String,
+}
+
+async fn import_login(
+    State(state): State<AppState>,
+    RequireOwner(owner): RequireOwner,
+    request: Result<Json<ImportRequest>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, AppError> {
+    use aq_login_store::{
+        import::validate,
+        operator::{OperatorUpload, operator_replace_in},
+    };
+    if aq_supervisor_control::read::acting_supervisor().is_some() {
+        return Err(AppError::Forbidden(
+            "login imports require the owner".into(),
+        ));
+    }
+    let Json(request) =
+        request.map_err(|_| AppError::BadRequest("invalid login import request".into()))?;
+    let digest = payload_digest(&json!({"provider": request.provider,
+        "record_id": request.record_id, "login_digest": aq_admission::Digest::of(request.login.as_bytes())}))?;
+    let key = (owner.id, request.operation_id);
+    let (mut tx, replayed) = begin(&state, key, &digest).await?;
+    if let Some(response) = replayed {
+        return Ok(Json(response));
+    }
+    let (_, limits) = store::limits(&mut tx).await.map_err(db)?;
+    if request.login.is_empty() || request.login.len() > limits.login_max_bytes as usize {
+        return Err(AppError::BadRequest(format!(
+            "the login must be 1..={} bytes",
+            limits.login_max_bytes
+        )));
+    }
+    let snapshot = refresh(&state, &mut tx).await?.ok_or(AppError::Internal)?;
+    let candidates: Vec<_> = snapshot
+        .records
+        .iter()
+        .filter(|r| {
+            r.enabled
+                && r.spec.provider == request.provider
+                && request.record_id.is_none_or(|id| id == r.id)
+                && !matches!(r.spec.credential_kind.as_str(), "api_key" | "none")
+        })
+        .collect();
+    if candidates.len() != 1 {
+        return Err(AppError::BadRequest("select one enabled subscription-login provider record; use record_id when there are several".into()));
+    }
+    let record = candidates[0];
+    let registry = snapshot.registry.as_ref().ok_or(AppError::Internal)?;
+    let profile = record.profile().map_err(refused)?;
+    let index = registry
+        .credentials
+        .iter()
+        .position(|c| c.profile == profile)
+        .ok_or(AppError::Internal)?;
+    let bytes = validate(
+        registry,
+        index,
+        zeroize::Zeroizing::new(request.login.into_bytes()),
+    )
+    .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    let time = now(&state)?;
+    let version = operator_replace_in(
+        &mut tx,
+        registry,
+        OperatorUpload {
+            profile: &profile,
+            revision: registry.credentials[index].revision,
+            bytes: Arc::new(bytes),
+            now_ms: time,
+        },
+    )
+    .await
+    .map_err(|e| match e {
+        aq_login_store::operator::ReplaceError::Internal => AppError::Internal,
+        _ => AppError::BadRequest(e.to_string()),
+    })?;
+    let response =
+        json!({"record_id": record.id, "provider": record.spec.provider, "version": version});
+    store::record_operation(&mut tx, key, &digest, &response, time)
+        .await
+        .map_err(db)?;
+    tx.commit().await.map_err(db)?;
+    Ok(Json(response))
+}
+
+/// JSON string escaping can expand every login byte to six bytes on the wire.
+pub async fn import_request_limit(state: &AppState) -> Result<usize, AppError> {
+    let mut conn = state.store.pool.acquire().await.map_err(db)?;
+    let (_, limits) = store::limits(&mut conn).await.map_err(db)?;
+    Ok(limits.login_max_bytes as usize * 6 + 4096)
 }

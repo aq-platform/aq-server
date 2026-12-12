@@ -1,14 +1,14 @@
 //! Startup-owned configuration. Secret bytes never enter selector snapshots.
 use aq_selection::{AuthorizedCredential, InstalledHarness, Validate};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, path::PathBuf};
 
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum MaterialDeliveryMode {
     ServerMaterialV1,
 }
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CredentialConfig {
     #[serde(default)]
@@ -174,7 +174,7 @@ pub struct AccountingCatalog {
     pub rate_cards: Vec<aq_accounting::pricing::RateCardRevision>,
 }
 /// Observation source policy for one (provider, harness) pair.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourcePolicy {
     pub provider: String,
@@ -227,8 +227,21 @@ impl SourcePolicy {
     }
 }
 impl CredentialConfig {
+    /// Provider-record subscription logins may be imported without a host file.
+    pub fn stored_login(&self) -> bool {
+        self.secret_file.is_none()
+            && self.kind == aq_selection::CredentialKind::SubscriptionLogin
+            && self
+                .credential
+                .profile
+                .id
+                .as_str()
+                .starts_with("aq.provider-record/")
+            && self.delivery_mode.is_some()
+    }
     fn valid_placement(&self) -> bool {
-        let file_present = self.delivery_mode.is_none() || self.secret_file.is_some();
+        let file_present =
+            self.delivery_mode.is_none() || self.secret_file.is_some() || self.stored_login();
         let credential_free =
             !self.local_endpoint || (self.secret_file.is_none() && self.delivery_mode.is_none());
         let valid_nodes = self.allowed_node_ids.len() <= 256
@@ -296,6 +309,9 @@ impl CredentialConfig {
             Some(path) => {
                 material::read_protected_file(path)?.map(|bytes| material::fingerprint(&bytes))
             }
+            None if self.stored_login() => Some(material::fingerprint(
+                format!("aq.stored-login:{}", credential.profile.digest.as_str()).as_bytes(),
+            )),
             None => None,
         };
         credential.provisionable =

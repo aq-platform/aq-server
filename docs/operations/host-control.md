@@ -137,7 +137,10 @@ the owner chat.
 3. **Run it** as a service next to the server (systemd example:
    `deploy/systemd/aq-host-control.service`): `aq-host-control --config
    /etc/aq/host-control.toml`. `--once` handles the waiting requests and exits.
-   Build it with `cargo build --release -p aq-host-control`.
+   Build it with `cargo build --release -p aq-host-control`. Install the binary
+   and restart the host-control service separately to pick up command-output
+   capture changes. A build failure that shows only `exit status` can come
+   from an older installed host-control binary.
 
 If the host stops between claiming a request and writing its receipt, the next
 start writes a failed receipt for it rather than running it again.

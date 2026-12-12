@@ -1,10 +1,10 @@
 {
   "repository": "https://github.com/ElectricJack/aq-worker",
-  "source_revision": "3e54e08a11b6b560c789220b5ed13032a0fc87de",
+  "source_revision": "0342db018a654e005098aaa7bbf5714f969b56f8",
   "source_path": "protocol/aq-admission",
-  "archive_url": "https://raw.githubusercontent.com/ElectricJack/aq-worker/3e54e08a11b6b560c789220b5ed13032a0fc87de/protocol/releases/aq-admission-0.3.3.tar.gz",
+  "archive_url": "https://raw.githubusercontent.com/ElectricJack/aq-worker/0342db018a654e005098aaa7bbf5714f969b56f8/protocol/releases/aq-admission-0.3.3.tar.gz",
   "archive": "vendor/aq-admission-0.3.3.tar.gz",
-  "archive_sha256": "35fb4440141a9985db63a17f3d632dc24d075bb97372d08cdbe192c5879bc2f9",
+  "archive_sha256": "ec148478bb1590f5cbe3fc973fa647c68ce6db954827ab22828e0cdf4558b8d0",
   "directory": "vendor/aq-admission-0.3.3",
   "files": {
     "Cargo.toml": "2dae11e9bbf6996bfb0f29ecb041e2a67b9ed27fd85aad078c41b8c47b5ed2c6",
@@ -37,7 +37,7 @@
     "artifacts/result-record.python-vectors.json": "9cf494d10cf050b30d4dac8c41e66e8d3a5a98a58d8c086abc889fe0b2930a4e",
     "artifacts/result-record.schema.json": "aca6c88e67c5cd2e9ca6948780094a34ec3a62837790b719101ed3c79911a0c0",
     "artifacts/sandbox-v1.fixtures.json": "ebb63b99378de36abab21286d522de9e7e1a13c726c96569b1e01c2ebe6f50b9",
-    "artifacts/sandbox-v1.schema.json": "4ed355f4c25a3aa75b75d3b72a7b17e36f929c85dd821e1be47dd8525de5f937",
+    "artifacts/sandbox-v1.schema.json": "d8b586c1512635351b4f45e862f1330a7bd97c6507a598a0c84bbb9cc7c6ba4a",
     "artifacts/scoped-presence-inventory-receipt.schema.json": "7690cefb02b2ddeba5a4e8cab2ab86c2a62681a1851fc4f46b4a4d564cc19bc2",
     "artifacts/scoped-presence-inventory.fixture.json": "d6f04574841c10178414733695e11b96851d6b925b3a90a7c62e3f4c59179448",
     "artifacts/scoped-presence-inventory.schema.json": "c6b555c91d6b6260c66ddb417e2789855c6d4c9412419c6388463348cf8a91ff",
@@ -80,19 +80,19 @@
     "src/lib.rs": "8f5ce8afd5d72bced3c105e476bdec7ee363c0a85d53870bad6a0b2046fec9f1",
     "src/outcome.rs": "3ef2b3ecae7ba552cda91cc5604b04a49844fc1aa1f0111228f564d9ccde8fee",
     "src/placement.rs": "ab3cc6910854bf825acfe1ced1f91e2ebb24303f09d3d1324f7f21f273bf9a23",
-    "src/preparation_refresh_v1.rs": "fb8a879baf07fce1aab2239e564a5fb9b75535205ad22dbbb653b3e42455c08c",
     "src/preparation_refresh_v1/facts.rs": "ad2e992a03784e3bc3d9fa81984711272614d8cc5f027145614fe2109c201b83",
+    "src/preparation_refresh_v1.rs": "fb8a879baf07fce1aab2239e564a5fb9b75535205ad22dbbb653b3e42455c08c",
     "src/preparation_shared.rs": "e4c6395fea460c5193aba3dc39a90eee04893c49086a387e5bc82c2bfb2b48a6",
-    "src/preparation_v2.rs": "c5e2bc7202828b33bd147289df2d75426f7aa445f8358ecabbf5ce4b10ead669",
     "src/preparation_v2/facts.rs": "4e6253631c11b76c70ea317bc9893eb8f775c95a0d0e905456de7d53650fc01e",
+    "src/preparation_v2.rs": "c5e2bc7202828b33bd147289df2d75426f7aa445f8358ecabbf5ce4b10ead669",
     "src/result_record.rs": "0901be32558ecb0cfc0aa6fecffa0a62502b96513cca33f14a95fcda394601d5",
-    "src/sandbox.rs": "9a3a64ac91635739bef78213f74897596d0a452c0ab7dc2bd08d98c2ed5594c6",
     "src/sandbox/fixtures.rs": "fade8fde6144dcd20c4de7bc39ad443da65ee9c2061957b50e670486a9940e9e",
     "src/sandbox/handoff.rs": "1c44ddee050d0025ee10d398f0fd70ddd4e5d9864ee6e69d2e02851aadf08627",
     "src/sandbox/permit.rs": "e95ca0188373836fb4a4713a31f4d5ed3152349863395204ba36d105a584ff94",
     "src/sandbox/readoption.rs": "7f93036bcccaeaa2405025a67694040640b8f45cf0bf19013db90e50c460c39a",
-    "src/sandbox/registration.rs": "c41f6b390434578c5fdf3ed12974b4d7dff6e7e10495fa1f1cadf701ba3ba5db",
+    "src/sandbox/registration.rs": "ef837491b389095c837eedf7551c4878aea9d51e8c91e1812f54b559d99ffd2c",
     "src/sandbox/renewal.rs": "cad734fc3d3dfd87c1f7fb808b13f8b6ec612a456d0ecf2364e23678d11fcc67",
+    "src/sandbox.rs": "9a3a64ac91635739bef78213f74897596d0a452c0ab7dc2bd08d98c2ed5594c6",
     "src/scoped_presence.rs": "083ed0d88bcb73243bc90d4cc64524e33e0b9e84c17aac61b47bcd64f1b6f7f7",
     "src/started.rs": "a6eaf294088314db3b01432b470755a0f33dbf166edfa268b578e2ad1137e8b5",
     "src/startup.rs": "590d7c86ecc92a4d049c37fbba7818d01766b736eb51d58cf3a22d07182f8ba9",
@@ -127,5 +127,14 @@
     "tools/granted_closure_vectors.py": "0602501eaa36675c57593cd648dc27c2bdc6f18317300bf1e470ab61edccd355",
     "tools/preparation_v2_vectors.py": "1b4d6bec1963ef5bf12d52a50c0466658b879c795e8017ee0cd612dd68d4c67e",
     "tools/scoped_presence_vectors.py": "010a0a5b9e1f63bfe7b0ceca56d9f6265ab05b5e0756eccafcdcac2ba7fd83eb"
-  }
+  },
+  "method": "Pinned merged worker release, retaining the server shared-build-cache extension from its prior verified release.",
+  "compatibility_base_revision": "3e54e08a11b6b560c789220b5ed13032a0fc87de",
+  "compatibility_files": [
+    "README.md",
+    "artifacts/sandbox-v1.fixtures.json",
+    "artifacts/sandbox-v1.schema.json",
+    "src/sandbox/registration.rs",
+    "tests/sandbox.rs"
+  ]
 }

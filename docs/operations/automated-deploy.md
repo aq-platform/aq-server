@@ -476,6 +476,161 @@ old machine.
 machines with receivers, and the next `:main` worker reaches all three
 through `apply`.
 
+## Provider-records cutover for the aq-ms1 server
+
+Pause the server deploy timer before protected main publishes the first
+feature-on release. Use this one-time procedure before
+`~/.local/share/aq-ms1/deploy/deploy_server.py` starts the first server image
+built with `provider_records`. Select
+`ghcr.io/aq-platform/aq-server:sha-<full main commit>` from the successful
+`server-image.yml` run and use its verified digest reference as
+`cutover_image`. For a managed supervisor fleet, use the signed
+`ghcr.io/aq-platform/aq-supervisor-host:sha-<same commit>` receipt and
+[update the adapter's expected features](supervisor-base.md#install-the-host-adapter-update).
+Keep the existing Compose override that reads `AQ_SERVER_IMAGE` from
+`release.env`. Use the live stack's Compose command as `aqc` (see A6).
+Set `DEPLOY` to the live deploy configuration's `[deploy].state_dir` and
+`config` to the host path of the effective vault `config.toml`. On the dev overlay
+the effective file inside the container is `/vault/settlement/config.toml`
+when that file exists, otherwise `/vault/config.toml`. For a named vault volume,
+run the file edits below from a maintenance container with the same volume
+mounted read-write.
+
+The feature-on server requires control schema 3 and verified bundle digests
+for sandbox placement. Template pins on the old workers cannot satisfy that
+check. Keep admission paused from the worker upgrade through server cutover
+and bundle installation.
+
+1. Pause both deploy timers and owner availability, and wait for supervisors to
+   finish their current turns. Save the current `release.env` and deploy
+   `state.json` with the rollback files. Take the database backup **before**
+   the import command, which runs schema migrations. The normal deploy
+   backup taken after this step already contains the cutover.
+
+   ```sh
+   umask 077
+   backup=$(mktemp -d)
+   cp "$config" "$backup/config.toml"
+   cp "$DEPLOY/release.env" "$DEPLOY/state.json" "$backup/"
+   aqc exec -T postgres sh -ec '
+     export PGPASSWORD="$(cat /run/secrets/postgres_password)"
+     exec pg_dump -w -Fc --create -U agent_q -d agent_q
+   ' > "$backup/pre-cutover.dump"
+   aqc exec -T postgres pg_restore --list < "$backup/pre-cutover.dump"
+   ```
+
+2. Upgrade the desktop (`0.5.1+1a32692b`) and laptop (`0.5.1+05b2ca9a`)
+   before switching the server. Use a worker release built with
+   `provider_records` and the same harness catalog as the server. The
+   source pin `0342db01` supports bundle reports, but its worker-image
+   workflow builds with only `project_environments`. Check the actual
+   build flags before rolling it out through the hosted receiver, one
+   machine at a time. Retain the previous installers for rollback.
+
+3. Run the candidate image's importer against the live vault and database
+   with the legacy sections still present. This exits after writing the
+   records and leaves the listeners stopped in the one-off container.
+   Continue after it prints `Provider config cutover complete.`
+
+   ```sh
+   printf 'AQ_SERVER_IMAGE=%s\n' "$cutover_image" > "$backup/candidate.env"
+   aqc --env-file "$backup/candidate.env" run --rm --no-deps --pull always server '
+     export PGPASSWORD="$(cat /run/secrets/postgres_password)"
+     export DATABASE_URL="postgres://agent_q@postgres:5432/agent_q"
+     vault=/vault
+     if test -f /vault/settlement/config.toml; then vault=/vault/settlement; fi
+     exec aq-server import-provider-config --vault "$vault"
+   '
+   ```
+
+4. Copy the saved config to `$backup/clean.toml`. Remove these four keys and
+   all of their array entries and subtables from that copy.
+
+   - `intelligence.credentials`
+   - `intelligence.qualified_harnesses`
+   - `intelligence.accounting.sources`
+   - `profiled_execution.definition_bodies`
+
+   Keep the parent tables and their revisions, the material-store path,
+   runtime qualifications, policies and `[templates]`. The first startup can
+   import the unedited file, but after import every startup requires this edit.
+   Validate the edit and write it through the existing file so a bind mount
+   keeps the same inode.
+
+   ```sh
+   python3 - "$config" "$backup/config.toml" "$backup/clean.toml" <<'PY'
+   import os
+   import sys
+   import tomllib
+   from pathlib import Path
+
+   config, saved, edited = map(Path, sys.argv[1:])
+   original = saved.read_bytes()
+   clean = edited.read_bytes()
+   expected = tomllib.loads(original.decode())
+   found = tomllib.loads(clean.decode())
+   intelligence = expected.get("intelligence", {})
+   intelligence.pop("credentials", None)
+   intelligence.pop("qualified_harnesses", None)
+   intelligence.get("accounting", {}).pop("sources", None)
+   expected.get("profiled_execution", {}).pop("definition_bodies", None)
+   for document in (expected, found):
+       parent = document.get("intelligence", {})
+       if parent.get("accounting") == {}:
+           parent.pop("accounting")
+   if found != expected:
+       raise SystemExit("edited config differs outside the four imported keys")
+   with config.open("r+b") as live:
+       inode = os.fstat(live.fileno()).st_ino
+       if live.read() != original:
+           raise SystemExit("live config changed since the backup")
+       live.seek(0)
+       live.write(clean)
+       live.truncate()
+       live.flush()
+       os.fsync(live.fileno())
+   if config.stat().st_ino != inode:
+       raise SystemExit("config inode changed")
+   PY
+   python3 -I ~/.local/share/aq-ms1/deploy/deploy_server.py apply --image "$cutover_image"
+   ```
+
+5. Check readiness, the Anthropic and OpenAI provider records, and that
+   `aq commands` lists `provider.add` and `provider.login.import` for the
+   owner. Wait for fresh control reports with verified Claude and Codex
+   bundles on the upgraded machines and a fresh inventory for their
+   qualifications. Restore availability, run a Claude and a Codex canary,
+   and resume the server timer once both succeed. Resume the worker timer
+   once its tracked image is built with `provider_records`. Use the
+   [provider login import procedure](../implementation/provider-records.md#import-a-login-from-the-owners-machine)
+   when adding the Antigravity login.
+
+**Rollback.** Keep both timers stopped. Stop the server, restore the saved config
+through the same inode and restore the **pre-cutover** database dump. The
+restore drops database writes made since that dump. Restore the previous
+release pin and deploy state before recreating the server.
+
+```sh
+aqc stop server
+cat "$backup/config.toml" > "$config"
+aqc exec -T postgres sh -ec '
+  export PGPASSWORD="$(cat /run/secrets/postgres_password)"
+  exec psql -X -v ON_ERROR_STOP=1 -U agent_q -d postgres -c "DROP DATABASE agent_q WITH (FORCE)"
+'
+aqc exec -T postgres sh -ec '
+  export PGPASSWORD="$(cat /run/secrets/postgres_password)"
+  exec pg_restore --create --exit-on-error -U agent_q -d postgres
+' < "$backup/pre-cutover.dump"
+cp "$backup/release.env" "$backup/state.json" "$DEPLOY/"
+aqc up -d --no-deps --no-build --pull never --force-recreate server
+```
+
+For a managed fleet, restore the saved fleet image and adapter configuration
+with the existing host rollback. If reverting the worker rollout too, use the
+retained installers after the previous server is back.
+Check the previous image's readiness, then restore owner availability. Resume
+each timer once its tracked image is approved for the restored stack.
+
 ## Day to day
 
 - Status: `python3 -I ~/.local/share/aq/deploy/bin/deploy.py status`

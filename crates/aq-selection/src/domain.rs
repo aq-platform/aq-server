@@ -133,7 +133,7 @@ impl CapabilitySnapshot {
 }
 /// Operator authority to provision a specific profile/account/endpoint. Presence
 /// is separate from the node's installed binding and provider availability.
-#[derive(JsonSchema, Debug, Clone, Serialize, Deserialize)]
+#[derive(JsonSchema, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AuthorizedCredential {
     #[serde(default, skip_serializing_if = "crate::CredentialKind::is_api_key")]

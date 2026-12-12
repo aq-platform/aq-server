@@ -100,7 +100,14 @@ fn composites<'a>(base: &Base<'a>) -> Vec<Composite<'a>> {
 pub fn generate(records: &[Record], base: &Base<'_>) -> Result<Generated> {
     let mut generated = Generated::default();
     let mut names = BTreeSet::new();
+    // Keep the credential order of a registry installed before the cutover.
+    for record in records.iter().filter(|r| r.imported_credential.is_some()) {
+        generated.credentials.push(record.credential()?);
+    }
     for record in records {
+        if record.imported_credential.is_some() {
+            continue;
+        }
         generated.credentials.push(record.credential()?);
         for h in record.spec.harnesses() {
             names.insert(h.name.as_str());
@@ -270,8 +277,12 @@ pub fn compose(
         return Ok(None);
     }
     let mut config = base.cloned().unwrap_or_default();
+    let added = records
+        .iter()
+        .filter(|r| r.imported_credential.is_none())
+        .count();
     config.revision = (config.revision)
-        .checked_add(records.len() as u64)
+        .checked_add(added as u64)
         .filter(|r| *r <= i64::MAX as u64)
         .ok_or_else(|| invalid("registry revision"))?;
     config
