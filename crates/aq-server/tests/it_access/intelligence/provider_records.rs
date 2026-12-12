@@ -727,6 +727,7 @@ fn upload_only_record_has_a_stable_lineage_and_default_store() {
         sequence: 1,
         spec: spec("google", "antigravity_oauth_token"),
         enabled: true,
+        imported_credential: None,
     };
     let cfg = config();
     let first = aq_server::provider_records::build(&cfg, vec![record.clone()]).unwrap();
