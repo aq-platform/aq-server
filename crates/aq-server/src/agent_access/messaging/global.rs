@@ -5,6 +5,7 @@ mod inbox;
 mod marker;
 mod reads;
 pub mod reply;
+mod telemetry;
 mod writes;
 use super::{Envelope as Mail, append, digest, receipt, replay, sender_key};
 use crate::{AppState, authz::RequireOwner, error::AppError, store::User};
@@ -142,6 +143,10 @@ pub fn routes(state: &AppState) -> Router<AppState> {
             "/api/human/conversations/{conversation}/attachments/{attachment}/metadata",
             get(attachments::metadata),
         )
+        .route(
+            "/api/human/conversations/{conversation}/telemetry",
+            get(telemetry::for_owner),
+        )
         .merge(crate::owner_gates::routes())
         .layer(DefaultBodyLimit::max(131072))
         .layer(Extension(service.clone()))
@@ -162,6 +167,10 @@ pub fn supervisor_routes(state: &AppState) -> Router<AppState> {
         );
 
     let router = router
+        .route(
+            "/v1/supervisor/conversations/{conversation}/telemetry",
+            get(telemetry::for_supervisor),
+        )
         .route("/v1/supervisor/messages/send", post(inbox::send))
         .route("/v1/supervisor/inbox", post(inbox::list))
         .route("/v1/supervisor/inbox/body", post(inbox::body))

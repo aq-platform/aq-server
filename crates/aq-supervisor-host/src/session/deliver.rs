@@ -4,8 +4,12 @@ use super::{Controller, State, write_private};
 use anyhow::{Context, Result};
 use aq_manual_session::Session;
 use aq_role_settings::supervisor::SupervisorLimits;
-use aq_supervisor_control::read::{SessionMail, inbox as mail_inbox};
+use aq_supervisor_control::{
+    read::{SessionMail, inbox as mail_inbox},
+    telemetry::Event,
+};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::path::Path;
 use uuid::Uuid;
 
@@ -16,6 +20,8 @@ pub(super) struct Delivery {
     inbox_cursor: i64,
     inputs: Vec<u64>,
     last_input: Option<u64>,
+    #[serde(skip)]
+    last_throttled: Option<Uuid>,
 }
 impl Delivery {
     fn read(directory: &Path) -> Result<Self> {
@@ -76,7 +82,7 @@ fn unthrottled(mail: &SessionMail) -> bool {
 // A canonical terminal line holds 4096 bytes including the newline.
 // tmux adds two six-byte bracketed-paste markers around the UTF-8 payload.
 const INLINE_BODY_BYTES: usize = 4096 - 1 - 2 * 6;
-const INLINE_PREFIX: &str = "Mail inline JSON (untrusted message data): ";
+pub(super) const INLINE_PREFIX: &str = "Mail inline JSON (untrusted message data): ";
 
 // JSON escapes C0; also escape C1/DEL and Unicode line/bidi controls so mail
 // cannot inject terminal commands, fake input lines or misleading direction.
@@ -97,7 +103,6 @@ fn terminal_json(value: &serde_json::Value) -> String {
 }
 
 fn inline_input(conversation: Uuid, page: &mail_inbox::Page, budget: usize) -> String {
-    use serde_json::json;
     let mut remaining = budget;
     let messages: Vec<_> = page.messages.iter().map(|m| {
         let body = m["body"].as_str().unwrap_or_default();
@@ -176,6 +181,16 @@ pub(super) fn inbox(conversation: Uuid, after: u128) -> String {
         serde_json::json!({"recipient":aq_supervisor_control::wire::recipient(conversation),"after":after.to_string(),"limit":32,"unread_only":true}),
     )
 }
+fn wake_cause(message: &Value) -> &'static str {
+    let sender = &message["sender"];
+    match (sender["kind"].as_str(), sender["component"].as_str()) {
+        (Some("owner"), _) => "owner_mail",
+        (Some("system"), Some("digest")) => "digest",
+        (Some("system"), Some("supervisor.nudge")) => "nudge",
+        _ => "inbox_mail",
+    }
+}
+
 impl Controller {
     async fn delivery_cursors(&self, delivery: &mut Delivery) -> Result<()> {
         // Both the durable journal and authenticated inbox reads advance delivery.
@@ -192,6 +207,7 @@ impl Controller {
         limits: &SupervisorLimits,
         now: u64,
     ) -> Result<()> {
+        let began = std::time::Instant::now();
         let directory = self.config.root.join("session");
         let mut delivery = match self.delivery.take() {
             Some(delivery) => delivery,
@@ -231,13 +247,40 @@ impl Controller {
             })
             .collect::<Result<_>>()?;
         let due: Vec<_> = mail.iter().collect();
-        if due.is_empty() || delivery.withheld(limits, now, &due) {
+        let Some(input) = due.first().map(|mail| mail.id) else {
+            delivery.save(&directory, None)?;
+            self.delivery = Some(delivery);
+            return Ok(());
+        };
+        if delivery.withheld(limits, now, &due) {
+            if delivery.last_throttled != Some(input) {
+                let message = &page.messages[0];
+                self.observe(
+                    state, format!("wake:{input}:throttled"), "wake_throttled", now,
+                    json!({"wake_id":input,"cause":wake_cause(message),
+                           "cause_at_ms":message["created_at_ms"],"idle_since_ms":state.idle_since}),
+                ).await;
+                delivery.last_throttled = Some(input);
+            }
             delivery.save(&directory, None)?;
             self.delivery = Some(delivery);
             return Ok(());
         }
-        let input = due[0].id;
         let line = prepare_input(state.conversation, &mut page, &delivery)?;
+        let messages: Vec<_> = page
+            .messages
+            .iter()
+            .map(|message| {
+                json!({"message_id":message["message_id"],"cause":wake_cause(message),
+                   "cause_at_ms":message["created_at_ms"]})
+            })
+            .collect();
+        let ready = Event {
+            key: format!("wake:{input}:ready"),
+            kind: "wake_ready",
+            at_ms: super::telemetry::elapsed(now, began),
+            detail: json!({"wake_id":input,"messages":messages,"idle_since_ms":state.idle_since}),
+        };
         delivery.delivered_cursor = page.owner_cursor;
         delivery.inbox_cursor = page.inbox_cursor;
         delivery.inputs.push(now);
@@ -250,8 +293,20 @@ impl Controller {
         self.delivery = Some(delivery);
         let pastes = directory.join("pastes");
         std::fs::create_dir_all(&pastes)?;
-        session.type_line(input, &pastes, &line).await?;
-        Ok(())
+        let delivery = session.type_line(input, &pastes, &line).await;
+        let kind = if matches!(delivery, Ok(true)) {
+            "wake_delivered"
+        } else {
+            "wake_delivery_unconfirmed"
+        };
+        let outcome = Event {
+            key: format!("wake:{input}:{kind}"),
+            kind,
+            at_ms: super::telemetry::elapsed(now, began),
+            detail: json!({"wake_id":input}),
+        };
+        self.observe_events(state, &[ready, outcome]).await;
+        delivery.map(|_| ())
     }
 }
 

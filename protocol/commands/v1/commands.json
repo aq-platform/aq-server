@@ -12402,6 +12402,129 @@
     {
       "cli": [
         "session",
+        "supervisor",
+        "telemetry"
+      ],
+      "grant": "dashboard.read",
+      "kind": "read",
+      "name": "session.supervisor.telemetry",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:84eaaa483ea0c31cefc30276e4bb8360b5b74b56e3c076dc5fdaaf90e4f2ff25",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "after_sequence": {
+                "maximum": 9223372036854775807,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "conversation_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "from_ms": {
+                "description": "Unix time in milliseconds",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "limit": {
+                "default": 50,
+                "maximum": 100,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "session_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "through_sequence": {
+                "maximum": 9223372036854775807,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "until_ms": {
+                "description": "Unix time in milliseconds",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "conversation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/human/conversations/{conversation}/telemetry"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:84eaaa483ea0c31cefc30276e4bb8360b5b74b56e3c076dc5fdaaf90e4f2ff25",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "after_sequence": {
+                "maximum": 9223372036854775807,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "conversation_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "from_ms": {
+                "description": "Unix time in milliseconds",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "limit": {
+                "default": 50,
+                "maximum": 100,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "session_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "through_sequence": {
+                "maximum": 9223372036854775807,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "until_ms": {
+                "description": "Unix time in milliseconds",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "conversation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/conversations/{conversation}/telemetry"
+          }
+        }
+      },
+      "summary": "Read a supervisor conversation's recorded wake, turn, usage and lifecycle telemetry",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "session",
         "usage"
       ],
       "grant": "dashboard.read",
@@ -14985,7 +15108,7 @@
           }
         }
       },
-      "summary": "Page a supervisor's mailbox, newest first, as message.inbox holds it (owner mail and internal mail): sender, subject line, time and read state, without bodies; never marks mail read (global supervisor and owner)",
+      "summary": "Page a supervisor's mailbox, newest first, as message.inbox holds it (owner mail and internal mail): resolved sender, time, thread, subject line, body (cut at 2048 bytes and flagged body_truncated), attachment names, read state, and delivery and acknowledgment as separate facts; never marks mail read (global supervisor and owner)",
       "target": {
         "rule": "own"
       }
@@ -15003,7 +15126,7 @@
       "principals": {
         "owner": {
           "body": "query",
-          "params_digest": "sha256:2f6dfa1728aefee2268ac897970c97a0cc9ae2df23d00f735453fb11ade3a20f",
+          "params_digest": "sha256:72d3a42b7b362a95134044b750ae388715ab06230a10c1f78fa2e1e7e3501502",
           "params_schema": {
             "additionalProperties": false,
             "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
@@ -15013,10 +15136,22 @@
                 "minLength": 1,
                 "type": "string"
               },
+              "max_bytes": {
+                "default": 16384,
+                "maximum": 16384,
+                "minimum": 1024,
+                "type": "integer"
+              },
               "message_id": {
                 "maxLength": 128,
                 "minLength": 1,
                 "type": "string"
+              },
+              "offset": {
+                "default": 0,
+                "description": "Byte offset in the UTF-8 body: 0, or a body_next_offset or next_offset the server returned",
+                "minimum": 0,
+                "type": "integer"
               }
             },
             "required": [
@@ -15032,7 +15167,7 @@
         },
         "supervisor": {
           "body": "query",
-          "params_digest": "sha256:2f6dfa1728aefee2268ac897970c97a0cc9ae2df23d00f735453fb11ade3a20f",
+          "params_digest": "sha256:72d3a42b7b362a95134044b750ae388715ab06230a10c1f78fa2e1e7e3501502",
           "params_schema": {
             "additionalProperties": false,
             "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
@@ -15042,10 +15177,22 @@
                 "minLength": 1,
                 "type": "string"
               },
+              "max_bytes": {
+                "default": 16384,
+                "maximum": 16384,
+                "minimum": 1024,
+                "type": "integer"
+              },
               "message_id": {
                 "maxLength": 128,
                 "minLength": 1,
                 "type": "string"
+              },
+              "offset": {
+                "default": 0,
+                "description": "Byte offset in the UTF-8 body: 0, or a body_next_offset or next_offset the server returned",
+                "minimum": 0,
+                "type": "integer"
               }
             },
             "required": [
@@ -15060,7 +15207,7 @@
           }
         }
       },
-      "summary": "One message of a supervisor's mailbox with its body and attachments; never marks it read (global supervisor and owner)",
+      "summary": "A bounded chunk of one message body of a supervisor's mailbox, from offset (default 0) for at most max_bytes (1024 to 16384, default 16384, so the whole body); never marks it read (global supervisor and owner)",
       "target": {
         "rule": "own"
       }
