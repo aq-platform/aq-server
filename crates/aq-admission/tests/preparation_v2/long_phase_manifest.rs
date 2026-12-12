@@ -142,3 +142,63 @@ fn long_phase_opencode_manifest_requires_container_confinement_without_terminal_
         Text::new(aq_session_protocol::NATIVE_CONFINEMENT_CAPABILITY).unwrap();
     assert!(long().validate_for_manifest(&manifest).is_err());
 }
+
+#[test]
+fn codex_rollout_accepts_both_versions_and_refuses_unlisted_versions() {
+    for interactive in [false, true] {
+        let mut m = codex_sandbox(&["aq.harness.container-confinement"]);
+        m.terminal.input_enabled = interactive;
+        if interactive {
+            m.harness.adapter.id = Text::new("aq.codex-result-local-adapter").unwrap();
+        }
+        for version in ["0.166.0", "0.177.3"] {
+            m.harness.cli_version = Text::new(version).unwrap();
+            long().validate_for_manifest(&m).unwrap();
+            aq_admission::preparation_refresh_v1::PhasePolicy {
+                schema_version: 3,
+                maximum_preparation_ms: 30000,
+                maximum_execution_lease_ms: 900000,
+                maximum_observation_ms: 2000,
+            }
+            .validate_for_manifest(&m)
+            .unwrap();
+        }
+        m.harness.cli_version = Text::new("0.177.4").unwrap();
+        assert_eq!(
+            aq_admission::preparation_refresh_v1::PhasePolicy {
+                schema_version: 3,
+                maximum_preparation_ms: 30000,
+                maximum_execution_lease_ms: 900000,
+                maximum_observation_ms: 2000,
+            }
+            .validate_for_manifest(&m)
+            .unwrap_err()
+            .0,
+            "long execution requires explicit interactive Codex or docker-local Claude or Codex manifest"
+        );
+        assert_eq!(
+            long().validate_for_manifest(&m).unwrap_err().0,
+            "long execution requires explicit interactive Codex or docker-local Claude or Codex manifest"
+        );
+    }
+}
+
+#[test]
+fn published_rollout_policy_uses_the_pinned_catalog_version() {
+    let mut m = codex_sandbox(&[]);
+    m.terminal.input_enabled = true;
+    m.harness.adapter.id = Text::new("aq.codex-result-local-adapter").unwrap();
+    m.harness.cli_version = Text::new("0.177.3").unwrap();
+    let policy = aq_admission_rollout::preparation_v2::PhasePolicy {
+        schema_version: 3,
+        maximum_preparation_ms: 30000,
+        maximum_execution_lease_ms: 900000,
+        maximum_observation_ms: 2000,
+    };
+    policy.validate_for_manifest(&m).unwrap();
+    m.harness.cli_version = Text::new("0.177.4").unwrap();
+    assert_eq!(
+        policy.validate_for_manifest(&m).unwrap_err().0,
+        "long execution requires explicit interactive Codex manifest"
+    );
+}
