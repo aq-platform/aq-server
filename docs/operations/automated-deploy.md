@@ -478,6 +478,85 @@ through `apply`.
 
 ## Provider-records cutover for the aq-ms1 server
 
+### Failed preparation of dbab77ef (2026-12-12)
+
+Operation `62569db4-00b3-42db-8be8-f45b33f1c518` was reported as
+`build_failed`, exit 1, with empty detail, while the server remained on
+`91a4bc6b`. The task's operator report identifies successful server-image
+run `49005512275`, CI run `49005512277`, and merge-group run `49002788807`.
+These are reported evidence, not host logs collected by this checkout.
+
+The repository reproduces a preparation refusal: the workflow now builds
+`project_environments,supervisor_full_access,provider_records`, whereas the
+reported installed adapter expects
+`project_environments,supervisor_full_access`. `release-pair.py pull` rejects
+that receipt before pulling any image; `check-image` rejects the feature-on
+server label after pull/inspect, before executing the importer help check.
+Both return 1 and write the expected and actual features to stderr. Run
+`python3 scripts/test-release-pair.py ReleaseTests.test_pre_cutover_host_refuses_feature_on_release_with_actionable_stderr`
+to exercise both paths with fixture receipts and images. This reproduces the
+suspected gate, but does not establish which command failed on the host.
+
+The installed `deploy_server.py`, `deploy.py` and release adapter are host-owned;
+they are not the repository's `scripts/deploy.py`. Repository host-control
+already drains stderr and stdout into a bounded, redacted failed receipt and
+preserves that detail at settlement. Its focused regression is
+`cargo test -p aq-host-control --locked --lib host::tests::a_failing_build_settles_with_command_exit_code_and_redacted_tail`.
+An old installed binary, or a wrapper that captures stderr without forwarding
+it, still needs a host update. Do not infer the cause of the empty historical
+detail from the repository's current implementation.
+
+Remaining owner/host steps, in order (no redeploy for diagnosis):
+
+1. Retain the original operation row, receipt, host-control journal and build
+   wrapper log for the operation ID above. Identify the installed host-control
+   binary revision, its configured `build` argv and the adapter's expected
+   feature string. Preserve the installed scripts, with secrets omitted from
+   evidence. The predecessor reported that its sandbox's `aq operation show`
+   returned 404 and neither `gh` nor Docker was installed. This local fixture
+   reproduction does not verify the original host failure; collecting those
+   host artifacts is not a prerequisite for completing the local diagnosis.
+2. Using the host service's existing read identities, download the receipt
+   from run `49005512275` using the
+   [production qualification procedure](supervisor-base.md#production-qualification).
+   For an unmigrated host, use its existing `ms1-release-<SHA>-<attempt>`
+   artifact and `ms1-release.json` filename. Take `server_digest` from that
+   receipt. From the qualified checkout, run the following preparation-only
+   check, retaining its stderr and exit status. It pulls/inspects the image;
+   it does not activate it or connect to the database.
+
+   ```sh
+   python3 -I scripts/release-pair.py check-image server "$server_digest" \
+     dbab77efa1cf1a547555a308efdd54e76c2e0ede \
+     project_environments,supervisor_full_access \
+     > /tmp/aq-provider-records-check.stdout 2> /tmp/aq-provider-records-check.stderr
+   check_status=$?
+   cat /tmp/aq-provider-records-check.stderr
+   printf 'check-image exit: %s\n' "$check_status"
+   ```
+
+   Expected: exit 1 and `server image feature set mismatch`, naming both
+   feature strings. Compare it to the retained original build log before
+   declaring the incident's root cause confirmed.
+3. Install the repository's stderr-capturing `aq-host-control` binary and
+   restart only its host service, following [host setup](host-control.md#host-setup).
+   Update any build wrapper that swallows a child's stderr to forward it to
+   its own stderr before returning nonzero. Keep helper JSON stdout separate.
+   Verify with an isolated spool and a failing build command that stderr
+   survives in the receipt and operation detail; do not use a live deploy as
+   the diagnostic test. A host-wrapper fix cannot be specified or verified
+   until its installed source and original log are available.
+4. Obtain the owner's choice of cutover or a separately scoped dual pair.
+   Feature-off dual publishing is deferred by the owner; no compatibility
+   release is supplied here. For cutover, keep deployment paused and execute
+   steps 1–5 below, including the pre-import database backup, feature-on worker
+   upgrades, importer, config cleanup, adapter feature update, bundle reports
+   and both canaries. Changing only the adapter's expected features is
+   insufficient. Resume automation only after those checks pass. Retain the
+   previous server/fleet pair and worker installers for the rollback below.
+
+### Cutover procedure
+
 Pause the server deploy timer before protected main publishes the first
 feature-on release. Use this one-time procedure before
 `~/.local/share/aq-ms1/deploy/deploy_server.py` starts the first server image

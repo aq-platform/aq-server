@@ -347,3 +347,35 @@ fn every_environment_runtime_pair_gets_its_own_qualification() {
         google[1].qualification.version
     );
 }
+
+#[test]
+fn codex_rollout_definitions_pin_the_updated_recipe_and_content_revision() {
+    let config = configured(&["claude"]);
+    let records = [record(1, spec("openai", "codex_chatgpt_auth"))];
+    let generated = generate(&records, &config.base()).unwrap();
+    let harness = generated
+        .harnesses
+        .iter()
+        .find(|h| h.harness == "codex")
+        .unwrap();
+    assert_eq!(harness.cli_version, "0.177.3");
+    let definition = generated
+        .definitions
+        .iter()
+        .find(|d| d.artifact == harness.adapter)
+        .unwrap();
+    let mut body: Value = serde_json::from_str(&definition.body).unwrap();
+    assert_eq!(body["profile"], "codex-0.166-docker-local-result-local-v1");
+    assert_eq!(
+        body["recipe"]["digest"],
+        "78a73f84885dc2831af173eca344c269e8191025055b89c00c3d352d4d19564c"
+    );
+    assert_eq!(
+        definition.artifact.version,
+        generated_version(&Digest::of(definition.body.as_bytes()))
+    );
+    body["recipe"]["digest"] =
+        json!("453e000ecaa7f18d8c575fe37e03e2bcb875e45e94abcd4b55f789478111bbd9");
+    let previous = Digest::of(body.to_string().as_bytes());
+    assert_ne!(definition.artifact.version, generated_version(&previous));
+}

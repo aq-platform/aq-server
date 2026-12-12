@@ -215,6 +215,8 @@ async fn run(
         ))
         .with(aq_machine_control::settings_backend::OwnerSwitch::new(pool))
         .global_conversation(global.as_ref().ok().copied().flatten());
+    #[cfg(feature = "scoped_playbooks")]
+    let service = service.with(aq_playbook_authoring::scoped_settings::Settings(pool));
     #[cfg(feature = "provider_records")]
     let service = service.with(aq_provider_records::settings::Settings(pool));
     let response = match (request, global, available) {

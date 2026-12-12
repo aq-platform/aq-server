@@ -127,6 +127,7 @@ dependencies = [
 name = "aq-admission"
 version = "0.1.13"
 dependencies = [
+ "aq-admission 0.3.4",
  "aq-harness-catalog",
  "aq-lifecycle-protocol",
  "aq-session-protocol",
@@ -140,6 +141,20 @@ dependencies = [
 [[package]]
 name = "aq-admission"
 version = "0.3.5"
+dependencies = [
+ "aq-harness-catalog",
+ "aq-lifecycle-protocol",
+ "aq-session-protocol",
+ "schemars",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
+name = "aq-admission"
+version = "0.3.4"
 dependencies = [
  "aq-harness-catalog",
  "aq-lifecycle-protocol",
@@ -672,7 +687,9 @@ dependencies = [
 name = "aq-playbook-authoring"
 version = "0.1.0"
 dependencies = [
+ "aq-delivery",
  "aq-internal-work",
+ "aq-playbook-host",
  "aq-playbooks-compiler",
  "aq-playbooks-model",
  "aq-playbooks-runner",
