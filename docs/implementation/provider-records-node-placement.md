@@ -67,3 +67,54 @@ subsequently passed, as did the final locked test runs above. An initial
 `cargo test -p aq-selection --test selection --offline` exited 101 because
 `autocfg 1.5.1` was not cached; the online locked run passed. The final lockfile
 adds only the dependencies required by the updated shared-session package.
+
+## Delivery retry: parser checks after the worker pin update
+
+The required `fmt and clippy` job also runs
+`python3 scripts/test-observation-parsers.py`. Reproducing that command against
+the retained tree failed (11 tests, 9 failures and 5 subtest errors): its
+expected worker revision and both parser digests still described the previous
+worker archive. The required worker revision changes the shared normalization
+source, which contributes to both Claude and Codex parser identities.
+
+The test fixtures now pin revision
+`0342db018a654e005098aaa7bbf5714f969b56f8` and the parser digests computed from
+that verified archive. The unchanged production example correctly reports
+parser drift for both harnesses. Codex-only authorization tests use a qualified
+Claude fixture or request the Codex check explicitly; qualification, rollback,
+tamper rejection and fresh-observation checks remain covered. No production
+parser authorization is added by these test fixtures.
+
+`PYTHONPYCACHEPREFIX=/tmp/aq-pycache python3 scripts/test-observation-parsers.py`
+now passes all 11 tests. Python caches and Rust build output stay under `/tmp`.
+
+Retry checks (all Rust commands use `CARGO_TARGET_DIR=/tmp/aq-target`):
+
+| Command | Retry outcome |
+| --- | --- |
+| `cargo fmt --all --check` | Passed. |
+| `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` | Passed. |
+| `PYTHONPYCACHEPREFIX=/tmp/aq-pycache python3 scripts/check-worker-candidate.py --official` | Passed, worker revision `0342db018a654e005098aaa7bbf5714f969b56f8`. |
+| `PYTHONPYCACHEPREFIX=/tmp/aq-pycache python3 scripts/test-worker-session-vendor.py` | 3 passed. |
+| `PYTHONPYCACHEPREFIX=/tmp/aq-pycache python3 scripts/test-migration-catalog.py` | 2 passed. |
+| `PYTHONPYCACHEPREFIX=/tmp/aq-pycache python3 scripts/test-renumber-migrations.py` | 7 passed. |
+| `PYTHONPYCACHEPREFIX=/tmp/aq-pycache python3 scripts/check-session-contract.py` | Passed. |
+| `PYTHONPYCACHEPREFIX=/tmp/aq-pycache python3 scripts/check-playbook-source.py` | Passed, 544 files verified. |
+| `PYTHONPYCACHEPREFIX=/tmp/aq-pycache python3 scripts/check-lifecycle-contract.py` | Passed. |
+| `python3 scripts/migration_catalog.py` | Passed, 274 migrations. |
+| `python3 scripts/build-budget.py` | Passed ceilings, 74 test binaries and 144,713 server library lines; history comparison unavailable. |
+| `python3 scripts/renumber-migrations.py --check` | Exit 2, no Git metadata. |
+| `PYTHONPYCACHEPREFIX=/tmp/aq-pycache python3 scripts/check-workflow-keys.py` | Exit 1, PyYAML unavailable. `/usr/bin/python3` also lacks it; attempted installation could not run because Python has no pip. |
+| `cargo test -p aq-selection --test selection --locked` | 61 passed, including bundle-based Antigravity selection and legacy template selection. |
+| `cargo test -p aq-server --test it_native --features provider_records --locked -- native_placement::bundle` | 3 passed: verified bundle reports, fetch-wait/refusal messages, admission fence report loss, and image/bundle startup recipe pins. |
+| `cargo test -p aq-server --test it_native --features provider_records --locked -- native_placement::sandbox_registration` | 1 passed, empty template harness set accepted. |
+| `cargo test -p aq-server --test it_native --features provider_records --locked -- permit_fixture_conformance::` | 5 passed, including frozen transport, source pins and shared-build-cache compatibility. |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed. |
+| `cargo clippy -p aq-server --locked --features recovery-test-support --lib --test it_server -- -D warnings` | Passed. |
+| `cargo clippy -p aq-updater --all-targets --locked --features test-verifier -- -D warnings` | Passed. |
+
+The retry adds no migration or test target. The source diff was reviewed against
+the sandbox's starting files. Database-backed control/poll/work-view flows,
+live worker execution and external PR CI remain unrun. Git fetch/merge and a
+history-based budget comparison remain unavailable because neither Git metadata
+nor `/aq/main` is present. The runner supplied the integrated main tree.
