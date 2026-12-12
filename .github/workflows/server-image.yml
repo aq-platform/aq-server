@@ -11,24 +11,8 @@ on:
   push:
     branches: [main]
   pull_request:
-    paths:
-      - scripts/deploy.py
-      - scripts/test-deploy.py
-      - scripts/demo.sh
-      - scripts/repin-project.py
-      - scripts/repin-template.py
-      - scripts/test-deployment-names.py
-      - scripts/check-deployment-names.py
-      - docs/operations/deployment-name-inventory.json
-      - scripts/release-images.py
-      - scripts/test-release-images.py
-      - scripts/release-pair.py
-      - scripts/ms1-release.py
-      - scripts/test-release-pair.py
-      - Dockerfile.supervisor-fleet
-      - Dockerfile
-      - Dockerfile.supervisor-host
-      - .github/workflows/server-image.yml
+  # Check the queue's combined tree even when the PR alone had no drift.
+  merge_group:
 
 permissions:
   contents: read

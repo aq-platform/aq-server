@@ -131,3 +131,22 @@ def test_profile_binding_keeps_existing_environment(monkeypatch, tmp_path):
         "policy": {"id": "policy", "digest": "digest"}, "permissions": [],
     }, {})
     assert binding["allowed_environments"] == ["aq-ms1-docker-local-claude"]
+
+
+def test_inventory_check_rejects_drift_in_checked_out_tree(tmp_path):
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    checker = scripts / "check-deployment-names.py"
+    checker.write_bytes((SCRIPTS / checker.name).read_bytes())
+    inventory = tmp_path / "docs/operations/deployment-name-inventory.json"
+    inventory.parent.mkdir(parents=True)
+    inventory.write_text("[]")
+
+    clean = subprocess.run([sys.executable, str(checker)], capture_output=True, text=True)
+    assert clean.returncode == 0, clean.stderr
+
+    (tmp_path / "combined-change.txt").write_text("ms" + "1\n")
+    drift = subprocess.run([sys.executable, str(checker)], capture_output=True, text=True)
+    assert drift.returncode != 0
+    assert "Deployment-name inventory differs: combined-change.txt" in drift.stderr
+
