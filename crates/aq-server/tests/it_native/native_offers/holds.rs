@@ -1787,6 +1787,221 @@ async fn a_held_delivery_result_waits_for_an_owner_retry_which_resets_its_return
     assert_eq!(attempts(&c).await, 2);
 }
 
+async fn delivery_retry_case(
+    reason: &str,
+) -> (Case, aq_delivery::git_grant::fake::FakeGitHttp, Uuid, Uuid) {
+    let mut c = setup().await;
+    let repository = c.env.frozen.project.binding.repository_id;
+    let git_root = &c
+        .env
+        .env
+        .state
+        .source_retention
+        .as_ref()
+        .unwrap()
+        .config
+        .git_root;
+    let git =
+        aq_delivery::git_grant::fake::FakeGitHttp::start(git_root, repository, "refs/heads/main")
+            .await;
+    let (offer, grant) = super::git_grant::granted_offer(&mut c, &git).await;
+    let attempt = offer.offered.lifecycle_binding.attempt_id;
+    native_offer::fail(&c, attempt).await;
+    let report = seed_failed_check(&c, attempt, &grant).await;
+    sqlx::query(
+        "UPDATE delivery_decisions SET decision='held',reason=$2,update_from_main=NULL WHERE result_id=$1",
+    )
+    .bind(report)
+    .bind(reason)
+    .execute(&c.env.env.pool)
+    .await
+    .unwrap();
+    second_slot(&c).await;
+    (c, git, attempt, report)
+}
+
+async fn record_delivery_return_settlement(pool: &sqlx::PgPool, predecessor: Uuid, report: Uuid) {
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SELECT set_config('aq.settlement_owner','aq.settlement-owner.auto.1',true)")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO profiled_auto_settlements
+         (report_id,attempt_id,policy_actor,disposition,reason,evidence,created_at_ms,updated_at_ms)
+         VALUES($1,$2,'aq.settlement.default-policy@1','rework_required','checks_failed',
+                '{\"decided_by\":\"playbook\",\"decision\":\"work.return\"}',1000,1000)",
+    )
+    .bind(report)
+    .bind(predecessor)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn explicit_redispatch_keeps_the_stopped_results_claim_until_retry() {
+    use aq_delivery::retained_publication;
+    use aq_server::profiled_execution::replacement;
+    let (mut c, _git, predecessor, report) = delivery_retry_case("actorless_lineage").await;
+    let pool = c.env.env.pool.clone();
+    let task = c.env.lineage.task_id;
+    let revision: String =
+        sqlx::query_scalar("SELECT report_digest FROM profiled_result_reports WHERE report_id=$1")
+            .bind(report)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let identity = retained_publication::identity(
+        &pool,
+        c.env.lineage.project_id,
+        report,
+        &revision,
+        c.env.frozen.project.binding.repository_id,
+    )
+    .await
+    .unwrap();
+    // An earlier dispatch exists. The authorized redispatch therefore takes
+    // the existing-dispatch path, even before the delivery playbook runs again.
+    sqlx::query(
+        "WITH prior AS (
+           UPDATE playbook_host_operations SET command_name='branch.publish',status='refused'
+           WHERE request#>>'{result_ready,result_id}'=$1::uuid::text
+           RETURNING operation_id,request
+         )
+         INSERT INTO retained_publication_dispatches(report_id,operation_id,request,target)
+         SELECT $1,operation_id,request,'{}' FROM prior",
+    )
+    .bind(report)
+    .execute(&pool)
+    .await
+    .unwrap();
+    record_delivery_return_settlement(&pool, predecessor, report).await;
+    let redispatch =
+        retained_publication::authorize_redispatch(&pool, &identity, Uuid::new_v4(), c.env.actor)
+            .await
+            .unwrap();
+    assert_eq!(redispatch["state"], "authorized");
+    assert_eq!(redispatch["hold_cleared"], true);
+    let state = &c.env.env.state;
+    let at = (state.clock)().timestamp_millis() as u64;
+    let assessment = replacement::assess_task(state, task, at).await.unwrap();
+    let candidate = assessment.replacement().expect("B4 proofs are present");
+    assert!(matches!(
+        replacement::release(state, task, candidate).await,
+        Err(aq_server::error::AppError::Conflict(reason))
+            if reason == aq_delivery::git_grant::PUBLICATION_REDISPATCH_PENDING
+    ));
+    nothing_offered(&c).await;
+    assert_eq!(attempts(&c).await, 1);
+    assert!(holds_claim(&c, predecessor).await);
+
+    // Delivery projects the old return after redispatch. This projection does
+    // not stand for a new policy decision on the redispatched result.
+    sqlx::query(
+        "INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms,update_from_main)
+         SELECT $1,$2,'returned','checks_failed',(extract(epoch FROM created_at)*1000)::bigint+1,false
+         FROM retained_publication_redispatch_requests WHERE report_id=$1",
+    )
+    .bind(report)
+    .bind(task)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(matches!(
+        replacement::release(state, task, candidate).await,
+        Err(aq_server::error::AppError::Conflict(reason))
+            if reason == aq_delivery::git_grant::PUBLICATION_REDISPATCH_PENDING
+    ));
+    nothing_offered(&c).await;
+    assert_eq!(attempts(&c).await, 1);
+    assert!(holds_claim(&c, predecessor).await);
+
+    owner_actions(&mut c).await;
+    let (status, response) = retry(&c, Uuid::new_v4(), Some("Replace this result")).await;
+    assert_eq!(status, 200, "{response}");
+    assert_eq!(response["data"]["disposition"], "confirmed", "{response}");
+    let successor = super::node_slots::offered(&c, 2).await;
+    assert_eq!(successor.offered.offer.manifest.bindings.task_id, task);
+    assert_eq!(attempts(&c).await, 2);
+}
+
+#[tokio::test]
+async fn held_results_are_never_offered_even_after_a_legacy_claim_release() {
+    for reason in ["actorless_lineage", "not_mergeable", "policy"] {
+        let (c, _git, predecessor, _) = delivery_retry_case(reason).await;
+        nothing_offered(&c).await;
+        assert!(holds_claim(&c, predecessor).await, "{reason}");
+        let pool = &c.env.env.pool;
+        // Model a retained claim-release receipt written by the old scheduler.
+        // The delivery decision still belongs to this exact result.
+        sqlx::query(
+            "INSERT INTO profiled_replacement_releases
+             SELECT a.attempt_id,a.task_id,'failed_attempt_replacement',
+                h.state#>>'{stop,receipt,digest}',h.state#>>'{retention,receipt,digest}',
+                h.state#>>'{effects,receipt,digest}',1,$2
+             FROM execution_attempts a JOIN profiled_authority_hot h USING(attempt_id)
+             WHERE a.attempt_id=$1",
+        )
+        .bind(predecessor)
+        .bind((c.env.env.state.clock)().timestamp_millis())
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE execution_attempts SET holds_task=false WHERE attempt_id=$1")
+            .bind(predecessor)
+            .execute(pool)
+            .await
+            .unwrap();
+        nothing_offered(&c).await;
+        assert_eq!(attempts(&c).await, 1, "{reason}");
+    }
+}
+
+#[tokio::test]
+async fn a_recorded_delivery_return_can_retry_and_history_names_its_policy() {
+    let (c, _git, predecessor, report) = delivery_retry_case("checks_failed").await;
+    let pool = &c.env.env.pool;
+    // A completed delivery return has both the exact settlement and its
+    // projected decision. Stop, source and effect proofs were already present.
+    record_delivery_return_settlement(pool, predecessor, report).await;
+    sqlx::query(
+        "UPDATE delivery_decisions SET decision='returned',update_from_main=false WHERE result_id=$1",
+    )
+    .bind(report)
+    .execute(pool)
+    .await
+    .unwrap();
+    let offer = super::node_slots::offered(&c, 2).await;
+    let successor = offer.offered.lifecycle_binding.attempt_id;
+    let starts = aq_human_work::history::starts(pool, &[successor])
+        .await
+        .unwrap();
+    assert_eq!(
+        starts[&successor].view(),
+        serde_json::json!({
+            "mechanism": "delivery_return",
+            "actor": "aq.delivery.playbook",
+            "reason": "checks_failed",
+            "predecessor_attempt_id": predecessor,
+        })
+    );
+    let mut conn = pool.acquire().await.unwrap();
+    assert_eq!(
+        aq_delivery::result_guard::hold_if_protected(
+            &mut conn,
+            (c.env.lineage.task_id, successor, Uuid::new_v4()),
+            None,
+            (c.env.env.state.clock)().timestamp_millis(),
+        )
+        .await
+        .unwrap(),
+        None,
+        "a documented policy return does not make the successor actorless",
+    );
+}
+
 /// S8's delivery driver released the claim. Reopening the store and reconnecting the
 /// worker must not turn that held task into a new attempt/session, even when Graph is ready.
 #[tokio::test]

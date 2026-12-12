@@ -222,6 +222,55 @@ async fn work_return_retries_a_contended_settlement_for_the_same_result() {
 }
 
 #[tokio::test]
+async fn delivery_return_rechecks_hold_and_redispatch_after_expiry_selection() {
+    use aq_delivery::retained_publication::HOST_REFUSAL_HOLD;
+    use aq_playbook_domain::delivery_decisions::HOLD_EXPIRED;
+
+    let env = auto_env("not_required", axum::http::StatusCode::OK).await;
+    let pool = env.f.db.pool().await;
+    let report = env.report.report_id;
+    let task = env.f.selection.lineage.task_id;
+    sqlx::query(
+        "INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms)
+         VALUES($1,$2,'held',$3,$4)",
+    )
+    .bind(report)
+    .bind(task)
+    .bind(HOST_REFUSAL_HOLD)
+    .bind(NOW as i64)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(send_back(&env, "checks_failed").await, Settled::Stale);
+
+    sqlx::query("UPDATE delivery_decisions SET reason='not_mergeable' WHERE result_id=$1")
+        .bind(report)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(send_back(&env, HOLD_EXPIRED).await, Settled::Stale);
+
+    // The expiry sweep already selected the result when redispatch cleared its hold.
+    sqlx::query("DELETE FROM delivery_decisions WHERE result_id=$1")
+        .bind(report)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO retained_publication_redispatch_requests(operation_id,report_id,actor_id,request)
+         VALUES($1,$2,$3,'{}')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(report)
+    .bind(env.f.actor)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(send_back(&env, HOLD_EXPIRED).await, Settled::Stale);
+    assert!(env.holds_task().await);
+}
+
+#[tokio::test]
 async fn delivery_return_cannot_release_a_predecessor_with_an_exhausted_retry_budget() {
     use aq_admission::transport::ProcessOutcome;
     use aq_server::{
