@@ -1,4 +1,8 @@
-# MS1 supervisor base from protected main
+# AQ supervisor base from protected main
+
+Examples use default deployment names. For an existing installation, preserve
+its configured units, Compose project, images and state paths; see
+[existing host configuration](deployment-name-audit.md#existing-host-configuration).
 
 `server-image.yml` builds the server and supervisor base in parallel on a
 protected `refs/heads/main` push to `aq-platform/aq-server`. Both builds check
@@ -10,7 +14,7 @@ builds `Dockerfile.supervisor-fleet` from the pulled base digest with a fixture
 for the host-owned Claude executable. `verify-fleet` checks the base layers,
 launch configuration, both executable checksums and behavior, and the fixture
 checksum under the fleet's native UID. The qualification below checks the
-installed native closure on MS1. The publishing job signs the receipt by digest
+installed native closure on AQ. The publishing job signs the receipt by digest
 with its GitHub Actions Sigstore identity. The job summary records both image
 digests, the features and the digest of the signed receipt.
 
@@ -18,20 +22,20 @@ The server remains at `ghcr.io/aq-platform/aq-server:sha-<full SHA>`. The
 supervisor's `ghcr.io/aq-platform/aq-supervisor-host:sha-<full SHA>` is an OCI
 index with one Linux amd64 base manifest and an `io.agent-q.server-image`
 annotation naming the matching `server@sha256:…`. The tag locates the receipt.
-MS1 verifies the receipt signature against the publishing workflow's identity,
+AQ verifies the receipt signature against the publishing workflow's identity,
 `push` event, main ref and requested SHA, then consumes the base manifest by
 digest. The supervisor base contains the controller and bundled playbooks CLI.
-MS1 supplies its approved native tools when composing the fleet image.
+AQ supplies its approved native tools when composing the fleet image.
 
 Grant the protected workflow publish access to the supervisor GHCR package
-and give MS1's existing read-only `DOCKER_CONFIG` access to both packages.
+and give AQ's existing read-only `DOCKER_CONFIG` access to both packages.
 The PR job has read-only permissions and only the protected publication job
-can sign receipts that MS1 accepts. For a failed publication, rerun the failed
+can sign receipts that AQ accepts. For a failed publication, rerun the failed
 jobs of the protected push.
 
 ## Install the host adapter update
 
-The production `release.py` is installed on MS1. Take the helper from the
+The production `release.py` is installed on AQ. Take the helper from the
 qualified protected revision containing this change. `$Q` below is that
 revision's pristine archive, and `$HC` is the installed host-control directory.
 The host-control service needs Docker Buildx and cosign v3.1.3 in its `PATH`.
@@ -39,10 +43,10 @@ Use the [pinned cosign installation](../operations.md#cosign). Sigstore
 verification reads the same `DOCKER_CONFIG` as the adapter's Docker commands.
 
 ```sh
-HC=~/.local/share/aq-ms1/deploy/host-control
-python3 "$Q/scripts/test-ms1-release-images.py"
+HC=~/.local/share/aq/deploy/host-control
+python3 "$Q/scripts/test-release-images.py"
 cp "$HC/release.py" "$HC/release.py.bak-$(date -u +%Y%m%dT%H%M%SZ)"
-install -m 0644 "$Q/scripts/ms1-release-images.py" "$HC/ms1-release-images.py"
+install -m 0644 "$Q/scripts/release-images.py" "$HC/release-images.py"
 ```
 
 In `release.py`, replace the Dockerfile cache rewrite and the local base build
@@ -53,7 +57,7 @@ environment when calling the helper.
 
 ```python
 supervisor_base_image = sp.check_output(
-    ['python3', '-I', str(Path(__file__).with_name('ms1-release-images.py')),
+    ['python3', '-I', str(Path(__file__).with_name('release-images.py')),
      'supervisor-base', '--commit', commit, '--server-image', server_image,
      '--features', 'project_environments,supervisor_full_access'],
     text=True,
@@ -85,8 +89,8 @@ adapter update, restore the saved `release.py`.
    ```sh
    receipt_dir=$(mktemp -d)
    gh run download "$run_id" --repo aq-platform/aq-server \
-     --name "ms1-release-$sha-$run_attempt" --dir "$receipt_dir"
-   cat "$receipt_dir/ms1-release.json"
+     --name "release-$sha-$run_attempt" --dir "$receipt_dir"
+   cat "$receipt_dir/release.json"
    ```
 
    For a text-only client, the successful `build and publish` job's check
@@ -94,12 +98,12 @@ adapter update, restore the saved `release.py`.
 
    ```sh
    gh api "repos/aq-platform/aq-server/check-runs/$publish_check_id/annotations" \
-     --jq '.[] | select(.title == "MS1 release image digests") | .message'
+     --jq '.[] | select(.title == "AQ release image digests") | .message'
    ```
 
    Record the run ID, attempt, SHA, both build job wall times, the artifact's
    `server_digest` and `supervisor_digest`, and the signed OCI receipt digest
-   from the job summary. On MS1, pass `ghcr.io/aq-platform/aq-server@<server_digest>`
+   from the job summary. On AQ, pass `ghcr.io/aq-platform/aq-server@<server_digest>`
    as `--server-image` to the installed `supervisor-base` command. Confirm
    that it returns `ghcr.io/aq-platform/aq-supervisor-host@<supervisor_digest>`.
    With a different server digest or features it should exit nonzero before
@@ -112,7 +116,7 @@ adapter update, restore the saved `release.py`.
    operation ID and successful receipt. Require the server's readiness
    `source_revision` and the live fleet image's OCI revision to equal the
    requested SHA. Compare the fleet image's feature label with the receipt.
-   Run [`verify-fleet`](host-control.md#ms1-immutable-image-preparation) using
+   Run [`verify-fleet`](host-control.md#aq-immutable-image-preparation) using
    the pulled base and composed image IDs and the approved native manifest.
    Run the existing native preflight, including the Claude digest and version
    and all four Codex closure digests for the configured harnesses. Verify the

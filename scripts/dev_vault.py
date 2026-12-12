@@ -48,14 +48,14 @@ def paths():
 
 
 def intelligence_section():
-    """Opt-in operator [intelligence] tables (MS1: a subscription-login
+    """Opt-in operator [intelligence] tables (AQ: a subscription-login
     credential and its material store). Configuration only, never login bytes:
     those enter through `aq-server import-login`."""
     name = os.environ.get("AQ_DEV_INTELLIGENCE_FILE")
     if not name:
         return "", ""
     text, tables = operator_tables(Path(name))
-    # MS1: optionally also the matching [profiled_execution] tables and the
+    # AQ: optionally also the matching [profiled_execution] tables and the
     # private result-media store the dashboard's Results view requires.
     if "intelligence" not in tables or not set(tables) <= {"intelligence", "intelligence_preferences_file", "profiled_execution", "result_media", "provider_quota"}:
         raise ValueError("AQ_DEV_INTELLIGENCE_FILE must contain only [intelligence] (and [profiled_execution], [result_media]) tables")
@@ -204,7 +204,7 @@ file = "/run/aq-dev/terminal_protection_key"
     root_options, operator_tables = intelligence_section()
     config = root_options + config + operator_tables
     if target.exists() and target.read_text() != config:
-        # MS1: an operator may replace only the appended operator section of an
+        # AQ: an operator may replace only the appended operator section of an
         # existing vault (revisioned [intelligence]/[profiled_execution]); every
         # generated table must be byte-identical.
         # The origin follows the published URL, so an older vault with the

@@ -11,7 +11,7 @@ from dataclasses import replace
 
 import pytest
 
-spec = importlib.util.spec_from_file_location("ms1_deploy", Path(__file__).with_name("ms1-deploy.py"))
+spec = importlib.util.spec_from_file_location("deploy", Path(__file__).with_name("deploy.py"))
 deploy = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(deploy)
 
@@ -69,7 +69,7 @@ class FakeHost:
         return self.running
 
     def rendered(self, image):
-        return {"name": "aq-ms1", "services": {"server": {"image": image, "user": "10001", "ports": self.ports},
+        return {"name": self.cfg.project_name, "services": {"server": {"image": image, "user": "10001", "ports": self.ports},
                                                 "dev-state-init": {"image": image}, "postgres": {"image": "pg"}}}
 
     def start(self, image):
@@ -187,7 +187,7 @@ class FakeHost:
 
 @pytest.fixture
 def cfg(tmp_path):
-    path = tmp_path / "ms1-deploy.toml"
+    path = tmp_path / "deploy.toml"
     path.write_text(f"""
 [deploy]
 state_dir = "{tmp_path / 'state'}"
@@ -198,7 +198,7 @@ ready_timeout_secs = 30
 reconnect_timeout_secs = 30
 backups_keep = 2
 [compose]
-project_name = "aq-ms1"
+project_name = "aq"
 project_dir = "/srv/aq"
 files = ["/srv/aq/compose.yaml"]
 """)
@@ -724,10 +724,26 @@ def test_an_unavailable_installation_driver_rolls_the_release_back(cfg, answer, 
 
 
 def test_the_installation_namespace_must_be_a_uuid(cfg, tmp_path):
-    path = tmp_path / "ms1-deploy.toml"
+    path = tmp_path / "deploy.toml"
     text = path.read_text().replace("[compose]", 'playbook_namespace = "installation"\n[compose]')
     path.write_text(text)
     with pytest.raises(ValueError, match="playbook_namespace"):
         deploy.Config.load(path)
     path.write_text(text.replace('"installation"', f'"{NAMESPACE}"'))
     assert deploy.Config.load(path).playbook_namespace == NAMESPACE
+
+
+def test_existing_host_names_are_kept_by_configuration(cfg):
+    cfg = replace(cfg, project_name="aq-ms1")
+    assert cfg.container == "aq-ms1-server-1"
+    assert cfg.postgres == "aq-ms1-postgres-1"
+    d, host = deployer(cfg)
+    d.apply()
+    assert state(cfg)["current"]["image"] == NEW_REF
+    calls = []
+    real_host = deploy.Host(cfg)
+    real_host.run = lambda args, **kwargs: calls.append(args) or ""
+    real_host.compose("config")
+    assert calls[0][calls[0].index("--project-name") + 1] == "aq-ms1"
+    d.rollback(restore_backup=True)
+    assert state(cfg)["current"]["image"] == OLD_REF
