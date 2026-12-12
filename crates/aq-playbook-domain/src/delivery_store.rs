@@ -69,7 +69,7 @@ impl Latest {
 pub trait DeliveryPort: Send + Sync {
     /// Results waiting for a decision, at most `limit`, the longest
     /// unannounced first. `project` limits them to one project. Results with a
-    /// decision on them are not returned.
+    /// decision on them, or revoked/cancelled attempts, are not returned.
     async fn pending(&self, project: Option<Uuid>, limit: u32) -> Result<Vec<Pending>>;
     /// The latest result of `task`, if it has one.
     async fn latest(&self, task: Uuid) -> Result<Option<Latest>>;
@@ -109,6 +109,7 @@ impl DeliveryPort for PgDelivery {
              JOIN profiled_launches l ON l.attempt_id=a.attempt_id \
              LEFT JOIN delivery_tasks t ON t.task_id=a.task_id \
              WHERE a.kind='profiled_v1' AND a.holds_task AND ah.state#>>'{stop,kind}'='stopped' \
+             AND ah.state->'revoked'='false'::jsonb AND ah.state->>'cancellation_id' IS NULL \
              AND ($1::uuid IS NULL OR (l.execution_spec#>>'{lifecycle,project_id}')::uuid=$1) \
              AND NOT EXISTS(SELECT 1 FROM delivery_decisions d WHERE d.result_id=h.report_id) \
              AND NOT EXISTS(SELECT 1 FROM profiled_auto_settlements s WHERE s.report_id=h.report_id AND s.reason='workspace_expansion_requested') \
@@ -615,6 +616,7 @@ async fn recover_held_delivery(
              ORDER BY o.completed_at_ms DESC,o.operation_id DESC LIMIT 1
          ) check_run ON d.reason IN ('returns_exhausted','not_mergeable','checks_timed_out',$3)
          WHERE d.decision='held' AND a.holds_task
+         AND ah.state->'revoked'='false'::jsonb AND ah.state->>'cancellation_id' IS NULL
          AND (s.reason IS NULL OR d.reannounced_refusal IS DISTINCT FROM s.reason)
          AND (d.reason='publish_conflict' OR (d.reason='not_mergeable' AND check_run.status='passed')
               OR (d.reason=$3 AND check_run.status IS NOT NULL)

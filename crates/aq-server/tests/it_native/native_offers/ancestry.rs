@@ -1681,6 +1681,110 @@ async fn policy_held_failure() -> (Fixture, NativeOffer, Uuid) {
 }
 
 #[tokio::test]
+async fn quarantined_cancelled_result_retry_recovers_and_offers_the_retained_head() {
+    use aq_server::profiled_execution::{cancellation, replacement};
+
+    let (mut f, first, report) = policy_held_failure().await;
+    let pool = f.case.env.env.pool.clone();
+    let task = f.case.env.lineage.task_id;
+    let predecessor = first.offered.lifecycle_binding.attempt_id;
+    let now = (f.case.env.env.state.clock)().timestamp_millis();
+    // The incident has a confirmed push and verified stop, but no delivery decision.
+    sqlx::query("DELETE FROM delivery_decisions WHERE result_id=$1")
+        .bind(report)
+        .execute(&pool)
+        .await
+        .unwrap();
+    cancellation::cancel(
+        &f.case.env.env.state,
+        predecessor,
+        Uuid::new_v4(),
+        "harness_silence",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        aq_delivery::git_grant::cancelled_failed_report(&pool, task)
+            .await
+            .unwrap(),
+        Some(report),
+        "stop receipt and pushed task head are verified"
+    );
+    sqlx::query("INSERT INTO stall_quarantines(attempt_id,lineage_id,reason,escalation,held,action_id,created_at_ms) VALUES($1,$2,'harness_silence','owner','{}',$3,$4)")
+        .bind(predecessor).bind(task).bind(Uuid::new_v4()).bind(now - 1)
+        .execute(&pool).await.unwrap();
+    let facts = || async {
+        sqlx::query_as::<_, (String, String)>("SELECT state#>>'{retention,kind}',state#>>'{effects,kind}' FROM profiled_authority_hot WHERE attempt_id=$1")
+            .bind(predecessor).fetch_one(&pool).await.unwrap()
+    };
+    assert_eq!(facts().await, ("pending".into(), "unknown".into()));
+    assert_eq!(
+        replacement::assess_task(&f.case.env.env.state, task, now as u64)
+            .await
+            .unwrap(),
+        replacement::Assessment::Blocked("stall_quarantined")
+    );
+    let operation = Uuid::new_v4();
+    for _ in 0..2 {
+        let (status, receipt) = super::holds::retry_with(
+            &f.case,
+            operation,
+            Some("Harness silence resolved; resume retained work"),
+            false,
+        )
+        .await;
+        assert_eq!(status, 200, "{receipt}");
+        assert_eq!(receipt["data"]["disposition"], "confirmed", "{receipt}");
+    }
+    assert_eq!(facts().await, ("retained".into(), "quiescent".into()));
+    let releases: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM profiled_replacement_releases WHERE attempt_id=$1",
+    )
+    .bind(predecessor)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(releases, 1);
+    let mut conn = pool.acquire().await.unwrap();
+    let overrides = aq_machine_control::holds::overrides(&mut conn, task)
+        .await
+        .unwrap();
+    assert_eq!(overrides.len(), 1);
+    assert_eq!(overrides[0].hold_code, "stall_quarantined");
+    drop(conn);
+
+    // Run the real native poll, export, publication, acceptance and grant paths.
+    let second = f.offer().await;
+    let successor = &second.offered.offer.binding;
+    assert_ne!(successor.attempt_id, predecessor);
+    assert_eq!(
+        successor.assignment_generation,
+        first.offered.offer.binding.assignment_generation + 1
+    );
+    let (base, lease, _) = f.grant(&second).await;
+    assert_eq!(base, OLD);
+    assert_eq!(
+        lease.as_deref(),
+        Some(MERGE),
+        "the worker starts at the retained task head"
+    );
+    let granted = super::handoff::granted(&mut f.case, &second).await;
+    assert_eq!(
+        granted.original.grant.binding.attempt_id,
+        successor.attempt_id
+    );
+    assert_eq!(f.affected_attempts().await, 2);
+    assert_eq!(
+        f.task_heads
+            .lock()
+            .unwrap()
+            .get(&aq_delivery::commands::task_branch(task))
+            .map(String::as_str),
+        Some(MERGE)
+    );
+}
+
+#[tokio::test]
 async fn policy_hold_retry_carries_the_exact_failed_patch_to_one_successor() {
     let (mut f, first, report) = policy_held_failure().await;
     let pool = f.case.env.env.pool.clone();
