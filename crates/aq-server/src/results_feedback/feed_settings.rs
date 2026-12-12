@@ -16,7 +16,7 @@ pub static PATTERNS: &[Pattern] = &[Pattern {
     class: Class::Global,
     value_type: "object",
     summary: "Results feed progress window and Graph task projection refresh",
-    grammar: "Positive progress_window_ms (how long a finished spec stays in progress), sync_interval_ms (at least 1000) and sync_page_size (1 to 200 tasks per Graph page).",
+    grammar: "Positive progress_window_ms (how long a finished spec stays in progress), review_scan_limit (reports inspected per needs_review page), sync_interval_ms (at least 1000) and sync_page_size (1 to 200 tasks per Graph page).",
     replaces: None,
 }];
 
@@ -26,6 +26,7 @@ pub struct FeedSettings {
     pub progress_window_ms: i64,
     pub sync_interval_ms: u64,
     pub sync_page_size: u16,
+    pub review_scan_limit: usize,
 }
 impl Default for FeedSettings {
     fn default() -> Self {
@@ -33,12 +34,14 @@ impl Default for FeedSettings {
             progress_window_ms: 7 * 24 * 60 * 60 * 1000,
             sync_interval_ms: 60_000,
             sync_page_size: 50,
+            review_scan_limit: 1000,
         }
     }
 }
 impl FeedSettings {
     pub fn valid(&self) -> bool {
         self.progress_window_ms > 0
+            && self.review_scan_limit > 0
             && self.sync_interval_ms >= 1000
             && (1..=200).contains(&self.sync_page_size)
     }
@@ -106,7 +109,7 @@ impl Backend for Store {
         if !settings.valid() {
             return Err(Error::invalid(
                 request.member.key,
-                "A positive progress window, an interval of at least 1000 ms and a page size of 1 to 200 are required.",
+                "A positive progress window and review scan limit, an interval of at least 1000 ms and a page size of 1 to 200 are required.",
             ));
         }
         let changed = aq_settings::changed_fields(request.member.key, &before, &after);

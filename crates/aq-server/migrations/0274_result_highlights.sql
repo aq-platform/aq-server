@@ -30,12 +30,15 @@ CREATE UNIQUE INDEX result_highlights_spec ON result_highlights(project_id,label
 CREATE INDEX result_highlights_feed ON result_highlights(delivered_at_ms DESC,id DESC);
 CREATE INDEX result_highlights_project_feed ON result_highlights(project_id,delivered_at_ms DESC,id DESC);
 -- The per-attempt feed pages in SQL; these keep its newest-first pages indexed.
+CREATE INDEX result_presentation_report ON result_presentations(report_id) WHERE report_id IS NOT NULL;
+CREATE INDEX result_feed_task ON result_revision_pins(task_id,submitted_at_ms DESC,report_id DESC);
+CREATE INDEX result_feed_family ON result_revision_pins(result_id);
 CREATE INDEX result_feed_project ON result_revision_pins(project_id,submitted_at_ms DESC,report_id DESC);
 CREATE INDEX result_reports_supersedes ON profiled_result_reports(supersedes) WHERE supersedes IS NOT NULL;
 CREATE TABLE result_feed_settings (
  singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton), revision bigint NOT NULL DEFAULT 1,
  value jsonb NOT NULL
 );
-INSERT INTO result_feed_settings(value) VALUES ('{"progress_window_ms":604800000,"sync_interval_ms":60000,"sync_page_size":50}');
+INSERT INTO result_feed_settings(value) VALUES ('{"progress_window_ms":604800000,"sync_interval_ms":60000,"sync_page_size":50,"review_scan_limit":1000}');
 
-UPDATE meta SET value='268' WHERE key='state_format_version';
+UPDATE meta SET value='274' WHERE key='state_format_version';

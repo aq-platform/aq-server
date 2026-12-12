@@ -1,7 +1,9 @@
 use super::*;
 use aq_server::{
     milestones::present::{Present, store},
-    results_feedback::highlights::{ObservedTask, finish_scan, highlights, observe, progress},
+    results_feedback::highlights::{
+        ObservedTask, finish_scan, highlights, observe, observe_scan, progress,
+    },
 };
 
 fn task(
@@ -300,4 +302,200 @@ async fn highlight_flow() {
         json!(milestone)
     );
     assert!(inspector["data"]["next_cursor"].is_null());
+
+    // Bulk historical claims exercise SQL pagination above the former 1,000
+    // result cap. Disable owner triggers only for synthetic fixture creation;
+    // all route reads use the normal database role and router.
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role=replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "WITH copies AS (
+          SELECT gen_random_uuid() AS id,gen_random_uuid() AS op,r.*
+          FROM profiled_result_reports r CROSS JOIN generate_series(1,5000) n WHERE report_id=$1
+         ), bodies AS (
+          SELECT *,convert_to((convert_from(report_bytes,'UTF8')::jsonb ||
+           jsonb_build_object('report_id',id,'operation_id',op))::text,'UTF8') AS body FROM copies
+         )
+         INSERT INTO profiled_result_reports(report_id,attempt_id,node_id,operation_id,supersedes,
+          report_bytes,report_digest,receipt_bytes,outcome_artifact_id)
+         SELECT id,attempt_id,node_id,op,NULL,body,encode(sha256(body),'hex'),
+          convert_to((convert_from(receipt_bytes,'UTF8')::jsonb || jsonb_build_object(
+           'report_id',id,'operation_id',op,'report_digest',encode(sha256(body),'hex')))::text,'UTF8'),
+          outcome_artifact_id FROM bodies",
+    ).bind(report.report_id).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO result_aggregates(result_id) SELECT report_id FROM profiled_result_reports WHERE report_id<>$1")
+        .bind(report.report_id).execute(&mut *tx).await.unwrap();
+    sqlx::query(
+        "INSERT INTO result_revision_pins SELECT r.report_id,r.report_id,r.report_digest,$2,$3,$4,
+         '{\"revision\":\"0\",\"requirements\":[]}'::jsonb FROM profiled_result_reports r WHERE r.report_id<>$1",
+    ).bind(report.report_id).bind(project).bind(Uuid::new_v4()).bind(now-1000)
+        .execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO result_assessments(report_id) SELECT report_id FROM result_revision_pins WHERE report_id<>$1")
+        .bind(report.report_id).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM profiled_result_reports")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 5001);
+    // Match the complete projection of the exact read, including presentation
+    // and the assessment version, before checking a second SQL page.
+    let detail_path = format!(
+        "/api/v1/results/{}/revisions/{}",
+        report.report_id,
+        inspector["data"]["items"][0]["revision"]["revision"]
+            .as_str()
+            .unwrap()
+    );
+    let (status, detail) = send(&app, "GET", &detail_path, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    let (status, all) = send(&app, "GET", "/api/v1/results", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{all}");
+    assert_eq!(all["data"]["items"].as_array().unwrap().len(), 20);
+    assert_eq!(all["data"]["items"][0], detail["data"]);
+    let cursor = all["data"]["next_cursor"].as_str().unwrap();
+    let (status, next) = send(
+        &app,
+        "GET",
+        &format!("/api/v1/results?cursor={cursor}"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{next}");
+    assert_eq!(next["data"]["items"].as_array().unwrap().len(), 20);
+    assert!(
+        next["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| all["data"]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|old| old["revision"]["report_id"] != item["revision"]["report_id"]))
+    );
+    let (status, inspector) = send(&app, "GET", &path, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{inspector}");
+    assert_eq!(inspector["data"]["items"].as_array().unwrap().len(), 1);
+}
+
+// A full scan must be visible before deciding a label has no open work.
+#[tokio::test]
+async fn complete_scan_considers_new_tasks_and_removals_before_celebrating() {
+    let f = fixture().await;
+    let pool = f.db.pool().await;
+    let project = f.selection.lineage.project_id;
+    let (first, later, removed) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let baseline = [
+        task(first, "First", &["spec"], "active", Some(2), 1, 100),
+        task(removed, "Retired", &["spec"], "active", None, 1, 100),
+    ];
+    assert_eq!(
+        observe_scan(&pool, project, &baseline, 100).await.unwrap(),
+        0
+    );
+    // Graph's first page can contain only the completion, while a later page
+    // introduces a new open task. The retired task also disappears this scan.
+    let scan = [
+        task(first, "First", &["spec"], "completed", Some(2), 2, 200),
+        task(later, "Later", &["spec"], "active", None, 1, 200),
+    ];
+    assert_eq!(observe_scan(&pool, project, &scan, 200).await.unwrap(), 0);
+    let entries = progress(&pool, Some(project), 200, 500).await.unwrap();
+    assert_eq!((entries[0].tasks_completed, entries[0].tasks_total), (1, 2));
+    // Dropping the open task and completing the remaining task in one scan
+    // must not let the removed task suppress the spec card.
+    let scan = [
+        task(first, "First", &["spec"], "active", Some(2), 3, 300),
+        task(later, "Later", &["spec"], "active", None, 1, 200),
+    ];
+    assert_eq!(observe_scan(&pool, project, &scan, 300).await.unwrap(), 0);
+    let scan = [task(
+        first,
+        "First",
+        &["spec"],
+        "completed",
+        Some(2),
+        4,
+        400,
+    )];
+    assert_eq!(observe_scan(&pool, project, &scan, 400).await.unwrap(), 1);
+    assert_eq!(observe_scan(&pool, project, &scan, 400).await.unwrap(), 0);
+    let cards = highlights(&pool, Some(project), None, 10).await.unwrap();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].delivered_tasks.len(), 1);
+    assert_eq!(cards[0].delivered_tasks[0].title, "First");
+}
+
+#[tokio::test]
+async fn failed_blocked_canceled_and_incomplete_milestones_have_no_highlight() {
+    Box::pin(undelivered_milestones()).await;
+}
+async fn undelivered_milestones() {
+    for outcome in [
+        transport::ProcessOutcome::Failed,
+        transport::ProcessOutcome::Unknown,
+    ] {
+        let (f, start, mut report) = prepare(true, false).await;
+        let pool = f.db.pool().await;
+        let project = f.selection.lineage.project_id;
+        let id = f.selection.lineage.task_id;
+        let now = (f.state.clock)().timestamp_millis();
+        sqlx::query("INSERT INTO result_task_policies(project_id,task_id,revision,requirements) VALUES($1,$2,1,'[]')")
+            .bind(project).bind(id).execute(&pool).await.unwrap();
+        store(
+            &f.state,
+            project,
+            report.binding.attempt_id,
+            Present {
+                api_version: 1,
+                attempt_id: None,
+                headline: "Checkout is available".into(),
+                summary: "Customers can now place orders. Staff can focus on fulfillment.".into(),
+                demo_url: None,
+                files: vec![],
+            },
+        )
+        .await
+        .unwrap();
+        let auth = context(&f).await;
+        stopped::record(&f.state, &auth, &native_started::stop_request(&start))
+            .await
+            .unwrap();
+        report.outcome = outcome;
+        report.conclusion = Label::new("Outcome: blocked; waiting for a dependency").unwrap();
+        results::record(&f.state, &auth, &report).await.unwrap();
+        // Failed or blocked attempts leave the Graph task active. A complete
+        // presentation alone must not publish it, including on a later scan.
+        for version in [1, 2] {
+            let scan = [task(id, "Checkout", &[], "active", None, version, now)];
+            assert_eq!(observe_scan(&pool, project, &scan, now).await.unwrap(), 0);
+        }
+        let scan = [task(id, "Checkout", &[], "canceled", None, 3, now)];
+        assert_eq!(observe_scan(&pool, project, &scan, now).await.unwrap(), 0);
+        assert!(
+            highlights(&pool, Some(project), None, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+    // A delivered milestone without a presentation also earns no card.
+    let (f, _, report) = prepare(true, true).await;
+    let pool = f.db.pool().await;
+    let project = f.selection.lineage.project_id;
+    let id = f.selection.lineage.task_id;
+    let now = (f.state.clock)().timestamp_millis();
+    sqlx::query("INSERT INTO result_task_policies(project_id,task_id,revision,requirements) VALUES($1,$2,1,'[]')")
+        .bind(project).bind(id).execute(&pool).await.unwrap();
+    results::record(&f.state, &context(&f).await, &report)
+        .await
+        .unwrap();
+    let scan = [task(id, "Checkout", &[], "active", None, 1, now)];
+    observe_scan(&pool, project, &scan, now).await.unwrap();
+    let scan = [task(id, "Checkout", &[], "completed", None, 2, now)];
+    assert_eq!(observe_scan(&pool, project, &scan, now).await.unwrap(), 0);
 }

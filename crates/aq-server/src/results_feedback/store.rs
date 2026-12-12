@@ -937,11 +937,6 @@ pub(super) struct FeedFilter<'a> {
 }
 /// A feed position: the last item's submitted time and report ID.
 pub(super) type FeedKey = (i64, Uuid);
-/// Rows one `needs_review` request inspects before it returns a short page
-/// with a cursor, so a sparse filter never turns into an unbounded scan.
-const REVIEW_SCAN: usize = 1000;
-/// Items rebuilt at once; each rebuild is several short queries.
-const DETAIL_CONCURRENCY: usize = 8;
 async fn feed_rows(
     state: &AppState,
     user: &User,
@@ -957,12 +952,16 @@ async fn feed_rows(
     rows.into_iter().map(Pin::decode).collect()
 }
 async fn details(state: &AppState, user: &User, pins: &[Pin]) -> Result<Vec<Detail>> {
-    use futures_util::{StreamExt, TryStreamExt};
-    futures_util::stream::iter(pins.iter().cloned())
-        .map(|p| async move { detail(state, user, &p).await })
-        .buffered(DETAIL_CONCURRENCY)
-        .try_collect()
-        .await
+    let ids: Vec<Uuid> = pins.iter().map(|p| p.report).collect();
+    let rows = sqlx::query(include_str!("feed_details.sql"))
+        .bind(&ids)
+        .bind(user.id)
+        .bind((state.clock)().timestamp_millis())
+        .fetch_all(&state.store.pool)
+        .await?;
+    rows.into_iter()
+        .map(|row| serde_json::from_value(row.get("detail")).map_err(|_| ApiError::unavailable()))
+        .collect()
 }
 /// One newest-first page, paged in SQL after `after`. Returns the items and
 /// the position to continue from when more may follow.
@@ -983,7 +982,10 @@ pub(super) async fn feed(
             .flatten();
         return Ok((details(state, user, &pins).await?, next));
     }
-    // Review state is derived per item, so scan bounded chunks.
+    // Review state is projected in batches, so scan Settings-bounded chunks.
+    let scan_limit = super::feed_settings::FeedSettings::load(&state.store.pool)
+        .await
+        .review_scan_limit;
     let chunk = (limit + 1).max(32);
     let mut out = Vec::new();
     let mut position = after;
@@ -1004,7 +1006,7 @@ pub(super) async fn feed(
         if exhausted {
             return Ok((out, None));
         }
-        if scanned >= REVIEW_SCAN {
+        if scanned >= scan_limit {
             return Ok((out, position));
         }
     }

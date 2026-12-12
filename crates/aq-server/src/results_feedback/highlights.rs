@@ -85,6 +85,27 @@ pub async fn observe(
     tasks: &[ObservedTask],
     now_ms: i64,
 ) -> Result<usize> {
+    observe_tasks(pool, project, tasks, now_ms, false).await
+}
+
+/// Applies a whole Graph scan atomically, including removals and the baseline.
+/// No completion decision may see only the first page of a scan.
+pub async fn observe_scan(
+    pool: &PgPool,
+    project: Uuid,
+    tasks: &[ObservedTask],
+    now_ms: i64,
+) -> Result<usize> {
+    observe_tasks(pool, project, tasks, now_ms, true).await
+}
+
+async fn observe_tasks(
+    pool: &PgPool,
+    project: Uuid,
+    tasks: &[ObservedTask],
+    now_ms: i64,
+    complete_scan: bool,
+) -> Result<usize> {
     let mut tx = pool.begin().await.map_err(db)?;
     lock_project(&mut tx, project).await?;
     let baseline: bool = sqlx::query_scalar(
@@ -145,6 +166,9 @@ pub async fn observe(
             delivered.push(task);
         }
     }
+    if complete_scan {
+        finish_scan_tx(&mut tx, project, &ids, now_ms).await?;
+    }
     let mut written = 0;
     let mut labels = BTreeSet::new();
     for task in delivered {
@@ -163,6 +187,17 @@ pub async fn observe(
 pub async fn finish_scan(pool: &PgPool, project: Uuid, seen: &[Uuid], now_ms: i64) -> Result<()> {
     let mut tx = pool.begin().await.map_err(db)?;
     lock_project(&mut tx, project).await?;
+    finish_scan_tx(&mut tx, project, seen, now_ms).await?;
+    tx.commit().await.map_err(db)?;
+    Ok(())
+}
+
+async fn finish_scan_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    project: Uuid,
+    seen: &[Uuid],
+    now_ms: i64,
+) -> Result<()> {
     sqlx::query(
         "UPDATE result_task_projection SET live=false,observed_at_ms=$3
          WHERE project_id=$1 AND live AND NOT (task_id=ANY($2))",
@@ -170,7 +205,7 @@ pub async fn finish_scan(pool: &PgPool, project: Uuid, seen: &[Uuid], now_ms: i6
     .bind(project)
     .bind(seen)
     .bind(now_ms)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await
     .map_err(db)?;
     sqlx::query(
@@ -179,10 +214,9 @@ pub async fn finish_scan(pool: &PgPool, project: Uuid, seen: &[Uuid], now_ms: i6
     )
     .bind(project)
     .bind(now_ms)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await
     .map_err(db)?;
-    tx.commit().await.map_err(db)?;
     Ok(())
 }
 
@@ -300,8 +334,7 @@ async fn scan(
 ) -> Result<usize> {
     let pool = &state.store.pool;
     let mut cursor: Option<String> = None;
-    let mut seen = Vec::new();
-    let mut written = 0;
+    let mut observed = Vec::new();
     loop {
         let raw = crate::agent_access::task_page(
             graph,
@@ -316,16 +349,13 @@ async fn scan(
             .flatten()
             .filter_map(|node| ObservedTask::from_node(node, workspace))
             .collect();
-        let now = (state.clock)().timestamp_millis();
-        written += observe(pool, project, &tasks, now).await?;
-        seen.extend(tasks.iter().map(|t| t.task_id));
+        observed.extend(tasks);
         cursor = raw["next_cursor"].as_str().map(str::to_owned);
         if cursor.is_none() {
             break;
         }
     }
-    finish_scan(pool, project, &seen, (state.clock)().timestamp_millis()).await?;
-    Ok(written)
+    observe_scan(pool, project, &observed, (state.clock)().timestamp_millis()).await
 }
 
 /// Keeps the task projection current on the interval set in Settings.
