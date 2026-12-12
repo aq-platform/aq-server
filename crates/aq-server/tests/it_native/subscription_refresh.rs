@@ -942,9 +942,23 @@ async fn owner_import_is_the_newest_codex_login_and_must_be_a_chatgpt_login() {
         assert!(format!("{error:#}").contains("not a Codex ChatGPT login"));
     }
     assert!(rows(&c).await.is_empty());
-    // The owner's current login (any account) becomes the newest version, and
-    // the session's next lease serves it.
-    let owners = codex_login("owner", NOW as i64 + 7);
+    // An operator import cannot change the account bound to this credential.
+    let error = import(codex_login("other", NOW as i64 + 7))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "the login file holds no newer login than the stored one"
+    );
+    assert!(rows(&c).await.is_empty());
+    let (_, version, body) = lease(&c, id).await;
+    assert_eq!(
+        (version.as_deref(), body.as_slice()),
+        (Some("0"), stored.as_slice())
+    );
+    // The owner's current login for the same account becomes the newest
+    // version, and the session's next lease serves it.
+    let owners = codex_login("acct", NOW as i64 + 7);
     assert_eq!(import(owners.clone()).await.unwrap(), 1);
     let (_, version, body) = lease(&c, id).await;
     assert_eq!(

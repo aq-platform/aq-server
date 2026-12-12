@@ -581,3 +581,164 @@ fn machine_scope_is_enforced_by_inventory_and_selection_without_a_secret_file() 
         Err(AdmissionError::Forbidden)
     ));
 }
+
+/// API import shares the operator lineage, including replay, account fencing,
+/// old lease supersession, and metadata-only receipts.
+#[tokio::test]
+async fn login_import_versions_refusals_and_private_receipts() {
+    let (db, state, _) = setup_with_environment().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut reg = state.config.intelligence.as_ref().unwrap().config.clone();
+    reg.material_store = Some(dir.path().join("material"));
+    let state = configured(&state, &reg);
+    let app = aq_server::build_admin_router(state.clone());
+    assert_eq!(register(&app, Session::Owner).await, StatusCode::OK);
+    let (status, record) = call(
+        &app,
+        "/api/provider-records",
+        Some(add_body(&spec("google", "antigravity_oauth_token"))),
+        Session::Owner,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{record}");
+    let loaded = state.intelligence().unwrap();
+    let mut waiting = loaded.credentials.clone();
+    aq_login_store::mask_stale(
+        &mut db.pool().await.acquire().await.unwrap(),
+        &loaded,
+        &mut waiting,
+        aq_login_store::LoginSelection::At(1_000_000),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !waiting
+            .iter()
+            .find(|c| c.provider == "google")
+            .unwrap()
+            .provisionable
+    );
+    let login = json!({"auth_method": "consumer", "id_token_email": "owner@example.com",
+        "token": {"access_token": "access", "refresh_token": "refresh", "token_type": "Bearer",
+            "expiry": "2026-12-12T12:00:00Z", "expires_in": 3600}});
+    let request = |login: &Value| json!({"operation_id": Uuid::new_v4(), "provider": "google", "login": login.to_string()});
+    let body = request(&login);
+    let path = "/api/v1/commands/provider.login.import";
+    let command = |body: Value| json!({"operation_id": body["operation_id"], "params": body});
+    for session in [Session::Viewer, Session::OwnerWithoutCsrf] {
+        let (status, _) = call(&app, path, Some(command(body.clone())), session).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    let (status, first) = call(&app, path, Some(command(body.clone())), Session::Owner).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["version"], 1);
+    let (_, replay) = call(&app, path, Some(command(body.clone())), Session::Owner).await;
+    assert_eq!(replay, first);
+    let mut newer = login.clone();
+    newer["token"]["access_token"] = json!("rotated");
+    let (status, second) = call(&app, path, Some(command(request(&newer))), Session::Owner).await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(second["version"], 2);
+    let mut wrong = login.clone();
+    wrong["id_token_email"] = json!("other@example.com");
+    for value in [wrong, json!({"malformed": true})] {
+        let (status, refused) =
+            call(&app, path, Some(command(request(&value))), Session::Owner).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+        assert!(!refused.to_string().contains("other@example.com"));
+    }
+    let loaded = state.intelligence().unwrap();
+    let index = loaded
+        .credentials
+        .iter()
+        .position(|c| c.provider == "google")
+        .unwrap();
+    let c = &loaded.credentials[index];
+    let lineage = aq_login_store::read(
+        &db.pool().await,
+        &aq_login_store::identity(&c.profile),
+        c.revision,
+        loaded.fingerprints[index].as_ref().unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(aq_login_store::head_version(&lineage), 2);
+    assert!(
+        lineage
+            .entries
+            .iter()
+            .all(|e| e.origin == aq_login_store::Origin::Operator)
+    );
+    assert!(!aq_login_store::renewable(
+        &lineage,
+        &lineage.entries[0].content_digest
+    ));
+    assert!(aq_login_store::renewable(
+        &lineage,
+        &lineage.entries[1].content_digest
+    ));
+    let source = lineage
+        .head_source(loaded.config.material_store.as_ref().unwrap())
+        .unwrap();
+    let material = aq_login_store::source_or_configured(&loaded, index, Some(&source)).unwrap();
+    assert_eq!(material.bytes(), newer.to_string().as_bytes());
+    let mut ready = loaded.credentials.clone();
+    aq_login_store::mask_stale(
+        &mut db.pool().await.acquire().await.unwrap(),
+        &loaded,
+        &mut ready,
+        aq_login_store::LoginSelection::At(1_000_000),
+    )
+    .await
+    .unwrap();
+    assert!(
+        ready
+            .iter()
+            .find(|c| c.provider == "google")
+            .unwrap()
+            .provisionable
+    );
+    let receipts: Vec<Value> =
+        sqlx::query_scalar("SELECT response FROM provider_record_operations")
+            .fetch_all(&db.pool().await)
+            .await
+            .unwrap();
+    for receipt in receipts {
+        assert!(!receipt.to_string().contains("refresh_token"));
+        assert!(!receipt.to_string().contains("access_token"));
+    }
+    let mut conn = db.pool().await.acquire().await.unwrap();
+    let mut limits = aq_provider_records::store::limits(&mut conn)
+        .await
+        .unwrap()
+        .1;
+    limits.login_max_bytes = 1;
+    aq_provider_records::store::set_limits(&mut conn, 1, &limits)
+        .await
+        .unwrap();
+    let (status, _) = call(&app, path, Some(command(request(&login))), Session::Owner).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[test]
+fn upload_only_record_has_a_stable_lineage_and_default_store() {
+    let record = Record {
+        id: Uuid::from_u128(42),
+        sequence: 1,
+        spec: spec("google", "antigravity_oauth_token"),
+        enabled: true,
+        imported_credential: None,
+    };
+    let cfg = config();
+    let first = aq_server::provider_records::build(&cfg, vec![record.clone()]).unwrap();
+    let second = aq_server::provider_records::build(&cfg, vec![record]).unwrap();
+    let first = first.registry.unwrap();
+    let second = second.registry.unwrap();
+    assert_eq!(
+        first.config.material_store,
+        Some(cfg.server.state_root.join("provider-logins"))
+    );
+    assert_eq!(first.fingerprints, second.fingerprints);
+    assert!(first.fingerprints[0].is_some());
+    assert!(aq_login_store::source_or_configured(&first, 0, None).is_err());
+}

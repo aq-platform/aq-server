@@ -801,6 +801,7 @@ fn owner_mutation_schemas_require_their_path_parameters() {
 #[test]
 fn owner_commands_follow_the_supervisor_route_policy() {
     let unbridged = [
+        "provider.login.import",
         "project.workspace.decide",
         "project.workspace.requests",
         "task.workspace.request",
@@ -2177,4 +2178,15 @@ fn supervisor_telemetry_is_discoverable_and_forwards_its_window() {
             .clone()
     };
     assert_eq!(command(&generated), command(&published));
+}
+
+#[cfg(feature = "provider_records")]
+#[test]
+fn login_import_is_strictly_owner_only() {
+    let registry = Registry::new(&actions()).unwrap();
+    let command = registry.get("provider.login.import").unwrap();
+    assert!(command.owner_only());
+    assert!(command.owner.is_some());
+    assert!(command.agent.is_none());
+    assert!(command.supervisor.is_none());
 }
