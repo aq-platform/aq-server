@@ -97,6 +97,10 @@ pub(crate) trait GraphPayload:
     fn resume_held(&self) -> Option<Uuid> {
         None
     }
+    /// `task.parent.set`, whose refusals need fresh reads of the new parent.
+    fn parent_set(&self) -> Option<&TaskParentSet> {
+        None
+    }
 }
 
 pub(crate) enum RouteChange {
@@ -152,11 +156,12 @@ macro_rules! common {
 
 mod adapter;
 mod knowledge;
+mod parent;
 mod retirement;
 mod task_payloads;
 pub(super) use aq_human_work::{
-    DependencyAdd, DependencyRemove, TaskEdit, TaskReprioritize, TaskRoleSet, TaskRouteClear,
-    TaskRouteSet,
+    DependencyAdd, DependencyRemove, TaskEdit, TaskParentSet, TaskReprioritize, TaskRoleSet,
+    TaskRouteClear, TaskRouteSet,
 };
 
 /// Sets (or, with `None`, removes) one key of the task's Graph metadata. A
@@ -326,6 +331,8 @@ pub(crate) fn register(state: &AppState, r: &mut Registry) {
         .expect("dependency add adapter");
     r.register(GraphAction::<DependencyRemove>::new(state))
         .expect("dependency remove adapter");
+    r.register(GraphAction::<TaskParentSet>::new(state))
+        .expect("task parent set adapter");
     r.register(GraphAction::<KnowledgeAuthor>::new(state))
         .expect("knowledge author adapter");
     r.register(GraphAction::<KnowledgeCorrect>::new(state))
@@ -370,6 +377,8 @@ pub(crate) fn schemas(r: &mut Registry) {
         .expect("dependency add schema");
     r.register_schema::<GraphAction<DependencyRemove>>()
         .expect("dependency remove schema");
+    r.register_schema::<GraphAction<TaskParentSet>>()
+        .expect("task parent set schema");
     r.register_schema::<GraphAction<KnowledgeAuthor>>()
         .expect("knowledge author schema");
     r.register_schema::<GraphAction<KnowledgeCorrect>>()

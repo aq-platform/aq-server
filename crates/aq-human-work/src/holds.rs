@@ -15,8 +15,17 @@ pub async fn holding_executions(
     let rows = sqlx::query(
         "SELECT e.task_id,e.attempt_id,e.session_id,e.node_id,COALESCE(h.state->>'status',e.state->>'status','unknown') AS status, \
          COALESCE((e.state#>>'{offer,binding,assignment_generation}')::BIGINT,(e.state#>>'{offer,attempt,generation}')::BIGINT) AS assignment_generation, \
-         (SELECT max(o.recorded_at_ms) FROM observation_events o WHERE o.attempt_id=e.attempt_id) AS last_event_at_ms \
+         (SELECT max(o.recorded_at_ms) FROM observation_events o WHERE o.attempt_id=e.attempt_id) AS last_event_at_ms, \
+         CASE WHEN q.reason='harness_silence' THEN q.held || jsonb_build_object( \
+            'reason',q.reason,'detected_at_ms',q.created_at_ms,'stop',h.state->'stop', \
+            'retention',h.state->'retention','retained_commit',COALESCE( \
+                (SELECT p.head FROM delivery_pushed_results p WHERE p.attempt_id=e.attempt_id \
+                 AND 'aq.git-task-ref/'||p.report_id::text=h.state#>>'{retention,receipt,id}'), \
+                (SELECT t.receipt#>>'{source,hex}' FROM source_transfers t WHERE t.attempt_id=e.attempt_id \
+                 AND t.state='retained' AND 'aq.git-import-receipt/'||t.import_operation_id::text=h.state#>>'{retention,receipt,id}') \
+            )) END AS stall \
          FROM execution_attempts e LEFT JOIN profiled_authority_hot h USING(attempt_id) \
+         LEFT JOIN stall_quarantines q USING(attempt_id) \
          WHERE e.task_id=ANY($1) AND e.kind='profiled_v1' AND e.holds_task \
          AND e.state->'offer'->'manifest'->'bindings'->>'project_id'=$2 \
          ORDER BY e.task_id,e.attempt_id LIMIT 65",
@@ -27,6 +36,10 @@ pub async fn holding_executions(
     .await?;
     // Spec 0014 §7.1: what each attempt ran with, from its own record.
     let ran_with = aq_role_settings::attempts::ran_with_rows(pool, &rows).await;
+    let ids = rows.iter().map(|row| row.try_get("attempt_id"));
+    let services =
+        crate::service_provisioning::by_attempt(pool, &ids.collect::<Result<Vec<Uuid>, _>>()?)
+            .await?;
     rows.iter()
         .map(|row| {
             let attempt: Uuid = row.try_get("attempt_id")?;
@@ -43,8 +56,14 @@ pub async fn holding_executions(
                 // `result.delivery.merged` name for this attempt's result.
                 "assignment_generation": row.try_get::<Option<i64>, _>("assignment_generation")?,
             });
+            if let Some(stall) = row.try_get::<Option<Value>, _>("stall")? {
+                execution["stall"] = stall;
+            }
             if let Some(summary) = ran_with.get(&attempt) {
                 execution["ran_with"] = json!(summary);
+            }
+            if let Some(reports) = services.get(&attempt) {
+                execution["service_provisioning"] = reports.clone();
             }
             Ok(execution)
         })
@@ -147,10 +166,20 @@ pub async fn recorded_hold(
     project: Uuid,
     task: Uuid,
     current: Option<&aq_machine_control::holds::Current>,
+    execution: &Value,
 ) -> Option<Value> {
     let h = current?;
     let phrase = aq_machine_control::holds::phrase(&h.reason);
-    let shown = task_hold(h.attempt_id, &h.status, &h.reason, &phrase);
+    let mut shown = task_hold(h.attempt_id, &h.status, &h.reason, &phrase);
+    if h.reason == "stall_quarantined"
+        && execution["stall"]["reason"] == "harness_silence"
+        && execution["stall"]["task_claim"] == json!(h.attempt_id)
+    {
+        shown["code"] = json!("harness_silence");
+        shown["message"] = json!(
+            "AQ requested a stop after the harness went silent. The attempt still holds the task. An explicit retry can proceed once AQ verifies the stop, retained source and quiescent effects."
+        );
+    }
     if aq_machine_control::holds::is_budget_hold(&h.reason)
         && let Some(evidence) = delivery::budget_evidence(pool, project, task, h.attempt_id).await
     {

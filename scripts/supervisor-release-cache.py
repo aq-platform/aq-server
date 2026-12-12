@@ -3,7 +3,7 @@
 
 Usage: supervisor-release-cache.py --tree TREE --tree-id TREE_ID --features F --out DOCKERFILE
 
-The MS1 release adapter (host-control `release.py prepare`) builds
+The AQ release adapter (host-control `release.py prepare`) builds
 Dockerfile.supervisor-host from a pristine `git archive` of a protected main
 commit. It used to rewrite the Dockerfile's target cache id to
 `aq-supervisor-host-protected-tree-<git tree id>`, so every main revision,

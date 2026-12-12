@@ -48,10 +48,10 @@ pub(super) async fn candidates(
     }) {
         return Ok(Vec::new());
     }
-    let Some(config) = &state.config.profiled_execution else {
-        return Ok(Vec::new());
-    };
-    let mut projects = config.enabled_projects();
+    // Stored project execution entries take precedence over the vault entries.
+    let mut projects =
+        crate::profiled_execution::config::effective::enabled_projects(state, &state.store.pool)
+            .await?;
     projects.retain(|project| {
         obs.grants.iter().any(|grant| {
             grant.command == COMMAND

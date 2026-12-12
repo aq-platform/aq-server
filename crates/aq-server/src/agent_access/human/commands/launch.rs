@@ -1,5 +1,6 @@
 //! Owner launch uses the retained Graph intent and normal native worker admission.
 use super::*;
+use crate::profiled_execution::config::effective;
 
 pub(super) fn target(payload: &[u8]) -> Option<Uuid> {
     serde_json::from_slice::<Value>(payload).ok()?["operations"][0]["metadata"]["aq:requested_node_id"]
@@ -23,12 +24,9 @@ pub(in crate::agent_access::human) async fn projects(
     owner(&r, &actor).await?;
     worker(&state, node).await?;
     let mut projects = Vec::new();
-    for id in state
-        .config
-        .profiled_execution
-        .as_ref()
-        .map(|c| c.enabled_projects())
-        .unwrap_or_default()
+    for id in effective::enabled_projects(&state, &state.store.pool)
+        .await
+        .map_err(db)?
     {
         if !crate::project_bindings::current(&state, id)
             .await?
@@ -64,11 +62,10 @@ pub(in crate::agent_access::human) async fn create(
                 "This project is stopped. Start it in Settings → Projects first.".into(),
             ));
         }
-        if !state
-            .config
-            .profiled_execution
-            .as_ref()
-            .is_some_and(|c| c.enabled_projects().contains(&project))
+        if !effective::project(&state, &state.store.pool, project)
+            .await
+            .map_err(db)?
+            .is_some_and(|policy| policy.enabled)
         {
             return Err(AppError::Conflict(
                 "This project is paused or has no worker execution configured.".into(),

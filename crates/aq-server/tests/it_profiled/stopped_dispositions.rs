@@ -580,3 +580,93 @@ async fn an_owner_disposition_clears_the_tasks_hold_in_both_reads() {
             .unwrap();
     assert_eq!(by.as_deref(), Some("claim_released"));
 }
+
+/// Task 0890c907: hold expiry after a restart abandoned held tasks' stopped attempts, so
+/// their next attempt began a new lineage whose budgets started again. An owner-gated task
+/// hold keeps the attempt's claim through every expiry pass until an explicit command ends it.
+#[tokio::test]
+async fn hold_expiry_never_releases_a_task_under_an_owner_gated_hold() {
+    use aq_machine_control::holds;
+    let (f, start) = stopped_attempt().await;
+    let attempt = start.binding.attempt_id;
+    let pool = f.db.pool().await;
+    let (project, task) = (f.selection.lineage.project_id, f.selection.lineage.task_id);
+    sqlx::query("UPDATE profiled_authority_hot SET state=jsonb_set(jsonb_set(state,'{retention}',$2),'{effects}',$3) WHERE attempt_id=$1")
+        .bind(attempt)
+        .bind(json!({"kind":"retained","receipt":{
+            "id":"source","version":"1","digest":aq_admission::Digest::of(b"retained source")}}))
+        .bind(json!({"kind":"quiescent","receipt":{
+            "id":"effects","version":"1","digest":aq_admission::Digest::of(b"settled effects")}}))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let seen = holds::attempts(&pool, task).await.unwrap();
+    let d = holds::Decision {
+        project,
+        task,
+        reason: "lineage_retry_budget_exhausted",
+        seen,
+        attempt: Some(attempt),
+    };
+    holds::hold(&pool, Some(d), (f.state.clock)()).await;
+    let original = holds::current(&pool, project, task).await.unwrap().unwrap();
+    // Every pass after a restart, however late its cutoff, leaves the held task alone.
+    for cutoff in [0, 1, 7] {
+        let cutoff = (f.state.clock)().timestamp_millis() + cutoff * 86_400_000;
+        let released = disposition::expire(&f.state, f.actor, cutoff)
+            .await
+            .unwrap();
+        assert!(released.is_empty(), "an owner-gated hold expired");
+        assert!(held(&f, attempt).await);
+        holds::hold(
+            &pool,
+            Some(d),
+            chrono::DateTime::from_timestamp_millis(cutoff).unwrap(),
+        )
+        .await;
+        assert_eq!(
+            holds::current(&pool, project, task).await.unwrap().unwrap(),
+            original,
+            "reobserving the task must preserve its hold and held_at"
+        );
+    }
+    // Once the hold is ended explicitly (here as an owner override ends it), expiry applies.
+    sqlx::query(
+        "UPDATE task_holds SET cleared_at=now(),cleared_by='owner_override' WHERE task_id=$1",
+    )
+    .bind(task)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let cutoff = (f.state.clock)().timestamp_millis() + 86_400_000;
+    assert_eq!(
+        disposition::expire(&f.state, f.actor, cutoff)
+            .await
+            .unwrap(),
+        [task]
+    );
+    assert!(!held(&f, attempt).await);
+}
+
+#[test]
+fn every_limit_hold_an_owner_retry_overrides_is_owner_gated() {
+    use aq_machine_control::holds;
+    for code in disposition::OWNER_GATED_TASK_HOLDS {
+        assert!(holds::valid_code(code), "{code}");
+    }
+    for code in [
+        "lineage_retry_budget_exhausted",
+        "lineage_cost_budget_exhausted",
+        "never_granted_retry_bound_exhausted",
+        "replacement_policy_retry_budget_exhausted",
+        "replacement_policy_time_budget_exhausted",
+        "returns_exhausted",
+        "delivery_policy_held",
+    ] {
+        assert!(holds::is_budget_hold(code), "{code}");
+        assert!(
+            disposition::OWNER_GATED_TASK_HOLDS.contains(&code),
+            "{code}"
+        );
+    }
+}

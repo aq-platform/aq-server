@@ -171,6 +171,8 @@ impl Default for EnrollmentConfig {
 pub struct WorkersConfig {
     pub heartbeat_interval_secs: u64,
     pub offline_after_secs: u64,
+    /// Silence between harness output/events before H3 requests a stop and hold.
+    pub harness_silence_secs: u64,
     /// `[workers.heartbeat_log]`: rolling deletion of the heartbeat log.
     pub heartbeat_log: aq_row_retention::HeartbeatLog,
     /// `[workers.registration_history]`: the same for the native registration history.
@@ -185,6 +187,7 @@ impl Default for WorkersConfig {
         Self {
             heartbeat_interval_secs: 15,
             offline_after_secs: 60,
+            harness_silence_secs: aq_stall_ladder::policy::DEFAULT_SILENCE_BOUND_SECS,
             heartbeat_log: Default::default(),
             registration_history: Default::default(),
             install: Default::default(),
@@ -319,6 +322,10 @@ fn validate_workers(c: &Config) -> Result<(), (String, String)> {
             c.workers.heartbeat_interval_secs,
         ),
         ("workers.offline_after_secs", c.workers.offline_after_secs),
+        (
+            "workers.harness_silence_secs",
+            c.workers.harness_silence_secs,
+        ),
     ] {
         if v < 1 {
             return invalid(key, "must be at least 1".into());

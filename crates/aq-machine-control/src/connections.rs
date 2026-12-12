@@ -17,6 +17,9 @@ use std::time::Duration;
 pub const SECONDARY_IDLE: Duration = Duration::from_secs(20);
 /// Shared by the legacy inventory, storage sampler, first-ready capture and supervisor reports.
 pub const REPORT_POOL: u32 = 2;
+/// The loopback readiness probe (`/readyz`, `/dependency-readyz`), apart
+/// from every request pool so load never reads as an unavailable database.
+pub const READINESS_POOL: u32 = 2;
 /// Connections one supervisor host may hold: its service pool, the lease
 /// connection of `run` and the dedicated advisory-lock connection.
 pub const SUPERVISOR_SERVICE_POOL: u32 = 4;
@@ -69,6 +72,7 @@ pub fn server_consumers(limits: &crate::limits::LaunchLimits) -> Vec<Consumer> {
         c("server observation (ingress and read)", 8),
         c("server terminal (control, read and upload)", 12),
         c("server background reports", REPORT_POOL),
+        c("server readiness probe", READINESS_POOL),
         c("server dashboard", 5),
         c("server graph read, messaging, conversation", 8),
         c("server playbook bridge", 2),

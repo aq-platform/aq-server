@@ -98,18 +98,46 @@ const EXPIRY_READY: &str = "(h.state#>>'{retention,kind}' IN ('retained','not_re
     AND NOT EXISTS(SELECT 1 FROM profiled_delivery_evidence p WHERE p.attempt_id=a.attempt_id
         AND p.state='indeterminate')) IS TRUE";
 
+/// Task holds that only an owner's explicit command ends (task 0890c907): the limit holds
+/// an owner retry overrides ([`aq_machine_control::holds::is_budget_hold`]), a stall
+/// quarantine, a delivery hold of the task's result and an unanswered owner question. Hold
+/// expiry never abandons such a task's attempt: abandoning it would start a new lineage whose
+/// budgets start again, so a restart would turn the hold into a new attempt.
+pub use aq_machine_control::holds::OWNER_GATED_TASK_HOLDS;
+
+fn sql_codes(codes: &[&str]) -> String {
+    let quoted = codes
+        .iter()
+        .filter(|c| aq_machine_control::holds::valid_code(c));
+    quoted
+        .map(|c| format!("'{c}'"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Hold expiry leaves result custody to delivery and respects owner-gated
+/// task holds. Use the same predicate while selecting and locking a release.
+fn owner_gated_sql() -> String {
+    format!(
+        "(EXISTS(SELECT 1 FROM profiled_result_reports r WHERE r.attempt_id=a.attempt_id) \
+         OR EXISTS(SELECT 1 FROM task_holds_current gt WHERE gt.task_id=a.task_id \
+           AND gt.reason IN ({})))",
+        sql_codes(&OWNER_GATED_TASK_HOLDS),
+    )
+}
+
 /// Expire stopped holds once retention and effects are settled. Pending facts
-/// extend the hold until a later pass can prove it is safe to release.
+/// extend the hold until a later pass can prove it is safe to release. An
+/// owner-gated hold (`owner_gated_sql`) never expires.
 /// Returns the tasks released.
 pub async fn expire(state: &AppState, owner: Uuid, cutoff_ms: i64) -> Result<Vec<Uuid>, AppError> {
+    let gated = owner_gated_sql();
     let stopped: Vec<(Uuid, bool)> = sqlx::query_as(&format!(
         "SELECT a.attempt_id,{EXPIRY_READY} AS ready FROM execution_attempts a JOIN profiled_authority_hot h USING(attempt_id) \
          JOIN profiled_stopped_receipts s USING(attempt_id) \
          WHERE a.holds_task AND h.state->>'status'='finished' AND h.state#>>'{{stop,kind}}'='stopped' \
+         AND NOT {gated} \
          AND (convert_from(s.receipt_bytes,'UTF8')::jsonb->>'recorded_at_ms')::bigint<=$1 \
-         AND (NOT EXISTS(SELECT 1 FROM profiled_result_reports r WHERE r.attempt_id=a.attempt_id) \
-           OR EXISTS(SELECT 1 FROM profiled_auto_settlements x WHERE x.attempt_id=a.attempt_id \
-             AND x.disposition='held' AND x.updated_at_ms<=$1)) \
          ORDER BY ready DESC,a.attempt_id LIMIT 16",
     ))
     .bind(cutoff_ms)
@@ -122,7 +150,7 @@ pub async fn expire(state: &AppState, owner: Uuid, cutoff_ms: i64) -> Result<Vec
         .collect();
     if !deferred.is_empty() {
         tracing::debug!(target: crate::platform_diagnostics::DISPATCH_TICK_TARGET,
-            attempts = ?deferred, "stopped attempt holds extended pending retention or effects");
+            attempts = ?deferred, "stopped attempt hold expiry deferred");
     }
     if !stopped.iter().any(|(_, ready)| *ready) {
         return Ok(Vec::new());
@@ -214,10 +242,12 @@ async fn abandon_inner(
     let hot: Value = row.get("state");
     if from_expiry {
         // Recheck under the same attempt/hot locks as the disposition.
+        // An owner-gated hold recorded since the expiry pass read it still wins.
         let ready: bool = sqlx::query_scalar(&format!(
-            "SELECT {EXPIRY_READY}
+            "SELECT {EXPIRY_READY} AND NOT {}
             FROM execution_attempts a JOIN profiled_authority_hot h USING(attempt_id)
-            WHERE a.attempt_id=$1"
+            WHERE a.attempt_id=$1",
+            owner_gated_sql()
         ))
         .bind(attempt)
         .fetch_one(&mut *tx)

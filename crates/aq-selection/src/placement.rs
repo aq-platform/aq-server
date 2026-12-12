@@ -51,21 +51,19 @@ pub fn container_only(backend: Option<BackendKind>) -> bool {
 }
 
 /// The adapters whose harness always runs in a node-owned sandbox container
-/// (MS1: Claude Code driven in a docker-local sandbox by the node).
-pub const NODE_SANDBOX_ADAPTER: &str = "aq.claude-result-local-adapter";
+/// (AQ: Claude Code driven in a docker-local sandbox by the node).
+pub const NODE_SANDBOX_ADAPTER: &str = crate::harness_catalog::CLAUDE_ADAPTER;
 /// The docker-local Codex counterpart (aq-worker W1). The interactive Codex
 /// adapter `aq.codex-result-local-adapter` is not a sandbox adapter.
-pub const NODE_SANDBOX_CODEX_ADAPTER: &str = "aq.codex-docker-result-local-adapter";
+pub const NODE_SANDBOX_CODEX_ADAPTER: &str = crate::harness_catalog::CODEX_ADAPTER;
 
-/// Whether `adapter` is a node sandbox adapter (Claude or Codex).
+/// Whether `adapter` is a node sandbox adapter: the adapter of a harness in
+/// the vendored harness catalog (Claude, Codex, OpenCode or Antigravity).
 pub fn is_node_sandbox_adapter(adapter: &str) -> bool {
-    adapter == NODE_SANDBOX_ADAPTER
-        || adapter == NODE_SANDBOX_CODEX_ADAPTER
-        || adapter == crate::harness_catalog::OPENCODE_ADAPTER
-        || adapter == crate::harness_catalog::ANTIGRAVITY_ADAPTER
+    (aq_harness_catalog::catalog().harnesses.iter()).any(|h| h.adapter_id == adapter)
 }
 
-/// `require_container` (MS1) bypasses B1 placement facts, so it is admitted only
+/// `require_container` (AQ) bypasses B1 placement facts, so it is admitted only
 /// for a node-sandbox adapter and only when the node's authenticated
 /// capability snapshot advertises container confinement for that harness.
 fn require_container(

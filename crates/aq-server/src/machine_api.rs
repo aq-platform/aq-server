@@ -113,9 +113,22 @@ async fn control(
     ApiJson(req): ApiJson<ControlRequest>,
 ) -> Result<Json<ControlResponse>, AppError> {
     let auth = authenticate_context(&state, &headers).await?;
-    if ![1, aq_protocol::NODE_SLOTS_SCHEMA_VERSION].contains(&req.schema_version) {
+    let schemas = [
+        1,
+        aq_protocol::NODE_SLOTS_SCHEMA_VERSION,
+        aq_protocol::NODE_HARNESSES_SCHEMA_VERSION,
+    ];
+    if !schemas.contains(&req.schema_version) {
         return Err(AppError::BadRequest("schema_version".into()));
     }
+    // Spec 0022: the bundle report is checked, never stored.
+    if !req.harnesses.is_empty() && req.schema_version < aq_protocol::NODE_HARNESSES_SCHEMA_VERSION
+    {
+        return Err(AppError::BadRequest(
+            "harnesses requires schema_version 3".into(),
+        ));
+    }
+    mc::harness_bundles::validate_report(&req.harnesses).map_err(mapped)?;
     let node = auth.node();
     let now = (state.clock)();
     let mut conn = state
@@ -134,7 +147,7 @@ async fn control(
     let handoff = mc::pending_handoffs(&mut conn, &key)
         .await
         .map_err(mapped)?;
-    let (slots, limits) = if req.schema_version == 2 {
+    let (slots, limits) = if req.schema_version >= 2 {
         let limits = aq_role_settings::node_limits(&mut conn)
             .await
             .map_err(crate::error::db)?
@@ -162,6 +175,8 @@ async fn control(
         qualification: None,
         slots,
         limits,
+        // No desired set yet: a schema-3 node keeps running its harnesses from the image.
+        harnesses: None,
     }))
 }
 

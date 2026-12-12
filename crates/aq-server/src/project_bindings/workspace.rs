@@ -337,17 +337,18 @@ async fn select(
                 ),
                 other => other,
             })?;
-            let (pin, decision) = requestable(s, home, task, &target, access, true)
-                .await
-                .map_err(|e| match e {
-                    AppError::Forbidden(reason) => AppError::Forbidden(format!(
-                        "{reason}; use task.workspace.targets to list requestable projects"
-                    )),
-                    AppError::Conflict(reason) => conflict(&format!(
-                        "{reason}; use task.workspace.targets to list requestable projects"
-                    )),
-                    other => other,
-                })?;
+            let (pin, decision) =
+                requestable(s, home, task, &target, access)
+                    .await
+                    .map_err(|e| match e {
+                        AppError::Forbidden(reason) => AppError::Forbidden(format!(
+                            "{reason}; use task.workspace.targets to list requestable projects"
+                        )),
+                        AppError::Conflict(reason) => conflict(&format!(
+                            "{reason}; use task.workspace.targets to list requestable projects"
+                        )),
+                        other => other,
+                    })?;
             Ok(Selected::Source(pin, decision))
         }
         Requirement::Service {
@@ -379,59 +380,108 @@ impl Selected {
     }
 }
 
+/// Discovery answers inside the general lane's 15 s deadline: a few targets at
+/// a time, one source check per target, and no check past this budget. A
+/// target still unchecked at the budget is left out; requests re-check it.
+const DISCOVERY_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+const DISCOVERY_CONCURRENCY: usize = 4;
+
 /// Project metadata only; never serialize bindings, adapter references or ceilings.
 pub(crate) async fn targets(s: &AppState, home: &ProjectRecord, task: Uuid) -> Result<Value> {
+    use futures_util::StreamExt;
     let rows = sqlx::query("SELECT revision,binding,validated_at_ms,binding_observation FROM project_execution_bindings ORDER BY project_id")
         .fetch_all(&s.store.pool).await.map_err(db)?;
-    let mut items = Vec::new();
-    for row in rows {
+    let deadline = tokio::time::Instant::now() + DISCOVERY_BUDGET;
+    let checks = rows.into_iter().map(|row| async move {
         let target = super::record(row)?;
-        let mut access = Vec::new();
-        for mode in aq_project_policy::workspace::requestable_access(home, &target) {
-            match requestable(s, home, task, &target, mode, false).await {
-                Ok(_) => access.push(mode),
-                Err(
-                    AppError::Forbidden(_)
-                    | AppError::TargetShareNotGranted(_)
-                    | AppError::Conflict(_),
-                ) => {}
-                Err(e) => return Err(e),
-            }
-        }
-        if access.is_empty() {
-            continue;
-        }
-        let binding = &target.binding;
-        let metadata = aq_delivery::commands::onboarded_target(
-            &s.store.pool,
-            binding.project_id,
-            aq_delivery::commands::GitTarget {
-                repository_id: binding.repository_id,
-                binding_generation: binding.repository_binding_generation,
-            },
-        )
-        .await
-        .map_err(db)?;
-        items.push(json!({
-            "project_id": binding.project_id,
-            "label": binding.name,
-            "repository": metadata.as_ref().map(|m| format!("{}/{}", m.github.owner, m.github.name)),
-            "default_branch": metadata.as_ref().map(|m| &m.default_branch),
-            "access": access,
-        }));
+        let project = target.binding.project_id;
+        let checked = tokio::time::timeout_at(deadline, listed(s, home, task, target)).await;
+        checked.unwrap_or_else(|_| {
+            tracing::warn!(%project, "workspace target check exceeded the discovery budget");
+            Ok(None)
+        })
+    });
+    let mut checks = futures_util::stream::iter(checks).buffered(DISCOVERY_CONCURRENCY);
+    let mut items = Vec::new();
+    while let Some(item) = checks.next().await {
+        items.extend(item?);
     }
     Ok(json!({"items": items}))
 }
 
-/// Share one task-specific eligibility rule between discovery and requests.
+/// One target as discovery lists it, or none when it grants this task nothing.
+async fn listed(
+    s: &AppState,
+    home: &ProjectRecord,
+    task: Uuid,
+    target: ProjectRecord,
+) -> Result<Option<Value>> {
+    let skipped = |e: &AppError| {
+        matches!(
+            e,
+            AppError::Forbidden(_) | AppError::TargetShareNotGranted(_) | AppError::Conflict(_)
+        )
+    };
+    let mut access = Vec::new();
+    for mode in aq_project_policy::workspace::requestable_access(home, &target) {
+        match eligible(s, home, task, &target, mode).await {
+            Ok(_) => access.push(mode),
+            Err(e) if skipped(&e) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let Some(&mode) = access.first() else {
+        return Ok(None);
+    };
+    // Every access mode pins the same source, so it is checked once.
+    let home_id = home.binding.project_id;
+    let purpose = source::Purpose::Discovery;
+    if let Err(e) = source::select(s, home_id, task, &target, mode, purpose).await {
+        return if skipped(&e) { Ok(None) } else { Err(e) };
+    }
+    let binding = &target.binding;
+    let metadata = aq_delivery::commands::onboarded_target(
+        &s.store.pool,
+        binding.project_id,
+        aq_delivery::commands::GitTarget {
+            repository_id: binding.repository_id,
+            binding_generation: binding.repository_binding_generation,
+        },
+    )
+    .await
+    .map_err(db)?;
+    Ok(Some(json!({
+        "project_id": binding.project_id,
+        "label": binding.name,
+        "repository": metadata.as_ref().map(|m| format!("{}/{}", m.github.owner, m.github.name)),
+        "default_branch": metadata.as_ref().map(|m| &m.default_branch),
+        "access": access,
+    })))
+}
+
+/// A request's eligibility and its pinned, retained source.
 async fn requestable(
     s: &AppState,
     home: &ProjectRecord,
     task: Uuid,
     target: &ProjectRecord,
     access: Access,
-    retain: bool,
 ) -> Result<(SourcePin, Disposition)> {
+    let disposition = eligible(s, home, task, target, access).await?;
+    let home_id = home.binding.project_id;
+    let pin = source::select(s, home_id, task, target, access, source::Purpose::Request).await?;
+    Ok((pin, disposition))
+}
+
+/// Share one task-specific eligibility rule between discovery and requests:
+/// the policy and this task's existing requests allow `access` to `target`.
+async fn eligible(
+    s: &AppState,
+    home: &ProjectRecord,
+    task: Uuid,
+    target: &ProjectRecord,
+    access: Access,
+) -> Result<Disposition> {
     let disposition = aq_project_policy::workspace::request_disposition(home, target, access)
         .map_err(|denial| match denial {
             Denial::Ineligible(reason) => AppError::Forbidden(reason.into()),
@@ -473,6 +523,5 @@ async fn requestable(
             "a task may request up to 16 sibling projects".into(),
         ));
     }
-    let pin = source::select(s, home.binding.project_id, task, target, access, retain).await?;
-    Ok((pin, disposition))
+    Ok(disposition)
 }

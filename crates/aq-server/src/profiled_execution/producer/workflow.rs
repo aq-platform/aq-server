@@ -800,17 +800,19 @@ async fn offers(
         return Ok(page);
     }
     // Node/server holds end the poll; a project hold skips that project.
-    let config = state
-        .config
-        .profiled_execution
-        .as_ref()
-        .ok_or_else(|| refused("profiled configuration missing"))?;
     let mut conn = state
         .store
         .pool
         .acquire()
         .await
         .map_err(|_| refused("staging limits connection"))?;
+    use super::super::config::effective;
+    let projects = effective::projects(state, &mut *conn).await.map_err(db)?;
+    let enabled_projects: Vec<_> = projects
+        .iter()
+        .filter(|p| p.enabled)
+        .map(|p| p.project_id)
+        .collect();
     let staging = if state.source_retention.is_some() {
         let limits = crate::source_retention::limits(&mut conn).await;
         let limits = limits.map_err(|_| refused("source retention limits lookup"))?;
@@ -822,7 +824,7 @@ async fn offers(
     let gate = aq_history_caps::poll_gate(
         &mut conn,
         auth.id(),
-        &config.enabled_projects(),
+        &enabled_projects,
         aq_history_caps::Snapshot::new(observed_at, staging),
     )
     .await
@@ -837,8 +839,7 @@ async fn offers(
         tracing::info!(node_id = %auth.id(), "{}; no new offers", h.log_line());
         return Ok(page);
     }
-    let mut candidates = config
-        .projects
+    let mut candidates = projects
         .iter()
         .filter(|p| p.enabled && !gate.is_held(p.project_id))
         .map(|p| fairness::Candidate {
@@ -864,10 +865,7 @@ async fn offers(
     // A project skipped whole names its ready tasks with the reason, so no
     // ready task is skipped silently (2026-12-07: a held project's routed
     // task was never offered and no record named it).
-    let considered: Vec<Uuid> = (config.projects.iter())
-        .filter(|p| p.enabled)
-        .map(|p| p.project_id)
-        .collect();
+    let considered: Vec<Uuid> = enabled_projects;
     let whole: Vec<(Uuid, &'static str)> = (considered.iter())
         .filter_map(|&project| match () {
             _ if gate.is_held(project) => Some((project, "project_history_capacity_hold")),
@@ -920,8 +918,7 @@ async fn offers(
             .into_iter()
             .take(MAX_PROJECTS_PER_POLL)
         {
-            let policy = config
-                .projects
+            let policy = projects
                 .iter()
                 .find(|p| p.project_id == candidate.project_id)
                 .ok_or_else(|| refused("project policy missing"))?;
@@ -1092,7 +1089,16 @@ async fn offers(
                         let seen = holds::history(pool, task).await;
                         let a =
                             replacement::assess_task_for_revision(state, task, polled_at, revision);
-                        let a = a.await?;
+                        let mut a = a.await?;
+                        if !matches!(a, Assessment::Blocked(_)) {
+                            let mut conn = pool.acquire().await.map_err(db)?;
+                            let predecessor = a.replacement().map(|r| r.predecessor);
+                            if let Some(code) =
+                                replacement::result_retry_hold(&mut conn, task, predecessor).await?
+                            {
+                                a = Assessment::Blocked(code);
+                            }
+                        }
                         match (&a, print) {
                             (Assessment::Blocked(reason), Some(print)) => {
                                 hold_memo::remember(task, revision, print, reason, polled_at)
@@ -1358,9 +1364,7 @@ async fn offers(
             .iter()
             .find(|p| p.launch.digest == selected.choice.launch_digest)
             .ok_or_else(|| refused("selected launch missing"))?;
-        let policy_record = config
-            .project_policy_record(policy.project_id)
-            .map_err(|_| refused("project policy record"))?;
+        let policy_record = effective::record(state, &state.store.pool, policy.project_id).await?;
         if let Some(replacement) = &replacement {
             // Composition and selection must succeed before admission releases
             // the predecessor. Unofferable tasks leave no replacement admission.
@@ -1370,7 +1374,18 @@ async fn offers(
                     let code = match reason.as_str() {
                         replacement::OWNER_QUESTION_PENDING => replacement::OWNER_QUESTION_PENDING,
                         BLOCKED => BLOCKED,
-                        _ => return Err(AppError::Conflict(reason)),
+                        replacement::RETRY_REQUIRED => replacement::RETRY_REQUIRED,
+                        aq_delivery::git_grant::PUBLICATION_REDISPATCH_PENDING => {
+                            aq_delivery::git_grant::PUBLICATION_REDISPATCH_PENDING
+                        }
+                        "delivery_result_held" => "delivery_result_held",
+                        code => match holds::OWNER_GATED_TASK_HOLDS
+                            .into_iter()
+                            .find(|hold| *hold == code)
+                        {
+                            Some(hold) => hold,
+                            None => return Err(AppError::Conflict(reason)),
+                        },
                     };
                     diagnostics.record(Some(task.task_id), code);
                     skipped.insert(task.task_id);
@@ -1422,7 +1437,7 @@ async fn offers(
             Some(_)
                 if compiled.policy_retry.is_some()
                     && matches!(
-                        policy.source,
+                        policy_record.source,
                         aq_admission::SourceSelection::NamedRef { .. }
                     ) =>
             {
@@ -1475,7 +1490,7 @@ async fn offers(
                     let frozen = match (&handoff, &repin) {
                         (Some(base), _) => Some(base.oid.as_str()),
                         (None, Some(r)) => Some(r.base.hex.as_str()),
-                        (None, None) => frozen_commit(&policy.source, &observed),
+                        (None, None) => frozen_commit(&policy_record.source, &observed),
                     };
                     let operation = aq_delivery::offer_source::export_operation(
                         aq_delivery::offer_source::ExportScope {
@@ -1485,9 +1500,7 @@ async fn offers(
                             enrolled,
                         },
                         &task,
-                        config
-                            .project_policy_ref(policy.project_id)
-                            .map_err(|_| refused("project policy reference"))?,
+                        observed.admission.policy.clone(),
                         frozen,
                     )
                     .map_err(|_| AppError::Internal)?;
@@ -1794,6 +1807,11 @@ async fn offers(
                 let inspection = on_heap(|| profiled_base::inspect_retained(state, &token, &fact))
                     .await
                     .map_err(export_error)?;
+                // Publish only while the owner lock still fences orphan cleanup:
+                // PostgreSQL ends an owner idle past `OWNER_IDLE`.
+                if let Some((owner, ..)) = export_owner.as_mut() {
+                    source_exports::orphans::confirm_owner(owner).await?;
+                }
                 // A definitive database rollback permits retry with the same artifacts and expiry.
                 claim.stage("offer publication");
                 let publish =

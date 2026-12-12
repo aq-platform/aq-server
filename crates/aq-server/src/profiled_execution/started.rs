@@ -195,19 +195,33 @@ pub async fn record(
     enroll_observation_source(state, request.binding.attempt_id, node_id).await;
     Ok(receipt)
 }
+/// The frozen request bound plus the optional evidence member.
+const BODY_BYTES: usize =
+    aq_admission::started::MAX_BYTES + aq_admission::service_provisioning::MAX_MEMBER_BYTES;
 pub fn routes(state: AppState) -> axum::Router<AppState> {
     axum::Router::new()
         .route("/v1/worker/profiled/started", axum::routing::post(report))
-        .layer(axum::extract::DefaultBodyLimit::max(
-            aq_admission::started::MAX_BYTES,
-        ))
+        .layer(axum::extract::DefaultBodyLimit::max(BODY_BYTES))
         .with_state(state.control_view())
 }
 async fn report(
     axum::extract::State(state): axum::extract::State<AppState>,
     headers: axum::http::HeaderMap,
-    crate::admin_api::ApiJson(request): crate::admin_api::ApiJson<Request>,
+    body: axum::extract::Request,
 ) -> Result<axum::Json<Receipt>, AppError> {
+    use axum::extract::FromRequest;
+    // The optional evidence (task bd9a1c5e) is not part of the frozen request.
+    let (parts, body) = body.into_parts();
+    let bytes = axum::body::to_bytes(body, BODY_BYTES)
+        .await
+        .map_err(|_| AppError::PayloadTooLarge("started request bound".into()))?;
+    let (bytes, evidence) = super::service_provisioning::split(&bytes)?;
+    if bytes.len() > aq_admission::started::MAX_BYTES {
+        return Err(AppError::PayloadTooLarge("started request bound".into()));
+    }
+    let body = axum::extract::Request::from_parts(parts, bytes.into_owned().into());
+    let crate::admin_api::ApiJson(request) =
+        crate::admin_api::ApiJson::<Request>::from_request(body, &state).await?;
     let node = crate::delegated_permits::runtime::authenticate_runner(
         &state,
         &headers,
@@ -216,5 +230,9 @@ async fn report(
     )
     .await?;
     crate::delegated_permits::runtime::require_binding(&node, &request.binding)?;
-    Ok(axum::Json(record(&state, &node, &request).await?))
+    let receipt = record(&state, &node, &request).await?;
+    let report = Some(super::service_provisioning::Report::Started);
+    let attempt = request.binding.attempt_id;
+    super::service_provisioning::record(&state, attempt, report, evidence.as_ref()).await?;
+    Ok(axum::Json(receipt))
 }

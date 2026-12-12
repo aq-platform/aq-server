@@ -204,7 +204,7 @@ by raising the budget. Raising a budget needs the owner's review, as for
   the script use (change the id when the scheme changes), and it clears that
   target cache, and only it, when the cache is ahead of the clock;
   `python3 scripts/test-content-mtimes.py` checks it against real cargo.
-  MS1 release builds use a cache id that `scripts/supervisor-release-cache.py`
+  AQ release builds use a cache id that `scripts/supervisor-release-cache.py`
   derives from the toolchain, features, build recipe and scheme
   ([`docs/operations/supervisor-release-cache.md`](docs/operations/supervisor-release-cache.md)).
   Never name an `aq-supervisor-host-protected-*` id in a Dockerfile: those

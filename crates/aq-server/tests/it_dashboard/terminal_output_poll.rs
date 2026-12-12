@@ -619,7 +619,7 @@ async fn worker_control_and_upload_survive_report_saturation_and_upload_remains_
     #[cfg(feature = "project_environments")]
     assert_eq!(ready.await.unwrap().status(), StatusCode::OK);
     assert_eq!(
-        worker.oneshot(request()).await.unwrap().status(),
+        worker.clone().oneshot(request()).await.unwrap().status(),
         StatusCode::OK
     );
     drop(reports);
@@ -636,6 +636,15 @@ async fn worker_control_and_upload_survive_report_saturation_and_upload_remains_
     };
     assert_eq!(activity().await["last_output_at_ms"], NOW);
     assert_eq!(activity().await["telemetry"], "missing");
+
+    // Retrying an already observed output sequence does not refresh its clock.
+    f.time
+        .store((NOW + 1) as i64, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        worker.oneshot(request()).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(activity().await["last_output_at_ms"], NOW);
 
     // Another runtime that does not own the persisted terminal returns 503.
     let mut unavailable = f.state.clone();
@@ -655,7 +664,7 @@ async fn worker_control_and_upload_survive_report_saturation_and_upload_remains_
     let body = response.into_body().collect().await.unwrap().to_bytes();
     let diagnostics: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(
-        diagnostics["terminal_upload_refused_total"]["unavailable"],
+        diagnostics["terminal_upload_refused_total"]["runtime_owner_changed"],
         1
     );
 }
