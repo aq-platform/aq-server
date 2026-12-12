@@ -9,6 +9,7 @@ mod login;
 mod notes;
 mod proof;
 mod stream;
+mod telemetry;
 mod tmux;
 use crate::{service::ServiceConfig, service_config::clean_homes};
 use anyhow::{Context, Result, ensure};
@@ -126,6 +127,10 @@ pub struct Controller {
     identity: crate::subscription::Identity,
     delivery: Option<deliver::Delivery>,
     stream: Option<stream::Relay>,
+    transcript: Option<telemetry::Transcript>,
+    transcript_failed: bool,
+    attached_instance: Option<Uuid>,
+    controller_id: Uuid,
     /// The stage the current step is in; a failed step reports it.
     stage: &'static str,
     /// Failed steps in a row and when the first of them failed.
@@ -158,6 +163,10 @@ impl Controller {
             identity: crate::subscription::Identity::NATIVE,
             delivery: None,
             stream: None,
+            transcript: None,
+            transcript_failed: false,
+            attached_instance: None,
+            controller_id: Uuid::new_v4(),
             stage: "control",
             failures: 0,
             failing_since: None,
@@ -285,11 +294,22 @@ impl Controller {
                 std::fs::Permissions::from_mode(0o700),
             )?;
             write_private(&path, token.as_bytes(), None)?;
+            let renewed = state.issued != 0;
             state.issued = now;
             state.expires = now
                 .checked_add(limits.credential_ttl_ms)
                 .context("credential expiry overflow")?;
             self.retain(state)?;
+            if renewed {
+                self.observe(
+                    state,
+                    format!("{}:credential:{now}", state.instance),
+                    "credential_renewed",
+                    now,
+                    serde_json::json!({"expires_at_ms":state.expires}),
+                )
+                .await;
+            }
         }
         let token = zeroize::Zeroizing::new(crate::config::protected_read(&path, 65536)?);
         write_private(
@@ -413,6 +433,14 @@ impl Controller {
             // supervisor.renew: handled once, then the idle-point renewal below.
             state.last_restart_request = Some(request.operation_id);
             renew_at_idle(&mut state, "requested by the supervisor".into());
+            self.observe(
+                &state,
+                format!("renewal-request:{}", request.operation_id),
+                "renewal_requested",
+                u64::try_from(request.requested_at_ms).unwrap_or(now),
+                serde_json::json!({}),
+            )
+            .await;
         }
         self.stage = "record";
         self.record(&state, now).await?;
@@ -422,6 +450,18 @@ impl Controller {
         self.stage = "session";
         if self.exists().await? {
             let session = self.adopt(&state).await?;
+            if self.attached_instance != Some(state.instance) {
+                self.observe(
+                    &state,
+                    format!("{}:adopted:{}", state.instance, self.controller_id),
+                    "adopted",
+                    now,
+                    serde_json::json!({}),
+                )
+                .await;
+                self.attached_instance = Some(state.instance);
+            }
+            self.capture_transcript(&state).await;
             if let Some(code) = self.pane_exit().await? {
                 // Read Codex's actual session identity even if it died before Stop.
                 if state.profile["harness"] == "codex"
@@ -451,6 +491,9 @@ impl Controller {
                         format!("{}:{}:{}", m.ino(), m.mtime(), m.mtime_nsec())
                     });
                 let point = marker.is_some() && marker != state.idle_marker;
+                if let Some(marker) = marker.as_deref().filter(|_| point) {
+                    self.observe_idle(&state, marker, now).await;
+                }
                 state.idle_marker = marker;
                 state.idle_since.get_or_insert(now);
                 state.consecutive = 0;
@@ -593,6 +636,21 @@ impl Controller {
         limits: &SupervisorLimits,
         now: u64,
     ) -> Result<()> {
+        let began = std::time::Instant::now();
+        let mode = if state.resume {
+            "resume"
+        } else if state.renewed.is_some() {
+            "renewal"
+        } else {
+            "fresh"
+        };
+        self.lifecycle(
+            state,
+            "launch_started",
+            now,
+            serde_json::json!({"mode":mode}),
+        )
+        .await;
         self.kill_native()?;
         ensure!(self.stop_proven().await?, "native stop proof pending");
         let control = self.control().await?;
@@ -607,6 +665,14 @@ impl Controller {
         }
         let script = self.prepare_launch(state, Self::start_line(state))?;
         self.start_tmux(state, &script).await?;
+        self.attached_instance = Some(state.instance);
+        self.lifecycle(
+            state,
+            "launch_completed",
+            telemetry::elapsed(now, began),
+            serde_json::json!({"mode":mode}),
+        )
+        .await;
         state.phase = "running".into();
         Ok(())
     }
@@ -673,9 +739,22 @@ impl Controller {
         mode: RestartMode,
     ) -> Result<()> {
         let crashed = matches!(mode, RestartMode::Crash);
+        let restart_mode = match mode {
+            RestartMode::Crash => "crash",
+            RestartMode::Resume => "resume",
+            RestartMode::Fresh => "fresh",
+        };
         self.stream = None;
         self.kill_native()?;
         ensure!(self.stop_proven().await?, "native stop proof pending");
+        self.capture_transcript(&state).await;
+        self.lifecycle(
+            &state,
+            "restart",
+            now,
+            serde_json::json!({"mode":restart_mode}),
+        )
+        .await;
         if crashed {
             state.consecutive = state.consecutive.saturating_add(1);
         }
@@ -733,6 +812,10 @@ impl Controller {
             if failed_resume {
                 state.reason = Some("resume failed; starting fresh".into());
             }
+        }
+        if renewal.is_some() {
+            self.lifecycle(&state, "renewal", now, serde_json::json!({}))
+                .await;
         }
         state.renewed = renewal.map(|r| r.reason);
         state.resume = state.renewed.is_none();
@@ -804,6 +887,7 @@ impl Controller {
         aq_supervisor_control::session::revoke(&self.pool, state.conversation, now)
             .await
             .map_err(|_| anyhow::anyhow!("supervisor credential revocation unavailable"))?;
+        self.capture_transcript(&state).await;
         clean_homes(&self.config)?;
         let credential = self.config.root.join("session/supervisor.credential");
         if credential.exists() {

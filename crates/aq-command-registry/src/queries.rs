@@ -106,6 +106,7 @@ const SUPERVISOR_PANE: &[QueryParam] = &[
     opt("cursor", CURSOR),
 ];
 
+<<<<<<< HEAD
 /// aq-supervisor-control panes.rs `BodyQuery`: one bounded chunk of a body.
 const SUPERVISOR_BODY: &[QueryParam] = &[
     opt(
@@ -115,6 +116,18 @@ const SUPERVISOR_BODY: &[QueryParam] = &[
     opt(
         "max_bytes",
         r#"{"type":"integer","minimum":1024,"maximum":16384,"default":16384}"#,
+=======
+// agent_access/messaging/global/telemetry.rs `Page`.
+const SUPERVISOR_TELEMETRY: &[QueryParam] = &[
+    opt("session_id", UUID),
+    opt("after_sequence", SEQUENCE),
+    opt("through_sequence", SEQUENCE),
+    opt("from_ms", MILLIS),
+    opt("until_ms", MILLIS),
+    opt(
+        "limit",
+        r#"{"type":"integer","minimum":1,"maximum":100,"default":50}"#,
+>>>>>>> refs/remotes/central/main
     ),
 ];
 
@@ -362,6 +375,8 @@ pub fn declared(path: &str) -> Option<&'static [QueryParam]> {
         | "/api/human/conversations/{conversation}/read-marker" => NONE,
         // agent_access/messaging/global/reads.rs::history (`Page`)
         "/api/human/conversations/{conversation}/messages" => CONVERSATION_HISTORY,
+        "/api/human/conversations/{conversation}/telemetry"
+        | "/v1/supervisor/conversations/{conversation}/telemetry" => SUPERVISOR_TELEMETRY,
         // dashboard_api.rs::bootstrap
         "/api/v1/bootstrap" => NONE,
         // dashboard_api.rs::capacity, ::overview, ::provider_usage, ::swarm,
