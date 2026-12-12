@@ -63,6 +63,12 @@ async fn catalog_in(
 /// registry or the stored authority of an existing generation.
 pub async fn effective_catalog(state: &AppState) -> Result<AccountingCatalog> {
     let base = loaded(state)?.config.accounting.clone();
+    // Frozen migration fixtures predate the overlay. Current stores must still
+    // fail on missing authorization tables rather than silently ignoring them.
+    #[cfg(feature = "test-support")]
+    if state.store.fixture_profile.is_some_and(|v| v < 277) {
+        return Ok(base);
+    }
     let mut conn = state.store.observation_pool.acquire().await.map_err(db)?;
     catalog_in(&mut conn, base).await
 }
