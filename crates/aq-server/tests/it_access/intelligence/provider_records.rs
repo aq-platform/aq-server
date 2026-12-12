@@ -130,12 +130,44 @@ fn generated_definitions_pass_result_startup_and_inventory_for_every_harness() {
     );
 }
 
+async fn setup_with_environment() -> (TestDb, AppState, Router) {
+    let (db, state, _) = setup(registry(None)).await;
+    let (adapter, body) = composite("claude");
+    let mut config = (*state.config).clone();
+    let mut intelligence = config.intelligence.as_ref().unwrap().config.clone();
+    intelligence
+        .qualified_harnesses
+        .push(entry("claude", &adapter));
+    config.intelligence = Some(Arc::new(intelligence.load().unwrap()));
+    config.profiled_execution = Some(Arc::new(
+        aq_server::profiled_execution::config::ProfiledConfig {
+            revision: 1,
+            qualified_runtimes: vec![],
+            projects: vec![],
+            definition_bodies: vec![
+                aq_server::profiled_execution::definitions::Definition::new(
+                    adapter,
+                    aq_admission::ArtifactKind::Definition,
+                    body,
+                )
+                .unwrap(),
+            ],
+        },
+    ));
+    let state = AppState {
+        config: Arc::new(config),
+        ..state
+    };
+    let app = aq_server::build_admin_router(state.clone());
+    (db, state, app)
+}
+
 /// `provider.add` for Google subscription login: a record, its credential,
 /// accounting source and installed registry, seen by another server view at
 /// its next admission fence without a restart. A replay answers the same.
 #[tokio::test]
 async fn provider_add_applies_at_the_next_fence_without_a_restart() {
-    let (db, state, app) = setup(registry(None)).await;
+    let (db, state, app) = setup_with_environment().await;
     assert_eq!(register(&app, Session::Owner).await, StatusCode::OK);
     let body = add_body(&spec("google", "antigravity_oauth_token"));
     let (status, added) = call(
@@ -154,6 +186,12 @@ async fn provider_add_applies_at_the_next_fence_without_a_restart() {
     );
     let (status, again) = call(&app, "/api/provider-records", Some(body), Session::Owner).await;
     assert_eq!((status, &again), (StatusCode::OK, &added));
+    assert_eq!(added["generated"]["harnesses"][0]["harness"], "antigravity");
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM provider_generated_definitions")
+        .fetch_one(&db.pool().await)
+        .await
+        .unwrap();
+    assert_eq!(count, 2, "adapter and qualification are stored");
     let live = state.intelligence().unwrap();
     let google = (live.credentials.iter())
         .find(|c| c.provider == "google")
@@ -183,16 +221,32 @@ async fn provider_add_applies_at_the_next_fence_without_a_restart() {
             .iter()
             .all(|c| c.provider != "google")
     );
-    let mut conn = db.pool().await.acquire().await.unwrap();
-    aq_server::provider_records::refresh(&other, &mut conn)
-        .await
-        .unwrap();
+    // Inventory uses the actual shared registry fence, without an owner
+    // register call or restart of the other server view.
+    let node =
+        enrollment::Node::enroll(&db, &other, "provider-records-node", "provider-records").await;
+    node.identify(&other).await;
+    let qualification = live
+        .config
+        .qualified_harnesses
+        .iter()
+        .find(|h| h.harness == "antigravity")
+        .unwrap()
+        .qualification
+        .clone();
+    let mut report = node.inventory_body();
+    report["qualifications"] = json!([qualification]);
+    report["credentials"] = json!([{"profile": google.profile, "credential_revision": google.revision, "available": false}]);
+    let worker = aq_server::build_worker_router(other.clone());
+    let (status, inventory) = node.submit(&worker, report).await;
+    assert_eq!(status, StatusCode::OK, "{inventory}");
+    assert_eq!(inventory["harnesses"][0]["harness"], "antigravity");
+    let other_app = aq_server::build_admin_router(other.clone());
     assert_eq!(
         other.intelligence().unwrap().digest().unwrap(),
         live.digest().unwrap()
     );
-    let other_app = aq_server::build_admin_router(other);
-    assert_eq!(register(&other_app, Session::Owner).await, StatusCode::OK);
+
     let (status, listed) = call(&other_app, "/api/provider-records", None, Session::Owner).await;
     assert_eq!(status, StatusCode::OK, "{listed}");
     assert_eq!(listed["records"].as_array().unwrap().len(), 1);
@@ -312,4 +366,214 @@ async fn machine_scope_and_a_credential_free_local_endpoint() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+}
+
+#[tokio::test]
+async fn settings_membership_and_record_switches_are_one_control() {
+    let (db, state, app) = setup(registry(None)).await;
+    let mut ids = Vec::new();
+    for account in ["first", "second"] {
+        let mut s = spec("google", "antigravity_oauth_token");
+        s.account_reference = account.into();
+        let (status, added) = call(
+            &app,
+            "/api/provider-records",
+            Some(add_body(&s)),
+            Session::Owner,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{added}");
+        ids.push(added["record_id"].clone());
+    }
+    for (index, id) in ids.into_iter().enumerate() {
+        let (status, removed) = call(
+            &app,
+            "/api/provider-records/remove",
+            Some(json!({"record_id": id, "operation_id": Uuid::new_v4()})),
+            Session::Owner,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{removed}");
+        let membership: Value =
+            sqlx::query_scalar("SELECT providers FROM provider_settings WHERE singleton")
+                .fetch_one(&db.pool().await)
+                .await
+                .unwrap();
+        assert_eq!(
+            membership.as_array().unwrap().contains(&json!("google")),
+            index == 0
+        );
+        if index == 0 {
+            let available =
+                aq_swarm_settings::http::providers(&state.intelligence().unwrap().credentials);
+            let current = aq_swarm_settings::providers::read(&db.pool().await, &available)
+                .await
+                .unwrap();
+            let owner = sqlx::query_scalar("SELECT id FROM users WHERE role='owner'")
+                .fetch_one(&db.pool().await)
+                .await
+                .unwrap();
+            aq_swarm_settings::providers::save(
+                &db.pool().await,
+                owner,
+                aq_swarm_settings::providers::SaveRequest {
+                    operation_id: Uuid::new_v4(),
+                    expected_revision: current["revision"].as_str().unwrap().into(),
+                    expected_available_revision: current["available_revision"]
+                        .as_str()
+                        .unwrap()
+                        .into(),
+                    providers: serde_json::from_value(current["providers"].clone()).unwrap(),
+                    codex_login_max_age_days: Some(Some(30)),
+                },
+                &available,
+            )
+            .await
+            .unwrap();
+            let disabled: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM provider_records WHERE NOT enabled")
+                    .fetch_one(&db.pool().await)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                disabled, 1,
+                "an age-limit save preserves the removed account"
+            );
+        }
+    }
+    let available = aq_swarm_settings::http::providers(&state.intelligence().unwrap().credentials);
+    let current = aq_swarm_settings::providers::read(&db.pool().await, &available)
+        .await
+        .unwrap();
+    let owner = sqlx::query_scalar("SELECT id FROM users WHERE role='owner'")
+        .fetch_one(&db.pool().await)
+        .await
+        .unwrap();
+    aq_swarm_settings::providers::save(
+        &db.pool().await,
+        owner,
+        aq_swarm_settings::providers::SaveRequest {
+            operation_id: Uuid::new_v4(),
+            expected_revision: current["revision"].as_str().unwrap().into(),
+            expected_available_revision: current["available_revision"].as_str().unwrap().into(),
+            providers: vec!["google".into()],
+            codex_login_max_age_days: None,
+        },
+        &available,
+    )
+    .await
+    .unwrap();
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM provider_records WHERE enabled")
+        .fetch_one(&db.pool().await)
+        .await
+        .unwrap();
+    assert_eq!(count, 2);
+}
+
+#[tokio::test]
+async fn owner_settings_limits_are_enforced_and_rate_cards_are_stored() {
+    use aq_settings::{Actor, Caller, Service, Set};
+    let (db, _state, app) = setup(registry(None)).await;
+    let pool = db.pool().await;
+    let actor = Actor {
+        caller: Caller::Owner,
+        id: sqlx::query_scalar("SELECT id FROM users WHERE role='owner'")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        on_behalf_of: None,
+    };
+    let service = Service::new(&pool).with(aq_provider_records::settings::Settings(&pool));
+    let set: Set = serde_json::from_value(json!({"key": "global.provider_limits", "value": {"max_records": 1, "max_machines": 2}, "expected_revision": "1", "operation_id": Uuid::new_v4()})).unwrap();
+    let receipt = service.set(actor, &set, 1_000_000).await.unwrap();
+    assert_eq!(receipt.revision, "2");
+    assert!(service.set(actor, &set, 1_000_000).await.unwrap().replayed);
+    let (status, first) = call(
+        &app,
+        "/api/provider-records",
+        Some(add_body(&spec("google", "antigravity_oauth_token"))),
+        Session::Owner,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let (status, second) = call(
+        &app,
+        "/api/provider-records",
+        Some(add_body(&spec("anthropic", "claude_oauth_token"))),
+        Session::Owner,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{second}");
+    let set: Set = serde_json::from_value(json!({"key": "global.rate_cards", "value": {"cards": []}, "expected_revision": "1", "operation_id": Uuid::new_v4()})).unwrap();
+    assert_eq!(
+        service.set(actor, &set, 1_000_000).await.unwrap().revision,
+        "2"
+    );
+    let (revision, cards) =
+        aq_provider_records::settings::rates(&mut pool.acquire().await.unwrap())
+            .await
+            .unwrap();
+    assert_eq!(revision, 2);
+    assert!(cards.is_empty());
+    let mut invalid = set;
+    invalid.operation_id = Uuid::new_v4();
+    invalid.expected_revision = "2".into();
+    invalid.value = json!({"cards": [{"invalid": true}]});
+    assert!(service.set(actor, &invalid, 1_000_000).await.is_err());
+}
+
+#[test]
+fn machine_scope_is_enforced_by_inventory_and_selection_without_a_secret_file() {
+    use aq_intelligence_config::inventory::{
+        AdmissionError, InstalledCredential, NodeAdmission, ObservedWindow,
+    };
+    let (inside, outside) = (Uuid::from_u128(71), Uuid::from_u128(72));
+    let mut local = spec("ollama", aq_provider_records::NONE_KIND);
+    local.machines = Machines::Only(vec![inside]);
+    local.local_endpoints = vec![LocalEndpoint {
+        machine: inside,
+        host: "127.0.0.1".into(),
+        port: 11434,
+    }];
+    let record = Record {
+        id: Uuid::from_u128(1),
+        sequence: 1,
+        spec: local,
+        enabled: true,
+    };
+    let records = [record];
+    let base = Base {
+        definitions: vec![],
+        harnesses: &[],
+        sources: &[],
+    };
+    let generated = aq_provider_records::generate(&records, &base).unwrap();
+    let config = aq_provider_records::compose(None, &records, &generated)
+        .unwrap()
+        .unwrap();
+    let loaded = config.load().unwrap();
+    let selected = aq_intelligence_config::node_credentials(&loaded, inside);
+    assert_eq!(selected.len(), 1);
+    assert!(selected[0].provisionable);
+    assert!(aq_intelligence_config::node_credentials(&loaded, outside).is_empty());
+    let presence = [InstalledCredential {
+        profile: selected[0].profile.clone(),
+        credential_revision: 1,
+        available: true,
+    }];
+    let admission = |id| NodeAdmission {
+        id,
+        enrolled: true,
+        window: ObservedWindow::new(1, 1000).unwrap(),
+    };
+    assert!(
+        config
+            .installed_bindings(admission(inside), &presence)
+            .unwrap()[0]
+            .available
+    );
+    assert!(matches!(
+        config.installed_bindings(admission(outside), &presence),
+        Err(AdmissionError::Forbidden)
+    ));
 }

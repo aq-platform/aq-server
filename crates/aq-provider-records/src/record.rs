@@ -240,6 +240,9 @@ impl Record {
             _ => "subscription-login",
         };
         let (nodes, enrolled) = match &s.machines {
+            Machines::All(_) if s.is_local_endpoint() => {
+                (s.local_endpoints.iter().map(|e| e.machine).collect(), false)
+            }
             Machines::All(_) => (Vec::new(), true),
             Machines::Only(list) => (list.clone(), false),
         };

@@ -50,11 +50,13 @@ impl Live {
 /// The registry and definitions generated from one set of stored records.
 pub struct Snapshot {
     pub records: Vec<Record>,
-    /// `None` without records: the startup registry applies unchanged.
+    /// The composed registry, with accounting rate cards from Settings.
     pub registry: Option<Arc<LoadedRegistry>>,
     /// The generated composite adapter definitions and harness qualifications.
     pub definitions: Arc<[Definition]>,
     pub generated: Generated,
+    pub rate_revision: i64,
+    pub rate_cards: Vec<aq_accounting::pricing::RateCardRevision>,
 }
 
 fn refused(error: records::Error) -> AppError {
@@ -99,7 +101,18 @@ pub fn build(config: &crate::config::Config, records: Vec<Record>) -> Result<Sna
         registry,
         definitions: definitions.into(),
         generated,
+        rate_revision: 0,
+        rate_cards: Vec::new(),
     })
+}
+
+fn apply_rates(snapshot: &mut Snapshot, configured: Option<&Arc<LoadedRegistry>>) {
+    if snapshot.registry.is_none() {
+        snapshot.registry = configured.cloned();
+    }
+    if let Some(registry) = &mut snapshot.registry {
+        Arc::make_mut(registry).config.accounting.rate_cards = snapshot.rate_cards.clone();
+    }
 }
 
 /// The live view for the stored records, rebuilt when they changed since it
@@ -109,17 +122,31 @@ pub async fn refresh(
     conn: &mut PgConnection,
 ) -> Result<Option<Arc<Snapshot>>, AppError> {
     let stored = store::load(conn).await.map_err(db)?;
+    if !store::present(conn).await.map_err(db)? {
+        return Ok(None);
+    }
+    let configured_rates = state
+        .config
+        .intelligence
+        .as_deref()
+        .map_or(&[][..], |r| r.config.accounting.rate_cards.as_slice());
+    records::settings::import_rates(conn, configured_rates)
+        .await
+        .map_err(db)?;
+    let (rate_revision, rate_cards) = records::settings::rates(conn).await.map_err(db)?;
     let live = &state.config.provider_records;
     let current = live.get();
     if let Some(current) = &current
         && current.records == stored
+        && current.rate_revision == rate_revision
     {
         return Ok(Some(current.clone()));
     }
-    if stored.is_empty() && current.is_none() {
-        return Ok(None);
-    }
-    let snapshot = Arc::new(build(&state.config, stored)?);
+    let mut snapshot = build(&state.config, stored)?;
+    snapshot.rate_revision = rate_revision;
+    snapshot.rate_cards = rate_cards;
+    apply_rates(&mut snapshot, state.config.intelligence.as_ref());
+    let snapshot = Arc::new(snapshot);
     live.set(snapshot.clone());
     Ok(Some(snapshot))
 }
@@ -243,6 +270,14 @@ async fn add(
     if let Some(response) = replayed {
         return Ok(Json(response));
     }
+    let configured_rates = state
+        .config
+        .intelligence
+        .as_deref()
+        .map_or(&[][..], |r| r.config.accounting.rate_cards.as_slice());
+    records::settings::import_rates(&mut tx, configured_rates)
+        .await
+        .map_err(db)?;
     let spec = request.spec();
     let (_, limits) = store::limits(&mut tx).await.map_err(db)?;
     spec.validate(&limits).map_err(refused)?;
@@ -277,10 +312,16 @@ async fn add(
         }
     };
     let stored = store::load(&mut tx).await.map_err(db)?;
-    let snapshot = Arc::new(build(&state.config, stored)?);
+    let mut snapshot = build(&state.config, stored)?;
+    let (rate_revision, rate_cards) = records::settings::rates(&mut tx).await.map_err(db)?;
+    snapshot.rate_revision = rate_revision;
+    snapshot.rate_cards = rate_cards;
+    apply_rates(&mut snapshot, state.config.intelligence.as_ref());
+    let snapshot = Arc::new(snapshot);
     if let Some(registry) = &snapshot.registry {
         crate::intelligence::install_registry(&mut tx, registry).await?;
     }
+    membership(&state, &mut tx, &record.spec.provider).await?;
     store::retain(&mut tx, &snapshot.generated.definitions, time)
         .await
         .map_err(db)?;
@@ -312,6 +353,7 @@ async fn remove(
     store::set_enabled(&mut tx, record.id, false, time)
         .await
         .map_err(db)?;
+    membership(&state, &mut tx, &record.spec.provider).await?;
     let response =
         json!({"record_id": record.id, "provider": record.spec.provider, "enabled": false});
     store::record_operation(&mut tx, key, &digest, &response, time)
@@ -319,6 +361,41 @@ async fn remove(
         .map_err(db)?;
     tx.commit().await.map_err(db)?;
     Ok(Json(response))
+}
+
+// Keep Settings > Providers in step with record writes. A null membership
+// means all configured providers, so materialize that default before changing it.
+async fn membership(
+    state: &AppState,
+    tx: &mut PgConnection,
+    provider: &str,
+) -> Result<(), AppError> {
+    let defaults: Vec<_> = state
+        .intelligence()
+        .into_iter()
+        .flat_map(|r| r.credentials.clone())
+        .filter(|c| c.enabled)
+        .map(|c| c.provider)
+        .collect();
+    sqlx::query(
+        "UPDATE provider_settings SET revision=revision+1, providers=(
+            SELECT COALESCE(jsonb_agg(DISTINCT id),'[]'::jsonb)
+            FROM (
+                SELECT jsonb_array_elements_text(COALESCE(providers,$2)) id
+                UNION SELECT $1 WHERE EXISTS(
+                    SELECT 1 FROM provider_records WHERE provider=$1 AND enabled
+                )
+            ) p WHERE id<>$1 OR EXISTS(
+                SELECT 1 FROM provider_records WHERE provider=$1 AND enabled
+            )
+        ) WHERE singleton",
+    )
+    .bind(provider)
+    .bind(json!(defaults))
+    .execute(tx)
+    .await
+    .map_err(db)?;
+    Ok(())
 }
 
 async fn current(state: &AppState) -> Result<Arc<Snapshot>, AppError> {
@@ -330,6 +407,8 @@ async fn current(state: &AppState) -> Result<Arc<Snapshot>, AppError> {
             registry: None,
             definitions: Arc::from([]),
             generated: Generated::default(),
+            rate_revision: 0,
+            rate_cards: Vec::new(),
         })
     }))
 }

@@ -26,6 +26,10 @@ pub fn offer_module(
 
 /// The configured rate-card book; empty when no registry is configured.
 pub fn rate_book(state: &AppState) -> RateCardBook {
+    #[cfg(feature = "provider_records")]
+    if let Some(snapshot) = state.config.provider_records.get() {
+        return RateCardBook::new(snapshot.rate_cards.clone()).unwrap_or_default();
+    }
     state
         .intelligence()
         .and_then(|r| r.config.accounting.book().ok())

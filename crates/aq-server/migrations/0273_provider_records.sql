@@ -47,4 +47,10 @@ CREATE TABLE provider_record_settings (
 );
 INSERT INTO provider_record_settings(singleton,revision,max_records,max_machines) VALUES (TRUE,1,16,64);
 
-UPDATE meta SET value='271' WHERE key='state_format_version';
+CREATE TABLE provider_rate_cards (
+    singleton boolean PRIMARY KEY DEFAULT TRUE CHECK (singleton),
+    revision bigint NOT NULL CHECK (revision > 0),
+    cards jsonb NOT NULL CHECK (jsonb_typeof(cards)='array')
+);
+
+UPDATE meta SET value='273' WHERE key='state_format_version';

@@ -279,3 +279,55 @@ fn a_record_profile_names_its_record() {
     assert_eq!(Record::id_of_profile(profile.id.as_str()), Some(r.id));
     assert_eq!(Record::id_of_profile("owner-codex-subscription"), None);
 }
+
+#[test]
+fn an_all_machine_local_record_only_admits_machines_with_an_address() {
+    let inside = Uuid::from_u128(7);
+    let outside = Uuid::from_u128(8);
+    let mut local = spec("ollama", NONE_KIND);
+    local.local_endpoints = vec![LocalEndpoint {
+        machine: inside,
+        host: "localhost".into(),
+        port: 11434,
+    }];
+    local.validate(&Limits::default()).unwrap();
+    let credential = record(1, local).credential().unwrap();
+    assert!(credential.admits(inside, true));
+    assert!(!credential.admits(outside, true));
+}
+
+#[test]
+fn every_environment_runtime_pair_gets_its_own_qualification() {
+    let mut config = configured(&["claude", "codex"]);
+    // Two runtimes in the same environment. Having Claude in the first
+    // runtime must not suppress its generation for the second runtime.
+    let mut body: Value = serde_json::from_str(&config.bodies[1].1).unwrap();
+    body["runtime"] = reference("second-runtime");
+    config.bodies[1].1 = body.to_string();
+    config.bodies[1].0.digest = Digest::of(config.bodies[1].1.as_bytes());
+    config.harnesses[1].adapter = config.bodies[1].0.clone();
+    let records = [
+        record(1, spec("anthropic", "claude_oauth_token")),
+        record(2, spec("google", "antigravity_oauth_token")),
+    ];
+    let generated = generate(&records, &config.base()).unwrap();
+    assert_eq!(
+        generated
+            .harnesses
+            .iter()
+            .filter(|h| h.harness == "claude")
+            .count(),
+        1
+    );
+    let google: Vec<_> = generated
+        .harnesses
+        .iter()
+        .filter(|h| h.harness == "antigravity")
+        .collect();
+    assert_eq!(google.len(), 2);
+    assert_ne!(google[0].adapter.version, google[1].adapter.version);
+    assert_ne!(
+        google[0].qualification.version,
+        google[1].qualification.version
+    );
+}

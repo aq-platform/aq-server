@@ -875,10 +875,13 @@ dependencies = [
 name = "aq-provider-records"
 version = "0.1.0"
 dependencies = [
+ "aq-accounting",
  "aq-admission 0.1.13",
  "aq-harness-catalog",
  "aq-intelligence-config",
  "aq-selection",
+ "aq-settings",
+ "async-trait",
  "serde",
  "serde_json",
  "sqlx",

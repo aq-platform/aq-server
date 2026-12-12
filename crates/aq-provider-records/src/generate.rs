@@ -67,7 +67,6 @@ struct Composite<'a> {
     runtime: Value,
 }
 fn composites<'a>(base: &Base<'a>) -> Vec<Composite<'a>> {
-    let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for entry in base.harnesses {
         let docker_local =
@@ -84,17 +83,11 @@ fn composites<'a>(base: &Base<'a>) -> Vec<Composite<'a>> {
         if !docker_local || !body.is_object() {
             continue;
         }
-        let key = (
-            serde_json::to_string(&entry.environment).unwrap_or_default(),
-            runtime.to_string(),
-        );
-        if seen.insert(key) {
-            out.push(Composite {
-                entry,
-                body,
-                runtime,
-            });
-        }
+        out.push(Composite {
+            entry,
+            body,
+            runtime,
+        });
     }
     out
 }
@@ -118,9 +111,20 @@ pub fn generate(records: &[Record], base: &Base<'_>) -> Result<Generated> {
     let enabled = (catalog.harnesses.iter()).filter(|h| names.contains(h.name.as_str()));
     let composites = composites(base);
     for h in enabled {
+        let mut seen = BTreeSet::new();
         for c in &composites {
-            let configured = (base.harnesses.iter())
-                .any(|e| e.harness == h.name && e.environment == c.entry.environment);
+            let key = (
+                serde_json::to_string(&c.entry.environment).map_err(|_| invalid("environment"))?,
+                c.runtime.to_string(),
+            );
+            if !seen.insert(key) {
+                continue;
+            }
+            let configured = composites.iter().any(|existing| {
+                existing.entry.harness == h.name
+                    && existing.entry.environment == c.entry.environment
+                    && existing.runtime == c.runtime
+            });
             if !configured {
                 harness(&mut generated, h, c)?;
             }

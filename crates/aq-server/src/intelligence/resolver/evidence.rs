@@ -9,6 +9,11 @@ pub(super) struct NodeEvidence {
 }
 impl NodeEvidence {
     pub(super) async fn load(state: &AppState, node_id: Uuid) -> Result<Self> {
+        #[cfg(feature = "provider_records")]
+        {
+            let mut conn = state.store.pool.acquire().await.map_err(db)?;
+            crate::provider_records::refresh(state, &mut conn).await?;
+        }
         let loaded = loaded(state)?;
         let node = node_snapshot(state, node_id).await?;
         let (credentials, time) = eligible_credentials(state, &loaded, node_id).await?;

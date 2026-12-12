@@ -6,6 +6,9 @@ publish = false
 description = "Spec 0022 provider records: one record per provider account, and the credentials, adapter definitions, harness qualifications and accounting sources generated from the vendored harness catalog"
 
 [dependencies]
+aq-settings = { path = "../aq-settings" }
+aq-accounting = { path = "../aq-accounting" }
+async-trait.workspace = true
 aq-admission = { path = "../aq-admission", version = "=0.1.13" }
 aq-harness-catalog.workspace = true
 aq-intelligence-config = { path = "../aq-intelligence-config", version = "=0.1.0" }

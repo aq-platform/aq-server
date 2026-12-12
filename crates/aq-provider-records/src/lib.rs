@@ -10,6 +10,7 @@
 //! `provider_records`).
 mod generate;
 mod record;
+pub mod settings;
 pub mod store;
 
 pub use generate::{
