@@ -5,6 +5,9 @@ use aq_selection::{InstalledHarness, harness_catalog::BundleInventory};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
+#[cfg(feature = "test-support")]
+const BUNDLE_INVENTORY_FORMAT: u32 = 277;
+
 pub(super) async fn record(
     conn: &mut PgConnection,
     node: Uuid,
@@ -15,13 +18,23 @@ pub(super) async fn record(
     if aq_machine_control::slots::schema_version(conn)
         .await
         .map_err(crate::machine_api::mapped)?
-        < 275
+        < BUNDLE_INVENTORY_FORMAT
     {
         return Ok(());
     }
     let value = serde_json::to_value(report).map_err(|_| AppError::Internal)?;
-    sqlx::query("INSERT INTO node_harness_bundles(node_id,reported_at_ms,harnesses) VALUES($1,$2,$3) ON CONFLICT(node_id) DO UPDATE SET reported_at_ms=excluded.reported_at_ms,harnesses=excluded.harnesses")
-        .bind(node).bind(now).bind(value).execute(conn).await.map_err(crate::error::db)?;
+    sqlx::query(
+        "INSERT INTO node_harness_bundles(node_id, reported_at_ms, harnesses) VALUES($1, $2, $3)
+         ON CONFLICT(node_id) DO UPDATE
+         SET reported_at_ms = excluded.reported_at_ms, harnesses = excluded.harnesses
+         WHERE node_harness_bundles.reported_at_ms <= excluded.reported_at_ms",
+    )
+    .bind(node)
+    .bind(now)
+    .bind(value)
+    .execute(conn)
+    .await
+    .map_err(crate::error::db)?;
     Ok(())
 }
 
@@ -36,7 +49,7 @@ pub(crate) async fn attach(
     if aq_machine_control::slots::schema_version(conn)
         .await
         .map_err(crate::machine_api::mapped)?
-        < 275
+        < BUNDLE_INVENTORY_FORMAT
     {
         return Ok(());
     }

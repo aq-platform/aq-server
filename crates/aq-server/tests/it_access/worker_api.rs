@@ -893,14 +893,8 @@ async fn control_sends_node_count_only_to_schema_two_and_counts_are_per_node() {
     }
 }
 
-/// Spec 0022 (aq-protocol 0.1.7): a schema-3 control request may report the node's harness
-<<<<<<< HEAD
-/// bundles with or without `bundle_digest`. The authenticated report is retained for selection, and the reply
-/// carries the schema-2 fields and no desired set.
-=======
-/// bundles with or without `bundle_digest`. The report is checked, not stored, and the reply
-/// carries the schema-2 fields and, with provider records, the desired set.
->>>>>>> refs/remotes/central/main
+/// Spec 0022: schema 3 retains authenticated bundle inventory for selection and
+/// includes the desired set when provider records are enabled.
 #[tokio::test]
 async fn control_accepts_a_schema_three_bundle_report_and_refuses_a_malformed_one() {
     let h = harness().await;
@@ -945,8 +939,11 @@ async fn control_accepts_a_schema_three_bundle_report_and_refuses_a_malformed_on
         assert_eq!(body["schema_version"], 3);
         assert_eq!(body["slots"], two["slots"], "{body}");
         assert_eq!(body["limits"], two["limits"], "{body}");
-<<<<<<< HEAD
-        assert!(body.get("harnesses").is_none(), "{body}");
+        if cfg!(feature = "provider_records") {
+            assert_eq!(body["harnesses"]["harnesses"], json!([]), "{body}");
+        } else {
+            assert!(body.get("harnesses").is_none(), "{body}");
+        }
         let retained: Value =
             sqlx::query_scalar("SELECT harnesses FROM node_harness_bundles WHERE node_id=$1")
                 .bind(r.node_id)
@@ -954,13 +951,6 @@ async fn control_accepts_a_schema_three_bundle_report_and_refuses_a_malformed_on
                 .await
                 .unwrap();
         assert_eq!(retained, expected);
-=======
-        if cfg!(feature = "provider_records") {
-            assert_eq!(body["harnesses"]["harnesses"], json!([]), "{body}");
-        } else {
-            assert!(body.get("harnesses").is_none(), "{body}");
-        }
->>>>>>> refs/remotes/central/main
     }
     let upper = digest.to_uppercase();
     for refused in [

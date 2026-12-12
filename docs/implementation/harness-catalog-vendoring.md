@@ -13,7 +13,9 @@ The server reads harness facts from one vendored copy of aq-worker's
   Every file's size and SHA-256 is recorded in
   `vendor/aq-harness-catalog-0.1.1-source.json`.
 - Admission metadata: `vendor/admission-contract.json` pins the same revision's
-  published aq-admission 0.3.5 archive; the server and delegated permits consume it.
+  published aq-admission 0.3.5 archive and records the server's existing
+  shared-build-cache extension. The server and delegated permits consume that
+  contract.
 - Node protocol: `vendor/aq-protocol-0.1.7-source.json` pins the exact worker
   protocol source and model-capability fixture. This is independent of the older
   worker image candidate, whose source archive is not changed here.

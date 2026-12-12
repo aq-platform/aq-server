@@ -1,4 +1,4 @@
-# AQ native execution contract 0.3.4
+# AQ native execution contract 0.3.5
 
 Owned by **aq-worker**. This next release carries forward the frozen 0.1.11
 native wire types and adds the sandbox contract in `sandbox`. It contains wire
@@ -7,13 +7,16 @@ issue permits, authenticate callers, persist replay state, place work, run
 sandboxes or install HTTP handlers. The old placement algorithm is retained
 only as a fixture builder in tests; `place` is not a production API in 0.3.0.
 
+The aq-server copy carries forward the opt-in `shared-build-cache` backend
+capability and its negotiation fixtures from the previous server pin.
+
 ## Consumption and publication
 
-Pin `aq-admission = "=0.3.4"` with this source package/archive; do not point a
+Pin `aq-admission = "=0.3.5"` with this source package/archive; do not point a
 release at a floating branch or sibling checkout. Existing runtime consumers
 can retain 0.1.11 while migrating: the new Rust package is semver-incompatible,
 but retained native wire schemas are unchanged. aq-worker pins both releases;
-its `permit_fixture_conformance` test uses 0.3.4. 0.3.0 is additive over the
+its `permit_fixture_conformance` test uses 0.3.5. 0.3.0 is additive over the
 approved 0.2.0 contract (new runner operations and handoff envelopes); every
 0.2.0 wire document and fixture outcome is unchanged, and the 0.2.0 archive
 stays published. The corresponding server
@@ -39,8 +42,8 @@ invalid, replay and compatibility outcomes. Both endpoints must run these
 fixtures through `sandbox::validate_fixture`, as aq-worker's named test does.
 
 ```sh
-cargo run --locked -p aq-admission@0.3.4 --example export_sandbox > protocol/aq-admission/artifacts/sandbox-v1.schema.json
-cargo test --locked -p aq-admission@0.3.4 --test sandbox --test stopped --test result_record
+cargo run --locked -p aq-admission@0.3.5 --example export_sandbox > protocol/aq-admission/artifacts/sandbox-v1.schema.json
+cargo test --locked -p aq-admission@0.3.5 --test sandbox --test stopped --test result_record
 cargo test --locked --workspace permit_fixture_conformance
 ```
 
@@ -120,7 +123,8 @@ Runners must stop and preserve at their existing deadline while awaiting adoptio
 New registration uses the sandbox envelope with registration version 2 and the
 legacy registration payload nested intact. Backend kinds are `docker-local`,
 `boat`, and `cloudflare-containers`. Advertised capabilities are `vm-isolation`,
-`nested-docker`, `suspend-snapshot`, and `persistent-disk-during-attempt`.
+`nested-docker`, `suspend-snapshot`, `persistent-disk-during-attempt`, and
+`shared-build-cache`.
 Shared-kernel docker-local cannot advertise VM isolation. No capability causes
 automatic fallback or grants isolation by itself.
 
@@ -142,7 +146,7 @@ B2/B5 must first validate the entire `Registration`/`BackendAdvertisement`, then
 derive backend support names solely from that validated advertisement. In
 particular, a Docker-local advertisement with `vm-isolation` must fail before
 negotiation. `delegated-runner-v1` is a protocol capability, separate from the
-four backend capabilities; add it to the supported set only when the peer's
+five backend capabilities; add it to the supported set only when the peer's
 installed delegated runner protocol adapter has been independently established.
 Do not copy an unvalidated peer-supplied list into `supported`.
 

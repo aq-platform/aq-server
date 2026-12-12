@@ -33,7 +33,14 @@ async fn reports_reach_sibling_slots_only_for_current_fresh_registrations() {
          "limits":{"context_bytes":1024,"max_output_tokens":128,"wall_time_ms":1000,
                    "memory_bytes":1024,"cpu_millis":1000,"process_limit":8,"hard_cost_enforcer":null}}
     ])).unwrap();
+    record(&mut conn, reporter, 999, &report).await.unwrap();
+    attach(&mut conn, target, boot, 2000, &mut harnesses)
+        .await
+        .unwrap();
+    assert!(harnesses[0].bundle.is_none());
+
     record(&mut conn, reporter, 2000, &report).await.unwrap();
+    record(&mut conn, reporter, 1999, &[]).await.unwrap();
     attach(&mut conn, target, boot, 2000, &mut harnesses)
         .await
         .unwrap();
@@ -51,11 +58,6 @@ async fn reports_reach_sibling_slots_only_for_current_fresh_registrations() {
         .unwrap();
     assert!(harnesses[0].bundle.is_none());
     record(&mut conn, reporter, 2000, &[]).await.unwrap();
-    attach(&mut conn, target, boot, 2000, &mut harnesses)
-        .await
-        .unwrap();
-    assert!(harnesses[0].bundle.is_none());
-    record(&mut conn, reporter, 999, &report).await.unwrap();
     attach(&mut conn, target, boot, 2000, &mut harnesses)
         .await
         .unwrap();

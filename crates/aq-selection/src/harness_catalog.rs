@@ -249,7 +249,6 @@ pub fn check_model(harness: &InstalledHarness, model: &str) -> Result<(), &'stat
             .runnable_models
             .as_ref()
             .is_some_and(|v| !v.iter().any(|m| m == model))
-        || !catalog.supports_model(&bundle.version, model)
     {
         return Err("harness_model_unsupported");
     }

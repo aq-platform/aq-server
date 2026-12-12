@@ -53,8 +53,10 @@ fn exhaustive_model_list_including_empty_and_provider_selected_denials() {
         "gpt-6.3-astra"
     );
     let bundle = input.node.harnesses[0].bundle.as_mut().unwrap();
-    bundle.runnable_models = None;
     bundle.unsupported_models = Some(vec!["gpt-6.3-astra".into()]);
+    refuses(&fx, &input, "harness_model_unsupported");
+    let bundle = input.node.harnesses[0].bundle.as_mut().unwrap();
+    bundle.runnable_models = None;
     refuses(&fx, &input, "harness_model_unsupported");
 }
 
@@ -100,7 +102,9 @@ fn astra_floor_is_read_from_the_catalog_even_with_a_positive_node_claim() {
     assert!(catalog.supports_model(floor, "gpt-6.3-astra"));
     let (fx, mut input) = codex();
     input.node.harnesses[0].cli_version = "0.166.0".into();
-    input.node.harnesses[0].bundle.as_mut().unwrap().version = "0.166.0".into();
+    let bundle = input.node.harnesses[0].bundle.as_mut().unwrap();
+    bundle.version = "0.166.0".into();
+    bundle.runnable_models = Some(vec!["gpt-6.3-astra".into()]);
     refuses(&fx, &input, "harness_model_unsupported");
     // Alternate native adapters cannot bypass the catalog's model floor.
     input.node.harnesses[0].adapter.id = Text::new("aq.codex-result-local-adapter").unwrap();

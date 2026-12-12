@@ -106,30 +106,10 @@ fn recipe_matches(opt: &OptIn, adapter: &ArtifactRef) -> Result<bool, AppError> 
                     INTERACTIVE_RECIPE_DIGEST,
                 )?
         }
-<<<<<<< HEAD
         profile => DOCKER_LOCAL_PROFILES
             .iter()
             .filter(|p| p.profile == profile && p.adapter == adapter.id.as_str())
             .any(|p| pins_recipe(p, recipe)),
-=======
-        profile => {
-            #[cfg(feature = "provider_records")]
-            if aq_harness_catalog::catalog().harnesses.iter().any(|h| {
-                h.result_profile == profile
-                    && h.adapter_id == adapter.id.as_str()
-                    && h.bundle_recipe.id == recipe.id.as_str()
-                    && h.bundle_recipe.version == recipe.version.as_str()
-                    && h.bundle_recipe.digest == recipe.digest.as_str()
-            }) {
-                return Ok(true);
-            }
-            version_one
-                && DOCKER_LOCAL_PROFILES
-                    .iter()
-                    .filter(|p| p.profile == profile && p.adapter == adapter.id.as_str())
-                    .any(|p| pins_recipe(p, recipe))
-        }
->>>>>>> refs/remotes/central/main
     })
 }
 /// The docker-local profile pins `recipe`'s id and, where it has one, digest.
@@ -337,15 +317,27 @@ mod tests {
         }
     }
     #[test]
-    fn legacy_profile_ids_are_not_launch_aliases() {
-        for sandbox in &DOCKER_LOCAL_PROFILES {
+    fn legacy_profile_and_recipe_ids_are_not_launch_aliases() {
+        for (sandbox, old_version) in DOCKER_LOCAL_PROFILES
+            .iter()
+            .zip(["2.1.318", "0.166", "1.18.35", "1.5.25"])
+        {
             let mut value = body();
             value["profile"] = json!(format!(
-                "{}-{}-docker-local-result-local-v1",
-                sandbox.harness, sandbox.cli_version
+                "{}-{old_version}-docker-local-result-local-v1",
+                sandbox.harness
             ));
-            value["recipe"] =
-                json!(public_reference(sandbox.recipe_id, sandbox.recipe_digest.unwrap()).unwrap());
+            let digest = sandbox.recipe_digest.unwrap();
+            value["recipe"] = json!(public_reference(sandbox.recipe_id, digest).unwrap());
+            let (adapter, defs) = selected(reference(sandbox.adapter), &value);
+            assert!(from_definitions(&adapter, &defs).is_err());
+
+            value["profile"] = json!(sandbox.profile);
+            let old_recipe = format!(
+                "aq.{}-{old_version}-docker-local-result-local-recipe",
+                sandbox.harness
+            );
+            value["recipe"] = json!(public_reference(&old_recipe, digest).unwrap());
             let (adapter, defs) = selected(reference(sandbox.adapter), &value);
             assert!(from_definitions(&adapter, &defs).is_err());
         }
