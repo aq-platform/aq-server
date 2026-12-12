@@ -4,7 +4,7 @@
 
 Routes:
 
-- `GET /api/human/projects/{project}/tasks?limit=25&cursor=...&q=...`
+- `GET /api/human/projects/{project}/tasks?limit=25&cursor=...&q=...&state=...&sort=...`
 - `GET /api/human/projects/{project}/tasks/{task}`
 - `GET /api/human/projects/{project}/tasks/{task}/graph?limit=200`
 - `GET /api/human/projects/{project}/tasks/{task}/work`
@@ -14,7 +14,7 @@ Routes:
 - `GET /api/human/projects/{project}/knowledge?limit=25&cursor=...&q=...`
 - `GET /api/human/projects/{project}/knowledge/{node}?revision=1`
 
-Every success has `{contract, project:{id,name,revision,workspace_id}, observed_at, data}`. Revision/version values are positive decimal strings. Page data is `{items,next_cursor}`; detail data is the explicit public node projection; graph data is `{root_id,parent,nodes,edges,truncated,omitted,expansion}`. Task pages also carry `executions`. There are no acceptance or settlement assertions, and there is no project-wide total count. Node content/provenance is deliberately readable by the project Owner; arbitrary node metadata is excluded. Unknown configured facts are not synthesized. Graph attributes every AQ write to AQ's one mutation identity; where `created_by` or `last_verified_by` is that identity and AQ's own operation journal names the owner whose dashboard operation created (operation ID = node ID) or last verified the record, the field carries that owner's email instead.
+Every success has `{contract, project:{id,name,revision,workspace_id}, observed_at, data}`. Revision/version values are positive decimal strings. Page data is `{items,next_cursor}`; detail data is the explicit public node projection; graph data is `{root_id,parent,nodes,edges,truncated,omitted,expansion}`. Task pages also carry `executions` and the open tasks' `state_counts` (below). There are no acceptance or settlement assertions, and no project-wide total of all tasks. Node content/provenance is deliberately readable by the project Owner; arbitrary node metadata is excluded. Unknown configured facts are not synthesized. Graph attributes every AQ write to AQ's one mutation identity; where `created_by` or `last_verified_by` is that identity and AQ's own operation journal names the owner whose dashboard operation created (operation ID = node ID) or last verified the record, the field carries that owner's email instead.
 
 Limits: list default 25 / max 64; q nonempty <=256 bytes and no controls; cursors <=4096 bytes. Authenticated encrypted cursors bind actor, project, project revision, workspace, kind, limit and search, expire after 30 seconds and become invalid after router restart. They do not grant access and never expose the upstream cursor. Knowledge history listing is deferred, while an exact content revision is supported.
 
@@ -26,9 +26,21 @@ Integration requires mounting `agent_access::human::routes(&state)` inside AQ's 
 
 ## All-project Work list
 
-`GET /api/human/work/tasks` requires an Owner and the `human.work.tasks.read` capability. It accepts `limit` (default 50, maximum 64), `q`, `state`, and an opaque `cursor`. The `human-work-task-list-1` response has `items` (task ID, workspace ID, title, lifecycle state, update time), `projects` (project ID, workspace ID, name for the items' current bindings), `unavailable_projects`, and `next_cursor`.
+`GET /api/human/work/tasks` requires an Owner and the `human.work.tasks.read` capability. It accepts `limit` (default 50, maximum 64), `q`, `state`, `sort`, and an opaque `cursor`. The `human-work-task-list-1` response has `items` (task ID, workspace ID, title, lifecycle state, update time, and for an open task `state` and optional `reason`), `projects` (project ID, workspace ID, name for the items' current bindings), `unavailable_projects`, `next_cursor` and `state_counts` (see "Readiness on task lists").
 
-AQ sends one bounded request to Graph's `POST /v1/task-list` for each page. Graph checks the credential in each requested workspace and orders authorized task summaries by most recent update and task ID. Search and state are applied before pagination. AQ checks the current Owner and project bindings again before returning the page. Cursors expire after 15 minutes and changing the filters, project bindings, or Graph authorization restarts the list. Refresh returns the latest ordering as tasks change. Roll out the Graph endpoint and its indexes before enabling this view through AQ.
+AQ sends one bounded request to Graph's `POST /v1/task-list` for each page, plus the open-task reads below. Graph checks the credential in each requested workspace and orders authorized task summaries by most recent update and task ID. Search and state are applied before pagination. AQ checks the current Owner and project bindings again before returning the page. Cursors expire after 15 minutes and changing the filters, project bindings, or Graph authorization restarts the list. Refresh returns the latest ordering as tasks change. Roll out the Graph endpoint and its indexes before enabling this view through AQ.
+
+## Readiness on task lists (added 2026-12-12, optional fields)
+
+Both task lists (`GET /api/human/projects/{project}/tasks` and `GET /api/human/work/tasks`) show each open (active or draft) task's work state, so the Work list and the Gantt show the same state for the same task:
+
+- `state` on the row: `ready`, `running`, `waiting`, `held`, `draft` or `unknown`. It is the value the task's work read returns as `readiness.state`, computed by the same server code for each open task. Completed and canceled rows carry no `state`.
+- `reason` on the row (optional): `{code, count?, hold_reason?}`, the most important reason of that readiness. `waiting` gives `blockers_unsatisfied` with the number of unsatisfied prerequisites, otherwise the hierarchy code (`ancestor_draft`, `ancestor_retired`, `has_live_children`) with its count, otherwise the first readiness reason code (for example `harness_unavailable`). `held`, `running` and `unknown` give the first readiness reason code (`task_held` adds its `hold_reason`). `ready` and `draft` have none. A task whose readiness cannot be read is `unknown` with `readiness_unavailable` and does not fail the list.
+- `state_counts` on the page: `{ready,running,waiting,held,draft,unknown,open,complete}` over the open tasks of the whole filtered set (`q`, and on the all-project list a task-state filter), not only the page. The six counts sum to `open`. A readiness-state filter selects rows and does not narrow the counts, so they serve as totals per state. The project list writes them as decimal strings, the all-project list as integers. `complete` is false when the set has more than 512 open tasks and only the first 512 were counted.
+- `state` filter: the all-project list also accepts `ready`, `running`, `waiting`, `held` and `unknown` (`draft` was already a task state); the project list accepts `ready`, `running`, `waiting`, `held`, `draft` and `unknown`.
+- `sort`: `updated` (default, Graph's order) or `readiness`, which lists open tasks ready, running, waiting, held, draft, then unknown, each most recently updated first. On the all-project list it cannot be combined with `state=completed` or `state=canceled`.
+
+A state filter or `sort=readiness` pages the open tasks AQ read, with an opaque cursor bound to the filter and order; a set with more than 512 open tasks answers `unavailable` for these reads. To compute the states, AQ reads the open tasks of the filtered set from Graph's `POST /v1/task-list` (64 a request) and runs the work read's readiness for each active task, three at a time. Drafts need no reads.
 
 ## Work view projections (G11 X8-X13)
 

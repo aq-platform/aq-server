@@ -1,4 +1,5 @@
 //! A lightweight Work page over the current AQ-to-Graph project bindings.
+use crate::list_states::{self, Counts, Entry, Key};
 use aq_human_cursor::{Binding, CursorCodec};
 use aq_project_policy::ProjectRecord;
 use chrono::{DateTime, Utc};
@@ -6,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use uuid::Uuid;
 
 const MAX_PROJECTS: usize = 4096;
@@ -36,6 +37,9 @@ pub struct Query {
     cursor: Option<String>,
     q: Option<String>,
     state: Option<String>,
+    /// `updated` (default: most recent update first) or `readiness` (open
+    /// tasks ready, running, waiting, held, draft, then unknown).
+    sort: Option<String>,
 }
 
 #[derive(PartialEq, Eq, Serialize, Deserialize)]
@@ -60,14 +64,48 @@ struct Project {
     name: String,
 }
 
-#[derive(Serialize, Deserialize)]
+/// A Graph task summary; open tasks also carry their work readiness state and
+/// short reason.
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Task {
-    id: Uuid,
-    workspace_id: Uuid,
-    title: String,
-    task_state: String,
-    updated_at: DateTime<Utc>,
+pub struct Task {
+    pub id: Uuid,
+    pub workspace_id: Uuid,
+    pub title: String,
+    pub task_state: String,
+    pub updated_at: DateTime<Utc>,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    state: Option<&'static str>,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    reason: Option<Value>,
+}
+impl Task {
+    /// Shows the work `readiness` of this open task.
+    fn show(&mut self, readiness: &Value) {
+        self.state = list_states::state(readiness);
+        self.reason = list_states::reason(readiness);
+    }
+}
+
+/// One bounded request to Graph's `POST /v1/task-list`.
+pub trait GraphRead: Sync {
+    fn read(&self, body: Value) -> impl Future<Output = Result<Value, Error>> + Send;
+}
+
+/// The work read's readiness of each open task, by task ID.
+pub trait Assess: Sync {
+    fn assess(
+        &self,
+        tasks: Vec<OpenTask>,
+    ) -> impl Future<Output = Result<HashMap<Uuid, Value>, Error>> + Send;
+}
+
+/// An open task to assess, with the project whose binding owns its workspace.
+pub struct OpenTask {
+    pub project: Uuid,
+    pub workspace: Uuid,
+    pub id: Uuid,
+    pub task_state: String,
 }
 
 #[derive(Deserialize)]
@@ -85,6 +123,8 @@ pub struct Reply {
     projects: Vec<Project>,
     unavailable_projects: usize,
     next_cursor: Option<String>,
+    /// Per-state counts over the open tasks of the whole filtered set.
+    state_counts: Value,
 }
 
 async fn projects(pool: &PgPool, owner: &Owner<'_>) -> Result<Vec<ProjectBinding>, Error> {
@@ -139,20 +179,38 @@ impl Query {
         let valid_state = self
             .state
             .as_deref()
-            .is_none_or(|s| super::STATES[..4].contains(&s));
+            .is_none_or(|s| super::STATES[..4].contains(&s) || list_states::is_readiness_filter(s));
+        let valid_sort = match self.sort.as_deref() {
+            None | Some("updated") => true,
+            Some("readiness") => !matches!(self.state.as_deref(), Some("completed" | "canceled")),
+            Some(_) => false,
+        };
         let valid_query = self.q.as_deref().is_none_or(|q| {
             !q.trim().is_empty() && q.chars().count() <= 256 && !q.chars().any(char::is_control)
         });
-        ((1..=64).contains(&limit) && valid_state && valid_query)
+        ((1..=64).contains(&limit) && valid_state && valid_sort && valid_query)
             .then_some(limit)
             .ok_or(Error::Invalid)
     }
 
+    fn by_state(&self) -> bool {
+        self.sort.as_deref() == Some("readiness")
+    }
+    /// The readiness state this read filters on, when it is not a task state.
+    fn readiness_filter(&self) -> Option<&str> {
+        self.state
+            .as_deref()
+            .filter(|s| list_states::is_readiness_filter(s))
+    }
+    /// Pages come from the open tasks' readiness instead of Graph's order.
+    fn by_readiness(&self) -> bool {
+        self.by_state() || self.readiness_filter().is_some()
+    }
     async fn fetch(
         &self,
         workspaces: &BTreeSet<Uuid>,
         window: PageWindow,
-        graph_read: impl AsyncFnOnce(Value) -> Result<Value, Error>,
+        graph_read: &impl GraphRead,
     ) -> Result<GraphPage, Error> {
         if workspaces.is_empty() {
             return Ok(GraphPage {
@@ -161,7 +219,7 @@ impl Query {
                 has_more: false,
             });
         }
-        let raw = graph_read(json!({
+        let raw = graph_read.read(json!({
             "workspace_ids":workspaces,"limit":window.limit,"q":self.q,"state":self.state,"before":window.before,
         })).await?;
         serde_json::from_value(raw).map_err(|_| Error::Unavailable)
@@ -180,18 +238,126 @@ impl Owner<'_> {
             authorization_partition: digest(&(&self.email, &self.issuer, &self.subject, scope))?,
             scope: json!({"kind":"all_authorized"}),
             filters: json!({"q":query.q,"state":query.state}),
-            sort: "updated_at desc,id desc".into(),
+            sort: if query.by_state() {
+                "readiness,updated_at desc,id desc".into()
+            } else {
+                "updated_at desc,id desc".into()
+            },
             page_size: limit,
             resource: "work-task-list".into(),
         })
     }
 }
 
+/// Graph task states that are open within a `state` filter.
+fn open_states(state: Option<&str>) -> &'static [&'static str] {
+    match state {
+        None => &["active", "draft"],
+        Some("draft") => &["draft"],
+        Some(s) if s == "active" || list_states::is_readiness_filter(s) => &["active"],
+        Some(_) => &[],
+    }
+}
+
+/// The open tasks of a filtered set, at most [`list_states::MAX_OPEN`].
+pub struct Open {
+    pub tasks: Vec<Task>,
+    pub unavailable_workspaces: BTreeSet<Uuid>,
+    /// False when the set has more open tasks than were read.
+    pub complete: bool,
+}
+
+/// Reads the open (active and draft) tasks matching `q` and `state` in
+/// `workspaces` from Graph's task list, 64 a request, for a list's counts,
+/// state filter and state order.
+pub async fn open_tasks(
+    workspaces: &BTreeSet<Uuid>,
+    q: Option<&str>,
+    state: Option<&str>,
+    graph_read: &impl GraphRead,
+) -> Result<Open, Error> {
+    let mut open = Open {
+        tasks: Vec::new(),
+        unavailable_workspaces: BTreeSet::new(),
+        complete: true,
+    };
+    if workspaces.is_empty() {
+        return Ok(open);
+    }
+    let mut first = true;
+    for task_state in open_states(state) {
+        let mut before = None;
+        loop {
+            let window = PageWindow { limit: 64, before };
+            let raw = graph_read.read(json!({
+                "workspace_ids":workspaces,"limit":window.limit,"q":q,"state":task_state,"before":before,
+            }))
+            .await?;
+            let page: GraphPage = serde_json::from_value(raw).map_err(|_| Error::Unavailable)?;
+            page.validate(workspaces, window, Some(task_state))?;
+            if first {
+                open.unavailable_workspaces = page.unavailable_workspaces.clone();
+                first = false;
+            } else if open.unavailable_workspaces != page.unavailable_workspaces {
+                return Err(Error::Changed);
+            }
+            before = page.items.last().map(|t| (t.updated_at, t.id));
+            open.tasks.extend(page.items);
+            if open.tasks.len() >= list_states::MAX_OPEN {
+                open.complete &= !page.has_more && open.tasks.len() == list_states::MAX_OPEN;
+                open.tasks.truncate(list_states::MAX_OPEN);
+                return Ok(open);
+            }
+            if !page.has_more {
+                break;
+            }
+        }
+    }
+    Ok(open)
+}
+
+/// Counts `tasks` by the state of their `readiness`.
+pub fn count(tasks: &[Task], readiness: &HashMap<Uuid, Value>, complete: bool) -> Counts {
+    let mut counts = Counts::new(complete);
+    for t in tasks {
+        if let Some(state) = readiness.get(&t.id).and_then(list_states::state) {
+            counts.add(state);
+        }
+    }
+    counts
+}
+
+/// Open tasks as list entries; a task without a readiness is left out.
+pub fn entries(tasks: &[Task], readiness: &HashMap<Uuid, Value>) -> Vec<Entry> {
+    tasks
+        .iter()
+        .filter_map(|t| {
+            Some(Entry {
+                id: t.id,
+                updated_at: t.updated_at,
+                state: list_states::state(readiness.get(&t.id)?)?,
+            })
+        })
+        .collect()
+}
+
+/// A page and the position to continue from.
+struct Paged {
+    items: Vec<Task>,
+    unavailable_workspaces: BTreeSet<Uuid>,
+    visible: HashSet<Uuid>,
+    next: Option<String>,
+}
+
+/// Each listed open task is assessed by `assess` with the work read's
+/// readiness computation; the reply carries its state and short reason and the
+/// per-state counts of every open task in the filtered set.
 pub async fn read(
     at: ReadAt<'_>,
     owner: Owner<'_>,
     query: Query,
-    graph_read: impl AsyncFnOnce(Value) -> Result<Value, Error>,
+    graph_read: &impl GraphRead,
+    assess: &impl Assess,
 ) -> Result<Reply, Error> {
     let limit = query.limit()?;
     let now = u64::try_from(at.now_ms).map_err(|_| Error::Unavailable)?;
@@ -206,56 +372,127 @@ pub async fn read(
                 .map_err(|_| Error::Changed)
         })
         .transpose()?;
-    let before: Option<(DateTime<Utc>, Uuid)> = position
-        .as_ref()
-        .map(|p| serde_json::from_str(&p.position).map_err(|_| Error::Changed))
-        .transpose()?;
     let workspaces: BTreeSet<_> = scope
         .iter()
         .filter(|p| p.graph_configured())
         .map(|p| p.workspace_id)
         .collect();
-    let window = PageWindow { limit, before };
-    let page = query.fetch(&workspaces, window, graph_read).await?;
-    let visible = page.validate(&workspaces, window, query.state.as_deref())?;
-    let graph_scope = digest(&page.unavailable_workspaces)?;
+    let open = open_tasks(
+        &workspaces,
+        query.q.as_deref(),
+        query.state.as_deref(),
+        graph_read,
+    )
+    .await?;
+    let to_assess = |tasks: &[Task]| -> Vec<OpenTask> {
+        tasks
+            .iter()
+            .filter(|t| matches!(t.task_state.as_str(), "active" | "draft"))
+            .filter_map(|t| {
+                let project = scope
+                    .iter()
+                    .find(|p| p.graph_configured() && p.workspace_id == t.workspace_id)?;
+                Some(OpenTask {
+                    project: project.id,
+                    workspace: t.workspace_id,
+                    id: t.id,
+                    task_state: t.task_state.clone(),
+                })
+            })
+            .collect()
+    };
+    let mut readiness = assess.assess(to_assess(&open.tasks)).await?;
+    let counts = count(&open.tasks, &readiness, open.complete);
+    let paged = if query.by_readiness() {
+        // A state filter or order needs every open task.
+        if !open.complete {
+            return Err(Error::Unavailable);
+        }
+        let after: Option<Key> = position
+            .as_ref()
+            .map(|p| serde_json::from_str(&p.position).map_err(|_| Error::Changed))
+            .transpose()?;
+        let all = entries(&open.tasks, &readiness);
+        let filter = query.readiness_filter();
+        let (rows, next) = list_states::page(&all, filter, query.by_state(), after, limit.into());
+        let items: Vec<Task> = rows
+            .iter()
+            .filter_map(|e| open.tasks.iter().find(|t| t.id == e.id).cloned())
+            .collect();
+        Paged {
+            visible: items.iter().map(|t| t.workspace_id).collect(),
+            items,
+            unavailable_workspaces: open.unavailable_workspaces,
+            next: next
+                .map(|k| serde_json::to_string(&k).map_err(|_| Error::Unavailable))
+                .transpose()?,
+        }
+    } else {
+        let before: Option<(DateTime<Utc>, Uuid)> = position
+            .as_ref()
+            .map(|p| serde_json::from_str(&p.position).map_err(|_| Error::Changed))
+            .transpose()?;
+        let window = PageWindow { limit, before };
+        let page = query.fetch(&workspaces, window, graph_read).await?;
+        let visible = page.validate(&workspaces, window, query.state.as_deref())?;
+        // A task that opened after the enumeration still shows its state.
+        let missing: Vec<Task> = page
+            .items
+            .iter()
+            .filter(|t| !readiness.contains_key(&t.id))
+            .cloned()
+            .collect();
+        let missing = to_assess(&missing);
+        if !missing.is_empty() {
+            readiness.extend(assess.assess(missing).await?);
+        }
+        Paged {
+            next: page.last_key()?,
+            visible,
+            items: page.items,
+            unavailable_workspaces: page.unavailable_workspaces,
+        }
+    };
+    let graph_scope = digest(&paged.unavailable_workspaces)?;
     if position.is_some_and(|p| p.snapshot != graph_scope)
         || projects(at.pool, &owner).await? != scope
     {
         return Err(Error::Changed);
     }
-    let next_cursor = page
-        .last_key()?
+    let next_cursor = paged
+        .next
         .map(|key| {
             at.cursors
                 .encode(binding.position(&graph_scope, &key, now..now + CURSOR_TTL_MS))
                 .map_err(|_| Error::Unavailable)
         })
         .transpose()?;
-    Ok(page.reply(scope, visible, next_cursor))
+    let mut items = paged.items;
+    for item in &mut items {
+        if let Some(r) = readiness.get(&item.id) {
+            item.show(r);
+        }
+    }
+    Ok(Reply::new(
+        scope,
+        (paged.unavailable_workspaces, paged.visible),
+        items,
+        next_cursor,
+        counts.to_json(|n| json!(n)),
+    ))
 }
 
-impl GraphPage {
-    fn last_key(&self) -> Result<Option<String>, Error> {
-        if !self.has_more {
-            return Ok(None);
-        }
-        let last = self.items.last().ok_or(Error::Unavailable)?;
-        serde_json::to_string(&(last.updated_at, last.id))
-            .map(Some)
-            .map_err(|_| Error::Unavailable)
-    }
-    fn reply(
-        self,
+impl Reply {
+    fn new(
         scope: Vec<ProjectBinding>,
-        visible: HashSet<Uuid>,
+        (unavailable_workspaces, visible): (BTreeSet<Uuid>, HashSet<Uuid>),
+        items: Vec<Task>,
         next_cursor: Option<String>,
+        state_counts: Value,
     ) -> Reply {
         let unavailable_projects = scope
             .iter()
-            .filter(|p| {
-                !p.graph_configured() || self.unavailable_workspaces.contains(&p.workspace_id)
-            })
+            .filter(|p| !p.graph_configured() || unavailable_workspaces.contains(&p.workspace_id))
             .count();
         let projects = scope
             .into_iter()
@@ -268,13 +505,25 @@ impl GraphPage {
             .collect();
         Reply {
             contract: "human-work-task-list-1",
-            items: self.items,
+            items,
             projects,
             unavailable_projects,
             next_cursor,
+            state_counts,
         }
     }
+}
 
+impl GraphPage {
+    fn last_key(&self) -> Result<Option<String>, Error> {
+        if !self.has_more {
+            return Ok(None);
+        }
+        let last = self.items.last().ok_or(Error::Unavailable)?;
+        serde_json::to_string(&(last.updated_at, last.id))
+            .map(Some)
+            .map_err(|_| Error::Unavailable)
+    }
     fn visible_workspace(&self, workspaces: &BTreeSet<Uuid>, id: Uuid) -> bool {
         workspaces.contains(&id) && !self.unavailable_workspaces.contains(&id)
     }

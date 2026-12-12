@@ -24,6 +24,7 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 mod hold_observation;
+mod list_states;
 mod offer_waits;
 
 #[derive(Clone, Default)]
@@ -229,6 +230,7 @@ fn fake_graph(graph: &Graph) -> Router {
             get(read_readiness),
         )
         .route("/v1/workspaces/{w}/nodes/{id}/tree", get(read_tree))
+        .route("/v1/task-list", axum::routing::post(list_states::task_list))
         .route("/v1/workspaces/{w}/nodes/{id}/history", get(read_history))
         .route(
             "/v1/workspaces/{w}/nodes/{id}/revisions/{n}",

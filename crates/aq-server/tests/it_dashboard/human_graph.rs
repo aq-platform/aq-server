@@ -155,15 +155,21 @@ async fn task_list(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> ([(&'static str, &'static str); 1], Json<Value>) {
-    list.calls.fetch_add(1, Ordering::SeqCst);
     assert_eq!(headers["authorization"], format!("Bearer {WORK_TOKEN}"));
     let requested: std::collections::BTreeSet<Uuid> =
         serde_json::from_value(body["workspace_ids"].clone()).unwrap();
     assert_eq!(requested, list.workspaces.into_iter().collect());
     assert_eq!(body["state"], "active");
     assert_eq!(body["q"], "release");
-    assert_eq!(body["limit"], 1);
     let [first, second] = &list.items;
+    // The open tasks of the filtered set, for the per-state counts.
+    if body["limit"] == 64 {
+        assert!(body["before"].is_null());
+        let page = json!({"items":[first, second],"unavailable_workspaces":[],"has_more":false});
+        return ([("x-aq-graph-api-version", "1")], Json(page));
+    }
+    list.calls.fetch_add(1, Ordering::SeqCst);
+    assert_eq!(body["limit"], 1);
     let page = if body["before"].is_null() {
         json!({"items":[first],"unavailable_workspaces":[],"has_more":true})
     } else {
@@ -227,6 +233,12 @@ async fn all_project_work_combines_bound_workspaces_and_rejects_changed_cursors(
     assert_eq!(page["projects"].as_array().unwrap().len(), 1);
     assert_eq!(page["projects"][0]["id"], json!(project));
     assert_eq!(page["unavailable_projects"], 1);
+    // Both open tasks are counted; this fake Graph has no Context, so their
+    // readiness cannot be read and they are unknown.
+    assert_eq!(page["state_counts"]["open"], 2, "{page}");
+    assert_eq!(page["state_counts"]["unknown"], 2);
+    assert_eq!(page["items"][0]["state"], "unknown");
+    assert_eq!(page["items"][0]["reason"]["code"], "readiness_unavailable");
     let cursor = page["next_cursor"].as_str().unwrap();
     let next = format!("{path}&cursor={cursor}");
     let page = ok(&app, &next).await;
