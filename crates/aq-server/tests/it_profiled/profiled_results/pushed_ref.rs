@@ -145,6 +145,10 @@ async fn check_closed_grant(pool: &sqlx::PgPool, attempt: Uuid, node: Uuid) {
 #[tokio::test]
 async fn a_report_is_recorded_only_when_its_task_ref_is_at_the_reported_head() {
     let (mut f, _, mut report) = prepare(true, true).await;
+    report.conclusion = aq_admission::Label::new(
+        "Outcome: done; Changes: none; Copied: src/lib.rs; Codex exit 0; Result: completed checks",
+    )
+    .unwrap();
     let auth = context(&f).await;
     let pool = f.db.pool().await;
     let served = task_ref(&mut f, &mut report).await;
@@ -209,6 +213,50 @@ async fn a_report_is_recorded_only_when_its_task_ref_is_at_the_reported_head() {
         .unwrap();
     assert_eq!(*calls.lock().unwrap(), 3);
     check_closed_grant(&pool, report.binding.attempt_id, auth.id()).await;
+}
+
+#[tokio::test]
+async fn a_no_changes_report_does_not_record_the_prepared_checkout_as_its_head() {
+    use aq_admission::Label;
+    use aq_playbook_domain::delivery_store::{DeliveryPort, PgDelivery};
+
+    let (mut f, _, mut report) = prepare(true, true).await;
+    let auth = context(&f).await;
+    let pool = f.db.pool().await;
+    let served = task_ref(&mut f, &mut report).await;
+    // Preparation can change the node's HEAD, for example by merging main.
+    // The agent made no changes even though there is a different commit.
+    let head = "4".repeat(40);
+    assert_ne!(head, f.profiled.source.base.hex);
+    *served.at.lock().unwrap() = Some(head.clone());
+    let pushed = Pushed::At(PushedRef {
+        reference: served.task_ref.clone(),
+        head,
+    });
+    report.conclusion = Label::new(
+        "Outcome: blocked; Changes: none; Copied: none; Codex exit 0; Result: no Git checkout",
+    )
+    .unwrap();
+    for _ in 0..2 {
+        results::record_pushed(&f.state, &auth, &report, &headers(&pushed))
+            .await
+            .unwrap();
+    }
+    assert_eq!(record_count(&pool, report.report_id).await, 1);
+    assert_eq!(*served.calls.lock().unwrap(), 0);
+    assert!(
+        aq_delivery::git_grant::pushed_of(&pool, report.report_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let latest = PgDelivery(pool)
+        .latest(f.selection.lineage.task_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(latest.head.is_empty());
+    assert!(!latest.changed);
 }
 
 #[tokio::test]

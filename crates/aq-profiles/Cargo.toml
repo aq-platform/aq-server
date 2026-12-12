@@ -15,6 +15,7 @@ project_environments = []
 [dependencies]
 aq-agent-grants = { path = "../aq-agent-grants", version = "=0.1.0" }
 aq-agent-api = { path = "../aq-agent-api", version = "=0.1.0" }
+aq-harness-catalog.workspace = true
 aq-session-protocol = { path = "../../vendor/aq-session-protocol-0.1.0", version = "=0.1.0" }
 aq-session-api = { path = "../aq-session-api", version = "=0.1.0" }
 serde = { version = "1", features = ["derive"] }

@@ -14,5 +14,10 @@ schemars = "1"
 thiserror = "2"
 uuid = { version = "1", features = ["serde", "v5"] }
 
+[build-dependencies]
+# DOCKER_LOCAL_PROFILES is generated from the vendored harness catalog (build.rs).
+aq-harness-catalog.workspace = true
+
 [dev-dependencies]
+aq-harness-catalog.workspace = true
 uuid = { version = "1", features = ["v4"] }
