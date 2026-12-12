@@ -6,7 +6,7 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 #[cfg(feature = "test-support")]
-const BUNDLE_INVENTORY_FORMAT: u32 = 277;
+const BUNDLE_INVENTORY_FORMAT: u32 = 278;
 
 pub(super) async fn record(
     conn: &mut PgConnection,

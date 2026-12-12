@@ -20,7 +20,7 @@ uuid = { version = "1", features = ["serde", "v5"] }
 aq-harness-catalog.workspace = true
 
 [dev-dependencies]
-# Qualify the new publication alongside the sandbox's retained 0.3.3 contract.
-aq-admission-rollout = { package = "aq-admission", path = "../../vendor/aq-admission-0.3.4", version = "=0.3.4" }
+# Qualify preparation against the same edition of the contract as delegated permits.
+aq-admission-rollout = { package = "aq-admission", path = "../../vendor/aq-admission-0.3.5", version = "=0.3.5" }
 aq-harness-catalog.workspace = true
 uuid = { version = "1", features = ["v4"] }

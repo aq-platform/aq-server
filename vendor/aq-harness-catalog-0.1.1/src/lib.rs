@@ -6,9 +6,6 @@ use std::{collections::BTreeMap, sync::OnceLock};
 // Accepted harness versions, generated from the single catalog entry at build time.
 include!(concat!(env!("OUT_DIR"), "/codex_version.rs"));
 
-// Accepted Codex version, generated from the single catalog entry at build time.
-include!(concat!(env!("OUT_DIR"), "/codex_version.rs"));
-
 pub const CATALOG_JSON: &str = include_str!("../harness-catalog.json");
 /// Spec 0022 §3: how a recipe's runner gets its CLI on a node with harness bundles. The installed
 /// bundle is bound read-only at `/opt/aq/harnesses/<name>` and the sandbox checks the executable

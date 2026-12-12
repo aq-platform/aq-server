@@ -12,8 +12,8 @@ available as history.
 
 Authenticated schema-3 control reports now supply bundle installation, digest,
 exhaustive runnable models and known model denials to selection. Reports are
-shared only by enrolled slots of the same machine, must be fresh and newer than
-the runtime registration, and are rechecked at the admission fence. Missing
+shared only by enrolled slots of the same machine, must be fresh and recorded at
+or after the runtime registration, and are rechecked at the admission fence. Missing
 model fields do not establish support for models with catalog CLI floors.
 Codex gpt-6.3-astra's floor comes from the catalog.
 
@@ -38,7 +38,7 @@ within the same paused window.
    final result. Do not restart or upgrade a worker holding a legacy attempt.
    Take a verified restorable PostgreSQL snapshot and matching configuration/
    Definitions backup, plus each drained node’s state/journal backup, before
-   applying migration 0277.
+   applying migration 0278.
 2. During the same paused maintenance window, stop the drained node workers,
    deploy this server, and install freshly generated Definitions and admission
    configuration from the pinned worker revision. Then upgrade the node workers

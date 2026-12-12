@@ -114,17 +114,6 @@ fn recipe_matches(opt: &OptIn, adapter: &ArtifactRef) -> Result<bool, AppError> 
 }
 /// The docker-local profile pins `recipe`'s id and, where it has one, digest.
 fn pins_recipe(sandbox: &DockerLocalProfile, recipe: &ArtifactRef) -> bool {
-<<<<<<< HEAD
-    sandbox.recipe_id == recipe.id.as_str()
-        && if recipe.version.as_str() == sandbox.bundle_recipe_version {
-            recipe.digest.as_str() == sandbox.bundle_recipe_digest
-        } else {
-            recipe.version.as_str() == "1"
-                && sandbox
-                    .recipe_digest
-                    .is_none_or(|d| d == recipe.digest.as_str())
-        }
-=======
     let (id, version, digest) = (
         recipe.id.as_str(),
         recipe.version.as_str(),
@@ -134,7 +123,6 @@ fn pins_recipe(sandbox: &DockerLocalProfile, recipe: &ArtifactRef) -> bool {
         return true;
     }
     version == "1" && sandbox.recipe_id == id && sandbox.recipe_digest.is_none_or(|d| d == digest)
->>>>>>> refs/remotes/central/main
 }
 /// The exact public startup instruction, by pinned reference and length.
 fn startup_instruction(definitions: &[Definition]) -> Result<(ArtifactRef, String), AppError> {
@@ -300,7 +288,7 @@ mod tests {
                 version: Text::new(version).unwrap(),
                 ..public_reference(id, digest).unwrap()
             };
-            let (adapter, defs) = select(sandbox.adapter, bundle);
+            let (adapter, defs) = select(sandbox.adapter, bundle.clone());
             assert_eq!(
                 from_definitions(&adapter, &defs).is_ok(),
                 cfg!(feature = "provider_records"),
@@ -311,6 +299,14 @@ mod tests {
             for (adapter, recipe) in [
                 // Another recipe body under the same profile is refused.
                 (sandbox.adapter, reference(sandbox.recipe_id)),
+                // A bundle recipe cannot use an image recipe's digest.
+                (
+                    sandbox.adapter,
+                    ArtifactRef {
+                        digest: pin.digest.clone(),
+                        ..bundle
+                    },
+                ),
                 // A docker-local profile under the Codex result adapter identity is refused.
                 (ADAPTER_ID, pin.clone()),
             ] {
@@ -318,27 +314,6 @@ mod tests {
                 let refused = from_definitions(&adapter, &defs).is_err();
                 assert!(refused, "{}", sandbox.harness);
             }
-        }
-    }
-    #[test]
-    fn bundle_definitions_use_the_exact_worker_bundle_recipe() {
-        for sandbox in &DOCKER_LOCAL_PROFILES {
-            let mut recipe =
-                public_reference(sandbox.recipe_id, sandbox.bundle_recipe_digest).unwrap();
-            recipe.version = Text::new(sandbox.bundle_recipe_version).unwrap();
-            let mut value = body();
-            value["profile"] = json!(sandbox.profile);
-            value["recipe"] = json!(recipe);
-            let (adapter, defs) = selected(reference(sandbox.adapter), &value);
-            assert!(
-                from_definitions(&adapter, &defs)
-                    .unwrap()
-                    .unwrap()
-                    .long_phase
-            );
-            value["recipe"]["digest"] = json!(sandbox.recipe_digest.unwrap());
-            let (adapter, defs) = selected(reference(sandbox.adapter), &value);
-            assert!(from_definitions(&adapter, &defs).is_err());
         }
     }
     #[test]

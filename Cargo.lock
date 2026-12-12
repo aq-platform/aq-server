@@ -127,7 +127,7 @@ dependencies = [
 name = "aq-admission"
 version = "0.1.13"
 dependencies = [
- "aq-admission 0.3.4",
+ "aq-admission 0.3.5",
  "aq-harness-catalog",
  "aq-lifecycle-protocol",
  "aq-session-protocol",
@@ -141,20 +141,6 @@ dependencies = [
 [[package]]
 name = "aq-admission"
 version = "0.3.5"
-dependencies = [
- "aq-harness-catalog",
- "aq-lifecycle-protocol",
- "aq-session-protocol",
- "schemars",
- "serde",
- "serde_json",
- "thiserror",
- "uuid",
-]
-
-[[package]]
-name = "aq-admission"
-version = "0.3.4"
 dependencies = [
  "aq-harness-catalog",
  "aq-lifecycle-protocol",

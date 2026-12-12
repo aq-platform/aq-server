@@ -186,9 +186,10 @@ fn every_catalog_harness_is_generated_and_a_configured_one_is_not_repeated() {
             .unwrap();
         let body: serde_json::Value = serde_json::from_str(&definition.body).unwrap();
         assert_eq!(body["profile"], p.profile);
-        assert_eq!(body["recipe"]["id"], p.recipe_id);
-        assert_eq!(body["recipe"]["version"], p.bundle_recipe_version);
-        assert_eq!(body["recipe"]["digest"], p.bundle_recipe_digest);
+        let (id, version, digest) = p.bundle_recipe;
+        assert_eq!(body["recipe"]["id"], id);
+        assert_eq!(body["recipe"]["version"], version);
+        assert_eq!(body["recipe"]["digest"], digest);
     }
 }
 
@@ -365,17 +366,31 @@ fn codex_rollout_definitions_pin_the_updated_recipe_and_content_revision() {
         .find(|d| d.artifact == harness.adapter)
         .unwrap();
     let mut body: Value = serde_json::from_str(&definition.body).unwrap();
-    assert_eq!(body["profile"], "codex-0.166-docker-local-result-local-v1");
+    let codex = aq_harness_catalog::catalog().harness("codex").unwrap();
+    assert_eq!(body["profile"], "codex-docker-local-result-local-v1");
     assert_eq!(
-        body["recipe"]["digest"],
-        "78a73f84885dc2831af173eca344c269e8191025055b89c00c3d352d4d19564c"
+        body["recipe"],
+        json!({
+            "id": codex.bundle_recipe.id,
+            "version": codex.bundle_recipe.version,
+            "digest": codex.bundle_recipe.digest,
+        })
     );
     assert_eq!(
         definition.artifact.version,
         generated_version(&Digest::of(definition.body.as_bytes()))
     );
-    body["recipe"]["digest"] =
-        json!("453e000ecaa7f18d8c575fe37e03e2bcb875e45e94abcd4b55f789478111bbd9");
+    let historical: Value = serde_json::from_str(include_str!(
+        "../../../protocol/harness-catalog-rollout/v1/image-definitions.json"
+    ))
+    .unwrap();
+    let recipe = &historical["codex_recipe"];
+    body["profile"] = json!("codex-0.166-docker-local-result-local-v1");
+    body["recipe"] = json!({
+        "id": recipe["id"],
+        "version": recipe["version"],
+        "digest": recipe["digest"],
+    });
     let previous = Digest::of(body.to_string().as_bytes());
     assert_ne!(definition.artifact.version, generated_version(&previous));
 }
