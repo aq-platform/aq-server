@@ -1,5 +1,9 @@
 # `server.restart` and `server.deploy`
 
+Examples use default deployment names. For an existing installation, preserve
+its configured units, Compose project, images and state paths; see
+[existing host configuration](deployment-name-audit.md#existing-host-configuration).
+
 The owner, and through the owner bridge the global supervisor, can restart the
 AQ server and deploy a merged commit without the owner at the host. Both are
 **off until the owner turns them on** in Settings, and both need a host program
@@ -214,27 +218,27 @@ host that runs them apart). Migrations are additive, so the previous build
 still reads a database a newer build migrated; if a particular deploy cannot
 promise that, take a backup in `build` and restore it in `rollback`.
 
-## MS1 immutable image preparation
+## AQ immutable image preparation
 
 The protected `server-image.yml` push run builds the server image and the
 supervisor base on parallel runners. After both image checks succeed, it
-uploads `ms1-release-<full SHA>-<run attempt>` with both OCI digests, the
+uploads `release-<full SHA>-<run attempt>` with both OCI digests, the
 revision, the production feature string and the workflow run identity. The
 supervisor base contains `aq-supervisor-host` and the vendored `aq-playbooks`
-CLI. The MS1 fleet composition supplies the installed native executables and
+CLI. The AQ fleet composition supplies the installed native executables and
 their helper files. The `sha-<full SHA>` tags are for discovery and the older
 server-only timer uses `:main`.
 
-The MS1 `release.py` adapter lives on the deployment host. To install the
+The AQ `release.py` adapter lives on the deployment host. To install the
 preparation change, use a qualified main checkout and the **host service's**
 existing GitHub and GHCR read identities. The GitHub identity needs Actions
 read access to `aq-platform/aq-server`. The host needs Python 3, `gh` and Docker.
 Back up the existing adapter before editing it.
 
 ```sh
-HC=~/.local/share/aq-ms1/deploy/host-control
+HC=~/.local/share/aq/deploy/host-control
 cp -p "$HC/release.py" "$HC/release.py.before-immutable-images"
-install -m 0644 scripts/ms1-release.py "$HC/ms1-release.py"
+install -m 0644 scripts/release-pair.py "$HC/release-pair.py"
 ```
 
 In the adapter's `prepare` step, retain the main-ancestry check, release
@@ -243,7 +247,7 @@ lock and state-format checks. Replace server tag resolution and the
 `AQ_HOST_COMMIT` and the adapter's expected production feature string.
 
 ```python
-helper = Path(__file__).with_name('ms1-release.py')
+helper = Path(__file__).with_name('release-pair.py')
 pair = json.loads(subprocess.check_output([
     'python3', '-I', str(helper), 'pull', commit, features,
 ]))
@@ -297,6 +301,6 @@ rollback against the retained previous pair before promoting the change.
 
 ## Related
 
-`docs/operations/ms1-automated-deploy.md` describes the aq-ms1 timer that
+`docs/operations/automated-deploy.md` describes the aq timer that
 deploys `:main` images; use `aq-host-control` instead of, not alongside, such a
 timer, or the two will fight over which build runs.

@@ -37,13 +37,13 @@ Checked against this repository at `f1497a7f` (main when this task started).
 | aq-server: admission lane for transfers | **Wired.** `/v1/git/` and `/v1/supervisor/git/` are classified `GitTransfer`. | `crates/aq-server/src/admission.rs:77-79,119-121` |
 | aq-git: second Unix socket for smart HTTP | **Optional at runtime.** The compose supervisor script passes `--git-http-socket` only when `AQ_GIT_HTTP_SOCKET` is set. The default is empty. | `scripts/dev-git-supervisor.sh:5-12`; `compose.yaml:126-129`; `compose.dev.yaml:132-135` |
 | aq-git version pinned in **this** repo | **v0.2.0 (`e75f7b4`), which has no smart HTTP.** The vendored source contains no `git-http-socket` and no `git_http`. The pinned v0.2.0 binary in this sandbox (`/opt/aq/bin/aq-git --help`) has no such flag. The script comment says so: "Only an aq-git with git smart-HTTP accepts the flag". | `vendor/git-candidate.json`; `Dockerfile:3-8`; vendored source checked with `grep -rn git-http-socket` (no match) |
-| Live ms1 | **Reported live, not verified here.** The supervisor code-read design says that on ms1 "aq-git's git-over-HTTP socket and the server's `[delivery] git_http_socket` are already live; the delivery pilot turned them on". It also says aq-git advertises only `refs/heads/main` and `refs/heads/aq/*` (`transfer.hideRefs`). The aq-git revision the task names (`a9b088e5`, `docs/aq-integration.md`) is not in this sandbox. | `docs/superpowers/specs/2026-11-20-supervisor-code-read-design.md:14-16`; `docs/operations/delivery-enrollment.md:18` |
+| Live aq | **Reported live, not verified here.** The supervisor code-read design says that on aq "aq-git's git-over-HTTP socket and the server's `[delivery] git_http_socket` are already live; the delivery pilot turned them on". It also says aq-git advertises only `refs/heads/main` and `refs/heads/aq/*` (`transfer.hideRefs`). The aq-git revision the task names (`a9b088e5`, `docs/aq-integration.md`) is not in this sandbox. | `docs/superpowers/specs/2026-11-20-supervisor-code-read-design.md:14-16`; `docs/operations/delivery-enrollment.md:18` |
 | **Agent access to Git** | **None.** No agent route, grant or command reads Git. The agent channel refuses the `/v1/git/` namespace. The closest an agent gets is `result.review.patch`, one retained patch. | `protocol/commands/v1/routes.json:133,137` ("never reachable through the agent channel, which refuses this namespace"); `crates/aq-agent-grants/src/lib.rs:20-60` (`op::ALL` has no git operation); `aq commands` in this sandbox |
 
 **Answer to criterion 1:** the endpoint exists and is wired for **nodes** and
 **supervisors**, and only where the deployment sets both `AQ_GIT_HTTP_SOCKET`
 on an aq-git that supports it and `[delivery] git_http_socket` on the server.
-The aq-git pinned in this repository does not support it. ms1 runs one that
+The aq-git pinned in this repository does not support it. aq runs one that
 does, as documented. Nothing serves it to **agents**. This proposal adds that
 path.
 
@@ -352,7 +352,7 @@ There is one row per git HTTP request in a new table,
    holds `git.read` yet, so nothing changes for existing attempts.
 3. **aq-worker (`…f002`):** the §9 contract. It does nothing when discovery
    answers 404, so it can ship before or after step 2.
-4. **Pilot** on the ms1 scratch project:
+4. **Pilot** on the aq scratch project:
    - grant `git.read` through an owner override for chosen tasks;
    - run one returned-task repair and one cross-task repair (explicit grant);
    - check the audit rows and byte counts;
@@ -523,7 +523,7 @@ answered `not_found`.
   - `git fetch --filter=blob:none`.
 
   This runs in the execution smoke on a stack with `AQ_GIT_HTTP_SOCKET` set,
-  or as the step 4 pilot on ms1.
+  or as the step 4 pilot on aq.
 - **aq-worker side:** its own tests per §9. An end-to-end check that no
   `aqa_` string and no GitHub token appears in the sandbox, its git config or
   the transcript.
