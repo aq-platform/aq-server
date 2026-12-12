@@ -88,10 +88,11 @@ fn codex_sessions(home: &Path, uid: u32) -> Result<Vec<(PathBuf, String)>> {
 /// Codex creates its own UUID. Its session_meta record is available even before
 /// the first turn finishes, so a crash can resume that actual CLI session.
 pub(super) fn codex_id(home: &Path, uid: u32) -> Result<Option<String>> {
-    Ok(codex_sessions(home, uid)?
-        .into_iter()
-        .next()
-        .map(|(_, id)| id))
+    Ok(latest_codex_transcript(home, uid)?.map(|(_, id)| id))
+}
+
+pub(super) fn latest_codex_transcript(home: &Path, uid: u32) -> Result<Option<(PathBuf, String)>> {
+    Ok(codex_sessions(home, uid)?.into_iter().next())
 }
 
 /// The transcript of CLI session `cli_id`, if the CLI has written one.

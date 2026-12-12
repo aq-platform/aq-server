@@ -11,8 +11,12 @@ default = ["supervisor_full_access"]
 supervisor_full_access = []
 # Spec 0017: the agent's `environment.try` commands. Off by default.
 project_environments = ["aq-agent-grants/project_environments"]
+<<<<<<< HEAD
 # Spec 0022 §2: the owner's provider.add/remove/list/show. Off by default.
 provider_records = []
+=======
+research_loops = []
+>>>>>>> refs/remotes/central/main
 
 [dependencies]
 aq-agent-grants = { path = "../aq-agent-grants", version = "=0.1.0" }

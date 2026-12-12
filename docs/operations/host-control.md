@@ -109,6 +109,21 @@ the owner chat.
    | `restart` | restart the service on the build it runs; return only after the old process stopped |
    | `rollback` | make `AQ_HOST_PREVIOUS_COMMIT` (or the build before the last activation) the running build and restart |
 
+   When a command fails or runs past `command_timeout_secs`, the receipt's
+   `detail` (and so the operation, the owner notice and the server log) says
+   which step, the command line, the exit code or signal, and the last lines
+   of its stderr and stdout. Values of the host-control process's credential
+   variables (names containing `token`, `secret`, `password`, `database_url`
+   and the like), credential assignments, URL passwords, bearer tokens,
+   provider keys and private key blocks are replaced by `[redacted]`, and the
+   whole is at most 2048 bytes. `aq-host-control` logs the same text. It can
+   only show what the command writes to its own stdout and stderr. A command
+   that wrote nothing is reported as `... wrote nothing to stdout or stderr`.
+   So a `build` wrapper that keeps a log file should also `tee` it to its
+   output, print a line naming each stage before it runs (for example
+   `stage: pull release`, `stage: docker build`, `stage: migration check`,
+   `stage: image tag`), and print why it exits non-zero.
+
    `health_url` is the server's loopback `/readyz` as the host reaches it. The
    host waits for `database: ok` and, for a deploy, `source_revision` equal to
    the commit (after a rollback, to the previous commit when known).

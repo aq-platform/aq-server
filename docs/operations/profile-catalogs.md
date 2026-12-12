@@ -128,9 +128,10 @@ editor and never a gate.
 
 ## Binding a project
 
-A project takes work when it has an enabled binding and an entry in
-`[profiled_execution] projects`. For any project the server already holds a
-binding record for (repository onboarding or the development seed created it):
+A project takes work when both its binding and its effective execution entry
+are enabled. The execution entry can come from the vault or, with
+`research_loops`, from `project.execution.set`. For a project with a binding
+record from repository onboarding or the development seed, use:
 
 ```sh
 scripts/bind-project.py PROJECT_ID                 # show what would change
@@ -147,8 +148,7 @@ changes, retains the starting commit in central aq-git and prints the entry to
 add. A binding names no catalog and lists no allowed profiles; a binding that
 still sends those fields is refused.
 
-The config entry stays an operator edit, because it is part of the server's
-configuration digest:
+To configure the entry in the vault, use:
 
 ```toml
 [[profiled_execution.projects]]
@@ -161,7 +161,34 @@ retention_handle = "…"
 
 Add it, raise `[profiled_execution] revision` by one and restart the server.
 `scripts/ms1-repin-project.py` moves an existing pinned entry of an aq-ms1
-stack to the repository's current main.
+stack to the repository's current main. This changes the vault entry. A stored
+entry for the project has precedence.
+
+### Changing execution policy while the server is running
+
+In builds with `research_loops`, an owner or the global supervisor can run
+`aq run project.execution.set --params-file project-execution.json` for a
+bound project. The params file contains the JSON fields `project_id`,
+`enabled`, `priority`, `source`, `retention_handle`, and optionally
+`placement` and `agent_grants`. Send the full entry on each call. Omitted
+optional fields use their defaults.
+
+The stored entry takes effect immediately. Set `enabled` to `false` to disable
+execution even if the vault entry is enabled. The manual launch picker and
+new manual launches also use the effective entry. The vault still supplies
+runtime qualifications. Enabled entries require terminal protection.
+`profiled_projects` in the `global.store_limits` Settings value defaults to
+128 and accepts values from 1 through 128. Read and write that value with
+`settings.get` and `settings.set`. Each project counts once across both
+sources, including disabled entries. A lower limit restricts new entries
+and future vault revisions.
+
+The vault configuration digest identifies the installed revision during startup
+and admission. It covers the revision, runtime qualifications, vault project
+entries, and definition references. Vault-backed policy artifacts keep that
+same digest and revision. A stored entry has its own digest and revision, so
+adding or editing it leaves other projects' existing policy artifacts valid.
+Retrying the same entry preserves its revision.
 
 Per-project instructions go in the binding's `role_notes` (Markdown per role
 id, added after the role's prompt), not in a role.

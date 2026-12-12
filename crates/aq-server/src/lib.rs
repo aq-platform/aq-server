@@ -457,6 +457,8 @@ fn build_worker_router_inner(
     let closure = closure
         .merge(profiled_execution::git_grant::routes(state.clone()))
         .merge(task_workspace_delivery::worker_routes());
+    #[cfg(feature = "research_loops")]
+    let closure = closure.merge(profiled_execution::project_execution::machine_routes());
     #[cfg(feature = "project_environments")]
     let closure = closure.merge(aq_environments::worker::routes_with_worker_state(
         &state.config.projects,

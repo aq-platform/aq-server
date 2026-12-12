@@ -7,6 +7,7 @@ publish.workspace = true
 [features]
 # Spec 0017: environment offer refusals and task needs. Off by default.
 project_environments = ["aq-profiles/project_environments"]
+research_loops = []
 
 [dependencies]
 aq-settings = { path = "../aq-settings" }

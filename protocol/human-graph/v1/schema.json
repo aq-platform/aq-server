@@ -1845,6 +1845,18 @@
                 ],
                 "additionalProperties": false
               },
+              "recovery": {
+                "type": "object",
+                "description": "Scheduled evidence recovery for the task's current attempt or retry hold.",
+                "properties": {
+                  "owner": { "type": "string", "minLength": 1, "maxLength": 96 },
+                  "action": { "type": "string", "minLength": 1, "maxLength": 96 },
+                  "next_check_at": { "type": "string", "format": "date-time" },
+                  "owner_decision": { "type": "string", "format": "uuid" }
+                },
+                "required": ["owner", "action", "next_check_at"],
+                "additionalProperties": false
+              },
               "reasons": {
                 "type": "array",
                 "maxItems": 8,

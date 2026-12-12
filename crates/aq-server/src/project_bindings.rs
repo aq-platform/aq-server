@@ -48,6 +48,8 @@ pub fn admin_routes() -> Router<AppState> {
     let routes = Router::new().merge(workspace::owner_routes());
 
     let routes = routes.merge(pause::routes()).merge(delete::routes());
+    #[cfg(feature = "research_loops")]
+    let routes = routes.merge(crate::profiled_execution::project_execution::admin_routes());
     routes
         .route("/api/projects", get(list))
         .route("/api/projects/{id}", get(inspect).post(put))
@@ -159,19 +161,14 @@ async fn list(
     } else {
         None
     };
-    let execution: std::collections::BTreeMap<_, _> = items
-        .iter()
-        .filter_map(|r| {
-            state
-                .config
-                .profiled_execution
-                .as_ref()?
-                .projects
-                .iter()
-                .find(|p| p.project_id == r.binding.project_id)
-                .map(|p| (r.binding.project_id, p.enabled))
-        })
-        .collect();
+    let execution: std::collections::BTreeMap<_, _> =
+        crate::profiled_execution::config::effective::projects(&state, &state.store.pool)
+            .await
+            .map_err(db)?
+            .into_iter()
+            .filter(|p| items.iter().any(|r| r.binding.project_id == p.project_id))
+            .map(|p| (p.project_id, p.enabled))
+            .collect();
     Ok(Json(
         json!({"items":items,"next_cursor":next,"execution":execution}),
     ))

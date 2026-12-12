@@ -9,7 +9,7 @@ anyhow = "1"
 libc = "0.2"
 zeroize = "1"
 aq-agent-channel = { path = "../aq-agent-channel-0.1.0" }
-aq-protocol = { path = "../aq-protocol-0.1.5", version = "=0.1.5" }
+aq-protocol = { path = "../aq-protocol-0.1.7", version = "=0.1.7" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4", "v5", "serde"] }

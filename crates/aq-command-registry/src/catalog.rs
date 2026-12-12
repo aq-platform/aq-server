@@ -112,6 +112,8 @@ mod collaboration;
 mod dashboard;
 mod identity;
 mod operations;
+#[cfg(feature = "research_loops")]
+mod project_execution;
 mod results;
 mod settings;
 mod tasks;
@@ -129,6 +131,8 @@ pub fn catalog() -> Vec<CommandSpec> {
     .concat();
     commands.extend(settings::commands());
     commands.extend(operations::held_slot_diagnostics());
+    #[cfg(feature = "research_loops")]
+    commands.push(project_execution::COMMAND);
     commands.extend(operations::receipt_recoveries());
     // Every supervisor lists projects here, with full access too.
     for c in commands.iter_mut().filter(|c| c.name == "project.list") {
