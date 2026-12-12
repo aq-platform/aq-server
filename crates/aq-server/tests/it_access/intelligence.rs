@@ -49,6 +49,7 @@ fn registry(path: Option<std::path::PathBuf>) -> IntelligenceConfig {
             allow_enrolled_nodes: false,
             secret_file: path,
             delivery_mode: None,
+            local_endpoint: false,
         }],
         qualified_harnesses: vec![],
     }

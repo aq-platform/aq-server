@@ -134,6 +134,7 @@ fn login_registry(
             allow_enrolled_nodes: open,
             secret_file: Some(dir.join("provider")),
             delivery_mode: Some(MaterialDeliveryMode::ServerMaterialV1),
+            local_endpoint: false,
         }],
         qualified_harnesses: vec![],
     }

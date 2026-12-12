@@ -126,6 +126,7 @@ mod tests {
                 allow_enrolled_nodes: false,
                 secret_file: Some(path),
                 delivery_mode: Some(MaterialDeliveryMode::ServerMaterialV1),
+                local_endpoint: false,
             }],
             qualified_harnesses: vec![],
         }

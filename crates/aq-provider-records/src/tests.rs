@@ -1,0 +1,266 @@
+use super::*;
+use aq_intelligence_config::IntelligenceConfig;
+use aq_selection::{ArtifactRef, Digest, InstalledHarness};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+fn reference(id: &str) -> Value {
+    json!({"id": id, "version": "1", "digest": Digest::of(id.as_bytes())})
+}
+/// A docker-local composite adapter body of `harness`, as the worker writes it.
+fn composite(harness: &str) -> String {
+    let h = aq_harness_catalog::catalog().harness(harness).unwrap();
+    let mut body = json!({"schema_version": 1, "profile": h.result_profile,
+        "runtime": reference("runtime-code"), "environment": reference("environment"),
+        "client_manifest": reference("aq.agent-result-client-installation"),
+        "client_executable": reference("client"),
+        "contract": {"id": "aq.agent-result-local", "version": "1",
+            "digest": "4fe711c405ead85b55a54de2d7446b2c106c4b8809b16bc57497ba2af1d35ef9"},
+        "recipe": {"id": h.recipe.id, "version": h.recipe.version, "digest": h.recipe.digest},
+        "permission_digest": Digest::of(b"permission plan"), "reserved_client_bytes": 67108864});
+    body.sort_all_objects();
+    body.to_string()
+}
+fn entry(harness: &str, adapter: &ArtifactRef) -> InstalledHarness {
+    let h = aq_harness_catalog::catalog().harness(harness).unwrap();
+    serde_json::from_value(json!({"harness": harness, "cli_version": h.cli_version,
+        "adapter": adapter, "environment": reference("environment"),
+        "qualification": reference(&format!("{harness}-q")), "failure_classifier": null,
+        "capabilities": [{"id": "aq.harness.startup-context", "version": 1},
+            {"id": "aq.harness.container-confinement", "version": 1}],
+        "limits": {"context_bytes": 8192, "max_output_tokens": 128, "wall_time_ms": 60000,
+            "memory_bytes": 268435456, "cpu_millis": 60000, "process_limit": 8,
+            "hard_cost_enforcer": null}}))
+    .unwrap()
+}
+/// The startup configuration: `configured` harnesses, each with its adapter body.
+struct Config {
+    bodies: Vec<(ArtifactRef, String)>,
+    harnesses: Vec<InstalledHarness>,
+}
+fn configured(harnesses: &[&str]) -> Config {
+    let mut bodies = Vec::new();
+    let mut entries = Vec::new();
+    for name in harnesses {
+        let h = aq_harness_catalog::catalog().harness(name).unwrap();
+        let body = composite(name);
+        let adapter: ArtifactRef = serde_json::from_value(
+            json!({"id": h.adapter_id, "version": "1", "digest": Digest::of(body.as_bytes())}),
+        )
+        .unwrap();
+        entries.push(entry(name, &adapter));
+        bodies.push((adapter, body));
+    }
+    Config {
+        bodies,
+        harnesses: entries,
+    }
+}
+impl Config {
+    fn base(&self) -> Base<'_> {
+        Base {
+            definitions: self.bodies.iter().map(|(r, b)| (r, b.as_str())).collect(),
+            harnesses: &self.harnesses,
+            sources: &[],
+        }
+    }
+}
+fn spec(provider: &str, kind: &str) -> Spec {
+    Spec {
+        provider: provider.into(),
+        credential_kind: kind.into(),
+        account_reference: format!("{provider}-owner"),
+        endpoint_reference: format!("{provider}-endpoint"),
+        machines: Machines::all(),
+        source_file: None,
+        local_endpoints: Vec::new(),
+    }
+}
+fn record(n: u128, spec: Spec) -> Record {
+    Record {
+        id: Uuid::from_u128(n),
+        sequence: n as u64,
+        spec,
+        enabled: true,
+    }
+}
+
+#[test]
+fn google_login_generates_the_antigravity_definitions_harness_and_source() {
+    let config = configured(&["claude"]);
+    let records = [record(1, spec("google", "antigravity_oauth_token"))];
+    records[0].spec.validate(&Limits::default()).unwrap();
+    let generated = generate(&records, &config.base()).unwrap();
+    assert_eq!(generated.credentials.len(), 1);
+    let [harness] = &generated.harnesses[..] else {
+        panic!("one generated harness: {:?}", generated.harnesses);
+    };
+    assert_eq!(harness.harness, "antigravity");
+    aq_selection::harness_catalog::validate_antigravity(harness).unwrap();
+    assert_eq!(generated.definitions.len(), 2);
+    for d in &generated.definitions {
+        assert_eq!(d.artifact.digest, Digest::of(d.body.as_bytes()));
+        assert_eq!(d.artifact.version, generated_version(&d.artifact.digest));
+    }
+    let adapter: Value = serde_json::from_str(&generated.definitions[0].body).unwrap();
+    let h = aq_harness_catalog::catalog().harness("antigravity").unwrap();
+    assert_eq!(adapter["profile"], h.result_profile.as_str());
+    assert_eq!(adapter["recipe"]["digest"], h.recipe.digest.as_str());
+    assert_eq!(adapter["runtime"], reference("runtime-code"));
+    let [source] = &generated.sources[..] else {
+        panic!("one accounting source");
+    };
+    assert_eq!((source.provider.as_str(), source.harness.as_str()), ("google", "antigravity"));
+    let composed = compose(None, &records, &generated).unwrap().unwrap();
+    assert_eq!(composed.revision, 1);
+    let loaded = composed.load().unwrap();
+    assert_eq!(loaded.credentials[0].provider, "google");
+    assert_eq!(
+        loaded.credentials[0].kind,
+        aq_selection::CredentialKind::SubscriptionLogin
+    );
+    assert!(!loaded.credentials[0].provisionable, "no login stored yet");
+    assert!(composed.unobserved_harnesses().is_empty());
+    // The inventory match: the worker's qualification finds the generated entry.
+    assert_eq!(
+        composed
+            .installed_harnesses(std::slice::from_ref(&harness.qualification))
+            .unwrap()[0]
+            .harness,
+        "antigravity"
+    );
+}
+
+#[test]
+fn every_catalog_harness_is_generated_and_a_configured_one_is_not_repeated() {
+    let config = configured(&["codex"]);
+    let records = [
+        record(1, spec("anthropic", "claude_oauth_token")),
+        record(2, spec("openai", "codex_chatgpt_auth")),
+        record(3, spec("openai", "opencode_chatgpt_auth")),
+        record(4, spec("google", "antigravity_oauth_token")),
+    ];
+    let generated = generate(&records, &config.base()).unwrap();
+    let names: Vec<_> = generated.harnesses.iter().map(|h| h.harness.as_str()).collect();
+    assert_eq!(names, ["claude", "opencode", "antigravity"]);
+    aq_selection::harness_catalog::validate_opencode(&generated.harnesses[1]).unwrap();
+    let pairs: Vec<_> = (generated.sources.iter())
+        .map(|s| (s.provider.as_str(), s.harness.as_str()))
+        .collect();
+    assert_eq!(
+        pairs,
+        [
+            ("anthropic", "claude"),
+            ("openai", "codex"),
+            ("openai", "opencode"),
+            ("google", "antigravity")
+        ]
+    );
+    let composed = compose(None, &records, &generated).unwrap().unwrap();
+    composed.validate().unwrap();
+    for h in &generated.harnesses {
+        let p = (aq_admission::DOCKER_LOCAL_PROFILES.iter())
+            .find(|p| p.harness == h.harness)
+            .unwrap();
+        assert_eq!(h.adapter.id.as_str(), p.adapter);
+        assert_eq!(h.cli_version, p.cli_version);
+    }
+}
+
+#[test]
+fn changed_content_gets_a_new_version_and_the_same_content_the_same_one() {
+    let records = [record(1, spec("google", "antigravity_oauth_token"))];
+    let a = configured(&["claude"]);
+    let first = generate(&records, &a.base()).unwrap();
+    let again = generate(&records, &a.base()).unwrap();
+    assert_eq!(first.definitions, again.definitions);
+    let mut b = configured(&["claude"]);
+    let mut body: Value = serde_json::from_str(&b.bodies[0].1).unwrap();
+    body["runtime"] = reference("runtime-code-2");
+    b.bodies[0].1 = body.to_string();
+    b.bodies[0].0.digest = Digest::of(b.bodies[0].1.as_bytes());
+    b.harnesses[0].adapter = b.bodies[0].0.clone();
+    let changed = generate(&records, &b.base()).unwrap();
+    for (old, new) in first.definitions.iter().zip(&changed.definitions) {
+        assert_eq!(old.artifact.id, new.artifact.id);
+        assert_ne!(old.artifact.version, new.artifact.version);
+        assert_ne!(old.body, new.body);
+    }
+}
+
+#[test]
+fn a_local_endpoint_needs_no_credential_file_and_is_provisionable() {
+    let machine = Uuid::from_u128(7);
+    let mut s = spec("ollama", NONE_KIND);
+    s.machines = Machines::Only(vec![machine]);
+    s.local_endpoints = vec![LocalEndpoint {
+        machine,
+        host: "127.0.0.1".into(),
+        port: 11434,
+    }];
+    s.validate(&Limits::default()).unwrap();
+    let records = [record(1, s.clone())];
+    let config = configured(&["claude"]);
+    let generated = generate(&records, &config.base()).unwrap();
+    let composed = compose(None, &records, &generated).unwrap().unwrap();
+    let loaded = composed.load().unwrap();
+    assert!(loaded.credentials[0].provisionable);
+    assert!(composed.credentials[0].allows(machine));
+    assert!(!composed.credentials[0].allows(Uuid::from_u128(8)));
+    let mut file = s.clone();
+    file.source_file = Some("/vault/ollama".into());
+    assert!(file.validate(&Limits::default()).is_err());
+    let mut public = s.clone();
+    public.local_endpoints[0].host = "203.0.113.4".into();
+    assert!(public.validate(&Limits::default()).is_err());
+    let mut outside = s;
+    outside.local_endpoints[0].machine = Uuid::from_u128(9);
+    assert!(outside.validate(&Limits::default()).is_err());
+}
+
+#[test]
+fn records_are_checked_against_the_catalog_and_limits() {
+    let limits = Limits::default();
+    assert!(spec("google", "codex_chatgpt_auth").validate(&limits).is_err());
+    assert!(spec("gemini", "api_key").validate(&limits).is_err());
+    let mut relative = spec("anthropic", "claude_oauth_token");
+    relative.source_file = Some("vault/claude".into());
+    assert!(relative.validate(&limits).is_err());
+    let mut many = spec("anthropic", "claude_oauth_token");
+    many.machines = Machines::Only((1..=65).map(Uuid::from_u128).collect());
+    assert!(matches!(many.validate(&limits), Err(Error::Limit(_))));
+    let wire: Spec = serde_json::from_value(json!({"provider": "google",
+        "credential_kind": "antigravity_oauth_token", "account_reference": "a",
+        "endpoint_reference": "e", "machines": "all"}))
+    .unwrap();
+    assert_eq!(wire.machines, Machines::all());
+    assert!(serde_json::from_value::<Spec>(json!({"provider": "google",
+        "credential_kind": "antigravity_oauth_token", "account_reference": "a",
+        "endpoint_reference": "e", "machines": "some"}))
+    .is_err());
+}
+
+#[test]
+fn the_registry_bounds_hold_with_records() {
+    let config = configured(&["claude"]);
+    let records: Vec<_> = (1..=33)
+        .map(|n| {
+            let mut s = spec("anthropic", "claude_oauth_token");
+            s.account_reference = format!("account-{n}");
+            record(n, s)
+        })
+        .collect();
+    let generated = generate(&records, &config.base()).unwrap();
+    assert!(matches!(
+        compose(Some(&IntelligenceConfig::default()), &records, &generated),
+        Err(Error::Limit(_))
+    ));
+}
+
+#[test]
+fn a_record_profile_names_its_record() {
+    let r = record(5, spec("google", "antigravity_oauth_token"));
+    let profile = r.profile().unwrap();
+    assert_eq!(Record::id_of_profile(profile.id.as_str()), Some(r.id));
+    assert_eq!(Record::id_of_profile("owner-codex-subscription"), None);
+}

@@ -1,0 +1,18 @@
+[package]
+name = "aq-provider-records"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+description = "Spec 0022 provider records: one record per provider account, and the credentials, adapter definitions, harness qualifications and accounting sources generated from the vendored harness catalog"
+
+[dependencies]
+aq-admission = { path = "../aq-admission", version = "=0.1.13" }
+aq-harness-catalog.workspace = true
+aq-intelligence-config = { path = "../aq-intelligence-config", version = "=0.1.0" }
+aq-selection = { path = "../aq-selection", version = "=0.1.5" }
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+sqlx-postgres.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
