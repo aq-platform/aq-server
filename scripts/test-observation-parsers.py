@@ -12,6 +12,7 @@ import shutil
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
 SPEC = importlib.util.spec_from_file_location("observation_parsers", Path(__file__).with_name("check-observation-parsers.py"))
 CHECK = importlib.util.module_from_spec(SPEC)
@@ -20,6 +21,7 @@ SPEC.loader.exec_module(CHECK)
 # Observed on 2026-12-06: the live catalog authorizes the first, the worker computes the second.
 LEGACY_CODEX = "feadbbde6a051b5f839c6592b92f3fdf04b42a609a2beb14aef2e832f5373b22"
 RELEASE_CODEX = "cc88934723d19e09123b50bb5325f2b2cdb5bfbdd2cb8c306273e0292d066de3"
+LAPTOP_CODEX = "a6855e88540d36fff894720f6ee66abd805689fdd7b4823f5ae4d272e343e901"
 CLAUDE = "9288a6738990e4f9c64681c523adb32dc0fb8178509be0506cfb78ce9a201c11"
 CODEX_ID, VERSION = "codex-rollout-67f0994", "0.0.1-engine"
 SELECTED_CLI = "0.166.0"
@@ -51,14 +53,14 @@ class ParserDriftTests(unittest.TestCase):
         path = self.dir / "config.toml"
         harnesses = "".join(f'[[intelligence.qualified_harnesses]]\nharness = "{h}"\ncli_version = "{v}"\n'
                             for h, v in (("claude", "2.1.318"), ("codex", cli)))
-        path.write_text(f"[intelligence]\nrevision = 1\n{harnesses}\n{catalog or example_catalog()}")
+        path.write_text(f"[intelligence]\nrevision = 1\n{harnesses}\n{catalog or self.codex_catalog(LEGACY_CODEX)}")
         return path
 
     def codex_catalog(self, *digests):
         catalog = example_catalog()
-        legacy = parser_line(LEGACY_CODEX)
-        self.assertIn(legacy, catalog)
-        return catalog.replace(legacy, parser_line(*digests))
+        codex = next(line for line in catalog.splitlines()
+                     if line.startswith("parsers = ") and CODEX_ID in line)
+        return catalog.replace(codex, parser_line(*digests))
 
     def run_check(self, *argv, manifest=None):
         out, err = io.StringIO(), io.StringIO()
@@ -68,6 +70,19 @@ class ParserDriftTests(unittest.TestCase):
         return code, (json.loads(out.getvalue()) if out.getvalue() else None), err.getvalue()
 
     # ------------------------------------------------------------ check
+
+    def test_laptop_worker_parser_must_be_in_the_catalog(self):
+        # The exact reference computed from worker 05b2ca9a. Keep this test
+        # independent of network access to historical release source.
+        release = CHECK.release(CHECK.DEFAULT_MANIFEST)
+        release["source_revision"] = "05b2ca9af3b95f723471131e47a7b1be6e66d89f"
+        release["parsers"]["codex"]["parser"] = (CODEX_ID, VERSION, LAPTOP_CODEX)
+        with patch.object(CHECK, "release", return_value=release):
+            for catalog, expected in ((example_catalog(), (0, "authorized")),
+                                      (self.codex_catalog(LEGACY_CODEX), (1, "parser_drift"))):
+                code, report, _ = self.run_check("--config", str(self.config(catalog)),
+                                                 "check", "--harness", "codex")
+                self.assertEqual((code, report["harnesses"]["codex"]["status"]), expected)
 
     def test_real_release_against_the_live_catalog_detects_codex_drift_and_the_claude_pin(self):
         code, report, err = self.run_check("--config", str(self.config()), "check")
@@ -206,7 +221,7 @@ class ParserDriftTests(unittest.TestCase):
         self.assertEqual(change["rollback"], change["before"])
         self.assertEqual(change["selected_cli_version"], SELECTED_CLI)
         # The printed change is what makes `check` pass.
-        config = self.config(example_catalog().replace(change["before"], change["after"]))
+        config = self.config(self.codex_catalog(LEGACY_CODEX).replace(change["before"], change["after"]))
         self.assertEqual(self.run_check("--config", str(config), "check")[0], 0)
 
     def test_authorize_prints_a_complete_source_when_the_exact_pair_is_missing(self):

@@ -4,6 +4,7 @@ use super::{engine::Target, evidence::HARNESS_SILENCE, policy::ExecutionPolicy, 
 use crate::{
     AppState,
     error::{AppError, db},
+    observations::quota,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -75,12 +76,15 @@ pub(crate) async fn sample(
     .await
     .map_err(db)?;
     Ok(row.and_then(|r| {
+        if r.get::<bool, _>("refused") {
+            return None;
+        }
         let ms = |c| u64::try_from(r.get::<Option<i64>, _>(c)?).ok();
         let started_at_ms = ms("started_ms")?;
         let heartbeat_at_ms = ms("heartbeat_ms").filter(|&at| at >= started_at_ms)?;
         let source = if r.get::<bool, _>("terminal") {
             "terminal_output"
-        } else if r.get::<bool, _>("refused") || r.get::<bool, _>("gap") {
+        } else if r.get::<bool, _>("gap") {
             return None;
         } else if r.get::<bool, _>("transcript") {
             "transcript"
@@ -114,8 +118,11 @@ pub(crate) async fn hold(
     else {
         return Ok(false);
     };
-    if ports::input_state(tx, target.attempt_id).await?
-        == super::evidence::InputState::HumanControlled
+    if quota::blocked(tx, state, sample.node_id, policy.grace_ms)
+        .await
+        .map_err(db)?
+        || ports::input_state(tx, target.attempt_id).await?
+            == super::evidence::InputState::HumanControlled
     {
         return Ok(false);
     }

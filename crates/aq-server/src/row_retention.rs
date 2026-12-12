@@ -25,6 +25,7 @@ pub async fn run(state: crate::AppState, mut stop: tokio::sync::watch::Receiver<
                         offline_after_secs: state.config.workers.offline_after_secs,
                     },
                     degraded,
+                    state.store.admission.quota_refused_nodes(telemetry_grace_ms),
                     crate::agent_access::supervisor_conversation::digest_in,
                 );
                 let result = tokio::time::timeout(std::time::Duration::from_secs(15), digest).await;

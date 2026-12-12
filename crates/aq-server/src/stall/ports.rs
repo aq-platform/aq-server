@@ -185,12 +185,12 @@ impl Ports for DbPorts {
         now: u64,
     ) -> Result<Evidence, AppError> {
         let pool = &self.state.store.pool;
-        let row = sqlx::query(&format!("SELECT \
+        let row = sqlx::query(&format!("SELECT a.node_id, \
             (SELECT max(recorded_at_ms) FROM observation_events WHERE attempt_id=$1 AND {PROGRESS_SQL}) AS progress, \
             (SELECT max(recorded_at_ms) FROM observation_events WHERE attempt_id=$1) AS observed, \
             (SELECT record->'body'->'kind' FROM observation_events WHERE attempt_id=$1 AND record->'body'->'kind'->>'kind'<>'usage' ORDER BY recorded_at_ms DESC,sequence DESC LIMIT 1) AS latest, \
             (SELECT max(recorded_at_ms) FROM observation_events s WHERE s.attempt_id=$1 AND s.record->'body'->'kind'->>'kind'='tool_started' AND NOT EXISTS(SELECT 1 FROM observation_events r WHERE r.attempt_id=$1 AND r.record->'body'->'kind'->>'kind'='tool_result' AND r.record->'body'->'kind'->>'call_id'=s.record->'body'->'kind'->>'call_id')) AS open_tool, \
-            EXISTS(SELECT 1 FROM observation_source_refusals x JOIN observation_sources xs USING(node_id,source_id,generation) WHERE xs.attempt_id=$1) AS refused, \
+            EXISTS(SELECT 1 FROM observation_source_refusals x JOIN observation_sources xs USING(node_id,source_id,generation) WHERE xs.attempt_id=$1 AND xs.generation=(SELECT max(s.generation) FROM observation_sources s WHERE s.attempt_id=$1)) AS refused, \
             EXISTS(SELECT 1 FROM observation_sources s WHERE s.attempt_id=$1) AS enrolled, \
             NOT a.holds_task AS released, \
             EXISTS(SELECT 1 FROM profiled_cancellations c WHERE c.attempt_id=$1) AS cancelled, \
@@ -205,7 +205,15 @@ impl Ports for DbPorts {
         let latest: Option<serde_json::Value> = row.get("latest");
         let mut tx = pool.begin().await.map_err(db)?;
         let input = input_state(&mut tx, target.attempt_id).await?;
-        let silence_since_ms = if input != InputState::HumanControlled {
+        let quota_blocked = crate::observations::quota::blocked(
+            &mut tx,
+            &self.state,
+            row.get("node_id"),
+            policy.grace_ms,
+        )
+        .await
+        .map_err(db)?;
+        let silence_since_ms = if input != InputState::HumanControlled && !quota_blocked {
             super::silence::sample(&mut tx, &self.state, target.attempt_id, policy, now)
                 .await?
                 .map(|sample| sample.since())
@@ -216,6 +224,7 @@ impl Ports for DbPorts {
         // A gap/incomplete/fence record as the newest one, or a refused source: unknown, not stuck.
         let enrolled: bool = row.get("enrolled");
         let blind = !enrolled
+            || quota_blocked
             || row.get::<bool, _>("refused")
             || latest.as_ref().is_some_and(|k| k["kind"] == "gap");
         let unobserved = observed.is_none_or(|t| now.saturating_sub(t) > policy.grace_ms);

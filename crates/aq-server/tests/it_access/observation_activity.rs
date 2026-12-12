@@ -317,12 +317,7 @@ async fn digest_reports_silence_from_a_live_worker_without_a_transcript_source()
     };
 
     let c = case().await;
-    // The Started fixture's synthetic spec omits the lifecycle section used by
-    // the digest. Install that projection after recording the real start.
-    let mut tx = common::sealed::replica(&c.pool).await;
-    sqlx::query("UPDATE profiled_launches SET execution_spec=execution_spec || jsonb_build_object('lifecycle',jsonb_build_object('project_id',$2::uuid)) WHERE attempt_id=$1")
-        .bind(c.attempt).bind(c.project).execute(&mut *tx).await.unwrap();
-    tx.commit().await.unwrap();
+    project_launch(&c).await;
     let limits = aq_role_settings::supervisor::SupervisorLimits::default();
     let now = NOW + limits.digest_no_progress_ms;
     let settings = Settings {
@@ -358,6 +353,94 @@ async fn digest_reports_silence_from_a_live_worker_without_a_transcript_source()
     let active = gather().await.unwrap();
     let findings = digest::compose(Scope::Project(c.project), now as i64, &settings, &active);
     assert!(findings.iter().all(|f| f.signal != Signal::NoProgress));
+}
+
+// The Started fixture's synthetic spec omits the lifecycle section read
+// by the digest. Install that projection after recording the real start.
+async fn project_launch(c: &Case) {
+    let mut tx = common::sealed::replica(&c.pool).await;
+    sqlx::query("UPDATE profiled_launches SET execution_spec=execution_spec || jsonb_build_object('lifecycle',jsonb_build_object('project_id',$2::uuid)) WHERE attempt_id=$1")
+        .bind(c.attempt).bind(c.project).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn parser_refusal_and_quota_exhaustion_keep_live_peers_out_of_quarantine() {
+    use aq_playbook_domain::supervisor_digest::{
+        self as digest, Scope, Settings, Signal, WorkerScope,
+    };
+    use aq_server::stall::{policy::ExecutionPolicy, runtime::Sweep};
+
+    let settings = Settings {
+        limits: Default::default(),
+        longest_merge_queue_wait_ms: 0,
+    };
+    let policy = ExecutionPolicy::v1();
+    let now = NOW
+        + policy
+            .silence_bound_ms
+            .max(settings.limits.digest_no_progress_ms)
+        + 1;
+    for cause in ["observation_quota_exhausted", "observation_refused: parser"] {
+        let c = case().await;
+        project_launch(&c).await;
+        heartbeat(&c, now).await;
+        c.terminal(now, NOW + 1).await;
+        let events = if cause == "observation_quota_exhausted" {
+            aq_role_settings::observation::ObservationLimits::default().max_events_per_node as i64
+        } else {
+            0
+        };
+        sqlx::query("INSERT INTO observation_nodes(node_id,event_count) VALUES($1,$2) ON CONFLICT(node_id) DO UPDATE SET event_count=$2")
+            .bind(c.f.node.node_id).bind(events).execute(&c.pool).await.unwrap();
+        if events == 0 {
+            let source = Uuid::new_v4();
+            sqlx::query("INSERT INTO observation_sources(node_id,source_id,generation,attempt_id,authority,authority_digest) VALUES($1,$2,1,$3,'{}',$4)")
+                .bind(c.f.node.node_id).bind(source).bind(c.attempt).bind("0".repeat(64))
+                .execute(&c.pool).await.unwrap();
+            sqlx::query("INSERT INTO observation_source_refusals(node_id,source_id,generation,reason,message_id,sequence,refused_at_ms) VALUES($1,$2,1,'parser',$3,1,$4)")
+                .bind(c.f.node.node_id).bind(source).bind(Uuid::new_v4()).bind((NOW + 1) as i64)
+                .execute(&c.pool).await.unwrap();
+        }
+        let scope = WorkerScope {
+            projects: &c.f.state.config.projects,
+            offline_after_secs: c.f.state.config.workers.offline_after_secs,
+        };
+        let sources = digest::store::gather(&c.pool, now as i64, &settings.limits, scope)
+            .await
+            .unwrap();
+        assert!(
+            sources
+                .active
+                .iter()
+                .any(|a| a.attempt == c.attempt && a.worker_heartbeating)
+        );
+        let findings = digest::compose(Scope::Project(c.project), now as i64, &settings, &sources);
+        assert!(findings.iter().any(|f| f.cause == cause), "{findings:?}");
+        assert!(
+            findings.iter().all(|f| f.signal != Signal::NoProgress),
+            "{findings:?}"
+        );
+        assert_eq!(
+            Sweep::default()
+                .tick(&c.f.state, &policy, now)
+                .await
+                .unwrap(),
+            1
+        );
+        let quarantined: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM stall_quarantines WHERE attempt_id=$1)",
+        )
+        .bind(c.attempt)
+        .fetch_one(&c.pool)
+        .await
+        .unwrap();
+        assert!(!quarantined, "{cause}");
+        assert_eq!(
+            common::native_started::state(&c.f, &c.start).await["status"],
+            "granted"
+        );
+    }
 }
 
 /// Another attempt copied from `from` with fresh identities, holding `task`,

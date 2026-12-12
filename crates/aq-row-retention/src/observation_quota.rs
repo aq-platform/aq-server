@@ -112,9 +112,7 @@ pub struct Usage {
     pub next_release: Option<NextRelease>,
 }
 
-/// Quota use of every node of `nodes` that has an observation ledger, in
-/// two queries over the nodes' ledger rows and attempt shares.
-pub async fn usage(conn: &mut PgConnection, nodes: &[Uuid]) -> sqlx::Result<HashMap<Uuid, Usage>> {
+async fn totals(conn: &mut PgConnection, nodes: &[Uuid]) -> sqlx::Result<HashMap<Uuid, Usage>> {
     let rows = sqlx::query(&format!(
         "SELECT n.node_id,n.event_count,n.retained_bytes,\
          COALESCE((SELECT sum(u.event_count) FROM observation_attempt_usage u WHERE u.node_id=n.node_id AND {RELEASED}),0)::bigint AS released_events,\
@@ -125,33 +123,11 @@ pub async fn usage(conn: &mut PgConnection, nodes: &[Uuid]) -> sqlx::Result<Hash
          FROM observation_nodes n WHERE n.node_id=ANY($1)"
     ))
     .bind(nodes)
-    .fetch_all(&mut *conn)
+    .fetch_all(conn)
     .await?;
-    let next: Vec<(Uuid, Uuid, i64, i64)> = sqlx::query_as(&format!(
-        "SELECT DISTINCT ON (u.node_id) u.node_id,u.attempt_id,u.event_count,u.charged_bytes \
-         FROM observation_attempt_usage u WHERE u.node_id=ANY($1) AND NOT {RELEASED} \
-         AND (u.event_count>0 OR u.charged_bytes>0) \
-         ORDER BY u.node_id,u.event_count DESC,u.charged_bytes DESC,u.attempt_id"
-    ))
-    .bind(nodes)
-    .fetch_all(&mut *conn)
-    .await?;
-    let mut next: HashMap<Uuid, NextRelease> = next
-        .into_iter()
-        .map(|(node, attempt_id, events, bytes)| {
-            let release = NextRelease {
-                attempt_id,
-                events,
-                bytes,
-                when: "attempt_end",
-            };
-            (node, release)
-        })
-        .collect();
     Ok(rows
         .iter()
         .map(|row| {
-            let node: Uuid = row.get("node_id");
             let retained = Held {
                 events: row.get("event_count"),
                 bytes: row.get("retained_bytes"),
@@ -164,9 +140,92 @@ pub async fn usage(conn: &mut PgConnection, nodes: &[Uuid]) -> sqlx::Result<Hash
                 retained,
                 live,
                 sources: row.get("sources"),
-                next_release: next.remove(&node),
+                next_release: None,
             };
-            (node, usage)
+            (row.get("node_id"), usage)
+        })
+        .collect())
+}
+
+/// Quota use of every node of `nodes` that has an observation ledger, in
+/// two queries over the nodes' ledger rows and attempt shares.
+pub async fn usage(conn: &mut PgConnection, nodes: &[Uuid]) -> sqlx::Result<HashMap<Uuid, Usage>> {
+    let mut totals = totals(conn, nodes).await?;
+    let next: Vec<(Uuid, Uuid, i64, i64)> = sqlx::query_as(&format!(
+        "SELECT DISTINCT ON (u.node_id) u.node_id,u.attempt_id,u.event_count,u.charged_bytes \
+         FROM observation_attempt_usage u WHERE u.node_id=ANY($1) AND NOT {RELEASED} \
+         AND (u.event_count>0 OR u.charged_bytes>0) \
+         ORDER BY u.node_id,u.event_count DESC,u.charged_bytes DESC,u.attempt_id"
+    ))
+    .bind(nodes)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (node, attempt_id, events, bytes) in next {
+        if let Some(usage) = totals.get_mut(&node) {
+            usage.next_release = Some(NextRelease {
+                attempt_id,
+                events,
+                bytes,
+                when: "attempt_end",
+            });
+        }
+    }
+    Ok(totals)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pressure {
+    pub resource: &'static str,
+    pub used: i64,
+    pub retained: i64,
+    pub limit: i64,
+}
+
+impl Pressure {
+    pub fn exhausted(self) -> bool {
+        self.used >= self.limit
+    }
+}
+
+/// The first exhausted ingestion limit per node, or the first exceeded
+/// retained total when release has already made room for live attempts.
+pub async fn pressure(
+    conn: &mut PgConnection,
+    nodes: &[Uuid],
+) -> sqlx::Result<HashMap<Uuid, Pressure>> {
+    let totals = totals(conn, nodes).await?;
+    if totals.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let limits = aq_role_settings::observation_limits(conn).await?.0;
+    Ok(totals
+        .into_iter()
+        .filter_map(|(node, u)| {
+            let gauges = [
+                (
+                    "events",
+                    u.live.events,
+                    u.retained.events,
+                    limits.max_events_per_node,
+                ),
+                (
+                    "bytes",
+                    u.live.bytes,
+                    u.retained.bytes,
+                    limits.max_retained_bytes_per_node,
+                ),
+            ]
+            .map(|(resource, used, retained, limit)| Pressure {
+                resource,
+                used,
+                retained,
+                limit: limit as i64,
+            });
+            gauges
+                .into_iter()
+                .find(|g| g.exhausted())
+                .or_else(|| gauges.into_iter().find(|g| g.retained > g.limit))
+                .map(|g| (node, g))
         })
         .collect())
 }

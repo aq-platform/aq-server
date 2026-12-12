@@ -77,6 +77,7 @@ fn edges(signal: Signal, threshold: u64, build: impl Fn(i64) -> Sources) -> [boo
 fn a_task_without_progress_is_found_at_the_setting() {
     let build = |since| Sources {
         active: vec![ActiveAttempt {
+            node: Uuid::nil(),
             project: P,
             task: id(1),
             attempt: id(2),
@@ -909,6 +910,7 @@ fn truncated_context_is_visible_in_its_project_digest_without_capacity_samples()
 fn missing_observation_source_is_a_gap_not_a_stall() {
     let mut sources = Sources {
         active: vec![ActiveAttempt {
+            node: Uuid::nil(),
             project: P,
             task: id(1),
             attempt: id(2),
@@ -944,6 +946,16 @@ fn missing_observation_source_is_a_gap_not_a_stall() {
             "telemetry_ingress_refused"
         );
     }
+    // A batch can hit its quota even when the node has some room left.
+    sources.quota_refused_nodes.insert(sources.active[0].node);
+    let findings = project(&sources);
+    assert!(of(&findings, Signal::NoProgress).is_empty());
+    assert_eq!(
+        of(&findings, Signal::ObservationQuota)[0].cause,
+        "observation_quota_exhausted"
+    );
+    sources.active[0].node = id(3);
+    assert!(of(&project(&sources), Signal::ObservationQuota).is_empty());
 }
 
 /// The hosted Dashboard attempt of 2026-12-06: an enrolled Codex source, no
@@ -954,6 +966,7 @@ fn a_parser_refusal_is_named_as_an_observation_gap_not_a_stall() {
     let refused_at = NOW - 2 * HOUR_MS;
     let build = |since| Sources {
         active: vec![ActiveAttempt {
+            node: Uuid::nil(),
             project: P,
             task: id(1),
             attempt: id(2),
@@ -1007,6 +1020,7 @@ fn a_parser_refusal_is_named_as_an_observation_gap_not_a_stall() {
 fn a_binding_refusal_names_its_reason_without_the_parser_hint() {
     let sources = Sources {
         active: vec![ActiveAttempt {
+            node: Uuid::nil(),
             project: P,
             task: id(1),
             attempt: id(2),

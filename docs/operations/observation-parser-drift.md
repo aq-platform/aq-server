@@ -31,6 +31,25 @@ The release's `artifacts/capabilities.json` lists the same digest. Its
 parser, but it does not qualify the parser against a real CLI. A digest is
 added to the catalog only after the qualification below.
 
+## The 2026-12-12 Codex drift on worker 05b2ca9a
+
+Worker `05b2ca9af3b95f723471131e47a7b1be6e66d89f` stamps Codex parser
+`codex-rollout-67f0994`, version `0.0.1-engine`, digest
+`a6855e88540d36fff894720f6ee66abd805689fdd7b4823f5ae4d272e343e901`.
+The digest changes because the Codex format now skips auxiliary
+`world_state` and `token_usage_record` rows, and the shared normalizer adds
+the Antigravity format. The worker's test against its recorded Codex 0.166.0
+rollout verifies model attribution and cumulative deltas. Its normalizer tests
+also verify missing counters and suppress repeated totals.
+
+The production example lists this exact reference and category claim beside
+the historical entry with the same priority. On the operator host, use that
+worker revision's manifest and apply the exact entry that `authorize` emits
+to the effective catalog. Use `check --harness codex` for the targeted check
+and run the full check for all harnesses deployed from that revision. After
+restart, use a fresh attempt and `verify-fresh` as below. Roll back by
+removing the added entry.
+
 ## 1. Check before deploying a worker or changing the catalog
 
 Run this on the operator host, against the server's effective `config.toml`.
@@ -196,9 +215,9 @@ The supervisor digest reports an attempt whose newest source generation has a
 refusal as an **observation gap**, with the cause
 `observation_refused: <reason>`. The finding names the node sequence and the
 time of the refusal, and says that whether the session still runs is unknown.
-The digest does not list the attempt under "Tasks without progress". A
-`parser` refusal also points to this page. The stall ladder already treats a
-refused source as "observations unavailable" and does not stop the session.
+The digest lists the attempt under "Observation gaps". A `parser` refusal
+also points to this page. The stall ladder treats a refused source as
+"observations unavailable", including when a terminal peer still has contact.
 This finding uses the same no-progress threshold as the stall finding it
 replaces. Check the session's own result or terminal for whether it is still
 working.
@@ -213,7 +232,7 @@ Check the selected offer and the server's effective catalog for each attempt.
 
 | Harness | Offer and enrollment lookup | Repository config evidence |
 | --- | --- | --- |
-| Codex 0.166.0 | `openai` / `codex` | The production example's commented source lists `feadbbde…`. The pinned worker 0.5.1 emits `cc889347…`. The hosted worker reported `a6855e88…` in task a4c7e2b9. |
+| Codex 0.166.0 | `openai` / `codex` | The production example's commented source lists `feadbbde…` and `a6855e88…`. The pinned worker 0.5.1 emits `cc889347…`. |
 | Claude 2.1.318 | `anthropic` / `claude` | The production example's commented source lists `9288a673…`, which matches worker 0.5.1. The historical MS1 credential-only example has no accounting source. |
 
 Offer assembly uses `observations::catalog::offer_module`. Enrollment uses

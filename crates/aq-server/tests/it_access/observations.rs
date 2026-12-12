@@ -2528,14 +2528,70 @@ mod state_limits_and_release {
         assert_eq!(share.0, 3);
         assert!(share.1 > 0, "a one-attempt packet charges its attempt");
         // The successor gets the whole limit: the ended attempt's retained
-        // history no longer counts, though it stays readable.
+        // history no longer counts, including final-drain records in the
+        // same packet as a live event.
         observations::register_source(&f.state, &next)
             .await
             .unwrap();
-        send(&f, vec![progress(&next, 4)]).await.unwrap();
-        send(&f, vec![progress(&next, 5)]).await.unwrap();
-        assert_eq!(counts(&f).await, (5, 5));
-        let Err(observations::Error::Limit(refusal)) = send(&f, vec![progress(&next, 6)]).await
+        send(
+            &f,
+            vec![progress(&s, 4), progress(&s, 5), progress(&next, 6)],
+        )
+        .await
+        .unwrap();
+        assert_eq!(counts(&f).await, (6, 6));
+        let live: Vec<i64> =
+            sqlx::query_scalar("SELECT sequence FROM observation_events WHERE attempt_id=$1")
+                .bind(next.binding.attempt_id)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(live, [6]);
+        let mut conn = pool.acquire().await.unwrap();
+        let pressure = aq_row_retention::observation_quota::pressure(&mut conn, &[f.node.node_id])
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                pressure[&f.node.node_id].used,
+                pressure[&f.node.node_id].retained
+            ),
+            (1, 6)
+        );
+        use aq_playbook_domain::supervisor_digest::{
+            self as digest, ActiveAttempt, Scope, Settings, Signal, Sources,
+        };
+        let project = next.binding.project_id;
+        let findings = digest::compose(
+            Scope::Project(project),
+            NOW as i64,
+            &Settings {
+                limits: Default::default(),
+                longest_merge_queue_wait_ms: 0,
+            },
+            &Sources {
+                active: vec![ActiveAttempt {
+                    project,
+                    task: next.binding.task_id,
+                    attempt: next.binding.attempt_id,
+                    node: f.node.node_id,
+                    active_at_ms: NOW as i64,
+                    stall_rung: None,
+                    observation_enrolled: true,
+                    worker_heartbeating: true,
+                    observation_refusal: None,
+                }],
+                observation_quota: pressure,
+                ..Sources::default()
+            },
+        );
+        assert!(findings.iter().any(|f| f.signal == Signal::ObservationQuota
+            && f.cause == "observation_quota_released"
+            && f.detail.contains("1 events in use, 6 retained, limit 2")));
+        drop(conn);
+        send(&f, vec![progress(&next, 7)]).await.unwrap();
+        assert_eq!(counts(&f).await, (7, 7));
+        let Err(observations::Error::Limit(refusal)) = send(&f, vec![progress(&next, 8)]).await
         else {
             panic!("the live successor fills the limit of 2")
         };
@@ -2546,7 +2602,7 @@ mod state_limits_and_release {
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-        assert_eq!(kept, 3);
+        assert_eq!(kept, 5);
     }
 
     #[tokio::test]

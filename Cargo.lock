@@ -700,6 +700,7 @@ dependencies = [
  "aq-playbooks-compiler",
  "aq-project-policy",
  "aq-role-settings",
+ "aq-row-retention",
  "aq-routing",
  "aq-session-protocol",
  "aq-stall-ladder",
@@ -981,6 +982,7 @@ name = "aq-row-retention"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aq-role-settings",
  "aq-stall-ladder",
  "async-trait",
  "serde",

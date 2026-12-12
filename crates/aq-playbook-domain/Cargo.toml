@@ -18,6 +18,7 @@ aq-internal-work = { path = "../aq-internal-work" }
 aq-machine-control = { path = "../aq-machine-control", version = "=0.1.0" }
 aq-routing = { path = "../aq-routing" }
 aq-role-settings = { path = "../aq-role-settings" }
+aq-row-retention = { path = "../aq-row-retention" }
 aq-project-policy = { path = "../aq-project-policy" }
 # The stall ladder's progress predicate, read by the supervisor digest.
 aq-stall-ladder = { path = "../aq-stall-ladder", version = "=0.1.0" }
