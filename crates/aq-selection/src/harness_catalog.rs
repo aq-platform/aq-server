@@ -198,3 +198,69 @@ pub fn check_opencode_provider(
         _ => Err("opencode_route_unqualified"),
     }
 }
+
+/// Facts copied from a fresh authenticated report of this runtime’s machine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BundleInventory {
+    pub installed: bool,
+    pub version: String,
+    pub bundle_digest: Option<String>,
+    pub runnable_models: Option<Vec<String>>,
+    pub unsupported_models: Option<Vec<String>>,
+}
+
+/// Catalog sandbox adapters need a verified installed bundle. Old inventory can
+/// run models without a known floor, but never establishes support for a floor.
+pub fn check_model(harness: &InstalledHarness, model: &str) -> Result<(), &'static str> {
+    let Some(catalog) = aq_harness_catalog::catalog().harness(&harness.harness) else {
+        return Ok(());
+    };
+    if !catalog.supports_model(&harness.cli_version, model) {
+        return Err("harness_model_unsupported");
+    }
+    if catalog.adapter_id != harness.adapter.id.as_str() && harness.bundle.is_none() {
+        return if catalog
+            .model_constraints
+            .minimum_cli_versions
+            .contains_key(model)
+        {
+            Err("harness_model_capability_unknown")
+        } else {
+            Ok(())
+        };
+    }
+    let bundle = harness
+        .bundle
+        .as_ref()
+        .ok_or("harness_bundle_unavailable")?;
+    if !bundle.installed
+        || bundle.version != harness.cli_version
+        || bundle.version != catalog.cli_version
+        || bundle.bundle_digest.as_deref() != Some(catalog.bundle.archive_sha256.as_str())
+    {
+        return Err("harness_bundle_unavailable");
+    }
+    if bundle
+        .unsupported_models
+        .as_ref()
+        .is_some_and(|v| v.iter().any(|m| m == model))
+        || bundle
+            .runnable_models
+            .as_ref()
+            .is_some_and(|v| !v.iter().any(|m| m == model))
+        || !catalog.supports_model(&bundle.version, model)
+    {
+        return Err("harness_model_unsupported");
+    }
+    if catalog
+        .model_constraints
+        .minimum_cli_versions
+        .contains_key(model)
+        && bundle.runnable_models.is_none()
+        && bundle.unsupported_models.is_none()
+    {
+        return Err("harness_model_capability_unknown");
+    }
+    Ok(())
+}

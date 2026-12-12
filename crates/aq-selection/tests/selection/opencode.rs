@@ -9,6 +9,14 @@ fn qualified() -> InstalledHarness {
         id: Text::new("aq.harness.container-confinement").unwrap(),
         version: 1,
     });
+    let catalog = aq_harness_catalog::catalog().harness("opencode").unwrap();
+    h.bundle = Some(BundleInventory {
+        installed: true,
+        version: catalog.cli_version.clone(),
+        bundle_digest: Some(catalog.bundle.archive_sha256.clone()),
+        runnable_models: catalog.runnable_models(&catalog.cli_version),
+        unsupported_models: Some(catalog.unsupported_models(&catalog.cli_version)),
+    });
     h
 }
 

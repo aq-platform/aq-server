@@ -139,8 +139,9 @@ dependencies = [
 
 [[package]]
 name = "aq-admission"
-version = "0.3.3"
+version = "0.3.5"
 dependencies = [
+ "aq-harness-catalog",
  "aq-lifecycle-protocol",
  "aq-session-protocol",
  "schemars",
@@ -241,7 +242,7 @@ dependencies = [
 name = "aq-delegated-permits"
 version = "0.1.0"
 dependencies = [
- "aq-admission 0.3.3",
+ "aq-admission 0.3.5",
  "base64 0.22.1",
  "hmac 0.12.1",
  "serde",
@@ -339,7 +340,7 @@ dependencies = [
 
 [[package]]
 name = "aq-harness-catalog"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1032,7 +1033,7 @@ dependencies = [
  "anyhow",
  "aq-accounting",
  "aq-admission 0.1.13",
- "aq-admission 0.3.3",
+ "aq-admission 0.3.5",
  "aq-agent-api",
  "aq-agent-grants",
  "aq-command-registry",

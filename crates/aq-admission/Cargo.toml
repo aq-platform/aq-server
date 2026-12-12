@@ -6,6 +6,7 @@ publish = false
 description = "Pure bounded AQ graph placement and launch preparation contracts"
 
 [dependencies]
+aq-harness-catalog.workspace = true
 aq-lifecycle-protocol = { path = "../../vendor/aq-lifecycle-protocol-0.1.0", version = "=0.1.0" }
 aq-session-protocol = { path = "../../vendor/aq-session-protocol-0.1.0", version = "=0.1.0" }
 serde = { version = "1", features = ["derive"] }

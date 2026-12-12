@@ -9,6 +9,7 @@ use axum::http::HeaderMap;
 use axum::routing::post;
 use axum::{Json, Router};
 
+pub(crate) mod harness_inventory;
 use crate::AppState;
 use crate::admin_api::ApiJson;
 use crate::error::AppError;
@@ -121,7 +122,7 @@ async fn control(
     if !schemas.contains(&req.schema_version) {
         return Err(AppError::BadRequest("schema_version".into()));
     }
-    // Spec 0022: the bundle report is checked, never stored.
+    // Spec 0022: retain the authenticated bundle report for this runtime boot.
     if !req.harnesses.is_empty() && req.schema_version < aq_protocol::NODE_HARNESSES_SCHEMA_VERSION
     {
         return Err(AppError::BadRequest(
@@ -161,6 +162,10 @@ async fn control(
     } else {
         (None, None)
     };
+    if req.schema_version >= aq_protocol::NODE_HARNESSES_SCHEMA_VERSION {
+        harness_inventory::record(&mut conn, node.id, now.timestamp_millis(), &req.harnesses)
+            .await?;
+    }
     drop(conn);
     state
         .store

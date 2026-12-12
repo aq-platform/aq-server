@@ -107,7 +107,7 @@ fn google_login_generates_the_antigravity_definitions_harness_and_source() {
         .harness("antigravity")
         .unwrap();
     assert_eq!(adapter["profile"], h.result_profile.as_str());
-    assert_eq!(adapter["recipe"]["digest"], h.recipe.digest.as_str());
+    assert_eq!(adapter["recipe"]["digest"], h.bundle_recipe.digest.as_str());
     assert_eq!(adapter["runtime"], reference("runtime-code"));
     let [source] = &generated.sources[..] else {
         panic!("one accounting source");
@@ -173,6 +173,16 @@ fn every_catalog_harness_is_generated_and_a_configured_one_is_not_repeated() {
             .unwrap();
         assert_eq!(h.adapter.id.as_str(), p.adapter);
         assert_eq!(h.cli_version, p.cli_version);
+        let definition = generated
+            .definitions
+            .iter()
+            .find(|d| d.artifact == h.adapter)
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_str(&definition.body).unwrap();
+        assert_eq!(body["profile"], p.profile);
+        assert_eq!(body["recipe"]["id"], p.recipe_id);
+        assert_eq!(body["recipe"]["version"], p.bundle_recipe_version);
+        assert_eq!(body["recipe"]["digest"], p.bundle_recipe_digest);
     }
 }
 

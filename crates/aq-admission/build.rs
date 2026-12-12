@@ -17,8 +17,8 @@ fn main() {
     for h in &catalog.harnesses {
         writeln!(
             out,
-            "    DockerLocalProfile {{ harness: {:?}, cli_version: {:?}, adapter: {:?}, profile: {:?}, recipe_id: {:?}, recipe_digest: Some({:?}) }},",
-            h.name, h.cli_version, h.adapter_id, h.result_profile, h.recipe.id, h.recipe.digest
+            "    DockerLocalProfile {{ harness: {:?}, cli_version: {:?}, adapter: {:?}, profile: {:?}, recipe_id: {:?}, recipe_digest: Some({:?}), bundle_recipe_version: {:?}, bundle_recipe_digest: {:?} }},",
+            h.name, h.cli_version, h.adapter_id, h.result_profile, h.recipe.id, h.recipe.digest, h.bundle_recipe.version, h.bundle_recipe.digest
         )
         .unwrap();
     }

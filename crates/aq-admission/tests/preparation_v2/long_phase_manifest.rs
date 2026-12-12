@@ -69,7 +69,7 @@ fn long_phase_claude_manifest_requires_container_confinement() {
 fn codex_sandbox(capabilities: &[&str]) -> LaunchManifest {
     let mut m = claude(capabilities);
     m.harness.harness = Text::new("codex").unwrap();
-    m.harness.cli_version = Text::new("0.166.0").unwrap();
+    m.harness.cli_version = Text::new(aq_harness_catalog::CODEX_CLI_VERSION).unwrap();
     m.harness.adapter.id = Text::new("aq.codex-docker-result-local-adapter").unwrap();
     m
 }

@@ -89,6 +89,7 @@ pub fn select(fx: &Fx, input: &SelectionInputs) -> aq_selection::Result<Selectio
 }
 pub fn installed(harness: &str) -> InstalledHarness {
     InstalledHarness {
+        bundle: None,
         template_harness_qualifications: Default::default(),
         ollama_models: Vec::new(),
         harness: harness.into(),

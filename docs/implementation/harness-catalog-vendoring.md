@@ -4,14 +4,22 @@ Slice 1 of [spec 0022](../specs/0022-provider-records-and-harness-bundles.md).
 The server reads harness facts from one vendored copy of aq-worker's
 `aq-harness-catalog` crate:
 
-- Crate: `vendor/aq-harness-catalog-0.1.0`. It is pinned `=0.1.0` as the
+- Crate: `vendor/aq-harness-catalog-0.1.1`. It is pinned `=0.1.1` as the
   workspace dependency `aq-harness-catalog` and listed in the workspace
   `exclude` list.
-- Source: aq-worker `316052696b742dee5aba11d02fee4e0be92870ed` (PR #242),
-  path `crates/aq-harness-catalog`. That commit contains `c2e9a570` (PR #241,
-  where the crate was introduced). The files are copied byte for byte, and
-  every file's size and SHA-256 are recorded in
-  `vendor/aq-harness-catalog-0.1.0-source.json`.
+- Source: aq-worker `3f06b424743bb89838a676092e48511c69634862` (PR #249).
+  The fresh vendor directory is the byte-for-byte output of that revision's
+  `scripts/vendor-harness-catalog.py --output /aq/work/vendor/aq-harness-catalog-0.1.1`.
+  Every file's size and SHA-256 is recorded in
+  `vendor/aq-harness-catalog-0.1.1-source.json`.
+- Admission metadata: `vendor/admission-contract.json` pins the same revision's
+  published aq-admission 0.3.5 archive; the server and delegated permits consume it.
+- Node protocol: `vendor/aq-protocol-0.1.7-source.json` pins the exact worker
+  protocol source and model-capability fixture. This is independent of the older
+  worker image candidate, whose source archive is not changed here.
+
+New launch IDs have no CLI versions and no legacy aliases. See the
+[PR description and rollout window](harness-catalog-pr-description.md).
 
 ## Where the server reads it
 
@@ -33,20 +41,24 @@ Facts the catalog does not hold stay where they were:
 - Antigravity's refusal of `aq.harness.confined-worktree`.
 - The interactive Codex adapter (`aq.codex-result-local-adapter`) and its
   recipe in `result_startup.rs`.
-- The historical Claude and Codex pins in `aq-admission::preparation_shared`,
-  which must not follow the catalog.
+- The historical Claude and Codex pins in `aq-admission::preparation_shared`
+  stay fixed. Current interactive Codex admission uses the catalog CLI version.
 
 ## Behaviour change
 
-`DOCKER_LOCAL_PROFILES` gains the Antigravity row: adapter
-`aq.antigravity-docker-result-local-adapter`, profile
-`antigravity-1.5.25-docker-local-result-local-v1` and recipe
-`aq.antigravity-docker-local-result-local-recipe`. So an Antigravity
-docker-local manifest is admitted for the long phase, its result startup
-accepts its pinned recipe, and project environments derive its adapter
-definition. Because `worker_observed_provider("antigravity")` is now `google`,
-the unobserved-harness startup warning for Antigravity names the exact
-`(google, antigravity)` pair.
+All four catalog harnesses use version-free result profiles, with exact image
+recipe (version 1) and installed-bundle recipe (version 2) digests generated into
+admission metadata. Provider-record Definitions select the bundle recipe the
+worker compiles with `provider_records`; startup validation accepts only the
+matching version and digest. Versioned legacy profiles are rejected for new
+launches. Retained old definitions and historical admission dialects stay intact.
+
+Selection requires catalog sandbox adapters to have a fresh installed bundle
+with the exact catalog archive digest. A present `runnable_models` is exhaustive,
+including an empty list; `unsupported_models` denies even provider-selected
+models. A model with `minimum_cli_versions` needs both a qualifying CLI and a
+model capability report. Current interactive Codex admission also follows the
+catalog CLI pin; historical dialects keep their original pins.
 
 ## Checks
 
@@ -68,18 +80,13 @@ server follows it:
 
 1. Take the merged aq-worker commit that holds the new catalog. Note its full
    SHA and the crate version in `crates/aq-harness-catalog/Cargo.toml`.
-2. Copy that whole crate directory, unchanged, to
-   `vendor/aq-harness-catalog-<version>`. When the version changes, use a new
-   directory and update the workspace dependency (`path` and `=<version>`) and
-   the `exclude` entry in the root `Cargo.toml`. Remove the old directory once
-   nothing uses it. When the version is unchanged, replace the files in place.
-   Never edit the vendored files by hand.
-3. Rewrite `vendor/aq-harness-catalog-<version>-source.json`:
-   `source_revision`, `crate_version`, `vendor_root`, and each file's `bytes`
-   and `sha256`. These come from
-   `(cd vendor/aq-harness-catalog-<version> && find . -type f | sort | xargs sha256sum)`
-   and `wc -c`. If the version changed, update the paths in
-   `crates/aq-admission/src/docker_local.rs`'s `vendored_catalog_matches_its_source_pin`.
+2. Run that worker revision's `scripts/vendor-harness-catalog.py --output
+   /path/to/aq-server/vendor/aq-harness-catalog-<version>` with a fresh output
+   directory. Never hand-edit its output. Update the workspace dependency and
+   exclusion to the exact version; remove the unused previous catalog directory.
+3. Record the worker revision and each output file's bytes and SHA-256 in
+   `vendor/aq-harness-catalog-<version>-source.json`. Update the source-pin test's
+   directory names when the version changes.
 4. Run `cargo update -p aq-harness-catalog` if the version changed. Then run
    `cargo test -p aq-harness-catalog -p aq-admission -p aq-selection -p aq-profiles -p aq-intelligence-config`. A test that pins an old value fails here
    on purpose: check that the change is intended, then update it.

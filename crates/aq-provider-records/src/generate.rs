@@ -138,7 +138,7 @@ pub fn generate(records: &[Record], base: &Base<'_>) -> Result<Generated> {
 fn harness(out: &mut Generated, h: &aq_harness_catalog::Harness, c: &Composite<'_>) -> Result<()> {
     let mut body = c.body.clone();
     body["profile"] = json!(h.result_profile);
-    body["recipe"] = reference(&h.recipe);
+    body["recipe"] = reference(&h.bundle_recipe);
     let body = canonical(body)?;
     let adapter = artifact(&h.adapter_id, &body)?;
     let mut capabilities = c.entry.capabilities.clone();
@@ -156,7 +156,7 @@ fn harness(out: &mut Generated, h: &aq_harness_catalog::Harness, c: &Composite<'
         "schema_version": 1,
         "harness": h.name, "cli_version": h.cli_version,
         "adapter": adapter, "environment": c.entry.environment, "runtime": c.runtime,
-        "recipe": reference(&h.recipe),
+        "recipe": reference(&h.bundle_recipe),
         "bundle": {"archive_sha256": h.bundle.archive_sha256, "binary_sha256": h.bundle.binary_sha256},
         "capabilities": capabilities, "limits": c.entry.limits,
         "catalog_schema_version": aq_harness_catalog::catalog().schema_version,
@@ -166,6 +166,7 @@ fn harness(out: &mut Generated, h: &aq_harness_catalog::Harness, c: &Composite<'
         &qualification,
     )?;
     out.harnesses.push(InstalledHarness {
+        bundle: None,
         template_harness_qualifications: Default::default(),
         ollama_models: Vec::new(),
         harness: h.name.clone(),

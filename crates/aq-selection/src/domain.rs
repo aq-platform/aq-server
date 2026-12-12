@@ -59,6 +59,9 @@ pub struct NativeLimits {
 #[derive(JsonSchema, Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InstalledHarness {
+    /// Authenticated node bundle inventory; absent means no verified bundle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle: Option<crate::harness_catalog::BundleInventory>,
     /// Node-reported route qualifications, resolved against the server catalog.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub template_harness_qualifications: std::collections::BTreeMap<String, ArtifactRef>,

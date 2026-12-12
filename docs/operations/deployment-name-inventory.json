@@ -4,7 +4,7 @@
   {"path": ".trail/learnings/2026-11-23-keep-the-assembled-offer-when-postgresql-jack.md", "lines": [19], "filename": false, "reason": "Dated historical research, plan, retrospective or handoff; preserve the original record."},
   {"path": ".trail/learnings/2026-11-23-use-the-admitted-decision-to-recover-jack.md", "lines": [28, 30], "filename": false, "reason": "Dated historical research, plan, retrospective or handoff; preserve the original record."},
   {"path": ".trail/learnings/2026-11-26-worker-eligibility-lapses-when-inventory-refresh-jack.md", "lines": [16], "filename": false, "reason": "Dated historical research, plan, retrospective or handoff; preserve the original record."},
-  {"path": "crates/aq-intelligence-config/src/lib.rs", "lines": [514], "filename": false, "reason": "Public command name of the separately versioned worker; retain until the worker repository delivers its change."},
+  {"path": "crates/aq-intelligence-config/src/lib.rs", "lines": [524], "filename": false, "reason": "Public command name of the separately versioned worker; retain until the worker repository delivers its change."},
   {"path": "crates/aq-profiles/src/roles/defaults.rs", "lines": [40], "filename": false, "reason": "Compatibility alias and regression coverage for the environment identity already stored on existing hosts."},
   {"path": "crates/aq-profiles/src/roles/tests/launch.rs", "lines": [207, 215], "filename": false, "reason": "Compatibility alias and regression coverage for the environment identity already stored on existing hosts."},
   {"path": "crates/aq-server/migrations/0095_replacement_source_after_never_granted.sql", "lines": [1], "filename": false, "reason": "Historical applied migration; preserve migration bytes and identifiers."},
@@ -169,5 +169,5 @@
   {"path": "vendor/aq-protocol-0.1.3/src/lib.rs", "lines": [381, 387], "filename": false, "reason": "Versioned vendored source: preserve pinned upstream bytes and integrity checks; changes belong in its source repository."},
   {"path": "vendor/aq-protocol-0.1.4/src/lib.rs", "lines": [385, 391], "filename": false, "reason": "Versioned vendored source: preserve pinned upstream bytes and integrity checks; changes belong in its source repository."},
   {"path": "vendor/aq-protocol-0.1.5/src/lib.rs", "lines": [398, 404], "filename": false, "reason": "Versioned vendored source: preserve pinned upstream bytes and integrity checks; changes belong in its source repository."},
-  {"path": "vendor/aq-protocol-0.1.7/src/lib.rs", "lines": [529, 535], "filename": false, "reason": "Versioned vendored source: preserve pinned upstream bytes and integrity checks; changes belong in its source repository."}
+  {"path": "vendor/aq-protocol-0.1.7/src/lib.rs", "lines": [536, 542], "filename": false, "reason": "Versioned vendored source: preserve pinned upstream bytes and integrity checks; changes belong in its source repository."}
 ]
