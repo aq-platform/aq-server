@@ -53,4 +53,4 @@ CREATE TABLE provider_rate_cards (
     cards jsonb NOT NULL CHECK (jsonb_typeof(cards)='array')
 );
 
-UPDATE meta SET value='273' WHERE key='state_format_version';
+UPDATE meta SET value='276' WHERE key='state_format_version';
