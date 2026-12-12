@@ -61,11 +61,14 @@ migration is needed; requests and snapshots already use JSON storage.
 
 ## Already on main / deliberately reused
 
-Main already pins OpenCode 1.18.35, validates adapter/confinement and advertised
-template version, maps OpenAI subscription and Responses proxy routes, and
+The supplied tree already pins OpenCode 1.18.35, validates adapter/confinement
+and advertised template version, maps OpenAI subscription and Responses proxy routes, and
 refuses Ollama for OpenCode ChatGPT login material. Those checks are reused.
 This change adds credentialless selection and empty offer credentials; material
 issuance also explicitly refuses every OpenCode Ollama selection.
+The retry sandbox has neither Git history nor the optional `/aq/main` copy,
+so current-main provenance cannot be independently confirmed here. Retained
+implementation and regression coverage are reused rather than reimplemented.
 
 ## Validation and release coordination
 
@@ -73,6 +76,9 @@ Regression tests cover exact catalog resolution, old-shape inventory decoding,
 node route/model selection, OpenAI exclusion, empty manifest credential
 references, settings suggestions and work-view refusal text. Server inventory
 tests cover old-shape recording and unknown-reference rejection.
+Admission tests also verify independently optional extension fields and reject
+nulls, wrong container types, empty/control-containing or oversized model names,
+and excessive model counts.
 Selection also rejects altered route keys, ids, versions and digests directly,
 and keeps Ollama credentials empty with either OpenAI credential kind configured.
 The material regression retains OpenAI API-key write-back rejection and checks

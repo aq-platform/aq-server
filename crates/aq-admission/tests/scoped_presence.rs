@@ -250,3 +250,43 @@ fn old_inventory_shape_preserves_bytes_and_optional_template_inventory_decodes()
     extended["ollama_models"] = json!(["qwen3.5:9b", "qwen3.5:9b"]);
     assert!(decode_inventory(&serde_json::to_vec(&extended).unwrap()).is_err());
 }
+
+#[test]
+fn optional_template_inventory_fields_enforce_the_wire_contract() {
+    for (field, valid, invalid) in [
+        (
+            "template_harness_qualifications",
+            json!({"opencode-ollama": common::artifact("route-qualification")}),
+            vec![
+                json!(null),
+                json!([]),
+                json!({"": common::artifact("route")}),
+            ],
+        ),
+        (
+            "ollama_models",
+            json!(["qwen3.8:27b-96k", "qwen3.5:9b"]),
+            vec![
+                json!(null),
+                json!({}),
+                json!([""]),
+                json!(["model\nname"]),
+                json!(["x".repeat(257)]),
+                json!((0..129).map(|n| format!("model-{n}")).collect::<Vec<_>>()),
+            ],
+        ),
+    ] {
+        // Each extension is independently optional.
+        let mut value = serde_json::to_value(inventory()).unwrap();
+        value[field] = valid;
+        decode_inventory(&serde_json::to_vec(&value).unwrap()).unwrap();
+        for invalid in invalid {
+            value[field] = invalid;
+            assert!(
+                decode_inventory(&serde_json::to_vec(&value).unwrap()).is_err(),
+                "{field}: {}",
+                value[field]
+            );
+        }
+    }
+}
