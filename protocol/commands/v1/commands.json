@@ -4303,6 +4303,219 @@
     {
       "cli": [
         "project",
+        "execution",
+        "set"
+      ],
+      "grant": "project.admin",
+      "kind": "mutation",
+      "name": "project.execution.set",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:55bd9671514563fb80feb0e1dfa357d8f63d653e53a3438b0ea1363427b8174f",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "agent_grants": {
+                "description": "Project grant ceilings, additions and work-kind rules",
+                "type": "object"
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "placement": {
+                "description": "Placement preference and required capabilities",
+                "type": "object"
+              },
+              "priority": {
+                "maximum": 1000000,
+                "minimum": -1000000,
+                "type": "integer"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "retention_handle": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "source": {
+                "oneOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "kind": {
+                        "const": "named_ref"
+                      },
+                      "reference": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "reference"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "kind": {
+                        "const": "immutable"
+                      },
+                      "object": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "format": {
+                            "enum": [
+                              "sha1",
+                              "sha256"
+                            ]
+                          },
+                          "hex": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "format",
+                          "hex"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "object"
+                    ],
+                    "type": "object"
+                  }
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "project_id",
+              "enabled",
+              "priority",
+              "source",
+              "retention_handle"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/project-execution"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:55bd9671514563fb80feb0e1dfa357d8f63d653e53a3438b0ea1363427b8174f",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "agent_grants": {
+                "description": "Project grant ceilings, additions and work-kind rules",
+                "type": "object"
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "placement": {
+                "description": "Placement preference and required capabilities",
+                "type": "object"
+              },
+              "priority": {
+                "maximum": 1000000,
+                "minimum": -1000000,
+                "type": "integer"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "retention_handle": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "source": {
+                "oneOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "kind": {
+                        "const": "named_ref"
+                      },
+                      "reference": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "reference"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "kind": {
+                        "const": "immutable"
+                      },
+                      "object": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "format": {
+                            "enum": [
+                              "sha1",
+                              "sha256"
+                            ]
+                          },
+                          "hex": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "format",
+                          "hex"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "object"
+                    ],
+                    "type": "object"
+                  }
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "project_id",
+              "enabled",
+              "priority",
+              "source",
+              "retention_handle"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/project-execution"
+          }
+        }
+      },
+      "summary": "Set an execution policy for a bound project. The stored entry applies immediately and takes precedence over the vault entry. Available to the owner and the global supervisor",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "project",
         "list"
       ],
       "grant": "dashboard.read",
