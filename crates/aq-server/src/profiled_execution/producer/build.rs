@@ -442,7 +442,8 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
     // The accounting catalog entry of the selection, when there is one: the
     // worker derives its observation source identity from it.
     if let Some((module, bytes)) =
-        crate::observations::catalog::offer_module(state, &selected.choice)
+        crate::observations::catalog::effective_offer_module(state, &selected.choice)
+            .await
             .map_err(|_| refused("accounting observation source module"))?
     {
         let (kind, owner) = (ArtifactKind::Definition, OwnerKind::Composition);
