@@ -154,35 +154,6 @@ pub fn validate_antigravity_model(model: &str) -> Result<(), AntigravityError> {
         Err(AntigravityError::Model)
     }
 }
-<<<<<<< HEAD
-pub const ANTIGRAVITY_MODELS: [&str; 25] = [
-    "gemini-4-neon-high",
-    "gemini-4-neon-xhigh",
-    "gemini-4-neon-medium",
-    "gemini-4-neon-low",
-    "gemini-4-carbon-high",
-    "gemini-4-carbon-medium",
-    "gemini-4-carbon-low",
-    "gemini-4-hydrogen-high",
-    "gemini-4-hydrogen-xhigh",
-    "gemini-4-hydrogen-medium",
-    "gemini-4-hydrogen-low",
-    "gemini-4-argon-high",
-    "gemini-4-argon-medium",
-    "gemini-4-argon-low",
-    "gemini-3.8-flash-high",
-    "gemini-3.8-flash-medium",
-    "gemini-3.8-flash-low",
-    "gemini-3.7-flash-high",
-    "gemini-3.7-flash-medium",
-    "gemini-3.7-flash-low",
-    "gemini-3.6-flash-high",
-    "gemini-3.6-flash-medium",
-    "gemini-3.6-flash-low",
-    "gemini-3.1-pro-high",
-    "gemini-3.1-pro-low",
-];
-
 /// Public route qualification bytes. This qualifies transport only; the
 /// owner's harness entry still pins the unchanged adapter and environment.
 pub const OPENCODE_OLLAMA: &str = "opencode-ollama";
@@ -227,5 +198,3 @@ pub fn check_opencode_provider(
         _ => Err("opencode_route_unqualified"),
     }
 }
-=======
->>>>>>> refs/remotes/central/main
