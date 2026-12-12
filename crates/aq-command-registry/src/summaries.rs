@@ -72,7 +72,7 @@ fn task_and_worker_summary(kind: &str) -> Option<&'static str> {
         "task.complete" => "Close an active task by hand, with a reason, when no attempt holds it",
         "task.delete" => "Delete a task and its relationships; its history is kept",
         "task.dependency.add" => {
-            "Make one task block another; with resume_held, a task held at a limit waits on it instead"
+            "Make one task block another, across projects with blocker_project_id. Use resume_held to make a task held at a limit wait on the blocker"
         }
         "task.dependency.remove" => "Remove a blocking dependency between two tasks",
         "task.edit" => "Edit a task's title, body, acceptance criteria, labels or story points",

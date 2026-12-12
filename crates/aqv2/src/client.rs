@@ -37,6 +37,8 @@ pub(crate) fn response(value: aq_human_http::JsonResponse) -> Result<Value> {
                 | "unauthenticated"
                 | "forbidden"
                 | "not_found"
+                | "blocker_project_forbidden"
+                | "blocker_not_found"
                 | "operation_conflict"
                 | "expired"
                 | "request_too_large"

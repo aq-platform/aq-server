@@ -519,8 +519,13 @@ pub(super) async fn owner_actions(c: &mut Case) {
 /// Settings value the attempt's launch pinned.
 async fn budget_held(code: &str) -> (Case, Uuid) {
     let mut c = setup().await;
-    pin_policy(&mut c, |p| p.max_attempts = 1).await;
-    let (status, body) = poll_offered(&c).await;
+    let predecessor = hold_at_limit(&mut c, code).await;
+    (c, predecessor)
+}
+
+async fn hold_at_limit(c: &mut Case, code: &str) -> Uuid {
+    pin_policy(c, |p| p.max_attempts = 1).await;
+    let (status, body) = poll_offered(c).await;
     assert_eq!(status, 200, "{body}");
     let ControlReply::Poll(mut page) = decode_reply(&serde_json::to_vec(&body).unwrap()).unwrap()
     else {
@@ -530,7 +535,7 @@ async fn budget_held(code: &str) -> (Case, Uuid) {
     // The failed attempt keeps its claim: B4 releases nothing while a budget holds the task.
     // The hold is recorded as the poll's decision records it (the fixture's synthetic stop
     // frees no compute, so its node cannot poll while the attempt holds the task).
-    native_offer::fail(&c, predecessor).await;
+    native_offer::fail(c, predecessor).await;
     let (pool, at) = (c.env.env.pool.clone(), (c.env.env.state.clock)());
     let d = Decision {
         project: c.env.lineage.project_id,
@@ -540,7 +545,7 @@ async fn budget_held(code: &str) -> (Case, Uuid) {
         attempt: None,
     };
     holds::hold(&pool, Some(d), at).await;
-    (c, predecessor)
+    predecessor
 }
 
 /// Owner decision 2026-11-18 (task S5): Retry on a task a budget holds is the owner's explicit
@@ -1608,6 +1613,57 @@ async fn resume_held_waits_on_the_blocker_and_the_poll_replaces_the_task_once_it
     assert!(super::node_slots::poll_slot(&c, 1).await.is_empty());
     native_offer::assembled(&c).await;
     assert_eq!(attempts(&c).await, 2, "exactly one successor");
+}
+
+#[tokio::test]
+async fn cross_project_resume_held_is_rechecked_on_the_next_poll() {
+    let blocker = aq_selection::TaskLineage {
+        project_id: Uuid::new_v4(),
+        workspace_id: Uuid::new_v4(),
+        task_id: Uuid::new_v4(),
+    };
+    let mut c = native_offer::setup_projects(Some(blocker.clone())).await;
+    // Only the subject's project schedules on this node. Graph's ready endpoint
+    // still lists the subject throughout, so AQ must evaluate the stored edge.
+    let config = std::sync::Arc::make_mut(&mut c.env.env.state.config);
+    let profiled = std::sync::Arc::make_mut(config.profiled_execution.as_mut().unwrap());
+    profiled
+        .projects
+        .retain(|p| p.project_id != blocker.project_id);
+    profiled.projects[0].source = aq_admission::SourceSelection::Immutable {
+        object: aq_admission::ObjectId {
+            format: aq_admission::ObjectFormat::Sha1,
+            hex: "a".repeat(40),
+        },
+    };
+    let predecessor = hold_at_limit(&mut c, "lineage_retry_budget_exhausted").await;
+    let task = c.env.lineage.task_id;
+    let project = c.env.lineage.project_id;
+    owner_actions(&mut c).await;
+    second_slot(&c).await;
+    let operation = Uuid::new_v4();
+    let (status, body) = owner_action(
+        &c,
+        serde_json::json!({"operation_id":operation,"kind":"task.dependency.add",
+            "subject":{"type":"task","id":task,"revision":"1"},"expected_versions":{"task":"1"},
+            "payload":{"operation_id":operation,"project_id":project,"expected_version":"1",
+                "blocker_id":blocker.task_id,"blocker_project_id":blocker.project_id,"resume_held":true}}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["data"]["disposition"], "confirmed", "{body}");
+    assert!(c.edges.lock().unwrap().is_empty());
+    nothing_offered(&c).await;
+    assert_eq!(attempts(&c).await, 1);
+    assert!(holds_claim(&c, predecessor).await);
+    c.mode.store(
+        native_offer::ADDITIONAL_PROJECT_TASK_COMPLETED,
+        Ordering::SeqCst,
+    );
+    let successor = super::node_slots::offered(&c, 2).await;
+    assert_eq!(successor.offered.offer.manifest.bindings.task_id, task);
+    assert!(!holds_claim(&c, predecessor).await);
+    assert_eq!(attempts(&c).await, 2);
 }
 
 /// A command as a supervisor sends it, on the machine listener's command surface.

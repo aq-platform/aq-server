@@ -315,6 +315,10 @@
       "HumanEdge": {
         "type": "object",
         "properties": {
+          "project_id": { "type": "string", "format": "uuid" },
+          "project_label": { "type": "string" },
+          "title": { "type": "string", "maxLength": 512 },
+          "task_state": { "enum": ["draft", "active", "completed", "canceled"] },
           "id": {
             "type": "string",
             "format": "uuid"
@@ -393,9 +397,34 @@
           "supersedes"
         ]
       },
+      "CrossProjectTaskDependency": {
+        "type": "object",
+        "properties": {
+          "edge_id": { "type": "string", "format": "uuid" },
+          "edge_version": { "type": "string", "pattern": "^[1-9][0-9]{0,18}$" },
+          "id": { "type": "string", "format": "uuid" },
+          "project_id": { "type": "string", "format": "uuid" },
+          "project_label": { "type": "string" },
+          "title": { "type": "string", "maxLength": 512 },
+          "task_state": { "enum": ["draft", "active", "completed", "canceled"] },
+          "satisfied": { "type": "boolean" }
+        },
+        "required": ["edge_id", "edge_version", "id", "project_id", "project_label", "title", "task_state"],
+        "additionalProperties": false
+      },
       "HumanNode": {
         "type": "object",
         "properties": {
+          "blockers": {
+            "type": "array",
+            "maxItems": 800,
+            "items": { "$ref": "#/components/schemas/CrossProjectTaskDependency" }
+          },
+          "blocks": {
+            "type": "array",
+            "maxItems": 800,
+            "items": { "$ref": "#/components/schemas/CrossProjectTaskDependency" }
+          },
           "id": {
             "type": "string",
             "format": "uuid"
@@ -1592,6 +1621,11 @@
             "required": ["requested", "available", "unavailable", "message"],
             "additionalProperties": false
           },
+          "blocks": {
+            "type": "array",
+            "maxItems": 800,
+            "items": { "$ref": "#/components/schemas/CrossProjectTaskDependency" }
+          },
           "readiness": {
             "type": "object",
             "properties": {
@@ -1613,17 +1647,21 @@
                 "items": {
                   "type": "object",
                   "properties": {
+                    "edge_version": { "type": "string", "pattern": "^[1-9][0-9]{0,18}$" },
+                    "project_id": { "type": "string", "format": "uuid" },
+                    "project_label": { "type": "string" },
                     "edge_id": {
                       "type": [
                         "string",
                         "null"
                       ],
                       "format": "uuid",
-                      "description": "Null for an unsatisfied blocker that Graph's blocker aggregate named but the bounded Context did not hold."
+                      "description": "Null when the Graph aggregate only named the blocker by ID or when the caller cannot read its project."
                     },
                     "id": {
-                      "type": "string",
-                      "format": "uuid"
+                      "type": ["string", "null"],
+                      "format": "uuid",
+                      "description": "Null when the caller cannot read the blocker's project."
                     },
                     "title": {
                       "type": [

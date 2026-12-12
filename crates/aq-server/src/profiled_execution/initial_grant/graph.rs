@@ -96,7 +96,7 @@ pub(super) async fn observe(
     // Revalidate the task with Graph's readiness predicate independently of its
     // position in the paginated queue.
     let ready = graph
-        .scheduling_task_ready_current(&input.spec.task, state.clock.as_ref())
+        .scheduling_task_ready_for_project(&input.spec.task, state, binding.project_id)
         .await
         .map_err(read_error)?;
     // Spec 0014 §5.5: the offer was made for the task's effective role. A

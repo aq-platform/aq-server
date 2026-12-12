@@ -2,13 +2,12 @@
 //! history timeline and per-scope completion counts (G11 X8-X13).
 //! Readiness combines Graph dependencies, execution holds and current scheduler observations.
 use super::*;
+use dependencies::MAX_DEPENDENCIES as MAX_BLOCKERS;
 
 mod hold_observation;
 
 type OwnerRoute = (State<AppState>, Extension<Arc<ReadRuntime>>, RequireOwner);
 const HISTORY_LIMIT: u16 = 25;
-/// The public schema's longest blocker list.
-const MAX_BLOCKERS: usize = 800;
 
 pub(super) async fn executions(pool: &PgPool, project: Uuid, tasks: &[Uuid]) -> Result<Vec<Value>> {
     aq_human_work::holding_executions(pool, project, tasks)
@@ -230,6 +229,7 @@ impl TaskWork<'_> {
 pub(super) async fn work(
     (State(s), Extension(r), RequireOwner(u)): OwnerRoute,
     Path((p, id)): Path<(Uuid, Uuid)>,
+    supervisor: Option<Extension<DelegatedSupervisor>>,
 ) -> Result<Json<Envelope>> {
     if id.is_nil() {
         return Err(invalid());
@@ -248,6 +248,32 @@ pub(super) async fn work(
     if let Some(summary) = &summary {
         blockers = summary.settle(blockers, MAX_BLOCKERS);
         complete = true;
+    }
+    let mut cross =
+        dependencies::view(&s, &r.pool, (p, id), dependency_access(supervisor), true).await?;
+    let counts = match &summary {
+        Some(summary) => Some((summary.total, summary.satisfied)),
+        None if complete && !cross.blockers.is_empty() => Some((
+            blockers.len() as u64,
+            blockers.iter().filter(|b| b["satisfied"] == true).count() as u64,
+        )),
+        None => None,
+    };
+    let counts = counts.map(|(total, satisfied)| {
+        let total = total + cross.blockers.len() as u64;
+        let satisfied = satisfied
+            + cross
+                .blockers
+                .iter()
+                .filter(|b| b["satisfied"] == true)
+                .count() as u64;
+        json!({"total":total.to_string(),"satisfied":satisfied.to_string(),
+            "unsatisfied":(total-satisfied).to_string()})
+    });
+    blockers.append(&mut cross.blockers);
+    if blockers.len() > MAX_BLOCKERS {
+        blockers.sort_by_key(|b| b["satisfied"] == true);
+        blockers.truncate(MAX_BLOCKERS);
     }
     let execution = executions(&r.pool, p, &[id])
         .await?
@@ -354,8 +380,8 @@ pub(super) async fn work(
             complete,
         },
     );
-    if let Some(summary) = &summary {
-        readiness["blocker_counts"] = summary.counts();
+    if let Some(counts) = counts {
+        readiness["blocker_counts"] = counts;
     }
     if let Some(supervised) = supervised {
         readiness["recovery"] = supervised;
@@ -379,6 +405,7 @@ pub(super) async fn work(
     let parent = parent(&raw, w, id)?;
     let mut data = json!({"task_id":id,"task_state":root["task_state"],"version":root["version"],
         "readiness":readiness,"parent":parent,"execution":execution});
+    cross.append(&mut data);
     let capture_policy = crate::milestones::policy(&r.pool, p, id).await?;
     data["milestone"] = json!(capture_policy.is_some());
     data["capture_policy"] = json!(capture_policy);

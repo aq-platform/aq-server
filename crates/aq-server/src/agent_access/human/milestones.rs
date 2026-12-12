@@ -149,9 +149,9 @@ impl ActionKind for Milestone {
             state,
             &ReadRuntime::new(state),
             user.clone(),
-            p.project_id,
-            task,
+            (p.project_id, task),
             "task",
+            None,
             None,
         )
         .await;

@@ -14,25 +14,8 @@ impl<P: GraphPayload> GraphAction<P> {
         }
         Ok(())
     }
-    fn task_scope_error(error: ApiError) -> ApiError {
-        if P::KIND == "task.dependency.add"
-            && matches!(
-                error.status(),
-                StatusCode::NOT_FOUND | StatusCode::FORBIDDEN
-            )
-        {
-            ApiError::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "blocker_not_in_project",
-                "Blocker must exist in the dependent task's project; cross-project dependencies are unsupported",
-            )
-        } else {
-            error
-        }
-    }
     async fn verify_task_scope(&self, state: &AppState, user: &User, payload: &P) -> ApiResult<()> {
-        let needs_fences =
-            self.machine() || matches!(P::KIND, "task.graph.create" | "task.dependency.add");
+        let needs_fences = self.machine() || P::KIND == "task.graph.create";
         if !needs_fences || !self.guards.is_empty() {
             return Ok(());
         }
@@ -44,16 +27,9 @@ impl<P: GraphPayload> GraphAction<P> {
         for id in payload.tasks() {
             let node = current(rt, record.binding.graph_workspace_id, id, "task")
                 .await
-                .map_err(|error| Self::task_scope_error(ApiError::from(error)))?;
-            let project = node["metadata"].get("aq:project_id");
-            // Legacy owner-created tasks can lack project metadata; machine
-            // references and graph creation still require an explicit project.
-            if (P::KIND != "task.dependency.add" || self.machine() || project.is_some())
-                && project != Some(&json!(payload.project_id()))
-            {
-                return Err(Self::task_scope_error(ApiError::for_status(
-                    StatusCode::FORBIDDEN,
-                )));
+                .map_err(ApiError::from)?;
+            if node["metadata"]["aq:project_id"] != json!(payload.project_id()) {
+                return Err(ApiError::for_status(StatusCode::FORBIDDEN));
             }
         }
         Ok(())
@@ -96,13 +72,7 @@ impl<P: GraphPayload> ActionKind for GraphAction<P> {
                     project: payload.project_id(),
                     entity: P::ENTITY,
                     expected: payload.expected(),
-                    // Dependency references use the shared scope check below so
-                    // owner and machine callers receive the same specific refusal.
-                    tasks: &if P::KIND == "task.dependency.add" {
-                        vec![]
-                    } else {
-                        payload.tasks()
-                    },
+                    tasks: &payload.tasks(),
                 },
             )
             .await?;
@@ -114,6 +84,19 @@ impl<P: GraphPayload> ActionKind for GraphAction<P> {
                 .map_err(ApiError::from)?
         {
             return Err(ApiError::invalid());
+        }
+        if let Some(dependency::Change::Add { project, blocker }) = payload.dependency() {
+            if project != payload.project_id() {
+                self.blocker_scope(project)?;
+                if !crate::agent_access::dependencies::available(state) {
+                    return Err(ApiError::unavailable());
+                }
+            }
+            if project != payload.project_id() || self.guards.is_empty() {
+                self.project(state, user, payload.project_id()).await?;
+                self.blocker(state, project, blocker, project == payload.project_id())
+                    .await?;
+            }
         }
         self.verify_task_scope(state, user, payload).await?;
         Ok(Scope::Project {
@@ -150,6 +133,9 @@ impl<P: GraphPayload> ActionKind for GraphAction<P> {
         user: &User,
         operation: &actions::Operation,
     ) -> ApiResult<Option<Outcome>> {
+        if let Some(receipt) = dependency::receipt(state, P::KIND, operation).await? {
+            return Ok(Some(receipt));
+        }
         let Some(intent) = journal::load(state, user, operation.operation_id, P::KIND)
             .await
             .map_err(ApiError::from)?

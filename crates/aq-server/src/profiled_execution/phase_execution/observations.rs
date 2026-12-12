@@ -283,7 +283,11 @@ async fn graph(state: &AppState, input: &Input) -> Result<ReadProvenance, AppErr
             cause: "graph_not_configured",
         })?;
     let ready = graph
-        .scheduling_task_ready_current(&input.spec.task, state.clock.as_ref())
+        .scheduling_task_ready_for_project(
+            &input.spec.task,
+            state,
+            input.decision.project.project.binding.project_id,
+        )
         .await
         .map_err(|error| read_error(error, "graph_ready"))?;
     let context = graph

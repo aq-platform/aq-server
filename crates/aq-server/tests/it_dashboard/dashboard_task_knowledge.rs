@@ -79,6 +79,27 @@ async fn read_context(
         ),
     }
 }
+async fn read_relationships(
+    State(g): State<Graph>,
+    Path((workspace, id)): Path<(Uuid, Uuid)>,
+) -> Response {
+    let contexts = g.contexts.lock().unwrap();
+    let items: Vec<_> = contexts
+        .get(&id)
+        .into_iter()
+        .flat_map(|ctx| ctx["edges"].as_array().unwrap())
+        .filter(|edge| {
+            edge["workspace_id"] == json!(workspace)
+                && edge["source"] == json!(id)
+                && edge["edge_type"] == "blocks"
+                && edge["deleted"] == false
+        })
+        .collect();
+    graph_response(
+        200,
+        &json!({"total":items.len(),"items":items,"next_cursor":null}),
+    )
+}
 async fn mutate(State(g): State<Graph>, headers: HeaderMap, bytes: Bytes) -> Response {
     assert_eq!(headers["X-AQ-Graph-API-Version"], "1");
     let body: Value = serde_json::from_slice(&bytes).unwrap();
@@ -251,6 +272,10 @@ pub(crate) async fn graph_runtime(
         .route("/v1/workspaces/{w}/nodes/{id}/history", get(read_history))
         .route("/v1/workspaces/{w}/nodes/{id}/tree", get(read_tree))
         .route("/v1/workspaces/{w}/nodes/{id}/context", get(read_context))
+        .route(
+            "/v1/workspaces/{w}/nodes/{id}/relationships",
+            get(read_relationships),
+        )
         .route("/v1/workspaces/{w}/mutations", post(mutate))
         .with_state(graph.clone());
     let server = tokio::spawn(async move {
@@ -442,6 +467,7 @@ async fn milestone_command_sets_and_clears_capture_policy_in_work() {
     assert!(cleared["capture_policy"].is_null());
 }
 
+mod dependencies;
 mod history;
 mod knowledge;
 mod lifecycle;

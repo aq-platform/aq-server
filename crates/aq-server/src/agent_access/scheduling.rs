@@ -61,6 +61,25 @@ pub(crate) fn exclude_delivery_waits(page: &mut ReadyPage, waiting: &[Uuid]) {
     // behind it, and the scheduler must continue scanning those pages.
 }
 
+async fn exclude_cross_project_waits(
+    state: &AppState,
+    project: Uuid,
+    ready: &mut ReadyPage,
+) -> Result<()> {
+    let tasks: Vec<_> = ready
+        .items
+        .iter()
+        .map(|item| item.revision.task_id)
+        .collect();
+    let waiting = super::dependencies::waiting(state, project, &tasks)
+        .await
+        .map_err(|_| SchedulingReadError::Unavailable)?;
+    ready
+        .items
+        .retain(|item| !waiting.contains(&item.revision.task_id));
+    Ok(())
+}
+
 impl Runtime {
     async fn scheduling_get_clock(
         &self,
@@ -219,6 +238,19 @@ impl Runtime {
         }
         Ok(ready)
     }
+    pub(crate) async fn scheduling_task_ready_for_project(
+        &self,
+        task: &TaskRevision,
+        state: &AppState,
+        project: Uuid,
+    ) -> Result<ReadyPage> {
+        let mut ready = self
+            .scheduling_task_ready_current(task, state.clock.as_ref())
+            .await?;
+        exclude_cross_project_waits(state, project, &mut ready).await?;
+        Ok(ready)
+    }
+
     async fn scheduling_ready_clock(
         &self,
         workspace: Uuid,
@@ -281,6 +313,7 @@ impl Runtime {
                 }
                 exclude_delivery_waits(&mut page, &waiting);
             }
+            exclude_cross_project_waits(state, project_id, &mut page).await?;
         }
         Ok(page)
     }

@@ -224,7 +224,8 @@ def definitions():
                              'edges': array(ref('DraftBlock'), 98)}, optional=('edges',))
     obj('DraftTaskEdit', {**task_action_fields, **task_content, 'story_points': nullable(integer(1000, 1))},
         optional=(*task_content, 'story_points'), minProperties=4)
-    obj('DraftDependencyAdd', {**task_action_fields, 'blocker_id': UUID})
+    obj('DraftDependencyAdd', {**task_action_fields, 'blocker_id': UUID,
+                               'blocker_project_id': nullable(UUID)}, optional=('blocker_project_id',))
     obj('DraftDependencyRemove', {**task_action_fields, 'edge_id': UUID, 'edge_version': VERSION})
     obj('DraftTaskCancel', task_action_fields)
     obj('DraftActionSubject', {'type': {'enum': ['project', 'task']}, 'id': UUID, 'revision': VERSION})

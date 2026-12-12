@@ -116,12 +116,28 @@ original ID.
 
 ### Dependency project scope
 
-`task.dependency.add` supports blockers in the dependent task's project only.
-Cross-project dependencies are unsupported: Graph mutations are scoped to one
-workspace. Owner and supervisor callers receive HTTP 422 with the non-retryable
-code `blocker_not_in_project` if the blocker ID is absent from that workspace or
-is assigned to another project. A genuinely missing blocker receives the same
-code; it does not assert that the ID exists elsewhere. Resolve or create the
-blocker in the dependent task's project before retrying with a new operation ID.
-This refusal also applies with `resume_held=true`: no edge or dependency intent
-is recorded and no hold is released.
+Pass `blocker_project_id` when the blocker belongs to another project in this
+installation. Omitting it looks up `blocker_id` in the subject's project.
+
+```sh
+aq task dependency add --task-id "$subject" --project-id "$subject_project" \
+  --expected-version "$version" --blocker-id "$blocker" --blocker-project-id "$blocker_project"
+aq task graph show --task-id "$subject" --project-id "$subject_project"
+```
+
+Owners and global supervisors can link tasks across projects. Project
+supervisors and task agents need permission to edit the subject and read
+the blocker's project. A supervisor without blocker access receives
+`blocker_project_forbidden`. Agents receive their grant or scope refusal.
+An authorized lookup with no matching task returns `blocker_not_found`.
+Local lookups retain the `blocker_not_in_project` refusal.
+An edge that would close a cycle through both projects returns
+`dependency_cycle`.
+
+The work view shows waiting tasks with their blockers. A completed blocker
+clears the wait on the next scheduling check. A canceled blocker still blocks,
+and deleting a blocker removes it from readiness as with a local edge.
+`task.show` and `task.graph.show` show cross-project relationships in both
+directions. Use the edge ID and version with `task.dependency.remove` to clear
+the dependency. With `resume_held=true`, a subject held at a retry limit waits
+on the new dependency before being eligible for replacement.

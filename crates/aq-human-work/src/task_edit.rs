@@ -141,6 +141,9 @@ pub struct DependencyAdd {
     pub expected_version: String,
     /// The task that must finish first: `blocker blocks subject`.
     pub blocker_id: Uuid,
+    /// The blocker's project. Omit it for a blocker in the subject's project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocker_project_id: Option<Uuid>,
     /// Make the subject, held at a limit an owner retry overrides, wait for the blocker instead:
     /// after the edge is added, the hold's override is recorded, and the task is replaced once
     /// the blocker completes. A task without such a hold is refused and no edge is added.

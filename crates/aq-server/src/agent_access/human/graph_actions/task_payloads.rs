@@ -267,15 +267,24 @@ impl GraphPayload for DependencyAdd {
         aq_agent_grants::op::TASK_EDIT
     );
     fn valid(&self) -> bool {
-        !self.blocker_id.is_nil()
+        !self.blocker_id.is_nil() && self.blocker_project_id.is_none_or(|p| !p.is_nil())
     }
-    fn tasks(&self) -> Vec<Uuid> {
-        vec![self.blocker_id]
+    fn dependency(&self) -> Option<dependency::Change> {
+        Some(dependency::Change::Add {
+            project: self.blocker_project_id.unwrap_or(self.project_id),
+            blocker: self.blocker_id,
+        })
     }
     fn resume_held(&self) -> Option<Uuid> {
         self.resume_held.then_some(self.blocker_id)
     }
     fn operations(&self, c: &Current<'_>) -> ApiResult<Vec<Value>> {
+        if self
+            .blocker_project_id
+            .is_some_and(|p| p != self.project_id)
+        {
+            return Ok(vec![]);
+        }
         if self.blocker_id == c.subject {
             return Err(ApiError::invalid());
         }
@@ -294,6 +303,12 @@ impl GraphPayload for DependencyRemove {
     );
     fn valid(&self) -> bool {
         !self.edge_id.is_nil() && version(&self.edge_version).is_some()
+    }
+    fn dependency(&self) -> Option<dependency::Change> {
+        Some(dependency::Change::Remove {
+            id: self.edge_id,
+            version: self.edge_version.parse().ok()?,
+        })
     }
     fn operations(&self, _: &Current<'_>) -> ApiResult<Vec<Value>> {
         let v = version(&self.edge_version).ok_or_else(ApiError::invalid)?;

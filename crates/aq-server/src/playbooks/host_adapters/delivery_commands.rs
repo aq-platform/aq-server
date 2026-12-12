@@ -155,7 +155,16 @@ impl DeliveryOps for ServerDelivery {
             .scheduling_readiness(&revision)
             .await
             .map_err(|_| Error::Unknown)?;
-        if readiness.unsatisfied_count() > 0 {
+        if readiness.unsatisfied_count() > 0
+            || !crate::agent_access::dependencies::waiting(
+                &self.state,
+                origin.project_id,
+                &[origin.task_id],
+            )
+            .await
+            .map_err(|_| Error::Unknown)?
+            .is_empty()
+        {
             return Ok(delivery_runs::MergeReadiness::Held(
                 "task_dependencies_unmet",
             ));

@@ -6636,6 +6636,21 @@
             "not": {
               "const": "00000000-0000-0000-0000-000000000000"
             }
+          },
+          "blocker_project_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid",
+                "pattern": "^[0-9a-f-]{36}$",
+                "not": {
+                  "const": "00000000-0000-0000-0000-000000000000"
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
