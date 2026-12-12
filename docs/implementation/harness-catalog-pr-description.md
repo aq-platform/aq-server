@@ -17,6 +17,10 @@ the runtime registration, and are rechecked at the admission fence. Missing
 model fields do not establish support for models with catalog CLI floors.
 Codex gpt-6.3-astra's floor comes from the catalog.
 
+The server's official worker source candidate now pins merged worker revision
+`21109e21f176d9572238534a095aedee7a842375` (PR #251). Its public
+`aq-protocol` source and machine-v1 fixture match the vendored bytes.
+
 ## Rollout order, maintenance window and rollback
 
 The repaired aq-worker PR #251 image establishes the version-free ID baseline.
@@ -25,9 +29,9 @@ supersedes the earlier candidate. Its publish workflow enables
 `project_environments` only. Bundle routing needs `provider_records` on the
 server and on the worker so the worker sends schema-3 bundle reports. Before
 scheduling the cutover, verify a feature-enabled image from the repaired worker
-source and the matching server build. Keep the PR unqueued until the rollout
-order is confirmed. Deploy the server Definitions before the verified worker
-image reaches nodes, within the same paused window.
+source and the matching server build. The rollout owner confirmed the order.
+Deploy the server Definitions before the verified worker image reaches nodes,
+within the same paused window.
 
 1. Pause automatic dispatch and manual launches fleet-wide. Keep the old server
    and old workers together while every legacy attempt drains and publishes its

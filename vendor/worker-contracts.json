@@ -1,6 +1,6 @@
 {
   "source_repository": "aq-worker",
-  "source_revision": "0342db018a654e005098aaa7bbf5714f969b56f8",
+  "source_revision": "21109e21f176d9572238534a095aedee7a842375",
   "method": "Public package sources and inventories verified against the pinned merged worker source archive; Cargo manifests retain server dependency pins.",
   "packages": [
     {
@@ -83,11 +83,11 @@
         },
         {
           "path": "fixtures/machine-v1.json",
-          "sha256": "dea00bb35eda4039c92e11140c13b9e21e018185eb04d3222b914ca994d1cabf"
+          "sha256": "24a859c5e1bbf654845d715c284137e9827ef251fc06d96f2b6e615fe8d2e7ad"
         },
         {
           "path": "src/lib.rs",
-          "sha256": "e84471c71cdaecdb372ad057522fdb244b37d63ac172a411a73c4708bd06d24f"
+          "sha256": "56f8edf693d53845c9a688df2eac5680432ed30b22bb83d396b4979a78b33cd8"
         }
       ]
     }
