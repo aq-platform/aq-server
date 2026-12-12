@@ -406,12 +406,26 @@ async fn handoff_successor_is_offered_and_granted_from_the_handoff_commit() {
         .unwrap();
     assert_eq!(base["source"]["base"]["hex"], HANDOFF_CANDIDATE, "{base}");
 
-    // The successor is accepted and granted from that commit.
+    // The next offer reuses the exact handoff export if this offer never grants.
+    aq_server::profiled_execution::cancellation::cancel(
+        &c.env.env.state,
+        attempt,
+        Uuid::new_v4(),
+        "Close the ungranted handoff offer",
+    )
+    .await
+    .unwrap();
+    let (status, body) = native_offer::poll_offered(&c).await;
+    assert_eq!(status, 200, "{body}");
+    let successor = sole_offer(&body);
+    let retry = successor.offered.offer.binding.attempt_id;
+    assert_ne!(retry, attempt);
+    assert_eq!(export_of(&c, retry).await.0, new_op);
     let delivery = granted(&mut c, &successor).await;
-    assert_eq!(delivery.original.grant.binding.attempt_id, attempt);
+    assert_eq!(delivery.original.grant.binding.attempt_id, retry);
     let hot: Value =
         sqlx::query_scalar("SELECT state FROM profiled_authority_hot WHERE attempt_id=$1")
-            .bind(attempt)
+            .bind(retry)
             .fetch_one(pool)
             .await
             .unwrap();

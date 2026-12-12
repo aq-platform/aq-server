@@ -25,6 +25,7 @@ use uuid::Uuid;
 /// The commit the synthetic aq-git peer creates for every `candidate.create`.
 pub const HANDOFF_CANDIDATE: &str = "6666666666666666666666666666666666666666";
 pub const GIT_BUSY_AFTER_EXPORT: u8 = 19;
+pub const EXPIRE_EXPORT_INSPECTION: u8 = 20;
 pub struct Case {
     pub env: SelectionFixture,
     pub request: Poll,
@@ -529,16 +530,21 @@ async fn setup_with(
                 *count += u32::from(matches);
                 matches
             });
+        let export_inspection = r["operation"] == "retention.inspect"
+            && r["request_id"].as_str().is_some_and(|id| id.starts_with("profiled-retention-"));
         // Fail every linked-export inspection in mode 17, or just the first in mode 18.
-        let fail_inspection = r["operation"] == "retention.inspect"
-            && r["request_id"].as_str().is_some_and(|id| id.starts_with("profiled-retention-"))
+        let fail_inspection = export_inspection
             && (export_mode.load(Ordering::SeqCst) == 17
                 || export_mode.compare_exchange(18, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok());
+        if export_inspection
+            && export_mode.compare_exchange(EXPIRE_EXPORT_INSPECTION, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+        {
+            export_clock.fetch_add(30_000, Ordering::SeqCst);
+        }
         // The first observation verifies the export; the second fences the
         // assembled offer after its final selection and before publication.
         if export_mode.load(Ordering::SeqCst) == 13
-            && r["operation"] == "retention.inspect"
-            && r["request_id"].as_str().is_some_and(|id| id.starts_with("profiled-retention-"))
+            && export_inspection
             && retention_inspections.fetch_add(1, Ordering::SeqCst) == 1
         {
             inspection_entered.add_permits(1);

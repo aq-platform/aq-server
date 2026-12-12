@@ -478,7 +478,8 @@ async fn inspect_retained_inner(
     let end = stamp(state)?;
     let expires = start.checked_add(30_000).ok_or_else(refused)?;
     if end < start || end >= expires {
-        return Err(refused());
+        // The observation expired. Retry the read using the same verified export.
+        return Err(pending());
     }
     let observation = RetentionObservation {
         request_digest: token.request_digest().clone(),

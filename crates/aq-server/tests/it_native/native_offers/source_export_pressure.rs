@@ -233,6 +233,7 @@ async fn a_verified_export_survives_assembly_refusals_and_an_ungranted_offer() {
     // The first failure happens after the export was verified. The next poll
     // must read that verified row to reach the final inspection in mode 17.
     let mut operation = None;
+    let clock = &c.env.env.time;
     for (mode, code, stage) in [
         (
             native_offer::GIT_BUSY_AFTER_EXPORT,
@@ -244,12 +245,22 @@ async fn a_verified_export_survives_assembly_refusals_and_an_ungranted_offer() {
             "source_export_unavailable",
             "retained source inspection",
         ),
+        (
+            native_offer::EXPIRE_EXPORT_INSPECTION,
+            "source_export_unavailable",
+            "retained source inspection",
+        ),
     ] {
+        let started = clock.load(Ordering::SeqCst);
         c.mode.store(mode, Ordering::SeqCst);
         let (status, body) = poll(&c).await;
         assert_eq!(status, 200, "{body}");
         assert!(offers(&body).is_empty(), "{body}");
         native_offer::assembled(&c).await;
+        if mode == native_offer::EXPIRE_EXPORT_INSPECTION {
+            // Restore the inventory's fixture clock for the next offer.
+            assert_eq!(clock.swap(started, Ordering::SeqCst), started + 30_000);
+        }
 
         let readiness = super::holds::work(&c, task).await;
         let refusal = readiness["reasons"]

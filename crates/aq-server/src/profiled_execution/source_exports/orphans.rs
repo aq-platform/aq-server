@@ -71,20 +71,22 @@ pub async fn own_offer(
     next_offer_operation(owner, operation).await
 }
 
-/// Adopt a spare verified export. The operation lock fences other offers and
-/// orphan cleanup through publication.
+/// Adopt a spare verified export. Fixed successor sources also require the
+/// original handle that proves the handoff or re-pin. The operation lock fences
+/// other offers and orphan cleanup through publication.
 pub(crate) async fn own_scheduled_offer(
     state: &AppState,
     operation: Uuid,
     source: &aq_admission::SourceAdmission,
-    fresh_task: Option<Uuid>,
+    task: Uuid,
+    required_handle: Option<Uuid>,
 ) -> Result<(Transaction<'static, Postgres>, Uuid), AppError> {
     let mut owner = state.store.pool.begin().await.map_err(crate::error::db)?;
     bound_idle(&mut owner).await?;
-    if let Some(task) = fresh_task
-        && let Some(reusable) = reusable_offer(&mut owner, source, task, None).await?
+    if let Some(reusable) = reusable_offer(&mut owner, source, task, required_handle, None).await?
         && try_lock_operation(&mut owner, reusable).await?
-        && reusable_offer(&mut owner, source, task, Some(reusable)).await? == Some(reusable)
+        && reusable_offer(&mut owner, source, task, required_handle, Some(reusable)).await?
+            == Some(reusable)
     {
         return Ok((owner, reusable));
     }
@@ -95,6 +97,7 @@ async fn reusable_offer(
     conn: &mut sqlx::PgConnection,
     source: &aq_admission::SourceAdmission,
     task: Uuid,
+    required_handle: Option<Uuid>,
     operation: Option<Uuid>,
 ) -> Result<Option<Uuid>, AppError> {
     sqlx::query_scalar(include_str!("reusable_offer.sql"))
@@ -105,6 +108,7 @@ async fn reusable_offer(
         .bind(&source.resolved_object.hex)
         .bind(task)
         .bind(operation)
+        .bind(required_handle.map(|handle| handle.to_string()))
         .fetch_optional(conn)
         .await
         .map_err(crate::error::db)

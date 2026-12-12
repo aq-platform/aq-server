@@ -1547,7 +1547,8 @@ async fn offers(
                         state,
                         operation,
                         &observed.admission,
-                        replacement.is_none().then_some(task.task_id),
+                        task.task_id,
+                        (handoff.is_some() || repin.is_some()).then_some(observed.retention_handle),
                     )
                     .await?;
                     export_owner = Some((owner, operation, permit));
