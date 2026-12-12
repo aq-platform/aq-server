@@ -141,7 +141,7 @@ pub(in crate::profiled_execution) async fn reserve_with_observation(
         .profiled_execution
         .as_deref()
         .ok_or_else(unavailable)?;
-    let admission = Admission::load(&mut tx, config, &encoded.request).await?;
+    let admission = Admission::load(&mut tx, state, config, &encoded.request).await?;
     let charged = FreshReservation { admission, staging }
         .charge(&mut tx, state, &encoded)
         .await?;

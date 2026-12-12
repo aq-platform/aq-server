@@ -84,6 +84,22 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "/api/observations/sessions/{attempt}/usage",
         &[("attempt", "attempt_id")],
     ))),
+    CommandSpec {
+        supervisor: Some(Route::get(
+            "/v1/supervisor/conversations/{conversation}/telemetry",
+            &[("conversation", "conversation_id")],
+        )),
+        ..read(
+            "session.supervisor.telemetry",
+            "dashboard.read",
+            TargetRule::Own,
+            "Read a supervisor conversation's recorded wake, turn, usage and lifecycle telemetry",
+        )
+        .with_owner(Some(Route::get(
+            "/api/human/conversations/{conversation}/telemetry",
+            &[("conversation", "conversation_id")],
+        )))
+    },
     read(
         "terminal.show",
         "dashboard.read",

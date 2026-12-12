@@ -45,6 +45,8 @@ pub mod no_grant;
 pub mod placement;
 pub mod policies;
 pub(crate) mod policy_retry;
+#[cfg(feature = "research_loops")]
+pub(crate) mod project_execution;
 pub mod replacement;
 
 pub mod phase_terminal;

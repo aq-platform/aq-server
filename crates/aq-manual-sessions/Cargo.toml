@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 [features]
+research_loops = []
 [dependencies]
 aq-settings = { path = "../aq-settings" }
 async-trait.workspace = true
