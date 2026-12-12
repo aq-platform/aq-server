@@ -159,7 +159,6 @@ struct SourceRead<'a> {
     state: &'a AppState,
     auth: &'a AuthenticatedNode,
     binding: &'a LaunchBinding,
-    config: &'a super::config::ProfiledConfig,
 }
 impl<'a> SourceRead<'a> {
     async fn qualified(
@@ -196,7 +195,6 @@ impl<'a> SourceRead<'a> {
             state,
             auth,
             binding,
-            config,
         })
     }
     async fn check_project(
@@ -228,11 +226,9 @@ impl<'a> SourceRead<'a> {
             return Err(refused());
         }
         let enabled_revision = project.get::<i64, _>("revision") as u64 == revision
-            && self
-                .config
-                .projects
-                .iter()
-                .find(|project| project.project_id == view.project_id)
+            && super::config::effective::project(self.state, &mut **tx, view.project_id)
+                .await
+                .map_err(db)?
                 .is_some_and(|project| project.enabled);
         if enabled_revision {
             Ok(())
