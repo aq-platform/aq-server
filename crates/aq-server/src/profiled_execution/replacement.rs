@@ -9,6 +9,9 @@ use aq_profiled_state::replacement_sql as sql;
 pub use sql::{OWNER_QUESTION_PENDING, load_complete as load, predecessor_project_revision};
 use uuid::Uuid;
 
+mod admission;
+pub(super) use admission::{RETRY_REQUIRED, result_retry_hold};
+
 fn internal<E>(_: E) -> AppError {
     AppError::Internal
 }
@@ -408,6 +411,20 @@ pub(crate) async fn release_with_policy_input(
     }
     if locked.predecessor != replacement.predecessor {
         return Err(AppError::Conflict("replacement predecessor changed".into()));
+    }
+    if fresh.is_none() && owner_operation.is_none() {
+        if let Some(code) = aq_machine_control::holds::owner_gate(&mut tx, task)
+            .await
+            .map_err(internal)?
+        {
+            return Err(AppError::Conflict(code.into()));
+        }
+        if let Some(code) = result_retry_hold(&mut tx, task, Some(locked.predecessor)).await? {
+            return Err(AppError::Conflict(code.into()));
+        }
+        if !locked.needs_release {
+            return Ok(());
+        }
     }
     if locked.needs_release
         && crate::hibernation::claim_hold(&mut tx, locked.predecessor, now)
