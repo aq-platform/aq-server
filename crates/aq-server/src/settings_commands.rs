@@ -180,7 +180,7 @@ fn backends<'a>(state: &'a AppState, available: &[Provider]) -> Backends<'a> {
             )),
             Box::new(aq_login_store::settings_backend::Credentials::new(
                 pool,
-                state.config.intelligence.as_deref(),
+                state.intelligence(),
             )),
         ],
     )
@@ -217,6 +217,10 @@ async fn run(
         ))
         .with(aq_machine_control::settings_backend::OwnerSwitch::new(pool))
         .global_conversation(global.as_ref().ok().copied().flatten());
+    #[cfg(feature = "scoped_playbooks")]
+    let service = service.with(aq_playbook_authoring::scoped_settings::Settings(pool));
+    #[cfg(feature = "provider_records")]
+    let service = service.with(aq_provider_records::settings::Settings(pool));
     let response = match (request, global, available) {
         (Ok(request), Ok(_), Ok(_)) => {
             request
@@ -264,6 +268,14 @@ async fn run(
     grant_check::audit(state, &entry).await;
     match response {
         Ok(value) => {
+            #[cfg(feature = "provider_records")]
+            if command == transport::SET
+                && value["unit"] == aq_provider_records::settings::RATES
+                && let Ok(mut conn) = pool.acquire().await
+                && let Err(error) = crate::provider_records::refresh(state, &mut conn).await
+            {
+                tracing::warn!(?error, "rate cards will refresh at the next registry fence");
+            }
             if command == transport::SET
                 && value["replayed"] == false
                 && value["unit"]

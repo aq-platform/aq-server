@@ -127,6 +127,7 @@ dependencies = [
 name = "aq-admission"
 version = "0.1.13"
 dependencies = [
+ "aq-admission 0.3.4",
  "aq-harness-catalog",
  "aq-lifecycle-protocol",
  "aq-session-protocol",
@@ -141,6 +142,20 @@ dependencies = [
 name = "aq-admission"
 version = "0.3.3"
 dependencies = [
+ "aq-lifecycle-protocol",
+ "aq-session-protocol",
+ "schemars",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
+name = "aq-admission"
+version = "0.3.4"
+dependencies = [
+ "aq-harness-catalog",
  "aq-lifecycle-protocol",
  "aq-session-protocol",
  "schemars",
@@ -167,7 +182,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "bytes",
  "chrono",
+ "http-body-util",
  "libc",
  "reqwest",
  "serde",
@@ -432,11 +449,14 @@ dependencies = [
  "aq-accounting",
  "aq-harness-catalog",
  "aq-selection",
+ "flate2",
  "hex",
  "nix",
+ "regex",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tar",
  "thiserror",
  "toml",
  "tracing",
@@ -669,7 +689,9 @@ dependencies = [
 name = "aq-playbook-authoring"
 version = "0.1.0"
 dependencies = [
+ "aq-delivery",
  "aq-internal-work",
+ "aq-playbook-host",
  "aq-playbooks-compiler",
  "aq-playbooks-model",
  "aq-playbooks-runner",
@@ -872,6 +894,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "aq-provider-records"
+version = "0.1.0"
+dependencies = [
+ "aq-accounting",
+ "aq-admission 0.1.13",
+ "aq-harness-catalog",
+ "aq-intelligence-config",
+ "aq-selection",
+ "aq-settings",
+ "async-trait",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "sqlx-postgres",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
 name = "aq-release"
 version = "0.1.0"
 dependencies = [
@@ -1022,6 +1063,7 @@ dependencies = [
  "aq-delivery",
  "aq-environment-templates",
  "aq-environments",
+ "aq-harness-catalog",
  "aq-history-caps",
  "aq-host-control",
  "aq-human-cursor",
@@ -1047,6 +1089,7 @@ dependencies = [
  "aq-project-policy",
  "aq-protocol",
  "aq-provider-quota",
+ "aq-provider-records",
  "aq-release",
  "aq-request-site",
  "aq-research",
@@ -2344,6 +2387,7 @@ dependencies = [
  "http",
  "http-body",
  "pin-project-lite",
+ "tokio",
 ]
 
 [[package]]

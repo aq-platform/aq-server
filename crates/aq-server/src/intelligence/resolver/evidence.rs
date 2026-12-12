@@ -9,9 +9,14 @@ pub(super) struct NodeEvidence {
 }
 impl NodeEvidence {
     pub(super) async fn load(state: &AppState, node_id: Uuid) -> Result<Self> {
+        #[cfg(feature = "provider_records")]
+        {
+            let mut conn = state.store.pool.acquire().await.map_err(db)?;
+            crate::provider_records::refresh(state, &mut conn).await?;
+        }
         let loaded = loaded(state)?;
         let node = node_snapshot(state, node_id).await?;
-        let (credentials, time) = eligible_credentials(state, loaded, node_id).await?;
+        let (credentials, time) = eligible_credentials(state, &loaded, node_id).await?;
         let observations: Vec<Value> = sqlx::query_scalar(
         "SELECT observation FROM intelligence_observations ORDER BY scope_source_digest LIMIT 1024",
     )
@@ -77,6 +82,8 @@ async fn eligible_credentials(
     aq_swarm_settings::providers::mask(&mut membership, &mut credentials, None)
         .await
         .map_err(db)?;
+    #[cfg(feature = "provider_records")]
+    crate::provider_records::mask(&mut membership, &mut credentials, false).await?;
     let time = now(state)?;
     // A stored Codex login past the owner's age limit is a missing credential here.
     aq_login_store::mask_stale(

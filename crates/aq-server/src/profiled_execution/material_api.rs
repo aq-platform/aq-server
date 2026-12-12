@@ -175,7 +175,7 @@ pub async fn fetch(
         return Err(refused());
     }
     if selected.choice.harness == "opencode" {
-        let registry = state.config.intelligence.as_ref().ok_or_else(refused)?;
+        let registry = state.intelligence().ok_or_else(refused)?;
         let credential = registry
             .credentials
             .iter()
@@ -229,7 +229,7 @@ async fn read_candidate_material(
     auth: &AuthenticatedNode,
     request: &MaterialFetch,
 ) -> Result<(MaterialLease, material::ProtectedMaterial, Option<i64>), AppError> {
-    let registry = state.config.intelligence.clone().ok_or_else(|| refused())?;
+    let registry = state.intelligence().ok_or_else(|| refused())?;
     // This first read is only a bounded candidate for private file I/O. It grants
     // no delivery permission. All mutable owners are rechecked afterward.
     let candidate: Value = sqlx::query_scalar(

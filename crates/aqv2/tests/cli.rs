@@ -178,3 +178,58 @@ async fn settings_cli_passes_markdown_revision_and_reason_and_keeps_refusal_deta
         })
     );
 }
+
+#[tokio::test]
+async fn provider_login_import_uploads_local_file_and_returns_only_metadata() {
+    let login = json!({"auth_method": "consumer", "id_token_email": "owner@example.com",
+        "token": {"access_token": "access", "refresh_token": "refresh", "token_type": "Bearer",
+            "expiry": "2026-12-12T12:00:00Z", "expires_in": 3600}})
+    .to_string();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("login");
+    std::fs::write(&file, &login).unwrap();
+    let mut srv = server(vec![(
+        StatusCode::OK,
+        json!({"provider": "google", "version": 2}),
+    )])
+    .await;
+    let op = uuid::Uuid::new_v4().to_string();
+    let value = aqv2::execute(
+        srv.client.clone(),
+        &[
+            "provider",
+            "login",
+            "import",
+            "google",
+            "--file",
+            file.to_str().unwrap(),
+            "--operation-id",
+            &op,
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(value, json!({"provider": "google", "version": 2}));
+    let sent = srv.next().await;
+    assert_eq!(sent.path, "/api/v1/commands/provider.login.import");
+    assert_eq!(sent.body["params"]["login"], login);
+    assert_eq!(sent.body["params"]["operation_id"], op);
+    assert_eq!(sent.body["operation_id"], op);
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    assert!(
+        aqv2::execute(
+            srv.client.clone(),
+            &[
+                "provider",
+                "login",
+                "import",
+                "google",
+                "--file",
+                link.to_str().unwrap()
+            ]
+        )
+        .await
+        .is_err()
+    );
+}

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Parser/catalog drift check against the pinned worker release and the
-production example catalog: the real Codex mismatch, the matching Claude pin,
+production example catalog: the real Codex and Claude mismatches,
 the happy path after a qualified change, and incompatible inputs."""
 import contextlib
 import hashlib
@@ -17,10 +17,12 @@ SPEC = importlib.util.spec_from_file_location("observation_parsers", Path(__file
 CHECK = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(CHECK)
 
-# Observed on 2026-12-06: the live catalog authorizes the first, the worker computes the second.
+# The example catalog retains legacy pins; the selected bundle worker computes new digests.
 LEGACY_CODEX = "feadbbde6a051b5f839c6592b92f3fdf04b42a609a2beb14aef2e832f5373b22"
-RELEASE_CODEX = "cc88934723d19e09123b50bb5325f2b2cdb5bfbdd2cb8c306273e0292d066de3"
-CLAUDE = "9288a6738990e4f9c64681c523adb32dc0fb8178509be0506cfb78ce9a201c11"
+RELEASE_CODEX = "a6855e88540d36fff894720f6ee66abd805689fdd7b4823f5ae4d272e343e901"
+LEGACY_CLAUDE = "9288a6738990e4f9c64681c523adb32dc0fb8178509be0506cfb78ce9a201c11"
+CLAUDE = "6f8896b857a6b84b1149a36db5223a3f16766f762408dc0c2bb5491ba752fb04"
+WORKER_REVISION = "0342db018a654e005098aaa7bbf5714f969b56f8"
 CODEX_ID, VERSION = "codex-rollout-67f0994", "0.0.1-engine"
 SELECTED_CLI = "0.166.0"
 UNRELATED = hashlib.sha256(b"an unrelated parser build").hexdigest()
@@ -55,7 +57,8 @@ class ParserDriftTests(unittest.TestCase):
         return path
 
     def codex_catalog(self, *digests):
-        catalog = example_catalog()
+        # Qualified Claude fixture keeps the Codex cases focused on Codex.
+        catalog = example_catalog().replace(LEGACY_CLAUDE, CLAUDE)
         legacy = parser_line(LEGACY_CODEX)
         self.assertIn(legacy, catalog)
         return catalog.replace(legacy, parser_line(*digests))
@@ -69,17 +72,18 @@ class ParserDriftTests(unittest.TestCase):
 
     # ------------------------------------------------------------ check
 
-    def test_real_release_against_the_live_catalog_detects_codex_drift_and_the_claude_pin(self):
+    def test_real_release_against_the_live_catalog_detects_codex_and_claude_drift(self):
         code, report, err = self.run_check("--config", str(self.config()), "check")
         self.assertEqual(code, 1, err)
-        self.assertEqual(report["worker_release"]["source_revision"], "e192de5cb5cfb46a35ae2fdf7c6b0f16bb4f945c")
+        self.assertEqual(report["worker_release"]["source_revision"], WORKER_REVISION)
         claude, codex = report["harnesses"]["claude"], report["harnesses"]["codex"]
-        self.assertEqual(claude["status"], "authorized")
+        self.assertEqual(claude["status"], "parser_drift")
+        self.assertEqual([p["digest"] for p in claude["catalog_parsers"]], [LEGACY_CLAUDE])
         self.assertEqual(claude["worker_parser"]["digest"], CLAUDE)
         self.assertEqual(codex["status"], "parser_drift")
         self.assertEqual(codex["worker_parser"], {"id": CODEX_ID, "version": VERSION, "digest": RELEASE_CODEX})
         self.assertEqual([p["digest"] for p in codex["catalog_parsers"]], [LEGACY_CODEX])
-        self.assertIn("cc88934723d19e09 vs feadbbde6a051b5f", codex["drift"])
+        self.assertIn("a6855e88540d36ff vs feadbbde6a051b5f", codex["drift"])
         self.assertIn("reason parser", codex["consequence"])
         # The release's own capability artifact says it is not CLI-qualified.
         self.assertIn("synthetic", report["fixture_provenance"])
@@ -182,7 +186,7 @@ class ParserDriftTests(unittest.TestCase):
             "schema_version": 1,
             "harness": "codex",
             "parser": {"id": CODEX_ID, "version": VERSION, "digest": digest},
-            "worker_source_revision": "e192de5cb5cfb46a35ae2fdf7c6b0f16bb4f945c",
+            "worker_source_revision": WORKER_REVISION,
             "cli": {"name": "codex", "version": SELECTED_CLI},
             "transcript": {"path": path.name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()},
             "model_attribution": {"models": list(models), "verified": True},
@@ -205,9 +209,9 @@ class ParserDriftTests(unittest.TestCase):
         self.assertEqual(change["after"], parser_line(LEGACY_CODEX, RELEASE_CODEX))
         self.assertEqual(change["rollback"], change["before"])
         self.assertEqual(change["selected_cli_version"], SELECTED_CLI)
-        # The printed change is what makes `check` pass.
+        # The printed change makes the Codex check pass; Claude has its own drift.
         config = self.config(example_catalog().replace(change["before"], change["after"]))
-        self.assertEqual(self.run_check("--config", str(config), "check")[0], 0)
+        self.assertEqual(self.run_check("--config", str(config), "check", "--harness", "codex")[0], 0)
 
     def test_authorize_prints_a_complete_source_when_the_exact_pair_is_missing(self):
         qualifications = [self.record()]

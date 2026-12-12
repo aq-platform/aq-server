@@ -11,23 +11,8 @@ on:
   push:
     branches: [main]
   pull_request:
-    paths:
-      - scripts/deploy.py
-      - scripts/test-deploy.py
-      - scripts/demo.sh
-      - scripts/repin-project.py
-      - scripts/repin-template.py
-      - scripts/test-deployment-names.py
-      - scripts/check-deployment-names.py
-      - docs/operations/deployment-name-inventory.json
-      - scripts/release-images.py
-      - scripts/test-release-images.py
-      - scripts/release-pair.py
-      - scripts/test-release-pair.py
-      - Dockerfile.supervisor-fleet
-      - Dockerfile
-      - Dockerfile.supervisor-host
-      - .github/workflows/server-image.yml
+  # Check the queue's combined tree even when the PR alone had no drift.
+  merge_group:
 
 permissions:
   contents: read
@@ -42,7 +27,7 @@ env:
   SUPERVISOR_REPO: ghcr.io/aq-platform/aq-supervisor-host
   # The compile-time epic flags aq runs with. Drop one here when its epic
   # is confirmed and the flag is removed (docs/operations/epic-feature-retirement.md).
-  CARGO_FEATURES: project_environments,supervisor_full_access
+  CARGO_FEATURES: project_environments,supervisor_full_access,provider_records
   # The profile aq's images have always used (AGENTS.md "Docker images");
   # release.yml builds `release`.
   CARGO_PROFILE: ci-image
@@ -246,12 +231,21 @@ jobs:
         env:
           SERVER_DIGEST: ${{ needs.image.outputs.digest }}
           SUPERVISOR_DIGEST: ${{ needs.supervisor.outputs.digest }}
-        run: python3 -I scripts/release-pair.py record "$SERVER_DIGEST" "$SUPERVISOR_DIGEST" > "$RUNNER_TEMP/release.json"
+        run: |
+          python3 -I scripts/release-pair.py record "$SERVER_DIGEST" "$SUPERVISOR_DIGEST" > "$RUNNER_TEMP/release.json"
+          cp "$RUNNER_TEMP/release.json" "$RUNNER_TEMP/ms1-release.json"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ github.sha }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/release.json
+          if-no-files-found: error
+
+      # The installed host still looks up the legacy artifact and ZIP member.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ms1-release-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ms1-release.json
           if-no-files-found: error
 
       - name: Expose the uploaded image digests as text

@@ -82,7 +82,7 @@ pub(super) async fn record_with_stage(
     let admitted =
         registration::admitted_runtime_locked(&mut tx, auth.id(), request.identity.boot_id).await?;
     let delivery = material_delivery(state, &admitted.request)?;
-    let registry = state.config.intelligence.clone().ok_or_else(changed)?;
+    let registry = state.intelligence().ok_or_else(changed)?;
     *stage = "verify_harness_qualifications";
     let harnesses = qualified_harnesses(&registry, request)?;
     *stage = "verify_credential_profiles";
@@ -187,6 +187,10 @@ fn qualified_harnesses(
     registry: &LoadedRegistry,
     request: &InventoryV2,
 ) -> Result<Vec<InstalledHarness>, AppError> {
+    aq_selection::harness_catalog::resolve_template_qualifications(
+        &request.template_harness_qualifications,
+    )
+    .map_err(|_| changed())?;
     request
         .qualifications
         .iter()
@@ -197,6 +201,17 @@ fn qualified_harnesses(
                 .iter()
                 .find(|h| h.qualification == *reference)
                 .cloned()
+                .map(|mut harness| {
+                    // Never accept these node facts from the static owner entry.
+                    harness.template_harness_qualifications.clear();
+                    harness.ollama_models.clear();
+                    if harness.harness == "opencode" {
+                        harness.template_harness_qualifications =
+                            request.template_harness_qualifications.clone();
+                        harness.ollama_models = request.ollama_models.clone();
+                    }
+                    harness
+                })
                 .ok_or_else(changed)
         })
         .collect()

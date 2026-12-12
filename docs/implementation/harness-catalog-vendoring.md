@@ -7,9 +7,9 @@ The server reads harness facts from one vendored copy of aq-worker's
 - Crate: `vendor/aq-harness-catalog-0.1.0`. It is pinned `=0.1.0` as the
   workspace dependency `aq-harness-catalog` and listed in the workspace
   `exclude` list.
-- Source: aq-worker `316052696b742dee5aba11d02fee4e0be92870ed` (PR #242),
-  path `crates/aq-harness-catalog`. That commit contains `c2e9a570` (PR #241,
-  where the crate was introduced). The files are copied byte for byte, and
+- Source: aq-worker `d647662e87c47972e73112f8e310cc3de7c91d12` (PR #248),
+  release `protocol/releases/aq-harness-catalog-0.1.0.tar.gz`.
+  The extracted files are copied byte for byte, and
   every file's size and SHA-256 are recorded in
   `vendor/aq-harness-catalog-0.1.0-source.json`.
 
@@ -17,7 +17,7 @@ The server reads harness facts from one vendored copy of aq-worker's
 
 | Location | What comes from the catalog |
 | --- | --- |
-| `aq-admission::DOCKER_LOCAL_PROFILES` | The whole table, one row per catalog harness in catalog order (Claude, Codex, OpenCode, Antigravity): CLI version, adapter id, result profile, recipe id and recipe digest. `crates/aq-admission/build.rs` generates it. |
+| `aq-admission::DOCKER_LOCAL_PROFILES` | `crates/aq-admission/build.rs` generates one row per catalog harness in catalog order (Claude, Codex, OpenCode, Antigravity), followed by the previous Codex row during rollout. Each row pins the CLI version, adapter ID, result profile, image recipe and bundle recipe. |
 | `aq-selection::harness_catalog` | `<HARNESS>_VERSION` and `<HARNESS>_ADAPTER` for each harness, Antigravity's bundle pin (`ANTIGRAVITY_ARCHIVE_*`, `ANTIGRAVITY_BINARY_SHA256`) and `ANTIGRAVITY_MODELS` (`crates/aq-selection/build.rs`). The required capabilities and the OpenCode and Antigravity route resolution are read at run time. `placement::NODE_SANDBOX_*_ADAPTER` and `is_node_sandbox_adapter` use the catalog's adapters. |
 | `aq-profiles::roles` | `harness_supports` reads the catalog's reasoning levels. `provider_fits_harness` reads the route providers: a harness whose routes all name one provider runs only that provider, and other harnesses take any provider. `HARNESSES` is the catalog's names plus `gemini`. Gemini has no executor, so it has no catalog entry, and a unit test keeps the list equal to the catalog. |
 | `aq-intelligence-config::worker_observed_provider` | The single provider of the harness's catalog observation sources. It replaces the former `WORKER_OBSERVED_PROVIDERS` table. |
@@ -51,7 +51,7 @@ the unobserved-harness startup warning for Antigravity names the exact
 ## Checks
 
 - `aq-admission` `docker_local::tests::docker_local_profiles_pin_the_catalog_recipes`
-  fails when the compiled recipe pins (and version, adapter, profile) differ
+  fails when the current compiled recipe pins (and version, adapter, profile) differ
   from the vendored catalog.
 - `aq-admission` `docker_local::tests::vendored_catalog_matches_its_source_pin`
   fails when a vendored file, including a recipe digest in
@@ -86,3 +86,21 @@ server follows it:
 5. A new harness gets a docker-local row by itself. Check that the server has
    an executor path for it (selection validation, routes, material) before you
    enable it in a profile.
+
+## Codex 0.177.3 rollout
+
+The current image recipe is `78a73f84885dc2831af173eca344c269e8191025055b89c00c3d352d4d19564c`.
+The previous Codex 0.166.0 image recipe,
+`453e000ecaa7f18d8c575fe37e03e2bcb875e45e94abcd4b55f789478111bbd9`,
+remains explicitly admitted alongside it. With `provider_records`, startup also
+accepts the previous and current bundle recipes. Profile and adapter IDs stay
+unchanged.
+Both current preparation families admit the two CLI versions; the historical
+one-hour dialect retains its original version rules and receipt digests.
+The existing manifest refusal reason is unchanged for unlisted versions.
+
+See [the rollout pin record](codex-cli-0.177.3-rollout.md) for release hashes,
+Definition exports and revision handling. Published admission 0.3.4 is qualified alongside the retained sandbox contract and
+resolves its version-only catalog dependency through the root Cargo patch. Admission 0.3.3,
+its archive and its source inventory are retained unchanged; the consumer
+conformance tests continue to validate its fixtures with the updated consumer.

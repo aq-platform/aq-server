@@ -106,21 +106,23 @@ fn recipe_matches(opt: &OptIn, adapter: &ArtifactRef) -> Result<bool, AppError> 
                     INTERACTIVE_RECIPE_DIGEST,
                 )?
         }
-        profile => {
-            version_one
-                && DOCKER_LOCAL_PROFILES
-                    .iter()
-                    .filter(|p| p.profile == profile && p.adapter == adapter.id.as_str())
-                    .any(|p| pins_recipe(p, recipe))
-        }
+        profile => DOCKER_LOCAL_PROFILES
+            .iter()
+            .filter(|p| p.profile == profile && p.adapter == adapter.id.as_str())
+            .any(|p| pins_recipe(p, recipe)),
     })
 }
 /// The docker-local profile pins `recipe`'s id and, where it has one, digest.
 fn pins_recipe(sandbox: &DockerLocalProfile, recipe: &ArtifactRef) -> bool {
-    sandbox.recipe_id == recipe.id.as_str()
-        && sandbox
-            .recipe_digest
-            .is_none_or(|d| d == recipe.digest.as_str())
+    let (id, version, digest) = (
+        recipe.id.as_str(),
+        recipe.version.as_str(),
+        recipe.digest.as_str(),
+    );
+    if cfg!(feature = "provider_records") && sandbox.bundle_recipe == (id, version, digest) {
+        return true;
+    }
+    version == "1" && sandbox.recipe_id == id && sandbox.recipe_digest.is_none_or(|d| d == digest)
 }
 /// The exact public startup instruction, by pinned reference and length.
 fn startup_instruction(definitions: &[Definition]) -> Result<(ArtifactRef, String), AppError> {
@@ -174,14 +176,14 @@ pub(super) fn for_adapter(
         .profiled_execution
         .as_ref()
         .ok_or_else(|| refused("profiled configuration missing"))?;
+    let definitions =
+        crate::profiled_execution::definitions::with_generated(state, &config.definition_bodies);
     // A derived adapter (spec 0017) reports as the boot adapter it derives from.
     #[cfg(feature = "project_environments")]
-    let adapter = &(aq_environments::boot_adapter(
-        adapter,
-        config.definition_bodies.iter().map(Definition::artifact),
-    ))
-    .unwrap_or_else(|| adapter.clone());
-    from_definitions(adapter, &config.definition_bodies)
+    let adapter =
+        &(aq_environments::boot_adapter(adapter, definitions.iter().map(Definition::artifact)))
+            .unwrap_or_else(|| adapter.clone());
+    from_definitions(adapter, &definitions)
 }
 impl ReportingInstruction {
     pub fn validate_rendered(&self, count: usize, bytes: &[u8]) -> Result<(), AppError> {
@@ -281,6 +283,19 @@ mod tests {
             let reporting = from_definitions(&adapter, &defs).unwrap().unwrap();
             assert!(!reporting.interactive && reporting.long_phase);
             assert!(interactive_runtime(&reference("runtime-code"), &defs).unwrap());
+            let (id, version, digest) = sandbox.bundle_recipe;
+            let bundle = ArtifactRef {
+                version: Text::new(version).unwrap(),
+                ..public_reference(id, digest).unwrap()
+            };
+            let (adapter, defs) = select(sandbox.adapter, bundle);
+            assert_eq!(
+                from_definitions(&adapter, &defs).is_ok(),
+                cfg!(feature = "provider_records"),
+                "{} {}",
+                sandbox.harness,
+                sandbox.cli_version
+            );
             for (adapter, recipe) in [
                 // Another recipe body under the same profile is refused.
                 (sandbox.adapter, reference(sandbox.recipe_id)),
