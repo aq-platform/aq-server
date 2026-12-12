@@ -181,6 +181,23 @@ async fn attempt_scoped_listing_matches_cross_project_requests_and_owner_review(
             "no binding or private configuration"
         );
     }
+    let operation_id = Uuid::new_v4();
+    let (status, missing) = structured(
+        &e,
+        "/api/v1/commands/task.workspace.request",
+        &json!({"operation_id":operation_id,"params":{"target_project_id":Uuid::new_v4(),"access":"read"}}),
+    ).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");
+    assert_eq!(missing["error"], "not_found");
+    assert!(
+        missing["message"]
+            .as_str()
+            .unwrap()
+            .contains("target binding not found")
+    );
+    let (status, receipt) = invoke("operation.show", json!({"operation_id":operation_id})).await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert_eq!(receipt["refusal"], missing);
     for (project, allowed, operation) in expected {
         for access in ["read", "write"] {
             let listed = items.iter().any(|item| {
