@@ -35,6 +35,18 @@ pub(super) async fn inbox_thread(f: &Fixture, conversation: Uuid) -> Uuid {
 
 /// Mail in a supervisor's inbox, as the server stores it, created at `at`.
 pub(super) async fn inbox_mail(f: &Fixture, conversation: Uuid, body: &str, at: i64) -> Uuid {
+    let sender = json!({"kind":"system","component":"internal_work"});
+    inbox_mail_from(f, conversation, sender, body, at).await
+}
+
+/// [`inbox_mail`] from a given stored sender.
+pub(super) async fn inbox_mail_from(
+    f: &Fixture,
+    conversation: Uuid,
+    sender: Value,
+    body: &str,
+    at: i64,
+) -> Uuid {
     let inbox = inbox_thread(f, conversation).await;
     let key: String = sqlx::query_scalar("SELECT encode(sha256(convert_to('{\"inbox_id\":\"'||$1::text||'\",\"kind\":\"supervisor_inbox\"}','UTF8')),'hex')")
         .bind(inbox)
@@ -59,7 +71,7 @@ pub(super) async fn inbox_mail(f: &Fixture, conversation: Uuid, body: &str, at: 
         .bind(&key)
         .bind(cursor)
         .bind(inbox)
-        .bind(json!({"kind":"system","component":"internal_work"}))
+        .bind(sender)
         .bind(json!({"kind":"supervisor_inbox","inbox_id":inbox}))
         .bind("a".repeat(64))
         .bind(body)
