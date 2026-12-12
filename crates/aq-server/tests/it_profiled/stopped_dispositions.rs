@@ -588,7 +588,6 @@ async fn an_owner_disposition_clears_the_tasks_hold_in_both_reads() {
     assert_eq!(by.as_deref(), Some("claim_released"));
 }
 
-<<<<<<< HEAD
 // These are synthetic expiry-policy fixtures, not settlement/Graph proofs.
 async fn expiry_ready(f: &Fixture, attempt: Uuid) {
     sqlx::query("UPDATE profiled_authority_hot SET state=jsonb_set(jsonb_set(state,'{retention}',$2),'{effects}',$3) WHERE attempt_id=$1")
@@ -748,7 +747,8 @@ async fn hold_expiry_preserves_a_pending_owner_decision_without_a_result() {
         .bind(Uuid::new_v4()).execute(&pool).await.unwrap();
     assert_eq!(expiry_facts(&f, attempt).await["owner_decision"], true);
     assert_expiry_preserves(&f, attempt).await;
-=======
+}
+
 /// Task 0890c907: hold expiry after a restart abandoned held tasks' stopped attempts, so
 /// their next attempt began a new lineage whose budgets started again. An owner-gated task
 /// hold keeps the attempt's claim through every expiry pass until an explicit command ends it.
@@ -799,13 +799,12 @@ async fn hold_expiry_never_releases_a_task_under_an_owner_gated_hold() {
         );
     }
     // Once the hold is ended explicitly (here as an owner override ends it), expiry applies.
-    sqlx::query(
-        "UPDATE task_holds SET cleared_at=now(),cleared_by='owner_override' WHERE task_id=$1",
-    )
-    .bind(task)
-    .execute(&pool)
-    .await
-    .unwrap();
+    sqlx::query("UPDATE task_holds SET cleared_at=$2,cleared_by='owner_override' WHERE task_id=$1")
+        .bind(task)
+        .bind((f.state.clock)())
+        .execute(&pool)
+        .await
+        .unwrap();
     let cutoff = (f.state.clock)().timestamp_millis() + 86_400_000;
     assert_eq!(
         disposition::expire(&f.state, f.actor, cutoff)
@@ -837,5 +836,4 @@ fn every_limit_hold_an_owner_retry_overrides_is_owner_gated() {
             "{code}"
         );
     }
->>>>>>> refs/remotes/central/main
 }
