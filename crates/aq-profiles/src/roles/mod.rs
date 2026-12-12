@@ -29,8 +29,13 @@ pub use validate::{
     DocumentLimits, DocumentSet, Problem, Snapshot, SourceDocument, compile, validate,
 };
 
-/// The harnesses an execution profile or candidate may name (spec 0014 §5.3).
-pub const HARNESSES: [&str; 5] = ["claude", "codex", "gemini", "opencode", "antigravity"];
+/// The harnesses an execution profile or candidate may name (spec 0014 §5.3):
+/// the harnesses of the vendored harness catalog (spec 0022 §1) and
+/// [`GEMINI`]. A unit test keeps this list equal to the catalog's names.
+pub const HARNESSES: [&str; 5] = ["claude", "codex", GEMINI, "opencode", "antigravity"];
+/// The one harness without an executor, so without a catalog entry: it
+/// accepts only its own reasoning setting and any provider.
+const GEMINI: &str = "gemini";
 /// The one source operation a profile permission names. It is scoped to the
 /// project's repository; it is not an agent grant, so `aq-agent-grants` does
 /// not list it.
@@ -44,26 +49,27 @@ pub fn operation_known(operation: &str) -> bool {
     aq_agent_grants::grantable(operation) || operation == SOURCE_WRITE
 }
 /// Whether `harness` accepts the reasoning `effort` of a candidate. This is
-/// exactly the table the worker launches with (aq-worker `reasoning.rs`): a
-/// value outside it is refused by the worker by name, so a document naming it
-/// is refused here. Every harness accepts `default`, its own setting.
+/// exactly the table the worker launches with: the catalog's reasoning levels
+/// (aq-worker `reasoning.rs`). A value outside it is refused by the worker by
+/// name, so a document naming it is refused here. Every harness accepts
+/// `default`, its own setting.
 pub fn harness_supports(harness: &str, effort: &str) -> bool {
-    let supported: &[&str] = match harness {
-        "claude" => &["default", "off", "low", "medium", "high", "xhigh", "max"],
-        "codex" | "opencode" => &["default", "low", "medium", "high"],
-        "gemini" | "antigravity" => &["default"],
-        _ => return false,
-    };
-    supported.contains(&effort)
+    match aq_harness_catalog::catalog().harness(harness) {
+        Some(entry) => entry.reasoning_levels.iter().any(|level| level == effort),
+        None => harness == GEMINI && effort == "default",
+    }
 }
-/// The Claude harness runs Anthropic models and the Codex harness OpenAI
-/// models (the pairing manual sessions already apply). Other harnesses take
-/// any provider.
+/// A harness whose catalog routes all name one provider runs only that
+/// provider's models: Claude Anthropic, Codex OpenAI and Antigravity Google
+/// (the pairing manual sessions already apply). Other harnesses, such as
+/// OpenCode with its OpenAI and Ollama routes, take any provider.
 pub fn provider_fits_harness(provider: &str, harness: &str) -> bool {
-    match harness {
-        "claude" => provider == "anthropic",
-        "codex" => provider == "openai",
-        "antigravity" => provider == "google",
+    let Some(entry) = aq_harness_catalog::catalog().harness(harness) else {
+        return true;
+    };
+    let mut providers = entry.routes.iter().map(|route| route.provider.as_str());
+    match providers.next() {
+        Some(only) if providers.all(|other| other == only) => provider == only,
         _ => true,
     }
 }

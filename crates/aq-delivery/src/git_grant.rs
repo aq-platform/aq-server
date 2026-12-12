@@ -500,6 +500,12 @@ pub struct PushedRef {
     pub head: String,
 }
 
+impl PushedRef {
+    fn valid(&self) -> bool {
+        self.reference.starts_with(TASK_BRANCH_PREFIX) && object_id(&self.head)
+    }
+}
+
 impl Pushed {
     /// The headers of a result request: both `AQ-Pushed-*`, or
     /// `AQ-Push-Conflict: true`, or none of them.
@@ -545,9 +551,7 @@ pub async fn confirm_pushed(
         Pushed::At(at) => Some(at),
         Pushed::Conflict => None,
     };
-    if pushed_at
-        .is_some_and(|p| !p.reference.starts_with(TASK_BRANCH_PREFIX) || !object_id(&p.head))
-    {
+    if pushed_at.is_some_and(|p| !p.valid()) {
         return Err(PushedRefusal::BadRequest(
             "AQ-Pushed-Ref must be a task branch at a commit",
         ));
@@ -618,14 +622,17 @@ async fn confirm_head(
     Ok(task_ref)
 }
 
-/// [`confirm_pushed`] of what a result request's headers name, if anything.
+/// Confirm the result request's headers. An unchanged workspace can still
+/// push its prepared HEAD, which is not a change produced by the result.
 pub async fn confirm_headers(
     pool: &PgPool,
     git: &SocketGit,
     ids: (Uuid, Uuid, Uuid),
     headers: &http::HeaderMap,
+    no_changes: bool,
 ) -> Result<(), PushedRefusal> {
     match Pushed::from_headers(headers)? {
+        Some(Pushed::At(at)) if no_changes && at.valid() => Ok(()),
         Some(pushed) => confirm_pushed(pool, git, ids, &pushed).await,
         None => Ok(()),
     }

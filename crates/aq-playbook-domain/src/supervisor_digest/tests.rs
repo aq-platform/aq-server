@@ -83,6 +83,7 @@ fn a_task_without_progress_is_found_at_the_setting() {
             active_at_ms: since,
             stall_rung: Some("suspected".into()),
             observation_enrolled: true,
+            worker_heartbeating: false,
             observation_refusal: None,
         }],
         ..sources()
@@ -914,6 +915,7 @@ fn missing_observation_source_is_a_gap_not_a_stall() {
             active_at_ms: NOW - limits().digest_no_progress_ms as i64,
             stall_rung: Some("observing".into()),
             observation_enrolled: false,
+            worker_heartbeating: false,
             observation_refusal: None,
         }],
         ..Sources::default()
@@ -923,6 +925,14 @@ fn missing_observation_source_is_a_gap_not_a_stall() {
         let gap = of(&findings, Signal::ObservationGap)[0];
         assert_eq!(gap.cause, "no_observation_source");
         assert!(gap.detail.contains("progress is unknown"));
+    }
+    sources.active[0].worker_heartbeating = true;
+    for findings in [project(&sources), global(&sources)] {
+        assert!(of(&findings, Signal::ObservationGap).is_empty());
+        assert_eq!(
+            of(&findings, Signal::NoProgress)[0].cause,
+            "no harness activity observed on a heartbeating worker"
+        );
     }
     sources.telemetry_degraded = true;
     for enrolled in [false, true] {
@@ -950,6 +960,7 @@ fn a_parser_refusal_is_named_as_an_observation_gap_not_a_stall() {
             active_at_ms: since,
             stall_rung: Some("suspected".into()),
             observation_enrolled: true,
+            worker_heartbeating: false,
             observation_refusal: Some(ObservationRefusal {
                 reason: "parser".into(),
                 sequence: 51154,
@@ -1002,6 +1013,7 @@ fn a_binding_refusal_names_its_reason_without_the_parser_hint() {
             active_at_ms: NOW - limits().digest_no_progress_ms as i64,
             stall_rung: None,
             observation_enrolled: true,
+            worker_heartbeating: false,
             observation_refusal: Some(ObservationRefusal {
                 reason: "binding".into(),
                 sequence: 7,
