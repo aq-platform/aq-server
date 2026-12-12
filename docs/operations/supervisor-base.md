@@ -9,9 +9,11 @@ protected `refs/heads/main` push to `aq-platform/aq-server`. Both builds check
 out the full push SHA and use the production `CARGO_FEATURES` from the workflow.
 Once both builds succeed, CI pulls their reported digests, checks the revision
 and feature labels, checks the server state format, and runs an offline MCP ping
-and `aq-playbooks --help` in the base. Before signing, the publishing job
-builds `Dockerfile.supervisor-fleet` from the pulled base digest with a fixture
-for the host-owned Claude executable. `verify-fleet` checks the base layers,
+and `aq-playbooks --help` in the base. It also checks the provider config
+importer in the server image when `provider_records` is enabled. Before
+signing, the publishing job builds `Dockerfile.supervisor-fleet` from the
+pulled base digest with a fixture for the host-owned Claude executable.
+`verify-fleet` checks the base layers,
 launch configuration, both executable checksums and behavior, and the fixture
 checksum under the fleet's native UID. The qualification below checks the
 installed native closure on AQ. The publishing job signs the receipt by digest
@@ -59,10 +61,15 @@ environment when calling the helper.
 supervisor_base_image = sp.check_output(
     ['python3', '-I', str(Path(__file__).with_name('release-images.py')),
      'supervisor-base', '--commit', commit, '--server-image', server_image,
-     '--features', 'project_environments,supervisor_full_access'],
+     '--features', 'project_environments,supervisor_full_access,provider_records'],
     text=True,
 ).strip()
 ```
+
+For the first provider-records release, make this change while deployment is
+paused and follow the provider-records cutover in the [automated deploy runbook](automated-deploy.md).
+For pre-cutover releases, use the saved adapter with
+`project_environments,supervisor_full_access`.
 
 Pass `supervisor_base_image` as the first base reference in the existing native
 tools composition. For a Claude-only overlay that uses

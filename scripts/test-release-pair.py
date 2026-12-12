@@ -18,7 +18,8 @@ release = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(release)
 
 COMMIT = "1" * 40
-FEATURES = "project_environments,supervisor_full_access"
+PRE_CUTOVER_FEATURES = "project_environments,supervisor_full_access"
+FEATURES = PRE_CUTOVER_FEATURES + ",provider_records"
 SERVER = "sha256:" + "2" * 64
 BASE = "sha256:" + "3" * 64
 SERVER_ID = "sha256:" + "4" * 64
@@ -64,6 +65,7 @@ class World:
         self.executables = dict.fromkeys((release.SUPERVISOR, release.PLAYBOOKS), "c" * 64)
         self.fleet_files = self.executables | NATIVES
         self.fleet_help = b"Usage: aq-playbooks <COMMAND>"
+        self.import_help = b"Usage: aq-server import-provider-config --vault <VAULT>"
 
     def command(self, *args, data=b""):
         if args[:4] == ("gh", "api", "--hostname", "github.com"):
@@ -95,6 +97,9 @@ class World:
         raise AssertionError(f"unexpected GitHub endpoint: {endpoint}")
 
     def run_image(self, entrypoint, image, *args, user, data):
+        if entrypoint == release.SERVER and args == ("import-provider-config", "--help"):
+            assert image == SERVER_ID
+            return self.import_help
         if entrypoint == release.SUPERVISOR and args == ("mcp",) and data == release.MCP_INPUT:
             tools = ["aq_discover", "aq_describe", "aq_command", "aq_attachment", "repo_sync", "repo_read"]
             return b"\n".join(json.dumps(row).encode() for row in (
@@ -148,7 +153,7 @@ class ReleaseTests(unittest.TestCase):
 
     def test_missing_or_mismatched_receipt_never_pulls(self):
         for field, value in (("have_artifact", False), ("corrupt_archive", True), ("commit", "7" * 40),
-                             ("features", "project_environments"), ("run_attempt", 1), ("protected", False),
+                             ("features", PRE_CUTOVER_FEATURES), ("run_attempt", 1), ("protected", False),
                              ("server_digest", "main"), ("supervisor_digest", "sha256:bad")):
             world = World()
             if field in world.receipt:
@@ -193,10 +198,25 @@ class ReleaseTests(unittest.TestCase):
                 if field == "RepoDigests":
                     world.images[image][field] = []
                 else:
-                    world.images[image]["Config"]["Labels"][field] = "wrong"
+                    world.images[image]["Config"]["Labels"][field] = {
+                        release.REVISION_LABEL: "7" * 40,
+                        release.FEATURES_LABEL: PRE_CUTOVER_FEATURES,
+                    }[field]
                 with self.subTest(image=image, field=field), patch.object(release, "command", world.command):
                     with self.assertRaisesRegex(ValueError, "mismatch"):
                         release.pull_release(COMMIT, FEATURES)
+
+    def test_server_check_runs_the_provider_config_importer_help(self):
+        world = World()
+        args = ["check-image", "server", SERVER, COMMIT, FEATURES]
+        with patch.object(release, "command", world.command), redirect_stdout(io.StringIO()):
+            self.assertEqual(release.main(args), 0)
+            self.assertEqual(world.docker_calls[-1][10:],
+                             (release.SERVER, SERVER_ID, "import-provider-config", "--help"))
+            world.import_help = b"Usage: aq-server <COMMAND>"
+            with redirect_stderr(io.StringIO()) as stderr:
+                self.assertEqual(release.main(args), 1)
+            self.assertIn("server provider config importer help failed", stderr.getvalue())
 
     def test_composed_fleet_keeps_both_executables_and_native_closure(self):
         world = World()

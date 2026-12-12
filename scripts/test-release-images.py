@@ -15,7 +15,8 @@ release = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(release)
 
 COMMIT = "a" * 40
-FEATURES = "project_environments,supervisor_full_access"
+PRE_CUTOVER_FEATURES = "project_environments,supervisor_full_access"
+FEATURES = PRE_CUTOVER_FEATURES + ",provider_records"
 STATE_FORMAT = "235"
 SERVER_MANIFEST = b'{"schemaVersion":2}'
 SERVER_DIGEST = release.sha256(SERVER_MANIFEST)
@@ -49,6 +50,7 @@ class ImagePairTests(unittest.TestCase):
         self.server_manifest = SERVER_MANIFEST
         self.receipt_available = True
         self.signature_valid = True
+        self.import_help = b"Usage: aq-server import-provider-config --vault <VAULT>"
         self.ping_response = b'{"jsonrpc":"2.0","id":1,"result":{}}\n'
         self.pulled = []
         self.commands = []
@@ -97,6 +99,10 @@ class ImagePairTests(unittest.TestCase):
             case ("image", "inspect", image):
                 self.assertIn(image, self.pulled)
                 return json.dumps([self.images[image]]).encode()
+            case ("run", "--rm", "--network", "none", "--entrypoint", "/usr/local/bin/aq-server",
+                  image, "import-provider-config", "--help"):
+                self.assertEqual(image, SERVER)
+                return self.import_help
             case ("run", "--rm", "-i", "--network", "none", image, "mcp"):
                 self.assertEqual(image, SUPERVISOR)
                 self.assertEqual(json.loads(input)["method"], "ping")
@@ -126,7 +132,7 @@ class ImagePairTests(unittest.TestCase):
              "-t", RECEIPT_TAG, SUPERVISOR),
         ])
         checks = [command for command in self.commands if command[0] == "run"]
-        self.assertEqual(len(checks), 2)
+        self.assertEqual(len(checks), 3)
         self.assertLess(self.commands.index(checks[-1]), self.commands.index(self.published()[0]))
         self.assertEqual([command[:2] for command in self.commands[-2:]], [
             ("cosign", "sign"), ("cosign", "verify"),
@@ -186,7 +192,7 @@ class ImagePairTests(unittest.TestCase):
     def test_wrong_revision_or_feature_set_blocks_publish_and_prepare(self):
         for image in (SERVER, SUPERVISOR):
             labels = self.images[image]["Config"]["Labels"]
-            for label, value in [(release.REVISION, "2" * 40), (release.FEATURES, "supervisor_full_access")]:
+            for label, value in [(release.REVISION, "2" * 40), (release.FEATURES, PRE_CUTOVER_FEATURES)]:
                 original = labels[label]
                 labels[label] = value
                 with self.subTest(image=image, label=label):
@@ -211,6 +217,12 @@ class ImagePairTests(unittest.TestCase):
         self.assertEqual(self.commands, [])
         self.ping_response = b'{"jsonrpc":"2.0","id":1,"error":{}}'
         with self.assertRaisesRegex(ValueError, "MCP ping failed"):
+            self.publish()
+        self.assertEqual(self.published(), [])
+
+    def test_publish_refuses_a_feature_on_label_without_the_importer(self):
+        self.import_help = b"Usage: aq-server <COMMAND>"
+        with self.assertRaisesRegex(ValueError, "provider config importer help failed"):
             self.publish()
         self.assertEqual(self.published(), [])
 

@@ -1,5 +1,9 @@
 use super::*;
-use aq_server::profiled_execution::definitions::Definition;
+use aq_server::{
+    intelligence::login_import::{self, LoginFile},
+    profiled_execution::definitions::Definition,
+};
+use std::path::Path;
 use toml::{Table, Value as Toml};
 
 const CLEAN: &str = r#"
@@ -26,20 +30,23 @@ fn definition(artifact: ArtifactRef, body: String) -> Definition {
     Definition::new(artifact, aq_admission::ArtifactKind::Definition, body).unwrap()
 }
 
-fn fixture(key: &std::path::Path, node: Uuid) -> (IntelligenceConfig, Vec<Definition>) {
-    let mut reg = registry(Some(key.to_owned()));
+fn fixture(keys: [&Path; 2], node: Uuid) -> (IntelligenceConfig, Vec<Definition>) {
+    let mut reg = registry(None);
     reg.revision = 30;
     reg.credentials = [("anthropic", "claude"), ("openai", "codex")]
-        .map(|(provider, harness)| {
+        .into_iter()
+        .zip(keys)
+        .map(|((provider, harness), key)| {
             let mut c = reg.credentials[0].clone();
             c.kind = aq_selection::CredentialKind::SubscriptionLogin;
             c.credential.provider = provider.into();
             c.credential.profile = serde_json::from_value(reference(harness)).unwrap();
             c.credential.revision = 3;
             c.allowed_node_ids = vec![node];
+            c.secret_file = Some(key.to_owned());
             c
         })
-        .to_vec();
+        .collect();
     let mut bodies = Vec::new();
     for version in 27..=30 {
         let (mut adapter, body) = composite("claude");
@@ -90,8 +97,7 @@ fn fixture(key: &std::path::Path, node: Uuid) -> (IntelligenceConfig, Vec<Defini
     (reg, bodies)
 }
 
-fn config_with(reg: &IntelligenceConfig, bodies: &[Definition]) -> String {
-    let mut table: Table = CLEAN.parse().unwrap();
+fn config_with(mut table: Table, reg: &IntelligenceConfig, bodies: &[Definition]) -> String {
     let intelligence = table["intelligence"].as_table_mut().unwrap();
     intelligence.insert(
         "credentials".into(),
@@ -113,6 +119,11 @@ fn config_with(reg: &IntelligenceConfig, bodies: &[Definition]) -> String {
     table.to_string()
 }
 
+fn write_login(path: &Path, login: &str) {
+    std::fs::write(path, login).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
 #[tokio::test]
 async fn cutover_restarts_from_records_with_the_same_admission_identities() {
     let (db, old, _) = setup(registry(None)).await;
@@ -120,11 +131,26 @@ async fn cutover_restarts_from_records_with_the_same_admission_identities() {
     node.identify(&old).await;
     let vault = tempfile::tempdir().unwrap();
     let config_path = vault.path().join("config.toml");
-    let key = vault.path().join("fixture-material");
-    std::fs::write(&key, b"fixture material").unwrap();
-    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let (reg, bodies) = fixture(&key, node.identity.node_id);
-    std::fs::write(&config_path, config_with(&reg, &bodies)).unwrap();
+    let claude_file = vault.path().join("claude-login");
+    let codex_file = vault.path().join("codex-login");
+    let codex_update = vault.path().join("codex-updated");
+    let claude = "fixture-claude-login";
+    let mut codex = json!({"auth_mode":"chatgpt","tokens":{
+        "id_token":"i","access_token":"a","refresh_token":"r","account_id":"fixture-account"
+    }});
+    write_login(&claude_file, claude);
+    write_login(&codex_file, &codex.to_string());
+    codex["tokens"]["access_token"] = json!("updated");
+    let codex = codex.to_string();
+    write_login(&codex_update, &codex);
+    let mut clean: Table = CLEAN.parse().unwrap();
+    clean["intelligence"].as_table_mut().unwrap().insert(
+        "material_store".into(),
+        Toml::try_from(vault.path().join("material")).unwrap(),
+    );
+    let (reg, bodies) = fixture([&claude_file, &codex_file], node.identity.node_id);
+    let legacy = config_with(clean.clone(), &reg, &bodies);
+    std::fs::write(&config_path, &legacy).unwrap();
     let before = aq_server::config::load(vault.path()).unwrap();
     let old_registry = before.intelligence.as_ref().unwrap().clone();
     let old_policy = before
@@ -138,6 +164,22 @@ async fn cutover_restarts_from_records_with_the_same_admission_identities() {
         ..old.clone()
     });
     assert_eq!(register(&old_app, Session::Owner).await, StatusCode::OK);
+    let openai = &old_registry.credentials[1];
+    assert_eq!(
+        login_import::import(
+            &old.store,
+            &old_registry,
+            LoginFile {
+                credential: &aq_login_store::identity(&openai.profile),
+                revision: openai.revision,
+                source: &codex_update,
+            },
+            (old.clock)().timestamp_millis(),
+        )
+        .await
+        .unwrap(),
+        1
+    );
     let pool = db.pool().await;
     let registry_revision = || {
         sqlx::query_scalar::<_, i64>("SELECT revision FROM intelligence_registry WHERE singleton")
@@ -150,6 +192,20 @@ async fn cutover_restarts_from_records_with_the_same_admission_identities() {
         aq_server::build_state(config, old.store.clone(), reqwest::Client::new()).await
     };
     let first = start().await.unwrap();
+    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), legacy);
+    let admin = aq_server::build_admin_router(first.clone());
+    let (status, discovery) = call(&admin, "/api/v1/commands", None, Session::Owner).await;
+    assert_eq!(status, StatusCode::OK, "{discovery}");
+    for name in ["provider.add", "provider.login.import"] {
+        assert!(
+            discovery["commands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|command| command["name"] == name),
+            "{name} missing from owner command discovery"
+        );
+    }
     let mut conn = pool.acquire().await.unwrap();
     let records = aq_provider_records::store::load(&mut conn).await.unwrap();
     assert_eq!(records.len(), 2);
@@ -185,13 +241,32 @@ async fn cutover_restarts_from_records_with_the_same_admission_identities() {
         assert!(error.contains(name), "{error}");
     }
 
-    std::fs::write(&config_path, CLEAN).unwrap();
+    std::fs::write(&config_path, clean.to_string()).unwrap();
     let restarted = start().await.unwrap();
     assert_eq!(registry_revision().await.unwrap(), original_revision);
     for state in [&first, &restarted] {
         let registry = state.intelligence().unwrap();
         assert_eq!(registry.digest().unwrap(), old_registry.digest().unwrap());
         assert_eq!(registry.credentials, old_registry.credentials);
+        for (index, expected) in [claude, codex.as_str()].into_iter().enumerate() {
+            let credential = &registry.credentials[index];
+            let source = aq_login_store::sources::newest_source(
+                &pool,
+                &registry,
+                &credential.profile,
+                credential.revision,
+            )
+            .await
+            .unwrap();
+            assert_eq!(source.is_some(), credential.provider == "openai");
+            let material =
+                aq_login_store::source_or_configured(&registry, index, source.as_ref()).unwrap();
+            assert!(
+                material.bytes() == expected.as_bytes(),
+                "{}",
+                credential.provider
+            );
+        }
         assert_eq!(
             registry.config.observation_catalog(),
             old_registry.config.observation_catalog()

@@ -43,7 +43,7 @@ env:
   SUPERVISOR_REPO: ghcr.io/aq-platform/aq-supervisor-host
   # The compile-time epic flags aq runs with. Drop one here when its epic
   # is confirmed and the flag is removed (docs/operations/epic-feature-retirement.md).
-  CARGO_FEATURES: project_environments,supervisor_full_access
+  CARGO_FEATURES: project_environments,supervisor_full_access,provider_records
   # The profile aq's images have always used (AGENTS.md "Docker images");
   # release.yml builds `release`.
   CARGO_PROFILE: ci-image
