@@ -229,8 +229,8 @@ impl SourcePolicy {
 impl CredentialConfig {
     fn valid_placement(&self) -> bool {
         let file_present = self.delivery_mode.is_none() || self.secret_file.is_some();
-        let credential_free = !self.local_endpoint
-            || (self.secret_file.is_none() && self.delivery_mode.is_none());
+        let credential_free =
+            !self.local_endpoint || (self.secret_file.is_none() && self.delivery_mode.is_none());
         let valid_nodes = self.allowed_node_ids.len() <= 256
             && !self.allowed_node_ids.iter().any(uuid::Uuid::is_nil);
         file_present

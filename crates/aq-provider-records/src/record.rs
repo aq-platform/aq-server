@@ -145,7 +145,9 @@ impl Spec {
         if let Some(path) = &self.source_file
             && (!path.is_absolute() || path.as_os_str().len() > 4096)
         {
-            return Err(invalid("source_file must be an absolute path on the server host"));
+            return Err(invalid(
+                "source_file must be an absolute path on the server host",
+            ));
         }
         if !self.is_local_endpoint() {
             if !self.local_endpoints.is_empty() {

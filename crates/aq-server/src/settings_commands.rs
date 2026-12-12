@@ -178,7 +178,7 @@ fn backends<'a>(state: &'a AppState, available: &[Provider]) -> Backends<'a> {
             )),
             Box::new(aq_login_store::settings_backend::Credentials::new(
                 pool,
-                state.config.intelligence.as_deref(),
+                state.intelligence(),
             )),
         ],
     )

@@ -38,13 +38,9 @@ async fn material(
     if auth.delegated().is_some() {
         return Err(AppError::Forbidden("An enrolled worker is required".into()));
     }
-    let loaded = state
-        .config
-        .intelligence
-        .as_deref()
-        .ok_or(AppError::Internal)?;
+    let loaded = state.intelligence().ok_or(AppError::Internal)?;
     let (materials, versions) =
-        read_materials(&state.store.pool, loaded, auth.id(), providers).await?;
+        read_materials(&state.store.pool, &loaded, auth.id(), providers).await?;
     let mut tx = state.store.pool.begin().await.map_err(crate::error::db)?;
     // Every allocation row of the machine: it must stay idle while logins install.
     aq_machine_control::allocation::lock_machine(&mut tx, auth.id())
@@ -72,7 +68,7 @@ async fn material(
             "Worker will install logins when its agents are stopped".into(),
         ));
     }
-    verify_versions(&mut tx, loaded, versions).await?;
+    verify_versions(&mut tx, &loaded, versions).await?;
     tx.commit().await.map_err(crate::error::db)?;
     Ok(Value::Array(materials))
 }

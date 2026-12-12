@@ -70,7 +70,8 @@ fn composites<'a>(base: &Base<'a>) -> Vec<Composite<'a>> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for entry in base.harnesses {
-        let docker_local = (DOCKER_LOCAL_PROFILES.iter()).any(|p| p.adapter == entry.adapter.id.as_str());
+        let docker_local =
+            (DOCKER_LOCAL_PROFILES.iter()).any(|p| p.adapter == entry.adapter.id.as_str());
         let Some((_, body)) = (base.definitions.iter()).find(|(r, _)| **r == entry.adapter) else {
             continue;
         };
@@ -83,7 +84,10 @@ fn composites<'a>(base: &Base<'a>) -> Vec<Composite<'a>> {
         if !docker_local || !body.is_object() {
             continue;
         }
-        let key = (entry.environment.clone(), runtime.to_string());
+        let key = (
+            serde_json::to_string(&entry.environment).unwrap_or_default(),
+            runtime.to_string(),
+        );
         if seen.insert(key) {
             out.push(Composite {
                 entry,
@@ -135,7 +139,9 @@ fn harness(out: &mut Generated, h: &aq_harness_catalog::Harness, c: &Composite<'
     let adapter = artifact(&h.adapter_id, &body)?;
     let mut capabilities = c.entry.capabilities.clone();
     for required in &h.required_capabilities {
-        if !(capabilities.iter()).any(|c| c.id.as_str() == required.id && c.version == required.version) {
+        if !(capabilities.iter())
+            .any(|c| c.id.as_str() == required.id && c.version == required.version)
+        {
             capabilities.push(
                 serde_json::from_value(json!({"id": required.id, "version": required.version}))
                     .map_err(|_| invalid("catalog capability"))?,
@@ -151,7 +157,10 @@ fn harness(out: &mut Generated, h: &aq_harness_catalog::Harness, c: &Composite<'
         "capabilities": capabilities, "limits": c.entry.limits,
         "catalog_schema_version": aq_harness_catalog::catalog().schema_version,
     }))?;
-    let qualification_ref = artifact(&format!("{HARNESS_QUALIFICATION_PREFIX}{}", h.name), &qualification)?;
+    let qualification_ref = artifact(
+        &format!("{HARNESS_QUALIFICATION_PREFIX}{}", h.name),
+        &qualification,
+    )?;
     out.harnesses.push(InstalledHarness {
         harness: h.name.clone(),
         cli_version: h.cli_version.clone(),
@@ -185,7 +194,9 @@ fn layout_flags(source: &str) -> Option<(bool, bool, bool)> {
         ("open_code_", (false, false, false)),
         ("antigravity_", (true, false, false)),
     ];
-    (flags.iter()).find(|(prefix, _)| source.starts_with(prefix)).map(|(_, f)| *f)
+    (flags.iter())
+        .find(|(prefix, _)| source.starts_with(prefix))
+        .map(|(_, f)| *f)
 }
 
 /// The accounting source of (`provider`, `h`) from the catalog's observation,
@@ -203,8 +214,13 @@ fn sources(
     let Some(observation) = h.observation(provider) else {
         return Ok(());
     };
-    let (cache_read, cache_write, reasoning) = layout_flags(&observation.source)
-        .ok_or_else(|| invalid(format!("no accounting layout for observation source {}", observation.source)))?;
+    let (cache_read, cache_write, reasoning) =
+        layout_flags(&observation.source).ok_or_else(|| {
+            invalid(format!(
+                "no accounting layout for observation source {}",
+                observation.source
+            ))
+        })?;
     let name = format!("{provider}-{}", h.name);
     let descriptor = |kind: &str, extra: Value| {
         aq_selection::digest(&json!({
@@ -230,7 +246,9 @@ fn sources(
         "parsers": [{"parser": parser, "category_claim": parser, "priority": 1,
             "complete_accounting_evidence": null}],
     });
-    out.push(serde_json::from_value(value).map_err(|e| invalid(format!("accounting source: {e}")))?);
+    out.push(
+        serde_json::from_value(value).map_err(|e| invalid(format!("accounting source: {e}")))?,
+    );
     Ok(())
 }
 
@@ -250,9 +268,16 @@ pub fn compose(
         .checked_add(records.len() as u64)
         .filter(|r| *r <= i64::MAX as u64)
         .ok_or_else(|| invalid("registry revision"))?;
-    config.credentials.extend(generated.credentials.iter().cloned());
-    config.qualified_harnesses.extend(generated.harnesses.iter().cloned());
-    config.accounting.sources.extend(generated.sources.iter().cloned());
+    config
+        .credentials
+        .extend(generated.credentials.iter().cloned());
+    config
+        .qualified_harnesses
+        .extend(generated.harnesses.iter().cloned());
+    config
+        .accounting
+        .sources
+        .extend(generated.sources.iter().cloned());
     config.validate().map_err(|e| {
         Error::Limit(format!(
             "the registry with these provider records is refused: {e} (at most 32 credentials, 16 qualified harnesses and 32 accounting sources)"

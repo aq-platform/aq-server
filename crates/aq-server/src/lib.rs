@@ -37,6 +37,8 @@ pub mod profiled_execution;
 pub mod project_bindings;
 pub mod protected_storage;
 pub mod provider_accounts;
+#[cfg(feature = "provider_records")]
+pub mod provider_records;
 mod pull_request_interventions;
 pub use aq_human_http::read_gate;
 pub mod milestones;
@@ -124,7 +126,27 @@ pub struct AppState {
     pub internal_work: InternalWork,
 }
 
+#[cfg(feature = "provider_records")]
+fn provider_record_routes() -> Router<AppState> {
+    provider_records::routes()
+}
+#[cfg(not(feature = "provider_records"))]
+fn provider_record_routes() -> Router<AppState> {
+    Router::new()
+}
+
 impl AppState {
+    /// The live intelligence registry: the startup configuration and, with
+    /// `provider_records`, what is generated from the stored records.
+    pub fn intelligence(&self) -> Option<Arc<intelligence::config::LoadedRegistry>> {
+        #[cfg(feature = "provider_records")]
+        if let Some(registry) =
+            (self.config.provider_records.get()).and_then(|s| s.registry.clone())
+        {
+            return Some(registry);
+        }
+        self.config.intelligence.clone()
+    }
     /// The D1 delivery service over the configured aq-git socket, if source
     /// retention (which owns that socket) is configured.
     pub fn delivery(&self) -> Option<delivery::DeliveryService> {
@@ -318,6 +340,7 @@ pub fn build_admin_router_with_optional_owners(
         .merge(results_feedback::routes())
         .merge(provider_accounts::routes())
         .merge(credential_reload::routes())
+        .merge(provider_record_routes())
         .merge(pull_request_interventions::routes())
         .merge(notifications::api::routes(state.clone()))
         .merge(observations::api::admin_routes(state.clone()))
@@ -762,5 +785,13 @@ pub async fn run(config: Config, store: Store) -> anyhow::Result<()> {
     let worker = tokio::net::TcpListener::bind(config.server.worker_bind).await?;
     tracing::info!(admin = %admin.local_addr()?, worker = %worker.local_addr()?, "listening");
     let state = build_state(config, store, http).await?;
+    // Spec 0022 §2: start from the stored provider records.
+    #[cfg(feature = "provider_records")]
+    {
+        let mut conn = state.store.pool.acquire().await?;
+        provider_records::refresh(&state, &mut conn)
+            .await
+            .map_err(|e| anyhow::anyhow!("provider records: {e:?}"))?;
+    }
     run_with_listeners_and_dashboard(state, admin, worker, shutdown_signal(), dashboard).await
 }

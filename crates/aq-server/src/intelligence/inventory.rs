@@ -34,7 +34,7 @@ pub(super) async fn report(
     }
     let installed = loaded(&state)?;
     registry::check_current(&state, &mut tx).await?;
-    let snapshot = report.snapshot(&mut tx, installed, &mut material).await?;
+    let snapshot = report.snapshot(&mut tx, &installed, &mut material).await?;
     registry::machine_quota(&mut tx, report.identity.node_id, &snapshot.value).await?;
     material.verify_time(&state)?;
     report.persist(&mut tx, &snapshot).await?;

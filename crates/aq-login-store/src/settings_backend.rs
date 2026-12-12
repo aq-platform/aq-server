@@ -23,11 +23,11 @@ pub static PATTERNS: &[Pattern] = &[Pattern {
 
 pub struct Credentials<'a> {
     pool: &'a PgPool,
-    registry: Option<&'a LoadedRegistry>,
+    registry: Option<std::sync::Arc<LoadedRegistry>>,
 }
 
 impl<'a> Credentials<'a> {
-    pub fn new(pool: &'a PgPool, registry: Option<&'a LoadedRegistry>) -> Self {
+    pub fn new(pool: &'a PgPool, registry: Option<std::sync::Arc<LoadedRegistry>>) -> Self {
         Self { pool, registry }
     }
 }
@@ -58,7 +58,7 @@ impl Backend for Credentials<'_> {
 
     async fn list(&self, pattern: &Pattern, _: Option<Uuid>) -> Result<Vec<Unit>, Error> {
         let mut units = vec![Unit::collection(pattern.key.into())];
-        if let Some(registry) = self.registry {
+        if let Some(registry) = self.registry.as_deref() {
             units.extend(registry.credentials.iter().map(|credential| {
                 let id = segment(credential, &registry.credentials);
                 Unit::new(format!("{}.{id}", pattern.key), credential.revision)
@@ -72,7 +72,7 @@ impl Backend for Credentials<'_> {
     }
 
     async fn read_presence(&self, member: Member<'_>) -> Result<Option<Presence>, Error> {
-        let Some(registry) = self.registry else {
+        let Some(registry) = self.registry.as_deref() else {
             return Ok(None);
         };
         let Some((index, credential)) = registry

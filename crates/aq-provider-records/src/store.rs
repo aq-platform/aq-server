@@ -80,7 +80,13 @@ pub async fn switches(conn: &mut PgConnection) -> sqlx::Result<Vec<(Uuid, String
         .fetch_all(conn)
         .await?;
     rows.iter()
-        .map(|r| Ok((r.try_get("record_id")?, r.try_get("provider")?, r.try_get("enabled")?)))
+        .map(|r| {
+            Ok((
+                r.try_get("record_id")?,
+                r.try_get("provider")?,
+                r.try_get("enabled")?,
+            ))
+        })
         .collect()
 }
 

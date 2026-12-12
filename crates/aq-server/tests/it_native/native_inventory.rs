@@ -215,6 +215,7 @@ async fn configure_native_inventory(
                 allow_enrolled_nodes: false,
                 secret_file: Some(path.to_path_buf()),
                 delivery_mode: Some(MaterialDeliveryMode::ServerMaterialV1),
+                local_endpoint: false,
             }],
             qualified_harnesses: vec![],
         }

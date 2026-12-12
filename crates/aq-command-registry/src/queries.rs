@@ -428,6 +428,8 @@ fn operational_query(path: &str) -> Option<&'static [QueryParam]> {
         "/api/playbooks/inspection/loaded-definitions" => const { &[PROJECT] },
         // provider_accounts.rs::read
         "/api/human/provider-accounts" => NONE,
+        // provider_records.rs list, show
+        "/api/provider-records" | "/api/provider-records/{record_id}" => NONE,
         // agent_access/questions/inbox.rs::list_http (`ListQuery`), ::detail_http
         "/api/questions/decisions" => QUESTIONS,
         "/api/questions/decisions/{id}" => NONE,

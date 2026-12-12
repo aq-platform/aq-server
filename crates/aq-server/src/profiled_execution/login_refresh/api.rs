@@ -100,7 +100,7 @@ pub async fn write_back(
     if !request.matches_content(&bytes) {
         return Err(refused());
     }
-    let registry = state.config.intelligence.clone().ok_or_else(|| refused())?;
+    let registry = state.intelligence().ok_or_else(|| refused())?;
     let dir = registry
         .config
         .material_store

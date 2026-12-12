@@ -103,14 +103,19 @@ fn google_login_generates_the_antigravity_definitions_harness_and_source() {
         assert_eq!(d.artifact.version, generated_version(&d.artifact.digest));
     }
     let adapter: Value = serde_json::from_str(&generated.definitions[0].body).unwrap();
-    let h = aq_harness_catalog::catalog().harness("antigravity").unwrap();
+    let h = aq_harness_catalog::catalog()
+        .harness("antigravity")
+        .unwrap();
     assert_eq!(adapter["profile"], h.result_profile.as_str());
     assert_eq!(adapter["recipe"]["digest"], h.recipe.digest.as_str());
     assert_eq!(adapter["runtime"], reference("runtime-code"));
     let [source] = &generated.sources[..] else {
         panic!("one accounting source");
     };
-    assert_eq!((source.provider.as_str(), source.harness.as_str()), ("google", "antigravity"));
+    assert_eq!(
+        (source.provider.as_str(), source.harness.as_str()),
+        ("google", "antigravity")
+    );
     let composed = compose(None, &records, &generated).unwrap().unwrap();
     assert_eq!(composed.revision, 1);
     let loaded = composed.load().unwrap();
@@ -141,7 +146,11 @@ fn every_catalog_harness_is_generated_and_a_configured_one_is_not_repeated() {
         record(4, spec("google", "antigravity_oauth_token")),
     ];
     let generated = generate(&records, &config.base()).unwrap();
-    let names: Vec<_> = generated.harnesses.iter().map(|h| h.harness.as_str()).collect();
+    let names: Vec<_> = generated
+        .harnesses
+        .iter()
+        .map(|h| h.harness.as_str())
+        .collect();
     assert_eq!(names, ["claude", "opencode", "antigravity"]);
     aq_selection::harness_catalog::validate_opencode(&generated.harnesses[1]).unwrap();
     let pairs: Vec<_> = (generated.sources.iter())
@@ -221,7 +230,11 @@ fn a_local_endpoint_needs_no_credential_file_and_is_provisionable() {
 #[test]
 fn records_are_checked_against_the_catalog_and_limits() {
     let limits = Limits::default();
-    assert!(spec("google", "codex_chatgpt_auth").validate(&limits).is_err());
+    assert!(
+        spec("google", "codex_chatgpt_auth")
+            .validate(&limits)
+            .is_err()
+    );
     assert!(spec("gemini", "api_key").validate(&limits).is_err());
     let mut relative = spec("anthropic", "claude_oauth_token");
     relative.source_file = Some("vault/claude".into());
@@ -234,10 +247,12 @@ fn records_are_checked_against_the_catalog_and_limits() {
         "endpoint_reference": "e", "machines": "all"}))
     .unwrap();
     assert_eq!(wire.machines, Machines::all());
-    assert!(serde_json::from_value::<Spec>(json!({"provider": "google",
+    assert!(
+        serde_json::from_value::<Spec>(json!({"provider": "google",
         "credential_kind": "antigravity_oauth_token", "account_reference": "a",
         "endpoint_reference": "e", "machines": "some"}))
-    .is_err());
+        .is_err()
+    );
 }
 
 #[test]

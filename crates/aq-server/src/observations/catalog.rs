@@ -11,10 +11,9 @@ pub fn offer_module(
     state: &AppState,
     choice: &aq_selection::ConcreteChoice,
 ) -> aq_admission::Result<Option<(ArtifactRef, Vec<u8>)>> {
-    state
-        .config
-        .intelligence
-        .as_ref()
+    let registry = state.intelligence();
+    registry
+        .as_deref()
         .and_then(|registry| {
             registry
                 .config
@@ -28,9 +27,7 @@ pub fn offer_module(
 /// The configured rate-card book; empty when no registry is configured.
 pub fn rate_book(state: &AppState) -> RateCardBook {
     state
-        .config
-        .intelligence
-        .as_ref()
+        .intelligence()
         .and_then(|r| r.config.accounting.book().ok())
         .unwrap_or_default()
 }
@@ -110,7 +107,7 @@ pub fn owner_source(
 /// move, it is the next generation, which `register_source` enrolls while
 /// revoking its predecessor.
 pub async fn source_for_attempt(state: &AppState, attempt: Uuid) -> Result<Option<OwnerSource>> {
-    let Some(registry) = state.config.intelligence.as_ref() else {
+    let Some(registry) = state.intelligence() else {
         return Ok(None);
     };
     let Some(row) = sqlx::query(
@@ -128,17 +125,17 @@ pub async fn source_for_attempt(state: &AppState, attempt: Uuid) -> Result<Optio
         aq_admission::transport::lifecycle_binding(&profiled.offer).map_err(|_| Error::Invalid)?;
     let pool = &state.store.observation_pool;
     let Some((generation, digest)) = sources::current(pool, attempt).await? else {
-        return owner_source(registry, binding, &selection, 1);
+        return owner_source(&registry, binding, &selection, 1);
     };
     let generation = u64::try_from(generation).map_err(|_| Error::Invalid)?;
-    let Some(same) = owner_source(registry, binding.clone(), &selection, generation)? else {
+    let Some(same) = owner_source(&registry, binding.clone(), &selection, generation)? else {
         return Ok(None);
     };
     if same.digest()?.as_str() == digest {
         return Ok(Some(same));
     }
     let next = generation.checked_add(1).ok_or(Error::Capacity)?;
-    owner_source(registry, binding, &selection, next)
+    owner_source(&registry, binding, &selection, next)
 }
 
 /// Production attempt path: registers the catalog-derived source. Idempotent;

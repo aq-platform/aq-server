@@ -627,6 +627,7 @@ impl Prepared {
                 allow_enrolled_nodes: false,
                 secret_file: Some(secret_file),
                 delivery_mode: Some(MaterialDeliveryMode::ServerMaterialV1),
+                local_endpoint: false,
             }],
             qualified_harnesses: vec![self.harness.clone()],
         };
