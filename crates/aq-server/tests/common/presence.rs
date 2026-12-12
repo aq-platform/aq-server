@@ -48,6 +48,8 @@ pub async fn setup() -> Case {
     let body = serde_json::to_string(&q).unwrap();
     let qdef = definition("aq.scoped-material-presence-qualification/test", body);
     let request = InventoryV2 {
+        template_harness_qualifications: Default::default(),
+        ollama_models: Vec::new(),
         schema_version: 1,
         operation_id: Uuid::new_v4(),
         identity: c.request.identity.clone(),

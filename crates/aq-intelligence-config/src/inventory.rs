@@ -82,7 +82,12 @@ impl IntelligenceConfig {
                 .iter()
                 .find(|h| &h.qualification == qualification)
                 .ok_or("unrecognized qualified harness")?;
-            harnesses.push(harness.clone());
+            let mut harness = harness.clone();
+            // These facts require the scoped InventoryV2 extension. A legacy
+            // qualification list must never inherit route claims from config.
+            harness.template_harness_qualifications.clear();
+            harness.ollama_models.clear();
+            harnesses.push(harness);
         }
         Ok(harnesses)
     }

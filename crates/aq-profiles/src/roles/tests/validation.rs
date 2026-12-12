@@ -453,6 +453,13 @@ fn compile_collects_parse_and_validation_problems() {
         "role `reviewer`: execution: no execution profile `nowhere` exists"
     );
 }
+
+#[test]
+fn opencode_execution_can_omit_credentials_for_node_local_ollama() {
+    let mut documents = set();
+    documents.execution[0].harnesses.push("opencode".into());
+    assert!(validate(documents, &defaults(), &limits()).is_ok());
+}
 #[test]
 fn harnesses_are_the_catalog_harnesses_and_gemini() {
     let catalog = aq_harness_catalog::catalog();
