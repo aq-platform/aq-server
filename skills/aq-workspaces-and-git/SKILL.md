@@ -118,7 +118,7 @@ are separate from an AQ-managed task workspace.
 For a managed attempt, the owner can use v2 reads to look up its session and
 execution state, then check recorded results by project. Use the admin origin and its Access
 token file for an HTTPS deployment. These examples target the local
-`aq-ms1` development stack.
+`aq` development stack.
 
 ```sh
 aq --local --origin http://127.0.0.1:28080 session list --limit 10

@@ -429,7 +429,7 @@ async fn parked_suspension_holds_as_suspended_until_successor_ack() {
         .await;
 }
 
-/// MS1 review B1: a production-shaped offer (policy actor, no required checks,
+/// AQ review B1: a production-shaped offer (policy actor, no required checks,
 /// delivery not required) completes only on a Success report. A failed or an
 /// unproven (Unknown) run never completes the task or releases dependents.
 #[tokio::test]

@@ -16,7 +16,7 @@ manager = run_path(str(Path(__file__).with_name('supervisor-service-manager.py')
 Fleet = manager['Fleet']
 SCOPE = '836bd70d-f570-4876-b3ca-5e94c16fc929'
 IMAGE = 'sha256:' + 'a' * 64
-PREFIX = 'aq-ms1-supervisor-fixture-'
+PREFIX = 'aq-supervisor-fixture-'
 CODEX = {'native': '/opt/codex/codex', 'native_digest': 'b' * 64}
 CLAUDE = {'native': '/opt/claude/claude', 'native_digest': 'c' * 64, 'secret_file': '/claude-login/token'}
 

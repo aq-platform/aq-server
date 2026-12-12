@@ -39,7 +39,7 @@ revisions below. It did not query the live database or run anything.
 
 ## 1. Where we are
 
-The local product works on one machine. On the `aq-ms1` stack (WSL2 desktop:
+The local product works on one machine. On the `aq` stack (WSL2 desktop:
 server, PostgreSQL, aq-graph, aq-git, supervisors, one native worker service) a
 task can be created, offered to the worker, run by a real Claude agent in a
 sandbox, settled and published. The dashboard reads and acts on live data on
@@ -66,9 +66,9 @@ still have lifetime caps (`research/2026-11-13-retention-audit.md`).
 
 | Component | Status against its specs | Evidence |
 | --- | --- | --- |
-| aq-server: local execution (specs 0002, 0003, 0004) | **Live** on one machine. MS0 passed with 1 of 3 required runs (owner waiver). MS1 demoed 2026-11-06; its Windows-suspend drill was a dry run only. | [`implementation/MS0.md`](implementation/MS0.md), [`implementation/MS1.md`](implementation/MS1.md) |
+| aq-server: local execution (specs 0002, 0003, 0004) | **Live** on one machine. MS0 passed with 1 of 3 required runs (owner waiver). AQ demoed 2026-11-06; its Windows-suspend drill was a dry run only. | [`implementation/MS0.md`](implementation/MS0.md), [`implementation/MS1.md`](implementation/MS1.md) |
 | aq-server: agent channel (spec 0006) | Phases 1 to 6 **Live**. Phase 7 stopped before removing the old path; the boat channel is a design note. | aq-worker `docs/implementation/0006-P6.md`, `0006-P7.md` |
-| aq-server: swarm (spec 0007) | Phase 1 **Live** (accepted on rerun 4, 2026-11-09). Phase 2 merged. Phase 3 controls are a draft (aq-server #131, aq-dashboard #105) already deployed on `aq-ms1`. Phases 4 (boat) and 5 (macOS) **Missing**. | aq-worker `docs/implementation/0007-P1.md` |
+| aq-server: swarm (spec 0007) | Phase 1 **Live** (accepted on rerun 4, 2026-11-09). Phase 2 merged. Phase 3 controls are a draft (aq-server #131, aq-dashboard #105) already deployed on `aq`. Phases 4 (boat) and 5 (macOS) **Missing**. | aq-worker `docs/implementation/0007-P1.md` |
 | aq-server: sealed-history retention (spec 0008) | Phase A merged; its offer and worker report rate limits removed 2026-11-13 (0124, on `feat/internal-work`). Phase B, restated 2026-11-13 under [architecture 0006](architecture/0006-records-are-rolling.md) (rolling summaries, task budget summaries, no history caps), is **Missing** and waits on owner answers. The A1 600-attempt soak has not run. | [`implementation/0008-PA-server.md`](implementation/0008-PA-server.md) |
 | aq-server: terminals (specs 0009, 0010) | **Live** on the desktop and a laptop (2026-11-11). | [`handoff/2026-11-11-agents-terminal-workspace.md`](handoff/2026-11-11-agents-terminal-workspace.md) |
 | aq-server: supervisors, manual agents, provider quota | **Live** (2026-11-10). | supervision log |
@@ -123,7 +123,7 @@ describes `main` and the running stack.
 What the routing policy layer still needs, in dependency order:
 
 1. A routing policy document in Settings, carried over from the v1 playbook's
-   policy block and classifier guidance. **Done on `aq-ms1`** (2026-11-12,
+   policy block and classifier guidance. **Done on `aq`** (2026-11-12,
    Intelligence structure revision 4). The field is saved source only; nothing
    reads it yet. The Settings field itself is on aq-server #131, not on `main`.
    The rest of this list is specified in

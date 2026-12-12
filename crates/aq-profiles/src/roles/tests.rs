@@ -49,7 +49,7 @@ id: sandbox
 name: Sandbox
 description: A container.
 harnesses: [claude, codex]
-environment: aq-ms1-docker-local-claude
+environment: aq-docker-local-claude
 confinement: container
 ---
 ## Credentials
@@ -77,7 +77,7 @@ fn env(environment: &str) -> Option<String> {
 #[cfg(feature = "project_environments")]
 #[test]
 fn an_execution_profile_may_name_no_environment() {
-    let source = EXECUTION.replace("environment: aq-ms1-docker-local-claude\n", "");
+    let source = EXECUTION.replace("environment: aq-docker-local-claude\n", "");
     let profile = parse_execution(&source).unwrap();
     assert_eq!(profile.environment, None);
     assert_eq!(profile.to_markdown(), source);

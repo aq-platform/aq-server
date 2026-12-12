@@ -536,6 +536,38 @@ async fn refused_successor(
     successor: Option<holds::Successor>,
     skipped: &mut std::collections::BTreeSet<Uuid>,
 ) -> bool {
+    if decision.outcome.resolved.is_none()
+        && let Some(trace) = decision.outcome.traces.iter().find(|trace| {
+            trace.reason_codes.iter().any(|code| {
+                matches!(
+                    code.as_str(),
+                    "node_does_not_advertise_opencode_on_ollama"
+                        | "node_does_not_advertise_opencode_on_openai"
+                        | "node_does_not_advertise_ollama_model"
+                )
+            })
+        })
+        && let ExecutionTarget::Worker { node_id, .. } = decision.inputs.node.target
+    {
+        aq_role_settings::refusals::record(
+            &state.store.pool,
+            RefusedTask {
+                task: decision.inputs.project.lineage.task_id,
+                project: decision.inputs.project.lineage.project_id,
+            },
+            &OfferRefusal::NodeOpenCodeRouteUnavailable {
+                node_id,
+                provider: trace.provider.clone(),
+                model: trace.model.clone(),
+            },
+            (state.clock)().timestamp_millis(),
+        )
+        .await;
+        let task = decision.inputs.project.lineage.task_id;
+        diagnostics.record(Some(task), "node_opencode_route_unavailable");
+        skipped.insert(task);
+        return true;
+    }
     // Spec 0011 §4: a route this node cannot serve skips a first attempt for the poll; so does
     // a routed task no candidate resolves for (a refused poll took the node out of service).
     let unresolved = decision.inputs.route.is_some() && decision.outcome.resolved.is_none();

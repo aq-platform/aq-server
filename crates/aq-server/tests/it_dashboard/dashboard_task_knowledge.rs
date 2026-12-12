@@ -445,6 +445,7 @@ async fn milestone_command_sets_and_clears_capture_policy_in_work() {
 mod history;
 mod knowledge;
 mod lifecycle;
+mod parent;
 mod routing;
 mod supervisors;
 mod task_creation;

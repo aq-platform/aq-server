@@ -181,7 +181,7 @@ fn container_required_profile_needs_a_qualified_adapter_and_advertised_capabilit
     let (_, input) = fixture();
     let always = required_container();
     // Only for the node-sandbox adapter whose node snapshot advertises
-    // container confinement (MS1 review should-fix 1).
+    // container confinement (AQ review should-fix 1).
     let fixture_harness = input.node.harnesses[0].clone();
     assert_eq!(
         admit_confinement(None, &always, &fixture_harness),

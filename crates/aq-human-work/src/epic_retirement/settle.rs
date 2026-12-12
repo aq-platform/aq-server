@@ -21,6 +21,16 @@ const GATE_TITLE: &str = "Verify epic retirement evidence";
 
 /// Why a plan was refused; the action reports it as an invalid request.
 pub type Refusal = &'static str;
+/// `epic.retirement.restore` of a closure gate whose content changed after
+/// the named revision; the action reports [`Newer`] instead.
+pub const NEWER_CONTENT: Refusal = "the closure gate has content newer than the revision";
+/// Content a restore would discard: the gate's `current` revision holds
+/// content that differs from the requested `revision`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Newer {
+    pub revision: i64,
+    pub current: i64,
+}
 type Planned = Result<Vec<Value>, Refusal>;
 
 fn require(yes: bool, why: Refusal) -> Result<(), Refusal> {
@@ -157,6 +167,7 @@ enum Receipt<'a> {
     Closure(&'a Value),
 }
 
+#[derive(Clone, Copy)]
 pub struct GateRevision<'a> {
     pub tombstone: &'a Value,
     pub snapshot: &'a Value,

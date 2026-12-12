@@ -658,6 +658,10 @@ impl Backend for Providers<'_> {
             ))?;
         let request_digest = journal::request_digest(&request);
         let mut tx = self.pool.begin().await?;
+        #[cfg(feature = "provider_records")]
+        sqlx::query("SELECT pg_advisory_xact_lock(712009)")
+            .execute(&mut *tx)
+            .await?;
         store::lock(&mut tx).await.map_err(internal)?;
         let current = provider_row(&mut tx, &self.available).await?;
         if let Some(receipt) =

@@ -16,7 +16,7 @@ ENV CARGO_BUILD_JOBS=2
 # Optional cargo features for aq-supervisor-host, e.g. supervisor_full_access.
 # Build with the server's feature set: the binary embeds its command registry.
 ARG CARGO_FEATURES=""
-# MS1 CI passes ci-image, as it does for the matching server. The separate
+# AQ CI passes ci-image, as it does for the matching server. The separate
 # playbooks workspace gets the same CI profile settings via Cargo config.
 ARG CARGO_PROFILE=release
 # The target cache is shared by every build of this Dockerfile on the host

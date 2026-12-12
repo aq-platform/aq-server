@@ -87,6 +87,7 @@ fn material_intelligence(f: &Fixture, path: &std::path::Path) -> IntelligenceCon
             allow_enrolled_nodes: false,
             secret_file: Some(path.to_path_buf()),
             delivery_mode: Some(MaterialDeliveryMode::ServerMaterialV1),
+            local_endpoint: false,
         }],
         qualified_harnesses: vec![],
     }
@@ -461,21 +462,50 @@ async fn opencode_chatgpt_auth_fetch_refresh_and_renewal_are_versioned() {
 }
 
 #[tokio::test]
-async fn opencode_api_key_and_ollama_routes_refuse_chatgpt_auth_write_back() {
+async fn opencode_api_key_refuses_chatgpt_auth_write_back_and_ollama_refuses_material() {
     let login = opencode_login("fixture-account", NOW + 20_000);
-    for provider in ["openai", "ollama"] {
-        let (c, _) = opencode_case(provider, CredentialKind::ApiKey, SECRET).await;
-        let response = fetch(&c).await;
-        assert_eq!(response.status(), StatusCode::OK);
-        assert!(
-            !response
-                .headers()
-                .contains_key(material_api::VERSION_HEADER)
-        );
-        assert_eq!(
-            write_back_opencode(&c, 0, &login).await.0,
-            StatusCode::CONFLICT
-        );
+    for kind in [CredentialKind::ApiKey, CredentialKind::SubscriptionLogin] {
+        let bytes = if kind == CredentialKind::ApiKey {
+            SECRET
+        } else {
+            login.as_slice()
+        };
+        let (mut c, _) = opencode_case("openai", kind, bytes).await;
+        if kind == CredentialKind::ApiKey {
+            let response = fetch(&c).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert!(
+                !response
+                    .headers()
+                    .contains_key(material_api::VERSION_HEADER)
+            );
+            assert_eq!(
+                write_back_opencode(&c, 0, &login).await.0,
+                StatusCode::CONFLICT
+            );
+        }
+        // Even with an otherwise valid OpenAI credential and delivery route,
+        // switching the selection to Ollama must never issue a material lease.
+        c.f.selection.choice.provider = "ollama".into();
+        for credential_provider in ["openai", "ollama"] {
+            let registry = c.f.state.config.intelligence.as_ref().unwrap();
+            let mut intelligence = registry.config.clone();
+            intelligence.credentials[0].credential.provider = credential_provider.into();
+            let registry = intelligence.load().unwrap();
+            assert!(matches!(
+                material::issue_for_selection_from(
+                    &registry,
+                    &c.f.selection,
+                    &c.f.profiled.offer.binding,
+                    Uuid::new_v4(),
+                    NOW,
+                    NOW + 1000,
+                    Some(BackendKind::DockerLocal),
+                    None,
+                ),
+                Err(material::MaterialError::Scope)
+            ));
+        }
     }
 }
 

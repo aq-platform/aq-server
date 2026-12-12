@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Re-pin the ms1 stack's sandbox template image and/or session-host helper in the vault config.
+"""Re-pin the aq stack's sandbox template image and/or session-host helper in the vault config.
 
-The template digest and the helper pin (`aq.ms1-host/aq-session-host`: digest, bytes, path)
+The template digest and the helper pin (`aq.host/aq-session-host`: digest, bytes, path)
 appear inside several JSON definition bodies in `[profiled_execution] definition_bodies`. Each
 body's artifact digest is the sha256 of its bytes, other bodies, `qualified_runtimes` and
 `[intelligence] qualified_harnesses` reference bodies as `{id, version, digest}`, and the server
@@ -10,7 +10,7 @@ keeps definitions by id+version and refuses changed content under an old version
 reference follows, and both section revisions increase. The node template follows the same
 references.
 
-  scripts/ms1-repin-template.py CONFIG NATIVE OUT_DIR \\
+  scripts/repin-template.py CONFIG NATIVE OUT_DIR \\
       [--template-digest NEW_HEX --old-template-digest OLD_HEX] [--helper-path PATH]
 
 CONFIG and NATIVE are the current config.toml and native.json. OUT_DIR receives config.toml,
@@ -23,16 +23,17 @@ import argparse
 import copy
 import hashlib
 import json
+import os
 import re
 import sys
 import tomllib
 from pathlib import Path
 from typing import NamedTuple
 
-HELPER = "aq.ms1-host/aq-session-host"
+HELPER = os.environ.get("AQ_STACK_HELPER_ID", "aq.host/aq-session-host")
 COMPOSITE = "aq.claude-result-local-adapter"
 CODEX_COMPOSITE = "aq.codex-docker-result-local-adapter"
-INVENTORY = "aq.scoped-material-presence-qualification/ms1"
+INVENTORY = os.environ.get("AQ_STACK_INVENTORY_ID", "aq.scoped-material-presence-qualification")
 HEX64 = re.compile(r"[0-9a-f]{64}")
 
 
@@ -70,7 +71,7 @@ def validate_digests(parser, args):
 
 
 def arguments(argv=None):
-    p = argparse.ArgumentParser(description="Re-pin the ms1 sandbox template and/or session-host helper.")
+    p = argparse.ArgumentParser(description="Re-pin the aq sandbox template and/or session-host helper.")
     p.add_argument("config", type=Path, help="current vault config.toml")
     p.add_argument("native", type=Path, help="current native.json")
     p.add_argument("out", type=Path, help="output directory")

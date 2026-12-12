@@ -27,7 +27,8 @@ pub(crate) struct Scope {
     blocker: Option<&'static str>,
     requires_workspace: bool,
     supported: bool,
-    /// Services available for this offer; frozen until the attempt ends.
+    /// Services the offer is sealed with (with project environments, every
+    /// requested one); frozen until the attempt ends.
     services: Vec<String>,
 }
 
@@ -139,22 +140,25 @@ pub(crate) async fn work_reason(
     ))
 }
 
+/// The scope an offer is sealed with. With project environments a requested
+/// service stays in it whether or not a node provides it now: placement then
+/// waits for a node that lists a providing environment
+/// (`no_node_has_environment`) instead of offering the task without it.
 pub(crate) async fn scope_at_poll(
     state: &crate::AppState,
     project: Uuid,
     task: Uuid,
 ) -> Result<Scope, AppError> {
+    #[cfg_attr(feature = "project_environments", allow(unused_mut))]
     let mut scope = scope(
         &mut *state.store.pool.acquire().await.map_err(db)?,
         project,
         task,
     )
     .await?;
-    if !scope.services.is_empty() {
-        let binding = crate::project_bindings::current(state, project).await?;
-        let available = available_services(state, &binding.binding).await?;
-        scope.services.retain(|service| available.contains(service));
-    }
+    // Without project environments no node can provide a service.
+    #[cfg(not(feature = "project_environments"))]
+    scope.services.clear();
     Ok(scope)
 }
 
@@ -189,20 +193,22 @@ pub(crate) async fn service_status(
     task: Uuid,
 ) -> Result<Value, AppError> {
     let scope = scope_at_poll(state, project, task).await?;
+    let mut live = std::collections::BTreeSet::new();
+    if !scope.services.is_empty() {
+        let binding = crate::project_bindings::current(state, project).await?;
+        live = available_services(state, &binding.binding).await?;
+    }
     let requested = &scope.evidence["services"];
-    let unavailable: Vec<_> = requested
+    let (available, unavailable): (Vec<_>, Vec<_>) = requested
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|s| {
-            s.as_str()
-                .is_some_and(|s| !scope.services.iter().any(|a| a == s))
-        })
-        .collect();
+        .filter_map(Value::as_str)
+        .partition(|s| scope.services.iter().any(|a| a == s) && live.contains(*s));
     Ok(
-        serde_json::json!({"requested":requested,"available":scope.services,
+        serde_json::json!({"requested":requested,"available":available,
         "unavailable":unavailable,"message": if unavailable.is_empty() { None } else {
-            Some("Requested workspace services are unavailable: no live worker lists an allowed environment providing them. AQ will use the ordinary environment and recheck on the next attempt.")
+            Some("Requested workspace services are unavailable: no live worker lists an allowed environment providing them. AQ offers the task once a node runs an environment that provides them.")
         }}),
     )
 }
