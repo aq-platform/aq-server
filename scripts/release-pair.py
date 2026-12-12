@@ -120,6 +120,8 @@ def load_receipt(commit, features):
                 "invalid release receipt archive contents")
         receipt = json.loads(archive.read(RECEIPT_FILE))
     expected = receipt_body(commit, features, run_id, attempt, receipt["server_digest"], receipt["supervisor_digest"])
+    require(receipt.get("features") == features,
+            f"release receipt feature set mismatch: expected {features!r}, got {receipt.get('features')!r}")
     require(receipt == expected, "release receipt identity or feature set does not match the requested release")
     return receipt
 
@@ -137,8 +139,9 @@ def pull_image(kind, digest, commit, features):
     image = inspect_image(ref)
     require(ref in image["RepoDigests"], f"{kind} image OCI digest mismatch")
     labels = image["Config"]["Labels"] or {}
-    require(labels.get(REVISION_LABEL) == commit and labels.get(FEATURES_LABEL) == features,
-            f"{kind} image revision or feature set mismatch")
+    require(labels.get(REVISION_LABEL) == commit, f"{kind} image revision mismatch")
+    require(labels.get(FEATURES_LABEL) == features,
+            f"{kind} image feature set mismatch: expected {features!r}, got {labels.get(FEATURES_LABEL)!r}")
     return image["Id"]
 
 
