@@ -361,7 +361,7 @@ async fn collect_with_lane(
     let association = input.association()?;
     let file = async {
         let started = now(state)?;
-        let registry = state.config.intelligence.clone().ok_or_else(unavailable)?;
+        let registry = state.intelligence().ok_or_else(unavailable)?;
         let source = crate::profiled_execution::login_refresh::lease_source(
             &state.store.pool,
             &registry,

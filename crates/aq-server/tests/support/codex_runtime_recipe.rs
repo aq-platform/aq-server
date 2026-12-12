@@ -487,6 +487,8 @@ pub fn prepare(input: PrepareInput<'_>) -> Result<Prepared> {
     )?;
     let capabilities = capabilities()?;
     let harness = aq_selection::InstalledHarness {
+        template_harness_qualifications: Default::default(),
+        ollama_models: Vec::new(),
         harness: "codex".into(),
         cli_version: "0.166.0".into(),
         adapter: adapter.clone(),
@@ -627,6 +629,7 @@ impl Prepared {
                 allow_enrolled_nodes: false,
                 secret_file: Some(secret_file),
                 delivery_mode: Some(MaterialDeliveryMode::ServerMaterialV1),
+                local_endpoint: false,
             }],
             qualified_harnesses: vec![self.harness.clone()],
         };

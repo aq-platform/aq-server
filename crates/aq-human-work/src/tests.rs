@@ -191,7 +191,7 @@ fn a_stopped_holding_attempt_is_held_not_running() {
     assert_eq!(r["state"], "running");
     assert_eq!(r["reasons"], json!([]));
 
-    // QA P1-01: the MS1 cancel drill's attempt finished with stop proof.
+    // QA P1-01: the AQ cancel drill's attempt finished with stop proof.
     let cancelled =
         Hold::from_authority(a, &authority("finished", "stopped", json!(Uuid::new_v4())));
     let r = readiness(

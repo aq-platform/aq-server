@@ -1,7 +1,7 @@
-# Live acceptance runbook: playbook authoring and routing on aq-ms1
+# Live acceptance runbook: playbook authoring and routing on aq
 
 **Status:** written 2026-11-13 on `feat/internal-work` at `be84c01a`. **Not
-executed.** Nothing in this document has been run against `aq-ms1`.
+executed.** Nothing in this document has been run against `aq`.
 
 **Changed by [spec 0014](../specs/0014-roles-and-profiles.md) (2026-11-16).**
 The Settings routes named below moved: the routing text is read and saved at
@@ -27,12 +27,12 @@ Sources: plan `docs/superpowers/plans/2026-11-13-playbook-authoring.md`
 [architecture 0006](../architecture/0006-records-are-rolling.md),
 [internal work operations](internal-work.md), [row retention](row-retention.md).
 Commands follow the last live rollout, whose runbook is on the owner's
-machine at `~/.local/share/aq-ms1/internal-work-rollout-20261113T045801Z/RUNBOOK.md`
+machine at `~/.local/share/aq/internal-work-rollout-20261113T045801Z/RUNBOOK.md`
 ("the 0119 runbook" below).
 
 ## Rules
 
-- The owner approves each numbered section before it runs. No `aq-ms1-*`
+- The owner approves each numbered section before it runs. No `aq-*`
   container is touched outside an approved step.
 - Run one step at a time. Stop at the first check that fails.
 - Never print a login file, a token or a database password. Never read
@@ -47,7 +47,7 @@ machine at `~/.local/share/aq-ms1/internal-work-rollout-20261113T045801Z/RUNBOOK
 ## 0. Shell setup (every new shell)
 
 ```bash
-B=/home/jkern/.local/share/aq-ms1
+B=/home/jkern/.local/share/aq
 R=$B/playbook-authoring-rollout-$(date -u +%Y%m%dT%H%M%SZ)   # first shell only; reuse the same R afterwards
 mkdir -p "$R" && chmod 700 "$R"
 API=http://127.0.0.1:28080
@@ -73,9 +73,9 @@ runbook.
 | 1.6 | Back up the live database (the engine schema `aq_playbooks` is inside `agent_q`): | | |
 
 ```bash
-docker exec aq-ms1-postgres-1 sh -c 'export PGPASSWORD="$(cat /run/secrets/postgres_password)"; exec pg_dump -h 127.0.0.1 -U agent_q -d agent_q -Fc' > "$R/database-before.dump"
+docker exec aq-postgres-1 sh -c 'export PGPASSWORD="$(cat /run/secrets/postgres_password)"; exec pg_dump -h 127.0.0.1 -U agent_q -d agent_q -Fc' > "$R/database-before.dump"
 chmod 600 "$R/database-before.dump"; sha256sum "$R/database-before.dump" > "$R/database-before.dump.sha256"
-docker exec -i aq-ms1-postgres-1 pg_restore -l < "$R/database-before.dump" | grep -c 'TABLE DATA'
+docker exec -i aq-postgres-1 pg_restore -l < "$R/database-before.dump" | grep -c 'TABLE DATA'
 ```
 
 Expected: a dump of tens of MB and a `TABLE DATA` count in the hundreds. An
@@ -102,7 +102,7 @@ them, before the live database is touched. The live stack is not changed in
 this section.
 
 2.1. Restore the dump into a throwaway PostgreSQL that is not part of the
-`aq-ms1` Compose project (its name must not start with `aq-ms1-`), on its own
+`aq` Compose project (its name must not start with `aq-`), on its own
 port. It needs the same PostgreSQL major version, the roles the dump refers
 to (`agent_q`, and the engine role `aq_playbook`, see
 `scripts/dev-playbook-db.sh`), then:
@@ -114,9 +114,9 @@ in the copy. Rollback: remove the throwaway container and its volume.
 2.2. Start the new server image against the copy, with a copy of the vault
 (config, the playbook engine connection file pointed at the copy, and the
 engine keyring, without which the engine cannot open its state), on ports
-other than 28080/28081. `scripts/ms1-demo.sh` runs a second stack with
-`AQ_MS1_PROJECT`, `AQ_MS1_ADMIN_PORT`, `AQ_MS1_WORKER_PORT` and
-`AQ_MS1_GRAPH_PORT`. No worker, no internal-work host and no login is given
+other than 28080/28081. `scripts/demo.sh` runs a second stack with
+`AQ_STACK_PROJECT`, `AQ_STACK_ADMIN_PORT`, `AQ_STACK_WORKER_PORT` and
+`AQ_STACK_GRAPH_PORT`. No worker, no internal-work host and no login is given
 to the rehearsal. **(command to confirm)** Rollback: stop and remove the
 rehearsal stack.
 
@@ -271,7 +271,7 @@ q -c "SELECT version, applied_at FROM public.schema_migrations WHERE version > 1
 curl -fsS "$API/api/playbooks/status"; echo
 ```
 
-Expected: only `aq-ms1-server-1` is recreated and becomes healthy; the state
+Expected: only `aq-server-1` is recreated and becomes healthy; the state
 format is the newest migration number; one ledger row per new migration; the
 playbook status answers 200. If the server exits on `55P03`, run the `up`
 command again. If playbook status answers 503, read its `message` (it names
@@ -280,7 +280,7 @@ Then check the drain as in 2.5, against the live database.
 Rollback: before this step, reinstall the saved override. After it, the
 restore in section 11.
 
-4.4. **Dashboard** (after the server). On `aq-ms1` the bundle is mounted
+4.4. **Dashboard** (after the server). On `aq` the bundle is mounted
 into the server container by the same override, so it switched in 4.3.
 Verify with the 0119 rollout's `verify-bundle.py` against the new bundle's
 `dashboard-manifest.json`, then open `http://127.0.0.1:28080/` and go to
@@ -292,19 +292,19 @@ the previous bundle and recreate the server.
 keeping its volumes (config, logins, native, homes, scratch):
 
 ```bash
-docker stop aq-ms1-internal-work && docker rm aq-ms1-internal-work
+docker stop aq-internal-work && docker rm aq-internal-work
 ```
 
 then the `docker create … "$SUP_IMG" internal /config/internal.json`,
-`docker network connect aq-ms1_edge aq-ms1-internal-work` and `docker start`
+`docker network connect aq_edge aq-internal-work` and `docker start`
 of the 0119 runbook step D5, unchanged except for the image (the running
 container uses `--cpus 1.0`). Then:
 
 ```bash
-docker inspect aq-ms1-internal-work --format '{{.State.Status}} restarts={{.RestartCount}}'
-docker logs aq-ms1-internal-work 2>&1 | tail -5
-docker exec aq-ms1-internal-work ls -l /usr/local/libexec/aq-playbooks
-docker exec aq-ms1-internal-work /usr/local/libexec/aq-playbooks --help
+docker inspect aq-internal-work --format '{{.State.Status}} restarts={{.RestartCount}}'
+docker logs aq-internal-work 2>&1 | tail -5
+docker exec aq-internal-work ls -l /usr/local/libexec/aq-playbooks
+docker exec aq-internal-work /usr/local/libexec/aq-playbooks --help
 ```
 
 Expected: `running restarts=0`, no log lines, the engine CLI root-owned, and
@@ -414,8 +414,8 @@ The tests used fake model CLIs. These four need the real logins.
 6.1. **Claude enforces `Bash(aq-playbooks:*)`.** First the flags, help only:
 
 ```bash
-docker exec --user 10002:10002 -e HOME=/tmp aq-ms1-internal-work /opt/claude/claude --version
-docker exec --user 10002:10002 -e HOME=/tmp aq-ms1-internal-work /opt/claude/claude --help | grep -E -- '--tools|--allowedTools|--disallowedTools|--permission-mode'
+docker exec --user 10002:10002 -e HOME=/tmp aq-internal-work /opt/claude/claude --version
+docker exec --user 10002:10002 -e HOME=/tmp aq-internal-work /opt/claude/claude --help | grep -E -- '--tools|--allowedTools|--disallowedTools|--permission-mode'
 ```
 
 Expected: the version mounted, and each flag listed (`--max-turns` is
@@ -435,7 +435,7 @@ override so no agent work starts, and stop.
 (5.6), and while it runs:
 
 ```bash
-docker top aq-ms1-internal-work
+docker top aq-internal-work
 ```
 
 Expected: the Codex processes belong to uid 10002. The run's transcript
@@ -477,7 +477,7 @@ Create both tasks in such a project, from the dashboard (Work > new task).
 | Simple | A chore: "Chore: update the copyright year in the README footer." | Level Simple, high effort ("Chores and syncs are Simple, high effort"). Low risk. No restriction to Claude or Codex. |
 | Complex | "Write the implementation plan for moving the session table to a new schema, including the database migration." | Level Complex, high effort (plans are Complex). High risk (database migrations), so Claude or Codex only; planning goes to Claude first, Codex only when Claude cannot take it. Not Deep. |
 
-On `aq-ms1` only harnesses that Settings offers can appear in a route. At
+On `aq` only harnesses that Settings offers can appear in a route. At
 the 0119 rollout only the Claude harness was qualified, so "who may take it"
 may list Claude alone.
 
@@ -591,7 +591,7 @@ progress. Below 10 000 rows a table simply grows; that is correct.
 
 ```bash
 q -c "SELECT count(*), count(DISTINCT node_id) FROM profiled_presence_operations"
-docker logs aq-ms1-server-1 2>&1 | grep rows_deleted | grep profiled_presence_operations | tail -3
+docker logs aq-server-1 2>&1 | grep rows_deleted | grep profiled_presence_operations | tail -3
 ```
 
 Expected: the count falls by up to 4 096 every 10 minutes until it is near
@@ -661,7 +661,7 @@ change. Pausing the host project (binding `enabled=false`) does not refuse an
 projects, while the host project's own tasks, delivery and decision answers
 stay paused until the binding is enabled again. A project-scoped namespace
 (`installation_routing = false`) is refused while its project is disabled.
-`ms1-deploy.py` checks the installation driver after each server release when
+`deploy.py` checks the installation driver after each server release when
 `[deploy] playbook_namespace` is set.
 
 9.6. **Other signs.** Internal-work host log lines (`claim failed`,
@@ -714,15 +714,15 @@ step 1.6: task updates, results, mail, Settings saves, internal runs, the
 authored playbook.
 
 1. Quiesce (1.4). Switch routing off.
-2. `docker stop aq-ms1-internal-work && docker rm aq-ms1-internal-work`,
+2. `docker stop aq-internal-work && docker rm aq-internal-work`,
    then recreate it from the previous image (0119 runbook D5).
 3. Reinstall the saved Compose override and the saved vault config.
-4. `docker stop aq-ms1-server-1`. Drop what migrations 0121 to the newest
+4. `docker stop aq-server-1`. Drop what migrations 0121 to the newest
    created and the dump does not contain (tables `playbook_sources`,
    `playbook_authoring_runs`, `playbook_source_grants`,
    `internal_task_transcripts`; function `playbook_run_finished`; the
    engine's new `aq_playbooks` tables), then restore:
-   `docker exec -i aq-ms1-postgres-1 sh -c 'export PGPASSWORD="$(cat /run/secrets/postgres_password)"; exec pg_restore -h 127.0.0.1 -U agent_q -d agent_q --clean --if-exists --single-transaction --exit-on-error' < "$R/database-before.dump"`.
+   `docker exec -i aq-postgres-1 sh -c 'export PGPASSWORD="$(cat /run/secrets/postgres_password)"; exec pg_restore -h 127.0.0.1 -U agent_q -d agent_q --clean --if-exists --single-transaction --exit-on-error' < "$R/database-before.dump"`.
    **(command to confirm: the exact DROP list, checked against the final
    migrations and a rehearsal restore in section 2)**
 5. Start the previous server image with the `before` mode of `compose.sh`.

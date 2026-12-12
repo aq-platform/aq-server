@@ -872,6 +872,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "aq-provider-records"
+version = "0.1.0"
+dependencies = [
+ "aq-accounting",
+ "aq-admission 0.1.13",
+ "aq-harness-catalog",
+ "aq-intelligence-config",
+ "aq-selection",
+ "aq-settings",
+ "async-trait",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "sqlx-postgres",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
 name = "aq-release"
 version = "0.1.0"
 dependencies = [
@@ -1022,6 +1041,7 @@ dependencies = [
  "aq-delivery",
  "aq-environment-templates",
  "aq-environments",
+ "aq-harness-catalog",
  "aq-history-caps",
  "aq-host-control",
  "aq-human-cursor",
@@ -1047,6 +1067,7 @@ dependencies = [
  "aq-project-policy",
  "aq-protocol",
  "aq-provider-quota",
+ "aq-provider-records",
  "aq-release",
  "aq-request-site",
  "aq-research",

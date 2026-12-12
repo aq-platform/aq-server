@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Re-pin an aq-ms1 project's starting commit to its repository's current main.
+"""Re-pin an aq project's starting commit to its repository's current main.
 
 A project whose source is `immutable` in `[profiled_execution] projects` starts every task
 from one fixed commit. Nothing moves that pin, so work merged on GitHub after the project was
 set up is invisible to its tasks. Until the server can follow a branch that others push to,
 run this after merges and before queuing work that must see them:
 
-  scripts/ms1-repin-project.py PROJECT_ID            # show what would change
-  scripts/ms1-repin-project.py PROJECT_ID --apply    # change the config and restart the server
+  scripts/repin-project.py PROJECT_ID            # show what would change
+  scripts/repin-project.py PROJECT_ID --apply    # change the config and restart the server
 
 It syncs main in the stack's central aq-git, retains that commit (a retention handle holds
 exactly one commit), rewrites the project's entry in the vault config, raises the
@@ -27,6 +27,7 @@ proves only that the server restarted and is healthy after the config was writte
 """
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -35,7 +36,7 @@ import tomllib
 from typing import NamedTuple
 import uuid
 
-STACK = "aq-ms1"
+STACK = os.environ.get("COMPOSE_PROJECT_NAME", "aq")
 CONFIG = "/vault/settlement/config.toml"
 BRANCH = "refs/heads/main"
 
@@ -110,7 +111,7 @@ def holds_commit(retained, head):
 
 def retain_main(repository, tag):
     def op(step):
-        return str(uuid.uuid5(uuid.NAMESPACE_URL, f"ms1-repin-{repository}-{tag}-{step}"))
+        return str(uuid.uuid5(uuid.NAMESPACE_URL, f"repin-{repository}-{tag}-{step}"))
     synced = git_request(repository, "repo.sync", dict(refs=[BRANCH]), mutation=op("sync"))
     head = synced.get("refs", {}).get(BRANCH)
     if not (isinstance(head, str) and len(head) == 40):

@@ -93,6 +93,24 @@ impl std::fmt::Debug for Definition {
             .finish()
     }
 }
+/// The configured bodies and, with `provider_records`, the composite adapter
+/// definitions and harness qualifications generated from the records.
+#[cfg_attr(not(feature = "provider_records"), allow(unused_variables))]
+pub fn with_generated<'a>(
+    state: &AppState,
+    configured: &'a [Definition],
+) -> std::borrow::Cow<'a, [Definition]> {
+    #[cfg(feature = "provider_records")]
+    {
+        let generated = crate::provider_records::generated_definitions(state);
+        if !generated.is_empty() {
+            let known = |d: &&Definition| !configured.iter().any(|c| c.artifact == d.artifact);
+            let extra = generated.iter().filter(known).cloned();
+            return std::borrow::Cow::Owned(configured.iter().cloned().chain(extra).collect());
+        }
+    }
+    std::borrow::Cow::Borrowed(configured)
+}
 pub fn validate_catalog(definitions: &[Definition]) -> Result<(), String> {
     if definitions.len() > MAX_DEFINITIONS {
         return Err("definition catalog count bound".into());
@@ -133,12 +151,12 @@ pub async fn retain_required(
     }
     let mut seen = BTreeSet::new();
     let mut bodies = Vec::new();
+    let all = with_generated(state, &config.definition_bodies);
     for artifact in required {
         if !seen.insert((artifact.id.clone(), artifact.version.clone())) {
             return Err(unavailable());
         }
-        let body = config
-            .definition_bodies
+        let body = all
             .iter()
             .find(|d| d.artifact == *artifact)
             .ok_or_else(unavailable)?;
@@ -189,6 +207,8 @@ pub async fn catalog<'e>(
     db: impl sqlx::PgExecutor<'e>,
 ) -> Result<aq_environments::Catalog<'_>, AppError> {
     let bodies = (state.config.profiled_execution.as_deref()).map(|c| &c.definition_bodies[..]);
+    // Generated definitions (provider records) are looked up beside this
+    // catalog (`with_generated`); the catalog borrows the boot config only.
     let defs = (bodies.unwrap_or_default().iter()).map(|d| (&d.artifact, d.body.as_str()));
     let boot = aq_environments::BootEnvironments::new(defs, state.config.templates.as_deref());
     // A historical test store, older than migration 0172, has no versions.

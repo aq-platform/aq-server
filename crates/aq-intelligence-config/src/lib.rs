@@ -24,6 +24,11 @@ pub struct CredentialConfig {
     pub secret_file: Option<PathBuf>,
     #[serde(default)]
     pub delivery_mode: Option<MaterialDeliveryMode>,
+    /// Spec 0022: a credential-free local endpoint (OpenCode with Ollama). It
+    /// has no secret file and no delivery mode, and it is provisionable while
+    /// enabled. Only provider records set it.
+    #[serde(default)]
+    pub local_endpoint: bool,
 }
 fn enrolled_by_default() -> bool {
     true
@@ -119,6 +124,7 @@ impl std::fmt::Debug for CredentialConfig {
             .field("allowed_node_ids", &self.allowed_node_ids)
             .field("allow_enrolled_nodes", &self.allow_enrolled_nodes)
             .field("delivery_mode", &self.delivery_mode)
+            .field("local_endpoint", &self.local_endpoint)
             .field(
                 "secret_file",
                 &self.secret_file.as_ref().map(|_| "<protected>"),
@@ -223,9 +229,12 @@ impl SourcePolicy {
 impl CredentialConfig {
     fn valid_placement(&self) -> bool {
         let file_present = self.delivery_mode.is_none() || self.secret_file.is_some();
+        let credential_free =
+            !self.local_endpoint || (self.secret_file.is_none() && self.delivery_mode.is_none());
         let valid_nodes = self.allowed_node_ids.len() <= 256
             && !self.allowed_node_ids.iter().any(uuid::Uuid::is_nil);
         file_present
+            && credential_free
             && valid_nodes
             && self.allowed_node_ids.iter().collect::<BTreeSet<_>>().len()
                 == self.allowed_node_ids.len()
@@ -289,7 +298,8 @@ impl CredentialConfig {
             }
             None => None,
         };
-        credential.provisionable = credential.enabled && fingerprint.is_some();
+        credential.provisionable =
+            credential.enabled && (fingerprint.is_some() || self.local_endpoint);
         if self.delivery_mode.is_some() && credential.provisionable {
             credential.material_owner = Some(material_owner(&credential)?);
         }
@@ -580,6 +590,21 @@ mod tests {
             config.installed_harnesses(&[qualification]).unwrap()[0].harness,
             "antigravity"
         );
+        let mut static_route = config.clone();
+        static_route.qualified_harnesses[2]
+            .template_harness_qualifications
+            .insert(
+                "opencode-ollama".into(),
+                aq_selection::harness_catalog::opencode_ollama_qualification(),
+            );
+        static_route.qualified_harnesses[2].ollama_models = vec!["qwen3.5:9b".into()];
+        let legacy = static_route
+            .installed_harnesses(std::slice::from_ref(
+                &static_route.qualified_harnesses[2].qualification,
+            ))
+            .unwrap();
+        assert!(legacy[0].template_harness_qualifications.is_empty());
+        assert!(legacy[0].ollama_models.is_empty());
         config.qualified_harnesses[3].adapter.id =
             aq_selection::Text::new("aq.antigravity-result-local-adapter").unwrap();
         assert_eq!(

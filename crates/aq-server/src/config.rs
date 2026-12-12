@@ -39,6 +39,11 @@ pub struct Config {
         deserialize_with = "crate::intelligence::config::deserialize_registry"
     )]
     pub intelligence: Option<std::sync::Arc<crate::intelligence::config::LoadedRegistry>>,
+    /// Spec 0022 §2: the registry and definitions generated from provider
+    /// records, rebuilt at the admission fence. Never configured.
+    #[cfg(feature = "provider_records")]
+    #[serde(skip)]
+    pub provider_records: crate::provider_records::Live,
     #[serde(
         default,
         deserialize_with = "crate::profiled_execution::config::deserialize"
@@ -488,6 +493,8 @@ mod tests {
             templates: None,
             #[cfg(feature = "project_environments")]
             environment_base: None,
+            #[cfg(feature = "provider_records")]
+            provider_records: Default::default(),
             format_version: 1,
             environment: env,
             server: ServerConfig {

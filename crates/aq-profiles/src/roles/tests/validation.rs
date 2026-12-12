@@ -52,7 +52,7 @@ fn default_execution_profile_pins_the_sandbox_and_limits() {
     assert_eq!(snapshot.execution_profiles().count(), 1);
     let sandbox = snapshot.execution("sandbox").unwrap();
     assert_eq!(sandbox.harnesses, ["claude"]);
-    assert_eq!(sandbox.environment, env("aq-ms1-docker-local-claude"));
+    assert_eq!(sandbox.environment, env("aq-docker-local-claude"));
     assert_eq!(sandbox.confinement, Confinement::Container);
     assert_eq!(sandbox.credentials["claude"], "owner-claude-subscription");
     assert_eq!(
@@ -452,6 +452,13 @@ fn compile_collects_parse_and_validation_problems() {
         validation,
         "role `reviewer`: execution: no execution profile `nowhere` exists"
     );
+}
+
+#[test]
+fn opencode_execution_can_omit_credentials_for_node_local_ollama() {
+    let mut documents = set();
+    documents.execution[0].harnesses.push("opencode".into());
+    assert!(validate(documents, &defaults(), &limits()).is_ok());
 }
 #[test]
 fn harnesses_are_the_catalog_harnesses_and_gemini() {

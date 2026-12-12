@@ -49,6 +49,7 @@ fn registry(path: Option<std::path::PathBuf>) -> IntelligenceConfig {
             allow_enrolled_nodes: false,
             secret_file: path,
             delivery_mode: None,
+            local_endpoint: false,
         }],
         qualified_harnesses: vec![],
     }
@@ -98,6 +99,8 @@ async fn setup(reg: IntelligenceConfig) -> (TestDb, AppState, Router) {
 }
 mod enrollment;
 mod observations;
+#[cfg(feature = "provider_records")]
+mod provider_records;
 mod requests;
 use enrollment::{Node, enrolled_inventory, inventory_of};
 use requests::{Session, call, configured, machine, register};

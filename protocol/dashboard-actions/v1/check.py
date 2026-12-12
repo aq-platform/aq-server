@@ -17,7 +17,7 @@ def load(name):
 def canonical(value):
     return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode()
 TYPED = ('task.graph.create', 'task.edit', 'task.activate', 'task.activate.subtree', 'task.complete', 'task.reopen', 'task.cancel', 'task.delete', 'task.retry', 'task.reprioritize', 'task.role.set', 'task.route.set', 'task.route.clear', 'task.dependency.add',
-         'task.dependency.remove', 'knowledge.author', 'knowledge.correct', 'knowledge.verify',
+         'task.dependency.remove', 'task.parent.set', 'knowledge.author', 'knowledge.correct', 'knowledge.verify',
          'knowledge.retire', 'knowledge.restore')
 def validate_task(task):
     assert task['title'].strip() and len(task['title']) <= 512
@@ -107,6 +107,8 @@ def validate_typed(value):
         assert -1_000_000 <= payload['priority'] <= 1_000_000
     if kind == 'task.role.set' and payload.get('role') is not None:
         assert payload['role'].strip() and len(payload['role'].encode()) <= 128
+    if kind == 'task.parent.set':
+        assert value['reason'].strip() and payload.get('parent_id') != subject['id']
     if kind == 'task.route.set':
         assert payload['class'].split('-')[0] in ('simple', 'standard', 'complex', 'deep')
         assert payload['class'].split('-')[1] in ('low', 'medium', 'high', 'max')
@@ -213,4 +215,4 @@ for contract in compat['read']['data']['contracts']:
 assert len(compat['read']['data']['contracts']) == 2
 assert compat['read']['api_version'] == 'dashboard-read-1'
 validate_request(load('request-task-create-metadata'))
-print('28 requests, 5 dispositions, current-versions conflicts, 10 errors, cursor, replay, invalid and compatibility fixtures passed')
+print('29 requests, 5 dispositions, current-versions conflicts, 10 errors, cursor, replay, invalid and compatibility fixtures passed')

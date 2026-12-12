@@ -75,6 +75,9 @@ fn task_and_worker_summary(kind: &str) -> Option<&'static str> {
             "Make one task block another; with resume_held, a task held at a limit waits on it instead"
         }
         "task.dependency.remove" => "Remove a blocking dependency between two tasks",
+        "task.parent.set" => {
+            "Set, replace or clear an existing task's parent (a live, open task of the same project), with a reason"
+        }
         "task.edit" => "Edit a task's title, body, acceptance criteria, labels or story points",
         "task.reopen" => {
             "Reopen an unattempted task, or recover a completed task by naming its unretained result and giving a reason"

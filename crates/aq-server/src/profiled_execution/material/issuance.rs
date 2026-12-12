@@ -41,6 +41,9 @@ pub fn issue_for_selection_from(
     backend_kind: Option<aq_selection::BackendKind>,
     head: Option<&HeadSource>,
 ) -> Result<MaterialLease, MaterialError> {
+    if selection.choice.is_local_ollama() {
+        return Err(MaterialError::Scope);
+    }
     let ExecutionTarget::Worker { node_id, boot_id } = selection.target else {
         return Err(MaterialError::Scope);
     };
