@@ -7,8 +7,8 @@ on `aq-command-registry/provider_records`). Slice 1 is
 
 ## What a record is
 
-One row in `provider_records` (migration 0276) per provider account:
-provider id, a catalog credential kind, account and endpoint references,
+Each provider account has one row in `provider_records` with its provider id,
+a catalog credential kind, account and endpoint references,
 machines (`"all"` or a list of node ids), an optional shared login or key
 file on the server host (`source_file`), and for a credential-free local
 endpoint (`credential_kind = "none"`) a host and port per machine. The
