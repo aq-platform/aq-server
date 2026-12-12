@@ -892,3 +892,49 @@ async fn control_sends_node_count_only_to_schema_two_and_counts_are_per_node() {
         );
     }
 }
+
+/// Spec 0022 (aq-protocol 0.1.7): a schema-3 control request may report the node's harness
+/// bundles with or without `bundle_digest`. The report is checked, not stored, and the reply
+/// carries the schema-2 fields and no desired set.
+#[tokio::test]
+async fn control_accepts_a_schema_three_bundle_report_and_refuses_a_malformed_one() {
+    let h = harness().await;
+    let r = enroll(&h).await;
+    let (status, body) = post_slots(&h, Some(&r.credential), slots_body("bundles-desk", 1)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let control = |body: Value| {
+        send(
+            &h.worker,
+            "POST",
+            "/v1/worker/control",
+            Some(&r.credential),
+            Some(body),
+        )
+    };
+    let digest = "1b46028b579c9e14ddff352caa5d921a4e9c6bd81cdfa936ab4c48ec5c217210";
+    let bundle = |digest: Option<&str>| {
+        let mut b = json!({"name": "antigravity", "version": "1.5.25", "installed": true});
+        if let Some(d) = digest {
+            b["bundle_digest"] = json!(d);
+        }
+        b
+    };
+    for report in [vec![bundle(Some(digest))], vec![bundle(None)], vec![]] {
+        let (status, body) = control(json!({"schema_version": 3, "harnesses": report})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["schema_version"], 3);
+        assert_eq!(body["slots"], 1);
+        assert!(body.get("limits").is_some());
+        assert!(body.get("harnesses").is_none(), "{body}");
+    }
+    let upper = digest.to_uppercase();
+    for refused in [
+        json!({"schema_version": 3, "harnesses": [bundle(Some(&upper))]}),
+        json!({"schema_version": 3, "harnesses": [bundle(Some(&digest[1..]))]}),
+        json!({"schema_version": 2, "harnesses": [bundle(Some(digest))]}),
+        json!({"schema_version": 4}),
+    ] {
+        let (status, body) = control(refused.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused} -> {body}");
+    }
+}
