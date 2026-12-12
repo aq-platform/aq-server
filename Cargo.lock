@@ -167,7 +167,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "bytes",
  "chrono",
+ "http-body-util",
  "libc",
  "reqwest",
  "serde",
@@ -2365,6 +2367,7 @@ dependencies = [
  "http",
  "http-body",
  "pin-project-lite",
+ "tokio",
 ]
 
 [[package]]
