@@ -71,6 +71,10 @@ pub trait DeliveryPort: Send + Sync {
     /// unannounced first. `project` limits them to one project. Results with a
     /// decision on them, or revoked/cancelled attempts, are not returned.
     async fn pending(&self, project: Option<Uuid>, limit: u32) -> Result<Vec<Pending>>;
+    /// Recheck dispatch authority at enqueue time, after the Graph read.
+    async fn lock_announcement(&self, _db: &mut PgConnection, _pending: &Pending) -> Result<bool> {
+        Ok(true)
+    }
     /// The latest result of `task`, if it has one.
     async fn latest(&self, task: Uuid) -> Result<Option<Latest>>;
     /// Read the same facts inside the caller's delivery transaction.
@@ -102,13 +106,15 @@ impl DeliveryPort for PgDelivery {
             "SELECT a.task_id,(l.execution_spec#>>'{task,workspace_id}')::uuid AS workspace_id,\
              (l.execution_spec#>>'{lifecycle,project_id}')::uuid AS project_id,a.attempt_id,h.report_id \
              FROM execution_attempts a \
+             JOIN nodes n ON n.id=a.node_id \
              JOIN delivery_git_grants g ON g.attempt_id=a.attempt_id \
              JOIN profiled_authority_hot ah ON ah.attempt_id=a.attempt_id \
              JOIN profiled_result_heads h ON h.attempt_id=a.attempt_id \
              JOIN profiled_result_reports r ON (r.attempt_id,r.report_id)=(h.attempt_id,h.report_id) \
              JOIN profiled_launches l ON l.attempt_id=a.attempt_id \
              LEFT JOIN delivery_tasks t ON t.task_id=a.task_id \
-             WHERE a.kind='profiled_v1' AND a.holds_task AND ah.state#>>'{stop,kind}'='stopped' \
+             WHERE a.kind='profiled_v1' AND a.holds_task AND n.revoked_at IS NULL \
+             AND ah.state#>>'{stop,kind}'='stopped' \
              AND ah.state->'revoked'='false'::jsonb AND ah.state->>'cancellation_id' IS NULL \
              AND ($1::uuid IS NULL OR (l.execution_spec#>>'{lifecycle,project_id}')::uuid=$1) \
              AND NOT EXISTS(SELECT 1 FROM delivery_decisions d WHERE d.result_id=h.report_id) \
@@ -133,6 +139,25 @@ impl DeliveryPort for PgDelivery {
                 result_id: r.get("report_id"),
             })
             .collect())
+    }
+
+    async fn lock_announcement(&self, db: &mut PgConnection, pending: &Pending) -> Result<bool> {
+        let eligible: Option<bool> = sqlx::query_scalar(
+            "SELECT true FROM execution_attempts a
+             JOIN nodes n ON n.id=a.node_id
+             JOIN profiled_authority_hot ah USING(attempt_id)
+             JOIN profiled_result_heads h USING(attempt_id)
+             WHERE a.attempt_id=$1 AND h.report_id=$2 AND a.holds_task
+               AND n.revoked_at IS NULL AND ah.state->'revoked'='false'::jsonb
+               AND ah.state->>'cancellation_id' IS NULL
+               AND ah.state#>>'{stop,kind}'='stopped'
+             FOR SHARE OF n,a,ah SKIP LOCKED",
+        )
+        .bind(pending.attempt_id)
+        .bind(pending.result_id)
+        .fetch_optional(db)
+        .await?;
+        Ok(eligible.is_some())
     }
 
     async fn latest(&self, task: Uuid) -> Result<Option<Latest>> {
@@ -591,6 +616,7 @@ async fn recover_held_delivery(
          l.execution_spec#>>'{source,repository_binding_generation}' AS repository_generation
          FROM delivery_decisions d JOIN profiled_result_heads h ON h.report_id=d.result_id
          JOIN execution_attempts a ON a.attempt_id=h.attempt_id AND a.task_id=d.task_id
+         JOIN nodes n ON n.id=a.node_id
          JOIN profiled_launches l ON l.attempt_id=a.attempt_id
          JOIN profiled_authority_hot ah ON ah.attempt_id=a.attempt_id
          JOIN delivery_git_grants g ON g.attempt_id=a.attempt_id
@@ -615,7 +641,7 @@ async fn recover_held_delivery(
              AND convert_from(r.report_bytes,'UTF8')::jsonb->>'outcome'='success'
              ORDER BY o.completed_at_ms DESC,o.operation_id DESC LIMIT 1
          ) check_run ON d.reason IN ('returns_exhausted','not_mergeable','checks_timed_out',$3)
-         WHERE d.decision='held' AND a.holds_task
+         WHERE d.decision='held' AND a.holds_task AND n.revoked_at IS NULL
          AND ah.state->'revoked'='false'::jsonb AND ah.state->>'cancellation_id' IS NULL
          AND (s.reason IS NULL OR d.reannounced_refusal IS DISTINCT FROM s.reason)
          AND (d.reason='publish_conflict' OR (d.reason='not_mergeable' AND check_run.status='passed')

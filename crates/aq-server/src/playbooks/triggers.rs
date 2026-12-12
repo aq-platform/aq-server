@@ -277,6 +277,11 @@ impl Service {
             let p = d.pending;
             match self.result_event(host, &d, ns_key, now, &contract).await {
                 Ok(Some((id, event))) => {
+                    if !self.delivery.lock_announcement(&mut tx, &p).await? {
+                        store::checked(&mut tx, p.task_id, now).await?;
+                        skipped += 1;
+                        continue;
+                    }
                     self.queue_occurrence(&mut tx, id, &event).await?;
                     store::sent(&mut tx, &d, now, id).await?;
                     tracing::info!(target: DISPATCH_TARGET, %namespace, task = %p.task_id,
