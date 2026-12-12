@@ -87,6 +87,7 @@ fn material_intelligence(f: &Fixture, path: &std::path::Path) -> IntelligenceCon
             allow_enrolled_nodes: false,
             secret_file: Some(path.to_path_buf()),
             delivery_mode: Some(MaterialDeliveryMode::ServerMaterialV1),
+            local_endpoint: false,
         }],
         qualified_harnesses: vec![],
     }

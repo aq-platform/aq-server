@@ -206,6 +206,9 @@ fn mounted() -> BTreeMap<String, BTreeSet<String>> {
             {
                 continue;
             }
+            if !cfg!(feature = "provider_records") && path.ends_with("src/provider_records.rs") {
+                continue;
+            }
             let text = std::fs::read_to_string(&path).unwrap();
             for route in parse_source_routes(&path, &text, &consts) {
                 out.entry(route).or_default().insert(name.clone());

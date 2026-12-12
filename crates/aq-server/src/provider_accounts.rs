@@ -19,7 +19,8 @@ pub(crate) async fn project_with_state(
     state: &AppState,
     now: u64,
 ) -> Result<aq_provider_quota::inventory::Accounts, AppError> {
-    let registry = state.config.intelligence.as_deref();
+    let registry = state.intelligence();
+    let registry = registry.as_deref();
     let mut accounts = project(registry, now);
     let Some(registry) = registry else {
         return Ok(accounts);

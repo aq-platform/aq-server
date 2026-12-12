@@ -7,16 +7,19 @@ async fn fence_credentials(
     decision: &Decision,
     owned_attempt: bool,
 ) -> Result<Vec<AuthorizedCredential>> {
+    let registry = loaded(state)?;
     let mut credentials =
-        aq_intelligence_config::node_credentials(loaded(state)?, decision.project.node_id);
+        aq_intelligence_config::node_credentials(&registry, decision.project.node_id);
     let frozen = owned_attempt.then_some(decision.inputs.credentials.as_slice());
     aq_swarm_settings::providers::mask(tx, &mut credentials, frozen)
         .await
         .map_err(db)?;
+    #[cfg(feature = "provider_records")]
+    crate::provider_records::mask(tx, &mut credentials, frozen.is_some()).await?;
     let decided = decision.inputs.now_ms as i64;
     aq_login_store::mask_stale(
         tx,
-        loaded(state)?,
+        &registry,
         &mut credentials,
         aq_login_store::LoginSelection::at(decided, frozen),
     )

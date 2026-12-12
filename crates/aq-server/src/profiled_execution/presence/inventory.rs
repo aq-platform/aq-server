@@ -82,7 +82,7 @@ pub(super) async fn record_with_stage(
     let admitted =
         registration::admitted_runtime_locked(&mut tx, auth.id(), request.identity.boot_id).await?;
     let delivery = material_delivery(state, &admitted.request)?;
-    let registry = state.config.intelligence.clone().ok_or_else(changed)?;
+    let registry = state.intelligence().ok_or_else(changed)?;
     *stage = "verify_harness_qualifications";
     let harnesses = qualified_harnesses(&registry, request)?;
     *stage = "verify_credential_profiles";

@@ -115,6 +115,7 @@ fn configure_accounts(f: &mut common::profiled::Fixture) -> AuthorizedCredential
                     allow_enrolled_nodes: false,
                     secret_file: None,
                     delivery_mode: None,
+                    local_endpoint: false,
                 })
                 .collect(),
             ..Default::default()

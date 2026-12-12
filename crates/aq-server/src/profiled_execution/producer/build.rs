@@ -359,10 +359,17 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
     #[cfg(feature = "project_environments")]
     let catalog = super::super::definitions::catalog(state, &state.store.pool).await?;
     #[cfg(feature = "project_environments")]
-    let body = |r: &ArtifactRef| catalog.definition(r);
+    let generated = super::super::definitions::with_generated(state, &[]);
+    #[cfg(feature = "project_environments")]
+    let body = |r: &ArtifactRef| {
+        let mut bodies = generated.iter();
+        (catalog.definition(r)).or_else(|| bodies.find(|d| d.artifact() == r).map(|d| d.body()))
+    };
+    #[cfg(not(feature = "project_environments"))]
+    let all = super::super::definitions::with_generated(state, &configuration.definition_bodies);
     #[cfg(not(feature = "project_environments"))]
     let body = |r: &ArtifactRef| {
-        let mut bodies = configuration.definition_bodies.iter();
+        let mut bodies = all.iter();
         bodies.find(|d| d.artifact() == r).map(|d| d.body())
     };
     let review = if enrolled {

@@ -71,7 +71,7 @@ impl ActionKind for SetAvailability {
         if !p.applies_to(request) {
             return Err(ApiError::invalid());
         }
-        if state.config.intelligence.is_none() {
+        if state.intelligence().is_none() {
             return Err(ApiError::for_status(StatusCode::CONFLICT));
         }
         Ok(Scope::AllAuthorized)
