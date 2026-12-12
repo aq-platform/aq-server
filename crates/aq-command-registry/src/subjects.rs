@@ -112,7 +112,8 @@ pub fn subject(kind: &str) -> Option<SubjectRule> {
         | "task.route.set"
         | "task.route.clear"
         | "task.dependency.add"
-        | "task.dependency.remove" => TASK,
+        | "task.dependency.remove"
+        | "task.parent.set" => TASK,
         "knowledge.correct" | "knowledge.verify" | "knowledge.retire" | "knowledge.restore" => {
             RECORD
         }

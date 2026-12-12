@@ -818,6 +818,7 @@ fn owner_commands_follow_the_supervisor_route_policy() {
         "task.route.clear",
         "task.dependency.add",
         "task.dependency.remove",
+        "task.parent.set",
         "project.list",
         "result.list",
         "result.feed",
