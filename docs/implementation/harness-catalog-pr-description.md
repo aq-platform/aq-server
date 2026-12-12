@@ -38,7 +38,7 @@ within the same paused window.
    final result. Do not restart or upgrade a worker holding a legacy attempt.
    Take a verified restorable PostgreSQL snapshot and matching configuration/
    Definitions backup, plus each drained node’s state/journal backup, before
-   applying migration 0278.
+   applying migration 0279.
 2. During the same paused maintenance window, stop the drained node workers,
    deploy this server, and install freshly generated Definitions and admission
    configuration from the pinned worker revision. Then upgrade the node workers
