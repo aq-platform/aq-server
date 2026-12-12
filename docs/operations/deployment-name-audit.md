@@ -10,10 +10,13 @@ The server scripts now use `deploy.py`, `demo.sh`, `profiled.py`, `node-run.py`,
 `task.py`, `stats.sh`, `repin-project.py`, `repin-template.py`, `release-pair.py`
 and `release-images.py`. The release-pair helper is named for its purpose so
 installing it beside the host's `release.py` adapter cannot overwrite the adapter.
-The image workflow publishes `release-<commit>-<attempt>` / `release.json` receipts;
-install the matching release helper before consuming those receipts. To read an
-older protected run, set `AQ_RELEASE_ARTIFACT_PREFIX=ms1-release` and
-`AQ_RELEASE_RECEIPT_FILE=ms1-release.json` for the release-pair helper.
+Until the host migration, the image workflow publishes the same verified
+receipt as both `release-<commit>-<attempt>` / `release.json` and
+`ms1-release-<commit>-<attempt>` / `ms1-release.json`. The installed legacy
+reader can keep using the second artifact. In a checkout, `scripts/ms1-release.py`
+delegates to the sibling `release-pair.py` with the legacy names by default.
+To read an older protected run directly with `release-pair.py`, set
+`AQ_RELEASE_ARTIFACT_PREFIX=ms1-release` and `AQ_RELEASE_RECEIPT_FILE=ms1-release.json`.
 
 ## Existing host configuration
 

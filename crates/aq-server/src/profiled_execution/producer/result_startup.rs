@@ -106,10 +106,30 @@ fn recipe_matches(opt: &OptIn, adapter: &ArtifactRef) -> Result<bool, AppError> 
                     INTERACTIVE_RECIPE_DIGEST,
                 )?
         }
+<<<<<<< HEAD
         profile => DOCKER_LOCAL_PROFILES
             .iter()
             .filter(|p| p.profile == profile && p.adapter == adapter.id.as_str())
             .any(|p| pins_recipe(p, recipe)),
+=======
+        profile => {
+            #[cfg(feature = "provider_records")]
+            if aq_harness_catalog::catalog().harnesses.iter().any(|h| {
+                h.result_profile == profile
+                    && h.adapter_id == adapter.id.as_str()
+                    && h.bundle_recipe.id == recipe.id.as_str()
+                    && h.bundle_recipe.version == recipe.version.as_str()
+                    && h.bundle_recipe.digest == recipe.digest.as_str()
+            }) {
+                return Ok(true);
+            }
+            version_one
+                && DOCKER_LOCAL_PROFILES
+                    .iter()
+                    .filter(|p| p.profile == profile && p.adapter == adapter.id.as_str())
+                    .any(|p| pins_recipe(p, recipe))
+        }
+>>>>>>> refs/remotes/central/main
     })
 }
 /// The docker-local profile pins `recipe`'s id and, where it has one, digest.

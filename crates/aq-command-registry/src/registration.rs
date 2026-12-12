@@ -90,7 +90,8 @@ fn configure_routes(command: &mut CommandSpec) {
         && owner.body != Body::Local
         && !matches!(
             command.name,
-            "task.workspace.show"
+            "provider.login.import"
+                | "task.workspace.show"
                 | "task.workspace.request"
                 | "project.workspace.requests"
                 | "project.workspace.decide"

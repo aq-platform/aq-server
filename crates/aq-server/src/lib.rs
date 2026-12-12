@@ -747,6 +747,8 @@ pub async fn build_state(
     store: Store,
     http: reqwest::Client,
 ) -> anyhow::Result<AppState> {
+    #[cfg(feature = "provider_records")]
+    let config = provider_records::initialize(config, &store).await?;
     let agent_access = match &config.agent_access {
         Some(settings) => Some(Arc::new(agent_access::Runtime::new(settings).await?)),
         None => None,
@@ -756,11 +758,18 @@ pub async fn build_state(
         None => None,
     };
     let clock = system_clock();
+    #[cfg(not(feature = "provider_records"))]
+    let registry = config.intelligence.clone();
+    #[cfg(feature = "provider_records")]
+    let registry = config
+        .provider_records
+        .get()
+        .and_then(|snapshot| snapshot.registry.clone());
     let internal_work = InternalWork::new(
         store.pool.clone(),
         clock.clone(),
         config.internal_work.as_ref(),
-        config.intelligence.clone(),
+        registry,
     )?;
     Ok(AppState {
         agent_access,
@@ -785,15 +794,7 @@ pub async fn run(config: Config, store: Store) -> anyhow::Result<()> {
         .build()?;
     let admin = tokio::net::TcpListener::bind(config.server.admin_bind).await?;
     let worker = tokio::net::TcpListener::bind(config.server.worker_bind).await?;
-    tracing::info!(admin = %admin.local_addr()?, worker = %worker.local_addr()?, "listening");
     let state = build_state(config, store, http).await?;
-    // Spec 0022 §2: start from the stored provider records.
-    #[cfg(feature = "provider_records")]
-    {
-        let mut conn = state.store.pool.acquire().await?;
-        provider_records::refresh(&state, &mut conn)
-            .await
-            .map_err(|e| anyhow::anyhow!("provider records: {e:?}"))?;
-    }
+    tracing::info!(admin = %admin.local_addr()?, worker = %worker.local_addr()?, "listening");
     run_with_listeners_and_dashboard(state, admin, worker, shutdown_signal(), dashboard).await
 }

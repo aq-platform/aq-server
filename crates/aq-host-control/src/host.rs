@@ -170,7 +170,7 @@ impl CommandHost {
                 let _ = child.kill().await;
                 format!("no answer in {} s, stopped", limit.as_secs())
             }
-            Ok(Err(e)) => return Err(format!("{name}: {e}")),
+            Ok(Err(e)) => format!("cannot wait for the command: {e}"),
             Ok(Ok(status)) if status.success() => return Ok(()),
             Ok(Ok(status)) => ended(status),
         };
@@ -318,19 +318,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failing_build_gives_a_receipt_with_command_exit_code_and_redacted_tail() {
+    async fn a_failing_build_settles_with_command_exit_code_and_redacted_tail() {
         use crate::executor::execute;
         use crate::protocol::{DETAIL_MAX_BYTES, ErrorCode, Outcome};
+        use crate::settle::{State, from_receipt};
+        use crate::spool::Spool;
         let secret = ["hunter", "2", "hunter", "2"].concat();
         let script = format!(
             "echo stage: cargo build; seq 1 5000 >&2; echo error: migration check failed PASSWORD={secret} >&2; exit 3"
         );
         let h = host(&format!("build=['sh','-c','{script}']"));
-        let receipt = execute(&h, &request(), &|| 0).await;
+        let req = request();
+        let receipt = execute(&h, &req, &|| 0).await;
         assert_eq!(receipt.outcome, Outcome::Failed);
         assert_eq!(receipt.error, Some(ErrorCode::BuildFailed));
         assert!(receipt.well_formed() && receipt.detail.len() <= DETAIL_MAX_BYTES);
-        let detail = &receipt.detail;
+        let dir = tempfile::tempdir().unwrap();
+        let spool = Spool::new(dir.path());
+        spool.write_receipt(&receipt).unwrap();
+        let persisted = spool.receipt(req.operation_id).unwrap().unwrap();
+        let settlement = from_receipt(req.kind, req.commit.as_deref(), &persisted);
+        assert_eq!(settlement.state, State::Failed);
+        assert_eq!(settlement.error, Some(ErrorCode::BuildFailed));
+        let detail = &settlement.detail;
         assert!(
             detail.starts_with("build: `sh -c echo stage: cargo build;")
                 && detail.contains("failed: exit code 3\n--- stderr (last lines) ---\n"),

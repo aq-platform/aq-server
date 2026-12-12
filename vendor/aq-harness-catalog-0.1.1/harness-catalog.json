@@ -25,6 +25,11 @@
         "version": "2",
         "digest": "91b4ad9c51ff6623acdf3ff01624aea0ee6ab9b7f92323cff641224f9dabe416"
       },
+      "bundle_recipe": {
+        "id": "aq.claude-docker-local-result-local-recipe",
+        "version": "2",
+        "digest": "a93d5598c5df0b5a601a0ec505f6c9221607e792804985c27cd87e4fd5bbdede"
+      },
       "routes": [
         {
           "provider": "anthropic",
@@ -90,6 +95,11 @@
         "id": "aq.codex-docker-local-result-local-recipe",
         "version": "2",
         "digest": "6604d3207a452cb450f9782482ad852ccbe81c27b578c78bf33b380f1d6cc481"
+      },
+      "bundle_recipe": {
+        "id": "aq.codex-docker-local-result-local-recipe",
+        "version": "2",
+        "digest": "5cdcd45db9c1859d206cae3499f8ac244f88b639fb2cf1768e3809dcb3f6fae8"
       },
       "routes": [
         {
@@ -158,6 +168,11 @@
         "id": "aq.opencode-docker-local-result-local-recipe",
         "version": "2",
         "digest": "3ed7b3ac9e8651ca9917f18388943be8482bcfcbfc01d9e0839a70c38ff4ad34"
+      },
+      "bundle_recipe": {
+        "id": "aq.opencode-docker-local-result-local-recipe",
+        "version": "2",
+        "digest": "fbff1819e913e4a5f6b05d97bfe755d9701560675210d214ad53801b62f986ac"
       },
       "routes": [
         {
@@ -239,6 +254,11 @@
         "id": "aq.antigravity-docker-local-result-local-recipe",
         "version": "2",
         "digest": "f414c3014c6334f05a8b5c6867eb735bf9d73555c5928f430167ecaa2a488873"
+      },
+      "bundle_recipe": {
+        "id": "aq.antigravity-docker-local-result-local-recipe",
+        "version": "2",
+        "digest": "6c68009d72e86cc4cb517034f598b745a9b994f3f9b30ba5297151abc0303ebe"
       },
       "routes": [
         {

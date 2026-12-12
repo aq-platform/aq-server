@@ -72,6 +72,7 @@ aq-swarm = { path = "../aq-swarm", version = "=0.1.0" }
 aq-history-caps = { path = "../aq-history-caps", version = "=0.1.0" }
 aq-request-site = { path = "../aq-request-site" }
 aq-profiles = { path = "../aq-profiles", version = "=0.1.2" }
+aq-harness-catalog.workspace = true
 aq-protocol.workspace = true
 aq-worker-protocol.workspace = true
 aq-release.workspace = true
@@ -117,7 +118,6 @@ test-support = ["aq-notifications/test-support", "aq-delivery/test-support", "aq
 recovery-test-support = ["test-support"]
 
 [dev-dependencies]
-aq-harness-catalog.workspace = true
 tokio-tungstenite = "0.29"
 tokio = { workspace = true, features = ["test-util"] }
 nix = { workspace = true, features = ["signal", "process"] }

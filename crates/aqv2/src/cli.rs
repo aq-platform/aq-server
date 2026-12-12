@@ -95,6 +95,9 @@ pub enum Command {
     /// Read and change revisioned settings.
     #[command(subcommand)]
     Settings(crate::typed::Settings),
+    /// Import a provider CLI login from this machine.
+    #[command(subcommand)]
+    Provider(crate::provider::Provider),
     /// Try an environment recipe of your project on a builder (spec 0017).
     #[cfg(feature = "project_environments")]
     #[command(subcommand)]

@@ -536,6 +536,33 @@ async fn refused_successor(
     successor: Option<holds::Successor>,
     skipped: &mut std::collections::BTreeSet<Uuid>,
 ) -> bool {
+    #[cfg(feature = "provider_records")]
+    if decision.outcome.resolved.is_none() {
+        let harnesses: Vec<_> = decision
+            .outcome
+            .traces
+            .iter()
+            .map(|t| t.harness.clone())
+            .collect();
+        if let Some(refusal) = state
+            .config
+            .provider_records
+            .bundle_refusal(decision.project.node_id, &harnesses)
+        {
+            aq_role_settings::refusals::record(
+                &state.store.pool,
+                RefusedTask {
+                    task: decision.inputs.project.lineage.task_id,
+                    project: decision.inputs.project.lineage.project_id,
+                },
+                &refusal,
+                (state.clock)().timestamp_millis(),
+            )
+            .await;
+            skipped.insert(decision.inputs.project.lineage.task_id);
+            return true;
+        }
+    }
     if decision.outcome.resolved.is_none()
         && let Some(trace) = decision.outcome.traces.iter().find(|trace| {
             trace.reason_codes.iter().any(|code| {
@@ -1254,6 +1281,27 @@ async fn offers(
             }
         };
         let route = route.as_ref();
+        #[cfg(feature = "provider_records")]
+        if let Some(route) = route
+            && let Some(refusal) = state
+                .config
+                .provider_records
+                .bundle_refusal(auth.id(), &route.h)
+        {
+            aq_role_settings::refusals::record(
+                &state.store.pool,
+                RefusedTask {
+                    task: task.task_id,
+                    project: policy.project_id,
+                },
+                &refusal,
+                now(state)? as i64,
+            )
+            .await;
+            diagnostics.record(Some(task.task_id), "node_harness_bundle_unavailable");
+            skipped.insert(task.task_id);
+            continue;
+        }
         if let Some(route) = route
             && let Some(policy) = route.limits().balancing
             && policy.valid()
