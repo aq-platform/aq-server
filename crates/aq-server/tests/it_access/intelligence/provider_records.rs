@@ -5,6 +5,8 @@ use aq_provider_records::{Base, LocalEndpoint, Machines, Record, Spec};
 use aq_selection::InstalledHarness;
 use aq_server::profiled_execution::producer::result_startup_accepts;
 
+mod cutover;
+
 const STARTUP: &str = include_str!("../../fixtures/agent-result-startup-v1.md");
 
 fn reference(id: &str) -> Value {
@@ -76,6 +78,7 @@ fn generated_definitions_pass_result_startup_and_inventory_for_every_harness() {
         sequence: n as u64 + 1,
         spec: spec(provider, kind),
         enabled: true,
+        imported_credential: None,
     })
     .collect();
     let startup = aq_server::profiled_execution::definitions::Definition::new(
@@ -540,6 +543,7 @@ fn machine_scope_is_enforced_by_inventory_and_selection_without_a_secret_file() 
         sequence: 1,
         spec: local,
         enabled: true,
+        imported_credential: None,
     };
     let records = [record];
     let base = Base {
