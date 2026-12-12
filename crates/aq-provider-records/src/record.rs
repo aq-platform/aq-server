@@ -78,6 +78,9 @@ pub struct Record {
     pub sequence: u64,
     pub spec: Spec,
     pub enabled: bool,
+    /// The original credential policy and identity of a cutover record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported_credential: Option<CredentialConfig>,
 }
 
 fn valid_text(text: &str) -> bool {
@@ -212,6 +215,9 @@ impl Record {
     /// The credential profile: one stable identity per record. The record's
     /// definition never changes, so its version is always 1.
     pub fn profile(&self) -> Result<ArtifactRef> {
+        if let Some(imported) = &self.imported_credential {
+            return Ok(imported.credential.profile.clone());
+        }
         let s = &self.spec;
         let descriptor = json!({
             "schema_version": 1, "record": self.id, "provider": s.provider,
@@ -234,6 +240,9 @@ impl Record {
     /// written. Revision 1 always: the switch is applied by selection's
     /// membership mask, so attempts that hold this credential keep renewing.
     pub fn credential(&self) -> Result<CredentialConfig> {
+        if let Some(imported) = &self.imported_credential {
+            return Ok(imported.clone());
+        }
         let s = &self.spec;
         let kind = match s.credential_kind.as_str() {
             "api_key" | NONE_KIND => "api-key",

@@ -82,6 +82,7 @@ fn record(n: u128, spec: Spec) -> Record {
         sequence: n as u64,
         spec,
         enabled: true,
+        imported_credential: None,
     }
 }
 

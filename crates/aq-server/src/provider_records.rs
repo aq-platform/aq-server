@@ -27,6 +27,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use uuid::Uuid;
 
+mod cutover;
+pub(crate) use cutover::LegacySections;
+pub use cutover::initialize;
+
 /// The live view, shared by every clone of the configuration.
 #[derive(Clone, Default)]
 pub struct Live(Arc<RwLock<Option<Arc<Snapshot>>>>);
@@ -169,6 +173,14 @@ pub async fn mask(
     }
     let switches = store::switches(conn).await.map_err(db)?;
     for credential in credentials {
+        if let Some((_, _, enabled)) = switches.iter().find(|(_, profile, _)| {
+            profile
+                .as_ref()
+                .is_some_and(|profile| profile.0 == credential.profile)
+        }) {
+            credential.enabled &= enabled;
+            continue;
+        }
         let Some(id) = Record::id_of_profile(credential.profile.id.as_str()) else {
             continue;
         };
@@ -306,7 +318,7 @@ async fn add(
                     limits.max_records
                 )));
             }
-            store::insert(&mut tx, Uuid::new_v4(), &spec, time)
+            store::insert(&mut tx, Uuid::new_v4(), &spec, None, time)
                 .await
                 .map_err(db)?
         }
