@@ -1,0 +1,14 @@
+[Unit]
+Description=AQ host execution socket
+After=local-fs.target
+
+[Service]
+ExecStart=/usr/local/bin/aq-host-control --config /etc/aq/host-control.toml --exec-only
+RuntimeDirectory=aq-host-exec
+RuntimeDirectoryMode=0755
+UMask=0077
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
