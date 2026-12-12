@@ -207,6 +207,7 @@ async fn reservation(
     operation: Uuid,
     task: Uuid,
     observed: source::Observation,
+    slot: &tokio::sync::SemaphorePermit<'_>,
 ) -> Result<source_exports::Reservation, AppError> {
     let project = compiled.frozen.project.binding.project_id;
     if let Some(old) = source_exports::recover_existing(state, operation, project)
@@ -257,7 +258,8 @@ async fn reservation(
             source_retention_handle: observed.retention_handle,
             source_observation: observed.artifact,
         },
-        Some(proposal),
+        proposal,
+        slot,
     )
     .await
     .map_err(export_error)
@@ -494,16 +496,20 @@ async fn record_source_failure(
         wait_ms = assembly.wait_ms,
         reason = reason.code(), "offer source observation refused"
     );
-    diagnostics.record_with_assembly(Some(refused.task), reason.code(), Some(Box::new(assembly)));
     if crate::role_settings::tables(state) {
         aq_role_settings::refusals::record(
             &state.store.pool,
             refused,
-            &OfferRefusal::SourceObservation { reason },
+            &OfferRefusal::SourceObservation {
+                reason,
+                claim_id: Some(assembly.claim_id),
+                stage: Some(assembly.stage.into()),
+            },
             (state.clock)().timestamp_millis(),
         )
         .await;
     }
+    diagnostics.record_with_assembly(Some(refused.task), reason.code(), Some(Box::new(assembly)));
 }
 
 fn export_error(error: AppError) -> AppError {
@@ -1456,6 +1462,7 @@ async fn offers(
         let repin = (retained.as_ref().map(|r| r.token().request().clone()))
             .filter(|r| r.project_revision != compiled.frozen.project.revision);
         let mut export_owner = None;
+        let mut invalid_export = false;
         let stop_poll: Result<bool, AppError> = async {
             let mut recovered_main = None;
             let (token, fact) = if let Some(retained) = retained.filter(|_| repin.is_none()) {
@@ -1464,6 +1471,30 @@ async fn offers(
             } else {
                 // Freeze the configured source, or a fresh export of a fixed commit.
                 let fresh = async {
+                    let runtime =
+                        state
+                            .source_retention
+                            .as_ref()
+                            .ok_or(AppError::SourceObservation(
+                                SourceFailure::GitServiceUnavailable,
+                            ))?;
+                    // Queue before observing source or charging quota. Keep the same
+                    // permit through verification so another export cannot take it.
+                    claim.stage("source export reservation");
+                    let bulk = match runtime.bulk().try_acquire() {
+                        Ok(permit) => permit,
+                        Err(_) => {
+                            record_source_failure(
+                                state,
+                                &diagnostics,
+                                refused_task,
+                                &claim,
+                                SourceFailure::ExportCapacityBusy,
+                            )
+                            .await;
+                            runtime.bulk().acquire().await.map_err(|_| AppError::Busy)?
+                        }
+                    };
                     let predecessor = replacement.as_ref().map(|r| r.predecessor);
                     let frozen = &compiled.frozen;
                     claim.stage("initial source read");
@@ -1504,26 +1535,38 @@ async fn offers(
                         frozen,
                     )
                     .map_err(|_| AppError::Internal)?;
-                    // Keep this owner through the launch link or fallback release.
+                    // Keep this owner through the launch link or allow a later offer to adopt it.
                     claim.stage("source export ownership");
                     let permit = state
                         .store
                         .offer_export_owners
-                        .try_acquire()
+                        .acquire()
+                        .await
                         .map_err(|_| AppError::Busy)?;
-                    let (owner, operation) =
-                        source_exports::orphans::own_offer(state, operation).await?;
+                    let (owner, operation) = source_exports::orphans::own_scheduled_offer(
+                        state,
+                        operation,
+                        &observed.admission,
+                        task.task_id,
+                        (handoff.is_some() || repin.is_some()).then_some(observed.retention_handle),
+                    )
+                    .await?;
                     export_owner = Some((owner, operation, permit));
                     claim.stage("source export reservation");
                     let reserved = on_heap(|| {
-                        reservation(state, &compiled, operation, task.task_id, observed)
+                        reservation(state, &compiled, operation, task.task_id, observed, &bulk)
                     });
                     Ok(match reserved.await? {
                         source_exports::Reservation::Pending(token) => {
                             claim.stage("source export verification");
-                            let fact = on_heap(|| profiled_base::verify_export(state, &token))
-                                .await
-                                .map_err(export_error)?;
+                            let fact = on_heap(|| {
+                                profiled_base::verify_export_with_slot(state, &token, &bulk)
+                            })
+                            .await
+                            .map_err(|error| {
+                                invalid_export = matches!(error, AppError::Conflict(_));
+                                export_error(error)
+                            })?;
                             on_heap(|| source_exports::finalize(state, &token, &fact))
                                 .await
                                 .map_err(export_error)?;
@@ -1617,10 +1660,6 @@ async fn offers(
                 };
                 if let Some(reason) = inventory_renewal::wait(&mut snapshot, read).await? {
                     diagnostics.record(Some(task.task_id), reason);
-                    // Keep the verified export for the next poll, which derives the
-                    // same operation and reuses it instead of repeating a slow export.
-                    // Unclaimed, housekeeping releases it after the orphan grace.
-                    drop(export_owner.take());
                     return Ok(true);
                 }
             }
@@ -1806,7 +1845,10 @@ async fn offers(
                 claim.stage("retained source inspection");
                 let inspection = on_heap(|| profiled_base::inspect_retained(state, &token, &fact))
                     .await
-                    .map_err(export_error)?;
+                    .map_err(|error| {
+                        invalid_export = matches!(error, AppError::Conflict(_));
+                        export_error(error)
+                    })?;
                 // Publish only while the owner lock still fences orphan cleanup:
                 // PostgreSQL ends an owner idle past `OWNER_IDLE`.
                 if let Some((owner, ..)) = export_owner.as_mut() {
@@ -1903,11 +1945,20 @@ async fn offers(
         }
         .await;
         if let Some((owner, operation, _permit)) = export_owner {
-            claim.stage("source export release");
-            on_heap(|| {
-                source_exports::orphans::release_offer(state, owner, operation, policy.project_id)
-            })
-            .await?;
+            if invalid_export {
+                claim.stage("source export release");
+                on_heap(|| {
+                    source_exports::orphans::release_offer(
+                        state,
+                        owner,
+                        operation,
+                        policy.project_id,
+                    )
+                })
+                .await?;
+            } else if let Err(error) = owner.rollback().await {
+                tracing::warn!(%operation, %error, "source export ownership rollback failed");
+            }
         }
         if stop_poll? {
             return Ok(page);

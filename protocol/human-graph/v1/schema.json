@@ -3306,6 +3306,7 @@
           "observation_expired",
           "invalid_observation",
           "export_unavailable",
+          "export_capacity_busy",
           "export_mismatch"
         ]
       },
@@ -3604,6 +3605,19 @@
               },
               "reason": {
                 "$ref": "#/components/schemas/HumanSourceFailure"
+              },
+              "source_code": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "claim_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "stage": {
+                "type": "string",
+                "maxLength": 128
               },
               "message": {
                 "type": "string",

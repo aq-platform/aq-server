@@ -975,6 +975,14 @@ async fn provider_capacity_lost_at_publication_leaves_the_rest_of_the_poll_eligi
         .await
         .unwrap();
     assert_eq!(claimed, [c.second_task]);
+    let exports: i64 = sqlx::query_scalar("SELECT count(*) FROM profiled_source_exports")
+        .fetch_one(&c.env.env.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        exports, 1,
+        "the second task adopted the first task's verified export"
+    );
     assert_eq!(holds(&c).await, 0);
     assert_eq!(skips(&c).await, 0);
 }
