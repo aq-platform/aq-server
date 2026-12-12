@@ -47,4 +47,4 @@ END $$;
 CREATE TRIGGER observe_supervisor_digest AFTER INSERT ON supervisor_digests
 FOR EACH ROW EXECUTE FUNCTION observe_supervisor_digest();
 
-UPDATE meta SET value='268' WHERE key='state_format_version';
+UPDATE meta SET value='272' WHERE key='state_format_version';
