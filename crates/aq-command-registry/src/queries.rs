@@ -106,7 +106,6 @@ const SUPERVISOR_PANE: &[QueryParam] = &[
     opt("cursor", CURSOR),
 ];
 
-<<<<<<< HEAD
 /// aq-supervisor-control panes.rs `BodyQuery`: one bounded chunk of a body.
 const SUPERVISOR_BODY: &[QueryParam] = &[
     opt(
@@ -116,7 +115,9 @@ const SUPERVISOR_BODY: &[QueryParam] = &[
     opt(
         "max_bytes",
         r#"{"type":"integer","minimum":1024,"maximum":16384,"default":16384}"#,
-=======
+    ),
+];
+
 // agent_access/messaging/global/telemetry.rs `Page`.
 const SUPERVISOR_TELEMETRY: &[QueryParam] = &[
     opt("session_id", UUID),
@@ -127,7 +128,6 @@ const SUPERVISOR_TELEMETRY: &[QueryParam] = &[
     opt(
         "limit",
         r#"{"type":"integer","minimum":1,"maximum":100,"default":50}"#,
->>>>>>> refs/remotes/central/main
     ),
 ];
 
