@@ -8064,6 +8064,129 @@
     {
       "cli": [
         "session",
+        "supervisor",
+        "telemetry"
+      ],
+      "grant": "dashboard.read",
+      "kind": "read",
+      "name": "session.supervisor.telemetry",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:84eaaa483ea0c31cefc30276e4bb8360b5b74b56e3c076dc5fdaaf90e4f2ff25",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "after_sequence": {
+                "maximum": 9223372036854775807,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "conversation_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "from_ms": {
+                "description": "Unix time in milliseconds",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "limit": {
+                "default": 50,
+                "maximum": 100,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "session_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "through_sequence": {
+                "maximum": 9223372036854775807,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "until_ms": {
+                "description": "Unix time in milliseconds",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "conversation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/human/conversations/{conversation}/telemetry"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:84eaaa483ea0c31cefc30276e4bb8360b5b74b56e3c076dc5fdaaf90e4f2ff25",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "after_sequence": {
+                "maximum": 9223372036854775807,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "conversation_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "from_ms": {
+                "description": "Unix time in milliseconds",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "limit": {
+                "default": 50,
+                "maximum": 100,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "session_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "through_sequence": {
+                "maximum": 9223372036854775807,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "until_ms": {
+                "description": "Unix time in milliseconds",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "conversation_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/conversations/{conversation}/telemetry"
+          }
+        }
+      },
+      "summary": "Read a supervisor conversation's recorded wake, turn, usage and lifecycle telemetry",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "session",
         "usage"
       ],
       "grant": "dashboard.read",

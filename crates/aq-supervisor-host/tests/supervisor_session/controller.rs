@@ -732,6 +732,23 @@ async fn context_over_the_threshold_warns_then_renews_fresh() {
     .await
     .unwrap();
     assert_eq!(reason, "renewed (context 150011 tokens)");
+    let markers = sqlx::query_as::<_, (String, Option<String>)>(
+        "SELECT kind,detail->>'mode' FROM supervisor_telemetry WHERE conversation_id=$1
+         AND (kind IN ('restart','renewal') OR (kind='launch_completed' AND detail->>'mode'='renewal'))
+         ORDER BY sequence",
+    )
+    .bind(f.config.conversation_id)
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        markers,
+        [
+            ("restart".into(), Some("fresh".into())),
+            ("renewal".into(), None),
+            ("launch_completed".into(), Some("renewal".into())),
+        ]
+    );
     // The old transcript moved to the archive with its digest.
     assert!(!transcript.exists());
     let archive = f.config.root.join("transcripts");
@@ -1146,4 +1163,62 @@ async fn inspect_terminal_snapshot_is_bounded_and_redacted() {
         tokio::task::yield_now().await;
     }
     f.stop(&mut c, 1002).await;
+}
+
+#[tokio::test]
+async fn supervisor_telemetry_persists_wake_transcript_and_adoption() {
+    let f = Fixture::new("claude").await;
+    let mut c = f.controller();
+    c.step(1000).await.unwrap();
+    f.wait_idle().await;
+    let wake = f.mail(true).await;
+    c.step(1100).await.unwrap();
+    let prompt = f.mail_input(&[wake]).await;
+    f.wait_input(&prompt).await;
+    f.wait_idle().await;
+
+    let cli = f.state()["cli_id"].as_str().unwrap().to_owned();
+    let transcript = f.home().join(format!("projects/-workspace/{cli}.jsonl"));
+    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    let turn = Uuid::new_v4();
+    let records = [
+        json!({"type":"user","timestamp":"1970-01-01T00:00:01.150Z","uuid":turn,
+               "message":{"content":prompt}}),
+        json!({"type":"assistant","timestamp":"1970-01-01T00:00:01.180Z",
+               "message":{"usage":{"input_tokens":10,"cache_read_input_tokens":20,"output_tokens":3}}}),
+    ];
+    std::fs::write(&transcript, records.map(|v| format!("{v}\n")).concat()).unwrap();
+    c.step(1200).await.unwrap();
+    drop(c);
+    let mut c = f.controller();
+    c.step(1300).await.unwrap();
+    let events = sqlx::query_as::<_, (String, Value)>(
+        "SELECT kind,detail FROM supervisor_telemetry WHERE conversation_id=$1 ORDER BY sequence",
+    )
+    .bind(f.config.conversation_id)
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
+    for kind in [
+        "launch_started",
+        "launch_completed",
+        "adopted",
+        "wake_ready",
+        "wake_delivered",
+        "turn_started",
+        "model_span",
+    ] {
+        assert_eq!(
+            events.iter().filter(|(event, _)| event == kind).count(),
+            1,
+            "{events:?}"
+        );
+    }
+    let detail = |kind| &events.iter().find(|(name, _)| name == kind).unwrap().1;
+    assert_eq!(detail("wake_ready")["messages"][0]["cause"], "owner_mail");
+    assert_eq!(detail("wake_delivered")["wake_id"], json!(wake));
+    assert_eq!(detail("turn_started")["wake_id"], json!(wake));
+    assert_eq!(detail("model_span")["turn_id"], json!(turn));
+    assert_eq!(detail("model_span")["usage"]["context_tokens"], 33);
+    f.stop(&mut c, 1400).await;
 }

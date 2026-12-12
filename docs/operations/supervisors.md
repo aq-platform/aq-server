@@ -15,6 +15,42 @@ to reload credentials read at startup) and deploy a merged commit
 (`server.deploy`). Both are off until the owner enables them in Settings and
 need the host program described in [host-control.md](host-control.md).
 
+## Session telemetry
+
+Use `aq run session.supervisor.telemetry --param 'conversation_id=<uuid>' --param 'limit:=50'`
+or invoke the same command through MCP. Owners and global supervisors may read
+any supervisor conversation. Project supervisors may read conversations in
+their own project. Supply the optional `session_id` to check the conversation's
+stable session identity.
+
+Events page forward by sequence. Reuse `next_after_sequence` as
+`after_sequence` while `has_more` is true, keeping the same filters. The optional
+`through_sequence` is inclusive. The time window uses Unix milliseconds
+`from_ms` (inclusive) and `until_ms` (exclusive). Transcript events can arrive
+after their timestamps, so poll by sequence for new observations. AQ retains
+the latest 10,000 events per conversation.
+
+- `wake_ready` includes each message's cause and enqueue time, plus the
+  controller's idle observation. Join `wake_delivered` and native turn/input
+  records by `wake_id`. A throttled message may later share a batch, so match its
+  ID against the messages in `wake_ready`. Delivery records a successful
+  terminal paste.
+- Join turn, model and tool events by `cli_session_id` and `turn_id`, and match
+  tool boundaries by `tool_call_id`. A model span ends at the transcript's usage
+  timestamp. Its optional start is the prior observed turn, model or tool
+  boundary, so this window can include CLI overhead. For Claude, use the
+  latest usage snapshot per `request_id` when totaling tokens. Claude reports
+  cache tokens separately from its input count. Codex includes cache reads in
+  its input count. Unavailable counters and boundaries are absent or null.
+- `launch_started` and `launch_completed` bound the controller's pane startup.
+  Use `instance_id` to align these with native turn start, adoption, restart and
+  renewal. `digest_composed` with `wake_suppressed: true` identifies a composition
+  that produced no inbox message. A delivered digest carries its message ID.
+
+AQ captures runtime metadata and numeric usage from the supervisor controller and
+native transcripts. Coverage starts with the retained observations available to
+the updated controller and can vary by harness.
+
 ## Asking the owner
 
 Every owner decision a supervisor needs is an AQ question with choices
