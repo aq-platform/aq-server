@@ -30,15 +30,15 @@ pub enum OfferRefusal {
         sources: Vec<SourceBytes>,
     },
     /// The server ships no platform text for `environment`.
-    PlatformTextMissing {
-        environment: String,
-    },
+    PlatformTextMissing { environment: String },
     #[serde(rename = "delivery_ancestry_wait")]
-    DeliveryAncestry {
-        wait: DeliveryAncestryWait,
-    },
+    DeliveryAncestry { wait: DeliveryAncestryWait },
     SourceObservation {
         reason: SourceFailure,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        claim_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stage: Option<String>,
     },
     /// Spec 0017 §5.4: `environment` lacks the `missing` labels of the
     /// task's `aq:needs`.
@@ -49,9 +49,7 @@ pub enum OfferRefusal {
     },
     /// Spec 0017 §5.4: no node's inventory lists `environment`.
     #[cfg(feature = "project_environments")]
-    NoNodeHasEnvironment {
-        environment: String,
-    },
+    NoNodeHasEnvironment { environment: String },
     /// The offer needs more than one slot of node `node_id` provides.
     SlotResourcesShort {
         node_id: Uuid,
@@ -327,7 +325,7 @@ impl OfferRefusal {
                 "AQ is waiting to offer this task because {}.",
                 wait.message()
             ),
-            Self::SourceObservation { reason } => reason.message().into(),
+            Self::SourceObservation { reason, .. } => reason.message().into(),
             #[cfg(feature = "project_environments")]
             Self::EnvironmentMissingCapability {
                 environment,
@@ -355,6 +353,9 @@ impl OfferRefusal {
         let mut shown = serde_json::to_value(self).unwrap_or_else(|_| json!({}));
         shown["message"] = json!(self.message());
         shown["recorded_at_ms"] = json!(recorded_at_ms);
+        if let Self::SourceObservation { reason, .. } = self {
+            shown["source_code"] = json!(reason.code());
+        }
         if matches!(self, Self::StartupOverLimit { .. }) {
             shown["limiting"] = json!(self.limiting());
         }
@@ -629,6 +630,8 @@ mod tests {
         assert!(legacy.message().contains("source.exports.show"));
         let busy = OfferRefusal::SourceObservation {
             reason: SourceFailure::ExportCapacityBusy,
+            claim_id: None,
+            stage: None,
         };
         assert_eq!(busy.shown(7)["reason"], "export_capacity_busy");
         assert!(busy.message().contains("No new reservation"));

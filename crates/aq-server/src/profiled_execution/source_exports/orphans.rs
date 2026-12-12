@@ -43,11 +43,7 @@ pub async fn own_operation(
     let mut tx = state.store.pool.begin().await.map_err(crate::error::db)?;
     // The guard stays live during external I/O, up to `OWNER_IDLE`.
     bound_idle(&mut tx).await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,719247032))")
-        .bind(operation.to_string())
-        .execute(&mut *tx)
-        .await
-        .map_err(crate::error::db)?;
+    lock_operation(&mut tx, operation).await?;
     Ok(tx)
 }
 
@@ -59,12 +55,7 @@ pub(crate) async fn try_own_operation(
 ) -> Result<Option<Transaction<'static, Postgres>>, AppError> {
     let mut tx = state.store.pool.begin().await.map_err(crate::error::db)?;
     bound_idle(&mut tx).await?;
-    let owned: bool =
-        sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1,719247032))")
-            .bind(operation.to_string())
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(crate::error::db)?;
+    let owned = try_lock_operation(&mut tx, operation).await?;
     Ok(owned.then_some(tx))
 }
 
@@ -73,10 +64,78 @@ pub(crate) async fn try_own_operation(
 /// Lock every selected ID before inspecting it so cleanup cannot race admission.
 pub async fn own_offer(
     state: &AppState,
+    operation: Uuid,
+) -> Result<(Transaction<'static, Postgres>, Uuid), AppError> {
+    let mut owner = state.store.pool.begin().await.map_err(crate::error::db)?;
+    bound_idle(&mut owner).await?;
+    next_offer_operation(owner, operation).await
+}
+
+/// Adopt a spare verified export. The operation lock fences other offers and
+/// orphan cleanup through publication.
+pub(crate) async fn own_scheduled_offer(
+    state: &AppState,
+    operation: Uuid,
+    source: &aq_admission::SourceAdmission,
+    fresh_task: Option<Uuid>,
+) -> Result<(Transaction<'static, Postgres>, Uuid), AppError> {
+    let mut owner = state.store.pool.begin().await.map_err(crate::error::db)?;
+    bound_idle(&mut owner).await?;
+    if let Some(task) = fresh_task
+        && let Some(reusable) = reusable_offer(&mut owner, source, task, None).await?
+        && try_lock_operation(&mut owner, reusable).await?
+        && reusable_offer(&mut owner, source, task, Some(reusable)).await? == Some(reusable)
+    {
+        return Ok((owner, reusable));
+    }
+    next_offer_operation(owner, operation).await
+}
+
+async fn reusable_offer(
+    conn: &mut sqlx::PgConnection,
+    source: &aq_admission::SourceAdmission,
+    task: Uuid,
+    operation: Option<Uuid>,
+) -> Result<Option<Uuid>, AppError> {
+    sqlx::query_scalar(include_str!("reusable_offer.sql"))
+        .bind(source.project_id)
+        .bind(source.project_revision.to_string())
+        .bind(source.repository_id.to_string())
+        .bind(source.repository_binding_generation.to_string())
+        .bind(&source.resolved_object.hex)
+        .bind(task)
+        .bind(operation)
+        .fetch_optional(conn)
+        .await
+        .map_err(crate::error::db)
+}
+
+async fn try_lock_operation(
+    conn: &mut sqlx::PgConnection,
+    operation: Uuid,
+) -> Result<bool, AppError> {
+    sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1,719247032))")
+        .bind(operation.to_string())
+        .fetch_one(conn)
+        .await
+        .map_err(crate::error::db)
+}
+
+async fn lock_operation(conn: &mut sqlx::PgConnection, operation: Uuid) -> Result<(), AppError> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,719247032))")
+        .bind(operation.to_string())
+        .execute(conn)
+        .await
+        .map_err(crate::error::db)?;
+    Ok(())
+}
+
+async fn next_offer_operation(
+    mut owner: Transaction<'static, Postgres>,
     mut operation: Uuid,
 ) -> Result<(Transaction<'static, Postgres>, Uuid), AppError> {
-    let mut owner = own_operation(state, operation).await?;
     loop {
+        lock_operation(&mut owner, operation).await?;
         // Historical stores cannot have released rows or the release columns.
         // Inspect the state before reading the receipt added by the migration.
         let released: bool = sqlx::query_scalar(
@@ -93,11 +152,6 @@ pub async fn own_offer(
         .await
         .map_err(crate::error::db)?;
         operation = Uuid::new_v5(&operation, &released.to_be_bytes());
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,719247032))")
-            .bind(operation.to_string())
-            .execute(&mut *owner)
-            .await
-            .map_err(crate::error::db)?;
     }
 }
 

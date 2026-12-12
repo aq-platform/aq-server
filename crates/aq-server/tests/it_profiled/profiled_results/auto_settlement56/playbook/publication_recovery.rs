@@ -1405,6 +1405,93 @@ mod followthrough;
 mod intent;
 
 #[tokio::test]
+async fn abandoned_attempt_leaves_result_ready_dispatch() {
+    use aq_playbook_domain::{delivery_store, host10::DELIVERY_BINDING};
+    use aq_server::playbooks::host_adapters::ServerDelivery;
+    use tower::ServiceExt;
+
+    let c = Box::pin(Case::new()).await;
+    sqlx::query("INSERT INTO playbook_engine_bindings VALUES($1,1,$2,'fixture',$3)")
+        .bind(c.ns)
+        .bind(DELIVERY_BINDING)
+        .bind(NOW as i64)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    let state = &c.env.f.state;
+    let port = delivery_store::PgDelivery(c.env.f.db.pool().await);
+    let operations = ServerDelivery::new(state.clone());
+    let limits = aq_role_settings::delivery::DeliveryLimits::default();
+    let plan = async |db: &mut sqlx::PgConnection, now| {
+        let plan = delivery_store::plan(
+            db,
+            (c.ns, 1),
+            (&port, &operations),
+            Some(c.id.project_id),
+            1,
+            now,
+            &limits,
+        )
+        .await
+        .unwrap();
+        assert!(plan.failed.is_empty(), "{plan:?}");
+        plan.due
+    };
+    let mut db = c.pool.begin().await.unwrap();
+    let due = plan(&mut db, NOW as i64).await.pop().unwrap();
+    let attempt = due.pending.attempt_id;
+    assert_eq!(due.pending.result_id, c.id.report_id);
+    delivery_store::sent(&mut db, &due, NOW as i64, Uuid::new_v4())
+        .await
+        .unwrap();
+    db.commit().await.unwrap();
+
+    let later = NOW as i64 + limits.decision_repeat_ms as i64 + 1;
+    let mut db = c.pool.begin().await.unwrap();
+    assert_eq!(plan(&mut db, later).await.len(), 1);
+    db.rollback().await.unwrap();
+
+    // An abandon holding the attempt lock can win before a redispatch claims it.
+    let mut locking = c.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM execution_attempts WHERE attempt_id=$1 FOR UPDATE")
+        .bind(attempt)
+        .execute(&mut *locking)
+        .await
+        .unwrap();
+    let mut db = c.pool.begin().await.unwrap();
+    assert!(plan(&mut db, later).await.is_empty());
+    db.commit().await.unwrap();
+    locking.rollback().await.unwrap();
+
+    let response = aq_server::build_admin_router(state.clone())
+        .oneshot(
+            axum::http::Request::post(format!("/api/execution/attempts/{attempt}/disposition"))
+                .header("x-aq-dev-email", "owner@localhost")
+                .header("x-aq-request", "1")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    json!({
+                        "operation_id":Uuid::new_v4(), "reason":"retire stopped result"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 16384)
+        .await
+        .unwrap();
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    for now in [later, later + limits.decision_repeat_ms as i64] {
+        let mut db = c.pool.begin().await.unwrap();
+        assert!(plan(&mut db, now).await.is_empty());
+        db.commit().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn redispatch_requeues_a_result_with_no_publication_and_pushes_once() {
     use aq_playbook_domain::{delivery_store, host10::DELIVERY_BINDING};
     use aq_server::playbooks::host_adapters::ServerDelivery;

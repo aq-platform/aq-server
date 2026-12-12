@@ -236,13 +236,22 @@ async fn inspect(rt: &Runtime, request: &Request) -> Result<Value> {
 /// The caller must persist a token reservation before I/O and hold its owner
 /// through verification and settlement. This returns facts, not launch authority.
 pub async fn verify_export(state: &AppState, token: &ReservedExport) -> Result<VerifiedExport> {
+    let rt = runtime(state)?;
+    let bulk = rt.bulk.try_acquire().map_err(|_| pending())?;
+    verify_export_with_slot(state, token, &bulk).await
+}
+
+pub(crate) async fn verify_export_with_slot(
+    state: &AppState,
+    token: &ReservedExport,
+    _slot: &tokio::sync::SemaphorePermit<'_>,
+) -> Result<VerifiedExport> {
     let request = token.request();
     request.validate().map_err(|_| refused())?;
     if request.digest().map_err(|_| refused())? != *token.request_digest() {
         return Err(refused());
     }
     let rt = runtime(state)?;
-    let _bulk = rt.bulk.try_acquire().map_err(|_| pending())?;
     // A timed-out regular-file read keeps this slot until its OS call actually
     // returns. Cancellation cannot accumulate unbounded blocking hash workers.
     let slot = file_slot()?;
@@ -415,8 +424,9 @@ pub async fn inspect_retained(
     token: &ReservedExport,
     fact: &VerifiedExport,
 ) -> Result<RetentionObservation> {
-    let rt = runtime(state)?;
-    let _bulk = rt.bulk.try_acquire().map_err(|_| pending())?;
+    let _slot = aq_machine_control::limits::EXPORT_INSPECTIONS
+        .enter()
+        .ok_or_else(pending)?;
     inspect_retained_inner(state, token, fact).await
 }
 /// Read-only continuing-execution proof. Cold exports cannot consume this gate.
@@ -426,13 +436,9 @@ pub(crate) async fn inspect_retained_for_execution(
     token: &ReservedExport,
     fact: &VerifiedExport,
 ) -> Result<RetentionObservation> {
-    let _slot = (aq_machine_control::limits::EXPORT_INSPECTIONS.enter()).ok_or_else(pending)?;
-    tokio::time::timeout(
-        Duration::from_secs(2),
-        inspect_retained_inner(state, token, fact),
-    )
-    .await
-    .map_err(|_| pending())?
+    tokio::time::timeout(Duration::from_secs(2), inspect_retained(state, token, fact))
+        .await
+        .map_err(|_| pending())?
 }
 
 /// The phase issuer already holds its own bounded request permit. Confirm the
@@ -523,6 +529,7 @@ impl ChunkRange {
     }
 }
 /// Bounded I/O; route fences authority/retention and workers verify the whole artifact digest.
+/// The file gate lets workers download a linked base while offer exports queue for bulk I/O.
 pub(crate) async fn read_chunk(
     state: &AppState,
     linked: &LinkedExport,
@@ -535,7 +542,6 @@ pub(crate) async fn read_chunk(
         return Err(refused());
     }
     let rt = runtime(state)?;
-    let _bulk = rt.bulk.try_acquire().map_err(|_| pending())?;
     let slot = file_slot()?;
     let root = rt.config.git_root.clone();
     let fact = fact.clone();

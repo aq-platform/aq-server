@@ -109,6 +109,105 @@ pub(super) async fn offered(c: &Case, slot: u32) -> NativeOffer {
 }
 
 #[tokio::test]
+async fn both_ready_tasks_start_after_waiting_for_one_export_slot_on_the_same_base() {
+    let mut c = setup().await;
+    set_max_agents(&c, 2).await;
+    register(&c, 2, None).await;
+    c.mode.store(7, Ordering::SeqCst);
+    let source = c.env.env.state.source_retention.clone().unwrap();
+    let busy = source.bulk().try_acquire().unwrap();
+    let (first, second) = tokio::join!(poll_slot(&c, 1), poll_slot(&c, 2));
+    assert!(first.is_empty() && second.is_empty());
+    for task in [c.env.lineage.task_id, c.second_task] {
+        let readiness = super::holds::work(&c, task).await;
+        let refusal = readiness["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|reason| reason["source_code"] == "source_export_capacity_busy")
+            .unwrap_or_else(|| panic!("{readiness}"));
+        let claim = &readiness["offer_assembly"]["claim_id"];
+        assert!(claim.is_string());
+        assert_eq!(&refusal["claim_id"], claim);
+        assert_eq!(refusal["stage"], "source export reservation");
+    }
+    drop(busy);
+    let (first, second) = tokio::join!(offered(&c, 1), offered(&c, 2));
+    let first_task = first.offered.offer.manifest.bindings.task_id;
+    let second_task = second.offered.offer.manifest.bindings.task_id;
+    assert_ne!(first_task, second_task);
+    assert!([first_task, second_task].contains(&c.second_task));
+    let a = super::lost::running_started(&mut c, &first).await;
+    let b = super::lost::running_started(&mut c, &second).await;
+    for start in [a, b] {
+        assert_eq!(
+            authority_state(&c, start.binding.attempt_id).await["stop"]["kind"],
+            "running"
+        );
+    }
+}
+
+#[tokio::test]
+async fn abandoning_without_a_source_receipt_allows_a_fresh_retry_and_grant() {
+    let mut c = setup().await;
+    super::holds::owner_actions(&mut c).await;
+    set_max_agents(&c, 2).await;
+    register(&c, 2, None).await;
+    let first = offered(&c, 1).await;
+    let start = super::lost::running_started(&mut c, &first).await;
+    let previous = start.binding.attempt_id;
+    aq_server::profiled_execution::stopped::record(
+        &c.env.env.state,
+        &auth(&c).await,
+        &common::native_started::stop_request(&start),
+    )
+    .await
+    .unwrap();
+    assert!(authority_state(&c, previous).await["retention"]["receipt"].is_null());
+
+    let export_of = |attempt| {
+        sqlx::query_scalar::<_, Uuid>(
+            "SELECT operation_id FROM profiled_launch_source_exports WHERE attempt_id=$1",
+        )
+        .bind(attempt)
+        .fetch_one(&c.env.env.pool)
+    };
+    let old_export = export_of(previous).await.unwrap();
+    *c.refused_retention.lock().unwrap() = Some((old_export, 0));
+    let abandonment = aq_server::build_admin_router(c.env.env.state.clone())
+        .oneshot(
+            axum::http::Request::post(format!("/api/execution/attempts/{previous}/disposition"))
+                .header("x-aq-dev-email", "owner@localhost")
+                .header("x-aq-request", "1")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    json!({
+                        "operation_id": Uuid::new_v4(), "reason": "slot_reassigned"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(abandonment.status(), 200);
+    let (status, retry) = super::holds::retry_with(&c, Uuid::new_v4(), None, true).await;
+    assert_eq!(status, 200, "{retry}");
+    assert_eq!(retry["data"]["disposition"], "confirmed", "{retry}");
+
+    let next = offered(&c, 2).await;
+    let id = next.offered.offer.binding.attempt_id;
+    assert_eq!(
+        next.offered.offer.manifest.bindings.task_id,
+        c.env.lineage.task_id
+    );
+    assert_ne!(export_of(id).await.unwrap(), old_export);
+    let next = super::lost::running_started(&mut c, &next).await;
+    assert_eq!(next.binding.attempt_id, id);
+    assert_eq!(*c.refused_retention.lock().unwrap(), Some((old_export, 0)));
+}
+
+#[tokio::test]
 async fn publication_retries_the_same_assembly_after_a_slot_lock_timeout() {
     use std::time::Duration;
 

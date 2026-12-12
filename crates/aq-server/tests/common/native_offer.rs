@@ -32,6 +32,7 @@ pub struct Case {
     pub controlled_clock: Option<Arc<std::sync::atomic::AtomicI64>>,
     pub observation_entered: Arc<tokio::sync::Semaphore>,
     pub observation_resume: Arc<tokio::sync::Semaphore>,
+    pub refused_retention: Arc<std::sync::Mutex<Option<(Uuid, u32)>>>,
     /// A second ready task of lower priority, listed in modes 7 and 13 (and on a second page in mode 11). Mode 8 closes the task; mode 10 completes it.
     /// Modes 14-16 truncate the task's Context, which omits its 120 or more
     /// blockers: Graph's aggregate says all are complete (14), that
@@ -505,10 +506,13 @@ async fn setup_with(
     let retention_inspections = Arc::new(AtomicU8::new(0));
     let inspection_entered = observation_entered.clone();
     let inspection_resume = observation_resume.clone();
+    let refused_retention = Arc::new(std::sync::Mutex::new(None::<(Uuid, u32)>));
+    let refused_by_peer = refused_retention.clone();
     tasks.push(tokio::spawn(async move{use tokio::io::{AsyncBufReadExt,AsyncWriteExt,BufReader};loop{let (stream,_)=listener.accept().await.unwrap();let root=root.clone();let retained=retained.clone();let export_clock=export_clock.clone();let export_mode=export_mode.clone();
         let retention_inspections = retention_inspections.clone();
         let inspection_entered = inspection_entered.clone();
         let inspection_resume = inspection_resume.clone();
+        let refused_by_peer = refused_by_peer.clone();
         tokio::spawn(async move{
         let mut reader = BufReader::new(stream);
         let mut line = Vec::new();
@@ -519,6 +523,12 @@ async fn setup_with(
             return;
         }
         let r: Value = serde_json::from_slice(&line).unwrap();
+        let refused_handle = r["operation"] == "retention.inspect"
+            && refused_by_peer.lock().unwrap().as_mut().is_some_and(|(id, count)| {
+                let matches = r["params"]["handle_id"] == json!(id);
+                *count += u32::from(matches);
+                matches
+            });
         // Fail every linked-export inspection in mode 17, or just the first in mode 18.
         let fail_inspection = r["operation"] == "retention.inspect"
             && r["request_id"].as_str().is_some_and(|id| id.starts_with("profiled-retention-"))
@@ -543,7 +553,7 @@ async fn setup_with(
                 && !retained.lock().unwrap().is_empty() =>
                 json!({"refused":{"code":"overloaded","message":"Git reads busy","details":{},"retry":"safe_same_operation"}}),
             "inspect"=>{let hex=if r["params"]["oid"]["hex"]==HANDOFF_CANDIDATE{HANDOFF_CANDIDATE.to_owned()}else{"a".repeat(40)};json!({"oid":{"algorithm":"sha1","hex":hex},"tree":{"algorithm":"sha1","hex":"b".repeat(40)}})},
-            "retention.inspect" if fail_inspection => json!({"refused":{"code":"unavailable","message":"private peer reply detail","retry":"same_operation"}}),
+            "retention.inspect" if fail_inspection || refused_handle => json!({"refused":{"code":"unavailable","message":"private peer reply detail","retry":"same_operation"}}),
             "retention.inspect"=>{let id=r["params"]["handle_id"].as_str().unwrap();if id==handle.to_string(){json!({"version":1,"id":handle,"repository_id":repository,"binding_generation":1,"generation":1,"state":"active","refs":[{"name":"refs/aq-git/checkpoints/synthetic","oid":"a".repeat(40)}],"release_operation":null,"release_reason":null})}else if let Some((true,oid))=retained.lock().unwrap().get(id).cloned(){json!({"version":1,"id":id,"repository_id":repository,"binding_generation":1,"generation":1,"state":"active","refs":[{"name":format!("refs/aq-git/candidates/{id}/prefix/0"),"oid":oid}],"release_operation":null,"release_reason":null})}else{let oid=retained.lock().unwrap().get(id).map_or_else(||"a".repeat(40),|(_,oid)|oid.clone());json!({"version":1,"id":id,"repository_id":repository,"binding_generation":1,"generation":1,"resource":"transfer","refs":[{"name":format!("refs/aq-git/transfers/{id}"),"oid":oid}],"state":"active","dependencies":[],"release_operation":null,"release_reason":null})}},
             "artifact.export"=>{if export_mode.load(Ordering::SeqCst)==9 {export_clock.fetch_add(16000,Ordering::SeqCst);}let op=r["operation_id"].as_str().unwrap();retained.lock().unwrap().insert(op.to_owned(),(false,r["params"]["base"]["hex"].as_str().unwrap().to_owned()));let dir=root.join("artifacts").join(op);create_git_directory(&dir);let bundle=b"synthetic bytes, not a qualified Git bundle";let manifest=json!({"format_version":1,"repository_id":repository,"repository_identity":"synthetic-native-repository","binding_generation":1,"transfer_id":op,"object_format":"sha1","base":r["params"]["base"],"source":r["params"]["source"],"prerequisites":[],"bundle_size":bundle.len(),"bundle_sha256":Digest::of(bundle),"producer_installation_id":producer,"reference_only":false,"caller_correlation":r["params"]["caller_correlation"]});write_git_file(dir.join("objects.bundle"),bundle);write_git_file(dir.join("manifest.json"),serde_json::to_vec_pretty(&manifest).unwrap());json!({"artifact_handle":op,"retention_handle":op,"manifest":manifest})},
             // The journal of an export this peer performed; any other operation is not journaled.
@@ -600,6 +610,7 @@ async fn setup_with(
         controlled_clock: None,
         observation_entered,
         observation_resume,
+        refused_retention,
         second_task,
         metadata,
         graph_url: format!("http://{addr}"),

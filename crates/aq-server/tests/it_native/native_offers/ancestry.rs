@@ -2216,6 +2216,8 @@ async fn source_hold_recheck_names_a_bad_commit_then_recovers_the_followed_ref()
         },
         &OfferRefusal::SourceObservation {
             reason: SourceFailure::ExportUnavailable,
+            claim_id: None,
+            stage: None,
         },
         now - 30_000,
     )
