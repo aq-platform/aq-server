@@ -800,6 +800,59 @@ async fn orphan_reaper_never_releases_a_live_operation_even_past_age() {
     );
 }
 
+/// Task d71e4a92: an export owner sits idle in its transaction while its
+/// assembly works on other connections. That was unbounded (`0`), so a
+/// stalled assembly kept its control connection `idle in transaction`. The
+/// bound now holds, PostgreSQL ends a session idle past it (releasing the
+/// lock), and the producer's confirmation before publication sees the loss.
+#[tokio::test]
+async fn an_idle_export_owner_is_ended_by_its_bound_and_publication_sees_the_loss() {
+    use source_exports::orphans::{OWNER_IDLE, confirm_owner, own_operation};
+    let (f, request, _dir) = setup().await;
+    let operation = request.operation_id;
+    let mut owner = own_operation(&f.state, operation).await.unwrap();
+    let (idle, pid): (String, i32) = sqlx::query_as(
+        "SELECT setting,pg_backend_pid() FROM pg_settings WHERE name='idle_in_transaction_session_timeout'",
+    )
+    .fetch_one(&mut *owner)
+    .await
+    .unwrap();
+    assert_eq!(idle, OWNER_IDLE.as_millis().to_string());
+    confirm_owner(&mut owner).await.unwrap();
+    // PostgreSQL enforces the bound; a short one here instead of 15 minutes.
+    sqlx::query("SELECT set_config('idle_in_transaction_session_timeout','200ms',true)")
+        .execute(&mut *owner)
+        .await
+        .unwrap();
+    let pool = f.db.pool().await;
+    let ended = async {
+        while sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid=$1)",
+        )
+        .bind(pid)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), ended)
+        .await
+        .expect("PostgreSQL ends the idle owner session");
+    assert!(confirm_owner(&mut owner).await.is_err());
+    drop(owner);
+    // The lock went with the session: a new owner takes it without waiting.
+    let next = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        own_operation(&f.state, operation),
+    )
+    .await
+    .expect("the ended owner released its lock")
+    .unwrap();
+    next.rollback().await.unwrap();
+}
+
 #[tokio::test]
 async fn independent_housekeeping_reaps_orphans_on_successive_ticks_without_execution_services() {
     let (mut f, request, _dir) = setup().await;

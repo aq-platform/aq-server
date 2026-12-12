@@ -833,6 +833,9 @@ fn owner_commands_follow_the_supervisor_route_policy() {
         "settings.get",
         "settings.set",
     ];
+    // Its own supervisor route admits only the global supervisor.
+    #[cfg(feature = "research_loops")]
+    let kept = [&kept[..], &["project.execution.set"]].concat();
     let r = Registry::new(&actions()).unwrap();
     for c in r.commands() {
         let Some(owner) = c.owner.filter(|o| o.body != Body::Local) else {
@@ -1803,6 +1806,42 @@ fn owner_escalation_commands_reach_the_owner_and_the_global_supervisor_bridge() 
         forwarded.uri,
         format!("/api/owner-escalations/{decision}/revisions/2")
     );
+}
+
+#[cfg(feature = "research_loops")]
+#[test]
+fn published_project_execution_command_matches_the_registry() {
+    const NAME: &str = "project.execution.set";
+    let registry = Registry::new(&actions()).unwrap();
+    let generated = document(&registry, &BTreeMap::new());
+    let command = generated["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|command| command["name"] == NAME)
+        .unwrap();
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../protocol/commands/v1/commands.json"
+    );
+    let mut published: Value =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let entries = published["commands"].as_array_mut().unwrap();
+    if std::env::var_os("AQ_REGENERATE_COMMANDS").is_some() {
+        entries.retain(|entry| entry["name"] != NAME);
+        let at = entries.partition_point(|entry| entry["name"].as_str().unwrap() < NAME);
+        entries.insert(at, command.clone());
+        std::fs::write(
+            path,
+            format!("{}\n", serde_json::to_string_pretty(&published).unwrap()),
+        )
+        .unwrap();
+    } else {
+        assert_eq!(
+            entries.iter().find(|entry| entry["name"] == NAME),
+            Some(command)
+        );
+    }
 }
 
 /// Increment 2 of the settings commands: every legacy `settings.<group>.*`

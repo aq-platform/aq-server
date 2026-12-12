@@ -55,7 +55,9 @@ pub async fn attempts(
     let attempts_truncated = attempts.len() as i64 > ATTEMPT_LIMIT;
     let ran_with = aq_role_settings::attempts::ran_with_rows(pool, &attempts).await;
     let ids = attempts.iter().map(|row| row.try_get("attempt_id"));
-    let started = starts(pool, &ids.collect::<Result<Vec<Uuid>, _>>()?).await?;
+    let ids = ids.collect::<Result<Vec<Uuid>, _>>()?;
+    let started = starts(pool, &ids).await?;
+    let services = crate::service_provisioning::by_attempt(pool, &ids).await?;
     let attempts: Vec<Value> = attempts
         .iter()
         .take(ATTEMPT_LIMIT as usize)
@@ -73,6 +75,9 @@ pub async fn attempts(
             if let Some(start) = started.get(&attempt) {
                 shown["started_by"] = start.view();
             }
+            if let Some(reports) = services.get(&attempt) {
+                shown["service_provisioning"] = reports.clone();
+            }
             Ok(shown)
         })
         .collect::<Result<_, sqlx::Error>>()?;
@@ -89,10 +94,13 @@ pub struct Start {
     pub predecessor: Option<Uuid>,
     /// The principal whose `task.retry` named the predecessor.
     pub retried_by: Option<Uuid>,
+    pub retry_reason: Option<String>,
     /// The attempt continues a hibernated predecessor after its wait.
     pub resumed: bool,
     /// Why the predecessor's result was refused for rework, and who decided.
     pub rework: Option<(Option<String>, Option<String>)>,
+    /// The recorded policy for a stopped recovery, handoff or checkpoint continuation.
+    pub automatic_reason: Option<String>,
 }
 
 impl Start {
@@ -113,7 +121,11 @@ impl Start {
         } else if self.resumed {
             ("wait_resume", scheduler(), None)
         } else if let Some(principal) = self.retried_by {
-            ("task_retry", Some(principal.to_string()), None)
+            (
+                "task_retry",
+                Some(principal.to_string()),
+                self.retry_reason.clone(),
+            )
         } else {
             match &self.rework {
                 Some((reason, _)) if reason.as_deref() == Some(HOLD_EXPIRED) => {
@@ -129,7 +141,11 @@ impl Start {
                     Some("aq.settlement.default-policy@1".to_owned()),
                     reason.clone(),
                 ),
-                None => ("automatic_replacement", scheduler(), None),
+                None => (
+                    "automatic_replacement",
+                    scheduler(),
+                    self.automatic_reason.clone(),
+                ),
             }
         };
         json!({
@@ -153,16 +169,49 @@ pub async fn starts(
     }
     let rows = sqlx::query(
         "SELECT e.attempt_id,l.attempt_id IS NOT NULL AS launched,pr.attempt_id AS predecessor,\
-         (SELECT d.principal_id FROM owner_task_retry_intents i JOIN dashboard_operations d USING(operation_id) \
-          WHERE i.task_id=e.task_id AND i.predecessor=pr.attempt_id ORDER BY d.created_at DESC LIMIT 1) AS retried_by,\
+         retry.actor AS retried_by,retry.reason AS retry_reason,\
          EXISTS(SELECT 1 FROM hibernation_suspensions h WHERE h.handoff_attempt_id=e.attempt_id) AS resumed,\
-         s.attempt_id IS NOT NULL AS reworked,s.reason,s.evidence->>'decided_by' AS decided_by \
+         COALESCE(handoff.reason,CASE WHEN EXISTS(
+           SELECT 1 FROM checkpoint_continuation_requests c WHERE c.predecessor=pr.attempt_id)
+           THEN 'checkpoint_continuation'
+           WHEN EXISTS(SELECT 1 FROM profiled_replacement_releases r WHERE r.attempt_id=pr.attempt_id)
+             AND NOT EXISTS(SELECT 1 FROM profiled_result_heads h WHERE h.attempt_id=pr.attempt_id)
+           THEN 'stopped_attempt_recovery' END) AS automatic_reason,\
+         (s.attempt_id IS NOT NULL OR expiry.attempt_id IS NOT NULL) AS reworked,
+         COALESCE(s.reason,expiry.receipt->>'reason') AS reason,
+         s.evidence->>'decided_by' AS decided_by \
          FROM execution_attempts e LEFT JOIN profiled_launches l ON l.attempt_id=e.attempt_id \
+         LEFT JOIN intelligence_decisions selected ON selected.decision_id=l.decision_id
          LEFT JOIN LATERAL (SELECT p.attempt_id FROM execution_attempts p JOIN profiled_launches pl ON pl.attempt_id=p.attempt_id \
-          WHERE p.task_id=e.task_id AND (pl.offer_expires_at_ms,p.attempt_id)<(l.offer_expires_at_ms,e.attempt_id) \
-          ORDER BY pl.offer_expires_at_ms DESC,p.attempt_id DESC LIMIT 1) pr ON TRUE \
+          WHERE p.task_id=e.task_id AND p.attempt_id<>e.attempt_id AND (
+            p.attempt_id::text=selected.decision#>>'{inputs,replacement,predecessor_attempt_id}'
+            OR (pl.offer_expires_at_ms,p.attempt_id)<(l.offer_expires_at_ms,e.attempt_id)) \
+          AND (p.holds_task OR NOT profiled_never_granted_valid(p.attempt_id))
+          ORDER BY (p.attempt_id::text=selected.decision#>>'{inputs,replacement,predecessor_attempt_id}') DESC NULLS LAST,
+                    pl.offer_expires_at_ms DESC,p.attempt_id DESC LIMIT 1) pr ON TRUE \
+         LEFT JOIN attempt_handoffs handoff ON handoff.attempt_id=pr.attempt_id
+         CROSS JOIN LATERAL (SELECT COALESCE(
+           (l.graph_task_observation#>>'{native_offer,offered,clock,server_time_ms}')::bigint,
+           l.offer_expires_at_ms) AS at) launch
+         LEFT JOIN LATERAL (
+           SELECT actor,reason FROM (
+             SELECT d.principal_id AS actor,'owner_retry' AS reason,
+                    (extract(epoch FROM i.released_at)*1000)::bigint AS at
+             FROM owner_task_retry_intents i JOIN dashboard_operations d USING(operation_id)
+             WHERE i.task_id=e.task_id AND i.predecessor=pr.attempt_id AND i.released_at IS NOT NULL
+             UNION ALL
+             SELECT d.principal_id,CASE d.kind WHEN 'task.dependency.add' THEN 'resume_held' ELSE 'owner_retry' END,
+                    o.recorded_at_ms
+             FROM task_limit_overrides o JOIN dashboard_operations d USING(operation_id)
+             WHERE o.task_id=e.task_id AND o.attempt_id=pr.attempt_id
+               AND d.kind IN ('task.retry','task.dependency.add')
+           ) actions WHERE at<=launch.at ORDER BY at DESC,reason,actor LIMIT 1
+         ) retry ON TRUE
          LEFT JOIN LATERAL (SELECT attempt_id,reason,evidence FROM profiled_auto_settlements \
-          WHERE attempt_id=pr.attempt_id AND disposition='rework_required' ORDER BY updated_at_ms DESC LIMIT 1) s ON TRUE \
+          WHERE attempt_id=pr.attempt_id AND disposition='rework_required' AND updated_at_ms<=launch.at
+          ORDER BY updated_at_ms DESC,report_id LIMIT 1) s ON TRUE \
+         LEFT JOIN profiled_stopped_dispositions expiry ON expiry.attempt_id=pr.attempt_id
+           AND (expiry.receipt->>'recorded_at_ms')::bigint<=launch.at AND expiry.receipt->>'reason'='hold_expired'
          WHERE e.attempt_id=ANY($1)",
     )
     .bind(attempts)
@@ -178,8 +227,10 @@ pub async fn starts(
                 launched: row.try_get("launched")?,
                 predecessor: row.try_get("predecessor")?,
                 retried_by: row.try_get("retried_by")?,
+                retry_reason: row.try_get("retry_reason")?,
                 resumed: row.try_get("resumed")?,
                 rework,
+                automatic_reason: row.try_get("automatic_reason")?,
             };
             Ok((row.try_get("attempt_id")?, start))
         })

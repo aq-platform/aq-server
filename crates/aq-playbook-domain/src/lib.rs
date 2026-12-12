@@ -117,6 +117,8 @@ pub enum Error {
     DeadlineElapsed,
     #[error("playbook_identity_conflict")]
     Conflict,
+    #[error("playbook_publication_held")]
+    PublicationHeld,
     #[error("playbook_capacity_exhausted")]
     Overloaded,
     #[error("playbook_runtime_fenced")]
@@ -163,9 +165,10 @@ impl Error {
             Error::DeadlineExpired | Error::DeadlineElapsed => FailureClass::Timeout,
             Error::Forbidden | Error::Fenced => FailureClass::StaleAuthority,
             Error::Overloaded | Error::Unknown => FailureClass::Unavailable,
-            Error::Invalid | Error::Conflict | Error::RollbackUnavailable(_) => {
-                FailureClass::Permanent
-            }
+            Error::Invalid
+            | Error::Conflict
+            | Error::PublicationHeld
+            | Error::RollbackUnavailable(_) => FailureClass::Permanent,
         }
     }
 }
@@ -570,7 +573,7 @@ impl IntoResponse for Error {
             Error::Forbidden | Error::DeadlineExpired | Error::DeadlineElapsed => {
                 StatusCode::NOT_FOUND
             }
-            Error::Conflict | Error::Fenced => StatusCode::CONFLICT,
+            Error::Conflict | Error::PublicationHeld | Error::Fenced => StatusCode::CONFLICT,
             Error::RollbackUnavailable(ref artifact) => {
                 return (
                     StatusCode::CONFLICT,

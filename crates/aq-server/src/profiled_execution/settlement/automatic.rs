@@ -1409,6 +1409,15 @@ async fn return_once(state: &AppState, report_id: Uuid, reason: &str) -> Result<
         .is_none_or(|s| s.disposition == AutoDisposition::Held);
     let reworked = existing.is_some_and(|s| s.disposition == AutoDisposition::ReworkRequired);
     let expired = reason == aq_playbook_domain::delivery_decisions::HOLD_EXPIRED;
+    if expired
+        && aq_machine_control::holds::owner_gate(&mut tx, r.spec.task.task_id)
+            .await
+            .map_err(crate::machine_api::mapped)?
+            .is_some()
+    {
+        // The owner may have held it after the expiry sweep selected this result.
+        return Ok(Settled::Stale);
+    }
     let mut held_as: Option<String> = None;
     if !reworked && (!held || !fenced) {
         tx.commit().await.map_err(db)?;
@@ -1452,12 +1461,28 @@ async fn return_once(state: &AppState, report_id: Uuid, reason: &str) -> Result<
         .await
         .map_err(db)?
         .flatten();
-        // The playbook does not return a result whose PR head moved. An expired hold does:
-        // no hold is kept for good.
-        if !expired && held_as.as_deref() == Some(aq_delivery::commands::PR_HEAD_HOLD) {
+        // A permanent publication refusal needs an operator redispatch. A moved
+        // PR head can still be returned when its hold expires.
+        if held_as.as_deref() == Some(aq_delivery::retained_publication::HOST_REFUSAL_HOLD)
+            || (!expired && held_as.as_deref() == Some(aq_delivery::commands::PR_HEAD_HOLD))
+        {
             return Ok(Settled::Stale);
         }
-        let evidence = json!({"policy_actor": ACTOR, "decided_by": "playbook", "decision": "work.return", "reason": reason, "report": r.receipt_artifact});
+        // Recheck the expiry sweep's exclusions under the result and attempt locks.
+        if expired
+            && (aq_playbook_domain::delivery_decisions::owner_gated(held_as.as_deref())
+                || held_as.as_deref() == Some("not_mergeable")
+                || sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM retained_publication_redispatch_requests WHERE report_id=$1)",
+                )
+                .bind(report_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(db)?)
+        {
+            return Ok(Settled::Stale);
+        }
+        let evidence = json!({"policy_actor": ACTOR, "decided_by": "playbook", "decision": "work.return", "reason": reason, "report": r.receipt_artifact, "expired_hold_reason": if expired { held_as.as_deref() } else { None }});
         sqlx::query("INSERT INTO profiled_auto_settlements(report_id,attempt_id,policy_actor,disposition,reason,evidence,created_at_ms,updated_at_ms) VALUES($1,$2,$3,'rework_required',$4,$5,$6,$6) ON CONFLICT(report_id) DO UPDATE SET disposition=EXCLUDED.disposition,reason=EXCLUDED.reason,evidence=EXCLUDED.evidence,updated_at_ms=EXCLUDED.updated_at_ms")
             .bind(report_id).bind(r.report.binding.attempt_id).bind(ACTOR).bind(reason).bind(evidence).bind(now(state)?)
             .execute(&mut *tx).await.map_err(db)?;

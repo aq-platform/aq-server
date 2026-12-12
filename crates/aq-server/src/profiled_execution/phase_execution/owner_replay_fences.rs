@@ -116,21 +116,11 @@ async fn fence_replay_project(
     require_replay(current_revision == original.accepted.proposal.spec.project_revision)?;
     require_replay(binding.enabled && binding.eligible_node(&state.config.projects, auth.id()))?;
     require_same(&binding, &original.provenance.project.project.binding)?;
-    require_replay(enabled_replay_project(state, binding.project_id))
-}
-
-fn enabled_replay_project(state: &AppState, project: uuid::Uuid) -> bool {
-    state
-        .config
-        .profiled_execution
-        .as_ref()
-        .and_then(|config| {
-            config
-                .projects
-                .iter()
-                .find(|entry| entry.project_id == project)
-        })
-        .is_some_and(|entry| entry.enabled)
+    require_replay(
+        super::config::effective::project(state, &mut **tx, binding.project_id)
+            .await.map_err(db)?
+            .is_some_and(|entry| entry.enabled),
+    )
 }
 
 async fn fence_replay_hot_state(

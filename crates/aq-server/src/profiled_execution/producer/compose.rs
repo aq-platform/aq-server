@@ -172,13 +172,19 @@ pub async fn compile(
     };
     let policy_retry = if let Some(predecessor) = predecessor {
         let mut conn = state.store.pool.acquire().await.map_err(crate::error::db)?;
-        policy_retry::active(&mut conn, context.revision.task_id, predecessor).await?
+        let retry = policy_retry::active(&mut conn, context.revision.task_id, predecessor).await?;
+        if let Some(retry) = &retry {
+            retry.check_scope(
+                binding,
+                record.revision,
+                &context.revision,
+                &context.context,
+            )?;
+        }
+        retry.map(|retry| (retry.input, retry.pin))
     } else {
         None
     };
-    if let Some((input, _)) = &policy_retry {
-        input.check_scope(binding, record.revision, context)?;
-    }
     if let Some(plan) = &integration {
         let raw = &context.context;
         let content = aq_profiled_state::task_content::of(

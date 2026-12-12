@@ -24,6 +24,11 @@ pub(super) async fn refresh(
     let Ok(OfferRefusal::DeliveryAncestry { wait }) = serde_json::from_value(value.clone()) else {
         return Ok(());
     };
+    // A stored project execution entry takes precedence over the vault entry.
+    let policy =
+        crate::profiled_execution::config::effective::project(state, pool, binding.project_id)
+            .await
+            .map_err(crate::error::db)?;
     let prerequisite = match &wait {
         Wait::PrerequisiteIncomplete { prerequisite }
         | Wait::PrerequisiteNotDelivered { prerequisite }
@@ -44,13 +49,8 @@ pub(super) async fn refresh(
     ) {
         // A successful sync for another project's ref is not recovery of this
         // task's source. Wait for a fresh observation of its configured ref.
-        let source = state.config.profiled_execution.as_ref().and_then(|config| {
-            config
-                .projects
-                .iter()
-                .find(|p| p.project_id == binding.project_id)
-        });
-        let Some(aq_admission::SourceSelection::NamedRef { reference }) = source.map(|p| &p.source)
+        let Some(aq_admission::SourceSelection::NamedRef { reference }) =
+            policy.as_ref().map(|p| &p.source)
         else {
             return Ok(());
         };
@@ -129,17 +129,7 @@ pub(super) async fn refresh(
             let required =
                 aq_delivery::main_sync::OfferAncestry::load(pool, repository, task, raw).await?;
             if let Some(wait) = required.pending_delivery() {
-                let source = state
-                    .config
-                    .profiled_execution
-                    .as_ref()
-                    .and_then(|config| {
-                        config
-                            .projects
-                            .iter()
-                            .find(|p| p.project_id == binding.project_id)
-                    })
-                    .map(|p| &p.source);
+                let source = policy.as_ref().map(|p| &p.source);
                 let Some(runtime) = state.source_retention.as_ref() else {
                     return Err(wait);
                 };

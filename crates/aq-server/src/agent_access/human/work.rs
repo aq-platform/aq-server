@@ -71,7 +71,7 @@ struct TaskWork<'a> {
     id: Uuid,
 }
 impl TaskWork<'_> {
-    async fn recorded_hold(&self, open: bool) -> Result<Option<Value>> {
+    async fn recorded_hold(&self, open: bool, execution: &Value) -> Result<Option<Value>> {
         // R6: the task's recorded hold; observing the task closed or retired clears it.
         if !open {
             aq_machine_control::holds::clear_closed(self.pool, self.id, (self.state.clock)()).await;
@@ -84,7 +84,16 @@ impl TaskWork<'_> {
         {
             self.refresh_budget_reason(hold).await?;
         }
-        Ok(aq_human_work::recorded_hold(self.pool, self.project, self.id, held.as_ref()).await)
+        Ok(
+            aq_human_work::recorded_hold(
+                self.pool,
+                self.project,
+                self.id,
+                held.as_ref(),
+                execution,
+            )
+            .await,
+        )
     }
     async fn refresh_budget_reason(
         &self,
@@ -254,7 +263,7 @@ pub(super) async fn work(
         record: &a.record,
     };
     let open = root["task_state"] == "active" && root["retired"] != true;
-    let held = task.recorded_hold(open).await?;
+    let held = task.recorded_hold(open, &execution).await?;
     let owner_question = if open {
         aq_human_work::owner_question_wait(&r.pool, (p, w), id)
             .await
@@ -305,6 +314,11 @@ pub(super) async fn work(
     let owner_retry_operation = owner_retry
         .as_ref()
         .and_then(|reason| reason["operation_id"].as_str()?.parse::<Uuid>().ok());
+    let retry_custody = if open && hold.is_none() {
+        crate::profiled_execution::policy_retry::work_reason(&r.pool, &a.record, id, &raw).await?
+    } else {
+        None
+    };
     let held = held
         .into_iter()
         .chain(owner_question)
@@ -315,6 +329,7 @@ pub(super) async fn work(
         .chain(role_hold)
         .chain(offer_hold)
         .chain(graph_wait)
+        .chain(retry_custody)
         .chain(aq_human_work::launch_retry_wait(&r.pool, id, (s.clock)().timestamp_millis()).await)
         .chain(owner_retry.filter(|reason| {
             !supervised_recovery_available || reason["code"] != "owner_retry_evidence_wait_expired"

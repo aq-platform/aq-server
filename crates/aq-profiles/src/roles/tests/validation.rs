@@ -453,3 +453,25 @@ fn compile_collects_parse_and_validation_problems() {
         "role `reviewer`: execution: no execution profile `nowhere` exists"
     );
 }
+#[test]
+fn harnesses_are_the_catalog_harnesses_and_gemini() {
+    let catalog = aq_harness_catalog::catalog();
+    let mut catalogued: Vec<_> = catalog.harnesses.iter().map(|h| h.name.as_str()).collect();
+    catalogued.push("gemini");
+    catalogued.sort_unstable();
+    let mut named = HARNESSES.to_vec();
+    named.sort_unstable();
+    assert_eq!(named, catalogued);
+    for h in &catalog.harnesses {
+        for level in &h.reasoning_levels {
+            assert!(harness_supports(&h.name, level), "{} {level}", h.name);
+        }
+        for route in &h.routes {
+            assert!(
+                provider_fits_harness(&route.provider, &h.name),
+                "{}",
+                h.name
+            );
+        }
+    }
+}
