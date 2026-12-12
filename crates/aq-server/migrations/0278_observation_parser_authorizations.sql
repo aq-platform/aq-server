@@ -39,4 +39,4 @@ CREATE TABLE observation_parser_upload_chunks (
     recorded_at_ms BIGINT NOT NULL,
     PRIMARY KEY(upload_id,byte_offset)
 );
-UPDATE meta SET value='277' WHERE key='state_format_version';
+UPDATE meta SET value='278' WHERE key='state_format_version';
