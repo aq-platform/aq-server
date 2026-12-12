@@ -919,12 +919,17 @@ async fn control_accepts_a_schema_three_bundle_report_and_refuses_a_malformed_on
         }
         b
     };
+    // The node's slot count is the server's Setting (seeded from `node_slot_default`), not the
+    // number of machine slots, so compare with what a schema-2 request gets.
+    let (status, two) = control(json!({"schema_version": 2})).await;
+    assert_eq!(status, StatusCode::OK, "{two}");
+    assert!(two["slots"].is_u64() && two["limits"].is_object(), "{two}");
     for report in [vec![bundle(Some(digest))], vec![bundle(None)], vec![]] {
         let (status, body) = control(json!({"schema_version": 3, "harnesses": report})).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["schema_version"], 3);
-        assert_eq!(body["slots"], 1);
-        assert!(body.get("limits").is_some());
+        assert_eq!(body["slots"], two["slots"], "{body}");
+        assert_eq!(body["limits"], two["limits"], "{body}");
         assert!(body.get("harnesses").is_none(), "{body}");
     }
     let upper = digest.to_uppercase();
