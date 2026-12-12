@@ -401,7 +401,7 @@ fn execution_document_parses() {
             name: "Sandbox".into(),
             description: "A container.".into(),
             harnesses: vec!["claude".into(), "codex".into()],
-            environment: env("aq-ms1-docker-local-claude"),
+            environment: env("aq-docker-local-claude"),
             confinement: Confinement::Container,
             credentials: [
                 (

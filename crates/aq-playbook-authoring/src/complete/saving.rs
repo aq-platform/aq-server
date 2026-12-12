@@ -401,6 +401,8 @@ impl SavedRun {
 
 #[cfg(test)]
 mod split;
+#[cfg(test)]
+mod split_deadline;
 
 #[cfg(test)]
 mod tests {

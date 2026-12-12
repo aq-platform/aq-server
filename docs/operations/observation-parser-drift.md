@@ -155,7 +155,7 @@ How the change works:
 - **Other parsers.** A parser that matches neither entry is still refused
   with reason `parser`.
 - **Scope.** Change only the operator host's `config.toml`. Do not copy the
-  new digest into `vault.production.example` or `scripts/ms1-profiled.py`
+  new digest into `vault.production.example` or `scripts/profiled.py`
   until a fresh run is verified (step 4).
 
 To roll back, restore the before line and restart the server. Generations
@@ -214,7 +214,7 @@ Check the selected offer and the server's effective catalog for each attempt.
 | Harness | Offer and enrollment lookup | Repository config evidence |
 | --- | --- | --- |
 | Codex 0.166.0 | `openai` / `codex` | The production example's commented source lists `feadbbde…`. The pinned worker 0.5.1 emits `cc889347…`. The hosted worker reported `a6855e88…` in task a4c7e2b9. |
-| Claude 2.1.318 | `anthropic` / `claude` | The production example's commented source lists `9288a673…`, which matches worker 0.5.1. The historical MS1 credential-only example has no accounting source. |
+| Claude 2.1.318 | `anthropic` / `claude` | The production example's commented source lists `9288a673…`, which matches worker 0.5.1. The historical AQ credential-only example has no accounting source. |
 
 Offer assembly uses `observations::catalog::offer_module`. Enrollment uses
 `observations::catalog::owner_source`. Both select a catalog entry by the

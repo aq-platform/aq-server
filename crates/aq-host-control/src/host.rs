@@ -5,29 +5,41 @@
 //! `AQ_HOST_OPERATION_ID`, `AQ_HOST_KIND`, `AQ_HOST_COMMIT` and
 //! `AQ_HOST_PREVIOUS_COMMIT` (empty when not known).
 use crate::executor::Steps;
+use crate::output::{self, Tail};
 use crate::protocol::Request;
 use async_trait::async_trait;
 use serde::Deserialize;
-use std::{path::PathBuf, time::Duration};
+use std::{path::PathBuf, process::ExitStatus, sync::Mutex, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
     process::Command,
 };
 
-// Drain both pipes to EOF so build tools can keep writing. Retain only a
-// bounded diagnostic suffix from each stream.
-async fn diagnostic_tail(mut stream: impl AsyncRead + Unpin) -> Vec<u8> {
-    let mut tail = Vec::with_capacity(4096);
+// Drain a pipe to EOF so build tools can keep writing, keeping only a bounded
+// suffix. The tail lives outside the future, so a command that times out
+// still reports what it wrote.
+async fn drain(mut stream: impl AsyncRead + Unpin, tail: &Mutex<Tail>) {
     let mut buffer = [0_u8; 4096];
     while let Ok(count) = stream.read(&mut buffer).await {
         if count == 0 {
             break;
         }
-        let discard = (tail.len() + count).saturating_sub(buffer.len());
-        tail.drain(..discard);
-        tail.extend_from_slice(&buffer[..count]);
+        tail.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(&buffer[..count]);
     }
-    tail
+}
+
+/// How a command ended: its exit code, or the signal that stopped it.
+fn ended(status: ExitStatus) -> String {
+    if let Some(code) = status.code() {
+        return format!("exit code {code}");
+    }
+    #[cfg(unix)]
+    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
+        return format!("stopped by signal {signal}");
+    }
+    status.to_string()
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -89,13 +101,24 @@ impl HostConfig {
 pub struct CommandHost {
     config: HostConfig,
     http: reqwest::Client,
+    /// Credential values in this process's environment, which every command
+    /// inherits; they never reach a receipt.
+    secrets: Vec<String>,
 }
 impl CommandHost {
     pub fn new(config: HostConfig) -> Result<Self, reqwest::Error> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
             .build()?;
-        Ok(Self { config, http })
+        let vars = std::env::vars_os().filter_map(|(name, value)| {
+            Some((name.into_string().ok()?, value.into_string().ok()?))
+        });
+        let secrets = output::secret_values(vars);
+        Ok(Self {
+            config,
+            http,
+            secrets,
+        })
     }
 
     async fn run(
@@ -126,34 +149,41 @@ impl CommandHost {
         child.process_group(0);
         let mut child = child
             .spawn()
-            .map_err(|e| format!("{name}: cannot start: {e}"))?;
+            .map_err(|e| format!("{name}: cannot start `{}`: {e}", argv[0]))?;
         #[cfg(unix)]
         let group = child.id().map(|id| nix::unistd::Pid::from_raw(id as i32));
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
         let limit = Duration::from_secs(self.config.command_timeout_secs);
+        let (out, err) = (Mutex::default(), Mutex::default());
         let run = async {
-            let (out, err) = tokio::join!(diagnostic_tail(stdout), diagnostic_tail(stderr));
-            let mut text = String::from_utf8_lossy(&err).into_owned();
-            text.push_str(&String::from_utf8_lossy(&out));
-            (
-                child.wait().await,
-                text.trim().chars().take(400).collect::<String>(),
-            )
+            tokio::join!(drain(stdout, &out), drain(stderr, &err));
+            child.wait().await
         };
-        match tokio::time::timeout(limit, run).await {
+        let finished = tokio::time::timeout(limit, run).await;
+        let ending = match finished {
             Err(_) => {
                 #[cfg(unix)]
                 if let Some(group) = group {
                     let _ = nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGKILL);
                 }
                 let _ = child.kill().await;
-                Err(format!("{name}: no answer in {} s", limit.as_secs()))
+                format!("no answer in {} s, stopped", limit.as_secs())
             }
-            Ok((Err(e), _)) => Err(format!("{name}: {e}")),
-            Ok((Ok(status), _)) if status.success() => Ok(()),
-            Ok((Ok(status), tail)) => Err(format!("{name}: {status}: {tail}")),
-        }
+            Ok(Err(e)) => return Err(format!("{name}: {e}")),
+            Ok(Ok(status)) if status.success() => return Ok(()),
+            Ok(Ok(status)) => ended(status),
+        };
+        let detail = output::failure(
+            name,
+            argv,
+            &ending,
+            &err.into_inner().unwrap_or_else(|e| e.into_inner()),
+            &out.into_inner().unwrap_or_else(|e| e.into_inner()),
+            &self.secrets,
+        );
+        tracing::warn!(operation = %request.operation_id, step = name, %detail, "host command failed");
+        Err(detail)
     }
 
     /// One readiness probe: `database` is `ok`, and the build is `expect` when named.
@@ -276,10 +306,53 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_command_that_runs_too_long_is_stopped() {
-        let slow = host("command_timeout_secs=1\nrestart=['sleep','30']");
+    async fn a_command_that_runs_too_long_is_stopped_and_reports_what_it_wrote() {
+        let slow =
+            host("command_timeout_secs=1\nrestart=['sh','-c','echo started; exec sleep 30']");
         let error = slow.restart(&request()).await.unwrap_err();
         assert!(error.contains("no answer in 1 s"), "{error}");
+        assert!(
+            error.ends_with("--- stdout (last lines) ---\nstarted"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failing_build_gives_a_receipt_with_command_exit_code_and_redacted_tail() {
+        use crate::executor::execute;
+        use crate::protocol::{DETAIL_MAX_BYTES, ErrorCode, Outcome};
+        let secret = ["hunter", "2", "hunter", "2"].concat();
+        let script = format!(
+            "echo stage: cargo build; seq 1 5000 >&2; echo error: migration check failed PASSWORD={secret} >&2; exit 3"
+        );
+        let h = host(&format!("build=['sh','-c','{script}']"));
+        let receipt = execute(&h, &request(), &|| 0).await;
+        assert_eq!(receipt.outcome, Outcome::Failed);
+        assert_eq!(receipt.error, Some(ErrorCode::BuildFailed));
+        assert!(receipt.well_formed() && receipt.detail.len() <= DETAIL_MAX_BYTES);
+        let detail = &receipt.detail;
+        assert!(
+            detail.starts_with("build: `sh -c echo stage: cargo build;")
+                && detail.contains("failed: exit code 3\n--- stderr (last lines) ---\n"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("5000\nerror: migration check failed PASSWORD=[redacted]"),
+            "{detail}"
+        );
+        assert!(detail.ends_with("--- stdout (last lines) ---\nstage: cargo build"));
+        assert!(
+            !detail.contains(&secret) && !detail.contains("\n1\n"),
+            "{detail}"
+        );
+
+        let silent = host("build=['sh','-c','exit 1']");
+        let receipt = execute(&silent, &request(), &|| 0).await;
+        assert_eq!(receipt.error, Some(ErrorCode::BuildFailed));
+        assert_eq!(
+            receipt.detail,
+            "build: `sh -c exit 1` failed: exit code 1; it wrote nothing to stdout or stderr (the build command must print why it failed)"
+        );
     }
 
     #[tokio::test]

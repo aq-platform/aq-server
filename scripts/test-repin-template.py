@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ms1-repin-template.py on a synthetic config: template -> environment -> qualification, chained."""
+"""repin-template.py on a synthetic config: template -> environment -> qualification, chained."""
 import importlib.util
 import json
 import stat
@@ -8,8 +8,8 @@ import tomllib
 import unittest
 from pathlib import Path
 
-SCRIPT = Path(__file__).with_name("ms1-repin-template.py")
-spec = importlib.util.spec_from_file_location("ms1_repin_template", SCRIPT)
+SCRIPT = Path(__file__).with_name("repin-template.py")
+spec = importlib.util.spec_from_file_location("repin_template", SCRIPT)
 repin = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(repin)
 

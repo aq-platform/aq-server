@@ -139,7 +139,7 @@ escalation and check its `transport_message_id` against the Discord channel.
 
 `scripts/supervisor-service-manager.py PRIVATE_CONFIG` is a trusted operator
 service with Docker access. It creates only scope-labelled
-`aq-ms1-supervisor-*` containers from a digest-pinned host image. Each has a
+`aq-supervisor-*` containers from a digest-pinned host image. Each has a
 read-only root filesystem, private writable workspace/home/tmp, private PID namespace, 0.5 CPU, 2 GiB memory, 512 processes, a distinct durable
 state volume, and no Docker socket. Routine reconciliation retains existing
 containers. The explicit upgrade command replaces a controller after a confirmed
@@ -312,15 +312,25 @@ task now. `task_id` lists that task's attempts, stopped ones included, and
 
 Each attempt carries:
 
-- `assessment`: `working`, `declared_wait`, `quiet`, `telemetry_missing` or
-  `ended`. It is computed from the observation ledger with the stall ladder's
-  windows (`windows` in the reply) and from declared waits only.
+- `assessment`: `working`, `declared_wait`, `telemetry_degraded`, `quiet`,
+  `running_unobserved`, `telemetry_missing` or `ended`. It is computed from
+  the observation ledger with the stall ladder's windows (`windows` in the
+  reply), from declared waits and, for missing telemetry only, from the
+  terminal peer's contact. `running_unobserved` means no provider telemetry
+  (none yet, or none within the grace window) while the terminal peer made
+  contact within the grace window: the worker still relays the attempt, so
+  this is a monitoring gap, not a stall. Do not cancel on it; check the
+  attempt's terminal or wait for its result. `telemetry_missing` means the
+  peer has not made contact within the grace window either.
 - `activity`: the ledger `state` and `reason`, `telemetry` (`fresh`,
-  `expired` or `missing`), last progress and observation times with their
-  ages, the terminal's last output time (`output_recent` when inside the
-  evidence window) and the terminal peer's last contact. Peer contact shows a
-  connected worker. It never counts as progress, and neither it nor terminal
-  output changes the assessment.
+  `expired` or `missing`), `observation_source` (a source is enrolled),
+  `observation_refusal` (the `reason` and `refused_at_ms` of a durable ingest
+  refusal of the newest source generation, such as `parser`, else null), last
+  progress and observation times with their ages, the terminal's last output
+  time (`output_recent` when inside the evidence window) and the terminal
+  peer's last contact with `peer_live`. Peer contact shows a connected worker.
+  It never counts as progress, and terminal output never changes the
+  assessment.
 - `declared_waits`: open agent waits and pending owner questions, with their
   due times. Neither the wait's predicate nor the question text is read.
 - `recovery`: stall ladder rung, nudge count and last nudge, the stop request,

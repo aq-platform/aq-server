@@ -1,27 +1,31 @@
-# aq-ms1: deploys by merge to main
+# aq: deploys by merge to main
+
+Examples use default deployment names. For an existing installation, preserve
+its configured units, Compose project, images and state paths; see
+[existing host configuration](deployment-name-audit.md#existing-host-configuration).
 
 After the one-time cutover below, a merge to `main` of aq-server or aq-worker
 reaches the live single-host stack without anyone running a command:
 
 | Repository | On merge to main (GitHub Actions) | On the host (systemd user timer) |
 | --- | --- | --- |
-| aq-server | `server-image.yml` publishes the [verified server and supervisor base pair](ms1-supervisor-base.md) and moves the server's `:main` | `aq-ms1-deploy.timer` runs `ms1-deploy.py apply` |
-| aq-worker | `worker-image.yml` pushes `ghcr.io/aq-platform/aq-worker:sha-<sha>` and moves `:main` | `aq-ms1-worker-deploy.timer` runs `ms1-worker-deploy.py apply` |
+| aq-server | `server-image.yml` publishes the [verified server and supervisor base pair](supervisor-base.md) and moves the server's `:main` | `aq-deploy.timer` runs `deploy.py apply` |
+| aq-worker | `worker-image.yml` pushes `ghcr.io/aq-platform/aq-worker:sha-<sha>` and moves `:main` | `aq-worker-deploy.timer` runs `ms1-worker-deploy.py apply` |
 
 `:main` moves only while the built commit is still main's head, so a late,
 older build never replaces a newer one. Both host scripts do nothing when the
 stack already runs the `:main` digest, and never retry a digest that already
-failed on this host. Their docstrings (`scripts/ms1-deploy.py` here,
+failed on this host. Their docstrings (`scripts/deploy.py` here,
 `scripts/ms1-worker-deploy.py` in aq-worker) describe every step and exit
 status.
 
 ## Why not `aq-updater`
 
 The format-1 host updater (`crates/aq-updater`, [operations.md](../operations.md))
-was built for the production layout. aq-ms1 runs the development overlay, and
+was built for the production layout. aq runs the development overlay, and
 the updater cannot drive it without a different stack:
 
-| The updater needs | aq-ms1 has |
+| The updater needs | aq has |
 | --- | --- |
 | A cosign-signed `vX.Y.Z` release from `release.yml`, newer than the active one | One version, `0.1.0`, for every main commit: refused as `SameVersion` |
 | An owner request through `POST /api/updates` (it never installs on its own) | No request path: the goal is merge to main |
@@ -30,7 +34,7 @@ the updater cannot drive it without a different stack:
 | `expected_auth_mode = "cloudflare_access"` by default | `auth_mode: dev` |
 | Release images built without features | `project_environments`, `supervisor_full_access` and `delivery_playbook` |
 
-`ms1-deploy.py` keeps the parts of the updater's contract that matter here:
+`deploy.py` keeps the parts of the updater's contract that matter here:
 digest-pinned images, a pre-update `pg_dump`, a readiness probe, one automatic
 rollback that restores the backup when a migration already ran, a recorded
 in-flight step that the next run finishes or rolls back, and a hard stop
@@ -38,7 +42,7 @@ in-flight step that the next run finishes or rolls back, and a hard stop
 
 ## What a deploy does
 
-**Server** (`ms1-deploy.py apply`):
+**Server** (`deploy.py apply`):
 
 1. Pull `[deploy] image`, pin its registry digest, read its revision and
    state-format labels. Refuse a state-format downgrade, and refuse when the
@@ -129,11 +133,11 @@ stop. Until phase A ends, nothing here changes how the live stack runs.
 Shell variables used throughout:
 
 ```sh
-AQ=$HOME/dev/aq-platform
-LIVE=$AQ/wt/authoring-deploy-server             # the live Compose project; never delete
-MS1=$HOME/.local/share/aq-ms1
-OVERLAY=$MS1/intelligence-settings.compose.yaml
-DEPLOY=$MS1/deploy                              # ms1-deploy.py state_dir
+PLATFORM=$HOME/dev/aq-platform
+LIVE=$PLATFORM/wt/authoring-deploy-server             # the live Compose project; never delete
+AQ=$HOME/.local/share/aq
+OVERLAY=$AQ/intelligence-settings.compose.yaml
+DEPLOY=$AQ/deploy                              # deploy.py state_dir
 O="--local --origin http://127.0.0.1:28080"
 ```
 
@@ -141,8 +145,8 @@ O="--local --origin http://127.0.0.1:28080"
 
 **A1. Preflight.**
 ```sh
-docker inspect aq-ms1-server-1 --format '{{.Image}} {{index .Config.Labels "org.opencontainers.image.revision"}}'
-docker exec aq-ms1-server-1 aq-server readiness
+docker inspect aq-server-1 --format '{{.Image}} {{index .Config.Labels "org.opencontainers.image.revision"}}'
+docker exec aq-server-1 aq-server readiness
 grep -c 'image: sha256:' "$OVERLAY"
 ```
 Check: the server image and revision are the ones the overlay pins on its
@@ -170,13 +174,13 @@ live one. Rollback: `rm -r ~/.config/agent-q/docker`.
 
 **A4. Install the script from the merged commit.**
 ```sh
-git -C $AQ/aq-server fetch origin
-rev=$(git -C $AQ/aq-server rev-parse origin/main)
+git -C $PLATFORM/aq-server fetch origin
+rev=$(git -C $PLATFORM/aq-server rev-parse origin/main)
 install -d -m 0700 $DEPLOY $DEPLOY/bin
-git -C $AQ/aq-server show "$rev:scripts/ms1-deploy.py" > $DEPLOY/bin/ms1-deploy.py
+git -C $PLATFORM/aq-server show "$rev:scripts/deploy.py" > $DEPLOY/bin/deploy.py
 echo "$rev" > $DEPLOY/bin/REVISION
 ```
-Check: `python3 -I $DEPLOY/bin/ms1-deploy.py --help` prints the usage.
+Check: `python3 -I $DEPLOY/bin/deploy.py --help` prints the usage.
 Rollback: `rm -r $DEPLOY`. To update the script later, repeat this step; the
 timers never update it themselves.
 
@@ -184,7 +188,7 @@ timers never update it themselves.
 JSON in the process environment; `AQ_SERVER_IMAGE` now comes from
 `release.env` only, so it must not be in this file or in the environment.
 ```sh
-python3 - "$MS1/role-catalog-rollout-20261117/compose-environment-after.json" "$DEPLOY/compose.env" <<'PY'
+python3 - "$AQ/role-catalog-rollout-20261117/compose-environment-after.json" "$DEPLOY/compose.env" <<'PY'
 import json, sys
 env = json.load(open(sys.argv[1]))
 for key in ("AQ_SERVER_IMAGE", "COMPOSE_PROJECT_NAME"):
@@ -192,7 +196,7 @@ for key in ("AQ_SERVER_IMAGE", "COMPOSE_PROJECT_NAME"):
 open(sys.argv[2], "w").write("".join(f"{k}={v}\n" for k, v in sorted(env.items())))
 PY
 chmod 600 $DEPLOY/compose.env
-printf 'AQ_SERVER_IMAGE=%s\n' "$(docker inspect aq-ms1-server-1 --format '{{.Image}}')" > $DEPLOY/release.env
+printf 'AQ_SERVER_IMAGE=%s\n' "$(docker inspect aq-server-1 --format '{{.Image}}')" > $DEPLOY/release.env
 ```
 Check: `grep -c AQ_SERVER_IMAGE $DEPLOY/compose.env` prints 0 and
 `release.env` names the running image ID. Rollback: delete both files.
@@ -200,27 +204,27 @@ Check: `grep -c AQ_SERVER_IMAGE $DEPLOY/compose.env` prints 0 and
 **A6. Let the overlay take the server image from `release.env`.** This is the
 only edit to the live Compose files.
 ```sh
-cp -p "$OVERLAY" "$OVERLAY.before-ms1-deploy"
-running=$(docker inspect aq-ms1-server-1 --format '{{.Image}}')
+cp -p "$OVERLAY" "$OVERLAY.before-deploy"
+running=$(docker inspect aq-server-1 --format '{{.Image}}')
 test "$(grep -c "^    image: $running\$" "$OVERLAY")" = 1
-sed -i "s#^    image: $running\$#    image: \${AQ_SERVER_IMAGE:?set by ms1-deploy release.env}#" "$OVERLAY"
+sed -i "s#^    image: $running\$#    image: \${AQ_SERVER_IMAGE:?set by deploy release.env}#" "$OVERLAY"
 aqc() {
-  env -u AQ_SERVER_IMAGE docker compose --project-name aq-ms1 --project-directory "$LIVE" \
+  env -u AQ_SERVER_IMAGE docker compose --project-name aq --project-directory "$LIVE" \
     -f "$LIVE/compose.yaml" -f "$LIVE/compose.dev.yaml" -f "$LIVE/compose.dashboard.yaml" -f "$OVERLAY" \
     --env-file "$DEPLOY/compose.env" --env-file "$DEPLOY/release.env" "$@"
 }
 aqc config --hash server
-docker inspect aq-ms1-server-1 --format '{{index .Config.Labels "com.docker.compose.config-hash"}}'
+docker inspect aq-server-1 --format '{{index .Config.Labels "com.docker.compose.config-hash"}}'
 ```
 Check: the two hashes are equal, so the running container already matches and
 nothing is recreated (verified read-only on 2026-11-26 against a copy of the
-overlay: both `25318290…c378`). `diff "$OVERLAY.before-ms1-deploy" "$OVERLAY"`
+overlay: both `25318290…c378`). `diff "$OVERLAY.before-deploy" "$OVERLAY"`
 shows exactly the one `image:` line. Rollback:
-`cp -p "$OVERLAY.before-ms1-deploy" "$OVERLAY"`.
+`cp -p "$OVERLAY.before-deploy" "$OVERLAY"`.
 
 **A7. Configuration.**
 ```sh
-cat > ~/.config/agent-q/ms1-deploy.toml <<EOF
+cat > ~/.config/agent-q/deploy.toml <<EOF
 [deploy]
 state_dir = "$DEPLOY"
 image = "ghcr.io/aq-platform/aq-server:main"
@@ -236,12 +240,12 @@ backup_timeout_secs = 1800      # pg_dump, pg_restore, docker pull
 playbook_namespace = "<[playbooks.namespace] namespace_id of the installation routing namespace>"
 
 [compose]
-project_name = "aq-ms1"
+project_name = "aq"
 project_dir = "$LIVE"
 files = ["$LIVE/compose.yaml", "$LIVE/compose.dev.yaml", "$LIVE/compose.dashboard.yaml", "$OVERLAY"]
 env_files = ["$DEPLOY/compose.env"]
 EOF
-DOCKER_CONFIG=~/.config/agent-q/docker python3 -I $DEPLOY/bin/ms1-deploy.py status
+DOCKER_CONFIG=~/.config/agent-q/docker python3 -I $DEPLOY/bin/deploy.py status
 ```
 Check: `status` adopts the running server: `current.revision` is the live
 revision, `running_image` its ID, `in_flight` and `needs_operator` null. It
@@ -250,39 +254,39 @@ writes nothing until the first `apply`. Rollback: delete the config.
 **A8. First deploy, watched.** Run it where a dropped terminal does not stop
 it:
 ```sh
-systemd-run --user --pty --collect --unit aq-ms1-deploy-first \
+systemd-run --user --pty --collect --unit aq-deploy-first \
   -E DOCKER_CONFIG=$HOME/.config/agent-q/docker \
-  /usr/bin/python3 -I $DEPLOY/bin/ms1-deploy.py apply
+  /usr/bin/python3 -I $DEPLOY/bin/deploy.py apply
 ```
 Check: it ends with `deployed <revision>`; `status` shows the new `current`
 and the old release as `previous`; `aq $O --json swarm` (or the dashboard)
 shows availability back on, the same running agents and every worker online.
 Rollback: it rolls back by itself on a failed check. To undo a deploy that
 passed its checks but misbehaves:
-`python3 -I $DEPLOY/bin/ms1-deploy.py rollback --restore-backup` (the
+`python3 -I $DEPLOY/bin/deploy.py rollback --restore-backup` (the
 `--restore-backup` is needed when the state format changed; every change since
 that backup is lost, so check `aq $O worker list` afterwards).
 
 **A9. The timer.**
 ```sh
-cat > ~/.config/systemd/user/aq-ms1-deploy.service <<'EOF'
+cat > ~/.config/systemd/user/aq-deploy.service <<'EOF'
 [Unit]
-Description=AQ ms1: deploy the server image of aq-server main
+Description=AQ aq: deploy the server image of aq-server main
 After=docker.service
 
 [Service]
 Type=oneshot
 Environment=DOCKER_CONFIG=%h/.config/agent-q/docker
-ExecStart=/usr/bin/python3 -I %h/.local/share/aq-ms1/deploy/bin/ms1-deploy.py apply
+ExecStart=/usr/bin/python3 -I %h/.local/share/aq/deploy/bin/deploy.py apply
 # 75: deferred (busy or not quiet); the next tick retries.
 SuccessExitStatus=75
-# The script bounds every wait itself (ms1-deploy.toml).
+# The script bounds every wait itself (deploy.toml).
 TimeoutStartSec=infinity
 KillMode=mixed
 EOF
-cat > ~/.config/systemd/user/aq-ms1-deploy.timer <<'EOF'
+cat > ~/.config/systemd/user/aq-deploy.timer <<'EOF'
 [Unit]
-Description=AQ ms1: check aq-server main for a new server image
+Description=AQ aq: check aq-server main for a new server image
 
 [Timer]
 OnBootSec=5min
@@ -292,11 +296,11 @@ OnUnitInactiveSec=5min
 WantedBy=timers.target
 EOF
 systemctl --user daemon-reload
-systemctl --user enable --now aq-ms1-deploy.timer
+systemctl --user enable --now aq-deploy.timer
 ```
-Check: `systemctl --user list-timers aq-ms1-deploy.timer` shows the next run;
-after it, `journalctl --user -u aq-ms1-deploy -n 20` says `server already runs
-<revision>`. Rollback: `systemctl --user disable --now aq-ms1-deploy.timer`.
+Check: `systemctl --user list-timers aq-deploy.timer` shows the next run;
+after it, `journalctl --user -u aq-deploy -n 20` says `server already runs
+<revision>`. Rollback: `systemctl --user disable --now aq-deploy.timer`.
 
 From here a merged aq-server change reaches the server within the build time
 plus five minutes. To stop deploys, disable the timer.
@@ -308,14 +312,14 @@ hosted receiver today; the desktop profiles are skipped until phase C.
 
 **B1. Configuration and state.**
 ```sh
-cat > ~/.config/agent-q/ms1-worker-deploy.toml <<EOF
+cat > ~/.config/agent-q/worker-deploy.toml <<EOF
 origin = "http://127.0.0.1:28080"
 aq = "$HOME/.local/bin/aq"
 image = "ghcr.io/aq-platform/aq-worker:main"
-gateway = "$MS1/worker-install-gateway"
-manifest = "$MS1/worker-install-gateway/manifest/install-manifest.json"
-source = "$AQ/aq-worker"                # a clone; git archive of each revision's packaging
-state_dir = "$MS1/worker-deploy"
+gateway = "$AQ/worker-install-gateway"
+manifest = "$AQ/worker-install-gateway/manifest/install-manifest.json"
+source = "$PLATFORM/aq-worker"                # a clone; git archive of each revision's packaging
+state_dir = "$AQ/worker-deploy"
 # The 384 MiB the desktop profiles need (Home and Dashboard sources) for every
 # machine that installs the bundle. Receiver updates never change a profile's native.json.
 max_workspace_bytes = 402653184
@@ -326,17 +330,17 @@ poll_secs = 10
 bundles_keep = 5
 command_timeout_secs = 600
 EOF
-git -C $AQ/aq-worker show origin/main:scripts/ms1-worker-deploy.py > $DEPLOY/bin/ms1-worker-deploy.py
+git -C $PLATFORM/aq-worker show origin/main:scripts/ms1-worker-deploy.py > $DEPLOY/bin/ms1-worker-deploy.py
 python3 -I $DEPLOY/bin/ms1-worker-deploy.py status
 ```
 Check: `machines` lists every machine with its worker versions and `manifest`
 is the gateway's current one (`74078ef7…`, worker `d51435ca` on 2026-11-26).
-Rollback: delete the config and `$MS1/worker-deploy`.
+Rollback: delete the config and `$AQ/worker-deploy`.
 
 **B2. First worker deploy, watched** (the laptop must be idle or it is
 deferred):
 ```sh
-systemd-run --user --pty --collect --unit aq-ms1-worker-deploy-first \
+systemd-run --user --pty --collect --unit aq-worker-deploy-first \
   -E DOCKER_CONFIG=$HOME/.config/agent-q/docker \
   /usr/bin/python3 -I $DEPLOY/bin/ms1-worker-deploy.py apply
 ```
@@ -350,19 +354,19 @@ way (`curl -X POST -H 'X-AQ-Request: 1' -H 'Content-Type: application/json'
 http://127.0.0.1:28080/api/worker-diagnostics/<node>`) and write `previous`
 back into the manifest file.
 
-**B3. The timer.** As A9, with `aq-ms1-worker-deploy.service` running
+**B3. The timer.** As A9, with `aq-worker-deploy.service` running
 `ms1-worker-deploy.py apply` and the same `DOCKER_CONFIG`,
 `SuccessExitStatus=75` and `TimeoutStartSec=infinity`, and a timer with
 `OnUnitInactiveSec=10min`. Check and rollback as A9.
 
-**B4. Remove the stale manifest.** `$MS1/worker-install-gateway/install-manifest.json`
+**B4. Remove the stale manifest.** `$AQ/worker-install-gateway/install-manifest.json`
 (2026-11-15) is read by nothing: nginx serves only `install/<sha>`, and the
-server mounts `manifest/`. Check `grep -r install-manifest $MS1/worker-install-gateway/nginx.conf`
+server mounts `manifest/`. Check `grep -r install-manifest $AQ/worker-install-gateway/nginx.conf`
 finds nothing, then `mv` it to `install-manifest.stale-20261115.json`.
 
 ### Phase C: move the desktop profiles to hosted installs
 
-Both desktop profiles are operator-managed: `aq-node@ms1` and the transient
+Both desktop profiles are operator-managed: `aq-node@aq` and the transient
 `aq-node-desktop-pg-canary` run binaries from rollout directories through unit
 drop-ins, with hand-kept `native.json` files, and enrolled through the
 loopback worker endpoint. A hosted receiver cannot adopt them in place: the
@@ -399,28 +403,28 @@ Rollback: move both back.
 1. `aq $O worker drain --machine desktop --expected-generation <control.generation>`;
    wait until `aq $O --json swarm` shows no agents on Local Worker 1 and 2 and
    `aq $O --json session manual list` no running session on them.
-2. `systemctl --user stop aq-node@ms1` (keep it enabled until step 5).
+2. `systemctl --user stop aq-node@aq` (keep it enabled until step 5).
 3. `aq $O worker enroll` for a code, then run the published installer as the
    dashboard's "Add or update machine" shows it, with `--profile desktop
    --nodes 2 --machine-key desktop-hosted --name "Jack's Windows Desktop"`, and
    `AQ_CLAUDE_TOKEN_FILE` set to `claude_token_file` from
-   `~/.config/agent-q/service/ms1/service.toml` so hand-started Claude sessions
+   `~/.config/agent-q/service/aq/service.toml` so hand-started Claude sessions
    keep working.
 4. Check: the installer ends with "Worker ready"; `aq-node@desktop` runs
    `~/.local/share/agent-q/runtime/aq-worker`; `/api/worker-diagnostics` lists
    receivers for both new nodes; the new `native.json` has
    `max_workspace_bytes` 402653184; the new `service.toml` lists the same 13
-   repositories as `ms1/service.toml` and has a `[manual]` section (compare
+   repositories as `aq/service.toml` and has a `[manual]` section (compare
    `max_slots`, 8 on the old profile, and set it if the installer left it out).
    Set the new machine's agent maximum to the old one's (8).
-5. `systemctl --user disable aq-node@ms1`, then
+5. `systemctl --user disable aq-node@aq`, then
    `aq $O worker revoke --machine desktop`. Keep the old profile directory and
    drop-ins until the new machine has run real work for a day, then delete the
-   drop-ins under `~/.config/systemd/user/aq-node@ms1.service.d/`.
+   drop-ins under `~/.config/systemd/user/aq-node@aq.service.d/`.
 
 Rollback (before 5): `systemctl --user disable --now aq-node@desktop`,
 `aq $O worker revoke --machine desktop-hosted`, `systemctl --user start
-aq-node@ms1`, `aq $O worker start --machine desktop --expected-generation <g>`.
+aq-node@aq`, `aq $O worker start --machine desktop --expected-generation <g>`.
 
 **C3. Make the canary's sandbox daemon persistent.** Today it is the transient
 unit `aq-sandbox-pg-canary.service`, with a random runtime directory
@@ -429,7 +433,7 @@ Write a real unit with the same `ExecStart`, `Delegate=cpu memory pids`,
 `KillMode=process` and environment, and a fixed runtime directory
 (`XDG_RUNTIME_DIR=%t/aq-pg-canary`, `AQ_SANDBOX_PREFIX` and
 `AQ_SANDBOX_SINGLE_UID=0` as now). Move the daemon's script and prefix
-(`pg-daemon/`) out of the rollout directory into `$MS1/pg-canary-daemon/`
+(`pg-daemon/`) out of the rollout directory into `$AQ/pg-canary-daemon/`
 first. Check: after `systemctl --user restart aq-sandbox-pg-canary`, the
 socket under the fixed directory answers `podman --remote … info` with
 `rootless` and cgroup v2. Rollback: stop the new unit and start the
@@ -474,13 +478,13 @@ through `apply`.
 
 ## Day to day
 
-- Status: `python3 -I ~/.local/share/aq-ms1/deploy/bin/ms1-deploy.py status`
+- Status: `python3 -I ~/.local/share/aq/deploy/bin/deploy.py status`
   and `… ms1-worker-deploy.py status`; logs in
-  `journalctl --user -u aq-ms1-deploy -u aq-ms1-worker-deploy`.
+  `journalctl --user -u aq-deploy -u aq-worker-deploy`.
 - Retry a digest that failed: `apply --retry-failed`.
 - Deploy a specific build: `apply --image ghcr.io/aq-platform/aq-server@sha256:…`.
 - After `needs_operator`: fix the stack (it runs whatever the rollback left;
-  `release.env` names the previous image), then `ms1-deploy.py ack`.
+  `release.env` names the previous image), then `deploy.py ack`.
 - After a held worker machine: fix it, `aq worker start` it, then
   `ms1-worker-deploy.py release <machine>`.
 - A release that changes Compose files (`compose*.yaml`, `scripts/*` the
@@ -490,7 +494,7 @@ through `apply`.
 ## Risks
 
 - **No migration rehearsal.** The hand rollouts rehearsed each migration on a
-  restored copy before going live. `ms1-deploy.py` relies on the backup and
+  restored copy before going live. `deploy.py` relies on the backup and
   rollback instead; a migration that corrupts data but still reports ready is
   not caught.
 - **Restore loses writes.** A rollback that restores the backup loses what

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the MS1 release gate and fleet checks without GitHub or Docker."""
+"""Exercise the AQ release gate and fleet checks without GitHub or Docker."""
 
 from contextlib import redirect_stderr, redirect_stdout
 import copy
@@ -13,7 +13,7 @@ from unittest.mock import patch
 import zipfile
 
 
-spec = importlib.util.spec_from_file_location("ms1_release", Path(__file__).with_name("ms1-release.py"))
+spec = importlib.util.spec_from_file_location("release", Path(__file__).with_name("release-pair.py"))
 release = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(release)
 
@@ -35,13 +35,14 @@ ENV = {
 
 
 class World:
-    def __init__(self):
+    def __init__(self, receipt_prefix="release", receipt_file="release.json"):
+        self.receipt_file = receipt_file
         repo = {"full_name": release.REPOSITORY, "id": 1}
         self.run = {"id": 15, "run_attempt": 2, "head_sha": COMMIT, "head_branch": "main", "event": "push",
                     "path": release.WORKFLOW, "repository": repo, "head_repository": repo,
                     "status": "completed", "conclusion": "success"}
         self.receipt = release.record(SERVER, BASE, ENV)
-        self.artifact = {"id": 22, "name": f"ms1-release-{COMMIT}-2", "expired": False,
+        self.artifact = {"id": 22, "name": f"{receipt_prefix}-{COMMIT}-2", "expired": False,
                          "workflow_run": {"id": 15, "head_sha": COMMIT, "head_branch": "main",
                                           "repository_id": 1, "head_repository_id": 1}}
         self.refs = {"server": release.image_ref("server", SERVER), "supervisor": release.image_ref("supervisor", BASE)}
@@ -81,10 +82,10 @@ class World:
     def github(self, endpoint):
         if endpoint == f"workflows/server-image.yml/runs?branch=main&event=push&head_sha={COMMIT}&per_page=100":
             return json.dumps({"total_count": 1, "workflow_runs": [self.run]}).encode()
-        if endpoint == f"runs/15/artifacts?name=ms1-release-{COMMIT}-2":
+        if endpoint == f"runs/15/artifacts?name={self.artifact['name']}":
             bundle = io.BytesIO()
             with zipfile.ZipFile(bundle, "w") as archive:
-                archive.writestr(release.RECEIPT_FILE, json.dumps(self.receipt))
+                archive.writestr(self.receipt_file, json.dumps(self.receipt))
             self.bundle = bundle.getvalue()
             self.artifact.update(digest=f"sha256:{hashlib.sha256(self.bundle).hexdigest()}", size_in_bytes=len(self.bundle))
             artifacts = [self.artifact] if self.have_artifact else []

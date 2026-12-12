@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Deploy the newest main-branch server image to the live aq-ms1 stack, with rollback.
+"""Deploy the newest main-branch server image to the live aq stack, with rollback.
 
-  ms1-deploy.py [--config FILE] apply [--image REF] [--retry-failed]
-  ms1-deploy.py [--config FILE] status
-  ms1-deploy.py [--config FILE] rollback [--restore-backup]
-  ms1-deploy.py [--config FILE] ack
+  deploy.py [--config FILE] apply [--image REF] [--retry-failed]
+  deploy.py [--config FILE] status
+  deploy.py [--config FILE] rollback [--restore-backup]
+  deploy.py [--config FILE] ack
 
 `apply` follows `[deploy] image` (the `:main` tag server-image.yml moves) and is safe to run
 from a timer: it does nothing when the server already runs that digest, or when the digest
@@ -40,7 +40,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-DEFAULT_CONFIG = Path.home() / ".config/agent-q/ms1-deploy.toml"
+DEFAULT_CONFIG = Path.home() / ".config/agent-q/deploy.toml"
 SERVICE = "server"
 # compose.dev.yaml: the server keeps all of its state, playbooks included, in this database.
 DATABASE = "agent_q"
@@ -338,7 +338,7 @@ class Host:
     def set_availability(self, available, generation):
         self.aq("swarm", "availability", "set", "--available", str(available).lower(),
                 "--expected-generation", str(generation), "--operation-id", str(uuid.uuid4()),
-                "--reason", "ms1-deploy server rollout")
+                "--reason", "deploy server rollout")
 
     def sleep(self, seconds):
         time.sleep(seconds)
@@ -695,14 +695,14 @@ def main(argv=None):
         cfg = Config.load(args.config)
         cfg.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     except (OSError, KeyError, ValueError, tomllib.TOMLDecodeError) as error:
-        print(f"ms1-deploy: configuration error: {error}", file=sys.stderr)
+        print(f"deploy: configuration error: {error}", file=sys.stderr)
         return 2
     deployer = Deployer(cfg, Host(cfg))
     with open(cfg.state_dir / "lock", "a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            log("another ms1-deploy holds the lock")
+            log("another deploy holds the lock")
             return DEFERRED
         try:
             if args.command == "apply":
@@ -720,7 +720,7 @@ def main(argv=None):
             log(f"failed: {error}")
             return 1
         except ValueError as error:
-            print(f"ms1-deploy: {error}", file=sys.stderr)
+            print(f"deploy: {error}", file=sys.stderr)
             return 2
     return 0
 

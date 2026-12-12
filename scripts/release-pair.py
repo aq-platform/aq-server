@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Record and prepare an immutable MS1 server/supervisor release pair."""
+"""Record and prepare an immutable AQ server/supervisor release pair."""
 
 import argparse
 import hashlib
@@ -16,7 +16,8 @@ import zipfile
 REPOSITORY = "aq-platform/aq-server"
 WORKFLOW = ".github/workflows/server-image.yml"
 REF = "refs/heads/main"
-RECEIPT_FILE = "ms1-release.json"
+RECEIPT_FILE = os.environ.get("AQ_RELEASE_RECEIPT_FILE", "release.json")
+ARTIFACT_PREFIX = os.environ.get("AQ_RELEASE_ARTIFACT_PREFIX", "release")
 IMAGES = {"server": "ghcr.io/aq-platform/aq-server", "supervisor": "ghcr.io/aq-platform/aq-supervisor-host"}
 REVISION_LABEL = "org.opencontainers.image.revision"
 FEATURES_LABEL = "io.agent-q.supervisor-features"
@@ -72,7 +73,7 @@ def receipt_body(commit, features, run_id, attempt, server, supervisor):
 def record(server, supervisor, env):
     require((env.get("GITHUB_REPOSITORY"), env.get("GITHUB_EVENT_NAME"), env.get("GITHUB_REF"),
              env.get("GITHUB_REF_PROTECTED")) == (REPOSITORY, "push", REF, "true"),
-            "only a protected main push may record an MS1 release")
+            "only a protected main push may record an AQ release")
     return receipt_body(env["GITHUB_SHA"], env["CARGO_FEATURES"], int(env["GITHUB_RUN_ID"]),
                         int(env["GITHUB_RUN_ATTEMPT"]), server, supervisor)
 
@@ -97,7 +98,7 @@ def load_receipt(commit, features):
     require(valid(SHA, commit), "release requires a full lowercase commit SHA")
     run = release_run(commit)
     run_id, attempt = run["id"], run["run_attempt"]
-    name = f"ms1-release-{commit}-{attempt}"
+    name = f"{ARTIFACT_PREFIX}-{commit}-{attempt}"
     listing = json.loads(github(f"runs/{run_id}/artifacts?name={name}"))
     artifacts = listing["artifacts"]
     require(listing["total_count"] == len(artifacts) == 1, "missing or ambiguous release receipt")
@@ -236,7 +237,7 @@ def main(argv=None):
         else:
             verify_fleet(args.base_id, args.fleet_id, json.load(args.native_manifest))
     except (ValueError, OSError, KeyError, TypeError, zipfile.BadZipFile, subprocess.CalledProcessError) as error:
-        print(f"ms1-release: {error}", file=sys.stderr)
+        print(f"release: {error}", file=sys.stderr)
         return 1
     return 0
 

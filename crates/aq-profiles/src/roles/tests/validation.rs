@@ -52,7 +52,7 @@ fn default_execution_profile_pins_the_sandbox_and_limits() {
     assert_eq!(snapshot.execution_profiles().count(), 1);
     let sandbox = snapshot.execution("sandbox").unwrap();
     assert_eq!(sandbox.harnesses, ["claude"]);
-    assert_eq!(sandbox.environment, env("aq-ms1-docker-local-claude"));
+    assert_eq!(sandbox.environment, env("aq-docker-local-claude"));
     assert_eq!(sandbox.confinement, Confinement::Container);
     assert_eq!(sandbox.credentials["claude"], "owner-claude-subscription");
     assert_eq!(

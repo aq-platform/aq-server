@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
-# MS1: sample memory and CPU until killed.
-#   PREFIX-stack.csv    the aq-ms1 Compose services (host Docker), every 5 s
+# AQ: sample memory and CPU until killed.
+#   PREFIX-stack.csv    the aq Compose services (host Docker), every 5 s
 #   PREFIX-sandbox.csv  every sandbox container on the dedicated rootless
 #                       sandbox daemon, read from its cgroup every second
 #                       (memory.current, memory.peak, cumulative CPU)
 #   PREFIX-node.csv     the node controller process RSS, every 5 s
-# Usage: scripts/ms1-stats.sh PREFIX
-# Summarize with: scripts/ms1-demo.sh stats-summary PREFIX
+# Usage: scripts/stats.sh PREFIX
+# Summarize with: scripts/demo.sh stats-summary PREFIX
 set -uo pipefail
-prefix=${1:?usage: ms1-stats.sh PREFIX}
-project=${COMPOSE_PROJECT_NAME:-aq-ms1}
+prefix=${1:?usage: stats.sh PREFIX}
+project=${COMPOSE_PROJECT_NAME:-aq}
 cgroups=${AQ_SANDBOX_CGROUP_ROOT:-/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/user.slice}
-pidfile=${AQ_MS1_NODE_PIDFILE:-$HOME/.local/share/aq-ms1/worker/controller.pid}
+pidfile=${AQ_STACK_NODE_PIDFILE:-${AQ_STACK_HOME:-$HOME/.local/share/$project}/worker/controller.pid}
 [ -s "$prefix-stack.csv" ] || echo 'utc,name,cpu_pct,mem_usage,mem_pct' > "$prefix-stack.csv"
 [ -s "$prefix-sandbox.csv" ] || echo 'utc,container,memory_current_bytes,memory_peak_bytes,cpu_usage_usec' > "$prefix-sandbox.csv"
 [ -s "$prefix-node.csv" ] || echo 'utc,pid,rss_kib' > "$prefix-node.csv"

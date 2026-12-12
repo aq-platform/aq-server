@@ -14,7 +14,7 @@ pub(super) async fn seed_native_offer_clock(pool: &sqlx::PgPool, attempt: Uuid) 
         .unwrap();
 }
 
-/// MS1 retry (B4): after a final rework, the D3 policy actor records the
+/// AQ retry (B4): after a final rework, the D3 policy actor records the
 /// replacement facts that only owning domains prove (the central retention
 /// receipt pinned by the report; a settled read-only AQ effect ledger), so the
 /// failed attempt becomes replaceable. It never completes the task, never

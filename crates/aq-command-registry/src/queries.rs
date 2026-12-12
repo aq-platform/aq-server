@@ -106,6 +106,18 @@ const SUPERVISOR_PANE: &[QueryParam] = &[
     opt("cursor", CURSOR),
 ];
 
+/// aq-supervisor-control panes.rs `BodyQuery`: one bounded chunk of a body.
+const SUPERVISOR_BODY: &[QueryParam] = &[
+    opt(
+        "offset",
+        r#"{"type":"integer","minimum":0,"default":0,"description":"Byte offset in the UTF-8 body: 0, or a body_next_offset or next_offset the server returned"}"#,
+    ),
+    opt(
+        "max_bytes",
+        r#"{"type":"integer","minimum":1024,"maximum":16384,"default":16384}"#,
+    ),
+];
+
 // agent_access/messaging/global/telemetry.rs `Page`.
 const SUPERVISOR_TELEMETRY: &[QueryParam] = &[
     opt("session_id", UUID),
@@ -505,9 +517,10 @@ fn operational_query(path: &str) -> Option<&'static [QueryParam]> {
         "/api/platform/diagnostics" | "/api/supervisors/{id}/inspect" => NONE,
         // aq-supervisor-control activity.rs::read
         "/api/supervisors/{id}/activity" => NONE,
-        // aq-supervisor-control panes.rs::inbox, ::actions (`PageQuery`); ::body, ::notes
+        // aq-supervisor-control panes.rs::inbox, ::actions (`PageQuery`); ::body (`BodyQuery`); ::notes
         "/api/supervisors/{id}/inbox" | "/api/supervisors/{id}/actions" => SUPERVISOR_PANE,
-        "/api/supervisors/{id}/inbox/{message_id}" | "/api/supervisors/{id}/notes" => NONE,
+        "/api/supervisors/{id}/inbox/{message_id}" => SUPERVISOR_BODY,
+        "/api/supervisors/{id}/notes" => NONE,
         // aq-manual-sessions api.rs::list (`Scope`)
         "/api/manual-agents" => const { &[PROJECT] },
         // aq-role-settings http.rs::read; intelligence.rs::inspect

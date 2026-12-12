@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 
-spec = importlib.util.spec_from_file_location("ms1_release_images", Path(__file__).with_name("ms1-release-images.py"))
+spec = importlib.util.spec_from_file_location("release_images", Path(__file__).with_name("release-images.py"))
 release = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(release)
 

@@ -106,7 +106,7 @@ pub fn is_claude_setup_token(c: &crate::CredentialConfig) -> bool {
 /// A Claude login is the long-lived `claude setup-token` value, delivered
 /// env-only. `claude setup-token > file` leaves a trailing newline that the
 /// runner's install (ASCII-graphic only) would refuse later, so trailing CR/LF
-/// is trimmed here and any other shape is refused before storage (C5b/MS1).
+/// is trimmed here and any other shape is refused before storage (C5b/AQ).
 pub fn normalize_claude_token(bytes: Zeroizing<Vec<u8>>) -> anyhow::Result<Zeroizing<Vec<u8>>> {
     let mut end = bytes.len();
     while end > 0 && matches!(bytes[end - 1], b'\n' | b'\r') {

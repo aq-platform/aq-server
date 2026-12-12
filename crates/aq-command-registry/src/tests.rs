@@ -1310,6 +1310,68 @@ fn supervisor_pane_reads_are_owner_conversation_reads() {
             "{name}"
         );
     }
+    // The body read is the bounded continuation of a truncated inbox body.
+    let body = r.get("supervisor.inbox.body").unwrap();
+    let owner = body.owner.unwrap();
+    let schema = params_schema(&owner, &BTreeMap::new(), "supervisor.inbox.body");
+    assert_eq!(schema["properties"]["offset"]["minimum"], 0);
+    assert_eq!(schema["properties"]["max_bytes"]["minimum"], 1024);
+    assert_eq!(schema["properties"]["max_bytes"]["maximum"], 16384);
+    let forwarded = body
+        .forward(
+            &owner,
+            &request(json!({"conversation_id":conversation,"message_id":message,"offset":2048,"max_bytes":4096})),
+            None,
+        )
+        .unwrap();
+    let (path, query) = forwarded.uri.split_once('?').unwrap();
+    assert_eq!(
+        path,
+        format!("/api/supervisors/{conversation}/inbox/{message}")
+    );
+    let mut query: Vec<_> = query.split('&').collect();
+    query.sort_unstable();
+    assert_eq!(query, ["max_bytes=4096", "offset=2048"]);
+}
+
+/// The published supervisor pane entries are the registry's, whole
+/// (`AQ_REGENERATE_COMMANDS=1` rewrites them).
+#[test]
+fn published_supervisor_pane_commands_match_the_registry() {
+    let registry = Registry::new(&actions()).unwrap();
+    let generated = document(&registry, &BTreeMap::new());
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../protocol/commands/v1/commands.json"
+    );
+    let mut published: Value =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let regenerate = std::env::var_os("AQ_REGENERATE_COMMANDS").is_some();
+    for name in ["supervisor.inbox", "supervisor.inbox.body"] {
+        let command = generated["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|command| command["name"] == name)
+            .unwrap();
+        let entry = published["commands"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|entry| entry["name"] == name)
+            .unwrap();
+        if regenerate {
+            *entry = command.clone();
+        }
+        assert_eq!(entry, command, "{name}");
+    }
+    if regenerate {
+        std::fs::write(
+            path,
+            format!("{}\n", serde_json::to_string_pretty(&published).unwrap()),
+        )
+        .unwrap();
+    }
 }
 
 /// `supervisor.activity` is a read of one conversation: the owner and, by

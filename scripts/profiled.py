@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""MS1: profiled-execution configuration for a Claude Code agent in a
-docker-local sandbox on the desktop node (aq-ms1 stack).
+"""AQ: profiled-execution configuration for a Claude Code agent in a
+docker-local sandbox on the desktop node (aq stack).
 
 Ported from aq-worker scripts/e0-qual/definitions.py (the MS0/I0 Codex
 qualification that ran end to end). Every value is a pinned observed artifact
@@ -13,7 +13,7 @@ Roles, intelligence profiles and execution profiles are not built here (spec
 in Settings. No model is measured or listed; a worker runs the model an offer
 names. Any other project is bound with scripts/bind-project.py.
 
-Commands (paths come from the environment set by scripts/ms1-demo.sh):
+Commands (paths come from the environment set by scripts/demo.sh):
   source       central aq-git: sync main, retain the base, record the handle
   configure    write intelligence.toml ([intelligence] + [profiled_execution])
                and the worker bundle
@@ -35,7 +35,7 @@ import urllib.error
 import urllib.request
 import uuid
 
-BASE = Path(os.environ.get("AQ_MS1_HOME", Path.home() / ".local/share/aq-ms1"))
+BASE = Path(os.environ.get("AQ_STACK_HOME", Path.home() / ".local/share/aq"))
 STATE = BASE / "state"
 NODE = BASE / "node"
 RUNTIME = BASE / "runtime"
@@ -43,14 +43,14 @@ SERVER = os.environ.get("AQ_DEV_SERVER_URL", "http://127.0.0.1:28080")
 PROJECT = "e0000000-0000-4000-8000-000000000002"
 REPOSITORY = "e0000000-0000-4000-8000-000000000003"
 WORKSPACE = "e0000000-0000-4000-8000-000000000001"
-ENVIRONMENT = "aq-ms1-docker-local-claude"
+ENVIRONMENT = os.environ.get("AQ_STACK_ENVIRONMENT", "aq-docker-local-claude")
 # The scratch project's defaults; both are shipped Settings documents.
-DEFAULT_ROLE = os.environ.get("AQ_MS1_DEFAULT_ROLE", "developer")
-DEFAULT_INTELLIGENCE = os.environ.get("AQ_MS1_DEFAULT_INTELLIGENCE", "standard-high")
+DEFAULT_ROLE = os.environ.get("AQ_STACK_DEFAULT_ROLE", "developer")
+DEFAULT_INTELLIGENCE = os.environ.get("AQ_STACK_DEFAULT_INTELLIGENCE", "standard-high")
 CREDENTIAL = "owner-claude-subscription"
-# Bump (AQ_MS1_CREDENTIAL_REVISION) when the credential state changes, e.g. the
+# Bump (AQ_STACK_CREDENTIAL_REVISION) when the credential state changes, e.g. the
 # base file staged by import-login after the registry was first installed.
-CREDENTIAL_REVISION = int(os.environ.get("AQ_MS1_CREDENTIAL_REVISION", "1"))
+CREDENTIAL_REVISION = int(os.environ.get("AQ_STACK_CREDENTIAL_REVISION", "1"))
 CREDENTIAL_VERSION = "2"
 ACCOUNT = "owner-claude-subscription"
 ENDPOINT = "claude-code"
@@ -70,10 +70,10 @@ CLIENT_RESERVATION = 64 * 1024 * 1024
 SOURCE_DISK_BYTES = 2 * 10737418240 + 1073741824 + 1024 * 1024
 DISK_BYTES = 24 * 1024 * 1024 * 1024
 # Bump on every content change: the server refuses changed bodies at a version.
-# AQ_MS1_REVISION (default 1) bumps all three together after any pinned change
+# AQ_STACK_REVISION (default 1) bumps all three together after any pinned change
 # (for example a rebuilt aq-worker) once an offer has retained the bodies.
 _REV_FILE = BASE / "revision"
-_REV = int(os.environ.get("AQ_MS1_REVISION") or (_REV_FILE.read_text().strip() if _REV_FILE.exists() else "1"))
+_REV = int(os.environ.get("AQ_STACK_REVISION") or (_REV_FILE.read_text().strip() if _REV_FILE.exists() else "1"))
 PROFILED_REVISION = _REV
 INTELLIGENCE_REVISION = _REV + 1
 DEFINITION_VERSION = str(_REV)
@@ -110,22 +110,22 @@ CAPABILITIES = [{"id": c, "version": 1} for c in (
     "aq.harness.stop")]
 FEATURES = ["artifact_transfer_v1", "server_material_v1", "durable_host_journal_v1"]
 # D3: the default completion policy; delivery to the GitHub remote (D1) is not
-# required for MS1, retention of the attempt's commit in central aq-git is.
+# required for AQ, retention of the attempt's commit in central aq-git is.
 POLICY_BODY = {"schema_version": 1, "kind": "aq.default-completion.v1", "delivery": "not_required"}
-# AQ_MS1_D1=1 (MS1 D1): D3 requires delivery; the project publishes by
+# AQ_STACK_D1=1 (AQ D1): D3 requires delivery; the project publishes by
 # fast-forwarding main on its remote and its source follows main (the head AQ
 # published), so a dependent task starts from its predecessor's commit.
-D1 = os.environ.get("AQ_MS1_D1") == "1"
+D1 = os.environ.get("AQ_STACK_D1") == "1"
 # Spec 0007 Q3 (swarm phase 1): enrolled service machines are allowed on the
 # credential and the project binding without a node-id edit. The server's
-# default is on; AQ_MS1_ENROLLED_NODES=0 writes an explicit false on both,
+# default is on; AQ_STACK_ENROLLED_NODES=0 writes an explicit false on both,
 # which keeps only the listed node ids (allowed_node_ids stays as it is).
-ENROLLED_NODES = os.environ.get("AQ_MS1_ENROLLED_NODES", "1") != "0"
+ENROLLED_NODES = os.environ.get("AQ_STACK_ENROLLED_NODES", "1") != "0"
 TARGET = "refs/heads/main"
 PUBLICATION = {"mode": "fast_forward", "target": TARGET}
 if D1:
     POLICY_BODY = dict(POLICY_BODY, delivery="required")
-STACK = os.environ.get("COMPOSE_PROJECT_NAME", "aq-ms1")
+STACK = os.environ.get("COMPOSE_PROJECT_NAME", "aq")
 
 
 def canonical(value):
@@ -138,7 +138,7 @@ def sha(data):
 
 def require(condition, message):
     if not condition:
-        raise SystemExit(f"ms1-profiled: {message}")
+        raise SystemExit(f"profiled: {message}")
 
 
 def toml_value(value):
@@ -198,7 +198,7 @@ def http(url, body=None):
     except urllib.error.HTTPError as error:
         if error.code == 404 and body is None:
             return None
-        raise SystemExit(f"ms1-profiled: {url} -> {error.code} {error.read()[:600]!r}")
+        raise SystemExit(f"profiled: {url} -> {error.code} {error.read()[:600]!r}")
 
 
 def git_request(operation, params=None, mutation=None, generation=1):
@@ -217,22 +217,22 @@ def git_request(operation, params=None, mutation=None, generation=1):
 
 def source():
     """Retain the scratch repository's main head centrally (E0 qualification pattern)."""
-    out = STATE / "ms1-source.json"
+    out = STATE / "source.json"
     if out.exists():
         return json.loads(out.read_text())
     branch = "refs/heads/main"
     shown = git_request("repo.show")
-    synced = git_request("repo.sync", dict(refs=[branch]), mutation=str(uuid.uuid5(uuid.NAMESPACE_URL, "ms1-sync")))
+    synced = git_request("repo.sync", dict(refs=[branch]), mutation=str(uuid.uuid5(uuid.NAMESPACE_URL, "sync")))
     hex_oid = synced.get("refs", {}).get(branch)
     require(isinstance(hex_oid, str) and len(hex_oid) == 40, "sync gave no main object")
     base = dict(algorithm="sha1", hex=hex_oid)
-    created = git_request("workspace.create", dict(base=base), mutation=str(uuid.uuid5(uuid.NAMESPACE_URL, "ms1-ws")))
+    created = git_request("workspace.create", dict(base=base), mutation=str(uuid.uuid5(uuid.NAMESPACE_URL, "ws")))
     checkpoint = git_request("workspace.checkpoint", dict(workspace_id=created["workspace_id"], expected_generation=1,
                              expected_head=base, quiescent=True, mode="head"),
-                             mutation=str(uuid.uuid5(uuid.NAMESPACE_URL, "ms1-checkpoint")))
+                             mutation=str(uuid.uuid5(uuid.NAMESPACE_URL, "checkpoint")))
     git_request("workspace.retire", dict(workspace_id=created["workspace_id"],
                 expected_generation=checkpoint["workspace_generation"], expected_head=base, quiescent=True),
-                mutation=str(uuid.uuid5(uuid.NAMESPACE_URL, "ms1-retire")))
+                mutation=str(uuid.uuid5(uuid.NAMESPACE_URL, "retire")))
     retained = git_request("retention.inspect", dict(handle_id=checkpoint["retention_handle"]))
     require(retained["state"] == "active" and any(r["oid"] == hex_oid for r in retained["refs"]),
             "retention handle does not hold the synced base")
@@ -251,7 +251,7 @@ def pin(name, artifact_id):
 def tmux_pin():
     path = Path("/usr/bin/tmux").resolve()
     data = path.read_bytes()
-    return {"path": str(path), "artifact": {"id": "aq.ms1-host/tmux", "version": "1", "digest": sha(data)},
+    return {"path": str(path), "artifact": {"id": "aq.host/tmux", "version": "1", "digest": sha(data)},
             "bytes": len(data)}
 
 
@@ -295,7 +295,7 @@ class RefreshDefinitions:
 
 def read_node_profile_inputs():
     seed = json.loads((STATE / "seed.json").read_text())
-    src = json.loads((STATE / "ms1-source.json").read_text())
+    src = json.loads((STATE / "source.json").read_text())
     worker = json.loads((BASE / "worker" / "node.json").read_text())
     node_id = (NODE / "config" / "worker.toml").read_text().split('node_id = "')[1].split('"')[0]
     # Spare enrollments (worker-*.toml) are allowed too, so a wedged node can
@@ -305,12 +305,12 @@ def read_node_profile_inputs():
     worker_defs = json.loads(subprocess.run([str(RUNTIME / "aq-worker"), "ms1-definitions"], check=True,
                                             capture_output=True, text=True).stdout)
     template = worker["docker_local"]["templates"][0]
-    scope = (f"aq-ms1 desktop node {node_id} only; docker-local sandbox template {template['digest']} (unadmitted, "
+    scope = (f"aq desktop node {node_id} only; docker-local sandbox template {template['digest']} (unadmitted, "
              f"I4a claude-rust-1); owner Claude subscription login {CREDENTIAL}@1; ElectricJack/aq-scratch main")
     # The sandbox driver is the worker's own executable (`aq-worker sandbox-harness`): it has
     # no pin here or in native.json, so a worker and its driver cannot be out of step.
-    host, client = (pin("aq-session-host", "aq.ms1-host/aq-session-host"),
-                    pin("aq-agent", "aq.ms1-host/aq-agent"))
+    host, client = (pin("aq-session-host", "aq.host/aq-session-host"),
+                    pin("aq-agent", "aq.host/aq-agent"))
     tmux = tmux_pin()
     return NodeProfileInputs(
         seed=seed, source=src, worker=worker, node_id=node_id, allowed=allowed,
@@ -333,8 +333,8 @@ def define_runtime(b, node, permission_digest):
     scope, template = node.scope, node.template
     host, client, tmux = node.host, node.client, node.tmux
     worker_defs = node.worker_definitions
-    policy = b.add(f"aq.ms1-project-policy:{PROJECT}", POLICY_BODY)
-    runtime = b.add("aq.ms1-runtime", {"schema_version": 1, "scope": scope}, DEFINITION_VERSION)
+    policy = b.add(f"aq.project-policy:{PROJECT}", POLICY_BODY)
+    runtime = b.add("aq.runtime", {"schema_version": 1, "scope": scope}, DEFINITION_VERSION)
     environment = b.add(ENVIRONMENT, {
         "schema_version": 1, "scope": scope, "template": template,
         "images": {"host": host, "tmux": tmux, "client": client},
@@ -345,7 +345,7 @@ def define_runtime(b, node, permission_digest):
         "primary_image_reservation_bytes": 536870912,
         "additional_client_image_reservation_bytes": CLIENT_RESERVATION}, DEFINITION_VERSION)
     contract, startup = worker_defs["contract"], worker_defs["startup"]
-    worker_src = Path(os.environ.get("AQ_MS1_WORKER_SRC", "/home/jkern/dev/aq-platform/wt/ms1-worker"))
+    worker_src = Path(os.environ.get("AQ_STACK_WORKER_SRC", "/home/jkern/dev/aq-platform/wt/worker"))
     contract_body = (worker_src / "crates/aq-agent-result-local/artifacts/contract.json").read_text()
     startup_body = (worker_src / "crates/aq-agent-result-local/artifacts/startup.md").read_text()
     require(sha(contract_body) == contract["digest"] and sha(startup_body) == startup["digest"],
@@ -363,13 +363,13 @@ def define_runtime(b, node, permission_digest):
                  "client_manifest": client_ref, "client_executable": client["artifact"], "contract": contract,
                  "recipe": recipe, "permission_digest": permission_digest, "reserved_client_bytes": CLIENT_RESERVATION}
     adapter = b.add("aq.claude-result-local-adapter", composite, DEFINITION_VERSION)
-    qualification = b.add("aq.ms1-runtime-qualification", {
+    qualification = b.add("aq.runtime-qualification", {
         "schema_version": 1, "runtime": runtime, "adapter": adapter, "environment": environment, "scope": scope,
         "qualification": "pinned host programs, exact public result contract/startup and Claude docker-local recipe "
                          "bodies, owner-approved desktop Claude subscription profile",
         "not_evidence": ["no current node health or inventory", "no successful execution claimed by configuration"]},
         DEFINITION_VERSION)
-    harness_q = b.add("aq.ms1-harness-qualification", {
+    harness_q = b.add("aq.harness-qualification", {
         "schema_version": 1, "runtime": runtime, "qualification": qualification, "adapter": adapter,
         "environment": environment, "host": host, "tmux": tmux, "scope": scope,
         "max_output_tokens": MAX_OUTPUT_TOKENS,
@@ -377,7 +377,7 @@ def define_runtime(b, node, permission_digest):
     # Stable body: a credential identity/version can never change its definition.
     credential = b.add(CREDENTIAL, {
         "schema_version": 1, "provider": PROVIDER, "account_reference": ACCOUNT, "endpoint_reference": ENDPOINT,
-        "scope": "aq-ms1 desktop docker-local nodes only (allowed_node_ids in [intelligence])",
+        "scope": "aq desktop docker-local nodes only (allowed_node_ids in [intelligence])",
         "attestation": "owner decision 2026-11-04: Claude Code on the owner's Claude subscription (setup-token), "
                        "no API key",
         "secret": "long-lived setup-token delivered by the server material owner, env-only in the sandbox"},
@@ -397,36 +397,36 @@ def define_runtime(b, node, permission_digest):
 def define_refresh(b, node, definition):
     runtime, qualification = definition.runtime, definition.qualification
     host, tmux, scope = node.host, node.tmux, node.scope
-    source_profile = b.add("aq.ms1-default-git-profile", {
+    source_profile = b.add("aq.default-git-profile", {
         "schema_version": 1, "checkout_profile": "no_attributes_v1", "max_expanded_bytes": 10737418240,
         "max_bundle_bytes": 1073741824, "source_disk_bytes": SOURCE_DISK_BYTES,
         "scope": "unchanged default aq-git bounds; the actual service capabilities must match before admission"})
     owners = []
     for kind in OWNER_KINDS:
-        authority = b.add(f"aq.ms1-owner/{kind}", {
-            "schema_version": 1, "kind": snake(kind), "server_source": "aq-ms1",
-            "scope": "actual authenticated aq-ms1 server owner; read and fenced again at execution"})
+        authority = b.add(f"aq.owner/{kind}", {
+            "schema_version": 1, "kind": snake(kind), "server_source": "aq",
+            "scope": "actual authenticated aq server owner; read and fenced again at execution"})
         owners.append({"kind": snake(kind), "authority": authority})
-    phase_policy = b.add("aq.accepted-preparation-refresh-policy/ms1", {
+    phase_policy = b.add("aq.accepted-preparation-refresh-policy", {
         "schema_version": 1, "contract": LONG_CONTRACT, "runtime": runtime, "qualification": qualification,
         "phase": {"schema_version": 3, "maximum_preparation_ms": 30000, "maximum_execution_lease_ms": EXECUTION_MS,
                   "maximum_observation_ms": 2000},
         "source_profile": source_profile, "source_disk_bytes": SOURCE_DISK_BYTES, "owners": owners})
-    b.add("aq.phase-refresh-execution-qualification/ms1", {
+    b.add("aq.phase-refresh-execution-qualification", {
         "schema_version": 1, "contract": LONG_CONTRACT, "runtime": runtime, "runtime_qualification": qualification,
         "proposal_policy": phase_policy,
         "adapters": "registry_observation_continuity_current_project_principal_inventory_health_unissued_graph_retention_private_v1"})
-    proof = b.add("aq.ms1-physical-proof-producer", {
+    proof = b.add("aq.physical-proof-producer", {
         "schema_version": 1, "helper": host, "tmux": tmux,
         "scope": "retained session-host guardian/incarnation plus kernel ECHILD; the sandbox driver is the pane "
                  "program and stops its sandbox before it exits"})
-    b.add("aq.phase-terminal-refresh-qualification/ms1", {
+    b.add("aq.phase-terminal-refresh-qualification", {
         "schema_version": 1, "contract": TERMINAL_CONTRACT, "runtime": runtime, "runtime_qualification": qualification,
         "proof_producer": proof})
-    inventory_adapter = b.add("aq.ms1-scoped-presence-adapter", {
+    inventory_adapter = b.add("aq.scoped-presence-adapter", {
         "schema_version": 1,
         "scope": "grant-bounded scoped material presence; public inventory lists provisionable profiles only"})
-    inventory_evidence = b.add("aq.ms1-scoped-presence-evidence", {
+    inventory_evidence = b.add("aq.scoped-presence-evidence", {
         "schema_version": 1, "adapter": inventory_adapter, "runtime": runtime, "qualification": qualification,
         "scope": scope, "not_evidence": "no live presence or inventory receipt is created by configuration"})
     presence = {"schema_version": 1, "protocol": "aq.scoped-material-presence.v1", "runtime": runtime,
@@ -435,9 +435,9 @@ def define_refresh(b, node, definition):
                 "inventory_semantics": "provisionable_only_and_scoped_presence_v1",
                 "observation_protocol": "grant_issuance_bounded_boottime_v1", "maximum_age_ms": 30000,
                 "maximum_ttl_ms": 30000}
-    presence_ref = b.add("aq.scoped-material-presence-qualification/ms1", presence)
+    presence_ref = b.add("aq.scoped-material-presence-qualification", presence)
     material = b.add("aq.server-material", {
-        "schema_version": 1, "server_source": "aq-ms1", "adapter": "aq.server-material", "version": 1,
+        "schema_version": 1, "server_source": "aq", "adapter": "aq.server-material", "version": 1,
         "scope": "authenticated exact-attempt private material owner; owner Claude login for the desktop node only"})
     return RefreshDefinitions(
         source_profile=source_profile, presence=presence, presence_ref=presence_ref,
@@ -578,7 +578,7 @@ def binding_rev(built, current):
 def configure():
     built = build()
     # Real table headers: this text is appended after other vault tables.
-    toml = "# MS1 (generated by scripts/ms1-profiled.py; no secrets). The login enters via import-login.\n"
+    toml = "# AQ (generated by scripts/profiled.py; no secrets). The login enters via import-login.\n"
     for table in ("intelligence", "profiled"):
         toml += "[intelligence]\n" if table == "intelligence" else "[profiled_execution]\n"
         for key, value in built[table].items():
@@ -586,7 +586,7 @@ def configure():
                 toml += f"{key} = {toml_value(value)}\n"
     # Private result-media store (dashboard Results view: results.media.read
     # and results.media.upload). The root lives on the server's /var/lib/aq
-    # volume (created 0700 by `ms1-demo.sh media`); the storage id is stable.
+    # volume (created 0700 by `demo.sh media`); the storage id is stable.
     media_id = BASE / "state" / "result-media-storage-id"
     if not media_id.exists():
         private_write(media_id, str(uuid.uuid4()) + "\n")
@@ -621,7 +621,7 @@ def apply():
     binding = binding_rev(built, current.get("binding", {}))
     if current.get("binding") != binding:
         http(SERVER + "/api/projects/" + PROJECT, dict(
-            operation_id=str(uuid.uuid5(uuid.NAMESPACE_URL, "ms1-binding-" + sha(canonical(binding)))),
+            operation_id=str(uuid.uuid5(uuid.NAMESPACE_URL, "binding-" + sha(canonical(binding)))),
             expected_revision=current.get("revision"), binding=binding))
     after = http(SERVER + "/api/projects/" + PROJECT)
     snapshot = http(SERVER + "/api/settings/profiles/snapshot")
@@ -668,5 +668,5 @@ if __name__ == "__main__":
     command = sys.argv[1] if len(sys.argv) > 1 else ""
     commands = dict(source=source, configure=configure, apply=apply, observe=observe, sync=sync,
                     publication=publication)
-    require(command in commands, f"usage: ms1-profiled.py {'|'.join(commands)}")
+    require(command in commands, f"usage: profiled.py {'|'.join(commands)}")
     print(json.dumps(commands[command](), indent=1, sort_keys=True))

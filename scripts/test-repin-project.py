@@ -1,4 +1,4 @@
-"""ms1-repin-project.py --apply must prove the server was recreated, using a fake `docker` on PATH."""
+"""repin-project.py --apply must prove the server was recreated, using a fake `docker` on PATH."""
 import importlib.util
 import os
 import stat
@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-spec = importlib.util.spec_from_file_location("repin", Path(__file__).with_name("ms1-repin-project.py"))
+spec = importlib.util.spec_from_file_location("repin", Path(__file__).with_name("repin-project.py"))
 repin = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(repin)
 
@@ -72,7 +72,7 @@ def stack(tmp_path, monkeypatch):
 
 
 def run(monkeypatch, *argv):
-    monkeypatch.setattr("sys.argv", ["ms1-repin-project.py", PROJECT, "--apply", "--wait-seconds", "1",
+    monkeypatch.setattr("sys.argv", ["repin-project.py", PROJECT, "--apply", "--wait-seconds", "1",
                                      "--poll-seconds", "0.1", *argv])
     return repin.main()
 
@@ -102,7 +102,7 @@ def test_a_failing_compose_command_keeps_its_exit_code(stack, monkeypatch):
 
 
 def test_help_documents_the_compose_form(capsys, monkeypatch):
-    monkeypatch.setattr("sys.argv", ["ms1-repin-project.py", "--help"])
+    monkeypatch.setattr("sys.argv", ["repin-project.py", "--help"])
     with pytest.raises(SystemExit):
         repin.main()
     out = "".join(capsys.readouterr().out.split())  # argparse wraps at hyphens

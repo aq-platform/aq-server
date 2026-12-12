@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Publish the protected MS1 image pair or resolve its supervisor base for prepare_fleet."""
+"""Publish the protected AQ image pair or resolve its supervisor base for prepare_fleet."""
 import argparse
 import hashlib
 import json
@@ -89,7 +89,7 @@ def resolve(commit, features, server):
     verify_receipt(receipt, commit)
     verify_image(server, commit, features)
     verify_image(supervisor, commit, features)
-    print(f"Verified MS1 image pair via {receipt} in {time.monotonic() - start:.1f}s",
+    print(f"Verified AQ image pair via {receipt} in {time.monotonic() - start:.1f}s",
           file=sys.stderr)
     print(supervisor)
 
@@ -122,7 +122,7 @@ def publish(commit, features, server_digest, supervisor_digest, state_format):
         raise ValueError(f"{receipt}: receipt does not name the verified supervisor digest")
     run("cosign", "sign", "--yes", receipt)
     verify_receipt(receipt, commit)
-    print(f"### MS1 image pair for {commit}\n\n"
+    print(f"### AQ image pair for {commit}\n\n"
           f"- Server `{server}` (state format {state_format})\n"
           f"- Supervisor base `{supervisor}` (controller and playbooks CLI checked)\n"
           f"- Signed pairing receipt `{receipt}`\n"
@@ -133,7 +133,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     publisher = commands.add_parser("publish", help="used by the protected main workflow")
-    resolver = commands.add_parser("supervisor-base", help="used by the MS1 release adapter")
+    resolver = commands.add_parser("supervisor-base", help="used by the AQ release adapter")
     for command in (publisher, resolver):
         command.add_argument("--commit", required=True)
         command.add_argument("--features", required=True)
@@ -150,7 +150,7 @@ def main():
         else:
             resolve(args.commit, args.features, args.server_image)
     except (ValueError, OSError, subprocess.CalledProcessError) as error:
-        parser.exit(1, f"MS1 image verification failed: {error}\n")
+        parser.exit(1, f"AQ image verification failed: {error}\n")
 
 
 if __name__ == "__main__":
