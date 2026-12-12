@@ -222,7 +222,6 @@ async fn work_return_retries_a_contended_settlement_for_the_same_result() {
 }
 
 #[tokio::test]
-<<<<<<< HEAD
 async fn delivery_return_rechecks_hold_and_redispatch_after_expiry_selection() {
     use aq_delivery::retained_publication::HOST_REFUSAL_HOLD;
     use aq_playbook_domain::delivery_decisions::HOLD_EXPIRED;
@@ -269,7 +268,9 @@ async fn delivery_return_rechecks_hold_and_redispatch_after_expiry_selection() {
     .unwrap();
     assert_eq!(send_back(&env, HOLD_EXPIRED).await, Settled::Stale);
     assert!(env.holds_task().await);
-=======
+}
+
+#[tokio::test]
 async fn delivery_return_cannot_release_a_predecessor_with_an_exhausted_retry_budget() {
     use aq_admission::transport::ProcessOutcome;
     use aq_server::{
@@ -343,7 +344,6 @@ async fn delivery_return_cannot_release_a_predecessor_with_an_exhausted_retry_bu
         .unwrap();
     drop(conn);
     assert!(assess().await.unwrap().replacement().is_some());
->>>>>>> refs/remotes/central/main
 }
 
 #[tokio::test]
