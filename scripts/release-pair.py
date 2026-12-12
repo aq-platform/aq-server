@@ -25,6 +25,7 @@ SHA = re.compile(r"[0-9a-f]{40}")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 SUPERVISOR = "/usr/local/bin/aq-supervisor-host"
+SERVER = "/usr/local/bin/aq-server"
 PLAYBOOKS = "/usr/local/libexec/aq-playbooks"
 MCP_INPUT = (b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}\n'
              b'{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n')
@@ -159,6 +160,13 @@ def run_image(image, entrypoint, *args, data=b"", user="0:0"):
                    "--user", user, "--entrypoint", entrypoint, image, *args, data=data)
 
 
+def server_behavior(image, features):
+    if "provider_records" in features.split(","):
+        help_text = run_image(image, SERVER, "import-provider-config", "--help")
+        require(b"Usage: aq-server import-provider-config" in help_text,
+                "server provider config importer help failed")
+
+
 def supervisor_behavior(image, features):
     mcp = [json.loads(line) for line in run_image(image, SUPERVISOR, "mcp", data=MCP_INPUT).splitlines()]
     require([reply.get("id") for reply in mcp] == [1, 2] and
@@ -231,6 +239,8 @@ def main(argv=None):
             image = pull_image(args.kind, args.digest, args.commit, args.features)
             if args.kind == "supervisor":
                 supervisor_behavior(image, args.features)
+            else:
+                server_behavior(image, args.features)
             print(image)
         elif args.command == "pull":
             print(json.dumps(pull_release(args.commit, args.features)))
