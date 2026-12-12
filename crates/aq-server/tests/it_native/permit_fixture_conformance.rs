@@ -330,3 +330,20 @@ fn assert_readoption_receipts(adoption: serde_json::Value, replay: serde_json::V
     assert_eq!(replay["http_status"], 200);
     assert_eq!(replay["original_response"], replay["replay_response"]);
 }
+
+#[test]
+fn rollout_publication_fixtures_are_accepted_by_the_retained_sandbox_contract() {
+    let fixtures: Vec<Fixture> = serde_json::from_str(include_str!(
+        "../../../../vendor/aq-admission-0.3.4/artifacts/sandbox-v1.fixtures.json"
+    ))
+    .unwrap();
+    assert_eq!(fixtures.len(), 132);
+    for fixture in &fixtures {
+        assert_eq!(
+            sandbox::validate_fixture(fixture),
+            fixture.expected,
+            "rollout owner vector {}",
+            fixture.name
+        );
+    }
+}

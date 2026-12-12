@@ -146,7 +146,8 @@ impl PhasePolicy {
         if self.schema_version == 3 {
             let codex = manifest.terminal.input_enabled
                 && manifest.harness.harness.as_str() == "codex"
-                && manifest.harness.cli_version.as_str() == "0.166.0"
+                && crate::DOCKER_LOCAL_PROFILES.iter().any(|p|
+                    p.harness == "codex" && p.cli_version == manifest.harness.cli_version.as_str())
                 && manifest.harness.adapter.id.as_str() == "aq.codex-result-local-adapter";
             // Docker-local sandbox executors require container confinement
             // and disabled terminal input.

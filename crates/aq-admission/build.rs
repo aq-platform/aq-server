@@ -1,6 +1,6 @@
 //! Generates `DOCKER_LOCAL_PROFILES` from the vendored harness catalog
-//! (spec 0022 §1), so no harness version, adapter, profile or recipe pin is
-//! written in this crate. Every catalog harness is a docker-local executor.
+//! (spec 0022 §1), plus the previous Codex image pin for gradual node rollout.
+//! Every catalog harness is a docker-local executor.
 use std::fmt::Write;
 
 fn main() {
@@ -11,7 +11,7 @@ fn main() {
     writeln!(
         out,
         "pub const DOCKER_LOCAL_PROFILES: [DockerLocalProfile; {}] = [",
-        catalog.harnesses.len()
+        catalog.harnesses.len() + 1
     )
     .unwrap();
     for h in &catalog.harnesses {
@@ -22,6 +22,13 @@ fn main() {
         )
         .unwrap();
     }
+    // Keep the previous image recipe during the gradual node rollout.
+    let codex = catalog.harness("codex").expect("catalog Codex");
+    writeln!(out,
+        "    DockerLocalProfile {{ harness: {:?}, cli_version: {:?}, adapter: {:?}, profile: {:?}, recipe_id: {:?}, recipe_digest: Some({:?}) }},",
+        codex.name, "0.166.0", codex.adapter_id, codex.result_profile, codex.recipe.id,
+        "453e000ecaa7f18d8c575fe37e03e2bcb875e45e94abcd4b55f789478111bbd9"
+    ).unwrap();
     out.push_str("];\n");
     let path = std::path::Path::new(&std::env::var_os("OUT_DIR").unwrap())
         .join("docker_local_profiles.rs");
