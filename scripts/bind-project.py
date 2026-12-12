@@ -25,14 +25,14 @@ created it. This script then does what is left, for any project:
    none or the source changes. That list is server configuration (source,
    retention handle, priority; part of the configuration digest), so this script
    never edits a vault: add the entry, raise `[profiled_execution] revision`
-   and restart the server. `scripts/ms1-repin-project.py` does that edit for an
-   aq-ms1 stack whose entry already exists.
+   and restart the server. `scripts/repin-project.py` does that edit for an
+   aq stack whose entry already exists.
 
 Nothing per project is added to roles or profiles: none of them names a project.
 
 It talks to the server's owner HTTP API (--server, else AQ_DEV_SERVER_URL) and
 to aq-git through its request interface in the stack's aq-git container
-(--stack, else COMPOSE_PROJECT_NAME, else aq-ms1). Without --apply it only
+(--stack, else COMPOSE_PROJECT_NAME, else aq). Without --apply it only
 reads: no binding is saved and aq-git is asked only to show the repository.
 """
 import argparse
@@ -264,7 +264,7 @@ def arguments(argv):
                         help="raise a ceiling that is below the execution profile's limit")
     parser.add_argument("--apply", action="store_true", help="save the binding and retain the source")
     parser.add_argument("--server", default=os.environ.get("AQ_DEV_SERVER_URL", "http://127.0.0.1:28080"))
-    parser.add_argument("--stack", default=os.environ.get("COMPOSE_PROJECT_NAME", "aq-ms1"))
+    parser.add_argument("--stack", default=os.environ.get("COMPOSE_PROJECT_NAME", "aq"))
     args = parser.parse_args(argv)
     if args.pin and not re.fullmatch(r"[0-9a-f]{40}", args.pin):
         parser.error("--pin takes a full lowercase 40-digit commit id")

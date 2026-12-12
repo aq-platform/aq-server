@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# MS1 demo (stark-zenith-16.2): real Claude Code in a docker-local sandbox on
+# AQ demo (stark-zenith-16.2): real Claude Code in a docker-local sandbox on
 # the desktop worker, against an isolated local v2 stack. See
 # docs/implementation/MS1.md for what each step proves and what is missing.
 #
-# Usage: scripts/ms1-demo.sh COMMAND
-#   up              build and start the aq-ms1 stack (ports 28080/28081/28741)
-#   seed            E0 seed (scratch repo) + the two dependent MS1 graph tasks
+# Usage: scripts/demo.sh COMMAND
+#   up              build and start the aq stack (ports 28080/28081/28741)
+#   seed            E0 seed (scratch repo) + the two dependent AQ graph tasks
 #   node            build aq-worker, enroll once, start the node controller
 #                   (docker-local backend, claude-rust template) detached
 #   live            node-level live steps with a real Claude run: edit/check/
@@ -17,44 +17,44 @@
 #   import-login    store the owner's Claude setup-token as the newest version
 #                   of credential owner-claude-subscription@1 (C5b import)
 #   gaps            show the production fences that block steps 1-5 end to end
-#   graph           print the two MS1 tasks, their versions and readiness
-#   stats-summary PREFIX   peak memory/CPU from ms1-stats.sh CSVs
-#   rebuild-server  build agent-q-server:ms1 from this checkout and recreate the server
+#   graph           print the two AQ tasks, their versions and readiness
+#   stats-summary PREFIX   peak memory/CPU from stats.sh CSVs
+#   rebuild-server  build agent-q-server:aq from this checkout and recreate the server
 #   media           create the private result-media root (dashboard Results view)
-#   profiled        MS1 wiring: retain the base centrally, generate [intelligence] +
-#                   [profiled_execution] (scripts/ms1-profiled.py), recreate the
+#   profiled        AQ wiring: retain the base centrally, generate [intelligence] +
+#                   [profiled_execution] (scripts/profiled.py), recreate the
 #                   server on it, save the scratch project's binding (any other
 #                   project: scripts/bind-project.py)
 #   run             one graph attempt through the stack: worker-side aq-git, then
 #                   `aq-worker run-native` with the Claude docker-local executor
-#                   (scripts/ms1-node-run.py); repeat for the next ready task
+#                   (scripts/node-run.py); repeat for the next ready task
 #   remote | sync   (D1) local bare remote in the aq-git volume; central fetch
 #   publication    (D1) delivery evidence, source head and the remote's main
 #   status | down | node-stop
 #   service-status  (swarm phase 1) `aq-worker service status` of the service
-#                   profile (AQ_MS1_SERVICE_PROFILE, default ms1) and each swarm
+#                   profile (AQ_STACK_SERVICE_PROFILE, default aq) and each swarm
 #                   machine's id, state, control and node service states
 #   handoffs | decisions   (swarm phase 1) the newest attempt_handoffs rows and
 #                   the intelligence_decisions row count
 #   all             up, seed, node, import-login, live, server-restart, gaps
 #
 # Never prints, logs or passes the Claude token in argv: the live tests read
-# the 0600 token file named by AQ_MS1_CLAUDE_TOKEN_FILE and deliver it only as
+# the 0600 token file named by AQ_STACK_CLAUDE_TOKEN_FILE and deliver it only as
 # controller private material, which the sandbox runner moves into the
 # CLAUDE_CODE_OAUTH_TOKEN environment of the claude process.
 set -euo pipefail
 SRV=$(cd "$(dirname "$0")/.." && pwd)
-WORKER_SRC=${AQ_MS1_WORKER_SRC:-/home/jkern/dev/aq-platform/wt/ms1h-worker}
-DASH=${AQ_MS1_DASHBOARD:-/home/jkern/dev/aq-platform/aq-dashboard}
-# One stack per Compose project: AQ_MS1_PROJECT (default aq-ms1) names the
-# project, its state dir (~/.local/share/$AQ_MS1_PROJECT) and its server image
-# tag; AQ_MS1_ADMIN_PORT/AQ_MS1_WORKER_PORT/AQ_MS1_GRAPH_PORT its ports.
-# Example (a second stack): AQ_MS1_PROJECT=aq-ms1d AQ_MS1_ADMIN_PORT=38080
-#   AQ_MS1_WORKER_PORT=38081 AQ_MS1_GRAPH_PORT=38741 scripts/ms1-demo.sh up
-STACK=${AQ_MS1_PROJECT:-aq-ms1}
-ADMIN_PORT=${AQ_MS1_ADMIN_PORT:-28080} WORKER_PORT=${AQ_MS1_WORKER_PORT:-28081} GRAPH_PORT=${AQ_MS1_GRAPH_PORT:-28741}
-BASE=${AQ_MS1_HOME:-$HOME/.local/share/$STACK}
-export AQ_MS1_HOME=$BASE
+WORKER_SRC=${AQ_STACK_WORKER_SRC:-/home/jkern/dev/aq-platform/wt/worker}
+DASH=${AQ_STACK_DASHBOARD:-/home/jkern/dev/aq-platform/aq-dashboard}
+# One stack per Compose project: AQ_STACK_PROJECT (default aq) names the
+# project, its state dir (~/.local/share/$AQ_STACK_PROJECT) and its server image
+# tag; AQ_STACK_ADMIN_PORT/AQ_STACK_WORKER_PORT/AQ_STACK_GRAPH_PORT its ports.
+# Example (a second stack): AQ_STACK_PROJECT=aq-secondary AQ_STACK_ADMIN_PORT=38080
+#   AQ_STACK_WORKER_PORT=38081 AQ_STACK_GRAPH_PORT=38741 scripts/demo.sh up
+STACK=${AQ_STACK_PROJECT:-aq}
+ADMIN_PORT=${AQ_STACK_ADMIN_PORT:-28080} WORKER_PORT=${AQ_STACK_WORKER_PORT:-28081} GRAPH_PORT=${AQ_STACK_GRAPH_PORT:-28741}
+BASE=${AQ_STACK_HOME:-$HOME/.local/share/$STACK}
+export AQ_STACK_HOME=$BASE
 EVID=$BASE/evidence
 W=$BASE/worker
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-/home/jkern/dev/aq-platform/target-$STACK}
@@ -62,14 +62,14 @@ export COMPOSE_PROJECT_NAME=$STACK
 export AQ_DEV_ADMIN_PORT=$ADMIN_PORT AQ_DEV_WORKER_PORT=$WORKER_PORT AQ_DEV_GRAPH_PORT=$GRAPH_PORT
 export AQ_DEV_SERVER_URL=http://127.0.0.1:$ADMIN_PORT AQ_DEV_WORKER_URL=http://127.0.0.1:$WORKER_PORT
 export AQ_DEV_GRAPH_URL=http://127.0.0.1:$GRAPH_PORT
-export AQ_MS1_NODE_PIDFILE=$BASE/worker/controller.pid
-# D1 publication (default; AQ_MS1_D1=0 turns it off before the first seed).
+export AQ_STACK_NODE_PIDFILE=$BASE/worker/controller.pid
+# D1 publication (default; AQ_STACK_D1=0 turns it off before the first seed).
 # The scratch project uses a local bare remote (cloned from
 # ElectricJack/aq-scratch into the aq-git volume), a named-ref source on main,
 # delivery required by D3 and a fast-forward publication policy. The seed's
 # repository designation is immutable, so a stack keeps the mode it was
 # seeded with.
-if [ "${AQ_MS1_D1:-1}" = 1 ]; then D1=1; export AQ_MS1_D1=1; else D1=; export AQ_MS1_D1=0; fi
+if [ "${AQ_STACK_D1:-1}" = 1 ]; then D1=1; export AQ_STACK_D1=1; else D1=; export AQ_STACK_D1=0; fi
 LOCAL_REMOTE=/var/lib/aq/remotes/aq-scratch.git
 export AQ_DEV_STATE_DIR=$BASE/state AQ_SECRETS_DIR=$BASE/secrets
 # Opt-in [intelligence] tables (the Claude subscription-login credential and
@@ -77,20 +77,20 @@ export AQ_DEV_STATE_DIR=$BASE/state AQ_SECRETS_DIR=$BASE/secrets
 # vault is immutable for a Compose project.
 INTELLIGENCE=${AQ_DEV_INTELLIGENCE_FILE:-$BASE/intelligence.toml}
 [ -f "$INTELLIGENCE" ] && export AQ_DEV_INTELLIGENCE_FILE=$INTELLIGENCE
-# ms1-profiled.py configures credential profile version 2. The first
+# profiled.py configures credential profile version 2. The first
 # import-login stages the base file, which changes the registered credential
-# state: rerun `profiled` with AQ_MS1_CREDENTIAL_REVISION=2 and a bumped
-# revision afterwards (MS1.md, Owner verification, fresh stack).
-CREDENTIAL=${AQ_MS1_CREDENTIAL:-owner-claude-subscription@2}
-CREDENTIAL_REVISION=${AQ_MS1_CREDENTIAL_REVISION:-1}
+# state: rerun `profiled` with AQ_STACK_CREDENTIAL_REVISION=2 and a bumped
+# revision afterwards (docs/implementation/MS1.md, Owner verification, fresh stack).
+CREDENTIAL=${AQ_STACK_CREDENTIAL:-owner-claude-subscription@2}
+CREDENTIAL_REVISION=${AQ_STACK_CREDENTIAL_REVISION:-1}
 # Own image tag: never retag agent-q-server:dev, which aq-v2-local runs.
 export AQ_SERVER_IMAGE=${AQ_SERVER_IMAGE:-agent-q-server:${STACK#aq-}}
 SANDBOX_SOCKET=${AQ_DOCKER_LOCAL_SOCKET:-/run/user/$(id -u)/aq-sandbox/podman.sock}
 # I4a's claude-rust image: C3c rust-1 plus Claude Code 2.1.318 (unadmitted).
-TEMPLATE_DIGEST=${AQ_MS1_TEMPLATE_DIGEST:-sha256:194e11f54fbe104734166ec219f5ac13b2e54055fae01f6c3ce264a915f172a4}
-TEMPLATE_IMAGE=${AQ_MS1_TEMPLATE_IMAGE:-127.0.0.1:5138/electricjack/aq-template-unadmitted@$TEMPLATE_DIGEST}
-CLI_VERSION=${AQ_MS1_CLI_VERSION:-2.1.318}
-TOKEN_FILE=${AQ_MS1_CLAUDE_TOKEN_FILE:-$HOME/.config/aq-secrets/claude-oauth-token}
+TEMPLATE_DIGEST=${AQ_STACK_TEMPLATE_DIGEST:-sha256:194e11f54fbe104734166ec219f5ac13b2e54055fae01f6c3ce264a915f172a4}
+TEMPLATE_IMAGE=${AQ_STACK_TEMPLATE_IMAGE:-127.0.0.1:5138/electricjack/aq-template-unadmitted@$TEMPLATE_DIGEST}
+CLI_VERSION=${AQ_STACK_CLI_VERSION:-2.1.318}
+TOKEN_FILE=${AQ_STACK_CLAUDE_TOKEN_FILE:-$HOME/.config/aq-secrets/claude-oauth-token}
 TASK_A=e0a20000-0000-4000-8000-000000000011
 TASK_B=e0a20000-0000-4000-8000-000000000012
 WORKSPACE=e0000000-0000-4000-8000-000000000001
@@ -101,7 +101,7 @@ compose() {
    eval "$(python3 scripts/dev-stack.py prepare | python3 -c 'import json,sys
 for k,v in json.loads(sys.stdin.read()).items(): print(f"export {k}={v!r}")')"
    AQ_DASHBOARD_BUNDLE=$DASH/dist docker compose -f compose.yaml -f compose.dev.yaml \
-     -f compose.dashboard.yaml ${AQ_MS1_COMPOSE_EXTRA:+-f "$AQ_MS1_COMPOSE_EXTRA"} "$@")
+     -f compose.dashboard.yaml ${AQ_STACK_COMPOSE_EXTRA:+-f "$AQ_STACK_COMPOSE_EXTRA"} "$@")
 }
 mkdir -p "$BASE" "$EVID" && chmod 700 "$BASE"
 
@@ -114,7 +114,7 @@ cmd_rebuild_server() {
 }
 
 cmd_server_up() {
-  # Recreate only aq-server on the current image (AQ_MS1_COMPOSE_EXTRA may add
+  # Recreate only aq-server on the current image (AQ_STACK_COMPOSE_EXTRA may add
   # an override, e.g. RUST_LOG=info,aq_refusal=debug).
   export AQ_DEV_REPLACE_OPERATOR_SECTION=1
   compose up -d --no-build --force-recreate --wait --wait-timeout 300 server
@@ -122,19 +122,19 @@ cmd_server_up() {
 
 cmd_media() {
   # Private result-media root on the server's /var/lib/aq volume (0700, owned
-  # by the server user); [result_media] itself comes from ms1-profiled.py.
+  # by the server user); [result_media] itself comes from profiled.py.
   docker exec $STACK-server-1 sh -c 'mkdir -p /var/lib/aq/result-media && chmod 0700 /var/lib/aq/result-media && ls -ld /var/lib/aq/result-media' \
     || echo "media root not checked: $STACK-server-1 is not running (the root persists on its volume)"
 }
 
 cmd_profiled() {
-  say "MS1 profiled execution: central base, config, project binding"
+  say "AQ profiled execution: central base, config, project binding"
   cmd_media
-  (cd "$SRV" && python3 scripts/ms1-profiled.py source && python3 scripts/ms1-profiled.py configure) \
+  (cd "$SRV" && python3 scripts/profiled.py source && python3 scripts/profiled.py configure) \
     > "$EVID/profiled-configure.json"
   export AQ_DEV_REPLACE_OPERATOR_SECTION=1
   compose up -d --no-build --force-recreate --wait --wait-timeout 300 server
-  (cd "$SRV" && python3 scripts/ms1-profiled.py apply) | tee "$EVID/profiled-apply.json"
+  (cd "$SRV" && python3 scripts/profiled.py apply) | tee "$EVID/profiled-apply.json"
 }
 
 cmd_node_enroll() {
@@ -151,9 +151,9 @@ cmd_node_enroll() {
 cmd_run() {
   say "one attempt through the stack (node $(sed -n 's/^node_id = "\(.*\)"/\1/p' "$BASE/node/config/worker.toml"))"
   # Owner availability attestation for the subscription (selection max age 30 s).
-  (cd "$SRV" && python3 scripts/ms1-profiled.py observe) > "$EVID/observe-last.json"
+  (cd "$SRV" && python3 scripts/profiled.py observe) > "$EVID/observe-last.json"
   [ -z "$D1" ] || cmd_sync > "$EVID/sync-last.json"
-  (cd "$SRV" && python3 scripts/ms1-node-run.py "$@") 2>&1 | tee -a "$EVID/node-run.log"
+  (cd "$SRV" && python3 scripts/node-run.py "$@") 2>&1 | tee -a "$EVID/node-run.log"
 }
 
 cmd_up() {
@@ -173,7 +173,7 @@ cmd_remote() {
 cmd_sync() {
   # Central fetch of the project's remote (0005 section 4): a named-ref source
   # with no recorded publication head needs an observation under 30 s old.
-  (cd "$SRV" && python3 scripts/ms1-profiled.py sync)
+  (cd "$SRV" && python3 scripts/profiled.py sync)
 }
 
 cmd_seed() {
@@ -191,9 +191,9 @@ cmd_seed() {
   fi
   # The seed's settlement step recreates the server without the dashboard overlay.
   compose up -d --no-build --wait --wait-timeout 300 server
-  # The E0 placeholder task is ready too; retire it so runs take the MS1 tasks.
-  (cd "$SRV" && python3 scripts/ms1-task.py --retire e0000000-0000-4000-8000-000000000004 \
-     "E0 placeholder task, not part of the MS1 demo") || true
+  # The E0 placeholder task is ready too; retire it so runs take the AQ tasks.
+  (cd "$SRV" && python3 scripts/task.py --retire e0000000-0000-4000-8000-000000000004 \
+     "E0 placeholder task, not part of the AQ demo") || true
   say "two dependent graph tasks (A blocks B)"
   GRAPH_TOKEN_FILE=$AQ_SECRETS_DIR/graph_token python3 - "$TASK_A" "$TASK_B" <<'EOF' | tee "$EVID/graph-seed.json"
 import json, os, sys, urllib.request, urllib.error
@@ -206,16 +206,16 @@ def call(path, body=None):
     with urllib.request.urlopen(req, timeout=15) as r:
         return json.load(r)
 ops = [dict(op="create_node", id=a, kind="task", task_state="active",
-            title="MS1 step 1: add a hello function to the scratch crate",
-            body="In ElectricJack/aq-scratch, add `pub fn hello() -> &'static str` returning \"hello from MS1\" with a unit test; run the checks; publish.",
+            title="AQ step 1: add a hello function to the scratch crate",
+            body="In ElectricJack/aq-scratch, add `pub fn hello() -> &'static str` returning \"hello from AQ\" with a unit test; run the checks; publish.",
             acceptance_criteria="cargo test passes; change published through aq-git"),
        dict(op="create_node", id=b, kind="task", task_state="active",
-            title="MS1 step 2: document hello in the README",
+            title="AQ step 2: document hello in the README",
             body="After step 1 is published, add one README line documenting hello(); publish.",
             acceptance_criteria="README mentions hello()"),
        dict(op="add_edge", source=a, target=b, edge_type="blocks")]
 try:
-    m = call("/mutations", dict(idempotency_key="ms1-demo-tasks-v1", reason="MS1 demo: two dependent tasks", operations=ops))
+    m = call("/mutations", dict(idempotency_key="demo-tasks-v1", reason="AQ demo: two dependent tasks", operations=ops))
     print(json.dumps({"change_set_id": m.get("change_set_id")}))
 except urllib.error.HTTPError as e:
     print(json.dumps({"mutation_http_status": e.code, "note": "replayed or refused; current state follows"}))
@@ -249,10 +249,10 @@ cmd_node() {
   install -D -m 0755 "$CARGO_TARGET_DIR/debug/aq-worker" "$(worker_bin)"
   mkdir -p "$W" && chmod 700 "$W"
   if [ ! -s "$W/worker.toml" ]; then
-    say "enroll node ms1-desktop"
+    say "enroll node desktop"
     code=$(curl -fsS -X POST -H 'Content-Type: application/json' -H 'X-AQ-Request: 1' -d '{}' \
       "$AQ_DEV_SERVER_URL/api/enrollments" | python3 -c 'import json,sys; print(json.load(sys.stdin)["code"])')
-    printf '%s\n' "$code" | "$(worker_bin)" --config "$W/worker.toml" enroll --server "$AQ_DEV_WORKER_URL" --name ms1-desktop
+    printf '%s\n' "$code" | "$(worker_bin)" --config "$W/worker.toml" enroll --server "$AQ_DEV_WORKER_URL" --name desktop
     unset code
   fi
   # The controller creates its own 0700 root; never pre-create it.
@@ -305,7 +305,7 @@ live_env() {
 cmd_live() {
   live_env
   run=$EVID/run-$(date -u +%Y%m%dT%H%M%SZ); mkdir -p "$run"
-  "$SRV/scripts/ms1-stats.sh" "$run/stats" & stats=$!
+  "$SRV/scripts/stats.sh" "$run/stats" & stats=$!
   trap 'kill $stats 2>/dev/null || true' RETURN EXIT
   docker -H "unix://$SANDBOX_SOCKET" image inspect "$TEMPLATE_IMAGE" --format '{{.Id}}' > "$run/template-image-id.txt"
   say "step 1 (node level): real Claude edit, check and publish in a docker-local sandbox"
@@ -323,7 +323,7 @@ cmd_live() {
 cmd_drill() {
   live_env
   run=$EVID/drill-$(date -u +%Y%m%dT%H%M%SZ); mkdir -p "$run"
-  "$SRV/scripts/ms1-stats.sh" "$run/stats" & stats=$!
+  "$SRV/scripts/stats.sh" "$run/stats" & stats=$!
   say "step 6 helper: suspend Windows (Start > Power > Sleep) after the prompt, resume after >= 60 s"
   (cd "$WORKER_SRC" && AQ_CLAUDE_LIVE_EVIDENCE_DIR=$run timeout 2400 cargo test --locked -p aq-worker \
      --test claude_live ms1_live::ms1_suspend_drill -- --ignored --nocapture) 2>&1 | tee "$run/drill.log" \
@@ -355,7 +355,7 @@ cmd_import_login() {
   [ -f "$TOKEN_FILE" ] && [ ! -L "$TOKEN_FILE" ] && [ "$(stat -c %a "$TOKEN_FILE")" = 600 ] \
     || { echo "token file must be a 0600 regular file" >&2; return 1; }
   base=/var/lib/aq/credentials/owner-claude-subscription
-  staged=/var/lib/aq/.ms1-login-import
+  staged=/var/lib/aq/.login-import
   # The token travels on stdin only, never argv. The raw file is piped as is:
   # the server trims a Claude token's trailing CR/LF (import and version 0).
   if ! compose exec -T server test -s "$base"; then
@@ -376,7 +376,7 @@ cmd_import_login() {
 }
 
 cmd_gaps() {
-  say "production fences that block MS1 steps 1-5 through the stack"
+  say "production fences that block AQ steps 1-5 through the stack"
   echo "node controller (aq-worker run):"
   sed 's/\x1b\[[0-9;]*m//g' "$W/controller.log" 2>/dev/null | grep -E "admission fenced" | tail -1 || true
   grep -n "UnavailableProvider)" "$WORKER_SRC/crates/aq-worker/src/main.rs" || true
@@ -403,7 +403,7 @@ db() {
 }
 
 cmd_service_status() {
-  local profile=${AQ_MS1_SERVICE_PROFILE:-ms1} bin
+  local profile=${AQ_STACK_SERVICE_PROFILE:-aq} bin
   bin=$(command -v aq-worker || echo "$HOME/.local/share/agent-q/runtime/aq-worker")
   "$bin" service status --profile "$profile" || true
   curl -fsS "$AQ_DEV_SERVER_URL/api/v1/swarm" | python3 -c 'import json,sys
@@ -471,7 +471,7 @@ case ${1:-} in
   stats-summary) cmd_stats_summary "${2:?prefix}" ;;
   remote) cmd_remote ;;
   sync) cmd_sync ;;
-  publication) (cd "$SRV" && python3 scripts/ms1-profiled.py publication) ;;
+  publication) (cd "$SRV" && python3 scripts/profiled.py publication) ;;
   down) cmd_node_stop; compose down ;;
   all) cmd_up; cmd_seed; cmd_node; cmd_import_login; cmd_live; cmd_server_restart; cmd_gaps ;;
   *) sed -n '2,40p' "$0"; exit 2 ;;

@@ -32,6 +32,8 @@ pub fn qualification() -> Qualification {
 }
 pub fn inventory() -> InventoryV2 {
     InventoryV2 {
+        template_harness_qualifications: Default::default(),
+        ollama_models: Vec::new(),
         schema_version: 1,
         operation_id: id(90),
         identity: WorkerIdentity {

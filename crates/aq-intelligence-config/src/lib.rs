@@ -590,6 +590,21 @@ mod tests {
             config.installed_harnesses(&[qualification]).unwrap()[0].harness,
             "antigravity"
         );
+        let mut static_route = config.clone();
+        static_route.qualified_harnesses[2]
+            .template_harness_qualifications
+            .insert(
+                "opencode-ollama".into(),
+                aq_selection::harness_catalog::opencode_ollama_qualification(),
+            );
+        static_route.qualified_harnesses[2].ollama_models = vec!["qwen3.5:9b".into()];
+        let legacy = static_route
+            .installed_harnesses(std::slice::from_ref(
+                &static_route.qualified_harnesses[2].qualification,
+            ))
+            .unwrap();
+        assert!(legacy[0].template_harness_qualifications.is_empty());
+        assert!(legacy[0].ollama_models.is_empty());
         config.qualified_harnesses[3].adapter.id =
             aq_selection::Text::new("aq.antigravity-result-local-adapter").unwrap();
         assert_eq!(

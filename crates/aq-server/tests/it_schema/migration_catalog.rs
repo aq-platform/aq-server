@@ -155,6 +155,12 @@ fn state_format_is_the_latest_migration() {
     }
 }
 
+#[test]
+fn provider_records_migration_is_0276() {
+    let sql = include_str!("../../migrations/0276_provider_records.sql");
+    assert!(MIGRATIONS.contains(&(276, sql)));
+}
+
 #[tokio::test]
 async fn latest_observation_event_has_an_unfiltered_ordered_index() {
     let db = aq_server::test_support::TestDb::create().await;

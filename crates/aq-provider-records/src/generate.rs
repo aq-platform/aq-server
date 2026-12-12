@@ -166,6 +166,8 @@ fn harness(out: &mut Generated, h: &aq_harness_catalog::Harness, c: &Composite<'
         &qualification,
     )?;
     out.harnesses.push(InstalledHarness {
+        template_harness_qualifications: Default::default(),
+        ollama_models: Vec::new(),
         harness: h.name.clone(),
         cli_version: h.cli_version.clone(),
         adapter: adapter.clone(),

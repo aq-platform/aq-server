@@ -1,0 +1,19 @@
+{
+  "operation_id": "00000000-0000-4000-8000-000000000212",
+  "kind": "task.parent.set",
+  "subject": {
+    "type": "task",
+    "id": "00000000-0000-4000-8000-000000000020",
+    "revision": "7"
+  },
+  "expected_versions": {
+    "task": "7"
+  },
+  "reason": "Restore the checklist under its epic",
+  "payload": {
+    "operation_id": "00000000-0000-4000-8000-000000000212",
+    "project_id": "00000000-0000-4000-8000-000000000010",
+    "expected_version": "7",
+    "parent_id": "00000000-0000-4000-8000-000000000021"
+  }
+}
