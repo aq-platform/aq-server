@@ -9,7 +9,7 @@ Use `aq` for AQ v2. Inside an AQ v2 sandbox with `AQ_CHANNEL` set, use `/opt/aq/
 
 ## Local host
 
-Use the stack's configured development origin. On the `aq-ms1` desktop stack it is `http://127.0.0.1:28080`.
+Use the stack's configured development origin. On the `aq` desktop stack it is `http://127.0.0.1:28080`.
 
 ```sh
 curl -fsS --max-time 5 http://127.0.0.1:28080/healthz

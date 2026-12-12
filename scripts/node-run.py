@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""MS1: one graph attempt on the desktop node through the aq-ms1 stack.
+"""AQ: one graph attempt on the desktop node through the aq stack.
 
 Host port of aq-worker scripts/e0-qual/i0-run-native.py. It preserves any
 previous node state, starts a worker-side aq-git on a fresh state root,
 registers the scratch repository's worker-mode binding, then runs
 `aq-worker run-native` once with the Claude docker-local executor
-(native.json from scripts/ms1-profiled.py). Prints public status only; the
+(native.json from scripts/profiled.py). Prints public status only; the
 Claude token never passes through this script.
 """
 import json
@@ -18,7 +18,7 @@ import sys
 import time
 import uuid
 
-BASE = Path(os.environ.get("AQ_MS1_HOME", Path.home() / ".local/share/aq-ms1"))
+BASE = Path(os.environ.get("AQ_STACK_HOME", Path.home() / ".local/share/aq"))
 NODE = BASE / "node"
 STATE = NODE / "state"
 RUNS = NODE / "runs"
@@ -124,5 +124,5 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except Exception as error:  # public status only
-        print(f"ms1 node run refused: {error}", file=sys.stderr, flush=True)
+        print(f"aq node run refused: {error}", file=sys.stderr, flush=True)
         sys.exit(2)

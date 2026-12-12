@@ -1,4 +1,4 @@
-# aq-server on the existing aq-ms1 desktop worker
+# aq-server on the existing aq desktop worker
 
 The owner requested aq-server execution on the same worker as scratch. The
 rollout adds a project-specific module, execution profile and agent profile;
@@ -15,8 +15,8 @@ observation. No remote publication target is allowed; completion retains a
 local result for review (`delivery: not_required`).
 
 The host rollout lives in the private directory
-`~/.local/share/aq-ms1/aq-server-onboarding/`; its backups are in
-`backup-before-aq-server-activation/`. It updates only the ms1 node-service
+`~/.local/share/aq/aq-server-onboarding/`; its backups are in
+`backup-before-aq-server-activation/`. It updates only the aq node-service
 instance and its scoped Git binary, plus isolated central Git/server images.
 The owner's `aq-worker@local.service`, Supabase and shared installed binaries
 are outside this rollout. The two existing enrolled node identities are kept.
@@ -45,7 +45,7 @@ its retained offer on the next poll. The existing slow-cancellation test
 checks that the cancellation path still permits background completion.
 
 For rollback, stop aq-server through its normal project control, preserving
-queued tasks and history. Restore the saved ms1 instance service/native config,
+queued tasks and history. Restore the saved aq instance service/native config,
 renderer and operator configuration as a coordinated set, and select the prior
 isolated images. A database restore is not required and would overwrite newer
 owner work. Do not roll back the owner's separate local worker or global pools.
@@ -54,7 +54,7 @@ Source API1 advertises an optional 1 MiB range capability. Legacy clients
 continue using 256 KiB; new clients fall back when the header is absent. The
 server keeps every existing per-read authorization and retention fence. Six
 source-route regressions cover advertised bounds, exact data, refused oversized
-ranges, changed credentials, symlinks and expired authority. The ms1 preparation
+ranges, changed credentials, symlinks and expired authority. The aq preparation
 window is configured to the protocol-supported 120000 ms while the requested
 until-ready setup lifecycle is implemented; that window is not the intended
 user-facing setup timeout.

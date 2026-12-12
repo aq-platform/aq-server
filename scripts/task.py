@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""MS1: create graph tasks in the aq-ms1 workspace (optionally A blocks B).
+"""AQ: create graph tasks in the aq workspace (optionally A blocks B).
 
-usage: ms1-task.py ID TITLE BODY [--blocks OTHER_ID] [--priority N]
-       ms1-task.py --show ID...
-       ms1-task.py --retire ID REASON
+usage: task.py ID TITLE BODY [--blocks OTHER_ID] [--priority N]
+       task.py --show ID...
+       task.py --retire ID REASON
 """
 import json, os, sys, urllib.request
 from pathlib import Path
-BASE = Path(os.environ.get("AQ_MS1_HOME", Path.home() / ".local/share/aq-ms1"))
-GRAPH = os.environ.get("AQ_DEV_GRAPH_URL", "http://127.0.0.1:28741")  # set by ms1-demo.sh per stack
+BASE = Path(os.environ.get("AQ_STACK_HOME", Path.home() / ".local/share/aq"))
+GRAPH = os.environ.get("AQ_DEV_GRAPH_URL", "http://127.0.0.1:28741")  # set by demo.sh per stack
 URL = GRAPH + "/v1/workspaces/e0000000-0000-4000-8000-000000000001"
 TOKEN = (BASE / "secrets/graph_token").read_text().strip()
 
@@ -28,7 +28,7 @@ if sys.argv[1] == "--show":
 if sys.argv[1] == "--retire":  # owner tidy-up: retire a task node (leaves the ready page)
     ident, reason = sys.argv[2:4]
     x = call("/nodes/" + ident); x = x.get("node", x)
-    m = call("/mutations", dict(idempotency_key="ms1-retire-" + ident, reason="MS1 cleanup: " + reason,
+    m = call("/mutations", dict(idempotency_key="retire-" + ident, reason="AQ cleanup: " + reason,
              operations=[dict(op="update_node", id=ident, expected_version=x["version"],
                               patch=dict(retired=True, retirement_reason=reason))]))
     print(json.dumps({"id": ident, "retired": True, "change_set_id": m.get("change_set_id")}))
@@ -40,5 +40,5 @@ if "--priority" in sys.argv:  # AQ scheduling priority (Graph metadata aq:priori
 ops = [node]
 if "--blocks" in sys.argv:
     ops.append(dict(op="add_edge", source=ident, target=sys.argv[sys.argv.index("--blocks") + 1], edge_type="blocks"))
-m = call("/mutations", dict(idempotency_key="ms1-task-" + ident, reason="MS1 demo task", operations=ops))
+m = call("/mutations", dict(idempotency_key="task-" + ident, reason="AQ demo task", operations=ops))
 print(json.dumps({"id": ident, "change_set_id": m.get("change_set_id")}))

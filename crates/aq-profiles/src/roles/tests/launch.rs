@@ -203,10 +203,15 @@ fn an_execution_profile_bounds_its_output_tokens() {
 #[test]
 fn every_environment_has_platform_text() {
     for environment in [
+        "aq-docker-local-claude",
         "aq-ms1-docker-local-claude",
         "an-environment-with-no-file",
         "",
     ] {
         assert!(!platform_text(environment).is_empty(), "{environment}");
     }
+    assert_eq!(
+        platform_text("aq-docker-local-claude"),
+        platform_text("aq-ms1-docker-local-claude")
+    );
 }

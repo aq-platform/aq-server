@@ -30,7 +30,7 @@ What the full records are for, in short: while a run is live they are its author
 
 ### 1.1 What stopped spec 0007 phase 1
 
-Live acceptance of 0007 phase 1 on aq-ms1 offered 33 attempts over the stack's life, all in one project. The 34th failed when it inserted an admission artifact. The `admission_artifact_insert_guard` trigger (`crates/aq-server/migrations/0025_native_source_observations.sql:9-10`) raised `admission artifact quota`, because the project already held 512 rows. `artifacts::retain` (`crates/aq-server/src/profiled_execution/artifacts.rs:262-264`) turned that into the 409 "inline artifact owner unavailable or inconsistent". The poll failed with a redacted `Failure{code: Conflict}` (`profiled_execution/control_api.rs:22-56`). Every later poll did the same, while the Swarm page still showed the machine `online` with no waiting reason.
+Live acceptance of 0007 phase 1 on aq offered 33 attempts over the stack's life, all in one project. The 34th failed when it inserted an admission artifact. The `admission_artifact_insert_guard` trigger (`crates/aq-server/migrations/0025_native_source_observations.sql:9-10`) raised `admission artifact quota`, because the project already held 512 rows. `artifacts::retain` (`crates/aq-server/src/profiled_execution/artifacts.rs:262-264`) turned that into the 409 "inline artifact owner unavailable or inconsistent". The poll failed with a redacted `Failure{code: Conflict}` (`profiled_execution/control_api.rs:22-56`). Every later poll did the same, while the Swarm page still showed the machine `online` with no waiting reason.
 
 The earlier analysis (S16, `.superpowers/sdd/2026-11-07-swarm-p1-workers-as-services/server-lane-report.md`) expected the first stop at about 256 attempts. It did not list the admission-artifact cap, the phase-terminal cap of 16 per node, the preparation byte budget or the presence-report counter (§5).
 
@@ -61,13 +61,13 @@ These would count as failure even if everything else works:
 
 ## 5. Inventory of history caps
 
-Measured on aq-ms1 on 2026-11-08 at state format 102, with read-only queries. The stack had 33 offered attempts (all `profiled_v1`, one project `e0000000-…-0002`, 12 nodes, 30 phase grants), 26 started, 23 stopped, 22 results. "Rows per attempt" is measured as rows divided by offered attempts. "Attempts to exhaustion" assumes one project and, for per-node caps, one long-lived node, which is the always-on service case of spec 0007.
+Measured on aq on 2026-11-08 at state format 102, with read-only queries. The stack had 33 offered attempts (all `profiled_v1`, one project `e0000000-…-0002`, 12 nodes, 30 phase grants), 26 started, 23 stopped, 22 results. "Rows per attempt" is measured as rows divided by offered attempts. "Attempts to exhaustion" assumes one project and, for per-node caps, one long-lived node, which is the always-on service case of spec 0007.
 
 ### 5.1 Lifetime caps on the native swarm path (converted in phase A)
 
 | # | Table (what is counted) | Cap | Scope | Enforced at | Rows per offered attempt (measured) | Attempts to exhaustion |
 |---|---|---|---|---|---|---|
-| A1 | `profiled_phase_terminal_capacity` (all rows) | 16 rows, 16 MiB | per node | trigger `profiled_phase_terminal_capacity_guard`, 0033:15-26 (DELETE refused at :18) | 1 per phase grant (30 / 33 = 0.91) | **about 17 on one node**; the busiest ms1 node holds 11. Global 256 rows → about 280 |
+| A1 | `profiled_phase_terminal_capacity` (all rows) | 16 rows, 16 MiB | per node | trigger `profiled_phase_terminal_capacity_guard`, 0033:15-26 (DELETE refused at :18) | 1 per phase grant (30 / 33 = 0.91) | **about 17 on one node**; the busiest aq node holds 11. Global 256 rows → about 280 |
 | A2 | `admission_artifacts` (all rows) | 512 rows, 64 MiB | per project | trigger `admission_artifact_insert_guard`, 0025:2-35 (first 0020:16); insert `artifacts.rs:262-264` | 14.8 new rows (488 / 33, plus 24 catalog rows); IDs dedupe only within a UTC day (`producer/artifacts.rs:73-76`, `build.rs:270-274`) | **33 (reached)**. Global 4096 rows → about 275 |
 | A3 | Preparation retained bytes: leases, legacy execution receipts, material receipts, v2 proposals and accepts, phase grants | 4 MiB | per node | Rust `preparation.rs:480-491` (`retained_quota_locked`), checked at `preparation.rs:431-441`, `accepted_preparation.rs:52-85`, `initial_grant.rs:603-615`, `phase_execution/owner_core.rs:326-336` | 77 KB (846,972 B / 11 on node 188de335) | **about 54 per node**. Global 64 MiB → about 870 |
 | A4 | `profiled_presence_operations` (counter `profiled_presence_node_storage.operations`) | 4096 operations, 16 MiB | per node | trigger `profiled_presence_operation_guard`, 0029:70-98, ERRCODE 54000 | not per attempt: one row per inventory report. 87 an hour on an active node (one every 41 s), 333 an hour at the measured peak | **about 47 h of running per node** (12 h at the peak rate). Global 65,536 |
@@ -76,13 +76,13 @@ Measured on aq-ms1 on 2026-11-08 at state format 102, with read-only queries. Th
 | A7 | `profiled_v2_proposals` (all rows) | 256 rows | per node | Rust `accepted_preparation.rs:65-72` | 1 | 256 per node; global 4096 |
 | A8 | `profiled_launch_registrations` (all rows) | 256 rows, 16 KiB | per node | trigger `profiled_launch_registration_guard`, 0028:60-74; Rust `closure/history.rs:151-156` | 1 | 256 per node; global 4096 |
 | A9 | `profiled_source_exports` (all rows; metadata bytes) | 256 rows, 64 MiB metadata | per project | trigger `profiled_source_export_guard`, 0022:16-66 (DELETE refused at :19); Rust `source_exports.rs:340-355` | 0.88 (29 / 33); retries of one generation reuse the row (`workflow.rs:254-273`) | about 290 per project; global 4096 |
-| A10 | Staging bytes: `sum(charged_bytes)` over **all** source exports, plus unreleased transfers and source bases | 4 GiB (`source_retention.rs:75`, configurable `max_staging_bytes`) | global | Rust `source_exports.rs:331-339`, `source_retention.rs:398-405` | 0.88 × bundle size. ms1's test repository: 4.2 KB per export | about 1,000,000 on ms1; for a 50 MiB bundle, **about 93** |
+| A10 | Staging bytes: `sum(charged_bytes)` over **all** source exports, plus unreleased transfers and source bases | 4 GiB (`source_retention.rs:75`, configurable `max_staging_bytes`) | global | Rust `source_exports.rs:331-339`, `source_retention.rs:398-405` | 0.88 × bundle size. aq's test repository: 4.2 KB per export | about 1,000,000 on aq; for a 50 MiB bundle, **about 93** |
 
 ### 5.2 Lifetime caps not reached on the measured path (converted in phase B, author's call)
 
-These are lifetime too, but aq-ms1 wrote zero rows to them in 33 attempts, or they grow per worker restart rather than per attempt. A 650-attempt soak (§11) does not reach them, so phase A leaves them unchanged. Phase B removes each cap: rows of a run are deleted with the run (§8), and rows that belong to a node rather than a run are a rolling set per node. Nothing in this table refuses work after phase B **(2026-11-13, architecture 0006)**. Proposed rolling sizes: B1, the most recent 16 boots per node plus any a live run's registration references; B5, the most recent 64 per node and kind **(proposed defaults)**. B4's monotonic counter is removed; its per-lineage count is a question (§13).
+These are lifetime too, but aq wrote zero rows to them in 33 attempts, or they grow per worker restart rather than per attempt. A 650-attempt soak (§11) does not reach them, so phase A leaves them unchanged. Phase B removes each cap: rows of a run are deleted with the run (§8), and rows that belong to a node rather than a run are a rolling set per node. Nothing in this table refuses work after phase B **(2026-11-13, architecture 0006)**. Proposed rolling sizes: B1, the most recent 16 boots per node plus any a live run's registration references; B5, the most recent 64 per node and kind **(proposed defaults)**. B4's monotonic counter is removed; its per-lineage count is a question (§13).
 
-| # | Table | Cap, scope | Enforced at | ms1 rows | Why deferred |
+| # | Table | Cap, scope | Enforced at | aq rows | Why deferred |
 |---|---|---|---|---|---|
 | B1 | `profiled_native_registration_history` | 1024 per node, 4096 global; 16 / 64 MiB | trigger 0028:50-58; Rust `closure/history.rs:114-122` | 85 (one per node boot) | grows per restart (1024 restarts per node); needs an age column |
 | B2 | `profiled_material_presence_heads` (counter `presence_heads`) | 128 per node, 4096 global | trigger 0029:132-157 | 0 | presence reports are not sent today |
@@ -126,7 +126,7 @@ e.holds_task OR COALESCE(h.state->>'status', e.state->>'status', 'unknown')
 -- e = execution_attempts, h = profiled_authority_hot (LEFT JOIN on attempt_id)
 ```
 
-This is the predicate DEP6 row retention already uses (`crates/aq-row-retention/src/lib.rs:38-40, 49-52`), so the server has one definition **(author's call)**. A finished run that still holds its task (awaiting settlement) is live. On ms1, 11 of 33 runs are live: 5 granted, 6 finished but still holding.
+This is the predicate DEP6 row retention already uses (`crates/aq-row-retention/src/lib.rs:38-40, 49-52`), so the server has one definition **(author's call)**. A finished run that still holds its task (awaiting settlement) is live. On aq, 11 of 33 runs are live: 5 granted, 6 finished but still holding.
 
 Phase A narrows it in one case, so that counting follows the live set and not the history. The status comes from the hot row for a `profiled_v1` attempt (the native path) and from the snapshot for a `legacy_fixture` attempt, which never has a hot row:
 
@@ -146,7 +146,7 @@ The poll writes some rows before the attempt exists: selection decisions, admiss
 
 | Table | How a row maps to its run | Live when |
 |---|---|---|
-| `admission_artifacts` | `profiled_launch_artifacts.artifact_id` → `attempt_id`. A row can be shared: on ms1, 77 rows are linked by more than one run (up to 23). Owner key = project | any linking run is live, or no run links it and `created_at_ms` is within 10 minutes |
+| `admission_artifacts` | `profiled_launch_artifacts.artifact_id` → `attempt_id`. A row can be shared: on aq, 77 rows are linked by more than one run (up to 23). Owner key = project | any linking run is live, or no run links it and `created_at_ms` is within 10 minutes |
 | `intelligence_decisions` | `profiled_launches.decision_id` → `attempt_id` (1:1 today) | the linking run is live, or no run links it and `decision.inputs.now_ms` is within 10 minutes |
 | `profiled_source_exports` | `profiled_launch_source_exports.operation_id` → `attempt_id`; `source_bases.profiled_export_operation_id` → `attempt_id` | `state = 'pending'`, or any run linked through either table is live, or no run links it and `created_at_ms` (written by the reservation INSERT, so the quota trigger sees it) is within 10 minutes. Rows written before 0103 have no time and get no window |
 | Staging bytes of an export | as above | the export is live |
@@ -353,7 +353,7 @@ What each reader reads after deletion. The readers come from the read inventory 
 
 1. All workspace tests pass, including the new ones the plan names.
 2. Clippy, fmt, `scripts/build-budget.py` and the dashboard-read `--check` pass.
-3. **Live soak on aq-ms1:**
+3. **Live soak on aq:**
    - the stack runs origin/main with phase A merged, and its database is the one that stopped on 2026-11-07 (512 admission artifacts). The first poll after the upgrade gets an offer;
    - a soak project of trivial tasks ("write a file and finish") is driven through the workers until **at least 650 offered attempts** are recorded in `profiled_launches` since the upgrade, with at least one node taking more than 300 of them;
    - **pass condition:** no poll fails with a cap or quota error. Check this two ways: no server log line "native control request refused" whose reason names a quota or capacity, and no attempt stuck between offer and grant;

@@ -204,7 +204,7 @@ id: sandbox
 name: Sandbox
 description: A node-owned container running the Claude harness, 15 minutes per attempt.
 harnesses: [claude]
-environment: aq-ms1-docker-local-claude
+environment: aq-docker-local-claude
 confinement: container
 ---
 ## Credentials

@@ -70,7 +70,7 @@ async fn prepare_with_policy(
     .await
 }
 /// `keep_checks: false` is the production offer shape: the producer seals no
-/// required checks (MS1 review B1).
+/// required checks (AQ review B1).
 async fn prepare_with_policy_checks(
     pin: bool,
     stop_now: bool,

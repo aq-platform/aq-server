@@ -39,7 +39,7 @@ pub(crate) use reopen::recover_unretained_completion;
 /// D3's default completion policy is settled by the policy actor, every other
 /// policy by the human owner. Naming the policy actor removes the human review
 /// fallback for default-policy tasks: a held or reworked result has no human
-/// approval path (MS1 review; a later follow-up, no code change now).
+/// approval path (AQ review; a later follow-up, no code change now).
 pub(crate) fn review_requirement(policy_body: &str) -> aq_admission::outcome::ReviewRequirement {
     if default_policy::parse(policy_body).is_some() {
         aq_admission::outcome::ReviewRequirement::PolicyActor
