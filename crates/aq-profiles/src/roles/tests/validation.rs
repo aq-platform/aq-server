@@ -52,7 +52,7 @@ fn default_execution_profile_pins_the_sandbox_and_limits() {
     assert_eq!(snapshot.execution_profiles().count(), 1);
     let sandbox = snapshot.execution("sandbox").unwrap();
     assert_eq!(sandbox.harnesses, ["claude"]);
-    assert_eq!(sandbox.environment, env("aq-ms1-docker-local-claude"));
+    assert_eq!(sandbox.environment, env("aq-docker-local-claude"));
     assert_eq!(sandbox.confinement, Confinement::Container);
     assert_eq!(sandbox.credentials["claude"], "owner-claude-subscription");
     assert_eq!(
@@ -453,10 +453,34 @@ fn compile_collects_parse_and_validation_problems() {
         "role `reviewer`: execution: no execution profile `nowhere` exists"
     );
 }
+<<<<<<< HEAD
 
 #[test]
 fn opencode_execution_can_omit_credentials_for_node_local_ollama() {
     let mut documents = set();
     documents.execution[0].harnesses.push("opencode".into());
     assert!(validate(documents, &defaults(), &limits()).is_ok());
+=======
+#[test]
+fn harnesses_are_the_catalog_harnesses_and_gemini() {
+    let catalog = aq_harness_catalog::catalog();
+    let mut catalogued: Vec<_> = catalog.harnesses.iter().map(|h| h.name.as_str()).collect();
+    catalogued.push("gemini");
+    catalogued.sort_unstable();
+    let mut named = HARNESSES.to_vec();
+    named.sort_unstable();
+    assert_eq!(named, catalogued);
+    for h in &catalog.harnesses {
+        for level in &h.reasoning_levels {
+            assert!(harness_supports(&h.name, level), "{} {level}", h.name);
+        }
+        for route in &h.routes {
+            assert!(
+                provider_fits_harness(&route.provider, &h.name),
+                "{}",
+                h.name
+            );
+        }
+    }
+>>>>>>> refs/remotes/central/main
 }

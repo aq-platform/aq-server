@@ -356,7 +356,7 @@ the startup text, and runs them. It holds no model list and no measurement.
 | Server | `context_budget`'s facts and proof, `context_renewal`, crate `aq-context-renewal`, the measurement route and renewal hold, the measurement holds on the Swarm page, `[intelligence] qualified_harnesses[].models`, `[profiled_execution] context_qualifications`, the `/api/profiles/catalogs*` routes, the router-profile code in `aq-profile-settings` |
 | Tables | `profile_catalog_artifacts`, `profile_catalog_registry`, `profile_catalog_operations`, `profile_catalog_environment_templates`, `context_qualification_renewals`; project binding rows are rewritten |
 | Worker | Measurement, pin handling, the renderer-qualification comparisons |
-| Scripts | The catalog and qualification parts of `ms1-profiled.py`, `remeasure.sh`, the one-off aq-server onboarding script |
+| Scripts | The catalog and qualification parts of `profiled.py`, `remeasure.sh`, the one-off aq-server onboarding script |
 | Branches | The `any-model` flag on `feat/any-model` in both repositories. This branch starts from that work and removes the flag and the old path. |
 
 ## 10. Rollout

@@ -26,6 +26,7 @@ async fn independent_review_reads_the_assigned_result_revision_and_retained_comm
         .await
         .unwrap()
         .unwrap();
+    assert!(latest.head.is_empty(), "the review produced no commit");
     let version = reviewer.expected_version;
     let graph = json!({"version":version,"labels":["review-only"],"body":format!("Review target: {id}@{pin}")});
     let observed = |node: Value| {

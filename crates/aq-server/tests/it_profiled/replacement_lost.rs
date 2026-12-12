@@ -215,7 +215,7 @@ fn rebooted() -> StopProof {
 fn torn_down() -> StopProof {
     StopProof::CgroupTeardown {
         invocation_id: "0123456789abcdef0123456789abcdef".into(),
-        unit: "aq-node@ms1.service".into(),
+        unit: "aq-node@aq.service".into(),
     }
 }
 fn request(attempt: Uuid, proof: StopProof) -> LostAttemptRelease {

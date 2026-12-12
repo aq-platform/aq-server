@@ -146,16 +146,18 @@ pub struct IntelligenceConfig {
     #[serde(default)]
     pub material_store: Option<PathBuf>,
 }
-/// The provider the worker stamps on the observation records of each harness
-/// it observes (aq-worker `native::launch::claude_docker::observe`). A launch
-/// carries an observation source only when the catalog has a source for this
-/// exact (provider, harness) pair.
-pub const WORKER_OBSERVED_PROVIDERS: [(&str, &str); 2] =
-    [("claude", "anthropic"), ("codex", "openai")];
+/// The provider the worker stamps on the observation records of `harness`
+/// (aq-worker `native::launch::claude_docker::observe`): the one provider of
+/// the harness's observation sources in the vendored harness catalog (spec
+/// 0022 §1). A harness observed under several providers (OpenCode) or absent
+/// from the catalog has none. A launch carries an observation source only when
+/// the accounting catalog has a source for this exact (provider, harness) pair.
 pub fn worker_observed_provider(harness: &str) -> Option<&'static str> {
-    (WORKER_OBSERVED_PROVIDERS.iter())
-        .find(|(h, _)| *h == harness)
-        .map(|(_, p)| *p)
+    let entry = aq_harness_catalog::catalog().harness(harness)?;
+    match entry.observations.as_slice() {
+        [only] => Some(only.provider.as_str()),
+        _ => None,
+    }
 }
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -354,7 +356,7 @@ impl IntelligenceConfig {
     }
     /// One line per qualified harness whose sessions the server cannot
     /// observe: no accounting source names it or, for a harness the worker
-    /// observes ([`WORKER_OBSERVED_PROVIDERS`]), none names the pair of the
+    /// observes ([`worker_observed_provider`]), none names the pair of the
     /// harness and the provider the worker stamps on its records. The server
     /// enrolls no observation source for its sessions, so their batches are
     /// refused and stall detection has no progress evidence.
@@ -616,6 +618,23 @@ mod tests {
         assert_eq!(
             config.validate().unwrap_err(),
             "opencode_version_unqualified"
+        );
+    }
+    /// The observed provider comes from the harness catalog: one per harness,
+    /// none for a harness observed under several providers or uncatalogued.
+    #[test]
+    fn worker_observed_providers_come_from_the_harness_catalog() {
+        let observed = ["claude", "codex", "opencode", "antigravity", "gemini"]
+            .map(|h| (h, worker_observed_provider(h)));
+        assert_eq!(
+            observed,
+            [
+                ("claude", Some("anthropic")),
+                ("codex", Some("openai")),
+                ("opencode", None),
+                ("antigravity", Some("google")),
+                ("gemini", None),
+            ]
         );
     }
     /// The example's accounting block is the text an operator pastes: it must

@@ -31,7 +31,7 @@ pub fn read_source(source: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>> {
 
 /// Whether a configured credential is a Claude subscription login (the
 /// `claude setup-token` value), the only shape whose CR/LF is trimmed. API
-/// keys and other providers are delivered byte-exact (MS1 review nit).
+/// keys and other providers are delivered byte-exact (AQ review nit).
 pub use aq_intelligence_config::material::{is_claude_setup_token, normalize_claude_token};
 
 /// The configured credential revision receiving an operator-supplied login file.

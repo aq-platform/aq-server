@@ -23,7 +23,7 @@ copy_private() {
         temporary=''
     fi
 }
-# MS1: scripts/dev-stack.py prepare has already checked that only the appended
+# AQ: scripts/dev-stack.py prepare has already checked that only the appended
 # operator section ([intelligence]/[profiled_execution]) changed.
 if [ "${AQ_DEV_REPLACE_OPERATOR_SECTION:-}" = 1 ] && [ -e /vault/config.toml ] && ! cmp -s /dev-vault/config.toml /vault/config.toml; then
     temporary=$(mktemp /vault/.e0-init.XXXXXX)

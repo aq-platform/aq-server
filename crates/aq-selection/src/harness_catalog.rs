@@ -1,9 +1,45 @@
-//! Server qualification for the OpenCode CLI adapter (0005 §8.3).
+//! Server qualification for the OpenCode (0005 §8.3) and Antigravity CLI
+//! adapters. CLI versions, adapter ids, bundle pins, the Antigravity model list,
+//! required capabilities and the provider routes all come from the vendored
+//! aq-worker harness catalog (spec 0022 §1); `build.rs` generates the constants
+//! below from it, so none of them is written in this crate.
 use crate::{CredentialKind, InstalledHarness};
+use aq_harness_catalog::{Harness, Transport};
 use serde::{Deserialize, Serialize};
 
-pub const OPENCODE_VERSION: &str = "1.18.35";
-pub const OPENCODE_ADAPTER: &str = "aq.opencode-result-local-adapter";
+include!(concat!(env!("OUT_DIR"), "/harness_catalog_pins.rs"));
+
+/// The catalog entry of `name`, one of the catalog harnesses `build.rs` read.
+fn entry(name: &str) -> &'static Harness {
+    (aq_harness_catalog::catalog().harness(name)).expect("vendored catalog harness")
+}
+/// Whether `harness` advertises every capability its catalog entry requires.
+fn advertises_required(name: &str, harness: &InstalledHarness) -> bool {
+    entry(name).required_capabilities.iter().all(|required| {
+        (harness.capabilities.iter())
+            .any(|c| c.id.as_str() == required.id && c.version == required.version)
+    })
+}
+/// The catalog transport `harness` uses for `provider` with a server
+/// credential of `kind`. A catalog `api_key` route, and the credential-free
+/// (`none`) local endpoint route, is an API-key credential on the server;
+/// every other catalog credential kind is a subscription login.
+fn catalog_transport(harness: &str, provider: &str, kind: CredentialKind) -> Option<Transport> {
+    let server_kind = |catalog_kind: &str| match catalog_kind {
+        "api_key" | "none" => CredentialKind::ApiKey,
+        _ => CredentialKind::SubscriptionLogin,
+    };
+    (entry(harness).routes.iter())
+        .find(|r| r.provider == provider && server_kind(&r.credential_kind) == kind)
+        .map(|r| r.transport)
+}
+/// The provider of the catalog route of `harness` that uses `transport`.
+fn route_provider(harness: &str, transport: Transport) -> &'static str {
+    (entry(harness).routes.iter())
+        .find(|r| r.transport == transport)
+        .map(|r| r.provider.as_str())
+        .expect("vendored catalog route")
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum HarnessCatalogError {
@@ -25,11 +61,7 @@ pub fn validate_opencode(harness: &InstalledHarness) -> Result<(), HarnessCatalo
     if harness.adapter.id.as_str() != OPENCODE_ADAPTER {
         return Err(HarnessCatalogError::AdapterUnqualified);
     }
-    if !harness
-        .capabilities
-        .iter()
-        .any(|c| c.id.as_str() == "aq.harness.container-confinement" && c.version == 1)
-    {
+    if !advertises_required("opencode", harness) {
         return Err(HarnessCatalogError::ContainerNotAdvertised);
     }
     Ok(())
@@ -45,29 +77,30 @@ pub enum OpenCodeRoute {
 impl OpenCodeRoute {
     pub fn provider(self) -> &'static str {
         match self {
-            Self::Subscription | Self::ResponsesProxy => "openai",
-            Self::Ollama => "ollama",
+            Self::Subscription | Self::ResponsesProxy => {
+                route_provider("opencode", Transport::OpenaiSubscription)
+            }
+            Self::Ollama => route_provider("opencode", Transport::LocalOpenaiCompatible),
         }
     }
     /// Credential kind selects the OpenAI route; Ollama uses its local endpoint.
+    /// The catalog routes come first. The Responses proxy, the server's route
+    /// for an API key of the subscription route's provider, has no catalog row.
     pub fn resolve(provider: &str, kind: CredentialKind) -> Result<Self, HarnessCatalogError> {
-        match (provider, kind) {
-            ("openai", CredentialKind::SubscriptionLogin) => Ok(Self::Subscription),
-            ("openai", CredentialKind::ApiKey) => Ok(Self::ResponsesProxy),
-            ("ollama", CredentialKind::ApiKey) => Ok(Self::Ollama),
+        match catalog_transport("opencode", provider, kind) {
+            Some(Transport::OpenaiSubscription) => Ok(Self::Subscription),
+            Some(Transport::LocalOpenaiCompatible) => Ok(Self::Ollama),
+            None if kind == CredentialKind::ApiKey
+                && provider == Self::ResponsesProxy.provider() =>
+            {
+                Ok(Self::ResponsesProxy)
+            }
             _ => Err(HarnessCatalogError::RouteUnqualified),
         }
     }
 }
 
-pub const ANTIGRAVITY_VERSION: &str = "1.5.25";
-pub const ANTIGRAVITY_ADAPTER: &str = "aq.antigravity-docker-result-local-adapter";
-pub const ANTIGRAVITY_ARCHIVE_URL: &str = "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.25-4542227695927296/linux-x64/cli_linux_x64.tar.gz";
-pub const ANTIGRAVITY_ARCHIVE_SHA256: &str =
-    "1b46028b579c9e14ddff352caa5d921a4e9c6bd81cdfa936ab4c48ec5c217210";
-pub const ANTIGRAVITY_ARCHIVE_MEMBER: &str = "antigravity";
-pub const ANTIGRAVITY_BINARY_SHA256: &str =
-    "f3eb9b40b736feb411c086e41f2bb314af91470c60d4fe1973125482f983e449";
+/// Where the worker installs the Antigravity bundle; not a catalog field.
 pub const ANTIGRAVITY_INSTALL_PATH: &str = "/opt/aq/harnesses/antigravity/agy";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -90,10 +123,7 @@ pub fn validate_antigravity(h: &InstalledHarness) -> Result<(), AntigravityError
     if h.adapter.id.as_str() != ANTIGRAVITY_ADAPTER {
         return Err(AntigravityError::Adapter);
     }
-    if !h
-        .capabilities
-        .iter()
-        .any(|c| c.id.as_str() == "aq.harness.container-confinement" && c.version == 1)
+    if !advertises_required("antigravity", h)
         || h.capabilities
             .iter()
             .any(|c| c.id.as_str() == "aq.harness.confined-worktree")
@@ -110,9 +140,9 @@ pub enum AntigravityRoute {
 }
 impl AntigravityRoute {
     pub fn resolve(provider: &str, kind: CredentialKind) -> Result<Self, AntigravityError> {
-        match (provider, kind) {
-            ("google", CredentialKind::SubscriptionLogin) => Ok(Self::Subscription),
-            ("google", CredentialKind::ApiKey) => Ok(Self::GeminiApiProxy),
+        match catalog_transport("antigravity", provider, kind) {
+            Some(Transport::GoogleLoginEgress) => Ok(Self::Subscription),
+            Some(Transport::GeminiApiProxy) => Ok(Self::GeminiApiProxy),
             _ => Err(AntigravityError::Route),
         }
     }
@@ -124,6 +154,7 @@ pub fn validate_antigravity_model(model: &str) -> Result<(), AntigravityError> {
         Err(AntigravityError::Model)
     }
 }
+<<<<<<< HEAD
 pub const ANTIGRAVITY_MODELS: [&str; 25] = [
     "gemini-4-neon-high",
     "gemini-4-neon-xhigh",
@@ -196,3 +227,5 @@ pub fn check_opencode_provider(
         _ => Err("opencode_route_unqualified"),
     }
 }
+=======
+>>>>>>> refs/remotes/central/main

@@ -314,7 +314,7 @@ pub(super) async fn research_base(
     else {
         return Ok(None);
     };
-    reader.admit()?;
+    reader.admit().await?;
     let hex = base.head.ok_or_else(refused)?;
     let runtime = reader.state.source_retention.as_ref().ok_or_else(refused)?;
     let git = SocketGit::new(&runtime.config.git_socket).waiting(std::time::Duration::from_millis(

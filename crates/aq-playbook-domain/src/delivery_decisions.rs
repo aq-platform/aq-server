@@ -15,6 +15,7 @@ use crate::{
     host_values::{HostResult, text},
     host10::ResultReady,
 };
+use aq_delivery::retained_publication::HOST_REFUSAL_HOLD;
 use serde::Serialize;
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool};
@@ -271,36 +272,25 @@ pub async fn record_hold_watch(
 /// Delivery hold reasons that no timer ends (task 0890c907): the playbook's `policy` and
 /// `returns_exhausted` holds hand the result to the supervisor and owner, and an owner draft or
 /// an actorless lineage waits for its owner. A supervisor dequeue also waits for a command.
-/// Only an explicit command ends such a hold: the playbook's `work.return` or `work.complete`,
-/// or an owner's `task.retry`. A restart never turns one into a new attempt, however long it
-/// has been held.
-pub const OWNER_GATED_HOLDS: [&str; 6] = [
+/// A permanent publication host refusal waits for an authorized redispatch.
+pub const OWNER_GATED_HOLDS: [&str; 7] = [
     "policy",
     "supervisor_dequeued",
     NOT_DELIVERABLE,
     "returns_exhausted",
     OWNER_DRAFT,
     ACTORLESS_LINEAGE,
+    HOST_REFUSAL_HOLD,
 ];
-
-/// Older dequeue completions used `not_mergeable`. Preserve the supervisor's
-/// recorded intervention without making ordinary merge-readiness holds permanent.
-/// The delivery decision must be aliased `d` in the caller's query.
-pub const SUPERVISOR_DEQUEUE_HOLD_SQL: &str =
-    "(d.reason IS NOT DISTINCT FROM 'not_mergeable' AND EXISTS(
-    SELECT 1 FROM playbook_host_operations o WHERE o.command_name='pull_request.merge'
-      AND o.subject_id=d.task_id::text
-      AND o.request#>>'{result_ready,result_id}'=d.result_id::text
-      AND o.request->>'pull_request_intervention'='dequeue'))";
 
 /// Whether a delivery hold with `reason` waits for an explicit command ([`OWNER_GATED_HOLDS`]).
 pub fn owner_gated(reason: Option<&str>) -> bool {
     reason.is_some_and(|r| OWNER_GATED_HOLDS.contains(&r))
 }
 
-/// No other hold is kept for good. The oldest hold that has lasted `after_ms` while this server
-/// watched it ([`hold_expiry_cutoff`]) ends, unless it is [`owner_gated`] or records a
-/// supervisor dequeue ([`SUPERVISOR_DEQUEUE_HOLD_SQL`]). If the task's
+/// Follow up the oldest eligible hold after `after_ms` of watching it
+/// ([`hold_expiry_cutoff`]). Owner-gated holds, mergeability holds and results with
+/// a redispatch receipt stay in delivery. If the eligible task's
 /// pull request was merged outside delivery, that merge is recorded and the playbook
 /// completes the task. Otherwise the task returns to an agent on its branch with current
 /// main merged in, told to test again. One per call. A result that can go neither way now
@@ -315,16 +305,18 @@ pub async fn expire_hold(
     let Some(cutoff) = hold_expiry_cutoff(now_ms, after_ms, watched_since_ms) else {
         return Ok(None);
     };
-    let held: Option<(Uuid, Uuid)> = sqlx::query_as(&format!(
+    let held: Option<(Uuid, Uuid)> = sqlx::query_as(
         // A result whose attempt no longer holds the task has nothing to send back.
         "SELECT d.task_id,d.result_id FROM delivery_decisions d \
-         WHERE d.decision='held' AND d.decided_at_ms<=$1 AND (d.reason=ANY($2)) IS NOT TRUE AND NOT {SUPERVISOR_DEQUEUE_HOLD_SQL}
+         WHERE d.decision='held' AND d.decided_at_ms<=$1 AND (d.reason=ANY($2)) IS NOT TRUE
+           AND d.reason IS DISTINCT FROM 'not_mergeable'
            AND NOT EXISTS(SELECT 1 FROM task_holds_current h WHERE h.task_id=d.task_id AND h.reason=ANY($3)) \
+           AND NOT EXISTS(SELECT 1 FROM retained_publication_redispatch_requests q WHERE q.report_id=d.result_id) \
            AND NOT EXISTS(\
              SELECT 1 FROM profiled_result_reports r JOIN execution_attempts a ON a.attempt_id=r.attempt_id \
              WHERE r.report_id=d.result_id AND NOT a.holds_task) \
          ORDER BY d.decided_at_ms,d.result_id LIMIT 1",
-    ))
+    )
     .bind(cutoff)
     .bind(&OWNER_GATED_HOLDS[..])
     .bind(&aq_machine_control::holds::OWNER_GATED_TASK_HOLDS[..])
@@ -353,11 +345,12 @@ pub async fn expire_hold(
     if matches!(&ended, Ok(answer) if answer.outcome == "returned") {
         return Ok(Some(task));
     }
-    sqlx::query(&format!(
+    sqlx::query(
         "UPDATE delivery_decisions d SET decided_at_ms=$2 WHERE result_id=$1 AND decision='held'
-         AND (reason=ANY($3)) IS NOT TRUE AND NOT {SUPERVISOR_DEQUEUE_HOLD_SQL}
+         AND (reason=ANY($3)) IS NOT TRUE AND d.reason IS DISTINCT FROM 'not_mergeable'
+         AND NOT EXISTS(SELECT 1 FROM retained_publication_redispatch_requests q WHERE q.report_id=d.result_id)
          AND NOT EXISTS(SELECT 1 FROM task_holds_current h WHERE h.task_id=d.task_id AND h.reason=ANY($4))",
-    ))
+    )
     .bind(result)
     .bind(now_ms)
     .bind(&OWNER_GATED_HOLDS[..])
@@ -488,8 +481,7 @@ pub async fn decision(db: &mut PgConnection, result: Uuid) -> Result<Option<Stri
     )
 }
 
-/// A decision on one result. `detail` and `update_from_main` are given only
-/// for `returned`.
+/// A decision on one result. `detail` can explain a return.
 #[derive(Clone, Copy, Debug)]
 pub struct Decision<'a> {
     pub task: Uuid,
@@ -777,6 +769,7 @@ mod tests {
             "returns_exhausted",
             OWNER_DRAFT,
             ACTORLESS_LINEAGE,
+            HOST_REFUSAL_HOLD,
         ] {
             assert!(owner_gated(Some(reason)), "{reason}");
         }

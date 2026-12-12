@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "source_repository": "https://github.com/ElectricJack/aq-worker",
+  "source_revision": "316052696b742dee5aba11d02fee4e0be92870ed",
+  "source_path": "crates/aq-harness-catalog",
+  "crate_version": "0.1.0",
+  "vendor_root": "vendor/aq-harness-catalog-0.1.0",
+  "files": [
+    {
+      "path": "Cargo.toml",
+      "bytes": 243,
+      "sha256": "26aed117d8d0d4a451562e74666866618445b746e0ffb2f3c981f82dd2db9a99"
+    },
+    {
+      "path": "README.md",
+      "bytes": 2043,
+      "sha256": "07210f3aea0fd1fd4434b0e5e734ceb2eac3a17f765cce04cdd687d69e44ab87"
+    },
+    {
+      "path": "harness-catalog.json",
+      "bytes": 8641,
+      "sha256": "fd628c5cc8ede18f70ab893281aa43edf5f64abefa4537bec235f6c4c164c0ac"
+    },
+    {
+      "path": "src/lib.rs",
+      "bytes": 7614,
+      "sha256": "8d6fcf1564cfe276a34184f0ee4d30a163a72e09569e07044146d0bb21fafa31"
+    }
+  ]
+}

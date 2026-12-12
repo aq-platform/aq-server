@@ -1,0 +1,137 @@
+{
+  "api_version": "supervisor-inbox-1",
+  "conversation_id": "5b1f0c3e-7a2d-4e6b-9c8f-1d2e3f4a5b6c",
+  "project_id": null,
+  "items": [
+    {
+      "message_id": "0d4c3b2a-1908-4f7e-8d6c-5b4a39281706",
+      "thread_id": "8e7d6c5b-4a39-4281-b7c6-d5e4f3a2b1c0",
+      "stream": "internal",
+      "sender": {
+        "kind": "system",
+        "component": "digest"
+      },
+      "created_at_ms": 1765151340000,
+      "subject": "Digest: 3 findings",
+      "body": "Digest: 3 findings\n- museum: review waiting 3 days\n- archive: 2 failed attempts",
+      "body_bytes": 79,
+      "body_truncated": false,
+      "body_next_offset": null,
+      "read": false,
+      "delivery": {
+        "state": "pending"
+      },
+      "acknowledgment": {
+        "state": "unacknowledged",
+        "at_ms": null
+      },
+      "attachments": []
+    },
+    {
+      "message_id": "3a2b1c0d-9e8f-4a7b-8c6d-5e4f3a2b1c0d",
+      "thread_id": "8e7d6c5b-4a39-4281-b7c6-d5e4f3a2b1c0",
+      "stream": "internal",
+      "sender": {
+        "kind": "project_supervisor",
+        "conversation_id": "6f0d9a52-3b7e-4c1a-9d2f-8e4b5c6a7d10",
+        "project_id": "c2a4e6f8-1b3d-4f5a-8c7e-9d0b1a2c3e4f",
+        "project_name": "Museum"
+      },
+      "created_at_ms": 1765151200000,
+      "subject": "Escalation: museum review queue is stuck",
+      "body": "Escalation: museum review queue is stuck\n The review of the catalogue import has waited on the same reviewer for three days; two retries ended without a verdict. The review of the catalogue import has waited on the same reviewer for three days; two retries ended without a verdict. The review of the catalogue import has waited on the same reviewer for three days; two retries ended without a verdict. The review of the catalogue import has waited on the same reviewer for three days; two retries ended without a verdict. The review of the catalogue import has waited on the same reviewer for three days; two retries ended without a verdict. The review of the catalogue import has waited on the same reviewer for three days; two retries ended without a verdict. The review of the catalogue import has waited on the same reviewer for three days; two retries ended without a verdict. The review of the catalogue import has waited on the same reviewer for three days; two retries ended without a verdict. The review of the catalogue import has waited on the same reviewer for three days; two retries ended without a verdict. The review of the catalogue import has waited on the same reviewer for three days; two retries ended without a verdict. The review of the catalogue import has waited on the same reviewer for three days; two retries ended without a verdict. The review of the catalogue import has waited on the same reviewer for three days; two retries ended without a verdict. The review of the catalogue import has waited on the same reviewer for three days; two retries ended without a verdict. The review of the catalogue import has waited on the same reviewer for three days; two retries ended without a verdict. The review of the catalogue import has waited on the same reviewer for three days; two retries ended without a verdict. The review of the catalogue import has waited on the same reviewer for three days; two retries ended without a verdict. The review of the catalogue import has waited on the same reviewer for three days; two",
+      "body_bytes": 2600,
+      "body_truncated": true,
+      "body_next_offset": 2048,
+      "read": false,
+      "delivery": {
+        "state": "delivered"
+      },
+      "acknowledgment": {
+        "state": "unacknowledged",
+        "at_ms": null
+      },
+      "attachments": []
+    },
+    {
+      "message_id": "7f6e5d4c-3b2a-4190-8f7e-6d5c4b3a2918",
+      "thread_id": "8e7d6c5b-4a39-4281-b7c6-d5e4f3a2b1c0",
+      "stream": "internal",
+      "sender": {
+        "kind": "task_session",
+        "project_id": "c2a4e6f8-1b3d-4f5a-8c7e-9d0b1a2c3e4f",
+        "task_id": "9a8b7c6d-5e4f-4321-9fed-cba987654321",
+        "project_name": "Museum"
+      },
+      "created_at_ms": 1765151100000,
+      "subject": "Blocked: needs the archive credentials decision",
+      "body": "Blocked: needs the archive credentials decision",
+      "body_bytes": 47,
+      "body_truncated": false,
+      "body_next_offset": null,
+      "read": false,
+      "delivery": {
+        "state": "delivered"
+      },
+      "acknowledgment": {
+        "state": "received",
+        "at_ms": 1765151105000
+      },
+      "attachments": []
+    },
+    {
+      "message_id": "1e2d3c4b-5a69-4788-97a6-b5c4d3e2f101",
+      "thread_id": "5b1f0c3e-7a2d-4e6b-9c8f-1d2e3f4a5b6c",
+      "stream": "owner",
+      "sender": {
+        "kind": "owner"
+      },
+      "created_at_ms": 1765150900000,
+      "subject": "Please look at the attached plan",
+      "body": "Please look at the attached plan\nand tell me what blocks it.",
+      "body_bytes": 60,
+      "body_truncated": false,
+      "body_next_offset": null,
+      "read": true,
+      "delivery": {
+        "state": "delivered"
+      },
+      "acknowledgment": {
+        "state": "read",
+        "at_ms": 1765150920000
+      },
+      "attachments": [
+        {
+          "attachment_id": "2b3c4d5e-6f70-4182-93a4-b5c6d7e8f901",
+          "name": "plan.md",
+          "media_type": "text/markdown",
+          "size_bytes": 4210
+        }
+      ]
+    },
+    {
+      "message_id": "4c5d6e7f-8091-4a2b-8c3d-4e5f60718293",
+      "thread_id": "8e7d6c5b-4a39-4281-b7c6-d5e4f3a2b1c0",
+      "stream": "internal",
+      "sender": {
+        "kind": "unknown"
+      },
+      "created_at_ms": 1765150800000,
+      "subject": "Retained notice",
+      "body": "Retained notice",
+      "body_bytes": 15,
+      "body_truncated": false,
+      "body_next_offset": null,
+      "read": false,
+      "delivery": {
+        "state": "unknown"
+      },
+      "acknowledgment": {
+        "state": "unacknowledged",
+        "at_ms": null
+      },
+      "attachments": []
+    }
+  ],
+  "next_cursor": "1765150800000:4c5d6e7f-8091-4a2b-8c3d-4e5f60718293"
+}
