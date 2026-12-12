@@ -17,15 +17,20 @@ mod forward;
 mod issuer;
 pub mod login;
 mod loopback;
+mod suspension;
 #[cfg(test)]
 mod tests;
 
 pub use channel::{AgentChannel, ChannelConfig, NodeLink, sweep};
 #[cfg(feature = "environment-try")]
-pub use checkpoint::{Checkpoint, CheckpointError, CheckpointFuture, CheckpointGuard, TRY_PATH};
+pub use checkpoint::{
+    COMMIT_PATH, Checkpoint, CheckpointError, CheckpointFuture, CheckpointGuard,
+    MAX_COMMIT_MESSAGE, TRY_PATH,
+};
 pub use forward::{AGENT_PREFIXES, NODE_PREFIXES, agent_path, node_origin};
 pub use issuer::{AttemptIdentity, CredentialIssuer, IssueError, IssueFuture, Issued, NodeIssuer};
 pub use loopback::LoopbackProxy;
+pub use suspension::{CHECKPOINT_PATH, SuspensionEndpoint};
 
 use anyhow::{Result, ensure};
 use serde::Deserialize;

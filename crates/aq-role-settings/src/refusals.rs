@@ -15,6 +15,12 @@ use uuid::Uuid;
 pub enum OfferRefusal {
     /// A bounded Graph Context omitted relationships; no offer can be composed.
     ContextTruncated,
+    /// A schema-3 node cannot serve the selected CLI from a verified bundle.
+    NodeHarnessBundleUnavailable {
+        machine: String,
+        cli: String,
+        reason: String,
+    },
     #[serde(rename = "node_opencode_route_unavailable")]
     NodeOpenCodeRouteUnavailable {
         node_id: Uuid,
@@ -281,6 +287,7 @@ impl OfferRefusal {
     pub fn code(&self) -> &'static str {
         match self {
             Self::ContextTruncated => "context_truncated",
+            Self::NodeHarnessBundleUnavailable { .. } => "node_harness_bundle_unavailable",
             Self::NodeOpenCodeRouteUnavailable { .. } => "node_opencode_route_unavailable",
             Self::StartupOverLimit { .. } => "startup_over_limit",
             Self::PlatformTextMissing { .. } => "platform_text_missing",
@@ -306,6 +313,11 @@ impl OfferRefusal {
     }
     pub fn message(&self) -> String {
         match self {
+            Self::NodeHarnessBundleUnavailable {
+                machine,
+                cli,
+                reason,
+            } => format!("Waiting for {cli} on machine {machine}: {reason}."),
             Self::NodeOpenCodeRouteUnavailable {
                 node_id,
                 provider,

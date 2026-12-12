@@ -16,6 +16,10 @@ pub struct Placement {
     /// Capabilities the project requires; any missing one refuses.
     pub required_capabilities: Vec<String>,
     pub templates: Vec<AdvertisedTemplate>,
+    /// Node bundle versions. None is the legacy per-template advertisement;
+    /// Some(empty) explicitly advertises no installed bundles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_harnesses: Option<Vec<AdvertisedHarness>>,
     /// Activation-time `Execution.environments` entry -> template digest.
     pub environment_templates: Vec<EnvironmentTemplate>,
     pub ceiling: Option<NodeCeiling>,
@@ -271,12 +275,18 @@ fn check_parts(
     else {
         return unsupported("template_not_advertised");
     };
-    if !template
-        .harnesses
+    let (harnesses, reason) = match &placement.node_harnesses {
+        Some(harnesses) => (harnesses, "node_missing_selected_harness_version"),
+        None => (
+            &template.harnesses,
+            "template_missing_selected_harness_version",
+        ),
+    };
+    if !harnesses
         .iter()
         .any(|h| h.harness == harness && h.version == cli_version)
     {
-        return unsupported("template_missing_selected_harness_version");
+        return unsupported(reason);
     }
     Ok(())
 }

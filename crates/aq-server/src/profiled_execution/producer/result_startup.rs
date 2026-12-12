@@ -107,6 +107,16 @@ fn recipe_matches(opt: &OptIn, adapter: &ArtifactRef) -> Result<bool, AppError> 
                 )?
         }
         profile => {
+            #[cfg(feature = "provider_records")]
+            if aq_harness_catalog::catalog().harnesses.iter().any(|h| {
+                h.result_profile == profile
+                    && h.adapter_id == adapter.id.as_str()
+                    && h.bundle_recipe.id == recipe.id.as_str()
+                    && h.bundle_recipe.version == recipe.version.as_str()
+                    && h.bundle_recipe.digest == recipe.digest.as_str()
+            }) {
+                return Ok(true);
+            }
             version_one
                 && DOCKER_LOCAL_PROFILES
                     .iter()
