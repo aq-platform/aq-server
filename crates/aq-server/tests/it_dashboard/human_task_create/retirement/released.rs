@@ -28,6 +28,49 @@ impl At<'_> {
         registration.complete_released_cleanup().await;
     }
 }
+impl At<'_> {
+    /// A closure gate edited after its verified revision, then deleted: the
+    /// restore of that revision is a conflict naming both revisions, and the
+    /// newer content stays in the tombstone.
+    pub(super) async fn check_restore_keeps_newer_gate_content(&self, project: Uuid) {
+        let ids = self.create_tasks(project).await;
+        let register = json!({"project_id":project,"epic_id":ids.epic,"expected_version":"1","generation":1,
+        "repositories":repositories(),"ordinary_default":false,
+        "permanent_behavior":"Enable C in ordinary builds","adopt":{"approval":ids.approval,"cleanup":ids.cleanup}});
+        let (_, registered) =
+            owner_command(self.app, "epic.retirement.register", register, OWNER).await;
+        assert_eq!(disposition(&registered), "confirmed", "{registered}");
+        let closure = Uuid::new_v5(&ids.registration, b"closure-gate");
+        let verified = self.node(closure).await["content_revision"].clone();
+        self.edit(
+            closure,
+            json!({"body":"Supervisor checklist","acceptance_criteria":"Newer criteria"}),
+        )
+        .await;
+        let gate = self.node(closure).await;
+        let delete = json!({"project_id":project,"task_id":closure,"expected_version":gate["version"].to_string()});
+        let (_, deleted) = owner_command(self.app, "task.delete", delete, OWNER).await;
+        assert_eq!(disposition(&deleted), "confirmed", "{deleted}");
+        let tombstone = self.node(closure).await;
+        let registration = Registration {
+            at: self,
+            ids: &ids,
+        };
+        let (_, refused) = registration
+            .command("epic.retirement.restore", json!({"revision":verified}))
+            .await;
+        assert_eq!(disposition(&refused), "conflict", "{refused}");
+        assert_eq!(
+            refused["data"]["current_versions"],
+            json!({"closure_gate_revision":tombstone["content_revision"].to_string(),
+                "restore_revision":verified.to_string()})
+        );
+        let after = self.node(closure).await;
+        assert_eq!(after["deleted"], true);
+        assert_eq!(after["body"], "Supervisor checklist");
+        assert_eq!(after["version"], tombstone["version"]);
+    }
+}
 fn decision(revision: u32, choice: &str, vetted: &Value) -> Value {
     json!({"revision":revision,"choice":choice,"vetted":vetted,"evidence":artifact(0xd1)})
 }

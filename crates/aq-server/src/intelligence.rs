@@ -62,12 +62,18 @@ fn now(state: &AppState) -> Result<u64> {
         .try_into()
         .map_err(|_| AppError::Internal)
 }
-fn loaded(state: &AppState) -> Result<&config::LoadedRegistry> {
+fn loaded(state: &AppState) -> Result<std::sync::Arc<config::LoadedRegistry>> {
     state
-        .config
-        .intelligence
-        .as_deref()
+        .intelligence()
         .ok_or_else(|| AppError::Conflict("intelligence registry not configured".into()))
+}
+/// Installs `registry` in the caller's transaction (provider records).
+#[cfg(feature = "provider_records")]
+pub(crate) async fn install_registry(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    registry: &config::LoadedRegistry,
+) -> Result<()> {
+    registry::install(tx, registry).await
 }
 pub fn admin_routes() -> Router<AppState> {
     Router::new()

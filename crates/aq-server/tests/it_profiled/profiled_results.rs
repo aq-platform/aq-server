@@ -4,6 +4,8 @@
 mod cancellation;
 #[path = "profiled_results/checkpoint_comments.rs"]
 mod checkpoint_comments;
+#[path = "profiled_results/checkpoint_sweep.rs"]
+mod checkpoint_sweep;
 use crate::common;
 #[path = "profiled_results/notification_sources.rs"]
 mod notification_sources;
@@ -68,7 +70,7 @@ async fn prepare_with_policy(
     .await
 }
 /// `keep_checks: false` is the production offer shape: the producer seals no
-/// required checks (MS1 review B1).
+/// required checks (AQ review B1).
 async fn prepare_with_policy_checks(
     pin: bool,
     stop_now: bool,

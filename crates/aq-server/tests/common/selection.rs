@@ -518,6 +518,7 @@ pub async fn selection_fixture_with_secondary(secondary: bool) -> SelectionFixtu
                 allow_enrolled_nodes: false,
                 secret_file: Some(key.clone()),
                 delivery_mode: None,
+                local_endpoint: false,
             }
         })
         .collect();
@@ -537,6 +538,7 @@ pub async fn selection_fixture_with_secondary(secondary: bool) -> SelectionFixtu
         allow_enrolled_nodes: false,
         secret_file: Some(key.clone()),
         delivery_mode: None,
+        local_endpoint: false,
     });
     let config = IntelligenceConfig {
         accounting: Default::default(),

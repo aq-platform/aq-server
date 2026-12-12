@@ -147,7 +147,7 @@ pub async fn load(
         .validate()
         .map_err(|_| AppError::BadRequest("invalid terminal identity".into()))?;
     owner(state, tx, view.rows).await?;
-    let row=sqlx::query(&view.rows.sql("SELECT identity::text,authority_revision,ledger_revision,runtime_id,protection_version,key_id,nonce,ciphertext,observed_at_ms,last_output_at_ms,execution_spec_digest,launch_manifest_digest,input_mode,controller_generation,pending_bytes,controller_principal FROM terminal_sessions WHERE terminal_id=$1", "FOR UPDATE")).bind(terminal.terminal_id).fetch_optional(&mut **tx).await.map_err(|_|AppError::Internal)?.ok_or_else(||AppError::NotFound("terminal not found".into()))?;
+    let row=sqlx::query(&view.rows.sql("SELECT identity::text,authority_revision,ledger_revision,runtime_id,protection_version,key_id,nonce,ciphertext,observed_at_ms,last_output_at_ms,execution_spec_digest,launch_manifest_digest,input_mode,controller_generation,pending_bytes,controller_principal FROM terminal_sessions WHERE terminal_id=$1", "FOR UPDATE")).bind(terminal.terminal_id).fetch_optional(&mut **tx).await.map_err(crate::error::db)?.ok_or_else(||AppError::NotFound("terminal not found".into()))?;
     require_sealed_identity(&row, terminal, view)?;
     let ledger = open_ledger(state, &row, terminal)?;
     require_metadata(&row, terminal, view, &ledger)?;
@@ -332,6 +332,8 @@ pub async fn install(state: &AppState) -> Result<()> {
     sqlx::query("INSERT INTO meta(key,value) VALUES('terminal_relay_owner',$1) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(config.runtime_id.to_string()).execute(&mut *tx).await.map_err(|_|AppError::Internal)?;
     tx.commit().await.map_err(|_| AppError::Internal)
 }
+/// The refusal of a runtime that no longer owns the terminal relay.
+pub(crate) const OWNER_CHANGED: &str = "terminal runtime owner changed or not installed";
 pub async fn require_owner(state: &AppState, tx: &mut Transaction<'_, Postgres>) -> Result<()> {
     owner(state, tx, Rows::Lock).await
 }
@@ -345,9 +347,7 @@ async fn owner(state: &AppState, tx: &mut Transaction<'_, Postgres>, rows: Rows)
         .await
         .map_err(|_| AppError::Internal)?;
     if current.as_deref() != Some(configured(state)?.runtime_id.to_string().as_str()) {
-        return Err(AppError::IdentityUnavailable(
-            "terminal runtime owner changed or not installed".into(),
-        ));
+        return Err(AppError::IdentityUnavailable(OWNER_CHANGED.into()));
     }
     Ok(())
 }
@@ -355,12 +355,8 @@ async fn owner(state: &AppState, tx: &mut Transaction<'_, Postgres>, rows: Rows)
 /// Canonical terminal lock prefix: installed owner -> common node/attempt ->
 /// current users/ACL -> terminal ledger -> deterministic child rows.
 pub async fn begin(state: &AppState) -> Result<Transaction<'static, Postgres>> {
-    let mut tx = state
-        .store
-        .pool
-        .begin()
-        .await
-        .map_err(|_| AppError::Internal)?;
+    // An exhausted pool is a retryable 503 (`Busy`), not an internal failure.
+    let mut tx = state.store.pool.begin().await.map_err(crate::error::db)?;
     require_owner(state, &mut tx).await?;
     Ok(tx)
 }

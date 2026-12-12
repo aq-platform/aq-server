@@ -193,6 +193,33 @@ async fn call(
         serde_json::from_slice(&bytes).unwrap_or(Value::Null),
     )
 }
+
+async fn receiver_poll(
+    app: &Router,
+    credential: &str,
+    id: &str,
+    features: &str,
+    body: Value,
+) -> (StatusCode, Value) {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/worker/diagnostics")
+                .header("authorization", format!("Bearer {credential}"))
+                .header("content-type", "application/json")
+                .header("x-aq-receiver-id", id)
+                .header("x-aq-receiver-version", "2")
+                .header("x-aq-receiver-features", features)
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
 #[tokio::test]
 async fn persistent_owner_session_has_scoped_idempotent_lifecycle_slots_and_terminal_input() {
     let mut f = common::profiled::fixture().await;
@@ -1459,6 +1486,7 @@ fn configure_subscription_login(f: &mut common::profiled::Fixture, path: &std::p
             allow_enrolled_nodes: false,
             secret_file: Some(path.to_path_buf()),
             delivery_mode: Some(MaterialDeliveryMode::ServerMaterialV1),
+            local_endpoint: false,
         }],
         qualified_harnesses: vec![],
     };
@@ -1746,19 +1774,178 @@ async fn remote_worker_checks_are_scoped_idempotent_and_return_results() {
         call(&admin, &path, Some(unsupported), None, true).await.0,
         StatusCode::OK
     );
-    let update = Uuid::new_v4();
-    assert_eq!(call(&admin,&path,Some(json!({"operation_id":update,"kind":"receiver_update_v1","installer_sha256":"b".repeat(64)})),None,true).await.0,StatusCode::OK);
-    let next = call(
-        &worker,
-        "/v1/worker/diagnostics",
-        Some(json!({})),
-        Some(&f.credential),
-        false,
+    let pool = f.db.pool().await;
+    let drain = Uuid::new_v4();
+    sqlx::query("UPDATE nodes SET machine_key='diagnostic-desktop',slot=1 WHERE id=$1")
+        .bind(node)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    aq_machine_control::set_desired(
+        &mut tx,
+        "diagnostic-desktop",
+        aq_machine_control::DesiredState::Draining,
+        aq_machine_control::OwnerChange {
+            expected_generation: 1,
+            actor: f.actor,
+            operation_id: drain,
+            now: chrono::Utc::now(),
+        },
     )
     .await
-    .1;
-    assert_eq!(next["installer_sha256"], "b".repeat(64));
-    let pool = f.db.pool().await;
+    .unwrap();
+    tx.commit().await.unwrap();
+    let hosted = |features, body| receiver_poll(&worker, &f.credential, "hosted", features, body);
+    let startup = Uuid::new_v4();
+    assert_eq!(
+        call(
+            &admin,
+            &path,
+            Some(json!({"operation_id":startup})),
+            None,
+            true
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let startup_features = "sandbox_startup_v1,held_slot_diagnosis_v1";
+    let (status, job) = hosted(startup_features, json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(job["operation_id"], json!(startup));
+    assert_eq!(job["kind"], "sandbox_startup_v1");
+    assert_eq!(
+        hosted(
+            startup_features,
+            json!({"operation_id":startup,"report":{"ok":true}})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let local = |body| {
+        receiver_poll(
+            &worker,
+            &f.credential,
+            "local_diagnosis",
+            "held_slot_diagnosis_v1,receiver_update_v1,service_restart_v1",
+            body,
+        )
+    };
+    let empty = (StatusCode::OK, json!({"operation_id":null}));
+    for (kind, sha, outcome) in [
+        ("receiver_update_v1", Some("b".repeat(64)), "unsupported"),
+        (
+            "receiver_update_v1",
+            Some("c".repeat(64)),
+            "identity_mismatch",
+        ),
+        ("service_restart_v1", None, "unsupported"),
+    ] {
+        let id = Uuid::new_v4();
+        let request = json!({"operation_id":id,"kind":kind,"installer_sha256":sha});
+        assert_eq!(
+            call(&admin, &path, Some(request.clone()), None, true)
+                .await
+                .0,
+            StatusCode::OK
+        );
+        for (header, value) in [
+            ("x-aq-receiver-id", "local_diagnosis"),
+            ("x-aq-receiver-version", "1"),
+        ] {
+            let response = worker
+                .clone()
+                .oneshot(
+                    Request::post("/v1/worker/diagnostics")
+                        .header("authorization", format!("Bearer {}", f.credential))
+                        .header("content-type", "application/json")
+                        .header("x-aq-receiver-id", "hosted")
+                        .header("x-aq-receiver-version", "2")
+                        .header("x-aq-receiver-features", kind)
+                        .header(header, value)
+                        .body(Body::from("{}"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{header}");
+        }
+        assert_eq!(local(json!({})).await, empty);
+        assert_eq!(hosted("sandbox_startup_v1", json!({})).await, empty);
+        assert_eq!(
+            call(
+                &worker,
+                "/v1/worker/diagnostics",
+                Some(json!({})),
+                Some(&f.credential),
+                false
+            )
+            .await,
+            empty
+        );
+        let receipt = json!({"operation_id":id,"report":{"ok":false,"error":outcome}});
+        assert_eq!(hosted(kind, receipt.clone()).await.0, StatusCode::NOT_FOUND);
+        let feed = call(&admin, "/api/worker-diagnostics", None, None, false)
+            .await
+            .1;
+        assert_eq!(feed["jobs"][0]["status"], "queued");
+        let mut job = request;
+        job["slot"] = Value::Null;
+        assert_eq!(hosted(kind, json!({})).await, (StatusCode::OK, job));
+        assert_eq!(local(json!({})).await, empty);
+        assert_eq!(local(receipt.clone()).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(
+            call(
+                &worker,
+                "/v1/worker/diagnostics",
+                Some(receipt.clone()),
+                Some(&f.credential),
+                false,
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(hosted(kind, receipt.clone()).await, empty);
+        assert_eq!(
+            hosted("receipt_recovery_v1,receipt_recovery_cached_v1", receipt).await,
+            empty
+        );
+        assert_eq!(
+            hosted(kind, json!({"operation_id":id,"report":{"ok":true}}))
+                .await
+                .0,
+            StatusCode::CONFLICT
+        );
+
+        let feed = call(&admin, "/api/worker-diagnostics", None, None, false)
+            .await
+            .1;
+        assert_eq!(feed["jobs"][0]["receiver_id"], "hosted");
+        assert_eq!(feed["jobs"][0]["status"], "completed");
+        assert_eq!(feed["jobs"][0]["result"]["error"], outcome);
+        let receivers = feed["receivers"].as_array().unwrap();
+        assert_eq!(receivers.len(), 3);
+        for (id, features) in [
+            ("hosted", json!([kind])),
+            ("local_diagnosis", json!(["held_slot_diagnosis_v1"])),
+            ("legacy", json!([])),
+        ] {
+            assert!(receivers.iter().any(|r| r["node_id"] == json!(node)
+                && r["receiver_id"] == id
+                && r["features"] == features
+                && r["seen_at_ms"].is_i64()));
+        }
+    }
+    let control: (String, i64, Uuid) = sqlx::query_as(
+        "SELECT desired,generation,operation_id FROM machine_controls WHERE machine_key='diagnostic-desktop'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(control, ("draining".into(), 2, drain));
     sqlx::query("UPDATE nodes SET revoked_at=now() WHERE id=$1")
         .bind(node)
         .execute(&pool)

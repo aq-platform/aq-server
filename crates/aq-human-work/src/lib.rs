@@ -10,6 +10,7 @@ pub mod history;
 pub mod knowledge_actions;
 pub mod overview;
 pub mod projection;
+pub mod service_provisioning;
 pub mod subtree_activation;
 pub mod task_git_author;
 pub mod task_graph;
@@ -137,8 +138,8 @@ mod changes;
 pub use changes::{changes, predecessor};
 mod task_edit;
 pub use task_edit::{
-    DependencyAdd, DependencyRemove, TaskEdit, TaskReprioritize, TaskRoleSet, TaskRouteClear,
-    TaskRouteSet,
+    DependencyAdd, DependencyRemove, TaskEdit, TaskParentSet, TaskReprioritize, TaskRoleSet,
+    TaskRouteClear, TaskRouteSet, ancestors,
 };
 
 pub const STORY_POINTS_KEY: &str = "aq:story_points";

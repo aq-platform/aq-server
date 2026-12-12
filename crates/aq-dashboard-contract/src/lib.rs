@@ -8,6 +8,7 @@ pub mod result_metadata;
 pub mod review_view;
 pub mod slot_availability;
 pub mod supervisor_activity;
+pub mod supervisor_inbox;
 pub mod swarm_contract;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -440,8 +441,10 @@ pub struct AttentionItem {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AttentionQuestion {
-    /// The task the question is about.
-    pub task_id: Uuid,
+    /// The task the question is about. Absent for a question about no task,
+    /// such as one a supervisor asks about a worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<Uuid>,
     /// The question, as asked.
     pub text: String,
     /// The answer choices, in order: a choice question's options, else the
@@ -1101,6 +1104,8 @@ pub enum Response {
     QuestionInbox(QuestionInboxPage),
     QuestionDetail(Box<QuestionInboxDetail>),
     SupervisorActivity(Box<supervisor_activity::SupervisorActivity>),
+    SupervisorInbox(Box<supervisor_inbox::SupervisorInboxPage>),
+    SupervisorInboxBody(Box<supervisor_inbox::SupervisorInboxBody>),
 }
 pub fn schema() -> serde_json::Value {
     serde_json::to_value(schemars::schema_for!(Response)).expect("static schema")

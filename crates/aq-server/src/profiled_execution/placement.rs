@@ -155,18 +155,6 @@ fn convert<T: serde::de::DeserializeOwned>(value: impl Serialize) -> Result<T, A
 }
 use crate::error::db;
 
-fn policy(state: &AppState, project_id: Uuid) -> Option<PlacementPolicy> {
-    state
-        .config
-        .profiled_execution
-        .as_ref()?
-        .projects
-        .iter()
-        .find(|p| p.project_id == project_id)?
-        .placement
-        .clone()
-}
-
 async fn active(
     conn: &mut PgConnection,
     nodes: &[Uuid],
@@ -275,19 +263,37 @@ pub async fn facts(
 ) -> Result<Option<aq_selection::Placement>, AppError> {
     let template = template(state, &state.store.pool, environment).await?;
     let book = crate::observations::catalog::rate_book(state);
-    facts_in(
+    let placement = super::config::effective::project(state, &state.store.pool, project_id)
+        .await
+        .map_err(db)?
+        .and_then(|policy| policy.placement);
+    let facts = facts_in(
         &state.store.pool,
         &Ledger {
             pool: &state.store.observation_pool,
             book: &book,
         },
-        policy(state, project_id).as_ref(),
+        placement.as_ref(),
         node_id,
         template.as_deref(),
         environment,
         now_ms,
     )
-    .await
+    .await?;
+    Ok(bundle_facts(state, node_id, facts))
+}
+
+fn bundle_facts(
+    _state: &AppState,
+    _node: Uuid,
+    facts: Option<aq_selection::Placement>,
+) -> Option<aq_selection::Placement> {
+    #[cfg(feature = "provider_records")]
+    let facts = facts.map(|mut facts| {
+        facts.node_harnesses = _state.config.provider_records.node_harnesses(_node);
+        facts
+    });
+    facts
 }
 /// The template digest `environment` resolves to through the catalog, read on
 /// `db` (else the operator's allowlist); `None` when it names none or several.
@@ -486,6 +492,7 @@ pub async fn derive(
         .collect();
     let backend = &own.backend;
     Ok(Some(aq_selection::Placement {
+        node_harnesses: None,
         capabilities: backend
             .capabilities
             .iter()
@@ -555,10 +562,18 @@ pub(crate) async fn fence_locked(
         book: &book,
     };
     let template = template(state, &mut *tx, &project.environment).await?;
+    let placement = super::config::effective::project(
+        state,
+        &mut *tx,
+        decision.inputs.project.lineage.project_id,
+    )
+    .await
+    .map_err(db)?
+    .and_then(|policy| policy.placement);
     let current = derive(
         tx,
         &ledger,
-        policy(state, decision.inputs.project.lineage.project_id).as_ref(),
+        placement.as_ref(),
         project.node_id,
         template.as_deref(),
         &project.environment,
@@ -569,6 +584,7 @@ pub(crate) async fn fence_locked(
         },
     )
     .await?;
+    let current = bundle_facts(state, project.node_id, current);
     let choice = &decision
         .outcome
         .resolved
@@ -583,6 +599,11 @@ pub fn recheck(
     current: Option<&aq_selection::Placement>,
     choice: &aq_selection::ConcreteChoice,
 ) -> Result<(), AppError> {
+    if selected.is_some_and(|p| p.node_harnesses.is_some())
+        && current.is_none_or(|p| p.node_harnesses.is_none())
+    {
+        return Err(AppError::Conflict("node_harness_advertisement_lost".into()));
+    }
     match (selected, current) {
         (None, None) => Ok(()),
         // Selection did not see this node's sandbox registration, or saw one

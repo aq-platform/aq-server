@@ -79,6 +79,18 @@ fn presence_property(name: &str, field: &mut Object) {
             field.insert("minItems".into(), 1.into());
             field.insert("maxItems".into(), 16.into());
         }
+        "template_harness_qualifications" => {
+            field.insert("maxProperties".into(), 16.into());
+            field.insert(
+                "propertyNames".into(),
+                serde_json::json!({"minLength":1,"maxLength":128,"x-utf8-byte-limit":128}),
+            );
+        }
+        "ollama_models" => {
+            field.insert("maxItems".into(), 128.into());
+            field.insert("uniqueItems".into(), true.into());
+            field.insert("items".into(), serde_json::json!({"type":"string","minLength":1,"maxLength":256,"x-utf8-byte-limit":256}));
+        }
         "provisionable_only" => {
             field.insert("maxItems".into(), 32.into());
         }

@@ -151,6 +151,18 @@ impl<'a> Catalog<'a> {
             None => env::provided(environment, self.definitions()),
         }
     }
+    /// Whether the exact definition `listed` (id, version and digest, as a
+    /// node's inventory names it) is one this catalog holds and provides every
+    /// one of `services`. A node listing another version or digest of the same
+    /// environment does not serve them.
+    pub fn serves(&self, listed: &ArtifactRef, services: &[String]) -> bool {
+        if self.definition(listed).is_none() {
+            return false;
+        }
+        let exact = format!("{}@{}", listed.id.as_str(), listed.version.as_str());
+        let provided = self.provides(&exact);
+        services.iter().all(|service| provided.contains(service))
+    }
     /// The platform text the admitted version of `environment` carries; none
     /// for a boot environment, whose text the server ships.
     pub fn platform_text(&self, environment: &str) -> Option<&str> {
@@ -177,6 +189,68 @@ fn matches(admitted: &Admitted, environment: &str) -> bool {
         Some((name, version)) => admitted.environment == name && admitted.version == version,
         None => admitted.environment == environment,
     }
+}
+
+/// Capabilities provided by environments that an unexpired worker inventory
+/// lists and this project permits. Match exact versions before reading provides.
+pub async fn live_services(
+    pool: &PgPool,
+    catalog: &Catalog<'_>,
+    binding: &ProjectBinding,
+    now_ms: i64,
+) -> sqlx::Result<std::collections::BTreeSet<String>> {
+    let environments: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT (h#>>'{environment,id}')||'@'||(h#>>'{environment,version}')
+         FROM intelligence_node_snapshots s,
+              jsonb_array_elements(s.snapshot->'harnesses') h
+         WHERE (s.snapshot->>'expires_at_ms')::bigint > $1",
+    )
+    .bind(now_ms)
+    .fetch_all(pool)
+    .await?;
+    Ok(environments
+        .iter()
+        .filter(|environment| {
+            binding.allowed_environments.iter().any(|allowed| {
+                allowed == *environment
+                    || environment
+                        .split_once('@')
+                        .is_some_and(|(id, _)| id == allowed)
+            })
+        })
+        .flat_map(|environment| catalog.provides(environment))
+        .collect())
+}
+
+/// Whether some node with an unexpired inventory lists a definition of
+/// `environment` (`name` or `name@version`) whose exact digest the catalog
+/// holds and which provides every one of `services`.
+pub async fn served(
+    pool: &PgPool,
+    catalog: &Catalog<'_>,
+    environment: &str,
+    services: &[String],
+    now_ms: i64,
+) -> bool {
+    let listed: Vec<Value> = match sqlx::query_scalar(
+        "SELECT DISTINCT h->'environment'
+         FROM intelligence_node_snapshots s, jsonb_array_elements(s.snapshot->'harnesses') h
+         WHERE (s.snapshot->>'expires_at_ms')::bigint > $2
+           AND $1 IN (h#>>'{environment,id}',
+                      (h#>>'{environment,id}')||'@'||(h#>>'{environment,version}'))",
+    )
+    .bind(environment)
+    .bind(now_ms)
+    .fetch_all(pool)
+    .await
+    {
+        Ok(listed) => listed,
+        Err(_) => return false,
+    };
+    listed.into_iter().any(|reference| {
+        serde_json::from_value::<ArtifactRef>(reference)
+            .is_ok_and(|reference| catalog.serves(&reference, services))
+    })
 }
 
 /// Spec 0017 §5.4: the default rule of [`env::place`], fed the profile's pin,
@@ -206,13 +280,42 @@ pub async fn place(
         },
         None => None,
     };
-    let provides = |e: &str| catalog.provides(e);
+    // An offline provider must not win over a live alternative just because
+    // both definitions provide the requested service. Live means a node lists
+    // the exact definition (digest included) that provides the services.
+    let mut live = std::collections::BTreeSet::new();
+    if !services.is_empty() {
+        for environment in &binding.allowed_environments {
+            if served(pool, catalog, environment, services, now_ms).await {
+                live.insert(environment.as_str());
+            }
+        }
+    }
+    let provides = |e: &str| {
+        let mut labels = catalog.provides(e);
+        if !services.is_empty() && !live.contains(e) {
+            labels.retain(|label| !services.contains(label));
+        }
+        labels
+    };
     let needs = env::needs(metadata);
-    let fixed = env::FixedEnvironments {
+    let fixed = || env::FixedEnvironments {
         pinned,
         kept: kept.as_deref().or(routed),
     };
-    env::place_with_services(binding, fixed, &needs, services, provides).map_err(
+    let placed = env::place_with_services(binding, fixed(), &needs, services, provides);
+    // With no live provider, the task is still placed in the environment that
+    // provides its services, so it waits for a node that runs it
+    // (`no_node_has_environment`) instead of running without them.
+    let placed = match placed {
+        Err(missing) if missing.missing.iter().any(|label| services.contains(label)) => {
+            let provides = |e: &str| catalog.provides(e);
+            env::place_with_services(binding, fixed(), &needs, services, provides)
+                .map_err(|_| missing)
+        }
+        placed => placed,
+    };
+    placed.map_err(
         |env::Missing {
              environment,
              missing,
@@ -274,6 +377,27 @@ mod tests {
         assert_eq!(catalog.platform_text("p.web"), Some("p.web 2"));
         assert_eq!(catalog.platform_text("dev"), None);
         assert_eq!(env::provided("p.web", catalog.definitions()), ["rust"]);
+    }
+
+    #[test]
+    fn only_the_exact_listed_definition_serves_its_services() {
+        let boot = BootEnvironments::new([], None);
+        let mut newest = version("p.web", "2", 'e');
+        newest.body = newest.body.replace(r#"["rust"]"#, r#"["postgres","rust"]"#);
+        newest.body_digest = Digest::of(newest.body.as_bytes());
+        let older = version("p.web", "1", 'd');
+        let (new_ref, old_ref) = (
+            harnesses::reference(&newest).unwrap(),
+            harnesses::reference(&older).unwrap(),
+        );
+        let catalog = Catalog::new(&boot, vec![newest, older]);
+        let postgres = ["postgres".to_string()];
+        assert!(catalog.serves(&new_ref, &postgres));
+        assert!(!catalog.serves(&old_ref, &postgres), "an older version");
+        assert!(catalog.serves(&old_ref, &[]));
+        let mut forged = new_ref.clone();
+        forged.digest = old_ref.digest.clone();
+        assert!(!catalog.serves(&forged, &postgres), "another digest");
     }
 
     #[test]

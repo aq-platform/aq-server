@@ -29,12 +29,20 @@ SELECT (l.execution_spec#>>'{lifecycle,project_id}')::uuid AS project_id,a.task_
  GREATEST(
   (SELECT max(e.recorded_at_ms) FROM observation_events e WHERE e.attempt_id=a.attempt_id AND {progress}),
   (SELECT max(c.recorded_at_ms) FROM command_audit c WHERE c.attempt_id=a.attempt_id),
+  NULLIF(t.last_output_at_ms,0),
   performance_started_at(s.receipt_bytes)) AS active_at_ms,
  se.rung,EXISTS(SELECT 1 FROM observation_sources os WHERE os.attempt_id=a.attempt_id) AS observation_enrolled,
+ COALESCE(n.revoked_at IS NULL AND x.state#>>'{identity,boot_id}'=l.launch_binding#>>'{session,boot_id}'
+   AND (extract(epoch FROM n.last_seen_at)*1000)::bigint BETWEEN
+       GREATEST($2,performance_started_at(s.receipt_bytes)) AND $3,FALSE) AS worker_heartbeating,
  rf.reason AS refusal_reason,rf.sequence AS refusal_sequence,rf.refused_at_ms
 FROM execution_attempts a
 JOIN profiled_launches l ON l.attempt_id=a.attempt_id
 JOIN profiled_started_receipts s ON s.attempt_id=a.attempt_id
+JOIN nodes n ON n.id=a.node_id
+LEFT JOIN execution_nodes x ON x.node_id=n.id
+LEFT JOIN terminal_sessions t ON t.attempt_id=a.attempt_id AND t.session_id=a.session_id
+ AND t.node_id=n.id AND t.boot_id::text=l.launch_binding#>>'{session,boot_id}'
 LEFT JOIN stall_episodes se ON se.attempt_id=a.attempt_id
 LEFT JOIN LATERAL (
  SELECT x.reason,x.sequence,x.refused_at_ms
@@ -203,13 +211,20 @@ pub async fn gather(
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .execute(&mut *tx)
         .await?;
-    sqlx::query("SELECT set_config('statement_timeout','10s',true)")
-        .execute(&mut *tx)
-        .await?;
+    // A dedicated reporting pool can impose a tighter session budget.
+    sqlx::query(
+        "SELECT set_config('statement_timeout',
+            LEAST(COALESCE(NULLIF(setting::int, 0), 10000), 10000)::text, true)
+         FROM pg_settings WHERE name = 'statement_timeout'",
+    )
+    .execute(&mut *tx)
+    .await?;
     let db = &mut *tx;
     let active = ACTIVE.replace("{progress}", aq_stall_ladder::evidence::PROGRESS_SQL);
     let active = sqlx::query(&active)
         .bind(ROWS)
+        .bind(now.saturating_sub(bound(worker_scope.offline_after_secs.saturating_mul(1000))))
+        .bind(now)
         .try_map(|row: PgRow| {
             Ok(ActiveAttempt {
                 project: row.try_get("project_id")?,
@@ -218,6 +233,7 @@ pub async fn gather(
                 active_at_ms: row.try_get::<Option<i64>, _>("active_at_ms")?.unwrap_or(0),
                 stall_rung: row.try_get("rung")?,
                 observation_enrolled: row.try_get("observation_enrolled")?,
+                worker_heartbeating: row.try_get("worker_heartbeating")?,
                 observation_refusal: match row.try_get::<Option<String>, _>("refusal_reason")? {
                     Some(reason) => Some(ObservationRefusal {
                         reason,

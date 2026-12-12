@@ -140,6 +140,26 @@ impl DeliveryOps for ServerDelivery {
         if self.external_merge(tx, origin).await?.is_some() {
             return Ok(delivery_runs::MergeReadiness::AlreadyDelivered);
         }
+        let binding = crate::project_bindings::current(&self.state, origin.project_id)
+            .await
+            .map_err(|_| Error::Unknown)?
+            .binding;
+        let runtime = self.state.agent_access.as_ref().ok_or(Error::Unknown)?;
+        let revision = aq_admission::TaskRevision {
+            workspace_id: binding.graph_workspace_id,
+            task_id: origin.task_id,
+            version: u64::try_from(origin.version).map_err(|_| Error::Unknown)?,
+            content_revision: 1,
+        };
+        let readiness = runtime
+            .scheduling_readiness(&revision)
+            .await
+            .map_err(|_| Error::Unknown)?;
+        if readiness.unsatisfied_count() > 0 {
+            return Ok(delivery_runs::MergeReadiness::Held(
+                "task_dependencies_unmet",
+            ));
+        }
         if !workspaces::has_scope(
             &self.state,
             tx,
@@ -198,6 +218,35 @@ impl Service {
         delivery_runs::record_origins(&mut tx, &self.namespace, id, event, runs).await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    pub(super) async fn publish_branch(
+        &self,
+        owner: &RuntimeOwner,
+        command: HostIntent<'_>,
+    ) -> Result<HostResult> {
+        let result = self.delivery_command(owner, command).await;
+        if let Err(error) = &result
+            && error.class() == aq_playbook_domain::FailureClass::Permanent
+            && *error != Error::PublicationHeld
+        {
+            let mut tx = self.tx().await?;
+            self.runtime(&self.namespace_locked(&mut tx).await?, owner)?;
+            let grant = GrantRevision::new(command.grant, command.revision);
+            let scope = self.grant_locked(&mut tx, grant, false).await?;
+            if command.intent.authority
+                != self.grant_authority(command.grant, command.revision, &scope)?
+                || !scope.capabilities.contains("branch.publish")
+            {
+                return Err(Error::Forbidden);
+            }
+            let cause = aq_playbook_domain::host_rejection::classify(Some(&error.to_string()));
+            self.delivery_runs()?
+                .hold_refused_publication(&mut tx, command.intent, &cause, self.now()?)
+                .await?;
+            tx.commit().await?;
+        }
+        result
     }
 
     /// Dispatches one of the asynchronous delivery commands.

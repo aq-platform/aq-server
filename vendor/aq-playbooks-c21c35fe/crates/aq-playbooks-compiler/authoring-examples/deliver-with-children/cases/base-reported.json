@@ -1,0 +1,22 @@
+{
+  "name": "base-reported",
+  "situation": "A project's base changes and rebuilding fails, so the supervisor was told",
+  "start": {
+    "kind": "entry",
+    "entry": "rebuild",
+    "input": {
+      "project": "project-1"
+    }
+  },
+  "returns": {},
+  "expect": {
+    "outcome": "reported",
+    "calls": []
+  },
+  "calls": {
+    "rebuild": {
+      "outcome": "reported",
+      "output": null
+    }
+  }
+}

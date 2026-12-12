@@ -16,6 +16,7 @@ pub mod connections;
 pub mod failed_checkpoint;
 pub mod fresh;
 mod handoffs;
+pub mod harness_bundles;
 pub mod hold_memo;
 pub mod holds;
 pub use handoffs::{

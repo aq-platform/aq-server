@@ -113,9 +113,22 @@ async fn control(
     ApiJson(req): ApiJson<ControlRequest>,
 ) -> Result<Json<ControlResponse>, AppError> {
     let auth = authenticate_context(&state, &headers).await?;
-    if ![1, aq_protocol::NODE_SLOTS_SCHEMA_VERSION].contains(&req.schema_version) {
+    let schemas = [
+        1,
+        aq_protocol::NODE_SLOTS_SCHEMA_VERSION,
+        aq_protocol::NODE_HARNESSES_SCHEMA_VERSION,
+    ];
+    if !schemas.contains(&req.schema_version) {
         return Err(AppError::BadRequest("schema_version".into()));
     }
+    // Spec 0022: validate before publishing the ephemeral node bundle report.
+    if !req.harnesses.is_empty() && req.schema_version < aq_protocol::NODE_HARNESSES_SCHEMA_VERSION
+    {
+        return Err(AppError::BadRequest(
+            "harnesses requires schema_version 3".into(),
+        ));
+    }
+    mc::harness_bundles::validate_report(&req.harnesses).map_err(mapped)?;
     let node = auth.node();
     let now = (state.clock)();
     let mut conn = state
@@ -134,25 +147,63 @@ async fn control(
     let handoff = mc::pending_handoffs(&mut conn, &key)
         .await
         .map_err(mapped)?;
-    let (slots, limits) = if req.schema_version == 2 {
+    let (slots, limits, harnesses) = if req.schema_version >= 2 {
         let limits = aq_role_settings::node_limits(&mut conn)
             .await
             .map_err(crate::error::db)?
             .0;
+        #[cfg(feature = "provider_records")]
+        let harnesses = if req.schema_version == aq_protocol::NODE_HARNESSES_SCHEMA_VERSION {
+            // Read stored scope on every reply, including changes made by another
+            // server process. Never use this desired set as placement evidence.
+            let records = aq_provider_records::store::load(&mut conn)
+                .await
+                .map_err(crate::error::db)?;
+            Some(aq_protocol::DesiredHarnessSet {
+                harnesses: crate::provider_records::desired_harnesses(&records, node.id),
+                fetch_timeout_ms: limits.harness_fetch_timeout_ms,
+                max_bundle_bytes: limits.harness_max_bundle_bytes,
+            })
+        } else {
+            None
+        };
+        #[cfg(not(feature = "provider_records"))]
+        let harnesses = None;
         let limits = aq_protocol::NodeLimits {
             sandbox_headroom_bytes: limits.sandbox_headroom_bytes,
             build_cache_keys_kept: u32::try_from(limits.build_cache_keys_kept).unwrap_or(u32::MAX),
         };
         let count = mc::slots::count(&mut conn, node.id).await.map_err(mapped)?;
-        (Some(count), Some(limits))
+        (Some(count), Some(limits), harnesses)
     } else {
-        (None, None)
+        (None, None, None)
     };
+    // The service's primary link reports the host's bundles for every sibling
+    // slot node. Placement and the fence run under each slot's node identity.
+    #[cfg(feature = "provider_records")]
+    let bundle_nodes: Vec<uuid::Uuid> =
+        sqlx::query_scalar("SELECT id FROM nodes WHERE machine_key=$1 AND revoked_at IS NULL")
+            .bind(&key)
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(crate::error::db)?;
     drop(conn);
     state
         .store
         .record_heartbeat(node.id, &node.worker_version, node.protocol_version, now)
         .await?;
+    #[cfg(feature = "provider_records")]
+    for bundle_node in bundle_nodes {
+        if req.schema_version == aq_protocol::NODE_HARNESSES_SCHEMA_VERSION {
+            state.config.provider_records.report_bundles(
+                bundle_node,
+                key.clone(),
+                req.harnesses.clone(),
+            );
+        } else {
+            state.config.provider_records.forget_bundles(bundle_node);
+        }
+    }
     Ok(Json(ControlResponse {
         schema_version: req.schema_version,
         machine_key: key,
@@ -162,6 +213,7 @@ async fn control(
         qualification: None,
         slots,
         limits,
+        harnesses,
     }))
 }
 

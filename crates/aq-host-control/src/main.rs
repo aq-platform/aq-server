@@ -66,7 +66,7 @@ async fn handle_waiting(spool: &Spool, host: &CommandHost) {
         }
         tracing::info!(operation = %request.operation_id, kind = request.kind.as_str(), reason = %request.reason, "carrying out");
         let receipt = execute(host, &request, &now_ms).await;
-        tracing::info!(operation = %request.operation_id, outcome = receipt.outcome.as_str(), error = ?receipt.error, "finished");
+        tracing::info!(operation = %request.operation_id, outcome = receipt.outcome.as_str(), error = ?receipt.error, detail = %receipt.detail, "finished");
         if let Err(error) = spool.write_receipt(&receipt) {
             tracing::error!(%error, "cannot write the receipt");
         }

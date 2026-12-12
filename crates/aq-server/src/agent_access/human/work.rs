@@ -71,7 +71,7 @@ struct TaskWork<'a> {
     id: Uuid,
 }
 impl TaskWork<'_> {
-    async fn recorded_hold(&self, open: bool) -> Result<Option<Value>> {
+    async fn recorded_hold(&self, open: bool, execution: &Value) -> Result<Option<Value>> {
         // R6: the task's recorded hold; observing the task closed or retired clears it.
         if !open {
             aq_machine_control::holds::clear_closed(self.pool, self.id, (self.state.clock)()).await;
@@ -84,7 +84,16 @@ impl TaskWork<'_> {
         {
             self.refresh_budget_reason(hold).await?;
         }
-        Ok(aq_human_work::recorded_hold(self.pool, self.project, self.id, held.as_ref()).await)
+        Ok(
+            aq_human_work::recorded_hold(
+                self.pool,
+                self.project,
+                self.id,
+                held.as_ref(),
+                execution,
+            )
+            .await,
+        )
     }
     async fn refresh_budget_reason(
         &self,
@@ -254,7 +263,7 @@ pub(super) async fn work(
         record: &a.record,
     };
     let open = root["task_state"] == "active" && root["retired"] != true;
-    let held = task.recorded_hold(open).await?;
+    let held = task.recorded_hold(open, &execution).await?;
     let owner_question = if open {
         aq_human_work::owner_question_wait(&r.pool, (p, w), id)
             .await
@@ -277,6 +286,12 @@ pub(super) async fn work(
         _ => None,
     };
     let now_ms = (s.clock)().timestamp_millis();
+    let supervised_recovery_available = super::task_execution::recovery_notice::available(&s);
+    let supervised = if open && supervised_recovery_available {
+        super::task_execution::recovery_notice::readiness(&r.pool, p, id, now_ms).await?
+    } else {
+        None
+    };
     let launch_overdue = match (&hold, open) {
         (Some(h), true) => aq_human_work::launch_overdue_wait(&r.pool, h, now_ms).await,
         _ => None,
@@ -293,6 +308,17 @@ pub(super) async fn work(
         }
         _ => None,
     };
+    // Supervised recovery replaces the expired retry's owner escalation in
+    // readiness, but the owner observation still reads the retry it ended.
+    let owner_retry = aq_human_work::owner_retry_wait(&r.pool, p, id).await;
+    let owner_retry_operation = owner_retry
+        .as_ref()
+        .and_then(|reason| reason["operation_id"].as_str()?.parse::<Uuid>().ok());
+    let retry_custody = if open && hold.is_none() {
+        crate::profiled_execution::policy_retry::work_reason(&r.pool, &a.record, id, &raw).await?
+    } else {
+        None
+    };
     let held = held
         .into_iter()
         .chain(owner_question)
@@ -303,8 +329,11 @@ pub(super) async fn work(
         .chain(role_hold)
         .chain(offer_hold)
         .chain(graph_wait)
+        .chain(retry_custody)
         .chain(aq_human_work::launch_retry_wait(&r.pool, id, (s.clock)().timestamp_millis()).await)
-        .chain(aq_human_work::owner_retry_wait(&r.pool, p, id).await);
+        .chain(owner_retry.filter(|reason| {
+            !supervised_recovery_available || reason["code"] != "owner_retry_evidence_wait_expired"
+        }));
     let (hierarchy, complete) = match (open, &summary) {
         // Graph's verdict covers the hierarchy rules too.
         (true, Some(summary)) if summary.ready => (Vec::new(), true),
@@ -328,6 +357,9 @@ pub(super) async fn work(
     if let Some(summary) = &summary {
         readiness["blocker_counts"] = summary.counts();
     }
+    if let Some(supervised) = supervised {
+        readiness["recovery"] = supervised;
+    }
     let route_policy = aq_routing::CompactRoute::from_metadata(&raw["node"]["metadata"])
         .ok()
         .flatten()
@@ -347,6 +379,10 @@ pub(super) async fn work(
     let parent = parent(&raw, w, id)?;
     let mut data = json!({"task_id":id,"task_state":root["task_state"],"version":root["version"],
         "readiness":readiness,"parent":parent,"execution":execution});
+    let capture_policy = crate::milestones::policy(&r.pool, p, id).await?;
+    data["milestone"] = json!(capture_policy.is_some());
+    data["capture_policy"] = json!(capture_policy);
+    data["workspace_services"] = crate::task_workspace_resume::service_status(&s, p, id).await?;
     crate::role_settings::show(&mut data, &raw["node"], &a.record.binding.default_role);
     aq_human_work::show_no_change_settlement(&mut data, &r.pool, id).await;
     // Delivery history: owner and global supervisor closes and dequeues of
@@ -361,7 +397,8 @@ pub(super) async fn work(
         data["readiness"]["offer_assembly"] = json!(assembly);
     }
     if open
-        && let Some(observation) = hold_observation::read(&task, a.actor.id, &data, stamp(&s)).await
+        && let Some(observation) =
+            hold_observation::read(&task, a.actor.id, &data, owner_retry_operation, stamp(&s)).await
     {
         data["hold_observation"] = observation;
     }

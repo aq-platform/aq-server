@@ -422,7 +422,7 @@ pub(super) async fn provider_usage(
         return Err(AppError::Forbidden("provider account usage requires owner".into()).into());
     }
     let now = stamp(state)?;
-    let inventory = crate::provider_accounts::project(state.config.intelligence.as_deref(), now);
+    let inventory = crate::provider_accounts::project(state.intelligence().as_deref(), now);
     let (mut data, mut partial) = runtime
         .quota
         .collect(inventory.accounts, &state.config.provider_quota, now)

@@ -9,13 +9,14 @@ use aq_playbooks_simulation::cases::{Case, CaseReport, MAX_CASES, MIN_CASES, run
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod family;
+
 /// Why a save was refused: `owner` is a sentence for the owner, without
 /// identifiers; `detail` is for the log and for whoever debugs the agent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refusal {
     pub owner: String,
     pub detail: String,
-    #[cfg(feature = "playbook_calls")]
     pub code: Option<&'static str>,
     /// Set when a case the previous artifact proved no longer passes: the
     /// run is not refused but ends as a question to the owner, whose `owner`
@@ -28,12 +29,10 @@ impl Refusal {
         Self {
             owner: owner.to_owned(),
             detail: detail.into(),
-            #[cfg(feature = "playbook_calls")]
             code: None,
             regressed: vec![],
         }
     }
-    #[cfg(feature = "playbook_calls")]
     pub(crate) fn coded(code: &'static str, message: String) -> Self {
         Self {
             owner: message.clone(),
@@ -76,13 +75,14 @@ pub struct Saved {
     pub case_files: Vec<Case>,
 }
 
-const DOES_NOT_CHECK: &str = "The playbook the agent saved does not pass the server's check of it.";
+pub(crate) const DOES_NOT_CHECK: &str =
+    "The playbook the agent saved does not pass the server's check of it.";
 
-fn seal(
+pub(crate) fn workspace(
     draft: &Value,
     inputs: &Inputs,
-    #[cfg(feature = "playbook_calls")] calls: &crate::calls::Context,
-) -> Result<Artifact, Refusal> {
+    calls: &crate::calls::Context,
+) -> Result<draft::Workspace, Refusal> {
     let record = &inputs.record;
     let catalog = request::catalog_for(record, &inputs.catalog).map_err(|e| {
         Refusal::new(
@@ -90,29 +90,28 @@ fn seal(
             e.to_string(),
         )
     })?;
-    #[cfg(feature = "playbook_calls")]
     let engine_record = {
         calls.verify_callees(record)?;
         request::record_for_compiler(record, &inputs.facts_version, calls.callables.clone())
     };
-    #[cfg(not(feature = "playbook_calls"))]
-    let engine_record = request::engine_record(record, &inputs.facts_version);
-    let ws = draft::Workspace {
+    Ok(draft::Workspace {
         markdown: inputs.markdown.clone(),
         record: engine_record,
-        catalog: catalog.clone(),
+        catalog,
         facts: inputs.facts.clone(),
         draft: draft.clone(),
-    };
-    let artifact =
-        draft::seal(&ws).map_err(|faults| Refusal::new(DOES_NOT_CHECK, first(&faults)))?;
+    })
+}
+
+pub(crate) fn verify(
+    artifact: &Artifact,
+    catalog: &Registry,
+    inputs: &Inputs,
+) -> Result<(), Refusal> {
     artifact
         .verify()
         .map_err(|e| Refusal::new(DOES_NOT_CHECK, e.to_string()))?;
-    verify_contract(&artifact, &catalog, inputs)?;
-    #[cfg(feature = "playbook_calls")]
-    calls.verify_interfaces(record, &artifact)?;
-    Ok(artifact)
+    verify_contract(artifact, catalog, inputs)
 }
 
 fn verify_contract(
@@ -134,13 +133,10 @@ fn verify_contract(
     let identity_matches =
         content.playbook.id == record.binding && content.source.header.id == record.binding;
     let scope_matches = content.playbook.scope == record.scope;
-    if !identity_matches
-        || !scope_matches
-        || (!cfg!(feature = "playbook_calls") && !content.dependencies.is_empty())
-    {
+    if !identity_matches || !scope_matches {
         return Err(Refusal::new(
             DOES_NOT_CHECK,
-            "identity, scope or dependencies differ from the record",
+            "identity or scope differ from the record",
         ));
     }
     verify_capabilities(artifact, inputs)
@@ -161,7 +157,7 @@ fn verify_capabilities(artifact: &Artifact, inputs: &Inputs) -> Result<(), Refus
     Ok(())
 }
 
-fn first(faults: &[Diagnostic]) -> String {
+pub(crate) fn first(faults: &[Diagnostic]) -> String {
     let texts: Vec<String> = (faults.iter().take(5))
         .map(|d| format!("{} at {}: {}", d.code, d.path, d.message))
         .collect();
@@ -217,7 +213,6 @@ fn regressed(failed: &[&CaseReport]) -> Refusal {
     Refusal {
         owner,
         detail,
-        #[cfg(feature = "playbook_calls")]
         code: None,
         regressed: failed.iter().map(|r| r.name.clone()).collect(),
     }
@@ -227,12 +222,29 @@ fn regressed(failed: &[&CaseReport]) -> Refusal {
 /// the new `artifact`, within the total transition budget of each batch.
 /// A batch is padded to the engine's least number of cases with cases of the
 /// run itself, which already passed.
+///
+/// A case that gives no `calls` results and does not pass on the parent alone
+/// is run again on the whole family when the parent has `children`: the
+/// children run for real, and the family must make the host calls the case
+/// lists and end as it says, which is what the case proved. This is what lets
+/// a playbook be split into a parent and children for the first time.
 fn run_dropped(
     artifact: &Artifact,
+    children: &[Artifact],
     dropped: &[Case],
     written: &[Case],
     config: &Config,
 ) -> Result<Vec<CaseReport>, Refusal> {
+    let not_run = |detail: String| {
+        Refusal::new(
+            "The example situations of the previous playbook could not be run again.",
+            detail,
+        )
+    };
+    let family = family::Family {
+        parent: artifact,
+        children,
+    };
     let mut reports = vec![];
     for batch in dropped.chunks(MAX_CASES) {
         let mut cases = batch.to_vec();
@@ -242,13 +254,19 @@ fn run_dropped(
                 .take(MIN_CASES.saturating_sub(batch.len()))
                 .cloned(),
         );
-        let ran = run_cases(artifact, &cases, config.case_transitions).map_err(|e| {
-            Refusal::new(
-                "The example situations of the previous playbook could not be run again.",
-                format!("{e:#}"),
-            )
-        })?;
-        reports.extend(ran.into_iter().take(batch.len()));
+        let ran = run_cases(artifact, &cases, config.case_transitions)
+            .map_err(|e| not_run(format!("{e:#}")))?;
+        let mut left = config.case_transitions;
+        for (case, report) in batch.iter().zip(ran) {
+            if report.passed || children.is_empty() || !case.calls.is_empty() {
+                reports.push(report);
+                continue;
+            }
+            let limit = left.min(aq_playbooks_simulation::cases::MAX_CASE_TRANSITIONS);
+            let (replayed, used) = family::replay(family, case, limit).map_err(not_run)?;
+            left = left.saturating_sub(used);
+            reports.push(replayed);
+        }
     }
     Ok(reports)
 }
@@ -269,7 +287,6 @@ pub fn check_saved(
         cases,
         inputs,
         config,
-        #[cfg(feature = "playbook_calls")]
         &crate::calls::Context::default(),
     )
 }
@@ -279,14 +296,26 @@ pub(crate) fn check_saved_inner(
     cases: &[Case],
     inputs: &Inputs,
     config: &Config,
-    #[cfg(feature = "playbook_calls")] calls: &crate::calls::Context,
+    calls: &crate::calls::Context,
 ) -> Result<Saved, Refusal> {
-    let artifact = seal(
-        draft,
-        inputs,
-        #[cfg(feature = "playbook_calls")]
-        calls,
-    )?;
+    let ws = workspace(draft, inputs, calls)?;
+    let artifact =
+        draft::seal(&ws).map_err(|faults| Refusal::new(DOES_NOT_CHECK, first(&faults)))?;
+    verify(&artifact, &ws.catalog, inputs)?;
+    calls.verify_interfaces(&inputs.record, &artifact)?;
+    check_cases(artifact, &[], cases, inputs, config)
+}
+
+/// Checks `cases` on `artifact`, and the previous artifact's cases the run
+/// did not write again; `children` are the sealed children `artifact` calls
+/// when it is saved as the parent of a family, none otherwise.
+pub(crate) fn check_cases(
+    artifact: Artifact,
+    children: &[Artifact],
+    cases: &[Case],
+    inputs: &Inputs,
+    config: &Config,
+) -> Result<Saved, Refusal> {
     let previous_cases: &[Case] = match &inputs.previous {
         Some(_) => &inputs.previous_cases,
         None => &[],
@@ -324,7 +353,7 @@ pub(crate) fn check_saved_inner(
             ),
         ));
     }
-    let carried = run_dropped(&artifact, &changes.dropped, cases, config)?;
+    let carried = run_dropped(&artifact, children, &changes.dropped, cases, config)?;
     let carried_failed: Vec<&CaseReport> = carried.iter().filter(|r| !r.passed).collect();
     let mut regressed_cases: Vec<&CaseReport> = regressions;
     regressed_cases.extend(carried_failed);
@@ -445,14 +474,14 @@ pub(crate) mod tests {
         found.unwrap().1
     }
 
-    fn cases() -> Vec<Case> {
+    pub(crate) fn cases() -> Vec<Case> {
         (docs::example_files().into_iter())
             .filter(|(path, _)| path.starts_with("notify-when-ready/cases/"))
             .map(|(_, text)| serde_json::from_str(text).unwrap())
             .collect()
     }
 
-    fn inputs() -> Inputs {
+    pub(crate) fn inputs() -> Inputs {
         let record: draft::SourceRecord = serde_json::from_str(example("record.json")).unwrap();
         let capabilities = record.capabilities.clone();
         Inputs {
@@ -467,7 +496,6 @@ pub(crate) mod tests {
                 events: record.events,
                 capabilities: capabilities.clone(),
                 facts: vec![],
-                #[cfg(feature = "playbook_calls")]
                 callees: vec![],
                 revision: 1,
             },
@@ -481,7 +509,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn draft() -> Value {
+    pub(crate) fn draft() -> Value {
         serde_json::from_str(example("draft.json")).unwrap()
     }
 

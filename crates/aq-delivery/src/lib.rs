@@ -43,8 +43,9 @@ pub mod source_transport;
 use aq_worker_protocol::{ObjectId, Validate};
 pub use policy::{
     BaseProtection, BranchDeletion, CheckProgress, Checks, CommitPullRequest, GitHubRepository,
-    MergeMethod, MergeObservation, MergeOutcome, MergeRefusal, Mergeability, PullRequest,
-    PullRequestState, QueueEntry, QueueRemoval, QueueWait, RemovalProvenance, TaskPullRequest,
+    InvalidQueueRemoval, MergeMethod, MergeObservation, MergeOutcome, MergeRefusal, Mergeability,
+    PullRequest, PullRequestState, QueueAction, QueueEntry, QueueRemoval, QueueWait,
+    RemovalProvenance, TaskPullRequest,
 };
 pub use policy::{
     ChecksState, ClearFenceRequest, DeliverRequest, DeliveryOutcome, GitHubAdapter,
@@ -75,6 +76,8 @@ pub enum DeliveryError {
     Indeterminate,
     #[error("destination_blocked: unresolved publication")]
     DestinationBlocked,
+    #[error("not_a_publication_operation: operation kind {operation_kind}")]
+    NotAPublicationOperation { operation_kind: String },
     #[error("invalid delivery input: {0}")]
     InvalidInput(&'static str),
     #[error("invalid or incompatible aq-git response")]

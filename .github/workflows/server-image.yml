@@ -1,6 +1,6 @@
 name: server-image
 
-# Builds the MS1 server and supervisor base in parallel on protected main
+# Builds the AQ server and supervisor base in parallel on protected main
 # pushes. After checking both digests, publish the server's SHA tag and sign
 # the supervisor's SHA-specific pairing receipt. The server's `:main` moves only
 # while the verified pair's commit is still main's head.
@@ -12,12 +12,19 @@ on:
     branches: [main]
   pull_request:
     paths:
-      - scripts/ms1-deploy.py
-      - scripts/test-ms1-deploy.py
-      - scripts/ms1-release-images.py
-      - scripts/test-ms1-release-images.py
+      - scripts/deploy.py
+      - scripts/test-deploy.py
+      - scripts/demo.sh
+      - scripts/repin-project.py
+      - scripts/repin-template.py
+      - scripts/test-deployment-names.py
+      - scripts/check-deployment-names.py
+      - docs/operations/deployment-name-inventory.json
+      - scripts/release-images.py
+      - scripts/test-release-images.py
+      - scripts/release-pair.py
       - scripts/ms1-release.py
-      - scripts/test-ms1-release.py
+      - scripts/test-release-pair.py
       - Dockerfile.supervisor-fleet
       - Dockerfile
       - Dockerfile.supervisor-host
@@ -34,16 +41,16 @@ concurrency:
 env:
   SERVER_REPO: ghcr.io/aq-platform/aq-server
   SUPERVISOR_REPO: ghcr.io/aq-platform/aq-supervisor-host
-  # The compile-time epic flags aq-ms1 runs with. Drop one here when its epic
+  # The compile-time epic flags aq runs with. Drop one here when its epic
   # is confirmed and the flag is removed (docs/operations/epic-feature-retirement.md).
   CARGO_FEATURES: project_environments,supervisor_full_access
-  # The profile aq-ms1's images have always used (AGENTS.md "Docker images");
+  # The profile aq's images have always used (AGENTS.md "Docker images");
   # release.yml builds `release`.
   CARGO_PROFILE: ci-image
 
 jobs:
   deploy-script:
-    name: ms1-deploy tests
+    name: deploy tests
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -57,10 +64,11 @@ jobs:
           persist-credentials: false
       - name: Test release image verification and the deploy script
         run: |
-          python3 scripts/test-ms1-release.py
-          python3 scripts/test-ms1-release-images.py
+          python3 scripts/check-deployment-names.py
+          python3 scripts/test-release-pair.py
+          python3 scripts/test-release-images.py
           python3 -m pip install --disable-pip-version-check --target "$RUNNER_TEMP/pytest" pytest
-          PYTHONPATH="$RUNNER_TEMP/pytest" python3 -m pytest -q scripts/test-ms1-deploy.py
+          PYTHONPATH="$RUNNER_TEMP/pytest" python3 -m pytest -q scripts/test-deploy.py scripts/test-deployment-names.py
 
   image:
     name: build server image
@@ -202,8 +210,8 @@ jobs:
           SERVER_DIGEST: ${{ needs.image.outputs.digest }}
           SUPERVISOR_DIGEST: ${{ needs.supervisor.outputs.digest }}
         run: |
-          python3 -I scripts/ms1-release.py check-image server "$SERVER_DIGEST" "$GITHUB_SHA" "$CARGO_FEATURES"
-          python3 -I scripts/ms1-release.py check-image supervisor "$SUPERVISOR_DIGEST" "$GITHUB_SHA" "$CARGO_FEATURES"
+          python3 -I scripts/release-pair.py check-image server "$SERVER_DIGEST" "$GITHUB_SHA" "$CARGO_FEATURES"
+          python3 -I scripts/release-pair.py check-image supervisor "$SUPERVISOR_DIGEST" "$GITHUB_SHA" "$CARGO_FEATURES"
 
       - name: Verify the supervisor after fleet composition
         shell: bash
@@ -212,17 +220,17 @@ jobs:
         run: |
           base="$SUPERVISOR_REPO@$SUPERVISOR_DIGEST"
           base_id=$(docker image inspect --format '{{.Id}}' "$base")
-          context=$(mktemp -d "$RUNNER_TEMP/ms1-fleet.XXXXXX")
+          context=$(mktemp -d "$RUNNER_TEMP/fleet.XXXXXX")
           # Use a fixture for the host-owned Claude executable. Its version
           # matches the version check in Dockerfile.supervisor-fleet.
           printf '%s\n' '#!/bin/sh' "echo '2.1.318 (Claude Code)'" > "$context/claude"
           checksum=$(sha256sum "$context/claude" | cut -d ' ' -f 1)
-          printf '{"/opt/claude/claude":"%s"}\n' "$checksum" > "$RUNNER_TEMP/ms1-native-fixture.json"
+          printf '{"/opt/claude/claude":"%s"}\n' "$checksum" > "$RUNNER_TEMP/native-fixture.json"
           docker buildx build --load --progress=plain --network=none --provenance=false \
-            --file Dockerfile.supervisor-fleet --tag ms1-supervisor-fleet-smoke:local \
+            --file Dockerfile.supervisor-fleet --tag supervisor-fleet-smoke:local \
             --build-arg "SUPERVISOR_BASE_IMAGE=$base" --build-arg "CLAUDE_NATIVE_SHA256=$checksum" "$context"
-          fleet_id=$(docker image inspect --format '{{.Id}}' ms1-supervisor-fleet-smoke:local)
-          python3 -I scripts/ms1-release.py verify-fleet "$base_id" "$fleet_id" "$RUNNER_TEMP/ms1-native-fixture.json"
+          fleet_id=$(docker image inspect --format '{{.Id}}' supervisor-fleet-smoke:local)
+          python3 -I scripts/release-pair.py verify-fleet "$base_id" "$fleet_id" "$RUNNER_TEMP/native-fixture.json"
 
       - name: Verify both digests and publish the SHA-specific receipt
         shell: bash
@@ -231,7 +239,7 @@ jobs:
           SUPERVISOR_DIGEST: ${{ needs.supervisor.outputs.digest }}
           STATE_FORMAT: ${{ needs.image.outputs.state_format }}
         run: |
-          python3 scripts/ms1-release-images.py publish --commit "$GITHUB_SHA" --features "$CARGO_FEATURES" \
+          python3 scripts/release-images.py publish --commit "$GITHUB_SHA" --features "$CARGO_FEATURES" \
             --server-digest "$SERVER_DIGEST" --supervisor-digest "$SUPERVISOR_DIGEST" \
             --state-format "$STATE_FORMAT" | tee -a "$GITHUB_STEP_SUMMARY"
 
@@ -239,8 +247,17 @@ jobs:
         env:
           SERVER_DIGEST: ${{ needs.image.outputs.digest }}
           SUPERVISOR_DIGEST: ${{ needs.supervisor.outputs.digest }}
-        run: python3 -I scripts/ms1-release.py record "$SERVER_DIGEST" "$SUPERVISOR_DIGEST" > "$RUNNER_TEMP/ms1-release.json"
+        run: |
+          python3 -I scripts/release-pair.py record "$SERVER_DIGEST" "$SUPERVISOR_DIGEST" > "$RUNNER_TEMP/release.json"
+          cp "$RUNNER_TEMP/release.json" "$RUNNER_TEMP/ms1-release.json"
 
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release.json
+          if-no-files-found: error
+
+      # The installed host still looks up the legacy artifact and ZIP member.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ms1-release-${{ github.sha }}-${{ github.run_attempt }}
@@ -249,8 +266,8 @@ jobs:
 
       - name: Expose the uploaded image digests as text
         run: |
-          receipt=$(cat "$RUNNER_TEMP/ms1-release.json")
-          printf '::notice title=MS1 release image digests::%s\n' "$receipt"
+          receipt=$(cat "$RUNNER_TEMP/release.json")
+          printf '::notice title=AQ release image digests::%s\n' "$receipt"
 
       - name: Move :main if this is still main's head
         env:

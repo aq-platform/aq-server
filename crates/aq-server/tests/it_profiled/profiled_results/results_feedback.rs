@@ -62,5 +62,7 @@ mod evidence;
 mod following;
 #[path = "results_feedback/graph_tasks.rs"]
 mod graph_tasks;
+#[path = "results_feedback/milestones.rs"]
+mod milestones;
 #[path = "results_feedback/threads.rs"]
 mod threads;

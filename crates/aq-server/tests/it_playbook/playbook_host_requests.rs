@@ -1000,6 +1000,7 @@ pub(crate) async fn internal_work(
             allow_enrolled_nodes: true,
             secret_file: None,
             delivery_mode: None,
+            local_endpoint: false,
         }],
         qualified_harnesses: vec![],
     }

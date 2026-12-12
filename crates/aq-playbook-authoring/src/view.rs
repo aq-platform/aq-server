@@ -16,16 +16,23 @@ fn json_column(row: &sqlx::postgres::PgRow, name: &str) -> Result<Value> {
     Ok(column::<Json<Value>>(row, name)?.map_or(Value::Null, |v| v.0))
 }
 
-async fn active(pool: &PgPool, source: &str) -> Result<Value> {
+async fn active(pool: &PgPool, source: &str) -> Result<(Value, Value)> {
     let row = sqlx::query(
-        "SELECT artifact_digest,comparison,cases,activated_at_ms,finished_at_ms
-         FROM playbook_authoring_runs WHERE source_id=$1 AND status='saved' AND active",
+        "SELECT artifact_digest,comparison,cases,activated_at_ms,finished_at_ms,
+                (SELECT COALESCE(jsonb_agg(jsonb_build_object(
+                    'name', s.child_name, 'binding', s.binding, 'purpose', s.purpose,
+                    'artifact', r.artifact_digest, 'cases', COALESCE(r.cases, '[]'::jsonb),
+                    'step_count', (SELECT count(*) FROM jsonb_object_keys(r.artifact#>'{content,playbook,steps}'))
+                ) ORDER BY s.child_name), '[]'::jsonb)
+                 FROM playbook_authoring_runs r JOIN playbook_sources s ON r.source_id=s.id
+                 WHERE r.parent_run_id=a.id AND r.active AND s.deleted_at_ms IS NULL) AS children
+         FROM playbook_authoring_runs a WHERE source_id=$1 AND status='saved' AND active",
     )
     .bind(source)
     .fetch_optional(pool)
     .await?;
     let Some(row) = row else {
-        return Ok(Value::Null);
+        return Ok((Value::Null, json!([])));
     };
     let since = column::<i64>(&row, "activated_at_ms")?.or(column(&row, "finished_at_ms")?);
     let previous = rollback_target(pool, source, false).await?;
@@ -33,19 +40,19 @@ async fn active(pool: &PgPool, source: &str) -> Result<Value> {
         Value::Array(cases) => Value::Array(cases),
         _ => json!([]),
     };
-    Ok(json!({
+    let active = json!({
         "artifact": column::<String>(&row, "artifact_digest")?,
         "since_ms": since.unwrap_or(0).max(0),
         "comparison": json_column(&row, "comparison")?,
         "can_rollback": previous.is_some(),
         "previous": previous.map(|(_, _, since)| json!({"since_ms": since.unwrap_or(0).max(0)})),
         "cases": cases,
-    }))
+    });
+    Ok((active, json_column(&row, "children")?))
 }
 
 async fn latest(pool: &PgPool, source: &str, now_ms: i64) -> Result<Value> {
     let columns = "id,status,question,unable,refusal,internal_task_id,created_at_ms,finished_at_ms";
-    #[cfg(feature = "playbook_calls")]
     let columns = format!("{columns},refusal_code");
     let row = sqlx::query(&format!(
         "SELECT {columns} FROM playbook_authoring_runs WHERE source_id=$1 ORDER BY id DESC LIMIT 1",
@@ -69,7 +76,6 @@ async fn latest(pool: &PgPool, source: &str, now_ms: i64) -> Result<Value> {
         "finished_at_ms": finished,
         "elapsed_ms": (finished.unwrap_or(now_ms) - created).max(0),
     });
-    #[cfg(feature = "playbook_calls")]
     if let Some(code) = column::<String>(&row, "refusal_code")? {
         let mut latest = latest;
         latest["refusal_code"] = json!(code);
@@ -80,13 +86,15 @@ async fn latest(pool: &PgPool, source: &str, now_ms: i64) -> Result<Value> {
 
 /// The `SourceView` of one source; `now_ms` is the server clock.
 pub async fn view(pool: &PgPool, source: &SourceRecord, now_ms: i64) -> Result<Value> {
+    let (active, children) = active(pool, &source.id).await?;
     Ok(json!({
         "id": source.id,
         "kind": source.kind,
         "binding": source.binding,
         "purpose": source.purpose,
         "revision": source.revision,
-        "active": active(pool, &source.id).await?,
+        "active": active,
+        "children": children,
         "latest": latest(pool, &source.id, now_ms).await?,
     }))
 }

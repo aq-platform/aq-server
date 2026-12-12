@@ -8,6 +8,7 @@ pub mod engine;
 pub mod followthrough;
 pub mod ports;
 pub mod runtime;
+pub(crate) mod silence;
 pub mod store;
 pub mod xact_lock;
 pub use aq_stall_ladder::{action_id, episode_id, evidence, freshness, ladder, policy};

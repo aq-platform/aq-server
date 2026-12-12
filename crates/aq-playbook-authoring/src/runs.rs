@@ -101,7 +101,6 @@ pub struct Finished {
     pub question: Option<Value>,
     pub unable: Option<Value>,
     pub refusal: Option<String>,
-    #[cfg(feature = "playbook_calls")]
     pub refusal_code: Option<&'static str>,
     /// The document a saved run was authored from.
     pub markdown: Option<String>,
@@ -155,6 +154,7 @@ struct Read {
 /// current, so this holds across server processes.
 pub async fn requested<H: Host>(host: &H, source: &str) -> Result<Option<i64>> {
     let pool = host.as_ref();
+    store::require_parent(pool, source).await?;
     for _ in 0..READS {
         let record = (store::get(pool, source).await?).ok_or_else(|| not_found(source))?;
         let (markdown, markdown_revision) = host.markdown(&record).await?;
@@ -185,7 +185,8 @@ async fn record_read(
 ) -> Result<Option<Option<i64>>> {
     let mut tx = pool.begin().await?;
     let row: Option<(i64, i64)> = sqlx::query_as(
-        "SELECT revision,requested_revision FROM playbook_sources WHERE id=$1 FOR UPDATE",
+        "SELECT revision,requested_revision FROM playbook_sources
+         WHERE id=$1 AND parent_source_id IS NULL AND deleted_at_ms IS NULL FOR UPDATE",
     )
     .bind(source)
     .fetch_optional(&mut *tx)
@@ -301,15 +302,25 @@ pub async fn task_for(pool: &PgPool, run: i64) -> Result<Option<Uuid>> {
 /// A run that finished already, or was superseded, is left as it is, so a
 /// result is recorded once and a superseded run never becomes active.
 pub async fn finish(pool: &PgPool, run: i64, finished: &Finished) -> Result<bool> {
-    finished.validate()?;
     let mut tx = pool.begin().await?;
+    let recorded = finish_in(&mut tx, run, finished).await?;
+    tx.commit().await?;
+    Ok(recorded)
+}
+
+pub(crate) async fn finish_in(
+    conn: &mut sqlx::PgConnection,
+    run: i64,
+    finished: &Finished,
+) -> Result<bool> {
+    finished.validate()?;
     // Source before run, the order `requested` locks in.
     let source: Option<String> = sqlx::query_scalar(
         "SELECT s.id FROM playbook_sources s JOIN playbook_authoring_runs r ON r.source_id=s.id
          WHERE r.id=$1 FOR UPDATE OF s",
     )
     .bind(run)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut *conn)
     .await?;
     let Some(source) = source else {
         return Ok(false);
@@ -318,7 +329,7 @@ pub async fn finish(pool: &PgPool, run: i64, finished: &Finished) -> Result<bool
         "SELECT EXISTS(SELECT 1 FROM playbook_authoring_runs WHERE id=$1 AND status='running')",
     )
     .bind(run)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut *conn)
     .await?;
     if !running {
         return Ok(false);
@@ -328,7 +339,7 @@ pub async fn finish(pool: &PgPool, run: i64, finished: &Finished) -> Result<bool
             "UPDATE playbook_authoring_runs SET active=FALSE WHERE source_id=$1 AND active",
         )
         .bind(&source)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
     }
     sqlx::query(
@@ -351,22 +362,24 @@ pub async fn finish(pool: &PgPool, run: i64, finished: &Finished) -> Result<bool
     .bind(now_ms())
     .bind(&finished.markdown)
     .bind(finished.case_files.as_ref().map(Json))
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await?;
-    #[cfg(feature = "playbook_calls")]
     if let Some(code) = finished.refusal_code {
         sqlx::query("UPDATE playbook_authoring_runs SET refusal_code=$2 WHERE id=$1")
             .bind(run)
             .bind(code)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
     }
-    tx.commit().await?;
     Ok(true)
 }
 
 /// The run whose artifact is active on `source`'s binding, if one is.
 pub async fn active(pool: &PgPool, source: &str) -> Result<Option<ActiveRun>> {
+    active_in(pool, source).await
+}
+
+pub(crate) async fn active_in(db: impl PgExecutor<'_>, source: &str) -> Result<Option<ActiveRun>> {
     type Row = (
         i64,
         i64,
@@ -386,7 +399,7 @@ pub async fn active(pool: &PgPool, source: &str) -> Result<Option<ActiveRun>> {
          WHERE source_id=$1 AND status='saved' AND active",
     )
     .bind(source)
-    .fetch_optional(pool)
+    .fetch_optional(db)
     .await?;
     let Some((
         id,
@@ -442,18 +455,34 @@ pub async fn run_for_artifact(pool: &PgPool, digest: &str) -> Result<Option<(Str
 pub async fn inspection_source<'e>(
     db: impl PgExecutor<'e>,
     digest: &str,
+    limits: &crate::Config,
 ) -> std::result::Result<(Option<String>, Option<aq_playbooks_model::Artifact>), sqlx::Error> {
-    let row: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT source_digest,
-                CASE WHEN octet_length(markdown) <= 131072 THEN markdown END,
-                CASE WHEN octet_length(artifact::text) <= 1048576 THEN artifact::text END
-         FROM playbook_authoring_runs WHERE artifact_digest=$1 AND status='saved'
-         ORDER BY markdown IS NULL, id DESC LIMIT 1",
+    type Row = (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<Json<aq_playbooks_model::SourceBinding>>,
+        Option<String>,
+    );
+    let description_limit = i64::try_from(limits.inspection_description_bytes).unwrap_or(i64::MAX);
+    let artifact_limit = i64::try_from(limits.inspection_artifact_bytes).unwrap_or(i64::MAX);
+    let row: Option<Row> = sqlx::query_as(
+        "SELECT r.source_digest,
+                CASE WHEN octet_length(COALESCE(r.markdown,p.markdown)) <= $2
+                       OR octet_length(r.description) <= $2 THEN COALESCE(r.markdown,p.markdown) END,
+                CASE WHEN octet_length(r.description) <= $2 THEN r.description END,
+                r.artifact#>'{content,source}',
+                CASE WHEN octet_length(r.artifact::text) <= $3 THEN r.artifact::text END
+         FROM playbook_authoring_runs r LEFT JOIN playbook_authoring_runs p ON p.id=r.parent_run_id
+         WHERE r.artifact_digest=$1 AND r.status='saved' AND r.artifact->>'digest'=$1
+         ORDER BY COALESCE(r.markdown,p.markdown) IS NULL, r.id DESC LIMIT 1",
     )
     .bind(digest)
+    .bind(description_limit)
+    .bind(artifact_limit)
     .fetch_optional(db)
     .await?;
-    let Some((source, markdown, artifact)) = row else {
+    let Some((source, markdown, description, binding, artifact)) = row else {
         return Ok((None, None));
     };
     let artifact = artifact
@@ -462,13 +491,19 @@ pub async fn inspection_source<'e>(
     let markdown = markdown.filter(|text| {
         !text.trim().is_empty()
             && source_digest(text) == source
-            && artifact.as_ref().is_some_and(|artifact| {
-                let binding = &artifact.content.source;
+            && binding.as_ref().is_some_and(|Json(binding)| {
                 crate::source::artifact_source_digest(&binding.header, text) == binding.digest
             })
-            && serde_json::to_vec(text).is_ok_and(|encoded| encoded.len() <= 131072)
     });
-    Ok((markdown, artifact))
+    let description = markdown.as_ref().and_then(|text| {
+        let selected = description
+            .filter(|section| text.contains(section))
+            .unwrap_or_else(|| text.clone());
+        serde_json::to_vec(&selected)
+            .is_ok_and(|encoded| encoded.len() as u64 <= limits.inspection_description_bytes)
+            .then_some(selected)
+    });
+    Ok((description, artifact))
 }
 
 const RUN_COLUMNS: &str = "id,source_id,source_revision,source_digest,facts_digest,record_digest,
@@ -549,7 +584,8 @@ pub async fn prune(pool: &PgPool, source: &str, keep: u64) -> Result<u64> {
             AND r.id NOT IN (SELECT id FROM playbook_authoring_runs
                 WHERE source_id=$1 AND status<>'running' ORDER BY id DESC LIMIT $2)
             AND NOT EXISTS (SELECT 1 FROM playbook_authoring_runs a
-                WHERE a.source_id=$1 AND a.active AND a.previous_digest=r.artifact_digest)",
+                WHERE a.source_id=$1 AND a.active AND
+                    (a.previous_run_id=r.id OR a.previous_digest=r.artifact_digest))",
     )
     .bind(source)
     .bind(keep)

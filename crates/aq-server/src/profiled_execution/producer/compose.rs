@@ -102,16 +102,24 @@ pub async fn compile(
         let catalog = super::super::definitions::catalog(state, &state.store.pool).await?;
         let (pool, pinned) = (&state.store.pool, execution.environment.as_deref());
         let routed = route.and_then(|r| r.e.as_deref());
-        let services: Vec<_> = workspace.service_needs().map(str::to_owned).collect();
+        let services = workspace.service_needs();
+        let mut metadata = if metadata.is_object() {
+            metadata.clone()
+        } else {
+            serde_json::json!({})
+        };
+        let mut needs = aq_project_policy::environments::needs(&metadata);
+        needs.extend(services.iter().cloned());
+        metadata[aq_project_policy::environments::NEEDS_KEY] = serde_json::json!(needs);
         let placed = aq_environments::place(
             pool,
             &catalog,
             binding,
             pinned,
             routed,
-            metadata,
+            &metadata,
             predecessor,
-            &services,
+            services,
             (state.clock)().timestamp_millis(),
         );
         match placed.await {
@@ -164,13 +172,19 @@ pub async fn compile(
     };
     let policy_retry = if let Some(predecessor) = predecessor {
         let mut conn = state.store.pool.acquire().await.map_err(crate::error::db)?;
-        policy_retry::active(&mut conn, context.revision.task_id, predecessor).await?
+        let retry = policy_retry::active(&mut conn, context.revision.task_id, predecessor).await?;
+        if let Some(retry) = &retry {
+            retry.check_scope(
+                binding,
+                record.revision,
+                &context.revision,
+                &context.context,
+            )?;
+        }
+        retry.map(|retry| (retry.input, retry.pin))
     } else {
         None
     };
-    if let Some((input, _)) = &policy_retry {
-        input.check_scope(binding, record.revision, context)?;
-    }
     if let Some(plan) = &integration {
         let raw = &context.context;
         let content = aq_profiled_state::task_content::of(
@@ -219,6 +233,12 @@ pub async fn compile(
                     ) == environment)
         })
         .collect::<Vec<_>>();
+    // A task with workspace services runs only where the node lists the exact
+    // definition (digest included) that provides them.
+    #[cfg(feature = "project_environments")]
+    let services = workspace.service_needs();
+    #[cfg(feature = "project_environments")]
+    harnesses.retain(|h| services.is_empty() || catalog.serves(&h.environment, services));
     harnesses.sort_by(|a, b| {
         a.harness
             .cmp(&b.harness)
@@ -228,7 +248,8 @@ pub async fn compile(
     #[cfg(feature = "project_environments")]
     if harnesses.is_empty() {
         let (task, project) = (context.revision.task_id, binding.project_id);
-        return Err(unlisted(state, task, project, &environment).await);
+        let listed = (&catalog, environment.as_str(), services);
+        return Err(unlisted(state, task, project, listed).await);
     }
     if harnesses.is_empty() || harnesses.len() > 16 {
         return Err(refused("harness count outside 1..16"));
@@ -245,6 +266,15 @@ pub async fn compile(
         .map_err(crate::role_settings::error)?
         .limits
         .startup;
+    let capture_policy =
+        crate::milestones::policy(&state.store.pool, project, context.revision.task_id).await?;
+    let milestone = crate::milestones::startup(capture_policy.as_ref());
+    let project_notes = binding.role_notes.get(&role).cloned();
+    let project_notes = if milestone.is_empty() {
+        project_notes
+    } else {
+        Some(format!("{}{milestone}", project_notes.unwrap_or_default()))
+    };
     let thread = crate::agent_access::task_thread::startup_input(
         state,
         project,
@@ -297,7 +327,7 @@ pub async fn compile(
             &StartupInput {
                 platform,
                 role: launch.role,
-                project_notes: binding.role_notes.get(&role).map(String::as_str),
+                project_notes: project_notes.as_deref(),
                 // The platform text directs agents to the repository's notes.
                 repository_notes: None,
                 task: &task,
@@ -377,9 +407,19 @@ pub async fn compile(
 /// This node does not list `environment`: another node may take the task, or,
 /// when no node lists it, the task waits with that reason (spec 0017 §5.4).
 #[cfg(feature = "project_environments")]
-async fn unlisted(state: &AppState, task: Uuid, project: Uuid, environment: &str) -> AppError {
-    let now = (state.clock)().timestamp_millis();
-    if aq_role_settings::environments::listed(&state.store.pool, environment, now).await {
+async fn unlisted(
+    state: &AppState,
+    task: Uuid,
+    project: Uuid,
+    (catalog, environment, services): (&aq_environments::Catalog<'_>, &str, &[String]),
+) -> AppError {
+    let (pool, now) = (&state.store.pool, (state.clock)().timestamp_millis());
+    let listed = if services.is_empty() {
+        aq_role_settings::environments::listed(pool, environment, now).await
+    } else {
+        aq_environments::served(pool, catalog, environment, services, now).await
+    };
+    if listed {
         return AppError::Conflict(format!("{INELIGIBLE}environment_not_on_node"));
     }
     let refusal = refusals::OfferRefusal::NoNodeHasEnvironment {

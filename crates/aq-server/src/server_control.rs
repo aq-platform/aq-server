@@ -513,8 +513,18 @@ pub async fn settle_open(state: &AppState, boot: &Boot) -> Result<Option<Uuid>, 
         }
         Ok(None) => return Ok(None),
     };
+    let (settled, error, detail) = (outcome.state, outcome.error, outcome.detail.clone());
     if !end(pool, operation, outcome, now_ms, boot.id).await? {
         return Ok(None);
+    }
+    // The receipt detail (for a failed step: the command, its exit and the
+    // redacted tail of its output) also goes to the server log.
+    let error = error.map(ErrorCode::as_str);
+    match settled {
+        State::Succeeded => tracing::info!(%operation, %detail, "server operation succeeded"),
+        _ => {
+            tracing::warn!(%operation, state = settled.as_str(), error, %detail, "server operation did not succeed")
+        }
     }
     notify(state, pool, operation).await;
     Ok(Some(operation))

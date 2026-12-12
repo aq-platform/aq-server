@@ -59,6 +59,11 @@ pub struct NativeLimits {
 #[derive(JsonSchema, Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InstalledHarness {
+    /// Node-reported route qualifications, resolved against the server catalog.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub template_harness_qualifications: std::collections::BTreeMap<String, ArtifactRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ollama_models: Vec<String>,
     pub harness: String,
     pub cli_version: String,
     pub adapter: ArtifactRef,
@@ -128,7 +133,7 @@ impl CapabilitySnapshot {
 }
 /// Operator authority to provision a specific profile/account/endpoint. Presence
 /// is separate from the node's installed binding and provider availability.
-#[derive(JsonSchema, Debug, Clone, Serialize, Deserialize)]
+#[derive(JsonSchema, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AuthorizedCredential {
     #[serde(default, skip_serializing_if = "crate::CredentialKind::is_api_key")]
@@ -427,7 +432,7 @@ impl ResolvedSelection {
             || choice.model_differs(manifest)
             || choice.harness_differs(manifest)
             || choice.resources.differs_from_manifest(manifest)
-            || manifest.credentials.is_empty()
+            || (manifest.credentials.is_empty() != choice.is_local_ollama())
             || manifest
                 .credentials
                 .iter()
@@ -448,6 +453,20 @@ impl ResolvedSelection {
 }
 
 impl ConcreteChoice {
+    pub fn is_local_ollama(&self) -> bool {
+        self.harness == "opencode" && self.provider == "ollama"
+    }
+    pub fn manifest_credentials(&self) -> Vec<aq_session_protocol::SecretRef> {
+        if self.is_local_ollama() {
+            Vec::new()
+        } else {
+            vec![aq_session_protocol::SecretRef {
+                credential_profile: self.credential_profile.clone(),
+                purpose: crate::Text::new("model-authentication").expect("static purpose"),
+            }]
+        }
+    }
+
     fn model_differs(&self, manifest: &aq_session_protocol::LaunchManifest) -> bool {
         self.provider != manifest.model.provider.as_str()
             || self.model != manifest.model.model.as_str()

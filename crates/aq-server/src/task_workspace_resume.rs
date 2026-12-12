@@ -22,19 +22,21 @@ async fn supported(connection: &mut PgConnection) -> Result<bool, AppError> {
 
 #[derive(Clone)]
 pub(crate) struct Scope {
+    /// Durable requests, independent of worker availability.
     pub evidence: Value,
     blocker: Option<&'static str>,
     requires_workspace: bool,
     supported: bool,
+    /// Services the offer is sealed with (with project environments, every
+    /// requested one); frozen until the attempt ends.
+    services: Vec<String>,
 }
 
 impl Scope {
     pub(crate) fn blocker(&self, capable: bool) -> Option<&'static str> {
         self.blocker.or_else(|| {
-            if self.requires_workspace && !capable {
+            if self.requires_workspace() && !capable {
                 Some(UNSUPPORTED)
-            } else if !cfg!(feature = "project_environments") && self.has_services() {
-                Some("workspace_expansion_service_capability_unavailable")
             } else {
                 None
             }
@@ -43,37 +45,16 @@ impl Scope {
 
     pub(crate) fn requires_workspace(&self) -> bool {
         self.requires_workspace
-    }
-
-    fn has_services(&self) -> bool {
-        self.evidence["services"]
-            .as_array()
-            .is_some_and(|services| !services.is_empty())
-    }
-
-    #[cfg(feature = "project_environments")]
-    pub(crate) fn service_needs(&self) -> impl Iterator<Item = &str> {
-        self.evidence["services"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
+            && (self.blocker.is_some()
+                || self.evidence["sources"]
+                    .as_array()
+                    .is_some_and(|s| !s.is_empty())
+                || !self.services.is_empty())
     }
 
     #[cfg(feature = "project_environments")]
-    pub(crate) fn apply_service_needs(&self, metadata: &mut Value) {
-        if !self.has_services() {
-            return;
-        }
-        use aq_project_policy::environments::{NEEDS_KEY, needs};
-        let mut labels = needs(metadata);
-        labels.extend(self.service_needs().map(str::to_owned));
-        labels.sort_unstable();
-        labels.dedup();
-        if !metadata.is_object() {
-            *metadata = serde_json::json!({});
-        }
-        metadata[NEEDS_KEY] = serde_json::json!(labels);
+    pub(crate) fn service_needs(&self) -> &[String] {
+        &self.services
     }
 }
 
@@ -159,12 +140,77 @@ pub(crate) async fn work_reason(
     ))
 }
 
+/// The scope an offer is sealed with. With project environments a requested
+/// service stays in it whether or not a node provides it now: placement then
+/// waits for a node that lists a providing environment
+/// (`no_node_has_environment`) instead of offering the task without it.
 pub(crate) async fn scope_at_poll(
-    pool: &PgPool,
+    state: &crate::AppState,
     project: Uuid,
     task: Uuid,
 ) -> Result<Scope, AppError> {
-    scope(&mut *pool.acquire().await.map_err(db)?, project, task).await
+    #[cfg_attr(feature = "project_environments", allow(unused_mut))]
+    let mut scope = scope(
+        &mut *state.store.pool.acquire().await.map_err(db)?,
+        project,
+        task,
+    )
+    .await?;
+    // Without project environments no node can provide a service.
+    #[cfg(not(feature = "project_environments"))]
+    scope.services.clear();
+    Ok(scope)
+}
+
+/// Only unexpired worker inventories are evidence that a service can run.
+#[cfg(feature = "project_environments")]
+pub(crate) async fn available_services(
+    state: &crate::AppState,
+    binding: &aq_project_policy::ProjectBinding,
+) -> Result<std::collections::BTreeSet<String>, AppError> {
+    let catalog = crate::profiled_execution::definitions::catalog(state, &state.store.pool).await?;
+    aq_environments::live_services(
+        &state.store.pool,
+        &catalog,
+        binding,
+        (state.clock)().timestamp_millis(),
+    )
+    .await
+    .map_err(db)
+}
+
+#[cfg(not(feature = "project_environments"))]
+pub(crate) async fn available_services(
+    _state: &crate::AppState,
+    _binding: &aq_project_policy::ProjectBinding,
+) -> Result<std::collections::BTreeSet<String>, AppError> {
+    Ok(Default::default())
+}
+
+pub(crate) async fn service_status(
+    state: &crate::AppState,
+    project: Uuid,
+    task: Uuid,
+) -> Result<Value, AppError> {
+    let scope = scope_at_poll(state, project, task).await?;
+    let mut live = std::collections::BTreeSet::new();
+    if !scope.services.is_empty() {
+        let binding = crate::project_bindings::current(state, project).await?;
+        live = available_services(state, &binding.binding).await?;
+    }
+    let requested = &scope.evidence["services"];
+    let (available, unavailable): (Vec<_>, Vec<_>) = requested
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .partition(|s| scope.services.iter().any(|a| a == s) && live.contains(*s));
+    Ok(
+        serde_json::json!({"requested":requested,"available":available,
+        "unavailable":unavailable,"message": if unavailable.is_empty() { None } else {
+            Some("Requested workspace services are unavailable: no live worker lists an allowed environment providing them. AQ offers the task once a node runs an environment that provides them.")
+        }}),
+    )
 }
 
 pub(crate) async fn scope(
@@ -178,6 +224,7 @@ pub(crate) async fn scope(
             blocker: None,
             requires_workspace: false,
             supported: false,
+            services: vec![],
         });
     }
     let row = sqlx::query(
@@ -213,8 +260,17 @@ pub(crate) async fn scope(
     .fetch_one(connection)
     .await
     .map_err(db)?;
+    let evidence: Value = row.get("evidence");
+    let services = evidence["services"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
     Ok(Scope {
-        evidence: row.get("evidence"),
+        evidence,
+        services,
         blocker: match (
             row.get("creation_pending"),
             row.get("denied"),
@@ -235,9 +291,10 @@ pub(crate) async fn scope(
 pub(crate) async fn freeze(
     connection: &mut PgConnection,
     attempt: Uuid,
-    scope: Scope,
+    mut scope: Scope,
 ) -> Result<(), AppError> {
     if scope.requires_workspace {
+        scope.evidence["available_services"] = serde_json::json!(scope.services);
         sqlx::query("INSERT INTO task_workspace_offer_fences(attempt_id,scope) VALUES($1,$2)")
             .bind(attempt)
             .bind(scope.evidence)
@@ -255,19 +312,27 @@ pub(crate) async fn still_current(
     attempt: Uuid,
     capable: bool,
 ) -> Result<Option<&'static str>, AppError> {
-    let current = scope(connection, project, task).await?;
+    let mut current = scope(connection, project, task).await?;
     if !current.supported {
         return Ok(None);
     }
-    if let Some(blocker) = current.blocker(capable) {
-        return Ok(Some(blocker));
-    }
-    let offered: Option<Value> =
+    let mut offered: Option<Value> =
         sqlx::query_scalar("SELECT scope FROM task_workspace_offer_fences WHERE attempt_id=$1")
             .bind(attempt)
             .fetch_optional(connection)
             .await
             .map_err(db)?;
+    // Inventory changes affect the next offer, not an attempt already offered.
+    if let Some(available) = offered
+        .as_mut()
+        .and_then(Value::as_object_mut)
+        .and_then(|scope| scope.remove("available_services"))
+    {
+        current.services = serde_json::from_value(available).map_err(|_| AppError::Internal)?;
+    }
+    if let Some(blocker) = current.blocker(capable) {
+        return Ok(Some(blocker));
+    }
     let matches = offered
         .as_ref()
         .map_or(!current.requires_workspace, |offered| {

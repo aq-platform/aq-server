@@ -28,6 +28,7 @@ pub mod node_storage;
 pub mod notifications;
 pub mod observations;
 mod owner_gates;
+pub mod panic_guard;
 
 mod credential_reload;
 pub mod platform_diagnostics;
@@ -36,8 +37,11 @@ pub mod profiled_execution;
 pub mod project_bindings;
 pub mod protected_storage;
 pub mod provider_accounts;
+#[cfg(feature = "provider_records")]
+pub mod provider_records;
 mod pull_request_interventions;
 pub use aq_human_http::read_gate;
+pub mod milestones;
 pub mod readiness;
 pub mod repository_onboarding;
 pub mod result_media;
@@ -122,7 +126,27 @@ pub struct AppState {
     pub internal_work: InternalWork,
 }
 
+#[cfg(feature = "provider_records")]
+fn provider_record_routes() -> Router<AppState> {
+    provider_records::routes()
+}
+#[cfg(not(feature = "provider_records"))]
+fn provider_record_routes() -> Router<AppState> {
+    Router::new()
+}
+
 impl AppState {
+    /// The live intelligence registry: the startup configuration and, with
+    /// `provider_records`, what is generated from the stored records.
+    pub fn intelligence(&self) -> Option<Arc<intelligence::config::LoadedRegistry>> {
+        #[cfg(feature = "provider_records")]
+        if let Some(registry) =
+            (self.config.provider_records.get()).and_then(|s| s.registry.clone())
+        {
+            return Some(registry);
+        }
+        self.config.intelligence.clone()
+    }
     /// The D1 delivery service over the configured aq-git socket, if source
     /// retention (which owns that socket) is configured.
     pub fn delivery(&self) -> Option<delivery::DeliveryService> {
@@ -316,6 +340,7 @@ pub fn build_admin_router_with_optional_owners(
         .merge(results_feedback::routes())
         .merge(provider_accounts::routes())
         .merge(credential_reload::routes())
+        .merge(provider_record_routes())
         .merge(pull_request_interventions::routes())
         .merge(notifications::api::routes(state.clone()))
         .merge(observations::api::admin_routes(state.clone()))
@@ -360,11 +385,11 @@ pub fn build_admin_router_with_optional_owners(
     } else {
         app
     };
-    commands::mount(
+    panic_guard::catch_panics(commands::mount(
         app.with_state(state.clone()),
         state,
         commands::Listener::Admin,
-    )
+    ))
 }
 
 fn mounted_owners(
@@ -432,6 +457,8 @@ fn build_worker_router_inner(
     let closure = closure
         .merge(profiled_execution::git_grant::routes(state.clone()))
         .merge(task_workspace_delivery::worker_routes());
+    #[cfg(feature = "research_loops")]
+    let closure = closure.merge(profiled_execution::project_execution::machine_routes());
     #[cfg(feature = "project_environments")]
     let closure = closure.merge(aq_environments::worker::routes_with_worker_state(
         &state.config.projects,
@@ -506,7 +533,7 @@ fn build_worker_router_inner(
         ))
         .layer(from_fn(harden))
         .with_state(state.clone());
-    commands::mount(router, state, commands::Listener::Machine)
+    panic_guard::catch_panics(commands::mount(router, state, commands::Listener::Machine))
 }
 
 /// Serves both routers until `shutdown` resolves, then drains gracefully.
@@ -720,6 +747,8 @@ pub async fn build_state(
     store: Store,
     http: reqwest::Client,
 ) -> anyhow::Result<AppState> {
+    #[cfg(feature = "provider_records")]
+    let config = provider_records::initialize(config, &store).await?;
     let agent_access = match &config.agent_access {
         Some(settings) => Some(Arc::new(agent_access::Runtime::new(settings).await?)),
         None => None,
@@ -729,11 +758,18 @@ pub async fn build_state(
         None => None,
     };
     let clock = system_clock();
+    #[cfg(not(feature = "provider_records"))]
+    let registry = config.intelligence.clone();
+    #[cfg(feature = "provider_records")]
+    let registry = config
+        .provider_records
+        .get()
+        .and_then(|snapshot| snapshot.registry.clone());
     let internal_work = InternalWork::new(
         store.pool.clone(),
         clock.clone(),
         config.internal_work.as_ref(),
-        config.intelligence.clone(),
+        registry,
     )?;
     Ok(AppState {
         agent_access,
@@ -758,7 +794,7 @@ pub async fn run(config: Config, store: Store) -> anyhow::Result<()> {
         .build()?;
     let admin = tokio::net::TcpListener::bind(config.server.admin_bind).await?;
     let worker = tokio::net::TcpListener::bind(config.server.worker_bind).await?;
-    tracing::info!(admin = %admin.local_addr()?, worker = %worker.local_addr()?, "listening");
     let state = build_state(config, store, http).await?;
+    tracing::info!(admin = %admin.local_addr()?, worker = %worker.local_addr()?, "listening");
     run_with_listeners_and_dashboard(state, admin, worker, shutdown_signal(), dashboard).await
 }

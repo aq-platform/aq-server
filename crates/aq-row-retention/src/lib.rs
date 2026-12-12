@@ -1,6 +1,7 @@
 //! DEP6 row retention. Each statement deletes at most `BATCH` rows; dependent
 //! facts/receipts are removed before their parents. See docs/operations/row-retention.md
 //! for the age, authority and idempotency predicates for every table.
+pub mod observation_quota;
 pub mod observation_sources;
 pub mod source_config;
 use sqlx::{PgPool, Row};
@@ -63,6 +64,27 @@ const ELIGIBLE: &str = r#"EXISTS(SELECT 1 FROM retention_tasks t WHERE t.task_id
  AND t.checked_at_ms=$1 AND t.settled_since_ms<$2)
  AND NOT EXISTS(SELECT 1 FROM execution_attempts a LEFT JOIN profiled_authority_hot h USING(attempt_id)
  WHERE a.task_id=e.task_id AND (a.holds_task OR COALESCE(h.state->>'status',a.state->>'status','unknown') NOT IN ('finished','declined','never_granted')))"#;
+
+/// Retention takes a node's locks in ingestion's order and modes: the `nodes`
+/// row FOR KEY SHARE, then the `observation_nodes` ledger FOR UPDATE, which
+/// serializes the counters with ingestion (it reads fences under that lock).
+/// Never `nodes` FOR UPDATE: that conflicts with every FOR KEY SHARE taker
+/// (permit authentication and terminal relay uploads, `lock_current_node`) and
+/// held through a batch it refused their requests with 503 overloaded.
+async fn lock_observation_node(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    node: Uuid,
+) -> sqlx::Result<()> {
+    sqlx::query("SELECT id FROM nodes WHERE id=$1 FOR KEY SHARE")
+        .bind(node)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("SELECT node_id FROM observation_nodes WHERE node_id=$1 FOR UPDATE")
+        .bind(node)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
 
 /// Stable observation time and row limit for one retention sweep.
 #[derive(Clone, Copy)]
@@ -224,7 +246,7 @@ impl Sweep<'_> {
 
     async fn observation_events(self, report: &mut Report) -> anyhow::Result<()> {
         let Self { pool, now, batch } = self;
-        // Node locks match ingestion's first lock and serialize counters and fences.
+        // Node locks match ingestion's (`lock_observation_node`) and serialize counters and fences.
         let nodes: Vec<Uuid> = sqlx::query_scalar(&format!(
             r#"SELECT DISTINCT o.node_id FROM observation_events o
       JOIN execution_attempts e USING(attempt_id) JOIN retention_closed_attempts c USING(attempt_id)
@@ -244,10 +266,7 @@ impl Sweep<'_> {
             sqlx::query("SET LOCAL aq.row_retention='on'")
                 .execute(&mut *tx)
                 .await?;
-            sqlx::query("SELECT id FROM nodes WHERE id=$1 FOR UPDATE")
-                .bind(node)
-                .execute(&mut *tx)
-                .await?;
+            lock_observation_node(&mut tx, *node).await?;
             let ids: Vec<Uuid> = sqlx::query_scalar(&format!(r#"SELECT o.event_id FROM observation_events o
           JOIN execution_attempts e USING(attempt_id) JOIN retention_closed_attempts c USING(attempt_id)
           WHERE o.node_id=$4 AND o.recorded_at_ms<$2 AND {ELIGIBLE} ORDER BY o.sequence LIMIT $3"#))
@@ -258,11 +277,20 @@ impl Sweep<'_> {
                 .await?
                 .rows_affected();
             report.insert("observation_facts", n);
-            let n = sqlx::query("DELETE FROM observation_events WHERE event_id=ANY($1)")
-                .bind(&ids)
-                .execute(&mut *tx)
-                .await?
-                .rows_affected();
+            // Each deleted event leaves its attempt's quota share too.
+            let gone: Vec<(Uuid, i64)> = sqlx::query_as(
+                "WITH gone AS (DELETE FROM observation_events WHERE event_id=ANY($1) RETURNING attempt_id) \
+                 SELECT attempt_id,count(*) FROM gone GROUP BY attempt_id ORDER BY attempt_id",
+            )
+            .bind(&ids)
+            .fetch_all(&mut *tx)
+            .await?;
+            let mut n = 0;
+            for (attempt, events) in gone {
+                let held = observation_quota::Held { events, bytes: 0 };
+                observation_quota::uncharge(&mut tx, *node, attempt, held).await?;
+                n += events as u64;
+            }
             report.insert("observation_events", n);
             sqlx::query("UPDATE observation_nodes SET event_count=event_count-$2 WHERE node_id=$1")
                 .bind(node)
@@ -356,10 +384,10 @@ impl Sweep<'_> {
         sqlx::query("SET LOCAL aq.row_retention='on'")
             .execute(&mut *tx)
             .await?;
-        // Lock nodes before their accounting rows, as ingestion does. Candidates
+        // Lock nodes as ingestion does (`lock_observation_node`). Candidates
         // whose attempts are not all fenced/eligible or still have events stay put.
         let query = format!(
-            r#"SELECT p.node_id,p.message_id,p.charged_bytes FROM observation_packet_retention p
+            r#"SELECT p.node_id,p.message_id,p.charged_bytes,p.attempt_ids FROM observation_packet_retention p
       WHERE p.recorded_at_ms<$2 AND cardinality(p.attempt_ids)>0
       AND NOT EXISTS(SELECT 1 FROM unnest(p.attempt_ids) a(id) WHERE NOT EXISTS(
         SELECT 1 FROM execution_attempts e JOIN retention_closed_attempts c USING(attempt_id) WHERE e.attempt_id=a.id AND {ELIGIBLE}))
@@ -376,10 +404,7 @@ impl Sweep<'_> {
         for row in &rows {
             let node: Uuid = row.get("node_id");
             let message: Uuid = row.get("message_id");
-            sqlx::query("SELECT id FROM nodes WHERE id=$1 FOR UPDATE")
-                .bind(node)
-                .execute(&mut *tx)
-                .await?;
+            lock_observation_node(&mut tx, node).await?;
             let charge: Option<i64> = sqlx::query_scalar("DELETE FROM observation_packet_retention WHERE node_id=$1 AND message_id=$2 RETURNING charged_bytes")
             .bind(node)
             .bind(message)
@@ -400,6 +425,14 @@ impl Sweep<'_> {
             .bind(charge)
             .execute(&mut *tx)
             .await?;
+            // Ingest charged a one-attempt packet to its attempt's share.
+            if let [attempt] = row.get::<Vec<Uuid>, _>("attempt_ids")[..] {
+                let held = observation_quota::Held {
+                    events: 0,
+                    bytes: charge,
+                };
+                observation_quota::uncharge(&mut tx, node, attempt, held).await?;
+            }
             deleted += 1;
         }
         tx.commit().await?;

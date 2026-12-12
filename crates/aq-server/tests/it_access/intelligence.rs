@@ -49,6 +49,7 @@ fn registry(path: Option<std::path::PathBuf>) -> IntelligenceConfig {
             allow_enrolled_nodes: false,
             secret_file: path,
             delivery_mode: None,
+            local_endpoint: false,
         }],
         qualified_harnesses: vec![],
     }
@@ -98,6 +99,8 @@ async fn setup(reg: IntelligenceConfig) -> (TestDb, AppState, Router) {
 }
 mod enrollment;
 mod observations;
+#[cfg(feature = "provider_records")]
+mod provider_records;
 mod requests;
 use enrollment::{Node, enrolled_inventory, inventory_of};
 use requests::{Session, call, configured, machine, register};
@@ -203,9 +206,23 @@ async fn installed_inventory_is_current_boot_bound_does_not_authorize_keys_and_l
     let state = configured(&state, &reg);
     let admin = aq_server::build_admin_router(state.clone());
     assert_eq!(register(&admin, Session::Owner).await, StatusCode::OK);
-    let worker = aq_server::build_worker_router(state);
-    let body = node.inventory_body();
+    let worker = aq_server::build_worker_router(state.clone());
+    let mut body = node.inventory_body();
+    body["storage"] = json!({"disk_total_bytes":100,"disk_used_bytes":86,"disk_free_bytes":14,"disk_reserved_bytes":0});
+    let reports = state.store.hold_report_connections_for_testing().await;
+    assert_eq!(
+        node.submit(&worker, body.clone()).await.0,
+        StatusCode::SERVICE_UNAVAILABLE,
+    );
+    drop(reports);
     let first = node.verify_inventory(&worker, &body).await;
+    let used_bps: i32 =
+        sqlx::query_scalar("SELECT used_bps FROM node_storage_reports WHERE node_id=$1")
+            .bind(node.identity.node_id)
+            .fetch_one(&db.pool().await)
+            .await
+            .unwrap();
+    assert_eq!(used_bps, 8600);
     // A node's credential presence does not grant owner provisioning authority.
     let (_, view) = call(&admin, "/api/intelligence/registry", None, Session::Owner).await;
     assert_eq!(view["credentials"][0]["provisionable"], false);

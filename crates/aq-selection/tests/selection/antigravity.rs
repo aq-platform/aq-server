@@ -14,6 +14,10 @@ fn qualified() -> InstalledHarness {
 
 #[test]
 fn catalog_refuses_unknown_versions_adapters_and_missing_confinement() {
+    assert_eq!(
+        ANTIGRAVITY_ADAPTER,
+        "aq.antigravity-docker-result-local-adapter"
+    );
     let mut h = qualified();
     assert_eq!(validate_antigravity(&h), Ok(()));
     for version in ["", "unknown", "1.5.24", "1.5.26", "latest"] {
@@ -22,6 +26,8 @@ fn catalog_refuses_unknown_versions_adapters_and_missing_confinement() {
     }
     h = qualified();
     h.adapter = artifact("unknown-adapter");
+    assert_eq!(validate_antigravity(&h), Err(AntigravityError::Adapter));
+    h.adapter = artifact("aq.antigravity-result-local-adapter");
     assert_eq!(validate_antigravity(&h), Err(AntigravityError::Adapter));
     h = qualified();
     h.capabilities.push(aq_session_protocol::Capability {
@@ -78,6 +84,23 @@ fn owner_route_selects_only_the_qualified_advertised_container() {
         ("antigravity", "google", ANTIGRAVITY_VERSION)
     );
     assert_eq!(recheck(input.placement.as_ref().unwrap(), &choice), Ok(()));
+    // Bundled Antigravity 1.5.25 needs no per-template harness opt-in.
+    let mut bundled = input.clone();
+    let placement = bundled.placement.as_mut().unwrap();
+    placement.node_harnesses = Some(placement.templates[0].harnesses.clone());
+    placement.templates[0].harnesses.clear();
+    assert!(select(&fx, &bundled).unwrap().resolved.is_some());
+    assert_eq!(
+        recheck(bundled.placement.as_ref().unwrap(), &choice),
+        Ok(())
+    );
+    bundled.placement.as_mut().unwrap().node_harnesses = Some(vec![]);
+    assert!(select(&fx, &bundled).unwrap().resolved.is_none());
+    assert_eq!(
+        recheck(bundled.placement.as_ref().unwrap(), &choice),
+        Err("node_missing_selected_harness_version")
+    );
+
     let mut subscription = input.clone();
     subscription.credentials[0].kind = CredentialKind::SubscriptionLogin;
     assert!(select(&fx, &subscription).unwrap().resolved.is_some());

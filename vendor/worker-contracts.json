@@ -1,16 +1,15 @@
 {
   "source_repository": "aq-worker",
-  "source_revision": "e192de5cb5cfb46a35ae2fdf7c6b0f16bb4f945c",
-  "method": "Verified merged worker source; public package source inventories match the daemon vendored packages.",
+  "source_revision": "0342db018a654e005098aaa7bbf5714f969b56f8",
+  "method": "Public package sources and inventories verified against the pinned merged worker source archive; Cargo manifests retain server dependency pins.",
   "packages": [
     {
       "name": "aq-worker-protocol",
       "version": "0.2.1",
-      "archive_sha256": "f51abb177b7200ee74f0f85fcc67e42c33b83019cef7a2e9bc69082c625337e4",
       "files": [
         {
           "path": ".cargo_vcs_info.json",
-          "sha256": "dc698a697281cb714c670499ea141b0ccbf76c59af6a03ba841d1b93532c08df"
+          "sha256": "f3bc7f8370d2e1cef3ec48725a5df7fc7a289be887f9953c7a005551bf4a5668"
         },
         {
           "path": "Cargo.lock",
@@ -54,7 +53,7 @@
         },
         {
           "path": "src/retained_git.rs",
-          "sha256": "8e4bfe9af214db035b300dede9446af16c725c5469f4db11d78d39f6a97697f5"
+          "sha256": "966171d2cd9a1b6c480d36c4968e07e1496394119b4d4eb4e144bafc28d2b933"
         },
         {
           "path": "src/testing.rs",
@@ -66,25 +65,29 @@
         },
         {
           "path": "tests/m4.rs",
-          "sha256": "37604a4dda663d5050068c1963e2d84a57cd31f6d48f26a4860582200351e6a9"
+          "sha256": "c952c43ba5d2013dfec4ac885894937929ec52cd9de2323e6aa703b20ecc4d00"
         }
       ]
     },
     {
       "name": "aq-protocol",
-      "version": "0.1.5",
+      "version": "0.1.7",
       "files": [
         {
           "path": "Cargo.toml",
-          "sha256": "6325165379aee380fa855489e00bf3a52928d82396f33070109db516ea505933"
+          "sha256": "f2312357511a993cc9e0e7d4b0d6e6b849cbba34e47b9bab829776e8b632cb22"
+        },
+        {
+          "path": "Cargo.toml.orig",
+          "sha256": "b345695f1764fcc72b4a752702e32ee68db86436a0808db9e7675df8452a0610"
         },
         {
           "path": "fixtures/machine-v1.json",
-          "sha256": "54a8d0ac52beedf3be5436bf456b005e6ac5d73bf241c4371a13fd614aa1a719"
+          "sha256": "dea00bb35eda4039c92e11140c13b9e21e018185eb04d3222b914ca994d1cabf"
         },
         {
           "path": "src/lib.rs",
-          "sha256": "c457c3423faea2431c5a1fd847b42eb3599ed30f4cfd9dd2da29c39e96d15c3d"
+          "sha256": "e84471c71cdaecdb372ad057522fdb244b37d63ac172a411a73c4708bd06d24f"
         }
       ]
     }

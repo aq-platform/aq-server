@@ -149,7 +149,7 @@ the saved node identity and authenticates it with a correlated worker probe,
 without marking the worker online. Missing, malformed or stale credentials are
 refused while preserving identities. Recover the original credential, or use
 fresh state, secrets and a Compose project; seed does not silently enroll a
-replacement node. Configure an actual worker for MS0/MS1; any other registered
+replacement node. Configure an actual worker for MS0/AQ; any other registered
 project is bound with `scripts/bind-project.py PROJECT_ID` (dry run; `--apply`
 saves the binding and prints the `[profiled_execution] projects` entry). E0
 establishes local service integration, not a model-backed execution claim.
@@ -194,23 +194,23 @@ does not read a sibling checkout. `AQ_WORKER_BIN=/absolute/path/to/aq-worker`
 explicitly selects a development executable; the command prints that override.
 Official artifact checks reject local executable/source overrides.
 
-## Re-pin the ms1 sandbox template or session-host helper
+## Re-pin the aq sandbox template or session-host helper
 
-On the `aq-ms1` stack the sandbox template image digest and the session-host
-helper pin (`aq.ms1-host/aq-session-host`: digest, bytes, path) sit inside
+On the `aq` stack the sandbox template image digest and the session-host
+helper pin (`aq.host/aq-session-host`: digest, bytes, path) sit inside
 several definition bodies of the vault config and in the node's `native.json`.
-`scripts/ms1-repin-template.py` rewrites both consistently: changed bodies get
+`scripts/repin-template.py` rewrites both consistently: changed bodies get
 a new version, every reference follows, and the `[profiled_execution]` and
 `[intelligence]` revisions go up by one. It changes nothing in place. Like
-`scripts/ms1-repin-project.py` (project commit pins), it needs the server
+`scripts/repin-project.py` (project commit pins), it needs the server
 recreated afterwards. The server is unavailable for about a minute.
 
-Paths below are the ms1 defaults. `compose.sh` is the copy your rollout uses
+Paths below are the aq defaults. `compose.sh` is the copy your rollout uses
 (see [the live authoring runbook](operations/0013-live-authoring-runbook.md),
 4.3). Run everything as the stack's operator.
 
 ```sh
-B=~/.local/share/aq-ms1
+B=~/.local/share/aq
 N=$B/node/config                          # installed node files
 W=$B/runtime-manual/aq-worker              # the installed node executable
 OUT=$B/repin-$(date -u +%Y%m%dT%H%M%SZ)   # new, private output directory
@@ -228,7 +228,7 @@ API=http://127.0.0.1:28080
 
    ```sh
    mkdir -p -m 0700 "$OUT" "$OUT/before"
-   docker exec aq-ms1-server-1 cat /vault/settlement/config.toml > "$OUT/before/config.toml"
+   docker exec aq-server-1 cat /vault/settlement/config.toml > "$OUT/before/config.toml"
    cp -p "$N"/*.json "$OUT/before/"
    chmod 0600 "$OUT"/before/*
    ```
@@ -238,7 +238,7 @@ API=http://127.0.0.1:28080
    `--helper-path`. It refuses when nothing would change.
 
    ```sh
-   scripts/ms1-repin-template.py "$OUT/before/config.toml" "$OUT/before/native.json" "$OUT/new" \
+   scripts/repin-template.py "$OUT/before/config.toml" "$OUT/before/native.json" "$OUT/new" \
      --template-digest NEW_HEX --old-template-digest OLD_HEX \
      --helper-path /path/to/new/aq-session-host
    ```
@@ -261,8 +261,8 @@ API=http://127.0.0.1:28080
 
    ```sh
    tag=$(date -u +%Y%m%dT%H%M%SZ)
-   image=$(docker inspect aq-ms1-server-1 --format '{{.Config.Image}}')
-   docker run --rm -i --user 10001 --entrypoint sh -v aq-ms1_dev_vault:/vault "$image" \
+   image=$(docker inspect aq-server-1 --format '{{.Config.Image}}')
+   docker run --rm -i --user 10001 --entrypoint sh -v aq_dev_vault:/vault "$image" \
      -c "umask 077; cp -p /vault/settlement/config.toml /vault/settlement/config.toml.bak-repin-$tag && cat > /vault/settlement/config.toml.next && mv /vault/settlement/config.toml.next /vault/settlement/config.toml" \
      < "$OUT/new/config.toml"
    ```
@@ -288,16 +288,16 @@ API=http://127.0.0.1:28080
    stop it first if one runs), then **restart the worker**:
 
    ```sh
-   systemctl --user stop aq-node@ms1.service
+   systemctl --user stop aq-node@aq.service
    install -m 0600 "$OUT"/new/{native,composite,inventory}.json "$N"/
    [ -f "$OUT/new/codex-composite.json" ] && install -m 0600 "$OUT/new/codex-composite.json" "$N"/
-   systemctl --user start aq-node@ms1.service
-   systemctl --user status aq-node@ms1.service
+   systemctl --user start aq-node@aq.service
+   systemctl --user status aq-node@aq.service
    ```
 
    `adapter.json` does not change. If a controller was started by hand with
-   `scripts/ms1-demo.sh node`, use `scripts/ms1-demo.sh node-stop` and
-   `scripts/ms1-demo.sh node` instead of systemd.
+   `scripts/demo.sh node`, use `scripts/demo.sh node-stop` and
+   `scripts/demo.sh node` instead of systemd.
 
 **Roll back** by re-pinning forward. The script only raises revisions and the
 server refuses changed content under an old version, so putting the old
@@ -330,7 +330,7 @@ mistake. `compose.dev.yaml` overrides it to `development`.
 The vault's `[server] public_origin` is the CSRF origin. `scripts/dev-stack.py
 prepare` derives it from `AQ_DEV_SERVER_URL` (else
 `http://127.0.0.1:$AQ_DEV_ADMIN_PORT`) when it first writes the vault, so a stack
-published on another port (MS1: 28080) accepts its own browser writes. A replay
+published on another port (AQ: 28080) accepts its own browser writes. A replay
 keeps the first origin. With `AQ_DEV_REPLACE_OPERATOR_SECTION=1` a new origin is
 written to both copies the server may read: `config.toml` and the settlement
 copy (`/vault/settlement/config.toml`). Dev auth alone also accepts the other
@@ -349,6 +349,15 @@ only real overload, with the retryable 503/429 each route already used:
 | `/api/v1/terminals/.../tail`, info, output | pool-bound | - | 4 connections; tail waits up to 1 s for the node lock |
 
 Playbook inspection no longer also takes the playbook work budget (2).
+
+## Checkpoint recovery
+
+The checkpoint recovery sweep accepts a top-level vault `config.toml` key,
+`checkpoint_recovery_projects = ["<project UUID>"]`. It filters candidates by
+the attempt's pinned project before pagination. Omitting the key or setting
+`checkpoint_recovery_projects = []` keeps the global sweep enabled. Restart the
+server after changing the vault configuration. This only scopes the recovery
+sweep; checkpoint evaluation and its existing action guards are unchanged.
 
 ## Tests
 

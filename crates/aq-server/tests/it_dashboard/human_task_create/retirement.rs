@@ -44,6 +44,7 @@ pub(super) async fn check_epic_retirement_registration(
     registration.verify_nodes(principal).await;
     registration.check_settlement().await;
     at.check_released_before_decision(project).await;
+    at.check_restore_keeps_newer_gate_content(project).await;
 }
 const REPOSITORIES: [&str; 5] = [
     "Acme/service",
@@ -111,6 +112,20 @@ impl At<'_> {
             .json()
             .await
             .unwrap()
+    }
+    /// Every history entry of `id`, page by page.
+    async fn history(&self, id: Uuid) -> Vec<Value> {
+        let mut items = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let query = cursor.map_or("?limit=100".into(), |c| format!("?limit=100&cursor={c}"));
+            let page = self.graph_node(id, &format!("/history{query}")).await;
+            items.extend(page["items"].as_array().unwrap().iter().cloned());
+            match page["next_cursor"].as_str() {
+                Some(next) => cursor = Some(next.to_owned()),
+                None => return items,
+            }
+        }
     }
     /// One task edit outside the retirement workflow, as ordinary work and
     /// its settlement make it.

@@ -25,6 +25,32 @@ enabled = false
 "#;
 
 #[test]
+fn checkpoint_recovery_projects_default_empty_and_validate_uuids() {
+    assert!(
+        load(vault_with(VALID).path())
+            .unwrap()
+            .checkpoint_recovery_projects
+            .is_empty()
+    );
+    let configured = |value: &str| format!("checkpoint_recovery_projects = {value}\n{VALID}");
+    assert!(
+        load(vault_with(&configured("[]")).path())
+            .unwrap()
+            .checkpoint_recovery_projects
+            .is_empty()
+    );
+    let projects = [uuid::Uuid::new_v4(), uuid::Uuid::new_v4()];
+    let value = format!("[\"{}\", \"{}\"]", projects[0], projects[1]);
+    assert_eq!(
+        load(vault_with(&configured(&value)).path())
+            .unwrap()
+            .checkpoint_recovery_projects,
+        projects
+    );
+    assert!(load(vault_with(&configured("[\"invalid-project\"]")).path()).is_err());
+}
+
+#[test]
 fn standalone_reviews_require_retained_private_keys_without_playbooks() {
     use std::os::unix::fs::PermissionsExt;
     let dir = vault_with(VALID);

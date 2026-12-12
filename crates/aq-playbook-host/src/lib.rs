@@ -94,6 +94,15 @@ pub trait DomainHost: Host {
 }
 pub use aq_playbooks_runner::MemoryStorage;
 
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BindingSet {
+    pub artifacts: Vec<Artifact>,
+    pub removed: Vec<String>,
+    pub authority: Authority,
+    pub now_ms: i64,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("invalid embedding request or limits")]
@@ -181,6 +190,10 @@ impl Limits {
 pub enum Request {
     Install {
         artifact: Box<Artifact>,
+    },
+    /// Install and switch a whole authored set at one engine revision.
+    PublishBindings {
+        set: Box<BindingSet>,
     },
     Activate {
         binding: String,
@@ -322,7 +335,6 @@ enum Envelope {
         request: Request,
         reply: oneshot::Sender<Result<Value, Error>>,
     },
-    #[cfg(feature = "playbook_calls")]
     ActiveArtifacts {
         bindings: Vec<String>,
         reply: oneshot::Sender<Result<std::collections::BTreeMap<String, Artifact>, Error>>,
@@ -545,7 +557,18 @@ impl Owner {
         {
             return Err(Error::Invalid);
         }
-        if !bounded_json(&request, self.shared.limits.request_bytes) {
+        let request_bytes = self.shared.limits.request_bytes;
+        let bounded = match &request {
+            Request::PublishBindings { set } => {
+                bounded_json(&(&set.removed, &set.authority, set.now_ms), request_bytes)
+                    && set.artifacts.iter().all(|artifact| {
+                        accepts(&self.shared.registry, &artifact.content.registry)
+                            && bounded_json(artifact, request_bytes)
+                    })
+            }
+            _ => bounded_json(&request, request_bytes),
+        };
+        if !bounded {
             return Err(Error::Invalid);
         }
         let (reply, receiver) = oneshot::channel();
@@ -571,7 +594,6 @@ impl Owner {
             .map_err(|_| Error::Stopped)?
     }
     /// Reads the artifacts selected by the requested bindings in one engine snapshot.
-    #[cfg(feature = "playbook_calls")]
     pub async fn active_artifacts(
         &self,
         bindings: &[String],
@@ -1225,7 +1247,7 @@ pub fn served_command<'a>(registry: &'a Registry, name: &str) -> Option<&'a Comm
 
 /// Exact host contracts, including the pinned Host9 work.read on Host10 so
 /// the existing routing artifact can be installed in the new namespace, and
-/// the catalog 2.9.0 work.read the delivery source is authored against (and
+/// the milestone 2.12.0 work.read and catalog 2.9.0's (and
 /// 2.8.0's, 2.7.0's and 2.6.0's, which artifacts sealed before 2.9.0 keep).
 /// A delivery namespace (2.3.0, or 2.5.0 with environments) also takes catalog
 /// 2.10.0's `branch.renumber_migrations`, the one command 2.10.0 adds. With
@@ -1265,6 +1287,7 @@ pub fn accepts_command(registry: &Registry, contract: &CommandContract) -> bool 
         let v2_9 = include_str!("../../../vendor/aq-host-catalog-2.9.0/registry.json");
         let delivery = || {
             pinned(&DELIVERY_2_9, v2_9)
+                || milestone_work_read() == contract
                 || pinned(&DELIVERY_2_8, v2_8)
                 || pinned(&DELIVERY_2_7, v2_7)
                 || pinned(&DELIVERY_2_6, v2_6)
@@ -1277,6 +1300,24 @@ pub fn accepts_command(registry: &Registry, contract: &CommandContract) -> bool 
         };
     }
     false
+}
+
+/// The installation's milestone read extends only the delivery facts. Match
+/// the whole contract, as for the vendored historical reads above.
+fn milestone_work_read() -> &'static CommandContract {
+    static CONTRACT: OnceLock<CommandContract> = OnceLock::new();
+    CONTRACT.get_or_init(|| {
+        let registry: Registry = serde_json::from_str(include_str!(
+            "../../../vendor/aq-host-catalog-2.9.0/registry.json"
+        ))
+        .expect("vendored AQ host catalog parses");
+        let mut value = serde_json::to_value(&registry.commands["work.read"])
+            .expect("delivery read serializes");
+        value["version"] = serde_json::json!("2.12.0");
+        value["outcomes"]["observed"]["properties"]["facts"]["properties"]["milestone_handin_complete"] =
+            serde_json::json!({"type":"boolean"});
+        serde_json::from_value(value).expect("milestone delivery read parses")
+    })
 }
 
 pub fn plugins_match(registry: &Registry, artifact: &Registry) -> bool {

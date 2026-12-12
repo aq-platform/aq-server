@@ -96,12 +96,12 @@ struct Register {
     markdown: String,
     commands: BTreeSet<String>,
     events: BTreeSet<String>,
-    #[cfg(feature = "playbook_calls")]
     #[serde(default)]
     callees: Vec<String>,
 }
 
-fn name(what: &str, value: &str, max: usize) -> Result<(), Error> {
+pub(crate) fn source_name(what: &str, value: &str) -> Result<(), Error> {
+    let max = 128;
     let fits = !value.is_empty()
         && value.len() <= max
         && !value.chars().any(|c| c.is_control() || c == '/');
@@ -120,8 +120,8 @@ async fn register<S: Server, O, E: From<Error>>(
     _: O,
     Json(body): Json<Register>,
 ) -> Result<Json<Value>, E> {
-    name("id", &body.id, 128)?;
-    name("binding", &body.binding, 128)?;
+    source_name("id", &body.id)?;
+    source_name("binding", &body.binding)?;
     if body.purpose.trim().is_empty() || body.purpose.len() > 1024 {
         return Err(Error::Invalid("purpose must be 1 to 1024 bytes".into()).into());
     }
@@ -141,7 +141,6 @@ async fn register<S: Server, O, E: From<Error>>(
         events: body.events,
         capabilities,
         facts: vec![],
-        #[cfg(feature = "playbook_calls")]
         callees: body.callees,
         revision: 0,
     };
@@ -162,6 +161,8 @@ async fn register<S: Server, O, E: From<Error>>(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Markdown {
+    #[serde(default)]
+    callees: Option<Vec<String>>,
     markdown: String,
     expected_revision: u64,
     /// Optional: a repeat of the same edit answers as the first did.
@@ -182,6 +183,7 @@ async fn markdown<S: Server, O, E: From<Error>>(
         &body.markdown,
         body.expected_revision,
         operation,
+        body.callees.as_deref(),
     )
     .await?;
     complete::author(&s, &id).await?;

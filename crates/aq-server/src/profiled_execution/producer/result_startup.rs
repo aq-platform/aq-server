@@ -107,6 +107,16 @@ fn recipe_matches(opt: &OptIn, adapter: &ArtifactRef) -> Result<bool, AppError> 
                 )?
         }
         profile => {
+            #[cfg(feature = "provider_records")]
+            if aq_harness_catalog::catalog().harnesses.iter().any(|h| {
+                h.result_profile == profile
+                    && h.adapter_id == adapter.id.as_str()
+                    && h.bundle_recipe.id == recipe.id.as_str()
+                    && h.bundle_recipe.version == recipe.version.as_str()
+                    && h.bundle_recipe.digest == recipe.digest.as_str()
+            }) {
+                return Ok(true);
+            }
             version_one
                 && DOCKER_LOCAL_PROFILES
                     .iter()
@@ -174,14 +184,14 @@ pub(super) fn for_adapter(
         .profiled_execution
         .as_ref()
         .ok_or_else(|| refused("profiled configuration missing"))?;
+    let definitions =
+        crate::profiled_execution::definitions::with_generated(state, &config.definition_bodies);
     // A derived adapter (spec 0017) reports as the boot adapter it derives from.
     #[cfg(feature = "project_environments")]
-    let adapter = &(aq_environments::boot_adapter(
-        adapter,
-        config.definition_bodies.iter().map(Definition::artifact),
-    ))
-    .unwrap_or_else(|| adapter.clone());
-    from_definitions(adapter, &config.definition_bodies)
+    let adapter =
+        &(aq_environments::boot_adapter(adapter, definitions.iter().map(Definition::artifact)))
+            .unwrap_or_else(|| adapter.clone());
+    from_definitions(adapter, &definitions)
 }
 impl ReportingInstruction {
     pub fn validate_rendered(&self, count: usize, bytes: &[u8]) -> Result<(), AppError> {

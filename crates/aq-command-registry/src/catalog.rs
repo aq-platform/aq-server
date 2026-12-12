@@ -112,6 +112,8 @@ mod collaboration;
 mod dashboard;
 mod identity;
 mod operations;
+#[cfg(feature = "research_loops")]
+mod project_execution;
 mod results;
 mod settings;
 mod tasks;
@@ -129,6 +131,8 @@ pub fn catalog() -> Vec<CommandSpec> {
     .concat();
     commands.extend(settings::commands());
     commands.extend(operations::held_slot_diagnostics());
+    #[cfg(feature = "research_loops")]
+    commands.push(project_execution::COMMAND);
     commands.extend(operations::receipt_recoveries());
     // Every supervisor lists projects here, with full access too.
     for c in commands.iter_mut().filter(|c| c.name == "project.list") {
@@ -168,6 +172,8 @@ pub fn catalog() -> Vec<CommandSpec> {
     }
     #[cfg(feature = "project_environments")]
     commands.extend(environments());
+    #[cfg(feature = "provider_records")]
+    commands.extend(provider_records());
     for command in &mut commands {
         let path = match command.name {
             "result.list" => "/v1/supervisor/read/api/human/results",
@@ -207,6 +213,7 @@ pub fn catalog() -> Vec<CommandSpec> {
             command.supervisor = Some(Route { path, ..owner });
         }
     }
+    settings::deprecate(&mut commands);
     commands
 }
 
@@ -291,4 +298,61 @@ fn environments() -> [CommandSpec; 2] {
         Route::get("/v1/agent/environments/try/{job_id}", &[]),
     );
     [queue, show]
+}
+
+/// Spec 0022 §2: provider records, one per provider account. The server
+/// generates the credential, adapter definitions, harness qualifications and
+/// accounting sources from the harness catalog; a change applies at the next
+/// admission fence without a restart. Never granted to an agent.
+#[cfg(feature = "provider_records")]
+fn provider_records() -> [CommandSpec; 5] {
+    const GRANT: &str = "intelligence.admin";
+    let list = read(
+        "provider.list",
+        GRANT,
+        TargetRule::Own,
+        "List the provider records (one per account): provider, credential kind, machines and whether each is enabled (owner)",
+    )
+    .with_owner(Some(Route::get("/api/provider-records", &[])));
+    let show = read(
+        "provider.show",
+        GRANT,
+        TargetRule::Own,
+        "One provider record with the harnesses, adapter definitions, harness qualifications and accounting sources generated for it (owner)",
+    )
+    .with_owner(Some(Route::get("/api/provider-records/{record_id}", &[])));
+    [
+        owner_write(
+            "provider.login.import",
+            GRANT,
+            "Import the provider CLI login file as the newest stored version; supersedes older leases (owner)",
+            post_route(
+                "/api/provider-records/login/import",
+                &[],
+                r#"{"type":"object","additionalProperties":false,"required":["operation_id","provider","login"],"properties":{"operation_id":{"type":"string","format":"uuid"},"provider":{"type":"string"},"record_id":{"type":"string","format":"uuid"},"login":{"type":"string","description":"Private provider CLI login file bytes, never journaled"}}}"#,
+            ),
+        ),
+        owner_write(
+            "provider.add",
+            GRANT,
+            "Add a provider account: provider, credential kind (a harness catalog route), account and endpoint references, machines (\"all\" or a list of machine ids), an optional login or key file on the server host, or a host and port per machine for a credential-free local endpoint. The server generates its credential, adapter definitions, harness qualifications and accounting sources; new starts see it at the next admission fence, without a restart. Retry with the same operation_id (owner)",
+            post_route(
+                "/api/provider-records",
+                &[],
+                r#"{"type":"object","additionalProperties":false,"required":["operation_id","provider","credential_kind","account_reference","endpoint_reference","machines"],"properties":{"operation_id":{"type":"string","format":"uuid","description":"Your ID for this add; repeat it to retry safely"},"provider":{"type":"string","minLength":1,"maxLength":512,"description":"Provider id, as the harness catalog routes it (anthropic, openai, google, ollama...)"},"credential_kind":{"type":"string","minLength":1,"maxLength":512,"description":"A harness catalog credential kind for this provider (claude_oauth_token, codex_chatgpt_auth, antigravity_oauth_token, api_key, none)"},"account_reference":{"type":"string","minLength":1,"maxLength":512},"endpoint_reference":{"type":"string","minLength":1,"maxLength":512},"machines":{"description":"\"all\" or a list of machine ids","oneOf":[{"const":"all"},{"type":"array","minItems":1,"items":{"type":"string","format":"uuid"}}]},"source_file":{"type":"string","minLength":2,"maxLength":4096,"description":"The shared login or key file on the server host (absolute path); never for a local endpoint"},"local_endpoints":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["machine","host","port"],"properties":{"machine":{"type":"string","format":"uuid"},"host":{"type":"string","minLength":1,"maxLength":255},"port":{"type":"integer","minimum":1,"maximum":65535}}},"description":"Host and port per machine, for a credential-free local endpoint only"}}}"#,
+            ),
+        ),
+        owner_write(
+            "provider.remove",
+            GRANT,
+            "Disable a provider record: new starts no longer select its credential; attempts already reserved keep their frozen view. Retry with the same operation_id (owner)",
+            post_route(
+                "/api/provider-records/remove",
+                &[],
+                r#"{"type":"object","additionalProperties":false,"required":["operation_id","record_id"],"properties":{"operation_id":{"type":"string","format":"uuid","description":"Your ID for this removal; repeat it to retry safely"},"record_id":{"type":"string","format":"uuid"}}}"#,
+            ),
+        ),
+        list,
+        show,
+    ]
 }

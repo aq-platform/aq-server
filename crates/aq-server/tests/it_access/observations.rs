@@ -814,12 +814,14 @@ async fn worker_route_requires_node_credentials_and_rejects_wrong_packet_scope()
         .unwrap();
     assert_eq!(r.status(), StatusCode::FORBIDDEN);
     assert_eq!(counts(&f).await, (0, 0));
+    let reports = f.state.store.hold_report_connections_for_testing().await;
     let r = router
         .clone()
         .oneshot(request(&f.credential, bytes.clone()))
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
+    drop(reports);
     assert_eq!(r.headers()["cache-control"], "no-store");
     let got: Receipt =
         serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 2048).await.unwrap()).unwrap();
@@ -1531,6 +1533,7 @@ mod accounting {
                     allow_enrolled_nodes: false,
                     secret_file: None,
                     delivery_mode: None,
+                    local_endpoint: false,
                 }],
                 accounting,
                 ..Default::default()
@@ -1620,6 +1623,72 @@ mod accounting {
     }
 
     #[tokio::test]
+    async fn enrollment_outage_does_not_acknowledge_and_drop_the_workers_source() {
+        use aq_server::platform_diagnostics::ring_layer;
+        use http_body_util::BodyExt;
+        use tracing::instrument::WithSubscriber;
+        use tracing_subscriber::layer::SubscriberExt;
+        let (mut f, _) = seeded(Some(true)).await;
+        install(
+            &mut f,
+            aq_selection::CredentialKind::SubscriptionLogin,
+            vec![],
+        );
+        let source = catalog::source_for_attempt(&f.state, f.profiled.offer.binding.attempt_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let p = packet(&f, vec![event(&source, 1, 10)]);
+        let pool = f.db.pool().await;
+        // Fail only source enrollment, leaving batch ingestion available. The
+        // old handler swallowed this error and acknowledged UnknownSource.
+        sqlx::query("CREATE FUNCTION telemetry_enrollment_outage() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'source enrollment unavailable' USING ERRCODE='40001'; END; $$")
+            .execute(&pool).await.unwrap();
+        sqlx::query("CREATE TRIGGER telemetry_enrollment_outage BEFORE INSERT ON observation_sources FOR EACH ROW EXECUTE FUNCTION telemetry_enrollment_outage()")
+            .execute(&pool).await.unwrap();
+        let subscriber = tracing_subscriber::registry().with(ring_layer());
+        assert_eq!(
+            send(&f, &p).with_subscriber(subscriber).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(counts(&f).await, (0, 0));
+        let diagnostic = aq_server::build_admin_router(f.state.clone())
+            .oneshot(
+                Request::get("/api/platform/diagnostics")
+                    .header("x-aq-dev-email", "owner@localhost")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(diagnostic.status(), StatusCode::OK);
+        let diagnostic: Value =
+            serde_json::from_slice(&diagnostic.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert!(
+            diagnostic["server_log"]["lines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|line| {
+                    let line = line["text"].as_str().unwrap();
+                    line.contains("telemetry ingress refused")
+                        && line.contains("overloaded")
+                        && line.contains(&f.node.node_id.to_string())
+                        && line.contains(&f.node.boot_id.to_string())
+                })
+        );
+        sqlx::query("DROP FUNCTION telemetry_enrollment_outage() CASCADE")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(send(&f, &p).await, StatusCode::OK);
+        assert_eq!(counts(&f).await, (1, 1));
+        assert_eq!(send(&f, &p).await, StatusCode::OK);
+        assert_eq!(counts(&f).await, (1, 1));
+    }
+
+    #[tokio::test]
     async fn delivered_entry_identity_is_enrolled_and_its_events_are_stall_progress() {
         use aq_server::stall::{
             engine::{Ports, Target},
@@ -1651,7 +1720,22 @@ mod accounting {
         assert!(f.state.config.intelligence.is_none());
         let turn = ObservationKind::TurnBoundary { in_turn: true };
         let refused = packet(&f, vec![observed(&unregistered, 1, turn.clone())]);
-        assert_eq!(send(&f, &refused).await, StatusCode::OK);
+        {
+            use aq_server::platform_diagnostics::{LogRing, ring_layer};
+            use tracing::instrument::WithSubscriber;
+            use tracing_subscriber::layer::SubscriberExt;
+            let subscriber = tracing_subscriber::registry().with(ring_layer());
+            assert_eq!(
+                send(&f, &refused).with_subscriber(subscriber).await,
+                StatusCode::OK
+            );
+            assert!(LogRing::global().recent(10_000).0.iter().any(|line| {
+                line.text.contains("telemetry source refused")
+                    && line.text.contains("UnknownSource")
+                    && line.text.contains(&f.node.node_id.to_string())
+                    && line.text.contains(&f.node.boot_id.to_string())
+            }));
+        }
         assert_eq!(counts(&f).await, (1, 0));
         let before = evidence(&f).await;
         assert_eq!(before.last_progress_ms, None);
@@ -2107,6 +2191,28 @@ mod state_limits_and_release {
     };
     use std::sync::atomic::Ordering;
 
+    #[test]
+    fn transient_observation_errors_keep_retryable_status() {
+        use aq_server::{error::AppError, execution::authority::AuthorityError};
+        use axum::response::IntoResponse;
+        for error in [
+            observations::Error::Authentication(AppError::Busy),
+            observations::Error::Database(sqlx::Error::PoolTimedOut),
+            observations::Error::Authority(AuthorityError::Database(sqlx::Error::PoolTimedOut)),
+        ] {
+            let response = AppError::from(error).into_response();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers()["retry-after"], "1");
+        }
+        assert_eq!(
+            AppError::from(observations::Error::Authentication(
+                AppError::CredentialRevoked
+            ))
+            .status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
     #[tokio::test]
     async fn quota_responses_are_distinct_from_maintenance_and_contention() {
         use aq_server::error::AppError;
@@ -2136,6 +2242,44 @@ mod state_limits_and_release {
                 .is_none()
         );
         assert_eq!(AppError::Busy.into_response().headers()["retry-after"], "1");
+    }
+
+    // #663 bypassed maintenance but did not preserve reauthentication errors.
+    // A node row held by outage recovery used to turn a retryable lock timeout
+    // into Error::Refused (403). No batch should be acknowledged or discarded.
+    #[tokio::test]
+    async fn credential_recheck_recovers_after_contention_without_attempt_restart() {
+        use aq_server::{error::AppError, worker_api};
+        let (f, source) = setup().await;
+        let p = packet(&f, vec![event(&source, 1, 10)]);
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            "authorization",
+            format!("Bearer {}", f.credential).parse().unwrap(),
+        );
+        let node = worker_api::authenticate_context(&f.state, &headers)
+            .await
+            .unwrap();
+        let pool = f.db.pool().await;
+        let mut recovery = pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM nodes WHERE id=$1 FOR UPDATE")
+            .bind(f.node.node_id)
+            .fetch_one(&mut *recovery)
+            .await
+            .unwrap();
+        let error = observations::ingest_authenticated(&f.state, &node, &p)
+            .await
+            .unwrap_err();
+        let error = AppError::from(error);
+        assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(error.to_api_error().error, "overloaded");
+        assert_eq!(counts(&f).await, (0, 0));
+        recovery.rollback().await.unwrap();
+        let reply = observations::ingest_authenticated(&f.state, &node, &p)
+            .await
+            .unwrap();
+        assert!(reply.refused_sources.is_empty());
+        assert_eq!(counts(&f).await, (1, 1));
     }
 
     #[tokio::test]
@@ -2351,6 +2495,116 @@ mod state_limits_and_release {
             panic!("the node is over its byte limit")
         };
         assert!(refusal.contains("max_retained_bytes_per_node"), "{refusal}");
+    }
+
+    /// The laptop of the incident: its quota was full of the history of
+    /// attempts that had ended, so every batch was refused until an owner
+    /// raised the limit. The share of an ended attempt now stops counting.
+    #[tokio::test]
+    async fn an_exhausted_node_recovers_when_its_attempts_end_without_operator_action() {
+        let (mut f, s) = setup().await;
+        let pool = f.db.pool().await;
+        save(&f, |limits| limits.max_events_per_node = 2).await;
+        send(&f, vec![progress(&s, 1)]).await.unwrap();
+        send(&f, vec![progress(&s, 2)]).await.unwrap();
+        // Exhausted while the attempt runs: its history counts.
+        let Err(observations::Error::Limit(refusal)) = send(&f, vec![progress(&s, 3)]).await else {
+            panic!("the live attempt fills the limit of 2")
+        };
+        assert!(refusal.contains("2 events in use"), "{refusal}");
+        assert_eq!(counts(&f).await, (2, 2));
+        // The attempt ends and nothing has released it yet. The retried batch
+        // (its final drain) releases the ended attempt and is admitted.
+        let next = unenrolled_successor(&mut f, &s).await;
+        send(&f, vec![progress(&s, 3)]).await.unwrap();
+        assert_eq!(counts(&f).await, (3, 3));
+        let share: (i64, i64) = sqlx::query_as(
+            "SELECT event_count,charged_bytes FROM observation_attempt_usage WHERE node_id=$1 AND attempt_id=$2",
+        )
+        .bind(f.node.node_id)
+        .bind(s.binding.attempt_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(share.0, 3);
+        assert!(share.1 > 0, "a one-attempt packet charges its attempt");
+        // The successor gets the whole limit: the ended attempt's retained
+        // history no longer counts, though it stays readable.
+        observations::register_source(&f.state, &next)
+            .await
+            .unwrap();
+        send(&f, vec![progress(&next, 4)]).await.unwrap();
+        send(&f, vec![progress(&next, 5)]).await.unwrap();
+        assert_eq!(counts(&f).await, (5, 5));
+        let Err(observations::Error::Limit(refusal)) = send(&f, vec![progress(&next, 6)]).await
+        else {
+            panic!("the live successor fills the limit of 2")
+        };
+        assert!(refusal.contains("2 events in use"), "{refusal}");
+        let kept: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM observation_events WHERE attempt_id=$1")
+                .bind(s.binding.attempt_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(kept, 3);
+    }
+
+    #[tokio::test]
+    async fn worker_list_shows_the_node_quota_use_limit_and_next_release() {
+        use http_body_util::BodyExt;
+        let (mut f, s) = setup().await;
+        save(&f, |limits| limits.max_events_per_node = 10).await;
+        send(&f, vec![progress(&s, 1)]).await.unwrap();
+        send(&f, vec![progress(&s, 2)]).await.unwrap();
+        let next = successor(&mut f, &s).await;
+        send(&f, vec![progress(&next, 3)]).await.unwrap();
+        let (state, node_id) = (f.state.clone(), f.node.node_id);
+        let read = || async {
+            let response = aq_server::build_admin_router(state.clone())
+                .oneshot(
+                    Request::get("/api/workers")
+                        .header("x-aq-dev-email", "owner@localhost")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let rows: Value =
+                serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            rows.as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == json!(node_id))
+                .unwrap()["observation_quota"]
+                .clone()
+        };
+        let quota = read().await;
+        // Three events retained; the ended attempt's two no longer count.
+        assert_eq!(
+            quota["events"],
+            json!({"used": 1, "retained": 3, "limit": 10})
+        );
+        assert_eq!(quota["sources"], json!({"used": 1, "limit": 256}));
+        let bytes = &quota["retained_bytes"];
+        assert!(bytes["used"].as_i64().unwrap() > 0);
+        assert!(bytes["retained"].as_i64().unwrap() > bytes["used"].as_i64().unwrap());
+        assert_eq!(bytes["limit"], 134_217_728);
+        assert_eq!(
+            quota["next_release"]["attempt_id"],
+            json!(next.binding.attempt_id)
+        );
+        assert_eq!(quota["next_release"]["events"], 1);
+        assert_eq!(quota["next_release"]["when"], "attempt_end");
+        // When the last attempt ends and is released, nothing is held.
+        unenrolled_successor(&mut f, &next).await;
+        observations::release_ended(&f.state).await.unwrap();
+        let quota = read().await;
+        assert_eq!(quota["events"]["used"], 0);
+        assert_eq!(quota["sources"]["used"], 0);
+        assert_eq!(quota["next_release"], Value::Null);
     }
 
     #[tokio::test]

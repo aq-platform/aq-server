@@ -1339,7 +1339,7 @@ mod adapters {
         use aq_playbooks_compiler::draft;
         use aq_server::playbooks::driver::Driver;
         let example = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../vendor/aq-playbooks-5788331/crates/aq-playbooks-compiler/authoring-examples/escalate-on-judgment");
+            .join("../../vendor/aq-playbooks-c21c35fe/crates/aq-playbooks-compiler/authoring-examples/escalate-on-judgment");
         let workspace = draft::Workspace::read(&example).unwrap();
         let artifact = draft::seal(&workspace).unwrap();
         let h = host(true, Some(Arc::new(LowRisk))).await;
@@ -1951,16 +1951,22 @@ mod delivery {
         assert_eq!(v2_10.commands.len(), v2_9.commands.len() + 1);
         assert_eq!(v2_9.events, v2_10.events);
         // Without environments (spec 0017, see playbook_environments) the
-        // record's catalog is 2.10.0 whole.
-        {
+        // record keeps 2.10.0 with only the milestone work.read extended.
+        let milestone_catalog = {
             let record = aq_playbook_authoring::builtin::delivery(false);
             let pinned = aq_playbook_authoring::request::pinned_catalog(&record).unwrap();
-            assert_eq!(pinned, v2_10);
+            assert_eq!(pinned.commands["work.read"].version, "2.12.0");
+            let mut historical = pinned.clone();
+            historical
+                .commands
+                .insert("work.read".into(), v2_10.commands["work.read"].clone());
+            assert_eq!(historical, v2_10);
             let kept = aq_playbook_authoring::request::catalog_for(&record, &pinned).unwrap();
             assert!(kept.commands.contains_key("judgment.assess"));
-        }
+            pinned
+        };
         let host9 = CatalogProfile::Host9.registry();
-        for catalog in [&v2_6, &v2_7, &v2_8, &v2_9, &v2_10] {
+        for catalog in [&v2_6, &v2_7, &v2_8, &v2_9, &v2_10, &milestone_catalog] {
             for contract in catalog.commands.values() {
                 assert!(
                     aq_playbook_host::accepts_command(&registry, contract),
@@ -1974,6 +1980,13 @@ mod delivery {
                 &catalog.commands["work.read"]
             ));
         }
+        // A version string alone grants no authority to alter the contract.
+        let mut altered = milestone_catalog.commands["work.read"].clone();
+        altered.capabilities.clear();
+        assert!(!aq_playbook_host::accepts_command(&registry, &altered));
+        altered = milestone_catalog.commands["work.read"].clone();
+        altered.version = "2.12.1".into();
+        assert!(!aq_playbook_host::accepts_command(&registry, &altered));
         assert!(aq_playbook_host::accepts_command(
             &registry,
             &host9.commands["work.read"]
@@ -3163,7 +3176,9 @@ mod delivery {
             github::GitHubResult,
         };
         use aq_server::playbooks::host_adapters::DeliveryOps;
+        mod enqueue_guard;
         // Task 6e732601: a rejected first read recovers on the timer to one publication.
+        mod queue_recovery;
         mod read_recovery;
         mod retired_pr;
 
@@ -3197,6 +3212,8 @@ mod delivery {
             publication_transport_lost: Mutex<bool>,
             publisher_receipt: Mutex<Option<Uuid>>,
             open_validation_failed: Mutex<bool>,
+            dependencies_unmet: Mutex<bool>,
+            queue: Mutex<Option<queue_recovery::Queue>>,
         }
         #[async_trait::async_trait]
         impl GitPort for Fake {
@@ -3369,7 +3386,7 @@ mod delivery {
                     failed,
                     required: vec![],
                     pull_request: self.pull_request(repo, pr).await?,
-                    merge_queue: false,
+                    merge_queue: self.queue.lock().unwrap().is_some(),
                     required_progress: None,
                 })
             }
@@ -3380,8 +3397,17 @@ mod delivery {
                 method: MergeMethod,
                 expected_head_sha: &str,
                 _: &str,
-                _: aq_delivery::QueueWait,
+                wait: aq_delivery::QueueWait<'_>,
             ) -> GitHubResult<MergeOutcome> {
+                if let Some(queue) = self.queue.lock().unwrap().as_mut() {
+                    return Ok(queue.merge(
+                        wait.action,
+                        expected_head_sha,
+                        &self.pr_head.lock().unwrap(),
+                        *self.pr_state.lock().unwrap(),
+                        &self.merge_sha.lock().unwrap(),
+                    ));
+                }
                 if expected_head_sha != self.pr_head.lock().unwrap().as_str() {
                     return Ok(MergeOutcome::Refused {
                         reason: aq_delivery::MergeRefusal::HeadMoved,
@@ -3482,6 +3508,28 @@ mod delivery {
                     false => Ok(()),
                 }
             }
+            async fn refresh_queue_branch(
+                &self,
+                _: &GitHubRepository,
+                pr: &PullRequest,
+                branch: &str,
+                removal: &aq_delivery::InvalidQueueRemoval,
+            ) -> GitHubResult<()> {
+                let mut queue = self.queue.lock().unwrap();
+                queue.as_mut().unwrap().refresh(pr, branch, removal)
+            }
+            async fn default_branch_checks(
+                &self,
+                _: &GitHubRepository,
+                _: &str,
+            ) -> GitHubResult<aq_delivery::commands::default_branch_checks::HeadChecks>
+            {
+                let queue = self.queue.lock().unwrap();
+                queue
+                    .as_ref()
+                    .and_then(|queue| queue.default_checks.clone())
+                    .ok_or(aq_delivery::github::GitHubApiError::Unconfigured)
+            }
             async fn commit_parents(
                 &self,
                 _: &GitHubRepository,
@@ -3508,6 +3556,18 @@ mod delivery {
             }
             async fn pull_request_text(&self, _: Uuid, _: Uuid) -> Result<(String, String)> {
                 Ok(("Task title".into(), "The report".into()))
+            }
+            async fn merge_readiness(
+                &self,
+                _: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+                _: &aq_playbook_domain::host10::ResultReady,
+            ) -> Result<aq_playbook_domain::delivery_runs::MergeReadiness> {
+                use aq_playbook_domain::delivery_runs::MergeReadiness;
+                Ok(if *self.0.dependencies_unmet.lock().unwrap() {
+                    MergeReadiness::Held("task_dependencies_unmet")
+                } else {
+                    MergeReadiness::Proceed
+                })
             }
             async fn replay_publication(
                 &self,
@@ -3564,6 +3624,8 @@ mod delivery {
                 publication_transport_lost: Mutex::default(),
                 publisher_receipt: Mutex::default(),
                 open_validation_failed: Mutex::default(),
+                dependencies_unmet: Mutex::default(),
+                queue: Mutex::default(),
             });
             // By value: the port of a shared (cloned) service is not replaced.
             h.service = h

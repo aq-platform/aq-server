@@ -230,3 +230,63 @@ fn references_are_bounded_by_actual_utf8_bytes_not_only_characters() {
     i["qualifications"][0]["version"] = json!("🚀".repeat(129));
     assert!(decode_inventory(&serde_json::to_vec(&i).unwrap()).is_err());
 }
+
+#[test]
+fn old_inventory_shape_preserves_bytes_and_optional_template_inventory_decodes() {
+    let old = serde_json::to_value(inventory()).unwrap();
+    assert!(old.get("template_harness_qualifications").is_none());
+    assert!(old.get("ollama_models").is_none());
+    let decoded = decode_inventory(&serde_json::to_vec(&old).unwrap()).unwrap();
+    assert!(decoded.template_harness_qualifications.is_empty());
+    assert!(decoded.ollama_models.is_empty());
+    assert_eq!(serde_json::to_value(decoded).unwrap(), old);
+    let mut extended = old;
+    extended["template_harness_qualifications"] =
+        json!({"opencode-ollama": common::artifact("route-qualification")});
+    extended["ollama_models"] = json!(["qwen3.8:27b-96k", "qwen3.5:9b"]);
+    let decoded = decode_inventory(&serde_json::to_vec(&extended).unwrap()).unwrap();
+    assert_eq!(decoded.ollama_models.len(), 2);
+    assert_eq!(decoded.template_harness_qualifications.len(), 1);
+    extended["ollama_models"] = json!(["qwen3.5:9b", "qwen3.5:9b"]);
+    assert!(decode_inventory(&serde_json::to_vec(&extended).unwrap()).is_err());
+}
+
+#[test]
+fn optional_template_inventory_fields_enforce_the_wire_contract() {
+    for (field, valid, invalid) in [
+        (
+            "template_harness_qualifications",
+            json!({"opencode-ollama": common::artifact("route-qualification")}),
+            vec![
+                json!(null),
+                json!([]),
+                json!({"": common::artifact("route")}),
+            ],
+        ),
+        (
+            "ollama_models",
+            json!(["qwen3.8:27b-96k", "qwen3.5:9b"]),
+            vec![
+                json!(null),
+                json!({}),
+                json!([""]),
+                json!(["model\nname"]),
+                json!(["x".repeat(257)]),
+                json!((0..129).map(|n| format!("model-{n}")).collect::<Vec<_>>()),
+            ],
+        ),
+    ] {
+        // Each extension is independently optional.
+        let mut value = serde_json::to_value(inventory()).unwrap();
+        value[field] = valid;
+        decode_inventory(&serde_json::to_vec(&value).unwrap()).unwrap();
+        for invalid in invalid {
+            value[field] = invalid;
+            assert!(
+                decode_inventory(&serde_json::to_vec(&value).unwrap()).is_err(),
+                "{field}: {}",
+                value[field]
+            );
+        }
+    }
+}

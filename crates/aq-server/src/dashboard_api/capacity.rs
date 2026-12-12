@@ -200,7 +200,8 @@ fn providers(
     snapshots: &BTreeMap<Uuid, Snapshot>,
     now: u64,
 ) -> Result<Vec<ProviderAvailability>> {
-    let registry = state.config.intelligence.as_deref();
+    let registry = state.intelligence();
+    let registry = registry.as_deref();
     let now_at = (state.clock)();
     let offline_after = Duration::from_secs(state.config.workers.offline_after_secs);
     let live = swarm::live(

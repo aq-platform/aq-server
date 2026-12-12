@@ -51,8 +51,8 @@ async fn spec(
     node: Uuid,
     selected: Option<&intelligence::Selection>,
 ) -> Result<Value> {
-    let source = s
-        .sources
+    let sources = s.project_sources().await?;
+    let source = sources
         .get(&project)
         .ok_or_else(|| conflict("Worker source setup is incomplete"))?;
     let b = binding(s, project).await?;
@@ -101,7 +101,7 @@ async fn list(
     .fetch_all(&s.pool)
     .await?;
     let mut projects = Vec::new();
-    for id in s.sources.keys() {
+    for id in s.project_sources().await?.keys() {
         if let Ok(b) = binding(&s, *id).await {
             projects.push(json!({"id":id,"name":b["name"],"repository_id":b["repository_id"]}));
         }

@@ -191,7 +191,7 @@ fn a_stopped_holding_attempt_is_held_not_running() {
     assert_eq!(r["state"], "running");
     assert_eq!(r["reasons"], json!([]));
 
-    // QA P1-01: the MS1 cancel drill's attempt finished with stop proof.
+    // QA P1-01: the AQ cancel drill's attempt finished with stop proof.
     let cancelled =
         Hold::from_authority(a, &authority("finished", "stopped", json!(Uuid::new_v4())));
     let r = readiness(
@@ -1137,4 +1137,26 @@ fn history_names_the_mechanism_and_actor_that_started_each_attempt() {
     assert_eq!(view(&resumed).0, json!("wait_resume"));
     let unknown = Start::default();
     assert_eq!(view(&unknown), (json!("unknown"), json!(null), json!(null)));
+}
+
+#[test]
+fn retry_enqueue_requires_an_explicit_boolean_and_survives_recording() {
+    let mut payload = json!({
+        "operation_id": Uuid::new_v4(), "project_id": Uuid::new_v4(),
+        "expected_version": "1"
+    });
+    let ordinary: TaskRetry = serde_json::from_value(payload.clone()).unwrap();
+    assert!(!ordinary.enqueue);
+    assert!(
+        serde_json::to_value(ordinary)
+            .unwrap()
+            .get("enqueue")
+            .is_none()
+    );
+    payload["enqueue"] = json!(true);
+    let approved: TaskRetry = serde_json::from_value(payload.clone()).unwrap();
+    assert!(approved.enqueue);
+    assert_eq!(serde_json::to_value(approved).unwrap()["enqueue"], true);
+    payload["enqueue"] = json!("true");
+    assert!(serde_json::from_value::<TaskRetry>(payload).is_err());
 }

@@ -136,6 +136,11 @@ unexpired node credential bindings for the account's profiles: `unknown` with
 `no_fresh_node_report` when no live node reports one. Nothing here grants placement.
 `/api/workers` rows carry the latest storage report flattened (`disk_*_bytes`,
 `preserved_*`, `storage_used_bps`, `storage_observed_at`), absent when unreported.
+Rows of nodes with an observation ledger carry `observation_quota`: `events` and
+`retained_bytes` (`used`: what admission counts, ended attempts excluded;
+`retained`; `limit` from Settings `observation-limits`), `sources` (`used`, `limit`)
+and `next_release` (`attempt_id`, `events`, `bytes`, `when: "attempt_end"`: the live
+attempt whose end releases the most), `null` when no live attempt holds any.
 
 `swarm.read@1` advertises owner-only GET `/api/v1/swarm` (`swarm.json`); `limit`
 and `cursor` are refused. The read groups worker nodes into machines. Nodes that
@@ -350,8 +355,12 @@ revision: <decision_revision>}`, the question's `project`, the question text as
 (a choice question's option labels in order, else the choices of a supervisor's
 `supervisor.owner_escalate` of that revision, else empty) and
 `recommended_choice` (the escalating supervisor's recommendation, else null).
+`task_id` is omitted when the question is about no task (a supervisor may ask
+without naming one, 2026-12-10); a client must not require it.
 The `questions` source reports the coverage of this read: at most 100 open
-questions of the listed projects, oldest asked first. Answering the question
+questions of the listed projects, oldest asked first. A question row the server
+cannot read is left out, and the source is then partial with reason
+`unreadable_questions_skipped`. Answering the question
 removes the entry and lowers `needs_you` by one.
 
 `GET /api/v1/attention[?scope=…&kind=…&limit=1..100&cursor=…]` returns the
@@ -431,3 +440,52 @@ allowlist), the time and the outcome: `refused` for an authorization refusal,
 `failed` for a recorded non-zero exit, otherwise `ok` (admitted, no failure
 reported). The read never returns terminal content, notes, command arguments,
 targets, request or operation IDs, or message text, and it is not progress.
+
+## Supervisor inbox
+
+`GET /api/supervisors/{conversation_id}/inbox?limit&cursor` (command
+`supervisor.inbox`) and `GET /api/supervisors/{conversation_id}/inbox/{message_id}?offset&max_bytes`
+(command `supervisor.inbox.body`), grant `supervisor.control`, served by
+aq-supervisor-control `panes.rs` and typed by aq-dashboard-contract
+`supervisor_inbox.rs`, return `SupervisorInboxPage` and `SupervisorInboxBody`
+(`api_version` `supervisor-inbox-1`, fixtures `supervisor-inbox.json` and
+`supervisor-inbox-body.json`). They back the dashboard supervisor Inbox tab.
+The owner reads every conversation. Through the owner bridge
+(`/v1/supervisor/owner/…`) the global supervisor reads every conversation and
+a project supervisor is refused (403), because the paths name no project.
+Conversation IDs come from `GET /api/supervisors`. Neither read marks mail
+read, acknowledges it or moves the supervisor's delivery cursors, and neither
+returns a URL: the dashboard builds both paths from the conversation ID and
+the `message_id` of a list item.
+
+The list is newest first (`created_at_ms`, then `message_id`). `limit` is 1
+to 100 (default 25). `cursor` is the opaque `next_cursor` of the previous page,
+which is null on the last page. Each item has these fields:
+
+| Field | Meaning |
+| --- | --- |
+| `message_id`, `thread_id` | the message and its mailbox thread: the conversation for owner mail, the supervisor's inbox thread for internal mail |
+| `stream` | `owner` (the owner's mail in the conversation) or `internal` (notices, digests, nudges, mail from other supervisors and task sessions) |
+| `sender` | `{kind: owner}`, `{kind: global_supervisor, conversation_id}`, `{kind: project_supervisor, conversation_id, project_id, project_name}`, `{kind: task_session, project_id, task_id, project_name}`, `{kind: system, component}` or `{kind: unknown}`. `project_name` is the project binding's name, null when it has none. The server resolves the sender from the stored mail and never guesses: anything it cannot place is `unknown` |
+| `created_at_ms` | when the server stored the message |
+| `subject` | the first non-blank line, at most 120 bytes |
+| `body`, `body_bytes`, `body_truncated`, `body_next_offset` | the whole body, or its first bytes (at most 2048, cut on a character boundary) with `body_truncated: true`. `body_bytes` is the UTF-8 length of the whole body. `body_next_offset` is the `offset` to read the rest from with `truncated`, otherwise null |
+| `read` | `acknowledgment.state == read` |
+| `delivery` | `{state: delivered \| pending \| unknown}`: `delivered` once the supervisor session's recorded delivery cursor for the stream reached the message (the controller handed it to the session, or the supervisor read it through `message.inbox`), `pending` before that, `unknown` when no session was ever recorded |
+| `acknowledgment` | `{state: unacknowledged \| received \| read, at_ms}`: the supervisor's own `message.ack`. `at_ms` is null while `unacknowledged`. It is independent of `delivery`: delivered mail may be unacknowledged |
+| `attachments` | at most 4, in upload order: `{attachment_id, name, media_type, size_bytes}` (names and metadata only, no content) |
+
+The body read returns the UTF-8 body bytes `[offset, offset + len(body))` of
+one message: `{conversation_id, message_id, body_bytes, offset, body, next_offset}`.
+`next_offset` is null once the chunk reaches the end. `offset` defaults to 0
+and `max_bytes` (1024 to 16384) to 16384. A mailbox body is at most 16384
+bytes, so a read without parameters returns the whole body. Chunks are cut on
+character boundaries, so continue from the returned `next_offset` (or
+`body_next_offset`), never from a computed one.
+
+| Status | When |
+| --- | --- |
+| 400 | an unknown query parameter, `max_bytes` outside 1024 to 16384, a negative `offset`, an `offset` past `body_bytes` or inside a UTF-8 character, or malformed paging (`limit` outside 1 to 100, a cursor the server did not write) |
+| 401 | no current owner |
+| 403 | a project supervisor through the owner bridge |
+| 404 | an unknown conversation, or a message that is not this supervisor's mail (owner mail in its conversation or its inbox thread), including another supervisor's message |

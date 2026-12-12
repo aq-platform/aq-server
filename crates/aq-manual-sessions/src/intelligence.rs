@@ -21,16 +21,21 @@ fn login_harness(provider: &str) -> Option<&'static str> {
 /// level and candidate order, each with the reasoning its document states and
 /// the digest of the snapshot it was read from.
 pub async fn choices(pool: &PgPool) -> Result<Vec<Value>> {
-    let active = aq_role_settings::active_snapshot(pool)
+    Ok(active_snapshot(pool)
+        .await?
+        .map_or_else(Vec::new, |active| snapshot_choices(&active.snapshot)))
+}
+
+pub async fn active_snapshot(pool: &PgPool) -> Result<Option<aq_role_settings::Active>> {
+    aq_role_settings::active_snapshot(pool)
         .await
         .map_err(|error| match error {
             aq_role_settings::Error::Database(error) => Error::from(error),
             _ => bad("The stored roles and profiles are invalid"),
-        })?;
-    let Some(active) = active else {
-        return Ok(Vec::new());
-    };
-    let snapshot = &active.snapshot;
+        })
+}
+
+pub fn snapshot_choices(snapshot: &aq_profiles::roles::Snapshot) -> Vec<Value> {
     let mut out = Vec::new();
     for level in snapshot.intelligence_profiles() {
         for candidate in &level.candidates {
@@ -48,7 +53,7 @@ pub async fn choices(pool: &PgPool) -> Result<Vec<Value>> {
             out.push(json!({"snapshot_digest":snapshot.digest(),"profile_id":level.id,"candidate_id":candidate.derived_id(),"name":name,"provider":candidate.provider,"model":candidate.model,"reasoning":candidate.reasoning,"harness":harness}));
         }
     }
-    Ok(out)
+    out
 }
 pub(super) async fn resolve(s: &Service, selected: &Selection) -> Result<Value> {
     if selected.profile_id.len() > 96 || selected.candidate_id.len() > 512 {
@@ -108,12 +113,7 @@ pub async fn resolve_stored(
     pool: &PgPool,
     profile: &Value,
 ) -> Result<std::result::Result<String, String>> {
-    let active = aq_role_settings::active_snapshot(pool)
-        .await
-        .map_err(|error| match error {
-            aq_role_settings::Error::Database(error) => Error::from(error),
-            _ => bad("The stored roles and profiles are invalid"),
-        })?;
+    let active = active_snapshot(pool).await?;
     Ok(stored_choice(active.as_ref().map(|a| &a.snapshot), profile))
 }
 

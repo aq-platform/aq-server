@@ -24,13 +24,19 @@ impl Basis {
         }
     }
 
-    fn follows_named_ref(&self, state: &AppState) -> Result<bool> {
-        let policy = state.config.profiled_execution.as_ref().and_then(|config| {
-            config
-                .projects
-                .iter()
-                .find(|p| p.project_id == self.scope.project_id)
-        });
+    async fn follows_named_ref(
+        &self,
+        state: &AppState,
+        tx: &mut Transaction<'_, Postgres>,
+    ) -> Result<bool> {
+        // A stored project execution entry takes precedence over the vault entry.
+        let policy = crate::profiled_execution::config::effective::project(
+            state,
+            &mut **tx,
+            self.scope.project_id,
+        )
+        .await
+        .map_err(db)?;
         let Some(policy) = policy else {
             return Ok(false);
         };
@@ -227,7 +233,11 @@ async fn basis(
             .await
             .map_err(db)?
     {
-        return Err(refused(&format!("{PUBLICATION_IN_FLIGHT}: {operation}")));
+        return Err(refused(
+            &aq_delivery::retained_publication::in_flight_reason(tx, operation)
+                .await
+                .map_err(db)?,
+        ));
     }
     if aq_delivery::reviewed_revision::receipt(tx, report)
         .await
@@ -369,7 +379,7 @@ async fn prepare(
             "the retained source already has published delivery evidence",
         ));
     }
-    if refreshed.is_none() && f.follows_named_ref(state)? {
+    if refreshed.is_none() && f.follows_named_ref(state, tx).await? {
         return Ok(Prepared::Refresh(f.scope));
     }
     let main = f.main(tx, refreshed).await?;
@@ -471,7 +481,7 @@ pub(crate) async fn recovery_candidate(
             return Err(refused("an explicit human decision is required"));
         }
         let f = basis(state, &mut tx, &r).await?;
-        if refreshed.is_none() && f.follows_named_ref(state)? {
+        if refreshed.is_none() && f.follows_named_ref(state, &mut tx).await? {
             // The follower records under the scope lock in its own transaction.
             tx.rollback().await.map_err(db)?;
             refreshed = Some(refresh(state, &f.scope).await?);

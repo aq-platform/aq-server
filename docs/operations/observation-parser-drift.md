@@ -155,7 +155,7 @@ How the change works:
 - **Other parsers.** A parser that matches neither entry is still refused
   with reason `parser`.
 - **Scope.** Change only the operator host's `config.toml`. Do not copy the
-  new digest into `vault.production.example` or `scripts/ms1-profiled.py`
+  new digest into `vault.production.example` or `scripts/profiled.py`
   until a fresh run is verified (step 4).
 
 To roll back, restore the before line and restart the server. Generations
@@ -214,7 +214,7 @@ Check the selected offer and the server's effective catalog for each attempt.
 | Harness | Offer and enrollment lookup | Repository config evidence |
 | --- | --- | --- |
 | Codex 0.166.0 | `openai` / `codex` | The production example's commented source lists `feadbbde…`. The pinned worker 0.5.1 emits `cc889347…`. The hosted worker reported `a6855e88…` in task a4c7e2b9. |
-| Claude 2.1.318 | `anthropic` / `claude` | The production example's commented source lists `9288a673…`, which matches worker 0.5.1. The historical MS1 credential-only example has no accounting source. |
+| Claude 2.1.318 | `anthropic` / `claude` | The production example's commented source lists `9288a673…`, which matches worker 0.5.1. The historical AQ credential-only example has no accounting source. |
 
 Offer assembly uses `observations::catalog::offer_module`. Enrollment uses
 `observations::catalog::owner_source`. Both select a catalog entry by the
@@ -278,3 +278,54 @@ source from a parser refusal.
 starts a Codex attempt through the phase Started route. It checks that the
 source is enrolled before any batch, and that a Codex usage record then gives
 the attempt progress.
+
+## Silent Codex sandbox on a heartbeating worker
+
+The node heartbeat and the Codex sandbox's output use separate paths. In the
+pinned worker, `aq-sandbox-archive/src/pane.rs` stops forwarding output if
+Docker's attach stream closes or the pane write fails. That exit is local to
+the relay. The driver waits independently in `sandbox_driver/drive.rs` for
+a stop marker, runner exit or execution deadline. A relay exit can leave a
+silent session with current node heartbeats. A Codex process that is itself
+waiting or hung presents the same signals.
+
+The AQ failure was that H3 used transcript observations alone. An offer
+without a matching provider and harness accounting entry could reach
+Started without enrolling an observation source. The worker's
+`native/launch/claude_docker.rs` treats that enrollment as optional. With no
+entry or no admitted events, `task.work` had no event timestamp and the
+supervisor digest reported `no_observation_source`. Terminal output and a
+current heartbeat could be present while the attempt stayed granted. The
+records supplied for the three December 11 attempts establish those AQ
+symptoms. A worker-side trace is needed to establish why each Codex stream
+went quiet.
+
+To reproduce relay loss in the pinned worker, give `Relay::start` a Tokio
+duplex attach and a pane writer that returns `BrokenPipe`. Send one frame.
+The output task joins successfully and the attach remains open through the
+input task. The sandbox driver has no output-task completion signal in its
+running loop, so it takes a separate lifecycle event to end the attempt.
+
+H3 now checks the silence window from the latest of verified Started,
+terminal output and harness events. Set `harness_silence_secs` under
+`[workers]` to change the default of 3600 seconds. An authenticated
+heartbeat on the current launch boot establishes worker contact. Only new
+output or events reset the timer. AQ rechecks the evidence under the
+cancellation locks and records the stop request and the quarantine together.
+
+Inspect `task.work` at `execution.stall` for the observation source, last
+output and event timestamps, workspace identity, stop and retention evidence.
+A missing retention receipt means custody is still being reconciled. The
+pinned docker-local worker stops the sandbox before acknowledging Stopped.
+Its existing recovery can salvage a preserved stopped sandbox. An explicit
+retry uses the original attempt's stop, retained-source and effect receipts.
+The original keeps the task claim until those proofs allow a safe release.
+
+The server regression runs a verified Started attempt with no transcript
+source, advances time, and records worker heartbeats independently of terminal
+output. At the bound it checks the persisted cancellation and task hold,
+followed by the verified Stopped receipt and continuing task claim.
+
+```sh
+cargo test --locked -p aq-server --test it_access observation_activity::
+```

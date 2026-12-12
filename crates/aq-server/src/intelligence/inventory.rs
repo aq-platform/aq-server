@@ -15,12 +15,18 @@ type InventoryReport =
 type Tx<'a> = Transaction<'a, Postgres>;
 
 pub(super) async fn report(
-    State(state): State<AppState>,
+    State(mut state): State<AppState>,
     headers: HeaderMap,
     Json(request): Json<InventoryReport>,
 ) -> Result<Json<Value>> {
+    state.store = state.store.report_view();
     let auth = crate::worker_api::authenticate_context(&state, &headers).await?;
     let report = Report::new(&state, auth.id(), request)?;
+    #[cfg(feature = "provider_records")]
+    {
+        let mut conn = state.store.pool.acquire().await.map_err(db)?;
+        crate::provider_records::refresh(&state, &mut conn).await?;
+    }
     let mut material = MaterialObservation::read(&state, &report).await?;
     let mut tx = state.store.pool.begin().await.map_err(db)?;
     crate::worker_api::lock_current_node(&mut tx, &auth).await?;
@@ -31,9 +37,9 @@ pub(super) async fn report(
     if let Some(receipt) = report.receipt(&mut tx).await? {
         return Ok(Json(receipt));
     }
-    let installed = loaded(&state)?;
     registry::check_current(&state, &mut tx).await?;
-    let snapshot = report.snapshot(&mut tx, installed, &mut material).await?;
+    let installed = loaded(&state)?;
+    let snapshot = report.snapshot(&mut tx, &installed, &mut material).await?;
     registry::machine_quota(&mut tx, report.identity.node_id, &snapshot.value).await?;
     material.verify_time(&state)?;
     report.persist(&mut tx, &snapshot).await?;

@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use sqlx::{PgConnection, Postgres, Row, Transaction};
 use uuid::Uuid;
 
+pub(super) mod checkpoint;
 pub(super) mod deliverable;
 pub(super) mod failed_checkpoint;
 pub(crate) mod independent;
@@ -67,7 +68,7 @@ pub(crate) async fn settle_workspace_checkpoint_locked(
     Ok(true)
 }
 
-/// Only a Success report is acceptable (MS1 review B1). A native worker reports
+/// Only a Success report is acceptable (AQ review B1). A native worker reports
 /// Success only for a harness exit it proved (exit 0 plus an explicit claim);
 /// Unknown, Failed, Expired and Cancelled go to rework, never to completion.
 fn outcome_acceptable(outcome: aq_admission::transport::ProcessOutcome) -> bool {
@@ -139,6 +140,18 @@ async fn settle_after_record_at(
     let existing = graph_completion::lock_row(&mut tx, report_id)
         .await
         .map_err(db)?;
+    if let Some(row) = &existing
+        && checkpoint::key(row).is_some()
+    {
+        return status(row).map(Some);
+    }
+    if existing
+        .as_ref()
+        .is_none_or(|row| row.get::<i32, _>("dispatch_count") == 0)
+        && crate::checkpoint_feedback::recovery::blocks_settlement(&mut tx, report_id).await?
+    {
+        return Ok(None);
+    }
     let mut conflict = None;
     let mut publication_rework = None;
     if let Some(row) = &existing {
@@ -948,7 +961,24 @@ async fn dispatch(
         // before the effect check existed. Look for their receipt first.
         // Authoritative absence allows a resend only with current owner facts.
         let decided_by = row.get::<Value, _>("evidence")["decided_by"].clone();
-        if decided_by != "playbook" {
+        if let Some(key) = checkpoint::key(row) {
+            let r = results::load_locked(state, &mut tx, report_id).await?;
+            let current = graph_completion::lock_row(&mut tx, report_id)
+                .await
+                .map_err(db)?
+                .ok_or_else(unavailable)?;
+            if current.get::<String, _>("disposition") != "possible"
+                || current.get::<Option<i64>, _>("next_graph_check_at_ms") != Some(next)
+            {
+                return status(&current);
+            }
+            let Some(checked) = checkpoint::evidence(state, &mut tx, &r, key).await? else {
+                return status(&current);
+            };
+            sqlx::query("UPDATE profiled_auto_settlements SET evidence=jsonb_set(evidence,'{checkpoint}',$2)
+                         WHERE report_id=$1")
+                .bind(report_id).bind(checked).execute(&mut *tx).await.map_err(db)?;
+        } else if decided_by != "playbook" {
             let r = results::load_locked(state, &mut tx, report_id).await?;
             let current = graph_completion::lock_row(&mut tx, report_id)
                 .await
@@ -1067,6 +1097,9 @@ async fn confirm_dispatch_locked(
         graph_completion::confirm(tx, report_id, current.get("attempt_id"), time, receipt)
             .await
             .map_err(db)?;
+        if let Some(key) = checkpoint::key(current) {
+            crate::checkpoint_feedback::recovery::confirmed(tx, key).await?;
+        }
         // An independent delivery ends the original result's delivery hold in
         // the same transaction as the task's completion and claim release.
         if current.get::<Value, _>("evidence")["independent_delivery"].is_string() {
@@ -1209,6 +1242,18 @@ pub(super) async fn complete_at(
     let fenced = fenced
         && !crate::task_workspace_resume::checkpoint_required(&mut tx, r.report.binding.attempt_id)
             .await?;
+    if let Some(row) = &existing
+        && checkpoint::key(row).is_some()
+    {
+        return Ok(settled(&status(row)?));
+    }
+    if existing
+        .as_ref()
+        .is_none_or(|row| row.get::<i32, _>("dispatch_count") == 0)
+        && crate::checkpoint_feedback::recovery::blocks_settlement(&mut tx, report_id).await?
+    {
+        return Ok(Settled::Pending);
+    }
     let prior = existing.as_ref().map(status).transpose()?;
     if let Some(actor) = recovery
         && prior
@@ -1364,6 +1409,15 @@ async fn return_once(state: &AppState, report_id: Uuid, reason: &str) -> Result<
         .is_none_or(|s| s.disposition == AutoDisposition::Held);
     let reworked = existing.is_some_and(|s| s.disposition == AutoDisposition::ReworkRequired);
     let expired = reason == aq_playbook_domain::delivery_decisions::HOLD_EXPIRED;
+    if expired
+        && aq_machine_control::holds::owner_gate(&mut tx, r.spec.task.task_id)
+            .await
+            .map_err(crate::machine_api::mapped)?
+            .is_some()
+    {
+        // The owner may have held it after the expiry sweep selected this result.
+        return Ok(Settled::Stale);
+    }
     let mut held_as: Option<String> = None;
     if !reworked && (!held || !fenced) {
         tx.commit().await.map_err(db)?;
@@ -1407,12 +1461,28 @@ async fn return_once(state: &AppState, report_id: Uuid, reason: &str) -> Result<
         .await
         .map_err(db)?
         .flatten();
-        // The playbook does not return a result whose PR head moved. An expired hold does:
-        // no hold is kept for good.
-        if !expired && held_as.as_deref() == Some(aq_delivery::commands::PR_HEAD_HOLD) {
+        // A permanent publication refusal needs an operator redispatch. A moved
+        // PR head can still be returned when its hold expires.
+        if held_as.as_deref() == Some(aq_delivery::retained_publication::HOST_REFUSAL_HOLD)
+            || (!expired && held_as.as_deref() == Some(aq_delivery::commands::PR_HEAD_HOLD))
+        {
             return Ok(Settled::Stale);
         }
-        let evidence = json!({"policy_actor": ACTOR, "decided_by": "playbook", "decision": "work.return", "reason": reason, "report": r.receipt_artifact});
+        // Recheck the expiry sweep's exclusions under the result and attempt locks.
+        if expired
+            && (aq_playbook_domain::delivery_decisions::owner_gated(held_as.as_deref())
+                || held_as.as_deref() == Some("not_mergeable")
+                || sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM retained_publication_redispatch_requests WHERE report_id=$1)",
+                )
+                .bind(report_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(db)?)
+        {
+            return Ok(Settled::Stale);
+        }
+        let evidence = json!({"policy_actor": ACTOR, "decided_by": "playbook", "decision": "work.return", "reason": reason, "report": r.receipt_artifact, "expired_hold_reason": if expired { held_as.as_deref() } else { None }});
         sqlx::query("INSERT INTO profiled_auto_settlements(report_id,attempt_id,policy_actor,disposition,reason,evidence,created_at_ms,updated_at_ms) VALUES($1,$2,$3,'rework_required',$4,$5,$6,$6) ON CONFLICT(report_id) DO UPDATE SET disposition=EXCLUDED.disposition,reason=EXCLUDED.reason,evidence=EXCLUDED.evidence,updated_at_ms=EXCLUDED.updated_at_ms")
             .bind(report_id).bind(r.report.binding.attempt_id).bind(ACTOR).bind(reason).bind(evidence).bind(now(state)?)
             .execute(&mut *tx).await.map_err(db)?;

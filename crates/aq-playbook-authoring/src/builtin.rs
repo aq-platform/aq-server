@@ -45,8 +45,8 @@ pub fn routing() -> SourceRecord {
         events,
         capabilities: BTreeSet::new(),
         facts: vec![ROUTING_OPTIONS.into()],
-        #[cfg(feature = "playbook_calls")]
-        callees: vec![],
+        // Child sources are persisted separately when this document is compiled.
+        callees: Vec::new(),
         revision: 0,
     };
     // What those commands need, the reconciliation of the judgment included.
@@ -120,8 +120,8 @@ pub fn delivery(environments: bool) -> SourceRecord {
         events,
         capabilities: BTreeSet::new(),
         facts: vec![],
-        #[cfg(feature = "playbook_calls")]
-        callees: vec![],
+        // Child sources are persisted separately when this document is compiled.
+        callees: Vec::new(),
         revision: 0,
     };
     #[cfg(not(feature = "project_environments"))]
@@ -209,7 +209,7 @@ mod tests {
         // whose facts add the acceptance criteria, the result's conclusion and
         // the head whose checks failed (2.9.0), and the renumbering command.
         let catalog = crate::request::pinned_catalog(&record).unwrap();
-        assert_eq!(catalog.commands["work.read"].version, "2.9.0");
+        assert_eq!(catalog.commands["work.read"].version, "2.12.0");
         assert_eq!(
             catalog.commands["branch.renumber_migrations"].version,
             "1.0.0"
@@ -253,7 +253,7 @@ mod tests {
     /// abilities (`project` is the one scope the contracts allow).
     #[test]
     fn the_delivery_example_seals_as_the_delivery_record() {
-        const DIR: &str = "../../vendor/aq-playbooks-5788331/contracts/aq-host-2.3.0/examples/deliver-by-playbook";
+        const DIR: &str = "../../vendor/aq-playbooks-c21c35fe/contracts/aq-host-2.3.0/examples/deliver-by-playbook";
         let read = |name: &str| {
             std::fs::read_to_string(format!("{}/{DIR}/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
         };
@@ -302,7 +302,7 @@ mod tests {
             serde_json::from_str(&fenced("\n```json\n", "\n```\n")).unwrap();
         let rule = fenced("\n````markdown\n", "\n````\n");
         assert!(rule.contains("failed_checks_head") && !rule.contains("pull_request."));
-        const DIR: &str = "../../vendor/aq-playbooks-5788331/contracts/aq-host-2.3.0/examples/deliver-by-playbook";
+        const DIR: &str = "../../vendor/aq-playbooks-c21c35fe/contracts/aq-host-2.3.0/examples/deliver-by-playbook";
         let read = |name: &str| std::fs::read_to_string(format!("{root}/{DIR}/{name}")).unwrap();
         let mut draft: Value = serde_json::from_str(&read("draft.json")).unwrap();
         assert_eq!(draft["steps"]["read"]["edges"]["observed"], "publish");
@@ -313,7 +313,7 @@ mod tests {
             .extend(steps.clone());
         let record = delivery(false);
         let catalog = crate::request::pinned_catalog(&record).unwrap();
-        assert_eq!(catalog.commands["work.read"].version, "2.9.0");
+        assert_eq!(catalog.commands["work.read"].version, "2.12.0");
         let markdown = format!("{}\n{rule}\n", read("source.md"));
         let facts: std::collections::BTreeMap<String, Value> =
             serde_json::from_str(&read("facts.json")).unwrap();
@@ -468,7 +468,7 @@ mod tests {
             serde_json::from_str(&fenced("\n```json\n", "\n```\n")).unwrap();
         let rule = fenced("\n````markdown\n", "\n````\n");
         assert!(rule.contains("branch.renumber_migrations") && rule.contains("merge_conflict"));
-        const DIR: &str = "../../vendor/aq-playbooks-5788331/contracts/aq-host-2.3.0/examples/deliver-by-playbook";
+        const DIR: &str = "../../vendor/aq-playbooks-c21c35fe/contracts/aq-host-2.3.0/examples/deliver-by-playbook";
         let read = |name: &str| std::fs::read_to_string(format!("{root}/{DIR}/{name}")).unwrap();
         let mut draft: Value = serde_json::from_str(&read("draft.json")).unwrap();
         // The two changes the document names.
@@ -694,7 +694,7 @@ mod tests {
             serde_json::from_str(&fenced("\n```json\n", "\n```\n")).unwrap();
         let rule = fenced("\n````markdown\n", "\n````\n");
         assert!(rule.contains("failed_checks_head") && rule.contains("merge_conflict"));
-        const DIR: &str = "../../vendor/aq-playbooks-5788331/contracts/aq-host-2.3.0/examples/deliver-by-playbook";
+        const DIR: &str = "../../vendor/aq-playbooks-c21c35fe/contracts/aq-host-2.3.0/examples/deliver-by-playbook";
         let read = |name: &str| std::fs::read_to_string(format!("{root}/{DIR}/{name}")).unwrap();
         let mut draft: Value = serde_json::from_str(&read("draft.json")).unwrap();
         // The change the document names: a conflicting merge is not parked.
@@ -877,8 +877,7 @@ mod tests {
         }
         assert!(!record.capabilities.contains("work.route"));
         let catalog = crate::request::pinned_catalog(&record).unwrap();
-        let v2_10: aq_playbooks_model::Registry =
-            serde_json::from_str(crate::request::CATALOG_2_10_REGISTRY).unwrap();
+        let v2_10 = crate::request::catalog_2_10().unwrap();
         let v2_5: aq_playbooks_model::Registry =
             serde_json::from_str(crate::request::CATALOG_2_5_REGISTRY).unwrap();
         for name in &record.commands {
@@ -1038,6 +1037,21 @@ mod tests {
             playbook
                 .required_capabilities
                 .is_subset(&record.capabilities)
+        );
+    }
+}
+
+#[cfg(test)]
+mod milestone_tests {
+    #[test]
+    fn delivery_catalog_exposes_handin_fact_without_a_server_gate() {
+        let catalog = crate::request::pinned_catalog(&super::delivery(false)).unwrap();
+        let read = &catalog.commands["work.read"];
+        assert_eq!(read.version, "2.12.0");
+        let schema = serde_json::to_value(&read.outcomes["observed"]).unwrap();
+        assert_eq!(
+            schema["properties"]["facts"]["properties"]["milestone_handin_complete"]["type"],
+            "boolean"
         );
     }
 }

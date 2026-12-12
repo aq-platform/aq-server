@@ -272,3 +272,74 @@ fn context_cannot_replace_server_prepared_with_worker_local_commit_or_digest() {
     cx.prepared = &other;
     assert!(cx.validate().is_err());
 }
+
+/// Both v2 profiles accept evidence outside the frozen request, preserving
+/// request identity and historical receipts for workers that omit the member.
+#[test]
+fn service_provisioning_is_additive_for_both_phase_terminal_profiles() {
+    use aq_admission::service_provisioning::{MEMBER, split};
+    use aq_phase_terminal_protocol::refresh_v1 as refresh;
+
+    for (is_refresh, fixture) in [
+        (false, include_str!("../artifacts/fixtures.json")),
+        (true, include_str!("../artifacts/refresh-v1/fixtures.json")),
+    ] {
+        let fixture: Value = serde_json::from_str(fixture).unwrap();
+        let requests = std::iter::once((true, &fixture["started_request"])).chain(
+            fixture["closure_requests"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|q| (false, q)),
+        );
+        for (is_started, original) in requests {
+            for with_evidence in [false, true] {
+                let mut document = original.clone();
+                if with_evidence {
+                    document[MEMBER] = json!({
+                        "workspace_required": true,
+                        "backend": "native",
+                        "services": [{"service": "postgres", "status": "unavailable",
+                            "reason": "postgres_capability_missing", "future": [1, true]}],
+                        "future": {"key": true}
+                    });
+                }
+                let bytes = serde_json::to_vec(&document).unwrap();
+                let (rest, evidence) = split(&bytes).unwrap();
+                assert_eq!(evidence.is_some(), with_evidence);
+                if let Some(evidence) = evidence {
+                    assert_eq!(
+                        evidence.services[0].reason.as_deref(),
+                        Some("postgres_capability_missing")
+                    );
+                } else {
+                    assert_eq!(&*rest, bytes);
+                }
+                let decoded = match (is_refresh, is_started) {
+                    (false, true) => serde_json::to_value(decode_started_request(&rest).unwrap()),
+                    (false, false) => serde_json::to_value(decode_closure_request(&rest).unwrap()),
+                    (true, true) => {
+                        serde_json::to_value(refresh::decode_started_request(&rest).unwrap())
+                    }
+                    (true, false) => {
+                        serde_json::to_value(refresh::decode_closure_request(&rest).unwrap())
+                    }
+                }
+                .unwrap();
+                assert_eq!(&decoded, original);
+                // Evidence belongs beside `original`, never inside the frozen DTO.
+                document = original.clone();
+                document["original"][MEMBER] = json!({});
+                let nested = serde_json::to_vec(&document).unwrap();
+                let (nested, _) = split(&nested).unwrap();
+                let refused = match (is_refresh, is_started) {
+                    (false, true) => decode_started_request(&nested).is_err(),
+                    (false, false) => decode_closure_request(&nested).is_err(),
+                    (true, true) => refresh::decode_started_request(&nested).is_err(),
+                    (true, false) => refresh::decode_closure_request(&nested).is_err(),
+                };
+                assert!(refused);
+            }
+        }
+    }
+}
