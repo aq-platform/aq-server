@@ -4,7 +4,10 @@
 use super::{
     Fixture,
     global_tools::{call, project, routes, session_token},
-    inbox::inbox_mail,
+    inbox::{inbox_mail, inbox_mail_from},
+};
+use aq_server::dashboard_api::contract::supervisor_inbox::{
+    SupervisorInboxBody, SupervisorInboxPage,
 };
 use aq_supervisor_control::owner;
 use axum::http::StatusCode;
@@ -53,6 +56,7 @@ async fn owner_pages_inbox_actions_and_notes_of_global_and_project_supervisors()
     }
     let (_, out) = get(format!("/api/supervisors/{target}/inbox")).await;
     assert!(out["project_id"].is_string(), "{out}");
+    let target_project = out["project_id"].clone();
 
     let global_token = session_token(&f, global).await;
     let project_token = session_token(&f, target).await;
@@ -68,6 +72,9 @@ async fn owner_pages_inbox_actions_and_notes_of_global_and_project_supervisors()
         inbox_mail(&f, conversation, "Newest notice", 102).await;
         sqlx::query("INSERT INTO supervisor_inbox_receipts(message_id,disposition,acknowledged_at_ms) VALUES($1,'read',103)")
             .bind(read).execute(&f.pool).await.unwrap();
+        // The session was handed the mail up to `read`; `newest` is pending.
+        sqlx::query("UPDATE supervisor_sessions SET inbox_cursor=(SELECT cursor FROM mailbox_messages WHERE message_id=$2) WHERE conversation_id=$1")
+            .bind(conversation).bind(read).execute(&f.pool).await.unwrap();
         let actor = actor(&f, conversation).await;
         audit(&f, actor, 10, "task.list", "allow", json!({})).await;
         audit(&f, actor, 11, "task.claim", "deny", json!({})).await;
@@ -81,31 +88,60 @@ async fn owner_pages_inbox_actions_and_notes_of_global_and_project_supervisors()
         .await
         .unwrap();
 
-        // Inbox: newest first, paged, with read state and a subject line.
+        // Inbox: newest first, paged, with the published contract's fields:
+        // sender, time, thread, read state, and delivery and acknowledgment
+        // as separate facts.
         let base = format!("/api/supervisors/{conversation}/inbox");
         let (status, page) = get(format!("{base}?limit=2")).await;
         assert_eq!(status, StatusCode::OK, "{page}");
+        serde_json::from_value::<SupervisorInboxPage>(page.clone()).expect("supervisor-inbox-1");
+        assert_eq!(page["api_version"], "supervisor-inbox-1");
         let items = page["items"].as_array().unwrap();
         assert_eq!(items.len(), 2);
         assert_eq!(items[0]["subject"], "Newest notice");
         assert_eq!(items[0]["read"], false);
+        assert_eq!(items[0]["delivery"], json!({"state":"pending"}));
+        assert_eq!(
+            items[0]["acknowledgment"],
+            json!({"state":"unacknowledged","at_ms":null})
+        );
+        assert_eq!(items[0]["stream"], "internal");
         assert_eq!(items[1]["message_id"], json!(read));
         assert_eq!(items[1]["read"], true);
         assert_eq!(items[1]["created_at_ms"], 101);
-        assert_eq!(items[1]["sender"]["kind"], "system");
-        assert!(items[0].get("body").is_none(), "a list carries no bodies");
+        assert_eq!(items[1]["delivery"], json!({"state":"delivered"}));
+        assert_eq!(
+            items[1]["acknowledgment"],
+            json!({"state":"read","at_ms":103})
+        );
+        assert_eq!(
+            items[1]["sender"],
+            json!({"kind":"system","component":"internal_work"})
+        );
+        assert_eq!(items[1]["thread_id"], items[0]["thread_id"]);
+        assert_eq!(items[1]["attachments"], json!([]));
+        assert_eq!(items[0]["body"], "Newest notice", "short bodies are whole");
+        assert_eq!(items[0]["body_truncated"], false);
+        assert_eq!(items[0]["body_next_offset"], Value::Null);
         let cursor = page["next_cursor"].as_str().unwrap().to_owned();
         let (_, rest) = get(format!("{base}?limit=2&cursor={cursor}")).await;
         assert_eq!(rest["items"].as_array().unwrap().len(), 1);
         assert_eq!(rest["items"][0]["message_id"], json!(first));
         assert_eq!(rest["items"][0]["subject"], format!("Digest {label}"));
+        assert_eq!(rest["items"][0]["delivery"], json!({"state":"delivered"}));
+        assert_eq!(
+            rest["items"][0]["acknowledgment"]["state"],
+            "unacknowledged"
+        );
         assert_eq!(rest["next_cursor"], Value::Null);
 
         // A body on request, and reading it marks nothing read.
         let (status, body) = get(format!("{base}/{first}")).await;
         assert_eq!(status, StatusCode::OK, "{body}");
+        serde_json::from_value::<SupervisorInboxBody>(body.clone()).expect("supervisor-inbox-1");
         assert_eq!(body["body"], format!("Digest {label}\nthree findings"));
-        assert_eq!(body["read"], false);
+        assert_eq!(body["offset"], 0);
+        assert_eq!(body["next_offset"], Value::Null);
         let receipts: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM supervisor_inbox_receipts WHERE message_id=$1",
         )
@@ -154,6 +190,63 @@ async fn owner_pages_inbox_actions_and_notes_of_global_and_project_supervisors()
         assert_eq!(notes["items"][0]["updated_at_ms"], 104);
         assert_eq!(notes["next_cursor"], Value::Null);
     }
+
+    // A long body from the project supervisor: cut and flagged in the list,
+    // its sender resolved to the project and its name, and the rest read in
+    // bounded chunks of this supervisor's message only.
+    let long = format!("Escalation\n{}", "é".repeat(1500));
+    let sender = json!({"kind":"central_supervisor","actor_id":actor(&f, target).await,"generation":1,"session_id":Uuid::new_v4(),"conversation_id":target});
+    let escalation = inbox_mail_from(&f, global, sender, &long, 200).await;
+    let base = format!("/api/supervisors/{global}/inbox");
+    let (_, page) = get(format!("{base}?limit=1")).await;
+    serde_json::from_value::<SupervisorInboxPage>(page.clone()).expect("supervisor-inbox-1");
+    let item = &page["items"][0];
+    assert_eq!(item["message_id"], json!(escalation));
+    assert_eq!(
+        item["sender"],
+        json!({"kind":"project_supervisor","conversation_id":target,"project_id":target_project,"project_name":"Museum"})
+    );
+    assert_eq!(item["body_truncated"], true);
+    assert_eq!(item["body_bytes"], long.len());
+    let head = item["body"].as_str().unwrap().to_owned();
+    assert!(head.len() <= 2048 && long.starts_with(&head));
+    assert_eq!(item["body_next_offset"], head.len());
+    let mut whole = head.clone();
+    let mut offset = head.len();
+    loop {
+        let (status, chunk) = get(format!(
+            "{base}/{escalation}?offset={offset}&max_bytes=1024"
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{chunk}");
+        serde_json::from_value::<SupervisorInboxBody>(chunk.clone()).expect("supervisor-inbox-1");
+        assert_eq!(chunk["offset"], offset);
+        let part = chunk["body"].as_str().unwrap();
+        assert!(!part.is_empty() && part.len() <= 1024);
+        whole.push_str(part);
+        match chunk["next_offset"].as_u64() {
+            Some(next) => offset = next as usize,
+            None => break,
+        }
+    }
+    assert_eq!(whole, long);
+    for query in [
+        "offset=12",
+        &format!("offset={}", long.len() + 1),
+        "max_bytes=1023",
+        "max_bytes=16385",
+        "offset=-1",
+        "start=0",
+    ] {
+        let (status, _) = get(format!("{base}/{escalation}?{query}")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
+    }
+    let (status, _) = get(format!("/api/supervisors/{target}/inbox/{escalation}")).await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "another supervisor's message"
+    );
 
     // Malformed paging is refused; an unknown supervisor or message is 404.
     for query in ["limit=0", "limit=101", "cursor=x", "after=1"] {
