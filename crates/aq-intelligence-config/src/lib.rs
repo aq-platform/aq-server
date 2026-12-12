@@ -1,14 +1,14 @@
 //! Startup-owned configuration. Secret bytes never enter selector snapshots.
 use aq_selection::{AuthorizedCredential, InstalledHarness, Validate};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, path::PathBuf};
 
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum MaterialDeliveryMode {
     ServerMaterialV1,
 }
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CredentialConfig {
     #[serde(default)]
@@ -174,7 +174,7 @@ pub struct AccountingCatalog {
     pub rate_cards: Vec<aq_accounting::pricing::RateCardRevision>,
 }
 /// Observation source policy for one (provider, harness) pair.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourcePolicy {
     pub provider: String,

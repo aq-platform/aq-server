@@ -1,8 +1,10 @@
 //! The records, their limits and the generated definitions in PostgreSQL
 //! (migration `provider_records`). Callers hold the transaction.
 use crate::{Error, GeneratedDefinition, Record, Spec};
+use aq_intelligence_config::CredentialConfig;
+use aq_selection::ArtifactRef;
 use serde::{Deserialize, Serialize};
-use sqlx::{PgConnection, Row};
+use sqlx::{PgConnection, Row, types::Json};
 use uuid::Uuid;
 
 /// The owner's limits (setting `global.provider_limits`).
@@ -62,6 +64,9 @@ fn record(row: &sqlx::postgres::PgRow) -> sqlx::Result<Record> {
         sequence: row.try_get::<i64, _>("sequence")? as u64,
         spec,
         enabled: row.try_get("enabled")?,
+        imported_credential: row
+            .try_get::<Option<Json<CredentialConfig>>, _>("imported_credential")?
+            .map(|Json(credential)| credential),
     })
 }
 
@@ -71,30 +76,25 @@ pub async fn load(conn: &mut PgConnection) -> sqlx::Result<Vec<Record>> {
         return Ok(Vec::new());
     }
     let rows = sqlx::query(
-        "SELECT record_id,sequence,spec,enabled FROM provider_records ORDER BY sequence",
+        "SELECT record_id,sequence,spec,enabled,imported_credential FROM provider_records ORDER BY sequence",
     )
     .fetch_all(conn)
     .await?;
     rows.iter().map(record).collect()
 }
 
-/// The (profile id, enabled) of every record, for selection's mask.
-pub async fn switches(conn: &mut PgConnection) -> sqlx::Result<Vec<(Uuid, String, bool)>> {
+/// The record switches and the exact profiles of cutover credentials.
+pub async fn switches(
+    conn: &mut PgConnection,
+) -> sqlx::Result<Vec<(Uuid, Option<Json<ArtifactRef>>, bool)>> {
     if !present(&mut *conn).await? {
         return Ok(Vec::new());
     }
-    let rows = sqlx::query("SELECT record_id,provider,enabled FROM provider_records")
-        .fetch_all(conn)
-        .await?;
-    rows.iter()
-        .map(|r| {
-            Ok((
-                r.try_get("record_id")?,
-                r.try_get("provider")?,
-                r.try_get("enabled")?,
-            ))
-        })
-        .collect()
+    sqlx::query_as(
+        "SELECT record_id,imported_credential->'credential'->'profile',enabled FROM provider_records",
+    )
+    .fetch_all(conn)
+    .await
 }
 
 pub async fn limits(conn: &mut PgConnection) -> sqlx::Result<(i64, Limits)> {
@@ -136,13 +136,16 @@ pub async fn insert(
     conn: &mut PgConnection,
     id: Uuid,
     spec: &Spec,
+    imported: Option<(&CredentialConfig, bool)>,
     now_ms: i64,
 ) -> sqlx::Result<Record> {
     let value = serde_json::to_value(spec).map_err(|e| sqlx::Error::Encode(Box::new(e)))?;
+    let (credential, enabled) =
+        imported.map_or((None, true), |(c, enabled)| (Some(Json(c)), enabled));
     let row = sqlx::query(
-        "INSERT INTO provider_records(record_id,sequence,provider,credential_kind,account_reference,endpoint_reference,spec,enabled,created_at_ms,updated_at_ms) \
-         VALUES($1,(SELECT COALESCE(max(sequence),0)+1 FROM provider_records),$2,$3,$4,$5,$6,TRUE,$7,$7) \
-         RETURNING record_id,sequence,spec,enabled",
+        "INSERT INTO provider_records(record_id,sequence,provider,credential_kind,account_reference,endpoint_reference,spec,enabled,created_at_ms,updated_at_ms,imported_credential) \
+         VALUES($1,(SELECT COALESCE(max(sequence),0)+1 FROM provider_records),$2,$3,$4,$5,$6,$7,$8,$8,$9) \
+         RETURNING record_id,sequence,spec,enabled,imported_credential",
     )
     .bind(id)
     .bind(&spec.provider)
@@ -150,7 +153,9 @@ pub async fn insert(
     .bind(&spec.account_reference)
     .bind(&spec.endpoint_reference)
     .bind(value)
+    .bind(enabled)
     .bind(now_ms)
+    .bind(credential)
     .fetch_one(conn)
     .await?;
     record(&row)
@@ -159,7 +164,7 @@ pub async fn insert(
 /// The record with the same account and endpoint of the same provider.
 pub async fn find_account(conn: &mut PgConnection, spec: &Spec) -> sqlx::Result<Option<Record>> {
     let row = sqlx::query(
-        "SELECT record_id,sequence,spec,enabled FROM provider_records WHERE provider=$1 AND account_reference=$2 AND endpoint_reference=$3",
+        "SELECT record_id,sequence,spec,enabled,imported_credential FROM provider_records WHERE provider=$1 AND account_reference=$2 AND endpoint_reference=$3",
     )
     .bind(&spec.provider)
     .bind(&spec.account_reference)
@@ -171,7 +176,7 @@ pub async fn find_account(conn: &mut PgConnection, spec: &Spec) -> sqlx::Result<
 
 pub async fn get(conn: &mut PgConnection, id: Uuid) -> sqlx::Result<Option<Record>> {
     let row = sqlx::query(
-        "SELECT record_id,sequence,spec,enabled FROM provider_records WHERE record_id=$1 FOR UPDATE",
+        "SELECT record_id,sequence,spec,enabled,imported_credential FROM provider_records WHERE record_id=$1 FOR UPDATE",
     )
     .bind(id)
     .fetch_optional(conn)
