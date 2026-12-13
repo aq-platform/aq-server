@@ -86,11 +86,15 @@ async fn recovery_after_failure(
         // Preserve that distinction: a no-result release is itself authorized
         // by current policy, while this edge must inherit earlier authorization.
         let report = Uuid::new_v4();
+        // Copy writable columns only; PostgreSQL derives the phase attempt ID.
         sqlx::query(
-            "INSERT INTO profiled_result_reports
-            SELECT (jsonb_populate_record(NULL::profiled_result_reports,to_jsonb(r)||
-                jsonb_build_object('attempt_id',$2::uuid,'report_id',$3::uuid,
-                    'operation_id',$4::uuid))).*
+            "INSERT INTO profiled_result_reports(
+                report_id,attempt_id,node_id,operation_id,supersedes,report_bytes,
+                report_digest,receipt_bytes,outcome_artifact_id,result_origin_kind,
+                origin_execution_receipt_digest,origin_stopped_ack_bytes_digest)
+            SELECT $3,$2,r.node_id,$4,r.supersedes,r.report_bytes,
+                r.report_digest,r.receipt_bytes,r.outcome_artifact_id,r.result_origin_kind,
+                r.origin_execution_receipt_digest,r.origin_stopped_ack_bytes_digest
             FROM profiled_result_reports r WHERE r.report_id=$1",
         )
         .bind(env.report.report_id)

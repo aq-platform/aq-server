@@ -33,15 +33,31 @@ The sandbox has no Git history, so the original #661 diff could not be read;
 the explanation above comes from the retained guard, its task-e151 comments
 and regression fixtures.
 
-Validation: `cargo test -p aq-server --locked --test it_profiled -- recovery_lineage::`
-compiled successfully and selected all five tests, including the existing
-#661 cases. All five failed during fixture setup because `DATABASE_URL` is
-unset; their behavior assertions remain unverified here. `cargo fmt --all --check`
-and `python3 scripts/build-budget.py` passed (local ceilings only; no
-`origin/main` comparison).
-`cargo clippy --workspace --all-targets --locked -- -D warnings` passed.
+Rework after protected CI exposed PostgreSQL SQLSTATE 428C9 in the two
+retained-result execution-recovery cases: the fixture copied a whole result
+row, including the generated `result_origin_phase_attempt_id`. It now names
+only writable columns, preserving origin evidence and letting PostgreSQL
+compute the generated value. This changes test setup only; the lineage guard
+and the five behavioral cases are retained.
 
-Feature lint also passed:
+Local rework validation:
 
-- `cargo clippy -p aq-server --locked --features recovery-test-support --lib --test it_server -- -D warnings`
-- `cargo clippy -p aq-updater --all-targets --locked --features test-verifier -- -D warnings`
+- `cargo test -p aq-server --locked --test it_profiled -- recovery_lineage::`
+  compiled and selected all five cases; all five failed at database setup
+  because `DATABASE_URL` is unset, before any behavioral assertion.
+- `cargo test -p aq-server --locked --features project_environments --test it_profiled -- recovery_lineage::`
+  also compiled and selected all five cases; all five failed at the same
+  missing-`DATABASE_URL` setup, before any behavioral assertion. `cargo nextest`
+  is not installed, so this uses the focused libtest equivalent.
+- `cargo clippy --workspace --all-targets --locked -- -D warnings` passed.
+- `cargo clippy -p aq-server --locked --features recovery-test-support --lib --test it_server -- -D warnings` passed.
+- `cargo clippy -p aq-updater --all-targets --locked --features test-verifier -- -D warnings` passed.
+- `cargo fmt --all --check` passed.
+- `python3 scripts/migration_catalog.py` passed (281 migrations).
+- `python3 scripts/build-budget.py` passed local ceilings only.
+- `python3 scripts/renumber-migrations.py --check` could not compare with
+  `origin/main` because this checkout has no Git metadata. No migration changed.
+
+Disposable PostgreSQL could not be started: `initdb` refuses root, and the
+sandbox denies switching to an unprivileged user. Protected-group CI and
+exact commit ancestry cannot be verified here; `/aq/main` is also absent.
