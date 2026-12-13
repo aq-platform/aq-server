@@ -1,4 +1,7 @@
-use super::playbook_authoring::{SOURCES, api};
+use super::playbook_authoring::{Api, Host, SOURCES, answered, api, example, saved_outcome};
+use aq_playbook_authoring as authoring;
+use aq_playbook_host::runner::{Engine, MemoryStorage};
+use aq_server::test_support::TestDb;
 use serde_json::{Value, json};
 
 fn registration(id: &str, commands: &[&str]) -> Value {
@@ -8,26 +11,6 @@ fn registration(id: &str, commands: &[&str]) -> Value {
     })
 }
 
-#[cfg(not(feature = "playbook_calls"))]
-#[tokio::test]
-async fn registration_rejects_callees_with_the_feature_off() {
-    let (_db, _host, api) = api().await;
-    let mut body = registration("caller", &["work.read"]);
-    body["callees"] = json!([]);
-    let (status, response) = api.call("POST", SOURCES, Some(body)).await;
-    assert_eq!(status, 422, "{response}");
-}
-
-#[cfg(feature = "playbook_calls")]
-use super::playbook_authoring::{Api, Host, answered, example, saved_outcome};
-#[cfg(feature = "playbook_calls")]
-use aq_playbook_authoring as authoring;
-#[cfg(feature = "playbook_calls")]
-use aq_playbook_host::runner::{Engine, MemoryStorage};
-#[cfg(feature = "playbook_calls")]
-use aq_server::test_support::TestDb;
-
-#[cfg(feature = "playbook_calls")]
 async fn setup() -> (TestDb, Host, Api) {
     let (db, mut host, _) = api().await;
     host.runner = Some(
@@ -39,14 +22,24 @@ async fn setup() -> (TestDb, Host, Api) {
     (db, host, api)
 }
 
-#[cfg(feature = "playbook_calls")]
 async fn register(api: &Api, body: Value) -> Value {
-    let (status, response) = api.call("POST", SOURCES, Some(body)).await;
+    let (status, response) = command(api, "playbook.source.register", body).await;
     assert_eq!(status, 200, "{response}");
     response
 }
 
-#[cfg(feature = "playbook_calls")]
+async fn command(api: &Api, name: &str, params: Value) -> (u16, Value) {
+    let spec = aq_server::commands::registry().get(name).unwrap();
+    let route = spec.owner.as_ref().unwrap();
+    let request = aq_command_registry::CommandRequest {
+        params: params.as_object().unwrap().clone(),
+        ..Default::default()
+    };
+    let forwarded = spec.forward(route, &request, None).unwrap();
+    api.call(forwarded.method, &forwarded.uri, forwarded.body)
+        .await
+}
+
 async fn complete(host: &Host, run: &Value, outcome: Value) {
     let task = serde_json::from_value(run["latest"]["internal_task_id"].clone()).unwrap();
     authoring::completed(host, task, &answered(outcome))
@@ -54,20 +47,17 @@ async fn complete(host: &Host, run: &Value, outcome: Value) {
         .unwrap();
 }
 
-#[cfg(feature = "playbook_calls")]
 async fn read(api: &Api, id: &str) -> Value {
     let (status, response) = api.call("GET", &format!("{SOURCES}/{id}"), None).await;
     assert_eq!(status, 200, "{response}");
     response
 }
 
-#[cfg(feature = "playbook_calls")]
 fn returned(outcome: &str) -> Value {
     json!({"op": {"kind": "return", "outcome": outcome, "output": {"op": "literal", "value": null}},
            "edges": {}, "on_error": null})
 }
 
-#[cfg(feature = "playbook_calls")]
 fn case(index: usize, expected: &str) -> Value {
     json!({
         "name": format!("case {index}"), "situation": format!("Run the playbook in case {index}"),
@@ -76,7 +66,6 @@ fn case(index: usize, expected: &str) -> Value {
     })
 }
 
-#[cfg(feature = "playbook_calls")]
 fn callee_save(outcome: &str, breaking: bool) -> Value {
     let mut outcomes = json!({"yes": {"type": "null"}, "no": {"type": "null"}});
     if breaking {
@@ -93,7 +82,6 @@ fn callee_save(outcome: &str, breaking: bool) -> Value {
     })
 }
 
-#[cfg(feature = "playbook_calls")]
 fn caller_save() -> Value {
     let cases: Vec<_> = [
         ("yes", "accepted"),
@@ -136,14 +124,12 @@ fn caller_save() -> Value {
     })
 }
 
-#[cfg(feature = "playbook_calls")]
 fn caller_registration() -> Value {
     let mut body = registration("caller", &["work.read"]);
     body["callees"] = json!(["aq.callee"]);
     body
 }
 
-#[cfg(feature = "playbook_calls")]
 async fn author_both(host: &Host, api: &Api) -> (Value, Value) {
     let callee = register(api, registration("callee", &["work.read"])).await;
     complete(host, &callee, callee_save("yes", false)).await;
@@ -171,7 +157,6 @@ async fn author_both(host: &Host, api: &Api) -> (Value, Value) {
     (callee, caller)
 }
 
-#[cfg(feature = "playbook_calls")]
 async fn rewrite(api: &Api, current: &Value, markdown: &str) -> Value {
     let (status, response) = api
         .call(
@@ -184,7 +169,6 @@ async fn rewrite(api: &Api, current: &Value, markdown: &str) -> Value {
     response
 }
 
-#[cfg(feature = "playbook_calls")]
 fn run_caller(host: &Host, expected: &str, callee_digest: &Value) {
     let runner = host.runner.as_ref().unwrap();
     let activation = &runner.snapshot().unwrap().bindings["aq.caller"];
@@ -214,7 +198,6 @@ fn run_caller(host: &Host, expected: &str, callee_digest: &Value) {
     assert_eq!(child.authority, run.authority);
 }
 
-#[cfg(feature = "playbook_calls")]
 #[tokio::test]
 async fn a_caller_runs_its_callee_and_follows_its_outcome() {
     let (_db, host, api) = setup().await;
@@ -222,7 +205,6 @@ async fn a_caller_runs_its_callee_and_follows_its_outcome() {
     run_caller(&host, "accepted", &callee["active"]["artifact"]);
 }
 
-#[cfg(feature = "playbook_calls")]
 #[tokio::test]
 async fn a_caller_missing_a_callee_command_is_refused() {
     let (_db, host, api) = setup().await;
@@ -241,7 +223,6 @@ async fn a_caller_missing_a_callee_command_is_refused() {
     assert!(latest["refusal"].as_str().unwrap().contains("message.send"));
 }
 
-#[cfg(feature = "playbook_calls")]
 #[tokio::test]
 async fn a_callee_can_be_re_authored_without_touching_its_caller() {
     let (_db, host, api) = setup().await;
@@ -256,7 +237,6 @@ async fn a_callee_can_be_re_authored_without_touching_its_caller() {
     run_caller(&host, "declined", &second["active"]["artifact"]);
 }
 
-#[cfg(feature = "playbook_calls")]
 #[tokio::test]
 async fn a_breaking_callee_change_is_refused_while_a_caller_uses_it() {
     let (_db, host, api) = setup().await;
@@ -279,7 +259,6 @@ async fn a_breaking_callee_change_is_refused_while_a_caller_uses_it() {
     run_caller(&host, "accepted", &callee["active"]["artifact"]);
 }
 
-#[cfg(feature = "playbook_calls")]
 #[tokio::test]
 async fn an_unknown_callee_is_refused_at_registration() {
     let (_db, host, api) = setup().await;
@@ -294,7 +273,6 @@ async fn an_unknown_callee_is_refused_at_registration() {
     );
 }
 
-#[cfg(feature = "playbook_calls")]
 #[tokio::test]
 async fn a_named_callee_without_an_active_binding_is_refused_at_save() {
     let (_db, host, api) = setup().await;
@@ -304,4 +282,100 @@ async fn a_named_callee_without_an_active_binding_is_refused_at_save() {
     let latest = &read(&api, "caller").await["latest"];
     assert_eq!(latest["refusal_code"], "callee_not_active", "{latest}");
     assert!(latest["refusal"].as_str().unwrap().contains("aq.callee"));
+}
+
+#[tokio::test]
+async fn editing_callees_validates_bindings_and_starts_a_new_run() {
+    let (_db, host, api) = setup().await;
+    let (callee, caller) = author_both(&host, &api).await;
+    let operation = uuid::Uuid::new_v4();
+    let edit = json!({
+        "source_id": "caller", "markdown": "Read and return an outcome.",
+        "expected_revision": caller["revision"], "operation_id": operation,
+        "callees": []
+    });
+    let (status, removed) = command(&api, "playbook.source.edit", edit.clone()).await;
+    assert_eq!(status, 200, "{removed}");
+    assert!(
+        authoring::get(&host.pool, "caller")
+            .await
+            .unwrap()
+            .unwrap()
+            .callees
+            .is_empty()
+    );
+    assert_eq!(
+        removed["revision"],
+        caller["revision"].as_u64().unwrap() + 1
+    );
+    assert_ne!(removed["latest"]["run"], caller["latest"]["run"]);
+    assert_eq!(removed["latest"]["status"], "running");
+    let (status, repeated) = command(&api, "playbook.source.edit", edit.clone()).await;
+    assert_eq!(status, 200, "{repeated}");
+    assert_eq!(repeated["revision"], removed["revision"]);
+    assert_eq!(repeated["latest"]["run"], removed["latest"]["run"]);
+    let mut changed_retry = edit.clone();
+    changed_retry["callees"] = json!(["aq.callee"]);
+    assert_eq!(
+        command(&api, "playbook.source.edit", changed_retry).await.0,
+        409
+    );
+    let mut edit = edit;
+    edit.as_object_mut().unwrap().remove("operation_id");
+    edit["callees"] = json!(["aq.callee"]);
+    assert_eq!(
+        command(&api, "playbook.source.edit", edit.clone()).await.0,
+        409
+    );
+    edit["expected_revision"] = removed["revision"].clone();
+    for invalid in ["aq.missing", "aq.caller"] {
+        edit["callees"] = json!([invalid]);
+        let (status, refused) = command(&api, "playbook.source.edit", edit.clone()).await;
+        assert_eq!(status, 400, "{refused}");
+        let unchanged = read(&api, "caller").await;
+        assert_eq!(unchanged["revision"], removed["revision"]);
+        assert!(
+            authoring::get(&host.pool, "caller")
+                .await
+                .unwrap()
+                .unwrap()
+                .callees
+                .is_empty()
+        );
+    }
+    edit["callees"] = json!(["aq.callee"]);
+    edit["markdown"] = json!("Call the child and return its outcome.");
+    let (status, restored) = command(&api, "playbook.source.edit", edit).await;
+    assert_eq!(status, 200, "{restored}");
+    assert_eq!(
+        authoring::get(&host.pool, "caller")
+            .await
+            .unwrap()
+            .unwrap()
+            .callees,
+        vec!["aq.callee"]
+    );
+    assert_ne!(restored["latest"]["run"], removed["latest"]["run"]);
+    complete(&host, &restored, caller_save()).await;
+    let saved = read(&api, "caller").await;
+    assert_eq!(saved["latest"]["status"], "saved", "{saved}");
+    run_caller(&host, "accepted", &callee["active"]["artifact"]);
+    let (status, unchanged_callees) = command(
+        &api,
+        "playbook.source.edit",
+        json!({
+            "source_id": "caller", "markdown": "Still call the child.",
+            "expected_revision": saved["revision"]
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{unchanged_callees}");
+    assert_eq!(
+        authoring::get(&host.pool, "caller")
+            .await
+            .unwrap()
+            .unwrap()
+            .callees,
+        vec!["aq.callee"]
+    );
 }

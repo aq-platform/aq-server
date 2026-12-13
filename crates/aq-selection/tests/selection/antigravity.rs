@@ -9,11 +9,25 @@ fn qualified() -> InstalledHarness {
         id: Text::new("aq.harness.container-confinement").unwrap(),
         version: 1,
     });
+    let catalog = aq_harness_catalog::catalog()
+        .harness("antigravity")
+        .unwrap();
+    h.bundle = Some(BundleInventory {
+        installed: true,
+        version: catalog.cli_version.clone(),
+        bundle_digest: Some(catalog.bundle.archive_sha256.clone()),
+        runnable_models: catalog.runnable_models(&catalog.cli_version),
+        unsupported_models: Some(catalog.unsupported_models(&catalog.cli_version)),
+    });
     h
 }
 
 #[test]
 fn catalog_refuses_unknown_versions_adapters_and_missing_confinement() {
+    assert_eq!(
+        ANTIGRAVITY_ADAPTER,
+        "aq.antigravity-docker-result-local-adapter"
+    );
     let mut h = qualified();
     assert_eq!(validate_antigravity(&h), Ok(()));
     for version in ["", "unknown", "1.5.24", "1.5.26", "latest"] {
@@ -22,6 +36,8 @@ fn catalog_refuses_unknown_versions_adapters_and_missing_confinement() {
     }
     h = qualified();
     h.adapter = artifact("unknown-adapter");
+    assert_eq!(validate_antigravity(&h), Err(AntigravityError::Adapter));
+    h.adapter = artifact("aq.antigravity-result-local-adapter");
     assert_eq!(validate_antigravity(&h), Err(AntigravityError::Adapter));
     h = qualified();
     h.capabilities.push(aq_session_protocol::Capability {
@@ -78,6 +94,23 @@ fn owner_route_selects_only_the_qualified_advertised_container() {
         ("antigravity", "google", ANTIGRAVITY_VERSION)
     );
     assert_eq!(recheck(input.placement.as_ref().unwrap(), &choice), Ok(()));
+    // Bundled Antigravity 1.5.25 needs no per-template harness opt-in.
+    let mut bundled = input.clone();
+    let placement = bundled.placement.as_mut().unwrap();
+    placement.node_harnesses = Some(placement.templates[0].harnesses.clone());
+    placement.templates[0].harnesses.clear();
+    assert!(select(&fx, &bundled).unwrap().resolved.is_some());
+    assert_eq!(
+        recheck(bundled.placement.as_ref().unwrap(), &choice),
+        Ok(())
+    );
+    bundled.placement.as_mut().unwrap().node_harnesses = Some(vec![]);
+    assert!(select(&fx, &bundled).unwrap().resolved.is_none());
+    assert_eq!(
+        recheck(bundled.placement.as_ref().unwrap(), &choice),
+        Err("node_missing_selected_harness_version")
+    );
+
     let mut subscription = input.clone();
     subscription.credentials[0].kind = CredentialKind::SubscriptionLogin;
     assert!(select(&fx, &subscription).unwrap().resolved.is_some());
@@ -101,8 +134,11 @@ fn owner_route_selects_only_the_qualified_advertised_container() {
         changed.node.harnesses[0].cli_version = version.into();
         assert!(select(&fx, &changed).unwrap().resolved.is_none());
     }
+    // A node-owned sandbox has no placement; its snapshot alone qualifies it.
     let mut absent = input.clone();
     absent.placement = None;
+    assert!(select(&fx, &absent).unwrap().resolved.is_some());
+    absent.node.harnesses[0].capabilities.clear();
     assert!(select(&fx, &absent).unwrap().resolved.is_none());
     let mut wrong = input.clone();
     wrong.placement.as_mut().unwrap().templates[0].harnesses[0].version = "1.5.24".into();

@@ -86,6 +86,7 @@ pub(super) fn registry(items: Vec<(AuthorizedCredential, CredentialKind)>) -> Lo
                 allow_enrolled_nodes: true,
                 secret_file: None,
                 delivery_mode: None,
+                local_endpoint: false,
             })
             .collect(),
         qualified_harnesses: vec![],

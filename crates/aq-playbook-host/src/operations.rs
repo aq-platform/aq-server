@@ -1,6 +1,9 @@
 use super::*;
 use Request::*;
 
+mod binding_set;
+pub(crate) use binding_set::publish_bindings;
+
 fn event_status<S: Storage>(engine: &Engine<S>, event_key: &str) -> Result<Value, Error> {
     let snapshot = engine.snapshot().map_err(engine_error)?;
     let event = snapshot.events.get(event_key).ok_or(Error::Invalid)?;
@@ -140,7 +143,14 @@ fn tick<S: Storage>(
     let mut now_ms = now_ms.max(host.transition_time(now_ms));
     if shared.plugin_artifacts.load(Ordering::Acquire) && pending_plugin(engine, now_ms)? {
         host.set_mode(HostMode::RetryPlugins);
-        let recovery = engine.recover(host, now_ms);
+        let recovery = engine.recover(
+            &mut PluginCatalogHost {
+                engine,
+                host,
+                stale_artifacts: None,
+            },
+            now_ms,
+        );
         host.set_mode(HostMode::Dispatch);
         recovery.map_err(engine_error)?;
     }
@@ -211,6 +221,13 @@ fn json(value: impl Serialize) -> Result<Value, Error> {
 }
 impl Request {
     fn available(&self, shared: &Shared) -> bool {
+        if let Request::PublishBindings { set } = self {
+            return shared.stale_artifacts.get().is_none_or(|stale| {
+                set.artifacts
+                    .iter()
+                    .all(|artifact| !stale.contains(&artifact.digest))
+            });
+        }
         if let Request::Activate { artifact, .. }
         | Request::ActivateAt { artifact, .. }
         | Request::RestoreActivate { artifact, .. }
@@ -428,7 +445,14 @@ impl<S: Storage, H: DomainHost> Runtime<'_, S, H> {
         let before = waiting(&self.engine.snapshot().map_err(engine_error)?);
         let attempted = self
             .engine
-            .recover(self.host, now_ms)
+            .recover(
+                &mut PluginCatalogHost {
+                    engine: self.engine,
+                    host: self.host,
+                    stale_artifacts: None,
+                },
+                now_ms,
+            )
             .map_err(engine_error)?;
         let after = self.engine.snapshot().map_err(engine_error)?;
         Ok(recovery_report(&before, &after, attempted))
@@ -458,6 +482,13 @@ impl<S: Storage, H: DomainHost> Runtime<'_, S, H> {
             ),
             Cancel { run, now_ms } => self.cancel(&run, now_ms),
             Install { artifact } => install(self.engine, self.shared, *artifact),
+            PublishBindings { set } => {
+                publish_bindings(self.engine, &set).map_err(engine_error)?;
+                for artifact in set.artifacts {
+                    remember_contracts(self.shared, &artifact.content.registry);
+                }
+                Ok(Value::Null)
+            }
             Activate {
                 binding,
                 artifact,

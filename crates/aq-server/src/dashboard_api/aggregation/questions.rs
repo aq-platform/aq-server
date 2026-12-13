@@ -20,8 +20,17 @@ impl OverviewRead<'_> {
             .await?;
         transaction.commit().await?;
         let mut c = Contribution::default();
+        let mut skipped = false;
         for row in rows.iter().take(MEMBERS) {
-            c.attention.push(question(row, &self.labels)?);
+            // One unreadable row degrades that entry, never the whole list.
+            match question(row, &self.labels) {
+                Ok(item) => c.attention.push(item),
+                Err(error) => {
+                    skipped = true;
+                    let decision = row.try_get::<Uuid, _>("decision_id").ok();
+                    tracing::warn!(?decision, %error, "overview skipped an unreadable owner question");
+                }
+            }
         }
         c.sources.push(source(
             "questions",
@@ -31,38 +40,66 @@ impl OverviewRead<'_> {
                 count: c.attention.len(),
                 truncated: self.truncated || rows.len() > MEMBERS,
             },
-            None,
+            skipped.then_some("unreadable_questions_skipped"),
         )?);
         Ok(c)
     }
 }
 
+/// Why one question row could not become an attention entry.
+#[derive(Debug)]
+enum Unreadable {
+    Column(sqlx::Error),
+    UnknownProject,
+    Time,
+}
+impl std::fmt::Display for Unreadable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Column(error) => write!(f, "column: {error}"),
+            Self::UnknownProject => f.write_str("project not in this read"),
+            Self::Time => f.write_str("created_at_ms out of range"),
+        }
+    }
+}
+impl From<sqlx::Error> for Unreadable {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Column(error)
+    }
+}
+
+/// Every column is read fallibly: a NULL or malformed value refuses this one
+/// row. Columns that may be NULL (`task_id` for a supervisor's question about
+/// no task, `options`, the escalation's columns) are read as options, and an
+/// unparsable JSON value counts as absent.
 fn question(
     row: &sqlx::postgres::PgRow,
     labels: &BTreeMap<Uuid, ProjectRef>,
-) -> Result<AttentionItem> {
+) -> std::result::Result<AttentionItem, Unreadable> {
     let project = labels
-        .get(&row.get::<Uuid, _>("project_id"))
+        .get(&row.try_get::<Uuid, _>("project_id")?)
         .cloned()
-        .ok_or(Error::Unavailable)?;
-    let text: String = row.get("question");
+        .ok_or(Unreadable::UnknownProject)?;
+    let text: String = row.try_get("question")?;
     let options = row
-        .get::<Option<Value>, _>("options")
+        .try_get::<Option<Value>, _>("options")?
         .and_then(|v| {
             serde_json::from_value::<Vec<crate::agent_access::questions::ChoiceOption>>(v).ok()
         })
         .map(|options| options.into_iter().map(|o| o.label).collect());
     let escalated = row
-        .get::<Option<Value>, _>("escalated")
+        .try_get::<Option<Value>, _>("escalated")?
         .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok());
     let subject = reference(
         "question",
-        row.get("decision_id"),
-        Revision(row.get::<i64, _>("decision_revision").to_string()).into(),
+        row.try_get("decision_id")?,
+        Revision(row.try_get::<i64, _>("decision_revision")?.to_string()).into(),
     );
-    let since = u64::try_from(row.get::<i64, _>("created_at_ms"))
-        .map_err(|_| Error::Unavailable)
-        .and_then(timestamp)?;
+    let since = u64::try_from(row.try_get::<i64, _>("created_at_ms")?)
+        .ok()
+        .and_then(|ms| timestamp(ms).ok())
+        .ok_or(Unreadable::Time)?;
+    let task_id: Option<Uuid> = row.try_get("task_id")?;
     let mut item = attention(
         AttentionKind::Question,
         subject.clone(),
@@ -73,17 +110,22 @@ fn question(
             since: Some(since),
         },
     );
-    item.impact = "The task waits for your answer".into();
+    item.impact = if task_id.is_some() {
+        "The task waits for your answer"
+    } else {
+        "The asker waits for your answer"
+    }
+    .into();
     item.action = Some(ActionDescriptor {
         kind: "question.answer".into(),
         label: "Answer".into(),
         subject,
     });
     item.question = Some(AttentionQuestion {
-        task_id: row.get("task_id"),
+        task_id,
         text,
         choices: options.or(escalated).unwrap_or_default(),
-        recommended_choice: row.get("recommended_choice"),
+        recommended_choice: row.try_get("recommended_choice")?,
     });
     Ok(item)
 }

@@ -48,6 +48,18 @@ pub(crate) async fn settle_answered(
         }
         (None, _) => "unclassified",
     };
+    // Historical schema fixtures still use the supervisor inbox wake.
+    if super::recovery::available(tx).await? {
+        sqlx::query(
+            "INSERT INTO checkpoint_evaluations(decision_id,answer_revision,task_id)
+                     VALUES($1,$2,$3) ON CONFLICT DO NOTHING",
+        )
+        .bind(decision)
+        .bind(revision)
+        .bind(task)
+        .execute(&mut **tx)
+        .await?;
+    }
     let body = format!(
         "Checkpoint answer recorded for task {task}, decision {decision}, revision {revision}. \
          Reviewed report {report}, revision {result_revision}, result {result}. Checkpoint action: {action}. \

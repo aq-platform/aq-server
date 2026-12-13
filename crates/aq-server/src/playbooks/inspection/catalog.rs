@@ -32,7 +32,8 @@ impl Driver {
         kind: Kind,
         query: CatalogQuery,
     ) -> std::result::Result<CatalogPage, CatalogReadError> {
-        let query = query.component(&self.service.namespace, kind)?;
+        let namespace = self.service.inspection_namespace(query.project_id).await?;
+        let query = query.component(&namespace, kind)?;
         let authorization = self.service.authorize_current_catalog(actor).await?;
         let raw = self
             .owner
@@ -42,7 +43,7 @@ impl Driver {
             return Err(CatalogReadError::Access);
         }
         Ok(public_page(
-            &self.service.namespace,
+            &namespace,
             kind,
             &query,
             raw.map_err(owner_error)?,

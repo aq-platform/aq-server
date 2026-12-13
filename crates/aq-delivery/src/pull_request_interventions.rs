@@ -242,3 +242,63 @@ pub async fn task_history(pool: &PgPool, task: Uuid, limit: i64) -> sqlx::Result
         })
         .collect())
 }
+
+/// A dequeue fences the head it removed from the queue: a later result with
+/// that same head is not queued again automatically. Only a later confirmed
+/// retry that explicitly requests enqueueing lifts it; ordinary retries are
+/// insufficient. A result with a different head is not fenced (task e720).
+///
+/// The dequeued head is the head of the latest merge or check wait on the
+/// pull request created at or before the dequeue. When none is known, or
+/// `head` is `None`, the dequeue fences every head, as before.
+/// Call under the pull request lock, shared with intervention recording.
+pub async fn enqueue_blocked(
+    db: &mut PgConnection,
+    project: Uuid,
+    number: u64,
+    task: Uuid,
+    head: Option<&str>,
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "WITH last AS (
+           SELECT action,recorded_at_ms FROM pull_request_interventions
+           WHERE project_id=$1 AND number=$2
+           ORDER BY recorded_at_ms DESC,operation_id DESC LIMIT 1
+         ), approved AS (
+           SELECT max(d.created_at) AS at FROM owner_task_retry_intents r
+           JOIN dashboard_operations d USING(operation_id)
+           WHERE r.project_id=$1 AND r.task_id=$3 AND d.kind='task.retry'
+             AND d.disposition='confirmed'
+             AND r.request#>'{payload,enqueue}'='true'::jsonb
+         ), closed AS (
+           SELECT max(recorded_at_ms) AS at FROM pull_request_interventions
+           WHERE project_id=$1 AND number=$2 AND action='close'
+         )
+         SELECT EXISTS(
+           SELECT 1 FROM last,approved,closed WHERE last.action='dequeue'
+           AND (approved.at IS NULL
+                OR approved.at<=to_timestamp(last.recorded_at_ms::double precision/1000))
+           AND ($4::text IS NULL OR EXISTS(
+             SELECT 1 FROM pull_request_interventions i
+             WHERE i.project_id=$1 AND i.number=$2 AND i.action='dequeue'
+               AND i.recorded_at_ms>COALESCE(closed.at,0)
+               AND (approved.at IS NULL
+                    OR approved.at<=to_timestamp(i.recorded_at_ms::double precision/1000))
+               AND COALESCE((
+                 SELECT COALESCE(o.request->>'expected_head_sha',o.request->>'result_head')
+                 FROM playbook_host_operations o
+                 WHERE o.command_name=ANY($5) AND o.request->>'project'=$1::text
+                   AND o.request->>'pull_request'=$2::text
+                   AND o.created_at_ms<=i.recorded_at_ms
+                 ORDER BY o.created_at_ms DESC,o.operation_id DESC LIMIT 1
+               ),$4)=$4
+           )))",
+    )
+    .bind(project)
+    .bind(i64::try_from(number).unwrap_or(i64::MAX))
+    .bind(task)
+    .bind(head)
+    .bind(commands(WAITS))
+    .fetch_one(db)
+    .await
+}

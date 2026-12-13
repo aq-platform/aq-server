@@ -9,6 +9,7 @@ pub(super) async fn read(
     task: &TaskWork<'_>,
     actor: Uuid,
     data: &Value,
+    owner_retry: Option<Uuid>,
     now: i64,
 ) -> Option<Value> {
     let binding = &task.record.binding;
@@ -17,15 +18,6 @@ pub(super) async fn read(
     let reasons = readiness["reasons"].as_array()?;
     let launch_retry = reasons.iter().find(|r| r["code"] == "launch_retry_backoff");
     let retry_attempt = launch_retry.and_then(|r| id(&r["attempt_id"]));
-    let owner_retry = reasons
-        .iter()
-        .find(|reason| {
-            matches!(
-                reason["code"].as_str(),
-                Some("owner_retry_pending" | "owner_retry_evidence_wait_expired")
-            )
-        })
-        .and_then(|reason| id(&reason["operation_id"]));
     let result = tokio::time::timeout(
         Duration::from_millis(500),
         sqlx::query(EVIDENCE)

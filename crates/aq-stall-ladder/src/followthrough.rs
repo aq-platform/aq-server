@@ -35,6 +35,7 @@ const RESOLVED_KEPT: usize = 64;
 pub enum Stage {
     Attempt,
     Publication,
+    Merge,
     Ci,
     Deployment,
 }
@@ -870,6 +871,10 @@ fn recover(
                         path_actor(*actor)
                     )
                 }
+                Missing::Decision { .. } if t.stage == Stage::Merge => format!(
+                    "inspect the merge queue and required checks: {}; follow delivery's merge outcome before retrying",
+                    t.evidence.join("; ")
+                ),
                 Missing::Decision { failed } => format!(
                     "owner: decide how task {} proceeds; failed mechanisms: {}",
                     t.task,

@@ -127,6 +127,8 @@ dependencies = [
 name = "aq-admission"
 version = "0.1.13"
 dependencies = [
+ "aq-admission 0.3.5",
+ "aq-harness-catalog",
  "aq-lifecycle-protocol",
  "aq-session-protocol",
  "schemars",
@@ -138,8 +140,9 @@ dependencies = [
 
 [[package]]
 name = "aq-admission"
-version = "0.3.3"
+version = "0.3.5"
 dependencies = [
+ "aq-harness-catalog",
  "aq-lifecycle-protocol",
  "aq-session-protocol",
  "schemars",
@@ -166,7 +169,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "bytes",
  "chrono",
+ "http-body-util",
  "libc",
  "reqwest",
  "serde",
@@ -240,7 +245,7 @@ dependencies = [
 name = "aq-delegated-permits"
 version = "0.1.0"
 dependencies = [
- "aq-admission 0.3.3",
+ "aq-admission 0.3.5",
  "base64 0.22.1",
  "hmac 0.12.1",
  "serde",
@@ -337,6 +342,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "aq-harness-catalog"
+version = "0.1.1"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "aq-history-caps"
 version = "0.1.0"
 dependencies = [
@@ -421,12 +434,16 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "aq-accounting",
+ "aq-harness-catalog",
  "aq-selection",
+ "flate2",
  "hex",
  "nix",
+ "regex",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tar",
  "thiserror",
  "toml",
  "tracing",
@@ -659,9 +676,12 @@ dependencies = [
 name = "aq-playbook-authoring"
 version = "0.1.0"
 dependencies = [
+ "aq-delivery",
  "aq-internal-work",
+ "aq-playbook-host",
  "aq-playbooks-compiler",
  "aq-playbooks-model",
+ "aq-playbooks-runner",
  "aq-playbooks-simulation",
  "aq-role-settings",
  "aq-settings",
@@ -807,6 +827,7 @@ version = "0.1.2"
 dependencies = [
  "aq-agent-api",
  "aq-agent-grants",
+ "aq-harness-catalog",
  "aq-session-api",
  "aq-session-protocol",
  "serde",
@@ -831,7 +852,7 @@ dependencies = [
 
 [[package]]
 name = "aq-protocol"
-version = "0.1.5"
+version = "0.1.7"
 dependencies = [
  "chrono",
  "serde",
@@ -857,6 +878,25 @@ dependencies = [
  "tempfile",
  "tokio",
  "zeroize",
+]
+
+[[package]]
+name = "aq-provider-records"
+version = "0.1.0"
+dependencies = [
+ "aq-accounting",
+ "aq-admission 0.1.13",
+ "aq-harness-catalog",
+ "aq-intelligence-config",
+ "aq-selection",
+ "aq-settings",
+ "async-trait",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "sqlx-postgres",
+ "thiserror",
+ "uuid",
 ]
 
 [[package]]
@@ -983,6 +1023,7 @@ dependencies = [
 name = "aq-selection"
 version = "0.1.5"
 dependencies = [
+ "aq-harness-catalog",
  "aq-profiles",
  "aq-routing",
  "aq-session-protocol",
@@ -1000,7 +1041,7 @@ dependencies = [
  "anyhow",
  "aq-accounting",
  "aq-admission 0.1.13",
- "aq-admission 0.3.3",
+ "aq-admission 0.3.5",
  "aq-agent-api",
  "aq-agent-grants",
  "aq-command-registry",
@@ -1009,6 +1050,7 @@ dependencies = [
  "aq-delivery",
  "aq-environment-templates",
  "aq-environments",
+ "aq-harness-catalog",
  "aq-history-caps",
  "aq-host-control",
  "aq-human-cursor",
@@ -1034,6 +1076,7 @@ dependencies = [
  "aq-project-policy",
  "aq-protocol",
  "aq-provider-quota",
+ "aq-provider-records",
  "aq-release",
  "aq-request-site",
  "aq-research",
@@ -1071,6 +1114,7 @@ dependencies = [
  "http-body-util",
  "jsonwebtoken",
  "nix",
+ "png",
  "rand 0.8.8",
  "reqwest",
  "rsa",
@@ -1204,6 +1248,7 @@ dependencies = [
  "sqlx-postgres",
  "tokio",
  "tower",
+ "tracing",
  "uuid",
 ]
 
@@ -2329,6 +2374,7 @@ dependencies = [
  "http",
  "http-body",
  "pin-project-lite",
+ "tokio",
 ]
 
 [[package]]

@@ -43,6 +43,10 @@ pub(super) struct Pending {
     publication_at: Option<i64>,
     publication_note: Option<String>,
     pub held_event: Option<Uuid>,
+    merge_operation: Option<Uuid>,
+    merge_at: Option<i64>,
+    merge_deadline: Option<i64>,
+    merge_pr: Option<String>,
     /// A result waiting for a publication destination another operation holds.
     destination: Option<Waiting>,
 }
@@ -72,6 +76,28 @@ impl Pending {
     }
 
     fn transition(&self, limits: &aq_role_settings::supervisor::SupervisorLimits) -> Transition {
+        if let Some(operation) = self.merge_operation {
+            let since = self.merge_at.unwrap_or(self.result_at).max(0) as u64;
+            return Transition {
+                project: self.project,
+                task: self.task,
+                stage: Stage::Merge,
+                subject: self.report,
+                state: "merge_in_flight".into(),
+                mechanism: "merge_queue".into(),
+                since_ms: since,
+                expected_by_ms: self
+                    .merge_deadline
+                    .map(|at| at.max(0) as u64)
+                    .unwrap_or_else(|| since.saturating_add(limits.digest_operation_running_ms)),
+                evidence: vec![format!(
+                    "delivery/CI owns merge operation {operation} for PR #{}; retained result {}; waiting for the merge queue and required checks",
+                    self.merge_pr.as_deref().unwrap_or("unknown"),
+                    self.report
+                )],
+                facts: BTreeSet::new(),
+            };
+        }
         let (stage, state, mechanism, since, window) = match (
             self.publication_status.as_deref(),
             self.delivery_hold.as_deref(),
@@ -208,6 +234,10 @@ pub(super) async fn pending(pool: &PgPool, report: Option<Uuid>) -> Result<Vec<P
                 publication_at: row.try_get("publication_at")?,
                 publication_note: row.try_get("publication_note")?,
                 held_event: row.try_get("held_event")?,
+                merge_operation: row.try_get("merge_operation")?,
+                merge_at: row.try_get("merge_at")?,
+                merge_deadline: row.try_get("merge_deadline")?,
+                merge_pr: row.try_get("merge_pr")?,
                 destination: row
                     .try_get::<bool, _>("destination_waiting")?
                     .then(|| -> std::result::Result<_, sqlx::Error> {
@@ -297,7 +327,8 @@ pub(super) async fn read(
         let mut t = row.transition(&limits);
         let overdue = t.expected_by_ms <= obs.now_ms;
         let early = capacity.get(&row.attempt).filter(|(_, candidate)| {
-            !overdue
+            row.merge_operation.is_none()
+                && !overdue
                 && !admission_selected
                 && early_checks > 0
                 && candidate.report_id == Some(row.report)
@@ -330,6 +361,12 @@ pub(super) async fn read(
             }) else {
                 continue;
             };
+            if row.merge_operation.is_some() {
+                nodes.insert((row.workspace, row.task), raw);
+                queue.push_back(((row.workspace, row.task), t.since_ms));
+                obs.transitions.push(t);
+                continue;
+            }
             let granted = |command: &str| {
                 obs.grants.iter().any(|g| {
                     g.command == command

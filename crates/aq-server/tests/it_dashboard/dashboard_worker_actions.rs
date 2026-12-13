@@ -480,6 +480,7 @@ pub(crate) async fn with_registry() -> (Fixture, PgPool, Router) {
         allow_enrolled_nodes: true,
         secret_file: None,
         delivery_mode: None,
+        local_endpoint: false,
     };
     let registry = IntelligenceConfig {
         accounting: Default::default(),

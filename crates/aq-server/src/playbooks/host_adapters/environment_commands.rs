@@ -84,7 +84,10 @@ impl Service {
             return Ok(result);
         }
         let (input, build) = (&intent.input, intent.command.name == "environment.build");
-        let ours = |p: Uuid| p == self.namespace.project_id || self.installation_routing;
+        let ours = |p: Uuid| {
+            p == self.project_id()
+                || (self.installation_routing || cfg!(feature = "scoped_playbooks"))
+        };
         // Exactly one of `subject` and `project`, which the schema cannot say.
         let found = match (input.get("subject"), input.get("project")) {
             (Some(subject), None) => {

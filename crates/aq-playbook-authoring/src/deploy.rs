@@ -11,7 +11,6 @@ use uuid::Uuid;
 /// The engine and the grants of the namespace playbooks run in.
 pub trait Deployer: Send + Sync {
     /// The immutable artifact currently selected by each requested engine binding.
-    #[cfg(feature = "playbook_calls")]
     fn active_artifacts(
         &self,
         bindings: &[String],
@@ -37,6 +36,14 @@ pub trait Deployer: Send + Sync {
         binding: &str,
         digest: &str,
     ) -> impl Future<Output = Result<()>> + Send;
+
+    /// Publish a family with the parent's grant, in one engine update.
+    fn publish_family(
+        &self,
+        source: &str,
+        artifacts: &[Artifact],
+        removed: &[String],
+    ) -> impl Future<Output = Result<()>> + Send;
 }
 
 /// Everything the runs need, on one value: the server's state.
@@ -47,7 +54,10 @@ pub trait Server: Host + Deployer {
     /// The catalog this server uses for this source.
     fn catalog(&self, source: &crate::SourceRecord) -> Result<aq_playbooks_model::Registry> {
         if source.id == crate::builtin::ROUTING && self.routing_host10().is_some() {
-            return crate::request::catalog_2_3();
+            let registry = crate::request::catalog_2_3()?;
+            #[cfg(feature = "scoped_playbooks")]
+            let registry = aq_playbook_host::project_facts::extend(registry);
+            return Ok(registry);
         }
         crate::request::pinned_catalog(source)
     }

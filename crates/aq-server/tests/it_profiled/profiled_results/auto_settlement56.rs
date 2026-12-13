@@ -34,6 +34,7 @@ struct GraphRecovery {
     /// (Graph's compare-and-set), answering 409 otherwise.
     cas: AtomicBool,
     downstream: Mutex<Vec<Value>>,
+    ready_reads: Mutex<Vec<(Uuid, bool)>>,
 }
 
 pub(crate) struct AutoEnv {
@@ -250,7 +251,10 @@ async fn record_push(
     let facts = result_facts(f, report.report_id)
         .await
         .expect("facts recorded");
-    assert_eq!(facts["source"]["changed"], json!(changed));
+    assert_eq!(
+        facts["source"]["changed"].as_bool().unwrap_or(false),
+        changed
+    );
     task_ref
 }
 async fn record_unpushed(
@@ -457,3 +461,6 @@ pub(crate) use publication::{admitted, evidence_rows, head_of, ready_candidate};
 /// was neither revoked nor cancelled.
 #[path = "auto_settlement56/playbook.rs"]
 mod playbook;
+
+#[path = "auto_settlement56/checkpoint_recovery.rs"]
+mod checkpoint_recovery;

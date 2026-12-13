@@ -30,6 +30,7 @@ mod notification_policy;
 mod notification_store;
 mod performance;
 mod session_inspection;
+mod settings_deprecation;
 mod supervisor_conversation;
 mod supervisor_settings;
 mod supervisor_turns;

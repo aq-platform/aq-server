@@ -22,13 +22,13 @@ fn error(error: aq_swarm_settings::Error) -> AppError {
 pub(crate) async fn available(
     state: &AppState,
 ) -> Result<Vec<aq_swarm_settings::providers::Provider>, AppError> {
-    let Some(loaded) = state.config.intelligence.as_deref() else {
+    let Some(loaded) = state.intelligence() else {
         return Ok(aq_swarm_settings::http::providers(&[]));
     };
     let mut available = aq_swarm_settings::http::providers(&loaded.credentials);
     let mut conn = state.store.pool.acquire().await.map_err(crate::error::db)?;
     let now = (state.clock)().timestamp_millis();
-    for (index, reason) in aq_login_store::stale_logins(&mut conn, loaded, now).await? {
+    for (index, reason) in aq_login_store::stale_logins(&mut conn, &loaded, now).await? {
         let provider = &loaded.credentials[index].provider;
         if let Some(entry) = available.iter_mut().find(|p| &p.id == provider) {
             entry.attention = Some(reason.replace("codex_login_stale: ", ""));

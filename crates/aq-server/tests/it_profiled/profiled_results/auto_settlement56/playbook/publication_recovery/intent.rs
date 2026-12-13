@@ -351,3 +351,21 @@ async fn exact_forge_head_supersedes_a_resumable_intent_without_another_push() {
     assert!(c.pushes().is_empty());
     assert!(c.env.holds_task().await);
 }
+
+#[tokio::test]
+async fn reconcile_merge_operation_returns_typed_reason_and_actual_kind() {
+    let c = Box::pin(Case::new()).await;
+    let operation = c.original().await;
+    sqlx::query("UPDATE playbook_host_operations SET command_name='pull_request.merge' WHERE operation_id=$1")
+        .bind(operation).execute(&c.pool).await.unwrap();
+    let error = c.recover(Uuid::new_v4(), operation).await.unwrap_err();
+    assert!(
+        matches!(&error, aq_delivery::DeliveryError::NotAPublicationOperation { operation_kind }
+        if operation_kind == "pull_request.merge")
+    );
+    assert!(error.to_string().contains("not_a_publication_operation"));
+    assert_eq!(c.journal.reads.load(Ordering::SeqCst), 0);
+    assert!(c.pushes().is_empty());
+    assert!(c.recoveries().await.is_empty());
+    assert!(c.env.holds_task().await);
+}

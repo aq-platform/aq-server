@@ -112,3 +112,49 @@ async fn common_error_normalization_preserves_protocol_clock_and_retry_headers()
         "123"
     );
 }
+
+/// A panicking handler answers 500 with a request id on a live connection
+/// (2026-12-10: the overview panicked on a NULL column and the server closed
+/// the socket). The guard wraps the v1 normalization, which would otherwise
+/// turn the 500 into a 503.
+#[tokio::test]
+async fn a_panicking_handler_answers_500_with_a_request_id() {
+    use axum::{Router, middleware::from_fn, routing::get};
+    async fn boom() -> &'static str {
+        panic!("handler failure under test")
+    }
+    let app = aq_server::panic_guard::catch_panics(
+        Router::new()
+            .route("/api/v1/overview", get(boom))
+            .route("/api/v1/fine", get(|| async { "fine" }))
+            .layer(from_fn(normalize_errors)),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = reqwest::Client::new();
+    for _ in 0..2 {
+        // The same server keeps answering after a panic.
+        let response = client
+            .get(format!("http://{address}/api/v1/overview"))
+            .send()
+            .await
+            .expect("a response, not a closed connection");
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let body: serde_json::Value =
+            serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
+        assert_eq!(body["code"], "internal_error", "{body}");
+        assert_eq!(body["retryable"], false, "{body}");
+        let id = body["request_id"].as_str().unwrap();
+        uuid::Uuid::parse_str(id).unwrap();
+        assert!(!body.to_string().contains("handler failure"), "{body}");
+    }
+    let fine = client
+        .get(format!("http://{address}/api/v1/fine"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fine.status(), StatusCode::OK);
+    server.abort();
+}

@@ -1,0 +1,22 @@
+{
+  "name": "base-rebuilt",
+  "situation": "A project's base changes and its environments are rebuilt and admitted",
+  "start": {
+    "kind": "entry",
+    "entry": "rebuild",
+    "input": {
+      "project": "project-1"
+    }
+  },
+  "returns": {},
+  "expect": {
+    "outcome": "rebuilt",
+    "calls": []
+  },
+  "calls": {
+    "rebuild": {
+      "outcome": "rebuilt",
+      "output": null
+    }
+  }
+}

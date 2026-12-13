@@ -2,7 +2,7 @@
 //! Worker bearer credentials only. The batch route enrolls only catalog-derived
 //! sources for the caller's own attempts; workers never supply source policy.
 use super::*;
-use crate::{admin_api::ApiJson, authz::CurrentUser, error::AppError};
+use crate::{admission::telemetry::TelemetryJson as ApiJson, authz::CurrentUser, error::AppError};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, Query, State},
@@ -102,7 +102,8 @@ impl From<Error> for AppError {
             Error::Limit(message) => Self::ObservationQuota(message),
             Error::Invalid => Self::BadRequest("invalid observation document".into()),
             Error::Authority(v) => v.into(),
-            Error::Database(_) => Self::Internal,
+            Error::Database(error) => crate::error::db(error),
+            Error::Authentication(error) => error,
         }
     }
 }
@@ -143,17 +144,34 @@ async fn batch(
     for attempt in attempts {
         // A limit refusal is reported as itself, not as "source not admitted".
         let enrolled = catalog::register_attempt(&state, attempt, Some(node.id())).await;
-        if let Err(limit @ Error::Limit(_)) = enrolled {
+        if let Err(error) = enrolled {
+            // Scope refusals stay per-source; unavailable infrastructure must
+            // leave this batch pending rather than acknowledging lost events.
+            if !matches!(
+                error,
+                Error::Limit(_)
+                    | Error::Capacity
+                    | Error::Database(_)
+                    | Error::Authority(authority::AuthorityError::Database(_))
+                    | Error::Authentication(_)
+            ) {
+                continue;
+            }
             return Err(batch_refusal(
                 Some(node.id()),
                 "source_enrollment",
-                limit.into(),
+                error.into(),
             ));
         }
     }
     let receipt = ingest_authenticated(&state, &node, &packet)
         .await
         .map_err(|error| batch_refusal(Some(node.id()), "batch_ingest", error.into()))?;
+    for source in &receipt.refused_sources {
+        tracing::warn!(node_id = %batch.node_id, boot_id = %batch.boot_id,
+            reason = ?source.reason, source_id = %source.source_id,
+            "telemetry source refused");
+    }
     Ok(no_store(receipt))
 }
 

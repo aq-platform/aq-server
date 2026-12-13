@@ -191,19 +191,17 @@ pub async fn schedule(state: &AppState, limit: i64) -> Result<Scheduled> {
     } else {
         BTreeMap::new()
     };
-    let priority = |project: Uuid| {
-        state
-            .config
-            .profiled_execution
-            .as_ref()
-            .and_then(|c| c.projects.iter().find(|p| p.project_id == project))
-            .map_or(0, |p| p.priority)
-    };
+    let priorities: BTreeMap<_, _> =
+        crate::profiled_execution::config::effective::projects(state, pool)
+            .await?
+            .into_iter()
+            .map(|project| (project.project_id, project.priority))
+            .collect();
     let candidates: Vec<fairness::Candidate> = queues
         .keys()
         .map(|&project_id| fairness::Candidate {
             project_id,
-            priority: priority(project_id),
+            priority: priorities.get(&project_id).copied().unwrap_or_default(),
         })
         .collect();
     let order = fairness::order(&candidates, &served, now);
@@ -484,7 +482,9 @@ async fn admit_one(state: &AppState, intent: Uuid, now: u64) -> Result<Step> {
         tx.commit().await?;
         return Ok(Step::Cancelled);
     }
-    let superseded: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM profiled_task_completions WHERE task_id=$1 AND state='confirmed') OR EXISTS(SELECT 1 FROM execution_attempts WHERE task_id=$1 AND holds_task AND attempt_id<>$2)")
+    let superseded: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM profiled_task_completions WHERE task_id=$1 AND state='confirmed')
+        OR EXISTS(SELECT 1 FROM profiled_auto_settlements WHERE task_id=$1 AND disposition='confirmed' AND evidence ? 'checkpoint')
+        OR EXISTS(SELECT 1 FROM execution_attempts WHERE task_id=$1 AND holds_task AND attempt_id<>$2)")
         .bind(task_id)
         .bind(predecessor_attempt)
         .fetch_one(&mut *tx)
@@ -500,6 +500,20 @@ async fn admit_one(state: &AppState, intent: Uuid, now: u64) -> Result<Step> {
         .await?;
         tx.commit().await?;
         return Ok(Step::Superseded);
+    }
+    if crate::checkpoint_feedback::recovery::blocks_wait_resume(&mut tx, wait_id)
+        .await
+        .map_err(|_| WaitError("internal"))?
+    {
+        hold(
+            &mut tx,
+            intent,
+            crate::checkpoint_feedback::recovery::BLOCKED,
+            now,
+        )
+        .await?;
+        tx.commit().await?;
+        return Ok(Step::Held);
     }
     let stored = load_stored(&mut tx, wait_id, true)
         .await?

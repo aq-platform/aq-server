@@ -186,11 +186,7 @@ pub(super) async fn fence_locked(
         return Err(refused());
     }
     super::validate_registry_current(input, &registry)?;
-    let loaded = state
-        .config
-        .intelligence
-        .as_ref()
-        .ok_or_else(|| refused())?;
+    let loaded = state.intelligence().ok_or_else(|| refused())?;
     let (index, credential) = loaded
         .credentials
         .iter()
@@ -214,7 +210,7 @@ pub(super) async fn fence_locked(
     }
     // C5b: a refreshed version of the same login is continuity; an operator
     // replace or a rotated configured file is not (credential identity).
-    if !crate::profiled_execution::login_refresh::continuous_locked(tx, loaded, index, material)
+    if !crate::profiled_execution::login_refresh::continuous_locked(tx, &loaded, index, material)
         .await?
     {
         return Err(refused());

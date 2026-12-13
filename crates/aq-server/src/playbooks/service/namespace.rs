@@ -83,7 +83,7 @@ impl Service {
         let mut tx = self.tx().await?;
         Self::owner(&mut tx, actor).await?;
         let scope = aq_playbook_domain::host_operations::Operations(&self.namespace);
-        if self.installation_routing {
+        if self.installation_routing || cfg!(feature = "scoped_playbooks") {
             scope.require_installation_workspace(&mut *tx).await?;
         } else {
             scope.require_project_workspace(&mut *tx).await?;
@@ -111,7 +111,10 @@ impl Service {
             )));
         }
         aq_playbook_domain::host_operations::Operations(&self.namespace)
-            .binding_refusal(&self.pool, self.installation_routing)
+            .binding_refusal(
+                &self.pool,
+                self.installation_routing || cfg!(feature = "scoped_playbooks"),
+            )
             .await
     }
     pub async fn runtime_revision(&self) -> Result<i64> {

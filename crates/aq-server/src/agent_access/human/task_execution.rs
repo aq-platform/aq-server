@@ -660,15 +660,32 @@ async fn execute(
                 // Abandonment ends the old lineage. Retry acknowledges the fresh
                 // start without releasing anything or manufacturing an attempt.
                 if let Some(predecessor) = anchor.as_ref().and_then(|a| a.predecessor) {
-                    let abandoned: bool = sqlx::query_scalar(
-                        "SELECT EXISTS(SELECT 1 FROM profiled_stopped_dispositions WHERE attempt_id=$1 AND task_id=$2)",
+                    let abandoned: Option<bool> = sqlx::query_scalar(
+                        "SELECT receipt->>'reason'='hold_expired'
+                           AND EXISTS(SELECT 1 FROM profiled_result_heads WHERE attempt_id=$1)
+                         FROM profiled_stopped_dispositions WHERE attempt_id=$1 AND task_id=$2",
                     )
                     .bind(predecessor)
                     .bind(task)
-                    .fetch_one(&state.store.pool)
+                    .fetch_optional(&state.store.pool)
                     .await
                     .map_err(crate::error::db)?;
-                    if abandoned {
+                    if let Some(expired_result) = abandoned {
+                        if expired_result && let Some(operation) = owner_operation {
+                            let mut tx =
+                                state.store.pool.begin().await.map_err(crate::error::db)?;
+                            owner_retry::released(
+                                &mut tx,
+                                operation,
+                                task,
+                                predecessor,
+                                (state.clock)(),
+                            )
+                            .await
+                            .map_err(crate::error::db)?;
+                            tx.commit().await.map_err(crate::error::db)?;
+                            return Ok(released(predecessor));
+                        }
                         return Ok(override_confirmed(task));
                     }
                 }

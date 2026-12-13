@@ -338,6 +338,42 @@ fn describe(command: &Value) -> Result<Value> {
     if name.starts_with("settings.") {
         describe_settings(&mut help, name);
     }
+    if let Some(replacement) = spec.replaced_by {
+        let mut params = serde_json::json!({});
+        let field = if replacement.command == "settings.list" {
+            "prefix"
+        } else {
+            "key"
+        };
+        params[field] = serde_json::json!(replacement.key);
+        let mut example = serde_json::json!({"params":params});
+        if replacement.command == "settings.set" {
+            example["operation_id"] = serde_json::json!("550e8400-e29b-41d4-a716-446655440001");
+            example["params"]["expected_revision"] = serde_json::json!("1");
+            example["params"]["value"] = serde_json::json!("<new setting value>");
+        }
+        help["replaced_by"] =
+            serde_json::json!({"command":replacement.command,"key":replacement.key});
+        help["replacement_request"] = example;
+        help["instructions"] = serde_json::json!(format!(
+            "Deprecated: use {} {}. Invoke that command with replacement_request; discover concrete IDs and field keys with settings.list and read the revision with settings.get. {}",
+            replacement.command,
+            replacement.key,
+            help["instructions"].as_str().unwrap_or_default()
+        ));
+        if name == "project.set" {
+            help["instructions"] = serde_json::json!(format!(
+                "{} project.set remains available for creation at expected_revision 0.",
+                help["instructions"].as_str().unwrap_or_default()
+            ));
+        }
+        if name == "internal.settings.operation.show" {
+            help["instructions"] = serde_json::json!(format!(
+                "{} Recover a settings.set receipt by replaying its identical request and operation_id.",
+                help["instructions"].as_str().unwrap_or_default()
+            ));
+        }
+    }
     Ok(help)
 }
 
@@ -828,6 +864,63 @@ mod tests {
         assert!(
             !aq_agent_api::check(params_schema, params_schema, &params),
             "{schema}"
+        );
+    }
+
+    #[cfg(feature = "supervisor_full_access")]
+    #[test]
+    fn legacy_describe_names_the_replacement_and_its_request() {
+        use serde_json::json;
+        for spec in aq_server::commands::registry().commands() {
+            let Some(replacement) = spec.replaced_by else {
+                continue;
+            };
+            let help = describe(&json!({"name":spec.name})).unwrap();
+            let instruction = format!("{} {}", replacement.command, replacement.key);
+            assert!(
+                help["instructions"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&instruction),
+                "{}",
+                spec.name
+            );
+            assert_eq!(
+                help["replaced_by"],
+                json!({"command":replacement.command,"key":replacement.key})
+            );
+            let field = if replacement.command == "settings.list" {
+                "prefix"
+            } else {
+                "key"
+            };
+            assert_eq!(
+                help["replacement_request"]["params"][field],
+                replacement.key
+            );
+            let current = describe(&json!({"name":replacement.command})).unwrap();
+            let schema = &current["request_schema"];
+            assert!(
+                aq_agent_api::check(schema, schema, &help["replacement_request"]),
+                "{}",
+                spec.name
+            );
+            if replacement.command == "settings.set" {
+                assert!(help["replacement_request"]["params"]["expected_revision"].is_string());
+                assert!(help["replacement_request"]["params"].get("value").is_some());
+                assert!(help["replacement_request"]["operation_id"].is_string());
+            }
+        }
+        let help = describe(&json!({"name":"settings.node_limits.show"})).unwrap();
+        assert!(
+            help["instructions"]
+                .as_str()
+                .unwrap()
+                .starts_with("Deprecated: use settings.get global.node_limits.")
+        );
+        assert_eq!(
+            help["replacement_request"],
+            json!({"params":{"key":"global.node_limits"}})
         );
     }
 

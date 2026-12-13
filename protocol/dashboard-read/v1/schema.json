@@ -8,6 +8,15 @@
       ],
       "type": "string"
     },
+    "AcknowledgmentState": {
+      "description": "What the supervisor acknowledged (`message.ack`): nothing yet, `received`\nor `read`. Independent of delivery.",
+      "enum": [
+        "unacknowledged",
+        "received",
+        "read"
+      ],
+      "type": "string"
+    },
     "ActionDescriptor": {
       "additionalProperties": false,
       "properties": {
@@ -512,9 +521,12 @@
           ]
         },
         "task_id": {
-          "description": "The task the question is about.",
+          "description": "The task the question is about. Absent for a question about no task,\nsuch as one a supervisor asks about a worker.",
           "format": "uuid",
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "text": {
           "description": "The question, as asked.",
@@ -522,7 +534,6 @@
         }
       },
       "required": [
-        "task_id",
         "text",
         "choices"
       ],
@@ -928,6 +939,15 @@
         "selection_reason"
       ],
       "type": "object"
+    },
+    "DeliveryState": {
+      "description": "Whether the supervisor's session was handed the message: `delivered` once\nits recorded delivery cursor for the stream reached the message,\n`pending` before, `unknown` with no session record.",
+      "enum": [
+        "delivered",
+        "pending",
+        "unknown"
+      ],
+      "type": "string"
     },
     "Digest": {
       "pattern": "^sha256:[0-9a-f]{64}$",
@@ -1577,6 +1597,216 @@
         "running"
       ],
       "type": "object"
+    },
+    "InboxAcknowledgment": {
+      "additionalProperties": false,
+      "properties": {
+        "at_ms": {
+          "description": "When the supervisor acknowledged; null while `unacknowledged`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/AcknowledgmentState"
+        }
+      },
+      "required": [
+        "state"
+      ],
+      "type": "object"
+    },
+    "InboxAttachment": {
+      "additionalProperties": false,
+      "properties": {
+        "attachment_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "media_type": {
+          "maxLength": 255,
+          "minLength": 1,
+          "type": "string"
+        },
+        "name": {
+          "maxLength": 255,
+          "minLength": 1,
+          "type": "string"
+        },
+        "size_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "attachment_id",
+        "name",
+        "media_type",
+        "size_bytes"
+      ],
+      "type": "object"
+    },
+    "InboxDelivery": {
+      "additionalProperties": false,
+      "properties": {
+        "state": {
+          "$ref": "#/$defs/DeliveryState"
+        }
+      },
+      "required": [
+        "state"
+      ],
+      "type": "object"
+    },
+    "InboxSender": {
+      "description": "Who sent a message, resolved by the server from the stored sender. A\nsender the server cannot place is `unknown`, never guessed.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "The owner, in the supervisor's conversation.",
+          "properties": {
+            "kind": {
+              "const": "owner",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "The global supervisor.",
+          "properties": {
+            "conversation_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "kind": {
+              "const": "global_supervisor",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "conversation_id"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A project supervisor, with the name of its project binding (null when\nthe binding has no name).",
+          "properties": {
+            "conversation_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "kind": {
+              "const": "project_supervisor",
+              "type": "string"
+            },
+            "project_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "project_name": {
+              "maxLength": 256,
+              "minLength": 1,
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "conversation_id",
+            "project_id"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A task session of a project.",
+          "properties": {
+            "kind": {
+              "const": "task_session",
+              "type": "string"
+            },
+            "project_id": {
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "project_name": {
+              "maxLength": 256,
+              "minLength": 1,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "task_id": {
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "An AQ server component (`digest`, `internal_work`, `supervisor.nudge`,\n`stall_ladder`, ...).",
+          "properties": {
+            "component": {
+              "pattern": "^[a-z][a-z0-9_.]{0,63}$",
+              "type": "string"
+            },
+            "kind": {
+              "const": "system",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "component"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "unknown",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "InboxStream": {
+      "description": "Which of the supervisor's two mail streams a message is in: owner mail in\nits conversation, or the internal inbox (notices, digests, nudges, mail\nfrom other supervisors and task sessions).",
+      "enum": [
+        "owner",
+        "internal"
+      ],
+      "type": "string"
     },
     "IneligibleReason": {
       "description": "Why placement would refuse new work on a node. Ceiling reasons are the\nplacement refusal codes.",
@@ -4664,6 +4894,191 @@
       ],
       "type": "string"
     },
+    "SupervisorInboxBody": {
+      "additionalProperties": false,
+      "description": "GET `/api/supervisors/{id}/inbox/{message_id}?offset&max_bytes`: the\nbody bytes `[offset, offset + body.len())` of one message of this\nsupervisor's mail.",
+      "properties": {
+        "api_version": {
+          "$ref": "#/$defs/SupervisorInboxVersion"
+        },
+        "body": {
+          "description": "At most `max_bytes`, cut on a character boundary.",
+          "maxLength": 16384,
+          "type": "string"
+        },
+        "body_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "conversation_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "message_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "next_offset": {
+          "description": "The `offset` of the next read; null once this chunk reaches the end.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "offset": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "api_version",
+        "conversation_id",
+        "message_id",
+        "body_bytes",
+        "offset",
+        "body"
+      ],
+      "type": "object"
+    },
+    "SupervisorInboxMessage": {
+      "additionalProperties": false,
+      "properties": {
+        "acknowledgment": {
+          "$ref": "#/$defs/InboxAcknowledgment"
+        },
+        "attachments": {
+          "description": "In upload order; a message has at most 4 (`ordinal` 0 to 3).",
+          "items": {
+            "$ref": "#/$defs/InboxAttachment"
+          },
+          "maxItems": 4,
+          "type": "array"
+        },
+        "body": {
+          "description": "The whole body, or its first bytes when `body_truncated`.",
+          "maxLength": 2048,
+          "type": "string"
+        },
+        "body_bytes": {
+          "description": "The UTF-8 length of the whole body.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "body_next_offset": {
+          "description": "With `body_truncated`, the byte `offset` a body read continues at\n(the UTF-8 length of `body`); otherwise null.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "body_truncated": {
+          "type": "boolean"
+        },
+        "created_at_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "delivery": {
+          "$ref": "#/$defs/InboxDelivery"
+        },
+        "message_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "read": {
+          "description": "`acknowledgment.state == read`.",
+          "type": "boolean"
+        },
+        "sender": {
+          "$ref": "#/$defs/InboxSender"
+        },
+        "stream": {
+          "$ref": "#/$defs/InboxStream"
+        },
+        "subject": {
+          "description": "The first non-blank line, at most [`SUBJECT_MAX_BYTES`].",
+          "maxLength": 120,
+          "type": "string"
+        },
+        "thread_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "message_id",
+        "thread_id",
+        "stream",
+        "sender",
+        "created_at_ms",
+        "subject",
+        "body",
+        "body_bytes",
+        "body_truncated",
+        "read",
+        "delivery",
+        "acknowledgment",
+        "attachments"
+      ],
+      "type": "object"
+    },
+    "SupervisorInboxPage": {
+      "additionalProperties": false,
+      "description": "GET `/api/supervisors/{id}/inbox?limit&cursor`.",
+      "properties": {
+        "api_version": {
+          "$ref": "#/$defs/SupervisorInboxVersion"
+        },
+        "conversation_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "items": {
+          "items": {
+            "$ref": "#/$defs/SupervisorInboxMessage"
+          },
+          "maxItems": 100,
+          "type": "array"
+        },
+        "next_cursor": {
+          "description": "Opaque; null on the last page.",
+          "maxLength": 128,
+          "minLength": 1,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "project_id": {
+          "description": "Null for the global supervisor.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "api_version",
+        "conversation_id",
+        "items"
+      ],
+      "type": "object"
+    },
+    "SupervisorInboxVersion": {
+      "enum": [
+        "supervisor-inbox-1"
+      ],
+      "type": "string"
+    },
     "SupervisorPhase": {
       "description": "The supervisor session phase the controller last recorded.",
       "enum": [
@@ -5506,6 +5921,12 @@
     },
     {
       "$ref": "#/$defs/SupervisorActivity"
+    },
+    {
+      "$ref": "#/$defs/SupervisorInboxPage"
+    },
+    {
+      "$ref": "#/$defs/SupervisorInboxBody"
     }
   ],
   "title": "Response"

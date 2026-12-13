@@ -34,7 +34,11 @@ pub use aq_playbook_domain::inspection::{
 };
 use aq_playbook_domain::inspection::{effect, project_page, receipt, run};
 fn bounded<T: Serialize>(v: T) -> Result<Json<T>> {
-    if serde_json::to_vec(&v).map_err(|_| Error::Unknown)?.len() > MAX_BYTES {
+    bounded_to(v, MAX_BYTES)
+}
+
+fn bounded_to<T: Serialize>(v: T, limit: usize) -> Result<Json<T>> {
+    if serde_json::to_vec(&v).map_err(|_| Error::Unknown)?.len() > limit {
         return Err(Error::Overloaded);
     }
     Ok(Json(v))
@@ -78,8 +82,10 @@ impl Driver {
         read: InspectionRead<T>,
         query: PageQuery,
     ) -> Result<Page<T>> {
-        let limit = query.validate(&self.service.namespace)?;
+        let namespace = self.service.inspection_namespace(query.project_id).await?;
+        let limit = query.validate(&namespace)?;
         self.service.authorize_inspection(actor).await?;
+        let runs_read = matches!(read.kind, InspectionKind::Runs);
         let raw = self
             .owner
             .call(
@@ -95,8 +101,26 @@ impl Driver {
             )
             .await
             .map_err(aq_playbook_domain::inspection::owner_read_error)?;
+        let raw = if cfg!(feature = "scoped_playbooks") && runs_read && query.project_id.is_some() {
+            let mut raw: aq_playbook_host::runner::InspectionPage =
+                serde_json::from_value(raw).map_err(|_| Error::Unknown)?;
+            if raw.items.len() > limit {
+                return Err(Error::Unknown);
+            }
+            let mut items = Vec::new();
+            for item in raw.items {
+                let root = item["root"].as_str().ok_or(Error::Unknown)?;
+                if Some(self.service.run_project(root).await?) == query.project_id {
+                    items.push(item);
+                }
+            }
+            raw.items = items;
+            serde_json::to_value(raw).map_err(|_| Error::Unknown)?
+        } else {
+            raw
+        };
         let page = project_page(
-            &self.service.namespace,
+            &namespace,
             raw,
             limit,
             self.service.current_time(),
@@ -124,9 +148,10 @@ impl Driver {
     /// Runs are ordered by id, not admission time, so a range is a bounded
     /// filtered scan over engine pages.
     async fn ranged_runs(&self, actor: Uuid, query: &RunsQuery) -> Result<Page<RunView>> {
+        let namespace = self.service.inspection_namespace(query.project_id).await?;
         let limit = query
             .page(query.after.clone(), query.limit)
-            .validate(&self.service.namespace)?;
+            .validate(&namespace)?;
         let mut after = query.after.clone();
         let mut items: Vec<RunView> = Vec::new();
         let mut header = None;
@@ -173,7 +198,7 @@ impl Driver {
         id: String,
         query: PageQuery,
     ) -> Result<RunDetail> {
-        query.validate(&self.service.namespace)?;
+        query.validate(&self.service.inspection_namespace(query.project_id).await?)?;
         if !(1..=256).contains(&id.len()) || id.chars().any(char::is_control) {
             return Err(Error::Invalid);
         }
@@ -302,9 +327,11 @@ async fn admissions(
     Extension(d): Extension<Arc<Driver>>,
     Query(q): Query<PageQuery>,
 ) -> Result<Json<Page<AdmissionView>>> {
-    q.validate(&d.service.namespace)?;
+    q.validate(&d.service.inspection_namespace(q.project_id).await?)?;
+    let mut service = d.service.clone();
+    service.execution_project = q.project_id;
     bounded(
-        d.service
+        service
             .inspect_admissions(actor.id, q.after, q.limit.unwrap_or(25))
             .await?,
     )
