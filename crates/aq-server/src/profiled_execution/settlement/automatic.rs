@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use sqlx::{PgConnection, Postgres, Row, Transaction};
 use uuid::Uuid;
 
+pub(super) mod cancelled_retry;
 pub(super) mod checkpoint;
 pub(super) mod deliverable;
 pub(super) mod failed_checkpoint;
@@ -530,6 +531,13 @@ async fn replacement_facts(
             .await
             .map_err(db)?
             == Some(report_id);
+    // A failed cancellation may never have published this report. Its source
+    // and effect ledgers still need reconciliation for the exact owner retry.
+    let cancelled_retry = cancelled_retry
+        || (owner_retry
+            && view.cancellation_id.is_some()
+            && view.stopped
+            && cancelled_retry::authorized(&mut tx, &r, _owner_operation).await?);
     let settlement = graph_completion::lock_row(&mut tx, report_id)
         .await
         .map_err(db)?

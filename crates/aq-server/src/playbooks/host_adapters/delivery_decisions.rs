@@ -122,6 +122,37 @@ impl Service {
             subject,
         )
         .await?;
+        if intent.command.name == "work.return" && answer.outcome == "refused" {
+            // A refused return cannot release this attempt. Hand it to the owner
+            // once; the policy hold also removes it from result-ready dispatch
+            // and from automatic hold expiry. Preserve final decisions.
+            let mut tx = self.tx().await?;
+            let detail = format!(
+                "work.return refused: {}. Owner: {}. Wake condition: owner task.retry authorized.",
+                answer.output["reason"].as_str().unwrap_or("unknown"),
+                self.namespace.owner_user_id,
+            );
+            decisions::record(
+                &mut tx,
+                &decisions::Decision {
+                    task: subject.0,
+                    result: subject.1,
+                    decision: "held",
+                    reason: Some("policy"),
+                    detail: Some(&detail),
+                    update_from_main: None,
+                },
+                self.now()?,
+            )
+            .await?;
+            // A prior temporary hold must not keep its automatic wake after a
+            // refused return. Promote it once; replays retain the first detail.
+            sqlx::query("UPDATE delivery_decisions SET reason='policy',detail=$2,decided_at_ms=$3 WHERE result_id=$1 AND task_id=$4 AND decision='held' AND ((reason=ANY($5)) IS NOT TRUE OR reason='returns_exhausted' OR (reason='policy' AND detail IS NULL))")
+                .bind(subject.1).bind(&detail).bind(self.now()?).bind(subject.0)
+                .bind(&decisions::OWNER_GATED_HOLDS[..])
+                .execute(&mut *tx).await?;
+            tx.commit().await?;
+        }
         self.finish(intent, &identity, answer).await
     }
 

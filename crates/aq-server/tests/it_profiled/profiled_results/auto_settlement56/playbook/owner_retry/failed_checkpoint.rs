@@ -411,3 +411,81 @@ fn every_missing_proof_is_admitted_by_the_human_work_contract() {
         assert!(aq_agent_api::check(&root, schema, &reason), "{gap:?}");
     }
 }
+
+/// A published report followed by a cancelled failed correction has no pushed
+/// row for its current head. The owner must still be able to finish the retry.
+#[tokio::test]
+async fn owner_retry_reconciles_cancelled_failed_head_after_published_report() {
+    use aq_server::profiled_execution::{cancellation, replacement};
+    let mut h = RetryHistory::new().await;
+    let earlier = h.result;
+    h.record("branch.publish", "published", earlier).await;
+    sqlx::query("INSERT INTO delivery_pull_requests(task_id,number,url,state,mergeable,checks_state,checks_failed,updated_at_ms) VALUES($1,228,'https://example.test/pr/228','open','mergeable','passed','[]',$2)")
+        .bind(h.task).bind(NOW as i64).execute(&h.pool).await.unwrap();
+    cancellation::cancel(
+        &h.env.f.state,
+        h.attempt,
+        Uuid::new_v4(),
+        "owner stopped attempt",
+    )
+    .await
+    .unwrap();
+    let mut failed = h.env.report.clone();
+    failed.report_id = Uuid::new_v4();
+    failed.operation_id = Uuid::new_v4();
+    failed.supersedes = Some(earlier);
+    failed.outcome = aq_admission::transport::ProcessOutcome::Failed;
+    // Source was retained centrally, but this failed report never published.
+    failed.source_receipt_ids = vec![h.env.source];
+    let auth = context(&h.env.f).await;
+    results::record_pushed(
+        &h.env.f.state,
+        &auth,
+        &failed,
+        &axum::http::HeaderMap::new(),
+    )
+    .await
+    .unwrap();
+    h.result = failed.report_id;
+    h.env.report = failed;
+    super::super::super::replacement::seed_native_offer_clock(&h.pool, h.attempt).await;
+    h.seed_pinned_export(h.env.f.selection.lineage.project_id)
+        .await;
+    assert_eq!(send_back(&h.env, "policy").await, Settled::Stale);
+    // The host adapter records this owner-gated decision on a refused return.
+    sqlx::query("INSERT INTO delivery_decisions(result_id,task_id,decision,reason,detail,decided_at_ms) VALUES($1,$2,'held','policy','work.return refused; owner task.retry authorized',$3)")
+        .bind(h.result).bind(h.task).bind(NOW as i64).execute(&h.pool).await.unwrap();
+    assert_eq!(
+        aq_delivery::git_grant::cancelled_retry_report(&h.pool, h.task)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(h.hot().await, ("pending".into(), "unknown".into()));
+    assert_eq!(
+        replacement::assess_task(&h.env.f.state, h.task, NOW + 1)
+            .await
+            .unwrap(),
+        replacement::Assessment::Blocked("replacement_effects_unreconciled")
+    );
+    let operation = Uuid::new_v4();
+    let (_, answer) = h.retry(operation).await;
+    assert_eq!(answer["data"]["disposition"], "confirmed", "{answer}");
+    assert_eq!(h.hot().await, ("retained".into(), "quiescent".into()));
+    assert!(!h.env.holds_task().await);
+    assert!(
+        replacement::assess_task(&h.env.f.state, h.task, NOW + 1)
+            .await
+            .unwrap()
+            .replacement()
+            .is_some(),
+        "the task is runnable"
+    );
+    let (_, replay) = h.retry(operation).await;
+    assert_eq!(replay["data"]["disposition"], "confirmed", "{replay}");
+    assert_eq!(
+        h.env.writes.load(Ordering::SeqCst),
+        0,
+        "retry never completes the task"
+    );
+}
