@@ -1134,6 +1134,34 @@
         ],
         "additionalProperties": false
       },
+      "HumanReturnHarnessFallback": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "const": "return_harness_ineligible"
+          },
+          "harness": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          },
+          "adapter": {
+            "type": "string"
+          },
+          "accepted_requirement": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "harness",
+          "version",
+          "adapter",
+          "accepted_requirement"
+        ],
+        "additionalProperties": false
+      },
       "HumanRanWith": {
         "type": "object",
         "description": "What an attempt ran with (spec 0014 §7.1): its role, the intelligence profile (level), the model and reasoning effort, the harness, the execution profile and the digest of the role snapshot it launched from. For an attempt recorded before roles and profiles the summary comes from its launch record and `snapshot_digest` is null. Absent when the attempt has no such record.",
@@ -2097,6 +2125,9 @@
                 "status": {
                   "type": "string",
                   "maxLength": 64
+                },
+                "return_fallback": {
+                  "$ref": "#/components/schemas/HumanReturnHarnessFallback"
                 },
                 "ran_with": {
                   "$ref": "#/components/schemas/HumanRanWith"
@@ -3100,6 +3131,9 @@
         "type": "object",
         "description": "The next action on a stopped attempt's recorded result, including delivery and Graph settlement.",
         "properties": {
+          "return_fallback": {
+            "$ref": "#/components/schemas/HumanReturnHarnessFallback"
+          },
           "code": {
             "enum": [
               "result_ready_no_delivery_policy",
