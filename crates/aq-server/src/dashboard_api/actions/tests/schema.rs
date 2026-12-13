@@ -95,6 +95,7 @@ fn dashboard_action_schema_lists_task_and_knowledge_kinds() {
         "task.route.clear",
         "task.dependency.add",
         "task.dependency.remove",
+        "task.parent.set",
         "knowledge.author",
         "knowledge.correct",
         "knowledge.verify",

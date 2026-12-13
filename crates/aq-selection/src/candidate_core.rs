@@ -187,11 +187,10 @@ impl Evaluation<'_> {
                 .credentials
                 .get(name)
                 .map_or("unconfigured", String::as_str);
-            if self
-                .input
-                .credentials
-                .iter()
-                .any(|c| names_profile(reference, &c.profile) && c.provider != candidate.provider)
+            if !(name == "opencode" && candidate.provider == "ollama")
+                && self.input.credentials.iter().any(|c| {
+                    names_profile(reference, &c.profile) && c.provider != candidate.provider
+                })
             {
                 continue;
             }
@@ -244,7 +243,13 @@ impl CoreCandidate<'_> {
         );
         let mut trace = self.trace(id, "unavailable", "unavailable".into());
         trace.state = CandidateState::Unsupported;
-        trace.reason_codes = vec!["compatible_installed_composition_unavailable".into()];
+        trace.reason_codes = vec![if self.provider == "ollama"
+            && self.harnesses.iter().any(|h| h == "opencode")
+        {
+            "node_does_not_advertise_opencode_on_ollama".into()
+        } else {
+            "compatible_installed_composition_unavailable".into()
+        }];
         Ok(EvaluatedRow {
             trace,
             choice: None,
@@ -282,10 +287,15 @@ impl Composition<'_> {
                 None
             }
         };
+        let revision = if choice.as_ref().is_some_and(ConcreteChoice::is_local_ollama) {
+            0
+        } else {
+            credential.map_or(0, |c| c.revision)
+        };
         Ok(EvaluatedRow {
             trace,
             choice,
-            revision: credential.map_or(0, |c| c.revision),
+            revision,
         })
     }
 }

@@ -160,7 +160,7 @@ retention_handle = "…"
 ```
 
 Add it, raise `[profiled_execution] revision` by one and restart the server.
-`scripts/ms1-repin-project.py` moves an existing pinned entry of an aq-ms1
+`scripts/repin-project.py` moves an existing pinned entry of an aq
 stack to the repository's current main. This changes the vault entry. A stored
 entry for the project has precedence.
 

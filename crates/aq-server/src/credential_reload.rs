@@ -60,9 +60,7 @@ async fn rejected(
         ));
     };
     let registry = state
-        .config
-        .intelligence
-        .clone()
+        .intelligence()
         .ok_or_else(|| AppError::NotFound("[intelligence] is not configured".into()))?;
     let profile = registry
         .credentials
@@ -156,9 +154,7 @@ async fn reload(
         return Ok(replay);
     }
     let registry = state
-        .config
-        .intelligence
-        .clone()
+        .intelligence()
         .ok_or_else(|| AppError::NotFound("[intelligence] is not configured".into()))?;
     let now = (state.clock)().timestamp_millis().max(1);
     let credential = (request.credential.as_str(), request.revision);
@@ -200,7 +196,7 @@ async fn reload(
 /// until `stop`; a failed pass is retried at the next one.
 pub(crate) async fn run(state: AppState, mut stop: tokio::sync::watch::Receiver<bool>) {
     const EVERY: std::time::Duration = std::time::Duration::from_secs(60);
-    let Some(registry) = state.config.intelligence.clone() else {
+    let Some(registry) = state.intelligence() else {
         return;
     };
     loop {

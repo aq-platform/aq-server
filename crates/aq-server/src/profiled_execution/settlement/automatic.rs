@@ -68,7 +68,7 @@ pub(crate) async fn settle_workspace_checkpoint_locked(
     Ok(true)
 }
 
-/// Only a Success report is acceptable (MS1 review B1). A native worker reports
+/// Only a Success report is acceptable (AQ review B1). A native worker reports
 /// Success only for a harness exit it proved (exit 0 plus an explicit claim);
 /// Unknown, Failed, Expired and Cancelled go to rework, never to completion.
 fn outcome_acceptable(outcome: aq_admission::transport::ProcessOutcome) -> bool {

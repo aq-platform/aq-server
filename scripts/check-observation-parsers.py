@@ -45,6 +45,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MANIFEST = ROOT / "vendor/worker-candidate.json"
 ENGINE = "crates/aq-observation-engine/"
+HARNESS_CATALOG = "crates/aq-harness-catalog/harness-catalog.json"
 PROVIDERS = {"claude": "anthropic", "codex": "openai"}
 HARNESSES = tuple(PROVIDERS)
 # Bounds: these are deploy inputs, not data to stream.
@@ -102,13 +103,23 @@ def member(tar, name):
     return tar.extractfile(info).read()
 
 
-def derivation(normalize):
+def derivation(tar):
     """Parse the parser identity derivation out of normalize.rs, failing closed
     when its shape is not the one this check reproduces."""
-    text = normalize.decode()
+    text = member(tar, ENGINE + "src/normalize.rs").decode()
     start = text.find("pub fn parser(&self) -> ArtifactRef")
     body = text[start:start + 4096] if start >= 0 else ""
     formats = dict(re.findall(r'"([a-z0-9.-]+)",\s*include_bytes!\("formats/([a-z0-9_]+)\.rs"\)', body))
+    if re.search(r'aq_harness_catalog::ANTIGRAVITY_PARSER_ID,\s*include_bytes!\("formats/antigravity\.rs"\)', body):
+        catalog = json.loads(member(tar, HARNESS_CATALOG))
+        antigravity = next((h for h in catalog["harnesses"] if h["name"] == "antigravity"), {})
+        observations = antigravity.get("observations")
+        if not observations:
+            raise ValueError("worker harness catalog lacks the Antigravity parser")
+        parser_id = ref(observations[0]["parser"])[0]
+        if parser_id in formats:
+            raise ValueError(f"worker harness catalog repeats parser id {parser_id}")
+        formats[parser_id] = "antigravity"
     version = re.search(r'version:\s*Text::new\("([^"]+)"\)', body)
     digest = re.search(r"digest:\s*Digest::of\(\s*&\[\s*bytes,(.*?)\]\s*\.concat\(\)", body, re.S)
     shared = re.findall(r'include_bytes!\("([a-z0-9_]+\.rs)"\)', digest.group(1)) if digest else []
@@ -133,7 +144,7 @@ def release(manifest_path):
         raise ValueError("worker archive digest disagrees with its manifest: not the selected release")
     # Read the bytes that were hashed, not the path again.
     with tarfile.open(fileobj=io.BytesIO(data)) as tar:
-        formats, version, shared = derivation(member(tar, ENGINE + "src/normalize.rs"))
+        formats, version, shared = derivation(tar)
         common = b"".join(member(tar, ENGINE + "src/" + f) for f in shared)
         capabilities = json.loads(member(tar, ENGINE + "artifacts/capabilities.json"))
         parsers = {}
