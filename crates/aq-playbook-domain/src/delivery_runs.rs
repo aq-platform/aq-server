@@ -163,7 +163,8 @@ impl DeliveryRuns<'_> {
         let Some(event) = origin(db, self.namespace, &intent.run).await? else {
             return Ok(());
         };
-        if (event.project_id != self.namespace.project_id && !self.installation_routing)
+        if (event.project_id != self.namespace.project_id
+            && !(self.installation_routing || cfg!(feature = "scoped_playbooks")))
             || !self.results.lock_current(db, &event).await?
         {
             return Ok(());
@@ -379,7 +380,8 @@ impl DeliveryRuns<'_> {
             let Ok(project) = Uuid::parse_str(text(input, "project")?) else {
                 return Ok(Err("unknown_project"));
             };
-            if (project != self.namespace.project_id && !self.installation_routing)
+            if (project != self.namespace.project_id
+                && !(self.installation_routing || cfg!(feature = "scoped_playbooks")))
                 || self.operations.target(project).await?.is_none()
             {
                 return Ok(Err("unknown_project"));
@@ -394,7 +396,9 @@ impl DeliveryRuns<'_> {
         let id = text(input, "task")?;
         if let Ok(task) = Uuid::parse_str(id)
             && let Some(result) = self.results.latest(task).await?
-            && (result.project_id == self.namespace.project_id || self.installation_routing)
+            && (result.project_id == self.namespace.project_id
+                || self.installation_routing
+                || cfg!(feature = "scoped_playbooks"))
         {
             return Ok(Ok(Subject {
                 id: task.to_string(),

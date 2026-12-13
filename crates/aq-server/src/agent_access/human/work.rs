@@ -216,7 +216,9 @@ impl TaskWork<'_> {
                     .as_deref()
                     .filter(|pb| {
                         pb.profile.is_delivery()
-                            && (pb.installation_routing || pb.namespace.project_id == self.project)
+                            && (pb.installation_routing
+                                || cfg!(feature = "scoped_playbooks")
+                                || pb.namespace.project_id == self.project)
                     })
                     .map(|pb| (pb.namespace.namespace_id, pb.namespace.generation));
                 aq_human_work::delivery::waiting(self.pool, namespace, h, at_ms).await

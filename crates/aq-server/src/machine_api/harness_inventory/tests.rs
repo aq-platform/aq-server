@@ -17,7 +17,7 @@ async fn reports_reach_sibling_slots_only_for_current_fresh_registrations() {
     }
     sqlx::query("INSERT INTO execution_nodes(node_id,state) VALUES($1,$2)")
         .bind(target)
-        .bind(serde_json::json!({"identity":{"boot_id":boot},"native":{"registered_at_ms":1000}}))
+        .bind(serde_json::json!({"identity":{"boot_id":boot},"native":{"registered_at_ms":1000,"request":{"identity":{"boot_id":boot}}}}))
         .execute(&mut *conn)
         .await
         .unwrap();
