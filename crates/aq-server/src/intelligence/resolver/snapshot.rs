@@ -7,16 +7,19 @@ async fn fence_credentials(
     decision: &Decision,
     owned_attempt: bool,
 ) -> Result<Vec<AuthorizedCredential>> {
+    let registry = loaded(state)?;
     let mut credentials =
-        aq_intelligence_config::node_credentials(loaded(state)?, decision.project.node_id);
+        aq_intelligence_config::node_credentials(&registry, decision.project.node_id);
     let frozen = owned_attempt.then_some(decision.inputs.credentials.as_slice());
     aq_swarm_settings::providers::mask(tx, &mut credentials, frozen)
         .await
         .map_err(db)?;
+    #[cfg(feature = "provider_records")]
+    crate::provider_records::mask(tx, &mut credentials, frozen.is_some()).await?;
     let decided = decision.inputs.now_ms as i64;
     aq_login_store::mask_stale(
         tx,
-        loaded(state)?,
+        &registry,
         &mut credentials,
         aq_login_store::LoginSelection::at(decided, frozen),
     )
@@ -36,12 +39,12 @@ pub(super) async fn fence_snapshot(
 ) -> Result<()> {
     crate::project_bindings::fence_for_offer(state, tx, &decision.project).await?;
     registry::check_current(state, tx).await?;
-    fence_node(tx, decision).await?;
+    fence_node(state, tx, decision).await?;
     fence_availability(state, tx, decision, owned_attempt).await?;
     fence_retry_history(tx, decision, owned_attempt).await?;
     check_time(state, decision)
 }
-async fn fence_node(tx: &mut Tx<'_>, decision: &Decision) -> Result<()> {
+async fn fence_node(state: &AppState, tx: &mut Tx<'_>, decision: &Decision) -> Result<()> {
     let current: Value =
         sqlx::query_scalar("SELECT state FROM execution_nodes WHERE node_id=$1 FOR SHARE")
             .bind(decision.project.node_id)
@@ -64,8 +67,18 @@ async fn fence_node(tx: &mut Tx<'_>, decision: &Decision) -> Result<()> {
     .fetch_one(&mut **tx)
     .await
     .map_err(db)?;
+    let mut snapshot: CapabilitySnapshot =
+        serde_json::from_value(snapshot).map_err(|_| AppError::Internal)?;
+    crate::machine_api::harness_inventory::attach(
+        tx,
+        node_id,
+        boot_id,
+        (state.clock)().timestamp_millis() as u64,
+        &mut snapshot.harnesses,
+    )
+    .await?;
     // A sibling slot's republish of the same installation is not a change.
-    if !serde_json::from_value(snapshot).is_ok_and(|s| decision.inputs.node.carried_by(&s)) {
+    if !decision.inputs.node.carried_by(&snapshot) {
         return Err(conflict("installed capability snapshot changed"));
     }
     Ok(())

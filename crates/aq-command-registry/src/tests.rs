@@ -801,6 +801,7 @@ fn owner_mutation_schemas_require_their_path_parameters() {
 #[test]
 fn owner_commands_follow_the_supervisor_route_policy() {
     let unbridged = [
+        "provider.login.import",
         "project.workspace.decide",
         "project.workspace.requests",
         "task.workspace.request",
@@ -818,6 +819,7 @@ fn owner_commands_follow_the_supervisor_route_policy() {
         "task.route.clear",
         "task.dependency.add",
         "task.dependency.remove",
+        "task.parent.set",
         "project.list",
         "result.list",
         "result.feed",
@@ -1309,6 +1311,68 @@ fn supervisor_pane_reads_are_owner_conversation_reads() {
             entry["principals"]["owner"]["params_schema"], schema,
             "{name}"
         );
+    }
+    // The body read is the bounded continuation of a truncated inbox body.
+    let body = r.get("supervisor.inbox.body").unwrap();
+    let owner = body.owner.unwrap();
+    let schema = params_schema(&owner, &BTreeMap::new(), "supervisor.inbox.body");
+    assert_eq!(schema["properties"]["offset"]["minimum"], 0);
+    assert_eq!(schema["properties"]["max_bytes"]["minimum"], 1024);
+    assert_eq!(schema["properties"]["max_bytes"]["maximum"], 16384);
+    let forwarded = body
+        .forward(
+            &owner,
+            &request(json!({"conversation_id":conversation,"message_id":message,"offset":2048,"max_bytes":4096})),
+            None,
+        )
+        .unwrap();
+    let (path, query) = forwarded.uri.split_once('?').unwrap();
+    assert_eq!(
+        path,
+        format!("/api/supervisors/{conversation}/inbox/{message}")
+    );
+    let mut query: Vec<_> = query.split('&').collect();
+    query.sort_unstable();
+    assert_eq!(query, ["max_bytes=4096", "offset=2048"]);
+}
+
+/// The published supervisor pane entries are the registry's, whole
+/// (`AQ_REGENERATE_COMMANDS=1` rewrites them).
+#[test]
+fn published_supervisor_pane_commands_match_the_registry() {
+    let registry = Registry::new(&actions()).unwrap();
+    let generated = document(&registry, &BTreeMap::new());
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../protocol/commands/v1/commands.json"
+    );
+    let mut published: Value =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let regenerate = std::env::var_os("AQ_REGENERATE_COMMANDS").is_some();
+    for name in ["supervisor.inbox", "supervisor.inbox.body"] {
+        let command = generated["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|command| command["name"] == name)
+            .unwrap();
+        let entry = published["commands"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|entry| entry["name"] == name)
+            .unwrap();
+        if regenerate {
+            *entry = command.clone();
+        }
+        assert_eq!(entry, command, "{name}");
+    }
+    if regenerate {
+        std::fs::write(
+            path,
+            format!("{}\n", serde_json::to_string_pretty(&published).unwrap()),
+        )
+        .unwrap();
     }
 }
 
@@ -2114,4 +2178,69 @@ fn supervisor_telemetry_is_discoverable_and_forwards_its_window() {
             .clone()
     };
     assert_eq!(command(&generated), command(&published));
+}
+
+#[cfg(feature = "provider_records")]
+#[test]
+fn login_import_is_strictly_owner_only() {
+    let registry = Registry::new(&actions()).unwrap();
+    let command = registry.get("provider.login.import").unwrap();
+    assert!(command.owner_only());
+    assert!(command.owner.is_some());
+    assert!(command.agent.is_none());
+    assert!(command.supervisor.is_none());
+}
+
+#[test]
+fn parser_authorization_commands_are_owner_and_global_supervisor_only() {
+    let registry = Registry::new(&actions()).unwrap();
+    let generated = document(&registry, &BTreeMap::new());
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../protocol/commands/v1/commands.json"
+    );
+    let mut published: Value =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    for suffix in [
+        "check",
+        "release",
+        "upload",
+        "authorize",
+        "rollback",
+        "verify_fresh",
+    ] {
+        let name = format!("observation.parser.{suffix}");
+        let command = registry.get(&name).unwrap();
+        assert!(command.agent.is_none());
+        assert_eq!(command.grant, Some("intelligence.admin"));
+        let owner = command.owner.unwrap();
+        assert_eq!(
+            command.supervisor.unwrap().path,
+            format!("{OWNER_PREFIX}{}", owner.path)
+        );
+        let entry = generated["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .unwrap();
+        if std::env::var_os("AQ_REGENERATE_COMMANDS").is_some() {
+            let list = published["commands"].as_array_mut().unwrap();
+            list.retain(|c| c["name"] != name);
+            list.push(entry.clone());
+        } else {
+            assert!(published["commands"].as_array().unwrap().contains(entry));
+        }
+    }
+    if std::env::var_os("AQ_REGENERATE_COMMANDS").is_some() {
+        published["commands"]
+            .as_array_mut()
+            .unwrap()
+            .sort_by_key(|c| c["name"].as_str().unwrap().to_owned());
+        std::fs::write(
+            path,
+            format!("{}\n", serde_json::to_string_pretty(&published).unwrap()),
+        )
+        .unwrap();
+    }
 }

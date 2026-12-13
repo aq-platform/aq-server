@@ -245,6 +245,20 @@ subject revision and the single `expected_versions` entry (`task` or
   id, and the ordinary poll replaces the stopped attempt once the blocker
   completes. Any other hold, or no hold, is `rejected` with its reason code
   and no edge is added.
+- `task.parent.set` sets, replaces or clears (`parent_id` null or absent) the
+  parent of an existing task through Graph's `set_parent`, one atomic
+  membership change that records the edge removal and addition in Graph
+  history. It requires the action's `reason` (non-blank) and the task's
+  current `expected_version`; a stale version is a `conflict`. Before
+  anything is written it is `rejected` with a reason code when the task is not
+  in the payload's project (`task_not_in_project`), the parent is the task
+  (`parent_is_task`), the parent is missing, not a task, or in another
+  workspace or project (`parent_not_in_project`), deleted (`parent_deleted`),
+  retired (`parent_retired`), completed or canceled (`parent_closed`), or one
+  of the task's descendants (`parent_cycle`). Graph's own refusals (for
+  example the three-level depth limit) are `rejected` with `graph_rejected`.
+  Its grant is `task.create.subtask`; a project supervisor sends it like
+  `task.dependency.add`.
 - `task.activate` makes a `draft` task `active`, so the scheduler may start
   it. A task in any other state is `rejected` and nothing is written:
   reopening a completed or canceled task is not activation. A draft has never

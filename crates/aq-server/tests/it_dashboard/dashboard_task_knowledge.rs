@@ -471,6 +471,7 @@ mod dependencies;
 mod history;
 mod knowledge;
 mod lifecycle;
+mod parent;
 mod routing;
 mod supervisors;
 mod task_creation;

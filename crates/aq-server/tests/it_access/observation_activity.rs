@@ -408,7 +408,8 @@ async fn a_project_supervisor_tells_known_activity_from_missing_telemetry_before
     let c = case().await;
 
     // A connected worker without agent progress: the peer made contact just
-    // now, but no provider event was ever observed. Unknown, never working.
+    // now, but no provider event was ever observed. Unknown, never working,
+    // and told apart from an attempt whose worker went silent too.
     let a = c.own().await;
     assert_eq!(a["task_id"], json!(c.task));
     assert_eq!(a["session_id"], json!(c.session));
@@ -420,13 +421,15 @@ async fn a_project_supervisor_tells_known_activity_from_missing_telemetry_before
     assert_eq!(a["worker"]["slot"], 2);
     assert_eq!(a["worker"]["boot_id"], json!(c.f.node.boot_id));
     assert_eq!(a["worker"]["last_seen_at_ms"], NOW);
-    assert_eq!(a["assessment"], "telemetry_missing", "{a}");
+    assert_eq!(a["assessment"], "running_unobserved", "{a}");
     let activity = &a["activity"];
     assert_eq!(activity["telemetry"], "missing");
     assert_eq!(activity["state"], "unknown");
     assert_eq!(activity["reason"], "no_observation_source");
     assert_eq!(activity["peer_seen_at_ms"], NOW);
     assert_eq!(activity["peer_age_ms"], 0);
+    assert_eq!(activity["peer_live"], true);
+    assert!(activity["observation_refusal"].is_null());
     assert!(activity["last_progress_at_ms"].is_null());
     assert!(activity["last_output_at_ms"].is_null());
     assert_eq!(activity["output_recent"], false);
@@ -458,9 +461,10 @@ async fn a_project_supervisor_tells_known_activity_from_missing_telemetry_before
     // Expired evidence: the last observation is older than the grace window.
     // Fresh terminal output (a long compile) is reported apart, so the
     // supervisor sees activity without the provider telemetry counting it.
+    // The live peer keeps it apart from a silent worker.
     c.observed(1_000, 1_000).await;
     let a = c.own().await;
-    assert_eq!(a["assessment"], "telemetry_missing", "{a}");
+    assert_eq!(a["assessment"], "running_unobserved", "{a}");
     assert_eq!(a["activity"]["telemetry"], "expired");
     assert_eq!(a["activity"]["state"], "stale");
     assert_eq!(a["activity"]["reason"], "no_observation_within_grace");
@@ -476,6 +480,99 @@ async fn a_project_supervisor_tells_known_activity_from_missing_telemetry_before
     nudge_then_stop(&c).await;
     stale_assignment_and_replacement(&c).await;
     other_projects_and_manual_sessions(&c).await;
+}
+
+/// Task 1c58ee9c: a Claude attempt shows terminal output for about ten
+/// seconds after its start, then nothing, and no provider event is ever
+/// admitted, while its terminal peer keeps making contact. Such attempts
+/// finished successfully, so the read reports them as `running_unobserved`,
+/// not as the `telemetry_missing` of an attempt whose worker went silent too,
+/// and names a durable ingest refusal of the attempt's newest source.
+#[tokio::test]
+async fn a_live_peer_without_telemetry_is_running_unobserved_not_stalled() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let c = case().await;
+    let read = async |now: u64| {
+        c.f.time.store(now as i64, SeqCst);
+        // A fresh credential at the moved clock (it lives one minute).
+        let token =
+            common::supervisor::supervisor_token(&c.f.state, &c.pool, Some(c.project)).await;
+        let (status, body) = common::supervisor::supervised(
+            &c.machine,
+            &token,
+            "attempt.activity",
+            json!({"project_id": c.project, "attempt_id": c.attempt}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body["attempts"][0].clone()
+    };
+    let output = NOW + 10_000;
+    let now = NOW + 36 * MIN;
+    c.terminal(now - 80, output).await;
+    let a = read(now).await;
+    assert_eq!(a["assessment"], "running_unobserved", "{a}");
+    let activity = &a["activity"];
+    assert_eq!(activity["telemetry"], "missing");
+    assert!(activity["last_observation_at_ms"].is_null());
+    assert!(activity["last_progress_at_ms"].is_null());
+    assert_eq!(activity["last_output_at_ms"], output);
+    assert_eq!(activity["output_recent"], false);
+    assert_eq!(activity["peer_age_ms"], 80);
+    assert_eq!(activity["peer_live"], true);
+    assert!(activity["observation_refusal"].is_null());
+
+    // An enrolled source whose records ingest refused: the read names the
+    // refusal of the newest generation instead of leaving the gap unexplained.
+    let (old, newest) = (Uuid::new_v4(), Uuid::new_v4());
+    sqlx::query("INSERT INTO observation_nodes(node_id) VALUES($1) ON CONFLICT DO NOTHING")
+        .bind(c.f.node.node_id)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    for (source, generation) in [(old, 1_i64), (newest, 2)] {
+        sqlx::query("INSERT INTO observation_sources(node_id,source_id,generation,attempt_id,authority,authority_digest) VALUES($1,$2,$3,$4,'{}',$5)")
+            .bind(c.f.node.node_id).bind(source).bind(generation).bind(c.attempt).bind("0".repeat(64))
+            .execute(&c.pool).await.unwrap();
+    }
+    let refuse = async |source: Uuid, generation: i64, reason: &str, at: u64| {
+        sqlx::query("INSERT INTO observation_source_refusals(node_id,source_id,generation,reason,message_id,sequence,refused_at_ms) VALUES($1,$2,$3,$4,$5,1,$6)")
+            .bind(c.f.node.node_id).bind(source).bind(generation).bind(reason).bind(Uuid::new_v4()).bind(at as i64)
+            .execute(&c.pool).await.unwrap();
+    };
+    // A superseded generation's refusal no longer explains the newest source.
+    refuse(old, 1, "provenance", output).await;
+    let a = read(now).await;
+    assert_eq!(a["activity"]["state"], "awaiting", "{a}");
+    assert_eq!(a["activity"]["observation_source"], true);
+    assert!(a["activity"]["observation_refusal"].is_null(), "{a}");
+    refuse(newest, 2, "parser", output + 1).await;
+    let a = read(now).await;
+    assert_eq!(a["assessment"], "running_unobserved", "{a}");
+    assert_eq!(
+        a["activity"]["observation_refusal"],
+        json!({"reason": "parser", "refused_at_ms": output + 1})
+    );
+
+    // Observations that arrived once and stopped: stale, still a live peer.
+    c.observed(output, output).await;
+    let a = read(now).await;
+    assert_eq!(a["activity"]["state"], "stale", "{a}");
+    assert_eq!(a["assessment"], "running_unobserved", "{a}");
+
+    // The peer made no contact within the grace window either: nothing shows
+    // the attempt still runs.
+    let grace = aq_server::stall::policy::ExecutionPolicy::v1().grace_ms;
+    c.terminal(now - grace - 1, output).await;
+    let a = read(now).await;
+    assert_eq!(a["assessment"], "telemetry_missing", "{a}");
+    assert_eq!(a["activity"]["peer_live"], false);
+    assert_eq!(a["activity"]["telemetry"], "expired");
+
+    // Declared work and progress still decide before peer contact does.
+    c.terminal(now, output).await;
+    c.observed(now, now).await;
+    assert_eq!(read(now).await["assessment"], "working");
 }
 
 /// An open agent wait and a pending owner question explain the silence;
@@ -518,7 +615,7 @@ async fn declared_waits(c: &Case) {
         .await
         .unwrap();
     let a = c.own().await;
-    assert_eq!(a["assessment"], "telemetry_missing", "{a}");
+    assert_eq!(a["assessment"], "running_unobserved", "{a}");
     assert_eq!(a["declared_waits"].as_array().unwrap().len(), 1);
 }
 

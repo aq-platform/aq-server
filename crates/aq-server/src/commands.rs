@@ -234,6 +234,15 @@ async fn invoke(
     } else {
         65536
     };
+    #[cfg(feature = "provider_records")]
+    let limit = if name == "provider.login.import" {
+        match crate::provider_records::import_request_limit(&state).await {
+            Ok(limit) => limit,
+            Err(e) => return e.into_response(),
+        }
+    } else {
+        limit
+    };
     let body = match axum::body::to_bytes(request.into_body(), limit).await {
         Ok(body) => body,
         Err(_) => {

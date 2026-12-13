@@ -441,7 +441,7 @@ async fn assert_settled_held(f: &Prepared, q: &wire::ClosureRequest, before: &Va
 #[tokio::test]
 async fn closed_launch_settles_only_a_proven_nonstart_and_keeps_the_claim() {
     // 1: paned host stop; 2: paneless host stop whose root ran (status 0, 2
-    // reaped); 3: host stopped before any process ran (aq-ms1d variant);
+    // reaped); 3: host stopped before any process ran (aq-secondary variant);
     // 0: durable suppression.
     for kind in [1usize, 2, 3, 0] {
         let (f, _, q) = setup(kind).await;

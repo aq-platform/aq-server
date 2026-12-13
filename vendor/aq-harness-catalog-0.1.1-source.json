@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "source_repository": "https://github.com/aq-platform/aq-worker",
+  "source_revision": "3f06b424743bb89838a676092e48511c69634862",
+  "source_path": "crates/aq-harness-catalog",
+  "crate_version": "0.1.1",
+  "vendor_root": "vendor/aq-harness-catalog-0.1.1",
+  "files": [
+    {
+      "path": "Cargo.toml",
+      "bytes": 282,
+      "sha256": "9d738bb1742535cb3c30dd993b499097c09e1467ce1c1e79cde4a592cf3ff148"
+    },
+    {
+      "path": "README.md",
+      "bytes": 3029,
+      "sha256": "bdd0b06cb2a397999f16d2ac41aeb6b2150edf04267c8033ca0f6095f577b247"
+    },
+    {
+      "path": "build.rs",
+      "bytes": 1099,
+      "sha256": "fc821b17a6c5b8cc5407c3da24a8f81469066c3ef55a95f24ab7d0e77d0e0346"
+    },
+    {
+      "path": "harness-catalog.json",
+      "bytes": 10000,
+      "sha256": "6898e11e102e5bb6306ee8a4a4eaea037cac3b5a462fb27cd1f1119fdc19768e"
+    },
+    {
+      "path": "src/lib.rs",
+      "bytes": 12461,
+      "sha256": "52980f79975df072384c290a33003ece015e5790cc31f19937f44010801aa970"
+    }
+  ]
+}

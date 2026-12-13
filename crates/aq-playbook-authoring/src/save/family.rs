@@ -13,7 +13,8 @@
 //! deadline until nothing more can happen.
 use aq_playbooks_model::{Artifact, ContractRef, EventEnvelope, Registry};
 use aq_playbooks_runner::{
-    Authority, DispatchResult, Engine, Host, InspectionKind, InspectionQuery, Intent, MemoryStorage,
+    Authority, DispatchResult, Engine, Host, InspectionKind, InspectionQuery, Intent,
+    MemoryStorage, Pending, RunStatus, Storage,
 };
 use aq_playbooks_simulation::cases::{
     Call, Case, CaseReport, CaseReturn, CaseStart, MAX_CASE_TRANSITIONS,
@@ -345,6 +346,16 @@ fn drive(
         if used >= limit {
             return Ok((used, true));
         }
+        // Single-playbook cases accept a held return while external work
+        // remains unsettled. Project the same business result through calls.
+        if let Some(caller) = returned_caller(engine)? {
+            if limit - used < 2 {
+                return Ok((used, true));
+            }
+            resume_return(engine, &caller, clock)?;
+            used += 2; // The projected call branch and the engine transition.
+            continue;
+        }
         let snapshot = engine.snapshot().map_err(text)?;
         match snapshot.indexes.due.keys().find(|at| **at > clock) {
             Some(at) => clock = *at,
@@ -352,6 +363,59 @@ fn drive(
         }
     }
     Ok((used, false))
+}
+
+/// The engine correctly keeps a child Finishing until its external work
+/// settles. Cases judge its held business return, as they do for the root.
+fn returned_caller(engine: &CaseEngine) -> Result<Option<String>, String> {
+    let state = engine.snapshot().map_err(|e| e.to_string())?;
+    Ok(state.runs.values().find_map(|run| {
+        let Some(Pending::Child { child, .. }) = &run.pending else {
+            return None;
+        };
+        let child = state.runs.get(child)?;
+        (run.status == RunStatus::Waiting
+            && child.status == RunStatus::Finishing
+            && !child.pending_failure
+            && child.pending_return.is_some())
+        .then(|| run.id.clone())
+    }))
+}
+
+/// Only this private, in-memory replay projects a return before settlement.
+/// Advance immediately after the projection so the engine checks the caller
+/// and refreshes its indexes. The child and its operations stay owned and live.
+fn resume_return(engine: &CaseEngine, caller: &str, clock: i64) -> Result<(), String> {
+    let mut versioned = engine
+        .store
+        .load(&engine.namespace)
+        .map_err(|e| e.to_string())?;
+    let state = &mut versioned.state;
+    let run = &state.runs[caller];
+    let Some(Pending::Child { child, bind }) = &run.pending else {
+        return Err("the replay caller is no longer waiting for its child".into());
+    };
+    let (outcome, output) = state.runs[child]
+        .pending_return
+        .clone()
+        .ok_or("the replay child has no held return")?;
+    let bind = bind.clone();
+    let target = state.artifacts[&run.artifact].content.playbook.steps[&run.step]
+        .edges
+        .get(&outcome)
+        .cloned()
+        .ok_or_else(|| format!("unhandled child outcome {outcome}"))?;
+    let run = state.runs.get_mut(caller).unwrap();
+    run.variables.insert(bind, output);
+    run.step = target;
+    run.pending = None;
+    run.status = RunStatus::Running;
+    engine
+        .store
+        .compare_and_swap(&engine.namespace, &engine.owner, versioned.revision, state)
+        .map_err(|e| e.to_string())?;
+    engine.advance(caller, clock).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// The outcome of the parent's run, the one run without a parent.

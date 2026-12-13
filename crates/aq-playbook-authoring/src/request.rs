@@ -78,6 +78,13 @@ pub(crate) fn record_for_compiler(
 /// With the feature `research_loops`, catalog 2.11.0 for a source that names
 /// any of its research commands or events ([`research_source`]).
 pub fn pinned_catalog(record: &SourceRecord) -> Result<Registry> {
+    let registry = legacy_pinned_catalog(record)?;
+    #[cfg(feature = "scoped_playbooks")]
+    let registry = aq_playbook_host::project_facts::extend(registry);
+    Ok(registry)
+}
+
+fn legacy_pinned_catalog(record: &SourceRecord) -> Result<Registry> {
     #[cfg(feature = "research_loops")]
     if research_source(&record.commands, &record.events) {
         return catalog_2_11();
@@ -547,5 +554,18 @@ mod tests {
         assert_eq!(request.affected.id, "notify-when-ready");
         assert_eq!(request.agent.unwrap().max_turns, 200);
         assert_eq!(Config::default().validate(), Ok(()));
+    }
+}
+
+#[cfg(all(test, not(feature = "scoped_playbooks")))]
+mod scoped_playbooks_disabled_tests {
+    #[test]
+    fn historical_work_read_has_no_project_facts() {
+        for record in [crate::builtin::delivery(false), crate::builtin::routing()] {
+            let catalog = super::pinned_catalog(&record).unwrap();
+            let schema =
+                serde_json::to_value(&catalog.commands["work.read"].outcomes["observed"]).unwrap();
+            assert!(schema["properties"].get("project_facts").is_none());
+        }
     }
 }

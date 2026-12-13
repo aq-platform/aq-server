@@ -958,7 +958,7 @@ async fn summary_counts_descendant_completion_and_marks_truncation() {
 
 #[tokio::test]
 async fn work_reports_a_stopped_holding_attempt_as_held_with_its_reason() {
-    // QA P1-01: the MS1 cancel drill's attempt was cancelled and stopped, but
+    // QA P1-01: the AQ cancel drill's attempt was cancelled and stopped, but
     // keeps the task claim; readiness said `running`.
     let x = setup().await;
     let held = x.held();
