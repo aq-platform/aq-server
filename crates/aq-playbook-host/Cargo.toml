@@ -5,7 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [features]
-scoped_playbooks = ["aq-playbooks-model/scoped_playbooks"]
+scoped_playbooks = ["aq-playbooks-runner/scoped_playbooks"]
 # Spec 0017: admits the environment commands of host catalog 2.5.0.
 project_environments = []
 # Epic research-loops: admits the research commands and events of host catalog 2.11.0.

@@ -2284,3 +2284,33 @@ fn parser_authorization_commands_are_owner_and_global_supervisor_only() {
         .unwrap();
     }
 }
+
+#[cfg(feature = "scoped_playbooks")]
+#[test]
+fn scoped_playbook_commands_discover_and_forward_task_params() {
+    let r = Registry::new(&actions()).unwrap();
+    let grants = aq_agent_grants::resolve::default_coding();
+    let commands = r.agent_commands(&grants);
+    for name in [
+        "playbook.run.start",
+        "playbook.run.show",
+        "playbook.run.wait",
+    ] {
+        assert!(commands.iter().any(|c| c == name), "{name}");
+        assert!(
+            !r.agent_commands(&aq_agent_grants::GrantSet::new(vec![]).unwrap())
+                .contains(&name.to_owned())
+        );
+    }
+    let start = r.get("playbook.run.start").unwrap();
+    let mut req = request(json!({"playbook_id":"review"}));
+    req.operation_id = Some(Uuid::new_v4());
+    let body = start
+        .forward(start.agent.as_ref().unwrap(), &req, None)
+        .unwrap()
+        .body
+        .unwrap();
+    assert_eq!(body["playbook_id"], "review");
+    assert_eq!(body["operation_id"], json!(req.operation_id));
+    assert!(body.get("project_id").is_none());
+}

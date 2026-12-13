@@ -2,7 +2,7 @@
   "schema_version": 1,
   "source_repository": "aq-playbooks",
   "source_revision": "e8b8241f85b75f96251db3a7e8ed68ff84cf15a9",
-  "publication_profile": "Exact aq-playbooks protected main containing Scoped playbooks E1 (PR #28), E2 (PR #27) and E3 (PR #29).",
+  "publication_profile": "Exact aq-playbooks protected main containing Scoped playbooks E1 (PR #28), E2 (PR #27) and E3 (PR #29). Plus the local scoped_playbooks S7 runner patch recorded in local_patches.",
   "archive_format": "git archive --format=tar e8b8241f85b75f96251db3a7e8ed68ff84cf15a9 Cargo.toml Cargo.lock crates scripts contracts skills/aq-playbook-author docs/implementation/current-catalog-inspection-design.md docs/specs/0003-live-state-only.md docs/implementation/0003-live-state-only.md docs/implementation/0004-playbook-authoring.md docs/aq-host-integration.md docs/steps",
   "archive_sha256": "3181a64e37d164b78d4a4595ad6869aa91f8cf5282983e21dd3e055510293e2c",
   "vendor_root": "vendor/aq-playbooks-e8b8241f",
@@ -2824,8 +2824,8 @@
     {
       "path": "crates/aq-playbooks-runner/src/inspection.rs",
       "mode": "100644",
-      "bytes": 8953,
-      "sha256": "876b54029708135e703486a911e67958c3a58ca7a3dda88fb5b6925ec10ea320"
+      "bytes": 9154,
+      "sha256": "979875b4bdef58aaefe0dd58f401769206c4db5b41da010a01864629a51cf4ee"
     },
     {
       "path": "crates/aq-playbooks-runner/src/lazy/maps.rs",
@@ -3486,6 +3486,19 @@
       "mode": "100644",
       "bytes": 39156,
       "sha256": "882b335fd95b16e708d2059073662356c7f76460c785f7ca139332ca96caf45f"
+    }
+  ],
+  "local_patches": [
+    {
+      "name": "scoped_playbooks S7 run output",
+      "description": "Include run output in engine inspection and retained history only with the scoped_playbooks feature enabled, so task agents can wait for completed output.",
+      "files": [
+        {
+          "path": "crates/aq-playbooks-runner/src/inspection.rs",
+          "upstream_bytes": 8953,
+          "upstream_sha256": "876b54029708135e703486a911e67958c3a58ca7a3dda88fb5b6925ec10ea320"
+        }
+      ]
     }
   ]
 }

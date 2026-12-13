@@ -467,6 +467,8 @@ fn build_worker_router_inner(
     ));
 
     let supervisor_terminals = manual_agents::supervisor_terminals(&state).1;
+    #[cfg(feature = "scoped_playbooks")]
+    let closure = closure.merge(playbooks::agent_runs::routes());
 
     let router = Router::new()
         .merge(supervisor_terminals)
