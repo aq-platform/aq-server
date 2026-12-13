@@ -16,3 +16,13 @@ build    = ["/usr/local/bin/aq-host-build"]
 activate = ["/usr/local/bin/aq-host-activate"]   # ln -sfn /opt/aq/builds/$AQ_HOST_COMMIT /opt/aq/current && systemctl --user restart aq-server
 restart  = ["systemctl", "--user", "restart", "aq-server"]
 rollback = ["/usr/local/bin/aq-host-rollback"]   # same, with $AQ_HOST_PREVIOUS_COMMIT
+
+# Optional for the separate aq-host-exec.service. Keep the deploy configuration
+# under its existing service account. See docs/operations/host-exec.md.
+# [exec]
+# socket = "/run/aq-host-exec/exec.sock"
+# socket_gid = 6550
+# user = "aq-host-exec"
+# credential_paths = ["/etc/aq/credentials", "/etc/aq/credentials/codex-auth.json"]
+# timeout_secs = 30
+# allow_sudo = false

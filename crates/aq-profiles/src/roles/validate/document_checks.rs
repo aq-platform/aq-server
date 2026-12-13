@@ -19,6 +19,7 @@ pub(super) struct Report<'a> {
 impl Report<'_> {
     pub(super) fn add(&mut self, field: &str, message: impl Into<String>) {
         self.problems.push(Problem {
+            reason: None,
             document: self.document.clone(),
             field: field.into(),
             message: message.into(),
@@ -168,6 +169,25 @@ fn check_candidate_harnesses(r: &mut Report<'_>, c: &super::super::Candidate, fi
         .iter()
         .filter(|h| HARNESSES.contains(&h.as_str()))
     {
+        if aq_harness_catalog::catalog()
+            .harness(harness)
+            .is_some_and(|h| {
+                h.model_constraints
+                    .allowed_models
+                    .as_ref()
+                    .is_some_and(|models| !models.contains(&c.model))
+            })
+        {
+            r.problems.push(Problem {
+                document: r.document.clone(),
+                field: field.into(),
+                message: format!("model `{}` is not allowed for harness `{harness}`", c.model),
+                reason: Some(ProblemReason::ModelNotAllowed {
+                    model: c.model.clone(),
+                    harness: harness.clone(),
+                }),
+            });
+        }
         if !harness_supports(harness, &c.reasoning) {
             r.add(
                 field,

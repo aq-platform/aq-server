@@ -71,7 +71,9 @@ impl StoredLink {
         let encoded = request.encode().ok()?;
         let exact = encoded.bytes == bytes
             && encoded.digest.as_str() == row.get::<String, _>("request_digest");
-        (exact && row.get::<String, _>("state") == "verified").then_some(encoded)
+        // A released link still proves historical custody. Its operation can
+        // no longer be reserved or linked to a new offer.
+        (exact && matches!(row.get::<&str, _>("state"), "verified" | "released")).then_some(encoded)
     }
     pub fn reserved_bytes(&self) -> u64 {
         self.0.get::<i64, _>("reserved_bytes") as u64

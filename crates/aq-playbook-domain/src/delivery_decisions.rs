@@ -67,6 +67,10 @@ pub trait DeliverySettlement: Send + Sync {
     async fn merged_elsewhere(&self, _result: Uuid, _owner: Uuid) -> Result<bool> {
         Ok(false)
     }
+    /// End interrupted results whose source custody could not be established in time.
+    async fn release_unavailable_source(&self, _owner: Uuid) -> Result<Vec<Uuid>> {
+        Ok(Vec::new())
+    }
     /// For hold expiry outside delivery: release, in `owner`'s name, the tasks of attempts
     /// that stopped at or before `cutoff_ms` and that nothing can settle. Returns the tasks.
     async fn release_stopped(&self, _owner: Uuid, _cutoff_ms: i64) -> Result<Vec<Uuid>> {
@@ -185,15 +189,28 @@ pub async fn settle(
     };
     let (answer, decision) = settled(command, resolution).ok_or(Error::Unknown)?;
     if let Some(decision) = decision {
+        let mut tx = crate::bridge_tx(pool).await?;
+        // The native settlement owns the fallback reason; replay projects the
+        // same durable detail even if the current harness pins change again.
+        let fallback: Option<String> = if decision == "returned" {
+            sqlx::query_scalar("SELECT evidence->>'detail' FROM profiled_auto_settlements WHERE report_id=$1 AND reason=$2")
+                .bind(result).bind("return_harness_ineligible")
+                .fetch_optional(&mut *tx).await?.flatten()
+        } else {
+            None
+        };
         let d = Decision {
             task,
             result,
             decision,
-            reason,
-            detail: input["detail"].as_str(),
+            reason: if fallback.is_some() {
+                Some("return_harness_ineligible")
+            } else {
+                reason
+            },
+            detail: fallback.as_deref().or_else(|| input["detail"].as_str()),
             update_from_main: input["update_from_main"].as_bool(),
         };
-        let mut tx = crate::bridge_tx(pool).await?;
         let at = now()?;
         let recorded = record(&mut tx, &d, at).await?;
         if recorded && decision == "returned" && reason != Some(HOLD_EXPIRED) {

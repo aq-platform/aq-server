@@ -200,6 +200,15 @@ impl Service {
         if let Err(error) = record_hold_watch(&self.pool, namespace, since, now).await {
             tracing::warn!(target: DISPATCH_TARGET, %error, "hold watch not recorded");
         }
+        // Source custody has its own bounded window, independent of delivery's
+        // day-long hold watch and preserved across server restarts.
+        if let Err(error) = self
+            .settlement
+            .release_unavailable_source(self.namespace.owner_user_id)
+            .await
+        {
+            tracing::warn!(target: DISPATCH_TARGET, %error, "source custody reconciliation deferred");
+        }
         let after = limits.hold_followup_interval_ms as i64;
         let owner = self.namespace.owner_user_id;
         match expire_hold(&*self.settlement, &self.pool, owner, now, (after, since)).await {
@@ -278,6 +287,11 @@ impl Service {
             let p = d.pending;
             match self.result_event(host, &d, ns_key, now, &contract).await {
                 Ok(Some((id, event))) => {
+                    if !self.delivery.lock_announcement(&mut tx, &p).await? {
+                        store::checked(&mut tx, p.task_id, now).await?;
+                        skipped += 1;
+                        continue;
+                    }
                     self.queue_occurrence(&mut tx, id, &event).await?;
                     store::sent(&mut tx, &d, now, id).await?;
                     tracing::info!(target: DISPATCH_TARGET, %namespace, task = %p.task_id,

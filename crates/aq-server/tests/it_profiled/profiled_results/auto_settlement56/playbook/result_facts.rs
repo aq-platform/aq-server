@@ -363,3 +363,227 @@ async fn replay_of_a_no_changes_report_does_not_bind_a_checkpoint_as_a_delivery_
     let facts = result_facts(&env.f, env.report.report_id).await.unwrap();
     assert!(facts["source"].is_null());
 }
+
+/// Reproduce the worker/server boundary: a stopped handoff names copied dirty
+/// files, but no commit or import receipt ever arrives. The report clock, not
+/// recovery-loop retries or a new server instance, bounds the custody wait.
+async fn interrupted_dirty_handoff(cancelled: bool, retained: bool, missing_ledger: bool) {
+    use aq_admission::transport::{ProcessOutcome, StopReason};
+    use aq_server::profiled_execution::{cancellation, disposition, replacement, stopped};
+    use std::sync::atomic::Ordering;
+
+    let (mut f, start, mut report) = Box::pin(prepare_with_policy_checks(
+        true,
+        false,
+        missing_ledger.then(read_only_profile),
+        false,
+        Some(default_policy("required")),
+        false,
+    ))
+    .await;
+    let attempt = start.binding.attempt_id;
+    let task = f.selection.lineage.task_id;
+    if cancelled {
+        cancellation::cancel(&f.state, attempt, Uuid::new_v4(), "owner stop")
+            .await
+            .unwrap();
+    }
+    let mut stop = super::super::super::native_started::stop_request(&start);
+    stop.evidence.reason = if cancelled {
+        StopReason::Cancellation
+    } else {
+        StopReason::GuardianFailure
+    };
+    let auth = context(&f).await;
+    if !cancelled {
+        // Restart while the old slot still runs. Retain its registration so
+        // the recovered stop/report can prove their historical boot afterwards.
+        let pool = f.db.pool().await;
+        sqlx::query("INSERT INTO execution_attempt_slots(attempt_id,node_id,slot) VALUES($1,$2,1)")
+            .bind(attempt)
+            .bind(f.node.node_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let current: Value =
+            sqlx::query_scalar("SELECT state FROM execution_nodes WHERE node_id=$1")
+                .bind(f.node.node_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let mut registration: aq_admission::transport::Register =
+            serde_json::from_value(current["native"]["request"].clone()).unwrap();
+        registration.operation_id = Uuid::new_v4();
+        aq_server::profiled_execution::registration::register_slots(
+            &f.state,
+            &auth,
+            &registration,
+            Some(1),
+        )
+        .await
+        .unwrap();
+        registration.operation_id = Uuid::new_v4();
+        registration.identity.boot_id = Uuid::new_v4();
+        aq_server::profiled_execution::registration::register_slots(
+            &f.state,
+            &auth,
+            &registration,
+            Some(1),
+        )
+        .await
+        .unwrap();
+        let boot: String = sqlx::query_scalar(
+            "SELECT state#>>'{identity,boot_id}' FROM execution_nodes WHERE node_id=$1",
+        )
+        .bind(f.node.node_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(boot, registration.identity.boot_id.to_string());
+        assert_ne!(boot, report.identity.boot_id.to_string());
+    }
+    stopped::record(&f.state, &auth, &stop).await.unwrap();
+    report.stop = stop.evidence;
+    report.outcome = ProcessOutcome::Failed;
+    report.source_receipt_ids.clear();
+    let source = Uuid::new_v4();
+    report.conclusion = Label::new("Handoff: work so far was copied back; Changed: src/lib.rs; no source receipt or pushed commit.").unwrap();
+    // task_ref clears source IDs; record_unpushed adds the claimed receipt
+    // afterwards, before the immutable report is recorded.
+    let _peer = record_unpushed(&mut f, &mut report, &auth, retained.then_some(source)).await;
+    assert_eq!(
+        report.source_receipt_ids,
+        Vec::from_iter(retained.then_some(source))
+    );
+    let receipt = results::record(&f.state, &auth, &report).await.unwrap();
+    let pool = f.db.pool().await;
+    if retained {
+        retained_checkpoint_at(&f, &report, source, &"4".repeat(40)).await;
+    }
+    // Use a fresh AppState handle after the report, like server recovery after
+    // the node stopped. The historical report remains bound to the old boot.
+    let state = f.state.clone();
+    let deadline = receipt.recorded_at_ms + disposition::SOURCE_RECONCILE_MS as u64;
+    f.time.store((deadline - 1) as i64, Ordering::SeqCst);
+    assert!(
+        disposition::expire_unavailable(&state, f.actor)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    f.time.store(deadline as i64, Ordering::SeqCst);
+    if retained || missing_ledger {
+        assert!(
+            disposition::expire_unavailable(&state, f.actor)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let (held, retention): (bool, Value) = sqlx::query_as(
+            "SELECT a.holds_task,h.state->'retention' FROM execution_attempts a JOIN profiled_authority_hot h USING(attempt_id) WHERE attempt_id=$1",
+        ).bind(attempt).fetch_one(&pool).await.unwrap();
+        assert!(held);
+        assert_eq!(retention["kind"] == "retained", retained);
+        if retained {
+            assert_eq!(
+                retention["receipt"]["id"],
+                json!(format!("aq.git-import-receipt/{source}"))
+            );
+        }
+        let terminal: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM profiled_stopped_dispositions WHERE attempt_id=$1",
+        )
+        .bind(attempt)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(terminal, 0);
+        if missing_ledger {
+            sqlx::query("INSERT INTO task_attempt_recovery(project_id,project_revision,task_id,attempt_id,blocker,owner,action,next_check_at_ms) VALUES($1,1,$2,$3,'replacement_effects_unreconciled','aq_worker','reconcile_worker_effects',$4)")
+                .bind(f.selection.lineage.project_id).bind(task).bind(attempt).bind(deadline as i64)
+                .execute(&pool).await.unwrap();
+            aq_server::profiled_execution::expiry::check_attempt_recovery(&state)
+                .await
+                .unwrap();
+            let (owner, action, evidence): (String, String, Value) = sqlx::query_as(
+                "SELECT owner,action,evidence_checked FROM task_attempt_recovery WHERE attempt_id=$1",
+            ).bind(attempt).fetch_one(&pool).await.unwrap();
+            assert_eq!(owner, "project_supervisor");
+            assert_eq!(action, "inspect_unavailable_source");
+            assert_eq!(evidence["source_disposition"], "source_unavailable");
+        }
+        return;
+    }
+    assert_eq!(
+        disposition::expire_unavailable(&state, f.actor)
+            .await
+            .unwrap(),
+        [task]
+    );
+    let (held, terminal, hot): (bool, Value, Value) = sqlx::query_as(
+        "SELECT a.holds_task,d.receipt,h.state FROM execution_attempts a
+         JOIN profiled_stopped_dispositions d USING(attempt_id)
+         JOIN profiled_authority_hot h USING(attempt_id) WHERE a.attempt_id=$1",
+    )
+    .bind(attempt)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(!held);
+    assert_eq!(terminal["reason"], "source_unavailable");
+    let evidence: Value =
+        sqlx::query_scalar("SELECT evidence FROM profiled_auto_settlements WHERE report_id=$1")
+            .bind(report.report_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(evidence["source_disposition"], "source_unavailable");
+    assert_eq!(evidence["stopped"], json!(receipt.stopped_receipt));
+    assert_eq!(evidence["source_deadline_ms"], json!(deadline));
+    assert_eq!(
+        evidence["report"]["id"],
+        json!(format!("aq.result-record/{}", report.report_id))
+    );
+    assert_ne!(
+        hot["retention"]["kind"], "retained",
+        "source loss must never fabricate a checkpoint"
+    );
+    assert_eq!(
+        replacement::assess_task(&state, task, deadline)
+            .await
+            .unwrap(),
+        replacement::Assessment::Fresh
+    );
+    assert!(
+        disposition::expire_unavailable(&state, f.actor)
+            .await
+            .unwrap()
+            .is_empty(),
+        "replay is terminal"
+    );
+}
+
+#[tokio::test]
+async fn cancelled_dirty_handoff_records_terminal_source_unavailable_at_deadline() {
+    interrupted_dirty_handoff(true, false, false).await;
+}
+
+#[tokio::test]
+async fn node_restart_dirty_handoff_records_terminal_source_unavailable_at_deadline() {
+    interrupted_dirty_handoff(false, false, false).await;
+}
+
+#[tokio::test]
+async fn cancelled_handoff_keeps_a_late_confirmed_source_receipt() {
+    interrupted_dirty_handoff(true, true, false).await;
+}
+
+#[tokio::test]
+async fn node_restart_handoff_keeps_a_late_confirmed_source_receipt() {
+    interrupted_dirty_handoff(false, true, false).await;
+}
+
+#[tokio::test]
+async fn source_deadline_never_claims_unobserved_effects_are_quiescent() {
+    interrupted_dirty_handoff(true, false, true).await;
+}

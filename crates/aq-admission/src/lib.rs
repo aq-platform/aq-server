@@ -530,6 +530,8 @@ pub mod scoped_presence;
 
 mod delivery_clock_interactive;
 mod docker_local;
+mod return_harness;
+pub use return_harness::*;
 pub mod never_started;
 pub mod node_slots;
 pub mod observation_source;

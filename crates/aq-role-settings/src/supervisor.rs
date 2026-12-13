@@ -1,8 +1,8 @@
 //! The `supervisor` Settings group (long-running supervisors, design §7 and
 //! P1): every limit of the supervisor controller, digest, mail and bridge. A
 //! Settings value stored beside the delivery limits; an owner edit takes effect
-//! on the next read, without a deploy. A value of 0 turns the four limits that
-//! name it off; no Setting stops a command that is already running.
+//! on the next read, without a deploy. Turning off host execution also
+//! cancels in-flight host commands.
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -106,6 +106,8 @@ limits! {
     server_restart_enabled: 0, 0, 1;
     /// 1 lets `server.deploy` run. Off (0) by default: the owner opts in.
     server_deploy_enabled: 0, 0, 1;
+    /// 1 lets the global supervisor run `host.exec`. Turning it off cancels active calls.
+    host_exec_enabled: 0, 0, 1;
     /// The least time from one `server.restart` or `server.deploy` request to
     /// the next, whatever the first one's outcome; 0 is no cool-down.
     server_control_cooldown_ms: 300_000, 0, DAY_MS;
@@ -225,13 +227,14 @@ mod tests {
                 d.mail_retained_messages,
                 d.server_restart_enabled,
                 d.server_deploy_enabled,
+                d.host_exec_enabled,
                 d.server_control_cooldown_ms,
                 d.server_control_health_timeout_ms,
                 d.server_control_timeout_ms,
             ],
             [
                 600_000, 1_800_000, 5, 900_000, 21_600_000, 50, 3_600_000, 3, 30, 2, 3, 150_000,
-                3_600_000, 120_000, 65_536, 50, 100, 16_384, 200, 200, 5000, 0, 0, 300_000,
+                3_600_000, 120_000, 65_536, 50, 100, 16_384, 200, 200, 5000, 0, 0, 0, 300_000,
                 120_000, 1_800_000
             ]
         );
@@ -247,6 +250,7 @@ mod tests {
             "context_renew_tokens",
             "server_restart_enabled",
             "server_deploy_enabled",
+            "host_exec_enabled",
             "server_control_cooldown_ms",
         ];
         let whole = serde_json::to_value(SupervisorLimits::default()).unwrap();

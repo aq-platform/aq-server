@@ -165,6 +165,17 @@ fn models_and_api_key_proxy_mapping_are_exact() {
         assert_eq!(validate_antigravity_model(model), Ok(()));
     }
     for model in [
+        "gemini-3.8-flash-high",
+        "gemini-3.8-flash-medium",
+        "gemini-3.8-flash-low",
+        "gemini-3.7-flash-high",
+        "gemini-3.7-flash-medium",
+        "gemini-3.7-flash-low",
+        "gemini-3.6-flash-high",
+        "gemini-3.6-flash-medium",
+        "gemini-3.6-flash-low",
+        "gemini-3.1-pro-high",
+        "gemini-3.1-pro-low",
         "gemini-4-neon",
         "gemini-4-neon-max",
         "unknown",
@@ -221,5 +232,26 @@ fn qualification_archive_and_binary_pin_are_exact() {
     assert_eq!(
         ANTIGRAVITY_INSTALL_PATH,
         "/opt/aq/harnesses/antigravity/agy"
+    );
+}
+
+#[test]
+fn current_gemini_families_are_catalogued() {
+    for family in ["neon", "carbon", "hydrogen"] {
+        for variant in ["low", "medium", "high"] {
+            let model = format!("gemini-4-{family}-{variant}");
+            assert_eq!(validate_antigravity_model(&model), Ok(()));
+        }
+    }
+    for family in ["neon", "hydrogen"] {
+        assert_eq!(
+            validate_antigravity_model(&format!("gemini-4-{family}-xhigh")),
+            Ok(())
+        );
+    }
+    assert!(
+        !ANTIGRAVITY_MODELS
+            .iter()
+            .any(|m| m.starts_with("gemini-3."))
     );
 }

@@ -31,7 +31,7 @@ pub(crate) fn admin_routes() -> Router<AppState> {
 }
 /// `GET /api/settings/model-suggestions`: per harness, the models a host tool
 /// discovered (`intelligence_preferences_file`). Suggestions for the level
-/// editor only: any model a level names is allowed.
+/// editor; candidate models must satisfy their harness catalog constraints.
 async fn model_suggestions(
     State(state): State<AppState>,
     RequireOwner(_): RequireOwner,

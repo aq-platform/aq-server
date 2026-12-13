@@ -133,6 +133,109 @@ impl RetryHistory {
 }
 
 #[tokio::test]
+async fn revoked_or_cancelled_results_are_not_reannounced_at_later_delivery_ticks() {
+    use aq_playbook_domain::{
+        delivery_store::{self, DeliveryPort},
+        host10::DELIVERY_BINDING,
+    };
+    use aq_server::{playbooks::host_adapters::ServerDelivery, profiled_execution::cancellation};
+
+    for cancelled in [false, true] {
+        let h = RetryHistory::of(
+            Box::pin(held_retry_env(
+                aq_admission::transport::ProcessOutcome::Failed,
+            ))
+            .await,
+        )
+        .await;
+        let (port, _, _) = h.notification();
+        assert_eq!(port.pending(None, 10).await.unwrap().len(), 1);
+        sqlx::query("INSERT INTO playbook_engine_bindings VALUES($1,1,$2,'fixture',$3)")
+            .bind(h.namespace)
+            .bind(DELIVERY_BINDING)
+            .bind(NOW as i64)
+            .execute(&h.pool)
+            .await
+            .unwrap();
+        let operations = ServerDelivery::new(h.env.f.state.clone());
+        let limits = aq_role_settings::delivery::DeliveryLimits::default();
+        let mut conn = h.pool.acquire().await.unwrap();
+        let planned = delivery_store::plan(
+            &mut conn,
+            (h.namespace, 1),
+            (&port, &operations),
+            Some(h.env.f.selection.lineage.project_id),
+            10,
+            NOW as i64,
+            &limits,
+        )
+        .await
+        .unwrap();
+        assert!(planned.failed.is_empty());
+        assert_eq!(planned.due.len(), 1);
+        assert!(
+            port.lock_announcement(&mut conn, &planned.due[0].pending)
+                .await
+                .unwrap()
+        );
+        delivery_store::sent(&mut conn, &planned.due[0], NOW as i64, Uuid::new_v4())
+            .await
+            .unwrap();
+        drop(conn);
+        if cancelled {
+            cancellation::cancel(&h.env.f.state, h.attempt, Uuid::new_v4(), "harness_silence")
+                .await
+                .unwrap();
+        } else {
+            sqlx::query("UPDATE profiled_authority_hot SET state=jsonb_set(state,'{revoked}','true') WHERE attempt_id=$1")
+                .bind(h.attempt).execute(&h.pool).await.unwrap();
+        }
+        let mut conn = h.pool.acquire().await.unwrap();
+        // A result planned before authority ended must also be refused at enqueue.
+        assert!(
+            !port
+                .lock_announcement(&mut conn, &planned.due[0].pending)
+                .await
+                .unwrap()
+        );
+        for elapsed in [0, 120_000, 240_000, 3_600_000] {
+            let planned = delivery_store::plan(
+                &mut conn,
+                (h.namespace, 1),
+                (&port, &operations),
+                Some(h.env.f.selection.lineage.project_id),
+                10,
+                NOW as i64 + elapsed,
+                &limits,
+            )
+            .await
+            .unwrap();
+            assert!(
+                planned.due.is_empty(),
+                "cancelled={cancelled}, elapsed={elapsed}"
+            );
+            assert!(planned.failed.is_empty());
+        }
+        // Held-result recovery is another entry into the announcement planner.
+        sqlx::query("INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms) VALUES($1,$2,'held','publish_conflict',$3)")
+            .bind(h.result).bind(h.task).bind(NOW as i64).execute(&mut *conn).await.unwrap();
+        let planned = delivery_store::plan(
+            &mut conn,
+            (h.namespace, 1),
+            (&port, &operations),
+            Some(h.env.f.selection.lineage.project_id),
+            10,
+            NOW as i64 + 3_600_000,
+            &limits,
+        )
+        .await
+        .unwrap();
+        assert!(planned.due.is_empty());
+        assert!(planned.failed.is_empty());
+    }
+}
+
+#[tokio::test]
 async fn approved_retry_hands_a_failed_partial_checkpoint_to_one_successor_after_restart() {
     use aq_playbook_domain::delivery_store::DeliveryPort;
     use aq_server::profiled_execution::replacement;

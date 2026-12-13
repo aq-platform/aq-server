@@ -35,6 +35,11 @@ impl DeliverySettlement for ServerSettlement {
             .await
             .map_err(|e| pending("hold expiry", result, e))
     }
+    async fn release_unavailable_source(&self, owner: Uuid) -> Result<Vec<Uuid>> {
+        crate::profiled_execution::disposition::expire_unavailable(&self.0, owner)
+            .await
+            .map_err(|error| pending("source custody reconciliation", owner, error))
+    }
     async fn release_stopped(&self, owner: Uuid, cutoff_ms: i64) -> Result<Vec<Uuid>> {
         crate::profiled_execution::disposition::expire(&self.0, owner, cutoff_ms)
             .await
