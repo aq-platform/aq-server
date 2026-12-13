@@ -395,26 +395,70 @@ async fn interrupted_dirty_handoff(cancelled: bool, retained: bool, missing_ledg
         StopReason::GuardianFailure
     };
     let auth = context(&f).await;
+    if !cancelled {
+        // Restart while the old slot still runs. Retain its registration so
+        // the recovered stop/report can prove their historical boot afterwards.
+        let pool = f.db.pool().await;
+        sqlx::query("INSERT INTO execution_attempt_slots(attempt_id,node_id,slot) VALUES($1,$2,1)")
+            .bind(attempt)
+            .bind(f.node.node_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let current: Value =
+            sqlx::query_scalar("SELECT state FROM execution_nodes WHERE node_id=$1")
+                .bind(f.node.node_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let mut registration: aq_admission::transport::Register =
+            serde_json::from_value(current["native"]["request"].clone()).unwrap();
+        registration.operation_id = Uuid::new_v4();
+        aq_server::profiled_execution::registration::register_slots(
+            &f.state,
+            &auth,
+            &registration,
+            Some(1),
+        )
+        .await
+        .unwrap();
+        registration.operation_id = Uuid::new_v4();
+        registration.identity.boot_id = Uuid::new_v4();
+        aq_server::profiled_execution::registration::register_slots(
+            &f.state,
+            &auth,
+            &registration,
+            Some(1),
+        )
+        .await
+        .unwrap();
+        let boot: String = sqlx::query_scalar(
+            "SELECT state#>>'{identity,boot_id}' FROM execution_nodes WHERE node_id=$1",
+        )
+        .bind(f.node.node_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(boot, registration.identity.boot_id.to_string());
+        assert_ne!(boot, report.identity.boot_id.to_string());
+    }
     stopped::record(&f.state, &auth, &stop).await.unwrap();
     report.stop = stop.evidence;
     report.outcome = ProcessOutcome::Failed;
     report.source_receipt_ids.clear();
     let source = Uuid::new_v4();
-    if retained {
-        report.source_receipt_ids.push(source);
-    }
     report.conclusion = Label::new("Handoff: work so far was copied back; Changed: src/lib.rs; no source receipt or pushed commit.").unwrap();
-    let _peer = record_unpushed(&mut f, &mut report, &auth, None).await;
+    // task_ref clears source IDs; record_unpushed adds the claimed receipt
+    // afterwards, before the immutable report is recorded.
+    let _peer = record_unpushed(&mut f, &mut report, &auth, retained.then_some(source)).await;
+    assert_eq!(
+        report.source_receipt_ids,
+        Vec::from_iter(retained.then_some(source))
+    );
     let receipt = results::record(&f.state, &auth, &report).await.unwrap();
     let pool = f.db.pool().await;
     if retained {
         retained_checkpoint_at(&f, &report, source, &"4".repeat(40)).await;
-    }
-    if !cancelled {
-        // A new node incarnation cannot authenticate as the old report's boot.
-        // Custody recovery must use the retained historical stop instead.
-        sqlx::query("UPDATE execution_nodes SET state=jsonb_set(state,'{identity,boot_id}',$2) WHERE node_id=$1")
-            .bind(f.node.node_id).bind(json!(Uuid::new_v4())).execute(&pool).await.unwrap();
     }
     // Use a fresh AppState handle after the report, like server recovery after
     // the node stopped. The historical report remains bound to the old boot.

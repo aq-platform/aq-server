@@ -118,6 +118,12 @@ pub(super) async fn record_locked(
         "source_disposition":REASON,"reconcile_window_ms":SOURCE_RECONCILE_MS,
         "source_deadline_ms":r.receipt.recorded_at_ms.saturating_add(SOURCE_RECONCILE_MS as u64),
         "detail":"No source receipt established by the reconcile deadline; partial work is unavailable for continuation."});
+    // This runs in the disposition owner's transaction, rather than the
+    // automatic settlement entry point. Authorize its guarded evidence write
+    // in the same transaction as the terminal disposition and claim release.
+    aq_profiled_state::graph_completion::fence_transaction(tx, "aq.settlement-owner.auto.1")
+        .await
+        .map_err(db)?;
     aq_profiled_state::graph_completion::record_noncompletion(
         tx,
         report,

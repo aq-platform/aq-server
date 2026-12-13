@@ -33,3 +33,33 @@ changed files and no source receipt, including cancellation, a new node boot,
 deadline boundaries, replay, late receipt recovery and absent effect evidence.
 They do not run a worker sandbox. The affected production node journals are not
 available here, so this change does not diagnose their individual capture errors.
+
+## PostgreSQL rework
+
+The retained candidate reproduced all three reported CI failures on disposable
+PostgreSQL 15.19: `cargo test -p aq-server --test it_profiled --locked --
+result_facts:: --nocapture` passed seven tests and failed cancellation expiry,
+late confirmation and node-restart expiry.
+
+The cancellation expiry reached the guarded settlement insert, but the
+disposition transaction had never established the automatic settlement owner.
+PostgreSQL refused it with `automatic settlement owner required`; the whole
+transaction rolled back, leaving the claim held with no terminal evidence.
+Source expiry now establishes that owner immediately before recording the
+evidence, in the same transaction as abandonment and claim release. The SQL
+guards remain intact.
+
+The other two failures were fixture errors. The task-ref helper cleared the
+late confirmation's claimed receipt before recording the immutable report;
+the fixture now supplies it through the helper's receipt argument. The restart
+fixture changed only the top-level boot ID, violating native incarnation
+metadata consistency. It now assigns the running attempt a slot, retains its
+original registration, registers a new boot through the production registration
+API, and recovers the historical stop and report afterwards. It checks that
+the new boot differs from the report's boot. No native incarnation guard or
+migration was changed.
+
+After rework, the same command passes all ten result-facts tests on PostgreSQL,
+including all three previously failing cases. These assert the deadline
+boundary, terminal evidence and claim release, late source retention, and
+continued protection when the effect ledger is absent.
