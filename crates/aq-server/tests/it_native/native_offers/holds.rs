@@ -2114,20 +2114,17 @@ async fn owner_gates_survive_server_restart_and_worker_reconnect_after_claim_rel
     }
 }
 
-/// Expire an intervening offer without a grant, using the expiry owner. The
-/// fixture's inventory clock is restored just as in the never-granted test.
-async fn expire_retry_offer(c: &Case, offer: &aq_admission::startup::NativeOffer) {
+/// Expire the offer, then keep inventory fresh and the next offer strictly later.
+async fn expire_retry_offer(c: &mut Case, offer: &aq_admission::startup::NativeOffer) {
     let attempt = offer.offered.lifecycle_binding.attempt_id;
-    c.env.env.time.fetch_add(30_000, Ordering::SeqCst);
-    aq_server::profiled_execution::no_grant::close_expired(
-        &c.env.env.state,
-        c.env.env.node,
-        attempt,
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    c.env.env.time.fetch_sub(30_000, Ordering::SeqCst);
+    let state = &mut c.env.env.state;
+    let now = (state.clock)();
+    state.clock = std::sync::Arc::new(move || now + chrono::Duration::seconds(30));
+    aq_server::profiled_execution::no_grant::close_expired(state, c.env.env.node, attempt)
+        .await
+        .unwrap()
+        .unwrap();
+    state.clock = std::sync::Arc::new(move || now + chrono::Duration::milliseconds(1));
     let mut tx = c.env.env.pool.begin().await.unwrap();
     sqlx::query("SET LOCAL session_replication_role=replica")
         .execute(&mut *tx)
@@ -2146,7 +2143,7 @@ async fn owner_retry_delivery_return_requires_another_single_start_authorization
     use aq_playbook_domain::delivery_decisions::Settled;
     use aq_server::profiled_execution::settlement;
 
-    let (mut c, _git, predecessor, _) = delivery_retry_case("checks_failed").await;
+    let (mut c, git, predecessor, _) = delivery_retry_case("returns_exhausted").await;
     owner_actions(&mut c).await;
     let first_operation = Uuid::new_v4();
     let (_, first) = retry(&c, first_operation, Some("one start")).await;
@@ -2177,7 +2174,7 @@ async fn owner_retry_delivery_return_requires_another_single_start_authorization
     .unwrap()
     .clone();
     let gen7 = super::node_slots::offered(&c, 2).await;
-    expire_retry_offer(&c, &gen7).await;
+    expire_retry_offer(&mut c, &gen7).await;
     let gen8 = super::node_slots::offered(&c, 2).await;
     assert_eq!(
         gen8.offered.offer.binding.assignment_generation,
@@ -2185,7 +2182,9 @@ async fn owner_retry_delivery_return_requires_another_single_start_authorization
     );
     let attempt = gen8.offered.lifecycle_binding.attempt_id;
     assert!(super::node_slots::poll_slot(&c, 1).await.is_empty());
-    let report = super::handoff::failed_with_push(&mut c, &gen8, &"a".repeat(40)).await;
+    let task_ref = aq_delivery::commands::task_branch(c.env.lineage.task_id);
+    aq_delivery::git_grant::fake::git(&git.repository, &["update-ref", &task_ref, &git.base]);
+    let report = super::handoff::failed_with_push(&mut c, &gen8, &git.base).await;
     assert!(
         aq_server::profiled_execution::replacement::release(
             &c.env.env.state,
@@ -2216,8 +2215,8 @@ async fn owner_retry_delivery_return_requires_another_single_start_authorization
     );
     // Retained decisions from before this fix must be fenced at admission too.
     record_delivery_return_settlement(&c.env.env.pool, attempt, report).await;
-    sqlx::query("INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms) VALUES($1,$2,'returned','checks_failed',1000) ON CONFLICT(result_id) DO UPDATE SET decision='returned',reason='checks_failed'")
-        .bind(report).bind(c.env.lineage.task_id).execute(&c.env.env.pool).await.unwrap();
+    sqlx::query("UPDATE delivery_decisions SET decision='returned',reason='checks_failed',update_from_main=false WHERE result_id=$1 RETURNING result_id")
+        .bind(report).fetch_one(&c.env.env.pool).await.unwrap();
     let facts = settlement::record_replacement_facts(&c.env.env.state, report)
         .await
         .unwrap();
@@ -2227,7 +2226,7 @@ async fn owner_retry_delivery_return_requires_another_single_start_authorization
     let (_, explicit) = retry(&c, Uuid::new_v4(), Some("one more start")).await;
     assert_eq!(explicit["data"]["disposition"], "confirmed", "{explicit}");
     let gen10 = super::node_slots::offered(&c, 2).await;
-    expire_retry_offer(&c, &gen10).await;
+    expire_retry_offer(&mut c, &gen10).await;
     let gen11 = super::node_slots::offered(&c, 2).await;
     assert_ne!(gen11.offered.lifecycle_binding.attempt_id, attempt);
     let grant = super::handoff::granted(&mut c, &gen11).await;

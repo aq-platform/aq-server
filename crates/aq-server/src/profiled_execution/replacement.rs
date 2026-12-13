@@ -465,22 +465,24 @@ pub(crate) async fn release_with_policy_input(
         );
         recorded.await.map_err(internal)?;
     }
-    if let Some(operation) = owner_operation {
-        aq_machine_control::owner_retry::released(
+    let created = if let Some(operation) = owner_operation {
+        crate::agent_access::human::task_execution::record_retry_release(
             &mut tx,
             operation,
             task,
             locked.predecessor,
+            locked.needs_release,
             (state.clock)(),
         )
-        .await
-        .map_err(db)?;
-    }
+        .await?
+    } else {
+        locked.needs_release
+    };
     tx.commit().await.map_err(db)?;
     if policy_input.is_some() {
         aq_machine_control::skip_memo::forget(task);
     }
-    Ok(locked.needs_release)
+    Ok(created)
 }
 
 /// Whether a replacement of `predecessor` observes the project's moving ref, as a new offer

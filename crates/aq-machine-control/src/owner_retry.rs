@@ -202,19 +202,20 @@ pub async fn wait_on(
     Ok(waiting)
 }
 
+/// Returns whether this transaction first recorded the operation's release evidence.
 pub async fn released(
     conn: &mut PgConnection,
     operation: Uuid,
     task: Uuid,
     predecessor: Uuid,
     now: DateTime<Utc>,
-) -> Result<(), sqlx::Error> {
+) -> Result<bool, sqlx::Error> {
     if !authorized(conn, operation, task, predecessor).await? {
         return Err(sqlx::Error::RowNotFound);
     }
     let result = sqlx::query(
-        "UPDATE owner_task_retry_intents SET released_at=COALESCE(released_at,$4)
-         WHERE operation_id=$1 AND task_id=$2 AND predecessor=$3",
+        "UPDATE owner_task_retry_intents SET released_at=$4
+         WHERE operation_id=$1 AND task_id=$2 AND predecessor=$3 AND released_at IS NULL",
     )
     .bind(operation)
     .bind(task)
@@ -222,10 +223,7 @@ pub async fn released(
     .bind(now)
     .execute(conn)
     .await?;
-    if result.rows_affected() != 1 {
-        return Err(sqlx::Error::RowNotFound);
-    }
-    Ok(())
+    Ok(result.rows_affected() == 1)
 }
 
 impl Anchor {
