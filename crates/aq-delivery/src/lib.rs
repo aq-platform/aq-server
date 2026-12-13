@@ -85,9 +85,15 @@ pub enum DeliveryError {
     #[error("aq-git transport unavailable; retry the same non-publication operation")]
     Transport,
     #[error("aq-git temporarily refused the main read")]
-    GitReadBusy,
+    GitReadBusy {
+        code: Option<String>,
+        operation_state: Option<OperationStatus>,
+    },
     #[error("aq-git refused the main read")]
-    GitReadRefused,
+    GitReadRefused {
+        code: Option<String>,
+        operation_state: Option<OperationStatus>,
+    },
     #[error("retained main observation expired before use")]
     ObservationExpired,
     #[error("delivery database error")]

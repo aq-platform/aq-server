@@ -1,6 +1,23 @@
 //! Independently retained public fixtures catch contract drift.
 use aq_server::playbooks::domain::*;
 use serde_json::{Value, json};
+
+#[cfg(feature = "scoped_playbooks")]
+#[test]
+fn vendored_explain_is_callable_from_server() {
+    use aq_playbook_host::model::{Artifact, explain};
+    let artifact: Artifact = serde_json::from_str(include_str!(
+        "../../../../vendor/aq-playbooks-e8b8241f/crates/aq-playbooks-model/tests/fixtures/coding.artifact.json"
+    ))
+    .unwrap();
+    assert!(
+        explain::describe(&artifact, &Default::default())
+            .steps
+            .iter()
+            .all(|step| !explain::step_reference(&step.raw.op).is_empty())
+    );
+}
+
 #[test]
 fn registry_and_public_mailbox_dispositions_match_generated_profile() {
     let snapshot: Value = serde_json::from_str(include_str!(
