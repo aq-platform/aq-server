@@ -319,7 +319,7 @@ impl<S: Server> Backend for Sources<'_, S> {
             return Ok(None);
         };
         // A built-in source the server has no document for yet still lists.
-        let (markdown, problem) = match crate::Host::markdown(self.server, &record).await {
+        let (markdown, problem) = match crate::source::markdown(self.server, &record).await {
             Ok((markdown, _)) => (Some(markdown), None),
             Err(crate::Error::Host(problem)) => (None, Some(problem)),
             Err(error) => return Err(store_error(key, error)),

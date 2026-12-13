@@ -175,7 +175,8 @@ spool_dir = "/updater"
 # deployed worker. The checker matches the exact provider and harness, and
 # authorize prints the complete source block if that pair is missing. The
 # pinned worker 0.5.1 computes Codex digest cc88934723d19e09..., which the
-# historical Codex example below does not authorize.
+# Codex example below does not authorize. It also lists the exact parser
+# from worker 05b2ca9a, checked against its recorded Codex 0.166.0 rollout.
 # The store's own control records (gap, source change, fence) need no entry:
 # they are admitted by kind.
 # No `complete_accounting_evidence`: usage from these parsers is recorded as
@@ -196,4 +197,4 @@ spool_dir = "/updater"
 # harness = "codex"
 # reference = { id = "aq.accounting.source/openai-codex", version = "1", digest = "cc53012efa6d7e3261f1340fe802957071478a3a53752c9bd5ad51ddeb3afa66" }
 # layout = { policy = { id = "aq.accounting.layout/openai-codex", version = "1", digest = "aaf8d0c5919f5b6a6dc4f0af60a2c381b493943256b0b17180de9a782fd7f819" }, input_includes_cache_read = true, input_includes_cache_write = false, output_includes_reasoning = true }
-# parsers = [{ parser = { id = "codex-rollout-67f0994", version = "0.0.1-engine", digest = "feadbbde6a051b5f839c6592b92f3fdf04b42a609a2beb14aef2e832f5373b22" }, category_claim = { id = "codex-rollout-67f0994", version = "0.0.1-engine", digest = "feadbbde6a051b5f839c6592b92f3fdf04b42a609a2beb14aef2e832f5373b22" }, priority = 1 }]
+# parsers = [{ parser = { id = "codex-rollout-67f0994", version = "0.0.1-engine", digest = "feadbbde6a051b5f839c6592b92f3fdf04b42a609a2beb14aef2e832f5373b22" }, category_claim = { id = "codex-rollout-67f0994", version = "0.0.1-engine", digest = "feadbbde6a051b5f839c6592b92f3fdf04b42a609a2beb14aef2e832f5373b22" }, priority = 1 }, { parser = { id = "codex-rollout-67f0994", version = "0.0.1-engine", digest = "a6855e88540d36fff894720f6ee66abd805689fdd7b4823f5ae4d272e343e901" }, category_claim = { id = "codex-rollout-67f0994", version = "0.0.1-engine", digest = "a6855e88540d36fff894720f6ee66abd805689fdd7b4823f5ae4d272e343e901" }, priority = 1 }]

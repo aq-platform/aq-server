@@ -2,7 +2,7 @@
 //! PostgreSQL pool, so held general/bulk work cannot consume their connections.
 pub(crate) mod telemetry;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -19,6 +19,7 @@ use tokio::{
     sync::{Semaphore, SemaphorePermit},
     time::Instant,
 };
+use uuid::Uuid;
 
 use aq_machine_control::limits::LaunchLimits;
 pub const CONTROL_LIMIT: usize = LaunchLimits::DEFAULT.control_requests;
@@ -73,6 +74,7 @@ impl Lane {
 struct TelemetryRefusals {
     last: Option<Instant>,
     terminal_uploads: BTreeMap<&'static str, u64>,
+    observation_quota: BTreeMap<Uuid, Instant>,
 }
 
 pub struct Admission {
@@ -135,6 +137,39 @@ impl Admission {
             .unwrap()
             .last
             .is_some_and(|at| at.elapsed() <= Duration::from_millis(grace_ms))
+    }
+
+    pub(crate) fn observation_quota_refused(&self, node: Uuid) {
+        let mut refusals = self.telemetry_refusals.lock().unwrap();
+        let nodes = &mut refusals.observation_quota;
+        nodes.insert(node, Instant::now());
+        // One entry per authenticated node, bounded by the most recent refusals.
+        if nodes.len() > 256
+            && let Some(oldest) = nodes.iter().min_by_key(|(_, at)| **at).map(|(id, _)| *id)
+        {
+            nodes.remove(&oldest);
+        }
+    }
+
+    pub(crate) fn quota_refused_on(&self, node: Uuid, grace_ms: u64) -> bool {
+        self.telemetry_refusals
+            .lock()
+            .unwrap()
+            .observation_quota
+            .get(&node)
+            .is_some_and(|at| at.elapsed() <= Duration::from_millis(grace_ms))
+    }
+
+    pub(crate) fn quota_refused_nodes(&self, grace_ms: u64) -> BTreeSet<Uuid> {
+        self.telemetry_refusals
+            .lock()
+            .unwrap()
+            .observation_quota
+            .iter()
+            .filter_map(|(&node, at)| {
+                (at.elapsed() <= Duration::from_millis(grace_ms)).then_some(node)
+            })
+            .collect()
     }
 
     pub fn terminal_upload_refusals(&self) -> BTreeMap<&'static str, u64> {

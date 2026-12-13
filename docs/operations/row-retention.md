@@ -110,7 +110,9 @@ released as follows (`aq_row_retention::observation_quota`):
   and by an ingest whose batch would otherwise pass a limit), the attempt's
   share stops counting. Its history stays readable. A node whose quota is full
   of ended attempts' history therefore recovers on its next batch, without an
-  operator raising the limit. Before 0261 the event count only went down when
+  operator raising the limit. Final-drain events are charged only to the
+  retained total, including when the same batch carries live events. Before
+  0261 the event count only went down when
   the deletes above ran (task completed and settled for 14 days), so a busy
   node stayed refused (`observation_quota_exhausted`) indefinitely.
 - **Returned by row retention**: the deletes above subtract from the totals and
@@ -123,6 +125,13 @@ Mixed-attempt packets, source enrollment bytes and packets charged before
 shows each node's `observation_quota`: `used` (what admission counts),
 `retained` and `limit` for events and bytes, live sources, and `next_release`
 (the live attempt whose end releases the most).
+
+The supervisor digest reports `observation_quota_exhausted` when a node's
+live event or byte usage reaches its limit or a recent observation request
+hit an admission quota. The worker can retry the same batch. If retained
+history exceeds the limit and release has made room, the digest reports
+`observation_quota_released` and includes both totals. The stall ladder
+treats exhausted observation quota as unavailable evidence.
 
 The 404 POSTs to an unmatched route seen alongside the quota refusals
 (platform.diagnostics, 2026-12-10, about every 100-200 s, worker unknown) are

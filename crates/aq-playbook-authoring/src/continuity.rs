@@ -1,5 +1,5 @@
 //! Recompile retained routing inputs across the Host9/Host10 catalog boundary.
-use crate::{Config, Error, Host, Inputs, Result, Saved, Server, builtin, request};
+use crate::{Config, Error, Inputs, Result, Saved, Server, builtin, request};
 use aq_playbooks_model::Artifact;
 use aq_playbooks_simulation::cases::{Case, CaseReturn};
 use serde_json::{Map, Value};
@@ -202,7 +202,7 @@ impl Checked {
 
 impl Retained {
     async fn inputs<S: Server>(&self, s: &S, record: crate::SourceRecord) -> Result<Inputs> {
-        let (markdown, _) = Host::markdown(s, &record).await?;
+        let (markdown, _) = crate::source::markdown(s, &record).await?;
         let facts = serde_json::from_str(&self.facts).map_err(|_| Error::Corrupt)?;
         let source_matches =
             markdown == self.markdown && crate::source_digest(&markdown) == self.source_digest;
