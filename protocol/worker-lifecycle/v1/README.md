@@ -2,7 +2,7 @@
 
 Consumer: aq-worker task `3f537b16-95e8-5fd3-93b9-fc70fff3a266` (audited worker
 `48441b55`). This directory pins the **server** adapter to lifecycle protocol
-`aq-lifecycle-protocol =0.1.0`, native admission `aq-admission =0.3.3`, and
+`aq-lifecycle-protocol =0.1.0`, native admission `aq-admission =0.3.5`, and
 execution permits `aq-session-host =0.1.7`. It does not change those published
 packages. Source DTOs are in `crates/aq-lifecycle-api/src/server.rs`;
 `schemas.json` contains independent JSON Schema documents keyed by message
@@ -123,7 +123,7 @@ actual owner can reconcile them; a narrowed list cannot authorize parking.
 
 Native admission remains the existing poll/accept/prepare/initial-grant flow,
 with its exact server-derived lifecycle Binding in OfferedLaunch and
-ProfiledExecutionSpec (`vendor/aq-admission-0.3.3/src/transport.rs` and
+ProfiledExecutionSpec (`vendor/aq-admission-0.3.5/src/transport.rs` and
 `execution_spec.rs`). The worker never fabricates a successor: it obtains the
 one AQ hands the task claim to (below) through that authority. POST
 `/continuation` then binds it to the retained suspension. The route creates no

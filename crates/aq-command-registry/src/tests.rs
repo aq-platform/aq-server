@@ -2190,3 +2190,57 @@ fn login_import_is_strictly_owner_only() {
     assert!(command.agent.is_none());
     assert!(command.supervisor.is_none());
 }
+
+#[test]
+fn parser_authorization_commands_are_owner_and_global_supervisor_only() {
+    let registry = Registry::new(&actions()).unwrap();
+    let generated = document(&registry, &BTreeMap::new());
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../protocol/commands/v1/commands.json"
+    );
+    let mut published: Value =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    for suffix in [
+        "check",
+        "release",
+        "upload",
+        "authorize",
+        "rollback",
+        "verify_fresh",
+    ] {
+        let name = format!("observation.parser.{suffix}");
+        let command = registry.get(&name).unwrap();
+        assert!(command.agent.is_none());
+        assert_eq!(command.grant, Some("intelligence.admin"));
+        let owner = command.owner.unwrap();
+        assert_eq!(
+            command.supervisor.unwrap().path,
+            format!("{OWNER_PREFIX}{}", owner.path)
+        );
+        let entry = generated["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .unwrap();
+        if std::env::var_os("AQ_REGENERATE_COMMANDS").is_some() {
+            let list = published["commands"].as_array_mut().unwrap();
+            list.retain(|c| c["name"] != name);
+            list.push(entry.clone());
+        } else {
+            assert!(published["commands"].as_array().unwrap().contains(entry));
+        }
+    }
+    if std::env::var_os("AQ_REGENERATE_COMMANDS").is_some() {
+        published["commands"]
+            .as_array_mut()
+            .unwrap()
+            .sort_by_key(|c| c["name"].as_str().unwrap().to_owned());
+        std::fs::write(
+            path,
+            format!("{}\n", serde_json::to_string_pretty(&published).unwrap()),
+        )
+        .unwrap();
+    }
+}

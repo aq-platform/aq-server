@@ -126,6 +126,15 @@ pub(super) async fn record_with_stage(
     let revision = next_revision(&mut tx, request).await?;
     #[cfg(feature = "project_environments")]
     let harnesses = super::super::definitions::listed(state, &mut tx, auth.id(), harnesses).await?;
+    let mut harnesses = harnesses;
+    crate::machine_api::harness_inventory::attach(
+        &mut tx,
+        auth.id(),
+        request.identity.boot_id,
+        observed,
+        &mut harnesses,
+    )
+    .await?;
     let snapshot = CapabilitySnapshot {
         backend_kind: runtime.backend_kind,
         target: ExecutionTarget::Worker {
