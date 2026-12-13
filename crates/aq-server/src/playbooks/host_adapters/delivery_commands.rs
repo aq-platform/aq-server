@@ -220,6 +220,35 @@ impl Service {
         Ok(())
     }
 
+    pub(super) async fn publish_branch(
+        &self,
+        owner: &RuntimeOwner,
+        command: HostIntent<'_>,
+    ) -> Result<HostResult> {
+        let result = self.delivery_command(owner, command).await;
+        if let Err(error) = &result
+            && error.class() == aq_playbook_domain::FailureClass::Permanent
+            && *error != Error::PublicationHeld
+        {
+            let mut tx = self.tx().await?;
+            self.runtime(&self.namespace_locked(&mut tx).await?, owner)?;
+            let grant = GrantRevision::new(command.grant, command.revision);
+            let scope = self.grant_locked(&mut tx, grant, false).await?;
+            if command.intent.authority
+                != self.grant_authority(command.grant, command.revision, &scope)?
+                || !scope.capabilities.contains("branch.publish")
+            {
+                return Err(Error::Forbidden);
+            }
+            let cause = aq_playbook_domain::host_rejection::classify(Some(&error.to_string()));
+            self.delivery_runs()?
+                .hold_refused_publication(&mut tx, command.intent, &cause, self.now()?)
+                .await?;
+            tx.commit().await?;
+        }
+        result
+    }
+
     /// Dispatches one of the asynchronous delivery commands.
     pub(super) async fn delivery_command(
         &self,

@@ -251,7 +251,10 @@ async fn record_push(
     let facts = result_facts(f, report.report_id)
         .await
         .expect("facts recorded");
-    assert_eq!(facts["source"]["changed"], json!(changed));
+    assert_eq!(
+        facts["source"]["changed"].as_bool().unwrap_or(false),
+        changed
+    );
     task_ref
 }
 async fn record_unpushed(

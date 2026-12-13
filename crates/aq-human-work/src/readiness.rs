@@ -124,7 +124,8 @@ impl TaskDependencies {
 /// Work-view readiness. The state is the first match of: the task's own
 /// `draft`, `completed` or `canceled` state; `running` while the holding
 /// attempt executes; `held` when it has stopped but keeps the task claim, or
-/// an active task has a server-side hold ([`crate::task_hold`]); `waiting` for an
+/// an active task has a server-side hold such as a harness-silence stop
+/// ([`crate::task_hold`]); `waiting` for an
 /// unsatisfied blocker or a hierarchy relationship ([`crate::hierarchy`]) that keeps
 /// the task out of the runnable queue; `unknown` for a truncated Context;
 /// otherwise `ready`. `reasons` explains a stopped attempt's hold in any
@@ -160,17 +161,18 @@ pub fn readiness(
     }) {
         held.retain(|reason| reason["code"] != "replacement_facts_ready");
     }
-    let closed_launch = held.iter().any(|reason| {
+    let execution_held = held.iter().any(|reason| {
         matches!(
             reason["code"].as_str(),
             Some(
                 "closure_does_not_prove_nonstart"
                     | "closed_launch_settlement_pending"
                     | "launch_overdue"
+                    | "harness_silence"
             )
         )
     });
-    let running = !closed_launch && hold.is_some_and(Hold::running);
+    let running = !execution_held && hold.is_some_and(Hold::running);
     let state = dependencies.state(task_state, running, hold.is_some() || !held.is_empty());
     let TaskDependencies {
         blockers,

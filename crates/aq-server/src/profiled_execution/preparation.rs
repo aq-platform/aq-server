@@ -338,7 +338,7 @@ async fn issue_material(
     expiry: u64,
     backend_kind: Option<aq_selection::BackendKind>,
 ) -> Result<MaterialLease, AppError> {
-    let registry = state.config.intelligence.clone().ok_or_else(|| refused())?;
+    let registry = state.intelligence().ok_or_else(|| refused())?;
     let selection = selection.clone();
     let binding = binding.clone();
     let head = super::login_refresh::newest_source(

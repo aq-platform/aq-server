@@ -505,19 +505,32 @@ pub async fn inspect(pool: &PgPool, identity: &Identity, after: Option<Uuid>) ->
             row
         })
         .collect();
-    // The result's delivery hold, if any, so that a supervisor finds the
-    // decision that stopped its delivery events next to its operations.
-    let hold: Option<(String, Option<String>, i64)> = sqlx::query_as(
-        "SELECT decision,reason,decided_at_ms FROM delivery_decisions WHERE result_id=$1 AND task_id=$2",
+    // Project the decision and the current result-ready event in one read.
+    // The decision keeps the refusal code after the outbox receipt is pruned.
+    let (decision, host_refusal, waiting): (Option<Value>, Option<Value>, Option<Value>) = sqlx::query_as(
+        "SELECT CASE WHEN d.decision IS NOT NULL
+                  THEN jsonb_build_object('decision',d.decision,'reason',d.reason,'decided_at_ms',d.decided_at_ms) END,
+                COALESCE(o.engine_receipt->'publication_refusal',
+                  CASE WHEN d.reason=$3 AND d.reannounced_refusal IS NOT NULL
+                  THEN jsonb_build_object('class','permanent','code',d.reannounced_refusal) END),
+                CASE WHEN o.status='pending' OR (o.status='engine_accepted' AND NOT o.fanout_complete)
+                  THEN jsonb_build_object('event_id',o.event_id,'status',o.status,'created_at_ms',o.created_at_ms) END
+         FROM (SELECT $1::uuid AS report,$2::uuid AS task) r
+         LEFT JOIN delivery_decisions d ON d.result_id=r.report AND d.task_id=r.task
+         LEFT JOIN delivery_tasks t ON t.task_id=r.task AND t.emitted_result_id=r.report
+         LEFT JOIN playbook_outbox o ON o.event_id=t.emitted_event_id AND o.producer='aq.host.bridge@1'",
     )
     .bind(identity.report_id)
     .bind(identity.task_id)
-    .fetch_optional(&mut *conn)
+    .bind(HOST_REFUSAL_HOLD)
+    .fetch_one(&mut *conn)
     .await?;
-    let decision = hold.map(
-        |(decision, reason, at)| json!({"decision":decision,"reason":reason,"decided_at_ms":at}),
-    );
-    Ok(
+    let with_host_state = |mut response: Value| {
+        response["host_refusal"] = host_refusal.unwrap_or(Value::Null);
+        response["waiting_events"] = Value::Array(waiting.into_iter().collect());
+        Ok(response)
+    };
+    with_host_state(
         json!({"identity":identity,"operations":operations,"redispatches":redispatches,"delivery_decision":decision,"next_after":more.then_some(cursor).flatten(),
         "recovery":"result.publication.reconcile binds the original aq-git journal and reconciles only pending dispatched or indeterminate records under its frozen generation. When that journal proves nothing, it reads the current dispatch's journal: an applied receipt there is consumed, and a pre-dispatch intent of the exact request is resumed under its own operation ID once every other publication of the result has no journal or was rejected. A forge branch containing the exact retained result also proves publication. A proven publication lifts a publication_stuck hold. It never pushes a new operation. The host can retry a dispatch when its journal is terminal and the forge branch still equals the lease. An owner or an authorized supervisor can use result.publication.redispatch to queue first publication when there is no dispatch, or authorize one more push of the same exact commit under its recorded lease. A publication refused before dispatch (diagnostic publication_not_dispatched) never reached aq-git. When the task's recorded pull request is merged or closed at another head, the next accepted publication retires it: it leases on the forge branch's current head, and pull_request.open opens a new pull request for the same branch. Repeated identical refusals before dispatch hold the result as publication_refused, and result.publication.redispatch lifts that hold and queues the publication again. A queued first publication keeps its attempt's claim until an announcement carries it; one that no announcement can carry any more is listed as refused, with refusal_reason refused_before_dispatch, delivery_decision or attempt_released. No force, worker replacement or claim release is authorized."}),
     )
@@ -1232,6 +1245,9 @@ pub const PUBLICATION_HOLD: &str = "publication_stuck";
 /// (`crate::commands::retired`).
 pub const REFUSAL_HOLD: &str = "publication_refused";
 
+/// A permanent refusal from the playbook host. Only operator redispatch lifts it.
+pub const HOST_REFUSAL_HOLD: &str = "publication_host_refused";
+
 /// The host's own observation of the current dispatch, recorded like an owner's
 /// (actor nil). `None` when no dispatch is recorded or a check refuses it.
 async fn observe_dispatch(
@@ -1389,10 +1405,24 @@ pub async fn authorize_redispatch_for(
         ));
     }
     let explicit = expected_dispatch.is_none() && !actor.is_nil();
+    if !explicit
+        && sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM delivery_decisions
+             WHERE result_id=$1 AND decision='held' AND reason=$2)",
+        )
+        .bind(identity.report_id)
+        .bind(HOST_REFUSAL_HOLD)
+        .fetch_one(&mut *tx)
+        .await?
+    {
+        return Err(DeliveryError::InvalidInput(
+            "permanent host refusal requires operator redispatch",
+        ));
+    }
     // Only an explicit publication request can clear a protected result hold.
     let cleared = sqlx::query(
         "DELETE FROM delivery_decisions WHERE result_id=$1 AND task_id=$2 AND decision='held'
-         AND (reason IN ($3,$4) OR ($5 AND reason IN ($6,$7)))",
+         AND (reason IN ($3,$4) OR ($5 AND reason IN ($6,$7,$8)))",
     )
     .bind(identity.report_id)
     .bind(identity.task_id)
@@ -1401,6 +1431,7 @@ pub async fn authorize_redispatch_for(
     .bind(explicit)
     .bind(crate::result_guard::OWNER_DRAFT)
     .bind(crate::result_guard::ACTORLESS_LINEAGE)
+    .bind(HOST_REFUSAL_HOLD)
     .execute(&mut *tx)
     .await?
     .rows_affected()

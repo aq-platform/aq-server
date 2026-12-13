@@ -132,8 +132,27 @@ impl Fixture {
         let context_reads = Arc::new(AtomicUsize::new(0));
         let late_blockers = Arc::new(AtomicBool::new(false));
         let (peer_reads, peer_late) = (context_reads.clone(), late_blockers.clone());
+        let root = Arc::new(Mutex::new(root));
+        let edit_root = root.clone();
+        let mutations = axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+            let op = &body["operations"][0];
+            let mut root = edit_root.lock().unwrap();
+            assert_eq!(op["op"], "update_node");
+            assert_eq!(op["id"], json!(task));
+            assert_eq!(op["expected_version"], root["version"]);
+            let version = root["version"].as_u64().unwrap() + 1;
+            let revision = root["content_revision"].as_u64().unwrap() + 1;
+            root.as_object_mut()
+                .unwrap()
+                .extend(op["patch"].as_object().unwrap().clone());
+            root["version"] = json!(version);
+            root["content_revision"] = json!(revision);
+            let reply = json!({"change_set_id":Uuid::new_v4(),"results":[*root]});
+            std::future::ready(([("X-AQ-Graph-API-Version", "1")], axum::Json(reply)))
+        });
         let graph =
-            axum::Router::new().fallback(axum::routing::get(move |uri: axum::http::Uri| {
+            axum::Router::new().route("/v1/workspaces/{workspace}/mutations", mutations).fallback(axum::routing::get(move |uri: axum::http::Uri| {
+                let root = root.lock().unwrap().clone();
                 let reply = if uri.path().ends_with("/ready") {
                     let mut items = vec![&root];
                     items.extend(sibling_ready.then_some(&sibling_node));
@@ -149,10 +168,12 @@ impl Fixture {
                         sibling_ready.then_some(&sibling_node).into_iter().collect();
                     json!({"items":items,"next_cursor":null})
                 } else if uri.path().ends_with(&format!("/nodes/{task}/context")) {
-                    match peer_reads.fetch_add(1, Ordering::SeqCst) {
+                    let mut context = match peer_reads.fetch_add(1, Ordering::SeqCst) {
                         0 if peer_late.load(Ordering::SeqCst) => initial_context.clone(),
                         _ => full_context.clone(),
-                    }
+                    };
+                    context["node"] = root;
+                    context
                 } else if uri.path().ends_with(&format!("/nodes/{sibling}/context")) {
                     sibling_context.clone()
                 } else if let Some(node) = extras.iter().find(|node| {
@@ -1625,15 +1646,11 @@ async fn a_fresh_retry_is_accepted_when_the_last_base_lacks_a_blocker_merge() {
     assert_eq!(f.granted_base(&second).await.as_deref(), Some(NEW));
 }
 
-#[tokio::test]
-async fn policy_hold_retry_carries_the_exact_failed_patch_to_one_successor() {
+async fn policy_held_failure() -> (Fixture, NativeOffer, Uuid) {
     let mut f = Fixture::new(true, false).await;
     super::holds::owner_actions(&mut f.case).await;
-    let pool = f.case.env.env.pool.clone();
-    let project = f.case.env.lineage.project_id;
     let task = f.case.env.lineage.task_id;
-    let repository = f.case.env.frozen.project.binding.repository_id;
-    let task_ref = aq_delivery::commands::task_branch(task);
+    let pool = f.case.env.env.pool.clone();
     crate::common::roles::save(
         &pool,
         f.case.env.actor,
@@ -1643,18 +1660,11 @@ async fn policy_hold_retry_carries_the_exact_failed_patch_to_one_successor() {
     )
     .await;
     let first = f.offer().await;
-    let first_binding = &first.offered.offer.binding;
-    let predecessor = first_binding.attempt_id;
     assert_eq!(f.granted_base(&first).await.as_deref(), Some(OLD));
-    let show = |head: Option<&str>| {
-        let mut refs = f.task_heads.lock().unwrap();
-        if let Some(head) = head {
-            refs.insert(task_ref.clone(), head.into());
-        } else {
-            refs.remove(&task_ref);
-        }
-    };
-    show(Some(MERGE));
+    f.task_heads
+        .lock()
+        .unwrap()
+        .insert(aq_delivery::commands::task_branch(task), MERGE.into());
     let report = super::handoff::failed_with_push(&mut f.case, &first, MERGE).await;
     let now = (f.case.env.env.state.clock)().timestamp_millis();
     sqlx::query(
@@ -1667,6 +1677,28 @@ async fn policy_hold_retry_carries_the_exact_failed_patch_to_one_successor() {
     .execute(&pool)
     .await
     .unwrap();
+    (f, first, report)
+}
+
+#[tokio::test]
+async fn policy_hold_retry_carries_the_exact_failed_patch_to_one_successor() {
+    let (mut f, first, report) = policy_held_failure().await;
+    let pool = f.case.env.env.pool.clone();
+    let project = f.case.env.lineage.project_id;
+    let task = f.case.env.lineage.task_id;
+    let repository = f.case.env.frozen.project.binding.repository_id;
+    let task_ref = aq_delivery::commands::task_branch(task);
+    let first_binding = &first.offered.offer.binding;
+    let predecessor = first_binding.attempt_id;
+    let show = |head: Option<&str>| {
+        let mut refs = f.task_heads.lock().unwrap();
+        if let Some(head) = head {
+            refs.insert(task_ref.clone(), head.into());
+        } else {
+            refs.remove(&task_ref);
+        }
+    };
+    let now = (f.case.env.env.state.clock)().timestamp_millis();
     let (revision, criteria): (String, Value) = {
         let mut tx = pool.begin().await.unwrap();
         let result = aq_server::profiled_execution::results::load_locked(
@@ -1819,6 +1851,150 @@ async fn policy_hold_retry_carries_the_exact_failed_patch_to_one_successor() {
     .await
     .unwrap();
     assert!(!completion_started);
+}
+
+async fn policy_retry_action(f: &Fixture, token: &str, action: &str, version: u64) -> Value {
+    let mut params = json!({
+        "project_id": f.case.env.lineage.project_id,
+        "task_id": f.case.env.lineage.task_id,
+        "expected_version": version.to_string(),
+    });
+    if action == "task.edit" {
+        params["body"] = json!("Continue the retained implementation under the revised scope.");
+        params["acceptance_criteria"] =
+            json!("Validate the implementation against the edited task.");
+    }
+    super::holds::supervisor_command(
+        &f.case,
+        token,
+        action,
+        &json!({"operation_id": Uuid::new_v4(), "params": params}),
+    )
+    .await
+}
+
+async fn assert_next_poll_admits_policy_retry(f: &mut Fixture) {
+    let mut reasons = aq_server::test_support::scheduling_reasons(&mut f.case.env.env.state);
+    let (status, body) = poll(&f.case).await;
+    assert_eq!(status, 200, "{body}");
+    assembled(&f.case).await;
+    assert_eq!(f.affected_attempts().await, 2, "{body}, {:?}", reasons());
+}
+
+#[tokio::test]
+async fn policy_hold_retry_after_content_edit_is_admitted_on_the_next_poll() {
+    let (mut f, first, _) = policy_held_failure().await;
+    let project = f.case.env.lineage.project_id;
+    let token = crate::common::supervisor::supervisor_token(
+        &f.case.env.env.state,
+        &f.case.env.env.pool,
+        Some(project),
+    )
+    .await;
+    let edited = policy_retry_action(&f, &token, "task.edit", 1).await;
+    assert_eq!(edited["data"]["disposition"], "confirmed", "{edited}");
+    let retried = policy_retry_action(&f, &token, "task.retry", 2).await;
+    assert_eq!(retried["data"]["disposition"], "confirmed", "{retried}");
+    assert_eq!(
+        retried["data"]["receipt_refs"],
+        json!([{"type": "replacement_release", "id": first.offered.offer.binding.attempt_id}]),
+    );
+    assert_next_poll_admits_policy_retry(&mut f).await;
+}
+
+#[tokio::test]
+async fn stale_policy_retry_custody_is_visible_and_can_be_reapproved() {
+    assert_stale_policy_retry_can_be_reapproved(false).await;
+}
+
+#[tokio::test]
+async fn policy_retry_reapproves_a_release_created_before_custody_binding() {
+    assert_stale_policy_retry_can_be_reapproved(true).await;
+}
+
+async fn assert_stale_policy_retry_can_be_reapproved(legacy: bool) {
+    let (mut f, first, _) = policy_held_failure().await;
+    let task = f.case.env.lineage.task_id;
+    let pool = f.case.env.env.pool.clone();
+    let token = crate::common::supervisor::supervisor_token(
+        &f.case.env.env.state,
+        &pool,
+        Some(f.case.env.lineage.project_id),
+    )
+    .await;
+    if !legacy {
+        let retried = policy_retry_action(&f, &token, "task.retry", 1).await;
+        assert_eq!(retried["data"]["disposition"], "confirmed", "{retried}");
+    }
+    let edited = policy_retry_action(&f, &token, "task.edit", 1).await;
+    assert_eq!(edited["data"]["disposition"], "confirmed", "{edited}");
+    if legacy {
+        let retried = policy_retry_action(&f, &token, "task.retry", 2).await;
+        assert_eq!(retried["data"]["disposition"], "confirmed", "{retried}");
+        // An older server retained the patch and release with the unaugmented request.
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SET LOCAL session_replication_role=replica")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE owner_task_retry_intents SET request=request-$2::text WHERE task_id=$1",
+        )
+        .bind(task)
+        .bind(aq_machine_control::owner_retry::POLICY_APPROVAL_KEY)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let mut reasons = aq_server::test_support::scheduling_reasons(&mut f.case.env.env.state);
+    let (status, body) = poll(&f.case).await;
+    assert_eq!(status, 200, "{body}");
+    assembled(&f.case).await;
+    assert_eq!(f.affected_attempts().await, 1, "{body}");
+    let recorded = reasons();
+    assert!(
+        recorded
+            .iter()
+            .any(|reason| reason == "policy_retry_custody_mismatch"),
+        "{recorded:?}"
+    );
+
+    let readiness = super::holds::work(&f.case, task).await;
+    assert_eq!(readiness["state"], "held", "{readiness}");
+    let reason = readiness["reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|reason| reason["code"] == "retry_custody_mismatch")
+        .unwrap_or_else(|| panic!("{readiness}"));
+    assert_eq!(
+        reason["attempt_id"],
+        json!(first.offered.offer.binding.attempt_id)
+    );
+    assert_eq!(reason["bound_version"], 1);
+    assert_eq!(reason["bound_content_revision"], 1);
+    assert_eq!(reason["current_version"], 2);
+    assert_eq!(reason["current_content_revision"], 2);
+
+    aq_machine_control::skip_memo::remember(
+        f.case.request.identity.node_id,
+        task,
+        "policy_retry_custody_mismatch",
+        (f.case.env.env.state.clock)().timestamp_millis() as u64,
+    );
+    let rebound = policy_retry_action(&f, &token, "task.retry", 2).await;
+    assert_eq!(rebound["data"]["disposition"], "confirmed", "{rebound}");
+    let readiness = super::holds::work(&f.case, task).await;
+    assert_eq!(readiness["state"], "ready", "{readiness}");
+    assert_next_poll_admits_policy_retry(&mut f).await;
+    let releases: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM profiled_replacement_releases WHERE task_id=$1")
+            .bind(task)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(releases, 1, "reapproval keeps the original release");
 }
 
 /// Siblings exported from the same main; one published first and the other's

@@ -498,6 +498,9 @@
             "state": "unsupported"
           }
         },
+        "presentation": {
+          "default": null
+        },
         "result": {
           "$ref": "#/$defs/ResultProjection"
         },

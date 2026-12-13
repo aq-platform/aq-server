@@ -199,7 +199,9 @@ pub(super) fn check_execution(r: &mut Report<'_>, profile: &Execution) {
 }
 fn check_credentials(r: &mut Report<'_>, profile: &Execution) {
     for harness in &profile.harnesses {
-        if !profile.credentials.contains_key(harness) {
+        // OpenCode can use the node-local Ollama route without a credential.
+        // OpenAI candidates still require one at selection time.
+        if harness != "opencode" && !profile.credentials.contains_key(harness) {
             r.add(
                 "## Credentials",
                 format!("names no credential for harness `{harness}`"),

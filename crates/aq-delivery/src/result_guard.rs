@@ -7,6 +7,18 @@ use uuid::Uuid;
 pub const OWNER_DRAFT: &str = "owner_draft";
 pub const ACTORLESS_LINEAGE: &str = "actorless_lineage";
 
+/// An automatic retry belongs to the exact result that settlement returned.
+/// A playbook return must also have its final delivery decision. An older
+/// expiry receipt without the original hold reason does not carry authority.
+/// The caller joins settlement as `s` and the result's delivery decision as `d`.
+pub const RECORDED_POLICY_RETRY_SQL: &str =
+    "(s.disposition='rework_required' AND s.evidence->>'owner_operation_id' IS NULL
+      AND NULLIF(btrim(s.reason),'') IS NOT NULL
+      AND (s.reason<>'hold_expired' OR s.evidence->>'expired_hold_reason' IS NOT NULL)
+      AND CASE WHEN s.evidence->>'decision'='work.return' THEN
+        d.decision='returned' AND d.reason=s.reason
+      ELSE s.policy_actor='aq.settlement.default-policy@1' END)";
+
 /// AQ opens ready PRs. An open draft on the task branch is a forge-side hold.
 /// A branch lookup also finds drafts that AQ has never recorded locally.
 pub(crate) async fn owner_draft(
@@ -29,8 +41,7 @@ pub(crate) async fn owner_draft(
 enum RunStart {
     /// No launch record, or the scheduler admitted the task's first attempt.
     Unattended,
-    /// An owner or supervisor action (retry, fresh start, limit override or
-    /// stopped disposition) released the predecessor before this launch.
+    /// An owner action or a recorded retry policy authorized this launch.
     Authorized,
     /// Delivery or settlement returned the predecessor's result for rework
     /// and the replacement started without an action of its own: the run
@@ -41,14 +52,8 @@ enum RunStart {
 }
 
 /// A wait handoff continues the same run. Every other successor needs an
-/// actual owner retry or fresh start of its predecessor, or must be the
-/// automatic recovery of a predecessor whose own lineage had one: delivery's
-/// `work.return` (for example after `checks_failed`) and settlement rework
-/// replace the attempt without an action, and the lineage stays authorized
-/// by the action that started it (task 0890c907-cb15-4970-91bc-20261210e151).
-/// A chain with no owner or supervisor action anywhere is held, including
-/// a recovery of the scheduler's first attempt. Read launch and action
-/// history so results retained by older servers get the same check.
+/// owner action or a recorded automatic policy decision. Legacy rework rows
+/// without the policy's full evidence continue the predecessor's lineage.
 async fn actorless(db: &mut PgConnection, task: Uuid, attempt: Uuid) -> sqlx::Result<bool> {
     let mut seen = std::collections::HashSet::new();
     let mut current = attempt;
@@ -76,7 +81,7 @@ async fn actorless(db: &mut PgConnection, task: Uuid, attempt: Uuid) -> sqlx::Re
 /// replacement is not what the retry released, and the B4 history skips it
 /// too (task 0890c907-cb15-4970-91bc-20261210e032).
 async fn run_start(db: &mut PgConnection, task: Uuid, attempt: Uuid) -> sqlx::Result<RunStart> {
-    let row: Option<(Option<Uuid>, bool, bool)> = sqlx::query_as(
+    let row: Option<(Option<Uuid>, bool, bool)> = sqlx::query_as(&format!(
         "WITH RECURSIVE lineage(attempt_id) AS (
            SELECT $2::uuid
            UNION
@@ -99,6 +104,19 @@ async fn run_start(db: &mut PgConnection, task: Uuid, attempt: Uuid) -> sqlx::Re
            ) OR EXISTS(
              SELECT 1 FROM profiled_stopped_dispositions s WHERE s.task_id=$1 AND s.attempt_id=pr.attempt_id
                AND (s.receipt->>'recorded_at_ms')::bigint < l.offer_expires_at_ms
+           ) OR EXISTS(
+             SELECT 1 FROM profiled_replacement_releases r
+             WHERE r.attempt_id=pr.attempt_id AND r.recorded_at_ms<l.offer_expires_at_ms
+               AND NOT EXISTS(SELECT 1 FROM profiled_result_heads h WHERE h.attempt_id=pr.attempt_id)
+           ) OR EXISTS(
+             SELECT 1 FROM checkpoint_continuation_requests c WHERE c.predecessor=pr.attempt_id
+           ) OR EXISTS(
+             SELECT 1 FROM attempt_handoffs f WHERE f.attempt_id=pr.attempt_id
+           ) OR EXISTS(
+             SELECT 1 FROM profiled_result_heads h JOIN profiled_auto_settlements s USING(attempt_id,report_id)
+             LEFT JOIN delivery_decisions d ON d.result_id=s.report_id AND d.task_id=$1
+             WHERE h.attempt_id=pr.attempt_id AND s.updated_at_ms<l.offer_expires_at_ms
+               AND {RECORDED_POLICY_RETRY_SQL}
            )), EXISTS(
              SELECT 1 FROM profiled_auto_settlements s
              WHERE s.attempt_id=pr.attempt_id AND s.disposition='rework_required'
@@ -109,7 +127,7 @@ async fn run_start(db: &mut PgConnection, task: Uuid, attempt: Uuid) -> sqlx::Re
            LEFT JOIN LATERAL (
              SELECT COALESCE((
                SELECT r.attempt_id FROM intelligence_decisions d JOIN execution_attempts r
-                 ON r.attempt_id=(d.decision#>>'{inputs,replacement,predecessor_attempt_id}')::uuid
+                 ON r.attempt_id=(d.decision#>>'{{inputs,replacement,predecessor_attempt_id}}')::uuid
                WHERE d.decision_id=l.decision_id AND r.task_id=a.task_id AND r.attempt_id<>a.attempt_id
              ),(
                SELECT p.attempt_id FROM execution_attempts p JOIN profiled_launches pl USING(attempt_id)
@@ -121,7 +139,7 @@ async fn run_start(db: &mut PgConnection, task: Uuid, attempt: Uuid) -> sqlx::Re
            WHERE a.task_id=$1 AND NOT EXISTS(
              SELECT 1 FROM hibernation_suspensions h WHERE h.handoff_attempt_id=a.attempt_id
            )",
-    )
+    ))
     .bind(task)
     .bind(attempt)
     .fetch_optional(db)

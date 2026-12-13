@@ -222,6 +222,131 @@ async fn work_return_retries_a_contended_settlement_for_the_same_result() {
 }
 
 #[tokio::test]
+async fn delivery_return_rechecks_hold_and_redispatch_after_expiry_selection() {
+    use aq_delivery::retained_publication::HOST_REFUSAL_HOLD;
+    use aq_playbook_domain::delivery_decisions::HOLD_EXPIRED;
+
+    let env = auto_env("not_required", axum::http::StatusCode::OK).await;
+    let pool = env.f.db.pool().await;
+    let report = env.report.report_id;
+    let task = env.f.selection.lineage.task_id;
+    sqlx::query(
+        "INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms)
+         VALUES($1,$2,'held',$3,$4)",
+    )
+    .bind(report)
+    .bind(task)
+    .bind(HOST_REFUSAL_HOLD)
+    .bind(NOW as i64)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(send_back(&env, "checks_failed").await, Settled::Stale);
+
+    sqlx::query("UPDATE delivery_decisions SET reason='not_mergeable' WHERE result_id=$1")
+        .bind(report)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(send_back(&env, HOLD_EXPIRED).await, Settled::Stale);
+
+    // The expiry sweep already selected the result when redispatch cleared its hold.
+    sqlx::query("DELETE FROM delivery_decisions WHERE result_id=$1")
+        .bind(report)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO retained_publication_redispatch_requests(operation_id,report_id,actor_id,request)
+         VALUES($1,$2,$3,'{}')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(report)
+    .bind(env.f.actor)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(send_back(&env, HOLD_EXPIRED).await, Settled::Stale);
+    assert!(env.holds_task().await);
+}
+
+#[tokio::test]
+async fn delivery_return_cannot_release_a_predecessor_with_an_exhausted_retry_budget() {
+    use aq_admission::transport::ProcessOutcome;
+    use aq_server::{
+        playbooks::{domain::delivery_decisions, host_adapters::ServerSettlement},
+        profiled_execution::replacement::{self, Assessment},
+    };
+
+    let env = Box::pin(owner_retry::held_retry_env(ProcessOutcome::Failed)).await;
+    let pool = env.f.db.pool().await;
+    let task = env.f.selection.lineage.task_id;
+    let attempt = env.report.binding.attempt_id;
+    super::replacement::seed_native_offer_clock(&pool, attempt).await;
+
+    let port = ServerSettlement(env.f.state.clone());
+    let input = json!({"reason":"checks_failed","update_from_main":false});
+    let work_return = || {
+        delivery_decisions::settle(
+            &port,
+            &pool,
+            || Ok(NOW as i64),
+            "work.return",
+            &input,
+            (task, env.report.report_id),
+        )
+    };
+    assert_eq!(work_return().await.unwrap().outcome, "returned");
+    let assess = || replacement::assess_task(&env.f.state, task, NOW + 1);
+    let previously_admitted = assess().await.unwrap();
+    let candidate = previously_admitted.replacement().unwrap();
+    assert!(candidate.needs_release);
+
+    let settings = aq_role_settings::settings(&pool).await.unwrap();
+    let mut defaults = settings.selection_defaults;
+    defaults.max_attempts = 1;
+    let edit = aq_role_settings::Writer::new(&pool, env.f.actor, NOW as i64)
+        .edit(settings.selection_defaults_revision, Uuid::new_v4());
+    aq_role_settings::save_selection_defaults(edit, &defaults)
+        .await
+        .unwrap();
+
+    let exhausted = "lineage_retry_budget_exhausted";
+    assert_eq!(work_return().await.unwrap().outcome, "returned");
+    assert_eq!(assess().await.unwrap(), Assessment::Blocked(exhausted));
+    assert!(
+        replacement::release(&env.f.state, task, candidate)
+            .await
+            .is_err()
+    );
+    assert!(env.holds_task().await);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM execution_attempts WHERE task_id=$1")
+            .bind(task)
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        1
+    );
+
+    let approval = aq_machine_control::holds::Override {
+        operation_id: Uuid::new_v4(),
+        attempt_id: attempt,
+        hold_code: exhausted.into(),
+        reason: "Owner authorized another attempt".into(),
+        actor: "owner@localhost".into(),
+        recorded_at_ms: NOW as i64 + 1,
+        spent_microunits: None,
+    };
+    let mut conn = pool.acquire().await.unwrap();
+    aq_machine_control::holds::record_override(&mut conn, task, &approval, (env.f.state.clock)())
+        .await
+        .unwrap();
+    drop(conn);
+    assert!(assess().await.unwrap().replacement().is_some());
+}
+
+#[tokio::test]
 async fn delivery_return_leaves_a_legacy_actorless_result_and_owner_draft_held() {
     use aq_delivery::result_guard::{ACTORLESS_LINEAGE, OWNER_DRAFT};
     use aq_playbook_domain::delivery_decisions::HOLD_EXPIRED;

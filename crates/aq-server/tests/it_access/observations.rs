@@ -1538,6 +1538,7 @@ mod accounting {
                     allow_enrolled_nodes: false,
                     secret_file: None,
                     delivery_mode: None,
+                    local_endpoint: false,
                 }],
                 accounting,
                 ..Default::default()

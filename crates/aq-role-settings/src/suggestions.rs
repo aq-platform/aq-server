@@ -68,6 +68,40 @@ pub fn read(path: Option<&Path>) -> Vec<Harness> {
         .collect()
 }
 
+/// Ollama suggestions are inventory facts, never host-tool cache presets.
+pub fn with_ollama(
+    mut harnesses: Vec<Harness>,
+    models: impl IntoIterator<Item = String>,
+) -> Vec<Harness> {
+    for harness in &mut harnesses {
+        harness.models.retain(|model| model.provider != "ollama");
+    }
+    let mut models: Vec<_> = models.into_iter().collect();
+    models.sort();
+    models.dedup();
+    if !models.is_empty() {
+        let index = harnesses
+            .iter()
+            .position(|h| h.harness == "opencode")
+            .unwrap_or_else(|| {
+                harnesses.push(Harness {
+                    harness: "opencode".into(),
+                    models: Vec::new(),
+                });
+                harnesses.len() - 1
+            });
+        harnesses[index]
+            .models
+            .extend(models.into_iter().map(|model| Model {
+                provider: "ollama".into(),
+                model,
+                source: Some("Node Ollama inventory".into()),
+                observed_at: None,
+            }));
+    }
+    harnesses
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -116,5 +150,53 @@ mod tests {
             std::fs::remove_file(&path).unwrap();
             assert!(read.is_empty(), "{name}");
         }
+    }
+}
+
+#[cfg(test)]
+mod ollama_tests {
+    use super::*;
+    #[test]
+    fn ollama_suggestions_replace_cached_models_with_node_inventory() {
+        let cached = vec![Harness {
+            harness: "opencode".into(),
+            models: vec![Model {
+                provider: "ollama".into(),
+                model: "gpt-static".into(),
+                source: None,
+                observed_at: None,
+            }],
+        }];
+        let result = with_ollama(
+            cached.clone(),
+            ["qwen3.8:27b-96k".into(), "qwen3.5:9b".into()],
+        );
+        assert_eq!(
+            result[0]
+                .models
+                .iter()
+                .map(|m| m.model.as_str())
+                .collect::<Vec<_>>(),
+            ["qwen3.5:9b", "qwen3.8:27b-96k"]
+        );
+        assert!(result[0].models.iter().all(|m| m.provider == "ollama"));
+        assert!(with_ollama(cached, [])[0].models.is_empty());
+    }
+    #[test]
+    fn work_view_names_the_node_and_unadvertised_route() {
+        let refusal = crate::refusals::OfferRefusal::NodeOpenCodeRouteUnavailable {
+            node_id: uuid::Uuid::from_u128(1),
+            provider: "ollama".into(),
+            model: "qwen3.5:9b".into(),
+        };
+        let shown = refusal.shown(1);
+        assert_eq!(shown["code"], "node_opencode_route_unavailable");
+        assert!(
+            shown["message"]
+                .as_str()
+                .unwrap()
+                .contains("node does not advertise OpenCode on ollama")
+        );
+        assert_eq!(shown["node_id"], uuid::Uuid::from_u128(1).to_string());
     }
 }

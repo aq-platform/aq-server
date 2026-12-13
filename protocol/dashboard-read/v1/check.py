@@ -251,3 +251,36 @@ for path, value in ((("activity",), "typing"),
     target[path[-1]] = value
     assert not jsonschema.Draft202012Validator(schema).is_valid(invalid), path
 print("supervisor activity fixture and 8 invalid cases checked")
+
+# Supervisor inbox: closed sender kinds, separate delivery and acknowledgment,
+# bounded inline bodies with an explicit truncation flag, no URLs.
+inbox = json.loads((root / "fixtures" / "supervisor-inbox.json").read_text())
+jsonschema.validate(inbox, schema)
+assert inbox["api_version"] == "supervisor-inbox-1"
+for item in inbox["items"]:
+    assert item["read"] == (item["acknowledgment"]["state"] == "read")
+    assert item["body_truncated"] == (item["body_next_offset"] is not None)
+    assert len(item["body"].encode()) <= 2048
+for path, value in ((("items", 0, "sender", "kind"), "robot"),
+                    (("items", 0, "delivery", "state"), "read"),
+                    (("items", 0, "acknowledgment", "state"), "delivered"),
+                    (("items", 0, "body_url"), "/api/x"),
+                    (("items", 0, "sender", "component"), "Not A Component"),
+                    (("items", 0, "body"), "x" * 2049),
+                    (("items",), [inbox["items"][0]] * 101)):
+    invalid = deepcopy(inbox)
+    target = invalid
+    for key in path[:-1]:
+        target = target[key]
+    target[path[-1]] = value
+    assert not jsonschema.Draft202012Validator(schema).is_valid(invalid), path
+body = json.loads((root / "fixtures" / "supervisor-inbox-body.json").read_text())
+jsonschema.validate(body, schema)
+truncated = next(i for i in inbox["items"] if i["body_truncated"])
+assert body["message_id"] == truncated["message_id"] and body["offset"] == truncated["body_next_offset"]
+assert body["offset"] + len(body["body"].encode()) == body["body_bytes"] and body["next_offset"] is None
+for field, value in (("next_offset", -1), ("url", "/api/x"), ("body", "x" * 16385)):
+    invalid = deepcopy(body)
+    invalid[field] = value
+    assert not jsonschema.Draft202012Validator(schema).is_valid(invalid), field
+print("supervisor inbox fixtures and 10 invalid cases checked")

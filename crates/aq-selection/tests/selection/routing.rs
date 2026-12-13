@@ -55,6 +55,18 @@ fn node_advertising_both_sandbox_harnesses_is_selected_for_either() {
             version: 1,
         }];
     }
+    for harness in &mut input.node.harnesses {
+        if let Some(h) = aq_harness_catalog::catalog().harness(&harness.harness) {
+            harness.cli_version = h.cli_version.clone();
+            harness.bundle = Some(harness_catalog::BundleInventory {
+                installed: true,
+                version: h.cli_version.clone(),
+                bundle_digest: Some(h.bundle.archive_sha256.clone()),
+                runnable_models: h.runnable_models(&h.cli_version),
+                unsupported_models: Some(h.unsupported_models(&h.cli_version)),
+            });
+        }
+    }
     for harness in ["codex", "claude"] {
         input.route = route(|r| {
             r.balancing = Some(BalancingPolicy {
