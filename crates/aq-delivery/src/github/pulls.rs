@@ -665,6 +665,17 @@ impl GitHubAdapter for GitHubApp {
         queue::dequeue(&s, repo, pr_number(pr)?).await
     }
 
+    async fn enqueue(
+        &self,
+        repo: &GitHubRepository,
+        pr: u64,
+        expected_head_sha: &str,
+    ) -> GitHubResult<bool> {
+        let head = commit_sha(expected_head_sha)?;
+        let s = Session::new(self, repo).await?;
+        s.enqueue(repo, pr_number(pr)?, head).await
+    }
+
     async fn branch_head(
         &self,
         repo: &GitHubRepository,
