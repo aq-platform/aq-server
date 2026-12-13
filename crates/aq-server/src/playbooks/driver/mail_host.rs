@@ -18,6 +18,25 @@ pub(super) struct MailHost {
     pub(super) lose_host_reply: Arc<Mutex<Option<String>>>,
 }
 impl DomainHost for MailHost {
+    #[cfg(feature = "scoped_playbooks")]
+    fn set_run_root(&mut self, root: &str) -> bool {
+        let context = self.handle.block_on(async {
+            let project = self.service.run_project(root).await?;
+            self.service.inspection_namespace(Some(project)).await
+        });
+        match context {
+            Ok(namespace) => {
+                self.service.execution_project = Some(namespace.project_id);
+                self.service.execution_workspace = Some(namespace.workspace_id);
+                true
+            }
+            Err(_) => {
+                self.service.execution_project = None;
+                self.service.execution_workspace = None;
+                false
+            }
+        }
+    }
     fn plugin_lookup_failed(
         &self,
         intent: &Intent,
