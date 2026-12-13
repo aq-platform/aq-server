@@ -87,19 +87,21 @@ pub(crate) struct Subject<'a> {
 
 /// What the locked read froze for the Git reads; compared again before the
 /// decision is recorded.
-#[derive(PartialEq, Eq)]
 struct Frozen {
     main: MainSync,
     project_revision: u64,
 }
 
 impl Frozen {
-    fn same_basis(&self, mut current: Self) -> bool {
-        // main_sync::record can refresh the time on the same retained head.
-        // Ignore only that observation time in this comparison, keeping the
-        // handle, scope, head and project revision pinned across Git and CI.
-        current.main.synced_at_ms = self.main.synced_at_ms;
-        *self == current
+    fn same_basis(&self, current: Self) -> bool {
+        let Self {
+            mut main,
+            project_revision,
+        } = current;
+        // main_sync::record can refresh the observation time on the same
+        // retained head. Keep every other receipt field pinned across Git and CI.
+        main.synced_at_ms = self.main.synced_at_ms;
+        self.project_revision == project_revision && self.main == main
     }
 
     fn git(&self) -> GitTarget {

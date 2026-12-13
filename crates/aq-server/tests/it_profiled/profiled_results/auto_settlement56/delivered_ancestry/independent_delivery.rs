@@ -261,6 +261,11 @@ async fn same_head_sync_refresh_during_independent_accept_settles_once() {
     let receipt = &accepted["receipt"];
     assert_eq!(c.forge.check_reads.load(Ordering::SeqCst), 1);
     assert_eq!(receipt["operation_id"], decision["operation_id"]);
+    assert_eq!(accepted["settlement"]["dispatch_count"], 1);
+    assert_eq!(
+        accepted["settlement"]["evidence"]["independent_delivery"],
+        decision["operation_id"]
+    );
     assert_eq!(receipt["provenance"]["published_head"], main.head);
     assert_eq!(
         receipt["provenance"]["main_retention_handle"],
@@ -276,10 +281,18 @@ async fn same_head_sync_refresh_during_independent_accept_settles_once() {
     assert!(recorded["settlement"]["graph_receipt"].is_object());
     assert!(!env.holds_task().await);
 
+    // A later observation of the same retained commit cannot reopen settlement.
+    let latest = MainSync {
+        synced_at_ms: refreshed.synced_at_ms + 1,
+        ..refreshed
+    };
+    main_sync::record(&c.pool, &latest, latest.synced_at_ms)
+        .await
+        .unwrap();
     let reads = c.held.git.operations();
     let (status, replayed) = c.call(Some(decision.clone())).await;
     assert_eq!(status, StatusCode::OK, "{replayed}");
-    assert_eq!(replayed["receipt"], *receipt);
+    assert_eq!(replayed, accepted);
     assert_eq!(c.held.git.operations(), reads);
     assert_eq!(c.forge.check_reads.load(Ordering::SeqCst), 1);
     assert_eq!(c.decisions().await, 1);
