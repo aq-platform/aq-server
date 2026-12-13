@@ -25,6 +25,8 @@ use uuid::Uuid;
 /// The commit the synthetic aq-git peer creates for every `candidate.create`.
 pub const HANDOFF_CANDIDATE: &str = "6666666666666666666666666666666666666666";
 pub const GIT_BUSY_AFTER_EXPORT: u8 = 19;
+/// Graph reports a complete context and an empty, ready blocker aggregate.
+pub const READY_WITHOUT_BLOCKERS: u8 = 20;
 pub struct Case {
     pub env: SelectionFixture,
     pub request: Poll,
@@ -245,12 +247,11 @@ async fn setup_with(
             } else if uri.path().ends_with(&format!("/nodes/{second_task}")) {
                 second
             } else if uri.path().ends_with(&format!("/nodes/{task}/readiness"))
-                && [14, 15, 16].contains(&mode)
+                && matches!(mode, 14 | 15 | READY_WITHOUT_BLOCKERS)
             {
-                // Modes 14 and 15 have 120 completed blockers, plus one open
-                // in mode 15. Mode 16 has an empty, ready aggregate.
+                // Mode 16 deliberately falls through to the invalid response.
                 let open: Vec<Uuid> = (mode == 15).then(|| open_blocker(task)).into_iter().collect();
-                let completed = if mode == 16 { 0 } else { 120 };
+                let completed = if mode == READY_WITHOUT_BLOCKERS { 0 } else { 120 };
                 json!({"ready":open.is_empty(),"total_blockers":completed + open.len(),"satisfied_blockers":completed,
                     "unsatisfied_blocker_ids":open,"unsatisfied_blockers_truncated":false})
             } else if uri.path().ends_with(&format!("/nodes/{task}/relationships"))

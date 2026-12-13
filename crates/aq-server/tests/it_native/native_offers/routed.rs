@@ -5,7 +5,9 @@
 //! again, and a class with no level document holds the task. The actual mounted poll,
 //! selection and publication run; the Graph peer and the routing switch are synthetic owner
 //! facts (no routing policy is compiled and no provider is called).
-use crate::common::native_offer::{Case, assembled, fail_and_release, poll, poll_offered, setup};
+use crate::common::native_offer::{
+    Case, READY_WITHOUT_BLOCKERS, assembled, fail_and_release, poll, poll_offered, setup,
+};
 use crate::common::roles;
 use aq_admission::control::{ControlReply, decode_reply};
 use aq_profiles::roles::Kind;
@@ -787,7 +789,7 @@ async fn provider_capacity_honors_a_current_owner_harness_route() {
     assert_eq!(reason["harnesses"], json!(["antigravity", "opencode"]));
     assert_eq!(read(&capacity).await["candidate_count"], 0);
     assert!(decisions().contains(&(Some(task), "route_all_excluded".into())));
-    c.mode.store(16, Ordering::SeqCst);
+    c.mode.store(READY_WITHOUT_BLOCKERS, Ordering::SeqCst);
     let inspection = read(&admission).await;
     let schema: Value = serde_json::from_str(include_str!(
         "../../../../../protocol/human-graph/v1/schema.json"
