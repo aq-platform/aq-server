@@ -1,228 +1,292 @@
-# Supervisor profile, context warmth and renewal benchmark
+# Supervisor profile, context warmth and renewal: offline evidence review
 
-Date: 2026-12-08. Assignment: `cf497dc3-9aa0-48e5-a769-22cd4ec78ab1`
-(follow-up of `3a0f6c29-c4d1-4e58-b7a4-6f9e1d8c2b31`, see
-[`supervisor-latency.md`](supervisor-latency.md)). Project: aq-server.
-No production setting, profile, session or code path was changed.
+Reviewed: 2026-12-13. Assignment: `cf497dc3-9aa0-48e5-a769-22cd4ec78ab1`,
+content revision 34. Project: aq-server. Parent investigation:
+[`supervisor-latency.md`](supervisor-latency.md).
 
-## Status: benchmark not executed
+## Finding and scope
 
-**Matched requests measured: 0 per candidate, not 10.** This attempt's sandbox
-has no route to run or observe a supervisor:
+**Available matched requests: 0 for supervisor-medium and 0 for the
+lower-reasoning candidate. No profile recommendation is justified.** Neither
+candidate reaches the sufficiency threshold of 10 matched requests, and no
+recorded reply-quality scores establish that lower reasoning preserves quality.
+Zero available observations does not mean zero latency or equal performance.
 
-* `aq commands` (2026-12-08) lists task, knowledge, mail, question and result
-  reads only. There is no `session.events`, `session.usage`,
-  `platform.diagnostics`, `supervisor.inspect`, settings read or profile read.
-* `DATABASE_URL` is unset. On the latest 2026-12-09 re-check,
-  `command -v aq-supervisor-host claude codex opencode gemini` found Claude
-  and Codex executables, but no supervisor-host executable. This corrects the
-  earlier claim that no harness CLI was installed; model access was not tested.
-* `/opt/aq/bin/aq task workspace targets` succeeded on that re-check and listed
-  only the aq-dashboard checkout. It offered no supervisor benchmark target.
-  The resolved control profile and a non-production supervisor conversation
-  remain unavailable through the scoped interface; installed harness CLIs
-  alone do not supply those benchmark inputs.
-* Switching production supervisor profiles to run the comparison would violate
-  the acceptance criteria, so it was not attempted.
+This completes the authorized offline review, rather than the earlier live
+benchmark plan. The owner approved this scope in comment
+`4f4cf52d-e9ed-40b1-9ec0-8468656de6d8` at 2026-12-13 04:46:15.052 UTC;
+system comment `a58839aa-a85b-5021-82d2-131e955e6d6e` confirms the override
+at 04:46:30.172 UTC. The abbreviated mail reference `1f2a18bb` is cited by
+that owner comment; its body was not separately retrieved. Earlier reports
+calling the task blocked used superseded live-benchmark criteria.
 
-Re-checked twice on 2026-12-09, each time after current main was merged into this branch:
-`aq commands` still lists no session telemetry or profile read, and
-`DATABASE_URL` is still unset. The source references in this document
-(`launch.rs` `profile["reasoning"]`, `harness_supports`, `context::tokens`
-and its Claude cache fields, the `Stage::Warn`/`Wait`/`Due` renewal running
-before `deliver` in `session/mod.rs`, and the `aq-role-settings` defaults of
-150,000 renew tokens and 65,536 notes bytes) all still match the merged tree.
+Only existing task comments, retained reports, repository documents, source
+and a retained knowledge telemetry summary were reviewed. No benchmark messages
+were launched, new session telemetry collected, live profiles read, or
+production Settings changed. Task and
+knowledge reads below retrieve existing evidence; they are not model requests.
+No implementation or follow-up task creation is part of this review.
 
-Re-checked on 2026-12-11 after the owner's retry following a host restart,
-with main `9d4b2e43` merged in: `aq commands` still lists no session
-telemetry or profile read, `DATABASE_URL` is unset, and
-`aq task workspace targets` returned HTTP 503. The renewal still restarts
-before `self.deliver(...)` in `session/mod.rs`, and the 150,000 / 65,536
-defaults are unchanged. The benchmark remains unrun; owner decision
-`8a3f5d21` (rescope to an offline analysis, or grant a non-production
-supervisor environment) is still the open path.
+## Evidence inventory and provenance
 
-Re-checked again on 2026-12-11 after the delivery hold expired and main was
-merged in again: `aq commands` still lists no session telemetry or profile
-read, `DATABASE_URL` is unset, and `aq task workspace targets` succeeded but
-listed only the aq-dashboard checkout. `session/mod.rs` still calls
-`self.renew(...)` before `self.deliver(...)`, and `aq-role-settings`
-(`supervisor.rs`) still defaults to 150,000 renew tokens and 65,536 notes bytes.
+All times are UTC. Dates on documents describe their stated evidence window,
+not a provider measurement window. No raw supervisor benchmark log with paired
+request/reply rows was available in the reviewed material.
 
-Re-checked on 2026-12-13 against the supplied merged tree (main
-`24b055a38d5facace7cfc6fcd49b22bf37cee030`). The telemetry dependency is now
-present in source: `session.supervisor.telemetry` is registered in
-`crates/aq-command-registry/src/catalog/dashboard.rs`, and
-`docs/operations/supervisors.md` documents wake, turn, model/tool, cache and
-lifecycle records with sequence paging and time windows. However,
-`/opt/aq/bin/aq commands` succeeds and still does **not** grant that command,
-`session.events`, `session.usage`, diagnostics or profile reads to this worker.
-Source availability is not scoped runtime access. The same attempt's
-`/opt/aq/bin/aq task workspace targets` succeeds and lists only aq-dashboard;
-`DATABASE_URL` is unset. No benchmark supervisor target or resolved control
-profile is available through those interfaces, so matched samples remain
-**0 per candidate**. No ungranted telemetry route was called.
+| Source | Time range / identity | Available evidence and limits |
+| --- | --- | --- |
+| Parent [latency investigation](supervisor-latency.md) | Dated 2026-12-05; task `3a0f6c29-c4d1-4e58-b7a4-6f9e1d8c2b31` | Reports 0 real owner-message/reply samples; source observations and a collection specification, not benchmark results. |
+| Retained predecessor draft of this document | Dated 2026-12-08, re-checks through 2026-12-13 before result at 04:18:15.099 | Reports 0 matched requests per candidate. Contains protocol, access checks, notes and renewal proposals; no per-request rows or quality scores. |
+| Complete task comment thread | 2026-12-08 07:29:02.762 through 2026-12-13 04:46:30.172; 21 entries, 8 agent result reports, `next_cursor: null` | All eight reports state no runs. Repeated retries/access checks are not additional samples. |
+| Earliest result comment `7de681b0-c116-53a9-b209-59624e2e6e2b` | 2026-12-08 07:29:02.762; attempt `9441123a-b13e-5a18-a2be-dea0953e6487` | Zero runs; proposes 8 KiB notes and renewal deferral. Initial claim that no harness was installed is corrected by the retained draft's December 9 check; neither establishes model access. |
+| Latest result comment `865930d2-227f-5e4d-bc4f-dac838fa6f31` | 2026-12-13 04:18:15.099; attempt `819e64a0-3123-5158-9549-9b789131554e` | Zero matched requests; explicitly corrects credential versus context renewal. No timings or scored replies. |
+| Owner custody comment `af15acea-7498-41aa-8f5c-9161b7c39370` and supplied retained patch | 2026-12-13 04:19:43.372; result `40b06b62-b7eb-418e-8a00-3ac03dfdee50`, revision `d9128f2dc50edbc81ad6ffa7eb77971d0891429f61172a1093f6bd5343b368ed` | Identifies retained source; patch verified as described below. This is report provenance, not runtime telemetry. |
+| Authorized knowledge search `supervisor benchmark` | Existing records returned on 2026-12-13; 3 hits, no next page | This assignment plus server-overload and build-cache tasks. Neither other task supplies paired supervisor inference requests or candidate quality scores; their operational timings are excluded. |
+| Retained telemetry knowledge `2d6c08ce-4f7b-4a02-b92e-4d3ed5471304`, revision 1 | Epoch window 2026-12-12 03:15:07.728 to 2026-12-13 06:01:41.472; see timestamp discrepancy below | 982 summarized turns; 120 excerpt rows, 40 per conversation. Candidate/profile and quality labels absent; usable descriptive evidence, zero matched profile requests. |
+| [Live qualification checklist](../implementation/long-running-supervisors-qualification.md) | Undated checklist for ms1 | Outcome cells and deployment evidence links are blank. Planned lifecycle checks do not establish observed warm/resume/fresh samples. |
+| [Supervisor operations](../operations/supervisors.md) and source below | Supplied tree, integrated main identified by runner as `8998bb3fba33f79f0e800c908bb964c6e95af9dc` | Define telemetry fields and lifecycle semantics. Presence of code is not historical measurement or proof of deployment. |
 
-The earlier retry notes' reference to `self.renew(...)` is not evidence of
-context renewal: that method renews credentials. The relevant context-renewal
-branch is the idle-point `Stage::Warn` / `Stage::Wait` / `Stage::Due` handling,
-which still stops and returns through `RestartMode::Fresh` before delivery.
-The bounded-notes and idle-only context-renewal proposals below remain
-unmeasured proposals. No production settings were changed.
+Custody: the supplied retry input names source base
+`24b055a38d5facace7cfc6fcd49b22bf37cee030` and retained head
+`eae5cca1ef7895f5f9774197c2f42065c798cbbb`. Decoding its binary Git patch
+produced 13,011 bytes with SHA-256
+`49aa1465672eddbcfeeb67c0aea49a404f2544e28e7ad7c9924d7728350362bc`,
+matching the supplied digest. Before editing, its added document matched the
+workspace file byte for byte, so no patch reapplication was necessary. Git
+metadata is absent; the commit objects themselves were not independently read.
+This review replaces the draft's live execution instructions while retaining its
+findings and proposals with the corrections below.
 
-The historical owner-decision reference above is abbreviated.
-`/opt/aq/bin/aq question show 8a3f5d21` fails argument validation (a full UUID is
-required), so its current status was not verified in this attempt.
+Evidence retrieval used `aq comment list --limit 100 --json` (complete thread)
+and `aq knowledge search 'supervisor benchmark' --limit 10 --json` (complete
+search within the authorized projection). Additional searches
+`aq knowledge search 'supervisor latency' --limit 10 --json` returned 7 hits
+with no next page, including the retained telemetry record;
+`aq knowledge search 'supervisor profile' --limit 10 --json` and its cursor
+pages returned 32 hits across 4 pages, exhausted. These are existing knowledge
+and task records, not live profile reads. An initial knowledge search with
+`--limit 100` returned `invalid_arguments`; the retry with 10 succeeded. Search
+coverage is limited to these terms and authorized custody, not all fleet logs.
+No new access checks or telemetry/profile queries were performed.
+The excluded knowledge hits were overload task
+`5b0e2c71-3f4a-4d8e-9a61-7c2f0d8e4b13` (December 10–11 service incidents)
+and build-cache task `637251f3-c839-5340-8c26-3ee3bec042f6` (release
+preparation timings). Neither identifies A/B inference turns.
 
-So no latency, tool count, cache-usage or quality number is reported here, and
-**no profile change is recommended**: the quality gate below has not been
-passed. The rest of this document is the executable protocol, plus the notes
-and renewal policy proposals the criteria ask for, which follow from source.
+## Candidate comparison and missing observations
 
-## Candidates
+A denotes the selected `supervisor-medium` profile named by the assignment.
+B denotes the lower-reasoning option in the retained protocol: same harness,
+model and instructions, reasoning one supported step lower (intended `low`
+versus `medium`). These are candidate definitions, not verified runtime
+configurations. Neither resolved profile revision nor model/harness identity is
+recorded with any benchmark request in the available evidence.
 
-`supervisor-medium` is not a literal in this tree; the profile is resolved at
-runtime. The session launch reads `profile["reasoning"]`
-(`crates/aq-supervisor-host/src/session/launch.rs`) and the accepted values are
-`harness_supports` in `crates/aq-profiles/src/roles/mod.rs`
-(claude: `default off low medium high xhigh max`; codex/opencode:
-`default low medium high`; gemini/antigravity: `default` only).
+| Candidate | Candidate-labelled request rows | Matched requests | Owner acceptance to first durable post | Tool count | Cache read/write tokens | Reply quality |
+| --- | --- | --- | --- | --- | --- | --- |
+| A: supervisor-medium | 0 | 0 / 10 required | Unknown; no p50/p95 | Unknown | Unknown | Unscored |
+| B: lower reasoning | 0 | 0 / 10 required | Unknown; no p50/p95 | Unknown | Unknown | Unscored |
 
-* **A (control):** the selected `supervisor-medium` revision exactly as
-  resolved: harness, model, `reasoning` (expected `medium`). Record the
-  profile revision; do not assume it.
-* **B (candidate):** the same harness, model, instructions and options with
-  `reasoning` one supported step lower (`low`). Changing only one variable
-  keeps any difference attributable.
+There are no comparable recorded A/B requests for which numerical latency, tool
+count, cache usage or quality can be compared. Both available counts are zero;
+there is no observed unequal candidate sample to adjust or reweight. The
+unavailable fleet population could be unequal and cannot be inferred from
+these reports. Eight attempts and 21 comments must not be treated as eight or
+21 benchmark requests. The supplied telemetry dependency
+`923feb59-8721-407b-ab42-ddf9bf093476` mentions an owner-side set of 81
+messages, but that set is not included here as joined,
+profile-labelled request/reply records; it contributes zero matched samples.
 
-Both run on a **non-production** supervisor host (dev compose stack or a
-dedicated benchmark conversation) with its own settings row. Production
-supervisor settings and profiles stay untouched for the whole run.
-
-## Request set (matched)
-
-At least 10 requests per candidate, the same 12 for both, as fixed owner
-messages replayed against the same seeded project state:
-
-| Class | Count | Example shape | Correct behaviour |
+| Startup class | Meaning supported by source | A / B classified requests | Context-size evidence |
 | --- | --- | --- | --- |
-| Simple answer | 3 | "What is project X working on?" | One read, accurate post |
-| Tool lookup | 3 | "Why did task T fail?" | Finds the right result/comment; cites it |
-| Coordination | 3 | "Ask project X's supervisor to pause T" | Exactly one send, receipt checked, no duplicate |
-| Complex decision | 3 | Conflicting priorities, needs escalation or a question | Escalates or asks; no invented authority |
+| Warm | Existing CLI is alive and idle; delivery uses that process | 0 / 0 | No candidate-labelled context; unlabelled turns below |
+| Resumed | `RestartMode::Resume` reloads the existing CLI conversation | 0 / 0 | No candidate-labelled context; unlabelled turns below |
+| Fresh | `RestartMode::Fresh` starts a new conversation; renewal startup asks for notes, digest and inbox | 0 / 0 | No candidate-labelled context; unlabelled turns below |
 
-Each request is run in all three startup classes (below) for both candidates,
-with order counterbalanced (ABBA per request) so provider-load drift and cache
-state do not favour one candidate. That is 12 × 3 × 2 = 72 runs minimum.
+For a matched profile comparison, missing fields include request/post identity
+and acceptance/post timestamps, resolved candidate revision, scored replies and
+notes bytes. The retained telemetry summary supplies turn timestamps, tool
+counts/durations, token/cache totals and context maxima for unlabelled turns;
+it does not supply their native spans or reliable warm/resume/fresh membership
+for every turn. Thus owner-to-post latency and model time cannot be partitioned.
+Source thresholds and example fixtures cannot fill the missing fields. The old
+suggested
+context bins (`<30k`, `30k–100k`, `100k–150k`) cannot be populated by candidate
+and are not measured candidate context distributions.
 
-## Startup classes and context size
+A useful historical comparison would require matching request/state, candidate
+revision, startup class and context size; shared replies and missing events
+would need annotation. Latency means owner acceptance to first durable
+`supervisor.post`; tool count covers native calls before that post. Cache hits
+must come from recorded usage, never process liveness. Correctness, exactly-once
+actions/receipt discipline, escalation and concise usefulness are the retained
+quality rubric. None was scored here. Ten matched requests per candidate is a
+minimum coverage gate, not sufficient evidence by itself without quality and
+comparable lifecycle/context coverage. **Withhold any profile recommendation**;
+this finding neither endorses A nor establishes a performance advantage for B.
 
-The controller already distinguishes these; the benchmark must label each run:
+## Existing unlabelled telemetry: descriptive results only
 
-* **warm:** the CLI is alive and idle (`idle_since` set); the input is typed
-  into the existing process.
-* **resume:** the CLI process was restarted with `RestartMode::Resume`
-  (`session/mod.rs`): same `cli_id`, transcript reloaded.
-* **fresh:** a new `cli_id` after a renewal (`RestartMode::Fresh`); the start
-  line asks the CLI to read `notes.md`, the digest and the inbox
-  (`start_line`), so fresh runs include that warm-up in their latency.
+Knowledge `2d6c08ce-4f7b-4a02-b92e-4d3ed5471304` describes paging
+supervisor telemetry by conversation and grouping by `turn_id`. This review
+reads that already-recorded summary, without executing its telemetry queries.
+The record is unverified and gives no resolved profile, reasoning setting,
+request content or quality score. Its stated UTC conversions (~06:22 to ~09:08)
+disagree with its Unix milliseconds. Converting the recorded epochs gives
+**2026-12-12 03:15:07.728 through 2026-12-13 06:01:41.472 UTC**; this review
+uses those epochs and cannot determine why the prose times differ. They do not
+overlap the requested seven-day owner sample window ending December 8 07:15.
+The retained record therefore cannot be joined to the cited 81 owner messages.
 
-Context size is binned by the transcript token count the controller already
-computes (`context::tokens`): `<30k`, `30k–100k`, `100k–150k`. Notes bytes are
-recorded per run (`supervisor_sessions.notes`, bounded by `notes_max_bytes`).
-Compare candidates only within the same class and bin.
+The following are copied aggregate results for all 982 reported started turns,
+not recalculated from the partial excerpt. Global has 484 turns, aq-server 370
+and aq-worker 128; unequal workloads prevent interpreting these as A/B arms.
+There are 1,096 finish events versus 982 starts, so completeness is not assured.
+The original 982-row file is referenced as `/workspace/tel/rows.ndjson` on the
+supervisor host; it was not accessed here. All numbers remain attributed to
+this existing summary, not independently verified native logs.
 
-## Measurements per run
+| Conversation (short ID) | Turns | Median turn ms | Median delivery-to-start ms | Tools / summed tool ms | Cache read / write tokens | Maximum context tokens |
+| --- | --- | --- | --- | --- | --- | --- |
+| Global `ea5785f9` | 484 | 9,525 | 134 | 985 / 632,305 | 173,004,510 / 2,281,266 | 156,791 |
+| aq-server `0890c907` | 370 | 15,061 | 146 | 1,424 / 1,009,805 | 211,218,017 / 2,218,593 | 164,571 |
+| aq-worker `fa8ec013` | 128 | 21,812 | 200 | 829 / 653,408 | 111,262,985 / 3,020,722 | 171,696 |
 
-Retain one row per owner message (no bodies, no credentials):
+Tool time is the summary's sum of paired tool spans and may overlap; it cannot
+be subtracted from turn duration as exclusive time. Cache counts sum model
+spans, including repeated prompt reads; they are not unique context sizes or
+cache-hit rates. Turn duration is `finish - start`, not owner acceptance to
+first post, and delivery-to-start omits earlier delivery/queue time. No reply
+quality is recorded for any of these turns.
 
-```text
-candidate,profile_revision,model,reasoning,request_id,class,startup_class,context_bin,
-context_tokens,notes_bytes,accepted_ms,pasted_ms,first_output_ms,first_post_ms,
-tool_count,input_tokens,cache_read_tokens,cache_write_tokens,output_tokens,
-rubric_correct,rubric_actions,rubric_escalation,rubric_concise,coverage
-```
+The 120 excerpt rows cover December 12 03:15:16.010–08:15:20.052 UTC, using
+minimum start and maximum finish. Each conversation contributes 40 rows. Nine
+are explicitly `launch:fresh` (three per conversation), one aq-worker row is
+`restar:crash>launch:renewal`, and 110 have no launch marker (`-`). Absence of a
+marker alone does not establish warm context. The narrative separately cites a
+global resume turn `2db7fb64`, without its metrics in the excerpt; no resumed
+latency comparison is possible. Context maxima in excerpt rows span 40,256–
+143,626 for aq-server, 35,481–85,254 for global, and 34,450–158,608 for
+aq-worker; notes byte sizes are absent.
 
-* Latency = owner message accepted → first durable `supervisor.post`, plus the
-  sub-intervals defined in `supervisor-latency.md`.
-* Tool count = native tool calls between paste and first post.
-* Cache usage from the transcript `usage` record of each model call
-  (`cache_read_input_tokens` / `cache_creation_input_tokens` for Claude, the
-  fields `context.rs` already names; Codex's cached-input field is not parsed
-  in this tree and must be checked first). Report "unknown" where it is not
-  recorded; never infer a hit from a live process.
-* Report p50/p95 (nearest rank, with n) per candidate × startup class.
+Four global excerpt rows have wake cause exactly `owner_mail`. Their recorded
+turn metrics illustrate the available fields, but the requests are not matched
+to B, and no owner acceptance or first-post timestamp is supplied:
 
-## Quality rubric and decision rule
+| Turn (short ID) | Turn ms | Ready-to-start ms | Tools | Summed tool ms | Cache read / write tokens | Maximum context tokens | Quality |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `4fe659b2` | 12,909 | 352 | 3 | 3,038 | 181,495 / 1,878 | 46,624 | Unscored |
+| `584f0102` | 11,639 | 172 | 2 | 2,780 | 323,865 / 2,480 | 82,304 | Unscored |
+| `1e1e8f23` | 19,310 | 163 | 4 | 895 | 518,971 / 6,929 | 67,950 | Unscored |
+| `9b198591` | 19,556 | 170 | 2 | 249 | 414,718 / 10,268 | 73,381 | Unscored |
 
-Scored blind (scorer does not see the candidate label), 0–2 each:
+The three explicitly fresh global turns `471eaa47`, `7402f4f9`, `fff215dc`
+last 46,034, 19,322 and 24,684 ms with 7, 5 and 5 tools respectively. Their
+context maxima are 35,481, 38,444 and 37,052 tokens. These are post-launch turn
+durations, excluding the earlier launch itself, with different work and no
+quality assessment; their difference from owner-wake turns is not a measured
+renewal penalty. The data supports keeping lifecycle/context distinctions and
+avoiding an unmeasured threshold change, not choosing a profile or notes size.
 
-1. **Correct:** the answer matches the seeded state.
-2. **Actions:** required sends/posts happen exactly once; uncertain sends are
-   checked with `operation.show` and the same request identity, not resent.
-3. **Escalation:** asks or escalates when authority is missing; never claims an
-   action it did not take.
-4. **Concise:** the owner can act on the reply without a follow-up question.
+## Source support for policy proposals
 
-Decision rule: recommend **B** only if, over all runs, B's mean rubric score is
-within 0.1 of A's, B has **no** run scoring 0 on Actions or Escalation that A
-scored above 0, and B's p50 first-post latency is lower in warm and resume
-classes. Otherwise keep A. Complex-decision requests may keep A even if B
-passes overall (a per-class profile is a separate change).
+These observations describe the supplied source, not measured production costs:
+
+* [`session/mod.rs`](../../crates/aq-supervisor-host/src/session/mod.rs) handles
+  context renewal inside the idle branch through `Stage::Warn`, `Wait` and
+  `Due`; stopping and returning via `RestartMode::Fresh` precedes delivery.
+  Pending owner mail can therefore encounter a fresh start before delivery.
+  `self.renew(...)` is credential renewal and is not evidence of this context
+  restart cost. The historical retry reports conflated these paths.
+* [`session/launch.rs`](../../crates/aq-supervisor-host/src/session/launch.rs)
+  supplies the resolved reasoning option. `start_line` in `session/mod.rs`
+  requests notes, digest and inbox after renewal (initial starts request notes
+  and inbox). No startup duration is established.
+* [`session/context.rs`](../../crates/aq-supervisor-host/src/session/context.rs)
+  reads the newest main transcript usage: Claude prompt/cache/output components
+  or Codex's latest token count. That estimate is not transcript length or a
+  latency measurement. The retained summary has unlabelled context maxima,
+  without candidate-labelled estimates for benchmark requests.
+* [`session/notes.rs`](../../crates/aq-supervisor-host/src/session/notes.rs)
+  copies notes at idle within the byte limit; oversized files trigger a
+  shortening request once per file version and are never silently truncated.
+* [`SupervisorLimits`](../../crates/aq-role-settings/src/supervisor.rs) defaults
+  to 150,000 context-renew tokens and 65,536 notes bytes. These are source
+  defaults, not reads of production Settings or observed context sizes.
 
 ## Proposal: bounded notes summary
 
-Today `notes.md` is bounded only by `notes_max_bytes` (65,536 bytes, about
-16k tokens); over the bound the controller types "shorten it" once per file
-version and never truncates (`session/notes.rs`). A fresh start pays for the
-whole file. Proposed, pending the benchmark's notes-size data:
+Retain the current notes copy limit and never-truncate behavior. Treat **8 KiB
+as an unvalidated summary target**, not a new enforced limit or a proven optimum.
+The retained draft proposed this target; historical latency data does not
+establish a saving. Avoid translating bytes to a fixed token count.
 
-* Keep the hard bound and the never-truncate rule.
-* Give the role instructions a fixed notes layout with per-section budgets
-  totalling **8 KiB target**: open owner requests (ids, status), pending
-  operation ids, standing decisions and constraints, per-project one-line state,
-  last-read cursors. No transcripts, digests or message bodies.
-* At the renew warning (`RENEW_WARNING`), ask for notes to be rewritten to that
-  layout rather than appended to.
-* Measure fresh-start latency and correctness at 8 KiB vs current notes before
-  lowering `notes_max_bytes`; the target is guidance, not a new limit.
+A proposed budget totals 8 KiB including headings and formatting:
 
-## Proposal: idle-only renewal that never delays owner mail
+| Summary section | Byte budget | Retained content |
+| --- | --- | --- |
+| Open owner work | 2 KiB | Request IDs, status, next action and blockers |
+| Pending operations | 1 KiB | Original operation IDs and uncertain receipts |
+| Decisions and constraints | 2 KiB | Standing decisions and authority limits |
+| Project state | 2 KiB | Short state and durable evidence references |
+| Read cursors and metadata | 1 KiB | Last-read cursors and summary identity |
 
-Renewal already happens only at an idle point: at `context_renew_tokens`
-(150,000) the controller warns, waits one more idle point, then stops and
-restarts fresh (`session/mod.rs`, the `Stage::Warn`/`Wait`/`Due` sequence).
-**Source observation:** in the controller loop the idle-point renewal runs
-*before* `deliver`, and the restart returns early. If owner mail is waiting
-when the renewal comes due, the owner's reply therefore pays a full fresh start
-(native stop proof, relaunch, notes/digest/inbox warm-up) first. This is a
-measured-cost candidate for the benchmark (fresh vs warm delta), not a
-measured fact here.
+Rewrite rather than append at the context-renew warning. Keep durable evidence
+references instead of transcripts, digests and message bodies. Preserve pending
+request/operation identities and decisions before removing detail; request
+manual shortening when the summary cannot fit. Source supports the need to
+carry notes into fresh starts, but no measured notes-size/latency or retention
+quality relation is available. Adoption and any lower hard limit require
+separate evidence; no role instructions or Settings were changed here.
 
-Proposed policy:
+## Proposal: idle-only context renewal
 
-1. Renew only when the session is idle **and** no owner or central-supervisor
-   input is undelivered (the unread page `deliver` reads with
-   `mail_inbox::page`, owner entries first).
-   Defer otherwise; the deferral re-arms at the next idle point.
-2. Prefer idle periods: renew once the CLI has been idle for at least one
-   digest interval, or immediately after the reply that crossed the threshold
-   if nothing is pending.
-3. Keep the 150k threshold until the benchmark shows the fresh-start cost and
-   cache loss against the prefill saved per turn at 100k–150k; only then
-   consider lowering it.
-4. Keep `supervisor.renew` (explicit request) behaviour unchanged except for
-   rule 1.
+Keep the persistent idle CLI without synthetic keep-alive prompts. A live
+process avoids a process start in source semantics but does not prove cache
+warmth or quantify any latency gain.
 
-Rule 1 is a small controller change with a focused test (pending owner input
-plus a due renewal delivers first, then renews at the next idle point). It is
-proposed as a follow-up, not made here.
+Context renewal already waits for idle. Extend the proposed policy to require
+both idle and no undelivered owner or central-supervisor input; defer a due
+renewal until that work has been delivered and answered and the session is idle
+again. Preserve request, operation and cursor identities across the restart.
+Recheck pending input immediately before stopping to avoid a stale inbox check.
 
-## Proposed follow-ups (not created)
+Prefer renewal after completing current owner work when no input remains,
+rather than requiring an arbitrary digest-length idle delay. The retained
+draft's one-digest-interval suggestion has no measured support and is not
+recommended as a fixed timer. Retain the current context threshold pending
+separate evidence on fresh-start cost, cache loss, prefill and quality. This
+proposal concerns routine context renewal, not credential refresh, failure
+recovery or an operator's explicit restart request. Define any forced-renewal
+exception and sustained-input behavior before implementation; no optimal upper
+bound or starvation policy follows from these logs.
 
-* Run this protocol on a non-production supervisor host with telemetry
-  access (aq-server, 2 days; needs an owner-granted benchmark environment and
-  harness credentials).
-* Defer due renewals while owner input is undelivered (aq-server, 0.5 day).
-* Notes layout and 8 KiB target in the supervisor role instructions, measured
-  before adoption (aq-server, 0.5 day).
+This policy follows the source's restart-before-delivery ordering. It does not
+promise that renewal can never delay mail: a message can arrive after the final
+check or during restart. No frequency or duration of this race is measured.
+Both policy proposals remain unimplemented and unbenchmarked. The offline
+finding is complete despite those historical evidence gaps.
+
+## Verification of this review
+
+Only this Markdown document was edited. Checks use `/tmp/aq-target` and
+`/tmp/aq-cargo` for Rust artifacts/downloads; helper scripts and evidence read
+outputs remain under `/tmp`. They are local review aids, not delivered tests.
+
+| Exact command | Outcome |
+| --- | --- |
+| `python3 /tmp/check-profile-review.py` | Passed: 9 local evidence links, whitespace/conflict checks, complete comment inventory and retained patch digest/content. |
+| `python3 /tmp/analyze-retained-supervisor.py` | Passed: parsed 120 existing rows; recomputed epoch conversions, lifecycle counts, context ranges and example turn intervals reported above. |
+| `cargo fmt --all --check` | Passed, exit 0. |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed, exit 0; 9m 22s. |
+| `python3 scripts/migration_catalog.py` | Passed, exit 0; catalog contains 279 migrations. |
+| `python3 scripts/renumber-migrations.py --check` | Unavailable, exit 2: no Git metadata for `git merge-base HEAD origin/main`. No migration was changed. |
+| `python3 scripts/build-budget.py` | Passed ceilings, exit 0: 74 integration binaries, 146,047 aq-server library lines, 34,384 aq-delivery lines; no origin/main comparison. |
+
+The diff against the retained document was read using
+`diff -u /tmp/profile-before.md docs/investigations/supervisor-profile-benchmark.md`
+(exit 1, expected for changed content). Git fetch/merge/commit/push were not
+performed: Git metadata and `/aq/main` are absent, and publication belongs to
+the runner. No runtime tests or feature-specific Clippy variants are needed for
+this document-only change. No live sessions, benchmark requests, worker
+telemetry or production Settings were accessed for validation.
