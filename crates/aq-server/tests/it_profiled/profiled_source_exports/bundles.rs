@@ -3,17 +3,20 @@ use aq_delivery::source_transport::files::Installation;
 use serde_json::{Value, json};
 use std::{fs, path::PathBuf};
 
-const BUNDLE: &[u8] = b"synthetic component bundle";
+pub(super) const BUNDLE: &[u8] = b"synthetic component bundle";
 
-fn bundle(f: &common::profiled::Fixture, operation: Uuid) -> PathBuf {
+pub(super) fn bundle(f: &common::profiled::Fixture, operation: Uuid) -> PathBuf {
     let root = &f.state.source_retention.as_ref().unwrap().config.git_root;
     let artifact = root.join("artifacts").join(operation.to_string());
     fs::create_dir_all(&artifact).unwrap();
-    fs::write(
-        root.join("format.json"),
-        json!({"format_version":1,"installation_id":Uuid::new_v4()}).to_string(),
-    )
-    .unwrap();
+    let format = root.join("format.json");
+    if !format.exists() {
+        fs::write(
+            format,
+            json!({"format_version":1,"installation_id":Uuid::new_v4()}).to_string(),
+        )
+        .unwrap();
+    }
     let operations = root.join("operations");
     fs::create_dir_all(&operations).unwrap();
     fs::write(operations.join(format!("{operation}.json")), json!({
@@ -167,17 +170,25 @@ async fn linked_bundle_waits_for_terminal_custody_after_claim_release() {
 }
 
 #[tokio::test]
-async fn released_backlog_surfaces_failures_and_retries_after_the_file_is_fixed() {
-    let (f, request, _dir) = setup().await;
+async fn migrated_release_backlog_surfaces_failures_and_retries() {
+    let (mut f, request, _dir) = aq_server::test_support::with_store_profile(279, setup()).await;
     let operation = request.operation_id;
     source_exports::reserve(&f.state, request).await.unwrap();
     let path = bundle(&f, operation);
     fs::write(&path, BUNDLE).unwrap();
     let now = (NOW + 3_600_000) as i64;
     f.time.store(now, Ordering::SeqCst);
-    let mut without_git = f.state.clone();
-    without_git.source_retention = None;
-    source_exports::orphans::reconcile(&without_git, false, "reaper")
+    let pool = f.db.pool().await;
+    sqlx::query(
+        "UPDATE profiled_source_exports SET state='released',charged_bytes=0,
+         released_at_ms=$2,release_actor='before_upgrade' WHERE operation_id=$1",
+    )
+    .bind(operation)
+    .bind(now)
+    .execute(&pool)
+    .await
+    .unwrap();
+    f.state.store = aq_server::store::Store::connect_with(f.db.options())
         .await
         .unwrap();
     assert_eq!(diagnostics(&f).await["pending_deletions"], 1);
@@ -200,7 +211,6 @@ async fn released_backlog_surfaces_failures_and_retries_after_the_file_is_fixed(
     assert_eq!(health["pending_deletions"], 1);
     assert_eq!(health["failed_deletions"], 1);
     assert_eq!(health["unreadable_entries"], 1);
-    let pool = f.db.pool().await;
     let (error, next): (String, i64) = sqlx::query_as(
         "SELECT last_error,retry_at_ms FROM profiled_source_bundle_deletions WHERE operation_id=$1",
     )
@@ -230,22 +240,88 @@ async fn released_backlog_surfaces_failures_and_retries_after_the_file_is_fixed(
     assert_eq!(health["bundle_count"], 0);
 }
 
+#[tokio::test]
+async fn owner_reconciliation_previews_and_requeues_a_late_bundle() {
+    let (f, request, _dir) = setup().await;
+    let operation = request.operation_id;
+    source_exports::reserve(&f.state, request).await.unwrap();
+    let path = bundle(&f, operation);
+    f.time.store((NOW + 3_600_000) as i64, Ordering::SeqCst);
+    assert_eq!(
+        reconcile_as_owner(&f, json!({"dry_run": false})).await["bundle_deletions"]["already_absent"],
+        1
+    );
+
+    // aq-git finished after the server released the reservation and saw
+    // that no bundle was present yet.
+    fs::write(&path, BUNDLE).unwrap();
+    let unrelated = bundle(&f, Uuid::new_v4());
+    fs::write(&unrelated, BUNDLE).unwrap();
+    let preview = reconcile_as_owner(&f, json!({})).await;
+    assert_eq!(preview["dry_run"], true);
+    assert_eq!(preview["bundle_deletions"]["bundles"], 1);
+    assert_eq!(preview["bundle_deletions"]["bytes"], BUNDLE.len());
+    assert!(path.is_file());
+    assert_eq!(diagnostics(&f).await["pending_deletions"], 0);
+
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    let applied = reconcile_as_owner(&f, json!({"dry_run": false})).await;
+    assert_eq!(applied["bundle_deletions"]["failed"], 1);
+    assert_eq!(diagnostics(&f).await["pending_deletions"], 1);
+    let retry: i64 = sqlx::query_scalar(
+        "SELECT retry_at_ms FROM profiled_source_bundle_deletions WHERE operation_id=$1",
+    )
+    .bind(operation)
+    .fetch_one(&f.db.pool().await)
+    .await
+    .unwrap();
+    fs::remove_dir(&path).unwrap();
+    fs::write(&path, BUNDLE).unwrap();
+    f.time.store(retry, Ordering::SeqCst);
+    let retried = reconcile_as_owner(&f, json!({"dry_run": false})).await;
+    assert_eq!(retried["bundle_deletions"]["bundles"], 1);
+    assert_eq!(retried["bundle_deletions"]["bytes"], BUNDLE.len());
+    assert!(!path.exists());
+    assert!(unrelated.is_file());
+}
+
 async fn diagnostics(f: &common::profiled::Fixture) -> Value {
-    use axum::{
-        body::{Body, to_bytes},
-        http::{Request, StatusCode},
-    };
+    platform_request(
+        f,
+        axum::http::Request::get("/api/platform/diagnostics")
+            .body(axum::body::Body::empty())
+            .unwrap(),
+    )
+    .await["aq_git_bundles"]
+        .clone()
+}
+
+async fn reconcile_as_owner(f: &common::profiled::Fixture, body: Value) -> Value {
+    use axum::{body::Body, http::Request};
+    platform_request(
+        f,
+        Request::post("/api/source-exports/orphans")
+            .header("x-aq-request", "1")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap(),
+    )
+    .await
+}
+
+async fn platform_request(
+    f: &common::profiled::Fixture,
+    request: axum::http::Request<axum::body::Body>,
+) -> Value {
+    use axum::{body::to_bytes, http::StatusCode};
     use tower::ServiceExt;
     let response = aq_server::build_admin_router(f.state.clone())
-        .oneshot(
-            Request::get("/api/platform/diagnostics")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(request)
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let body: Value =
-        serde_json::from_slice(&to_bytes(response.into_body(), 1_048_576).await.unwrap()).unwrap();
-    body["aq_git_bundles"].clone()
+    let status = response.status();
+    let body = to_bytes(response.into_body(), 1_048_576).await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    serde_json::from_slice(&body).unwrap()
 }

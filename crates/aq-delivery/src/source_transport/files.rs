@@ -19,7 +19,7 @@ const BUNDLE: &str = "objects.bundle";
 #[derive(Default)]
 pub struct BundleInventory {
     pub bundles: Vec<(Uuid, u64)>,
-    pub unreadable: usize,
+    pub unreadable: Vec<Uuid>,
 }
 
 impl Installation {
@@ -65,7 +65,7 @@ impl Installation {
                 match self.bundle_bytes_in(&artifacts, id) {
                     Ok(Some(bytes)) => inventory.bundles.push((id, bytes)),
                     Ok(None) => {}
-                    Err(_) => inventory.unreadable += 1,
+                    Err(_) => inventory.unreadable.push(id),
                 }
             }
         }

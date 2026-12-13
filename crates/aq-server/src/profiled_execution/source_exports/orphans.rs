@@ -190,9 +190,16 @@ async fn command(
     RequireOwner(owner): RequireOwner,
     Json(body): Json<Command>,
 ) -> Result<Json<Value>, AppError> {
-    reconcile(&state, body.dry_run, &owner.id.to_string())
-        .await
-        .map(Json)
+    let inventory = if body.dry_run {
+        Ok(())
+    } else {
+        super::deletions::requeue_late_bundles(&state).await
+    };
+    let mut report = reconcile(&state, body.dry_run, &owner.id.to_string()).await?;
+    if let Err(error) = inventory {
+        report["bundle_deletions"]["inventory_error"] = json!(error.to_string());
+    }
+    Ok(Json(report))
 }
 
 #[cfg(test)]

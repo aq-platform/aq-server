@@ -6,7 +6,7 @@ use crate::{
 use aq_delivery::source_transport::files::{BundleInventory, Installation};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::{io, path::Path};
+use std::{collections::HashSet, io, path::Path};
 use uuid::Uuid;
 
 const PAGE: i64 = 64;
@@ -24,6 +24,8 @@ pub(super) struct Report {
     pub(super) bytes: u64,
     already_absent: u64,
     failed: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inventory_error: Option<String>,
 }
 
 fn open(root: &Path) -> io::Result<Installation> {
@@ -100,20 +102,33 @@ pub(super) async fn preview(
     let Some(runtime) = &state.source_retention else {
         return Ok(Report::default());
     };
-    let mut operations: Vec<(i64, Uuid, Uuid)> = sqlx::query_as(DUE)
-        .bind((state.clock)().timestamp_millis())
-        .bind(None::<Uuid>)
-        .bind(PAGE)
-        .fetch_all(&state.store.pool)
-        .await
-        .map_err(db)?;
+    let mut report = Report::default();
+    let present = bundle_operations(state).await.unwrap_or_else(|error| {
+        report.inventory_error = Some(error.to_string());
+        Vec::new()
+    });
+    let mut operations: Vec<(i64, Uuid, Uuid)> = sqlx::query_as(
+        "SELECT CASE WHEN d.deleted_at_ms IS NULL THEN d.retry_at_ms ELSE 0 END AS due,
+                d.operation_id,e.project_id
+         FROM profiled_source_bundle_deletions d JOIN profiled_source_exports e USING(operation_id)
+         WHERE e.state='released'
+           AND ((d.deleted_at_ms IS NULL AND d.retry_at_ms<=$1)
+             OR (d.deleted_at_ms IS NOT NULL AND d.operation_id=ANY($2)))
+         ORDER BY due,d.operation_id LIMIT $3",
+    )
+    .bind((state.clock)().timestamp_millis())
+    .bind(&present)
+    .bind(PAGE)
+    .fetch_all(&state.store.pool)
+    .await
+    .map_err(db)?;
     operations.extend(candidates.into_iter().map(|(op, project)| (0, op, project)));
     operations.sort_unstable();
-    operations.dedup();
+    let mut seen = HashSet::new();
+    operations.retain(|&(_, operation, _)| seen.insert(operation));
     operations.truncate(PAGE as usize);
     let root = runtime.config.git_root.clone();
     tokio::task::spawn_blocking(move || {
-        let mut report = Report::default();
         let installation = open(&root);
         for (_, operation, project) in operations {
             match installation
@@ -151,18 +166,26 @@ async fn inventory(state: &AppState) -> io::Result<BundleInventory> {
         .map_err(io::Error::other)?
 }
 
-/// An export request can outlive its server owner, for example when the
-/// socket times out after dispatch. A late bundle still has a release receipt.
-pub(crate) async fn requeue_late_bundles(state: &AppState) -> anyhow::Result<()> {
+async fn bundle_operations(state: &AppState) -> io::Result<Vec<Uuid>> {
     if state.source_retention.is_none() {
-        return Ok(());
+        return Ok(Vec::new());
     }
-    let operations: Vec<_> = inventory(state)
-        .await?
+    let inventory = inventory(state).await?;
+    Ok(inventory
         .bundles
         .into_iter()
         .map(|(id, _)| id)
-        .collect();
+        .chain(inventory.unreadable)
+        .collect())
+}
+
+/// A dispatched export can finish after its server owner releases it. Retry
+/// even unreadable members, so diagnostics can report the failed deletion.
+pub(crate) async fn requeue_late_bundles(state: &AppState) -> anyhow::Result<()> {
+    let operations = bundle_operations(state).await?;
+    if operations.is_empty() {
+        return Ok(());
+    }
     sqlx::query(
         "UPDATE profiled_source_bundle_deletions d
                  SET deleted_at_ms=NULL,deleted_bytes=NULL,retry_at_ms=0
@@ -199,7 +222,7 @@ pub(crate) async fn diagnostics(state: &AppState) -> Result<Value, AppError> {
                         .map(|(_, bytes)| bytes)
                         .sum::<u64>()
                 );
-                result["unreadable_entries"] = json!(inventory.unreadable);
+                result["unreadable_entries"] = json!(inventory.unreadable.len());
             }
             Err(error) => result["inventory_error"] = json!(error.to_string()),
         }
