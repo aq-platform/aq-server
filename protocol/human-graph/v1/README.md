@@ -42,6 +42,14 @@ Both task lists (`GET /api/human/projects/{project}/tasks` and `GET /api/human/w
 
 A state filter or `sort=readiness` pages the open tasks AQ read, with an opaque cursor bound to the filter and order; counts enumerate the whole filtered set, across all Graph pages. To compute the states, AQ reads the open tasks of the filtered set from Graph's `POST /v1/task-list` (64 a request) and runs the work read's readiness for each active task, three at a time. Drafts need no reads.
 
+Live before/after list timing has not been measured in the task sandbox: it has
+no database, live dataset, or baseline checkout. This remains required evidence
+for the PR. Measure both list endpoints on the same dataset (about 500 project
+tasks and 100 open tasks across projects), with the same filters, page size,
+build profile and server resources, and report request counts and median/p95
+latency before and after. The 600-task fixture checks counts and paging without
+timing assertions; it does not establish polling performance.
+
 ## Work view projections (G11 X8-X13)
 
 These additions serve the dashboard Work view. Counts are decimal strings.

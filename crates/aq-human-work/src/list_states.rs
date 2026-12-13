@@ -278,4 +278,45 @@ mod tests {
         }
         assert!(is_readiness_filter("held") && !is_readiness_filter("draft"));
     }
+
+    #[test]
+    fn every_state_resumes_across_pages_with_timestamp_ties() {
+        let entries: Vec<_> = (0..600)
+            .map(|i| entry(i + 1, (i % 7) as u32, ORDER[i as usize % ORDER.len()]))
+            .collect();
+        for by_state in [false, true] {
+            for filter in std::iter::once(None).chain(ORDER.map(Some)) {
+                // Build the expected order independently of page/Key::before.
+                let mut expected: Vec<_> = entries
+                    .iter()
+                    .filter(|e| filter.is_none_or(|s| e.state == s))
+                    .collect();
+                expected.sort_by_key(|e| {
+                    (
+                        if by_state { rank(e.state) } else { 0 },
+                        std::cmp::Reverse(e.updated_at),
+                        std::cmp::Reverse(e.id),
+                    )
+                });
+                let expected: Vec<_> = expected.iter().map(|e| e.id).collect();
+                for limit in [1, 7, 64] {
+                    let mut seen = Vec::new();
+                    let mut after = None;
+                    loop {
+                        let (rows, next) = page(&entries, filter, by_state, after, limit);
+                        assert!(!rows.is_empty());
+                        seen.extend(rows.iter().map(|e| e.id));
+                        assert!(seen.len() <= expected.len(), "cursor must make progress");
+                        let Some(next) = next else { break };
+                        assert_eq!(rows.len(), limit);
+                        // The endpoints encode this key in their opaque cursors.
+                        after = Some(
+                            serde_json::from_str(&serde_json::to_string(&next).unwrap()).unwrap(),
+                        );
+                    }
+                    assert_eq!(seen, expected, "{filter:?} {by_state} {limit}");
+                }
+            }
+        }
+    }
 }

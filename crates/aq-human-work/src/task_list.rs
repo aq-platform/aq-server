@@ -660,6 +660,7 @@ mod tests {
                     reason: None,
                 })
                 .filter(|t| body["state"].as_str().is_none_or(|s| t.task_state == s))
+                .filter(|t| body["q"].as_str().is_none_or(|q| t.title.contains(q)))
                 .filter(|t| before.is_none_or(|b| (t.updated_at, t.id) < b))
                 .collect();
             items.sort_by_key(|t| std::cmp::Reverse((t.updated_at, t.id)));
@@ -709,6 +710,23 @@ mod tests {
                     }
                 );
             }
+        }
+        // Search applies to the entire enumeration before counting, including
+        // matches beyond Graph's first page and both active and draft tasks.
+        let searched = open_tasks(
+            &BTreeSet::from([graph.workspace]),
+            Some("Task 1"),
+            None,
+            &graph,
+        )
+        .await
+        .unwrap();
+        assert_eq!(searched.tasks.len(), 111); // 1, 10..19, 100..199
+        let counts =
+            count(&searched.tasks, &readiness, searched.complete, None).to_json(|n| json!(n));
+        assert_eq!(counts["open"], 111);
+        for (state, expected) in list_states::ORDER.into_iter().zip([23, 22, 22, 22, 22]) {
+            assert_eq!(counts[state], expected, "{state}");
         }
     }
 }
