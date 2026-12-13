@@ -654,11 +654,12 @@ mod tests {
                     id: Uuid::from_u128(i),
                     workspace_id: self.workspace,
                     title: format!("Task {i}"),
-                    task_state: body["state"].as_str().unwrap().to_owned(),
+                    task_state: if i % 5 == 0 { "draft" } else { "active" }.to_owned(),
                     updated_at: DateTime::from_timestamp(1_800_000_000, 0).unwrap(),
                     state: None,
                     reason: None,
                 })
+                .filter(|t| body["state"].as_str().is_none_or(|s| t.task_state == s))
                 .filter(|t| before.is_none_or(|b| (t.updated_at, t.id) < b))
                 .collect();
             items.sort_by_key(|t| std::cmp::Reverse((t.updated_at, t.id)));
@@ -673,32 +674,27 @@ mod tests {
         let graph = Graph {
             workspace: Uuid::from_u128(1000),
         };
-        let open = open_tasks(
-            &BTreeSet::from([graph.workspace]),
-            None,
-            Some("active"),
-            &graph,
-        )
-        .await
-        .unwrap();
+        let open = open_tasks(&BTreeSet::from([graph.workspace]), None, None, &graph)
+            .await
+            .unwrap();
         assert!(open.complete);
         assert_eq!(open.tasks.len(), 600);
         let readiness: HashMap<_, _> = open
             .tasks
             .iter()
             .map(|t| {
-                let state = if t.id.as_u128() % 2 == 0 {
-                    "ready"
-                } else {
-                    "waiting"
-                };
+                let state = list_states::ORDER[((t.id.as_u128() - 1) % 5) as usize];
+                assert_eq!(t.task_state == "draft", state == "draft");
                 (t.id, json!({"state":state}))
             })
             .collect();
         let all = count(&open.tasks, &readiness, open.complete, None).to_json(|n| json!(n));
         assert_eq!(all["open"], 600);
-        assert_eq!(all["ready"], 300);
-        assert_eq!(all["waiting"], 300);
+        for state in list_states::ORDER {
+            assert_eq!(all[state], 120, "{state}");
+        }
+        let unique: HashSet<_> = open.tasks.iter().map(|t| t.id).collect();
+        assert_eq!(unique.len(), 600);
         for state in list_states::ORDER {
             let counts =
                 count(&open.tasks, &readiness, open.complete, Some(state)).to_json(|n| json!(n));
