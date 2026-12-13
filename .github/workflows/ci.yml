@@ -389,7 +389,7 @@ jobs:
   tests-release-features:
     needs: postgres-only
     name: tests (published image features)
-    if: github.event_name != 'pull_request' && needs.postgres-only.outputs.scope != 'docs'
+    if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || needs.postgres-only.outputs.scope != 'docs'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     services: *shard-services
@@ -400,9 +400,15 @@ jobs:
       - *feature-cache
       - *feature-nextest
       - *feature-unstamped
+      - name: Delegated permit runtime with published image features
+        run: >-
+          cargo nextest run --locked --no-fail-fast --profile ci -p aq-server
+          --features project_environments,supervisor_full_access,provider_records
+          --test it_native -E 'test(/^delegated_permit_runtime::/)'
       # Use the same feature combination as server-image.yml and build each
       # affected domain binary once for commands, supervisor turns and cutover.
       - name: Published image features in server commands, supervisor turns and provider cutover
+        if: github.event_name != 'pull_request' && needs.postgres-only.outputs.scope != 'docs'
         run: >-
           python3 scripts/ci-feature-run.py cargo nextest run --locked --no-fail-fast --profile ci -p aq-server
           --features project_environments,supervisor_full_access,provider_records
@@ -469,9 +475,11 @@ jobs:
           expected = {"postgres-only"}
           if scope in {"full", "rust"}:
               expected.add("musl")
+          if os.environ["EVENT"] in {"pull_request", "merge_group"} or scope != "docs":
+              expected.add("tests-release-features")
           if os.environ["EVENT"] != "pull_request":
               if scope != "docs":
-                  expected.update(["tests-build", "tests-extra", "tests-release-features"])
+                  expected.update(["tests-build", "tests-extra"])
                   expected.update(shards)
               if scope in {"full", "rust"}:
                   expected.add("tests-doc")

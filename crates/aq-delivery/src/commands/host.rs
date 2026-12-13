@@ -523,6 +523,7 @@ pub async fn run_step(
         operation,
         name: command,
         request,
+        ..
     } = frozen;
     let DeliveryRuntime {
         service: delivery,
@@ -889,7 +890,24 @@ impl MergeStep<'_> {
             result,
             observation: MergeObservation::default(),
         };
-        let recorded = recovery.load(db).await?;
+        let recorded = if self.frozen.hold_approved {
+            let result = request_uuid(request, "result_id")
+                .ok_or(DeliveryError::InvalidInput("approved result_id"))?;
+            recovery.observation.approval = Some(crate::admission_holds::MergeDispatch {
+                pool: pool.clone(),
+                task: crate::admission_holds::Task {
+                    project: self.project,
+                    task: self.task,
+                },
+                result,
+                pull_request: number,
+                head: frozen_pin.to_owned(),
+                operation,
+            });
+            None
+        } else {
+            recovery.load(db).await?
+        };
         let pin = match &recorded {
             Some((
                 _,

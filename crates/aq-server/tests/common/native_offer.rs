@@ -407,6 +407,12 @@ async fn setup_with(
         }
     }
     config.intelligence = Some(Arc::new(intelligence.load().unwrap()));
+    #[cfg(feature = "provider_records")]
+    {
+        // The cloned live registry still holds the selection fixture's config.
+        // Rebuild it on registration with the server-material delivery modes.
+        config.provider_records = Default::default();
+    }
     let mut projects = vec![ProjectPolicy {
         project_id: env.lineage.project_id,
         enabled: true,
