@@ -615,6 +615,41 @@ async fn a_refusal_names_the_grant_and_exits_14_without_recovery() {
     }
 }
 #[tokio::test]
+async fn workspace_refusal_keeps_its_reason_and_operation_id() {
+    let target = uuid::Uuid::new_v4().to_string();
+    let message =
+        format!("Workspace access requires workspace.share.request scoped to project:{target}");
+    let mut fake = fake({
+        let message = message.clone();
+        move |method, path, body| match path {
+            "/api/v1/commands/task.workspace.request" => (
+                StatusCode::FORBIDDEN,
+                json!({"error":"target_share_not_granted","message":message}),
+            ),
+            _ => default_reply(method, path, body),
+        }
+    })
+    .await;
+    let err = fake
+        .run(&[
+            "run",
+            "task.workspace.request",
+            "--param",
+            &format!("target_project_id={target}"),
+            "--param",
+            "access=read",
+        ])
+        .await
+        .unwrap_err();
+    let sent = fake.drain().pop().unwrap();
+    assert_eq!(err["code"], "target_share_not_granted");
+    assert_eq!(err["http_status"], 403);
+    assert_eq!(err["message"], message);
+    assert!(err["operation_id"].is_string());
+    assert_eq!(err["operation_id"], sent.body["operation_id"]);
+}
+
+#[tokio::test]
 async fn an_unconfirmed_agent_operation_keeps_its_id_and_is_never_resent() {
     let mut fake = fake(|method, path, body| match path {
         "/api/v1/commands/graph.command" => (

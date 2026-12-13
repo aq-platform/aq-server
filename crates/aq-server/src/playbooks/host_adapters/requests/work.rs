@@ -16,7 +16,7 @@ impl Service {
         let request = json!({"kind": text(&intent.input, "kind")?,
             "reference": work["reference"], "subject": subject,
             "motivation": intent.input["subject"]});
-        Operations(&self.namespace)
+        Operations(&self.execution_namespace())
             .record(
                 tx,
                 self.operation(intent)?,
@@ -48,11 +48,15 @@ impl Service {
         }
         let task =
             Uuid::parse_str(text(&op.request["subject"], "id")?).map_err(|_| Error::Unknown)?;
-        let node = self
-            .ports()?
-            .graph
-            .node(self.namespace.workspace_id, task)
-            .await?;
+        let workspace = if cfg!(feature = "scoped_playbooks") {
+            let project = op.request["_aq_project_id"]
+                .as_str()
+                .and_then(|p| p.parse().ok());
+            self.inspection_namespace(project).await?.workspace_id
+        } else {
+            self.namespace.workspace_id
+        };
+        let node = self.ports()?.graph.node(workspace, task).await?;
         let Some(result) = work_completion(&op.request, node.as_ref())? else {
             return Ok(None);
         };
@@ -83,7 +87,7 @@ impl Service {
         let mut tx = self.tx().await?;
         let ns = self.namespace_locked(&mut tx).await?;
         self.runtime(&ns, owner)?;
-        let operations = Operations(&self.namespace)
+        let operations = Operations(&self.execution_namespace())
             .observe_work(&mut tx, limit, self.now()?)
             .await?;
         tx.commit().await?;

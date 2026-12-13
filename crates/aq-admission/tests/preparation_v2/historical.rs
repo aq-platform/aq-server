@@ -45,7 +45,11 @@ fn historical_docker_local_claude_preparation_keeps_its_original_receipt_chain()
     let mut current = historical_case(false).proposal;
     current.negotiation.contract = long_contract_artifact().unwrap();
     assert_eq!(
-        current.validate().unwrap_err().0,
+        current
+            .policy
+            .validate_for_manifest(&current.original.offered.offer.manifest)
+            .unwrap_err()
+            .0,
         "long execution requires explicit interactive Codex or docker-local Claude or Codex manifest",
         "new proposals still require explicit container confinement"
     );
@@ -128,4 +132,91 @@ fn assert_historical_chain(mut c: Case) {
 
 fn offer_binding(proposal: &Proposal) -> aq_admission::LaunchBinding {
     proposal.original.offered.offer.binding.clone()
+}
+
+#[test]
+fn obsolete_harness_in_current_long_contract_keeps_readable_receipts() {
+    let mut c = historical_case(true);
+    c.proposal.negotiation.contract = long_contract_artifact().unwrap();
+    let manifest = &c.proposal.original.offered.offer.manifest;
+    assert!(c.proposal.policy.validate_for_manifest(manifest).is_err());
+    let refusal = aq_admission::long_return_refusal(manifest).unwrap();
+    assert_eq!(refusal.code, aq_admission::RETURN_HARNESS_INELIGIBLE);
+    assert_eq!(refusal.version, "0.166.0");
+    assert!(
+        refusal
+            .accepted_requirement
+            .contains(aq_harness_catalog::CODEX_CLI_VERSION)
+    );
+    assert!(refusal.detail().contains("0.166.0"));
+    assert_current_chain(c);
+}
+
+#[test]
+fn still_eligible_harness_keeps_current_long_receipts_and_has_no_fallback() {
+    let mut c = historical_case(true);
+    c.proposal.negotiation.contract = long_contract_artifact().unwrap();
+    let manifest = &mut c.proposal.original.offered.offer.manifest;
+    manifest.harness.cli_version =
+        aq_session_protocol::Text::new(aq_harness_catalog::CODEX_CLI_VERSION).unwrap();
+    c.proposal.choice.harness = manifest.harness.clone();
+    c.proposal
+        .original
+        .offered
+        .offer
+        .binding
+        .launch_manifest_digest = aq_session_protocol::canonical_digest(manifest).unwrap();
+    assert!(aq_admission::long_return_refusal(manifest).is_none());
+    assert_current_chain(c);
+}
+
+fn assert_current_chain(mut c: Case) {
+    c.proposal.validate().unwrap();
+    let original = canonical(&c.proposal);
+    // The proposal digest remains the exact original bytes, not a manifest
+    // rewritten with the server's new harness version.
+    let domain = if c
+        .proposal
+        .negotiation
+        .contract
+        .id
+        .as_str()
+        .contains("registry-refresh")
+    {
+        "aq.phase-refresh.proposal.v1"
+    } else {
+        "aq.phase.proposal.v2"
+    };
+    assert_eq!(
+        c.proposal.digest().unwrap(),
+        Digest::of(&canonical(&json!([domain, c.proposal])))
+    );
+    c.accept.negotiation = c.proposal.negotiation.clone();
+    c.accept.proposal_digest = c.proposal.digest().unwrap();
+    c.accept.original.acceptance.binding = offer_binding(&c.proposal);
+    c.accepted.negotiation = c.accept.negotiation.clone();
+    c.accepted.request_digest = c.accept.digest().unwrap();
+    c.accepted.lease.binding = offer_binding(&c.proposal);
+    c.accepted.lease.materials[0].binding = offer_binding(&c.proposal);
+    c.accepted.lease.proposal_digest = c.accept.proposal_digest.clone();
+    c.accepted.lease.policy_digest = c.proposal.policy.digest().unwrap();
+    c.accepted.lease.choice_digest = c.proposal.choice.digest().unwrap();
+    c.accepted.validate_for(&c.accept, &c.proposal).unwrap();
+    assert_eq!(canonical(&c.proposal), original);
+}
+
+#[test]
+fn obsolete_manifest_in_current_long_contract_keeps_readable_receipts() {
+    // The retained manifest predates the container-confinement requirement.
+    let mut c = historical_case(false);
+    c.proposal.negotiation.contract = long_contract_artifact().unwrap();
+    let manifest = &c.proposal.original.offered.offer.manifest;
+    let refusal = aq_admission::long_return_refusal(manifest).unwrap();
+    assert_eq!(refusal.harness, "claude");
+    assert!(
+        refusal
+            .accepted_requirement
+            .contains("container confinement")
+    );
+    assert_current_chain(c);
 }

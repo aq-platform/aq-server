@@ -17,7 +17,7 @@ async fn reports_reach_sibling_slots_only_for_current_fresh_registrations() {
     }
     sqlx::query("INSERT INTO execution_nodes(node_id,state) VALUES($1,$2)")
         .bind(target)
-        .bind(serde_json::json!({"identity":{"boot_id":boot},"native":{"registered_at_ms":1000}}))
+        .bind(serde_json::json!({"identity":{"boot_id":boot},"native":{"registered_at_ms":1000,"request":{"identity":{"boot_id":boot}}}}))
         .execute(&mut *conn)
         .await
         .unwrap();
@@ -48,17 +48,31 @@ async fn reports_reach_sibling_slots_only_for_current_fresh_registrations() {
         harnesses[0].bundle.as_ref().unwrap().unsupported_models,
         Some(vec![])
     );
-    attach(&mut conn, target, Uuid::new_v4(), 2000, &mut harnesses)
+    let snapshot = serde_json::to_value(&harnesses).unwrap();
+    // The report stays in the snapshot after two seconds and through the next
+    // normal five-second report, so its age alone cannot invalidate a start.
+    for now in [4001, 6999, 7000] {
+        attach(&mut conn, target, boot, now, &mut harnesses)
+            .await
+            .unwrap();
+        assert_eq!(serde_json::to_value(&harnesses).unwrap(), snapshot);
+    }
+    record(&mut conn, reporter, 7000, &report).await.unwrap();
+    attach(&mut conn, target, boot, 7000, &mut harnesses)
+        .await
+        .unwrap();
+    assert_eq!(serde_json::to_value(&harnesses).unwrap(), snapshot);
+    attach(&mut conn, target, Uuid::new_v4(), 7000, &mut harnesses)
         .await
         .unwrap();
     assert!(harnesses[0].bundle.is_none());
-    let stale = 2001 + aq_machine_control::limits::current().inventory_freshness_ms;
+    let stale = 7001 + aq_machine_control::limits::current().inventory_freshness_ms;
     attach(&mut conn, target, boot, stale, &mut harnesses)
         .await
         .unwrap();
     assert!(harnesses[0].bundle.is_none());
-    record(&mut conn, reporter, 2000, &[]).await.unwrap();
-    attach(&mut conn, target, boot, 2000, &mut harnesses)
+    record(&mut conn, reporter, 7000, &[]).await.unwrap();
+    attach(&mut conn, target, boot, 7000, &mut harnesses)
         .await
         .unwrap();
     assert!(harnesses[0].bundle.is_none());
@@ -67,8 +81,8 @@ async fn reports_reach_sibling_slots_only_for_current_fresh_registrations() {
         .execute(&mut *conn)
         .await
         .unwrap();
-    record(&mut conn, reporter, 2000, &report).await.unwrap();
-    attach(&mut conn, target, boot, 2000, &mut harnesses)
+    record(&mut conn, reporter, 7000, &report).await.unwrap();
+    attach(&mut conn, target, boot, 7000, &mut harnesses)
         .await
         .unwrap();
     assert!(harnesses[0].bundle.is_none());

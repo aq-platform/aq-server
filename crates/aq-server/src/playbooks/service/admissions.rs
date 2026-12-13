@@ -3,6 +3,18 @@ use aq_playbook_domain::manual_admission::{EncodedAdmission, replay_admission, v
 
 impl Service {
     pub async fn prepare(&self, actor: Uuid, request: PrepareRequest) -> Result<AdmissionStatus> {
+        self.prepare_for_project(actor, request, self.namespace.project_id)
+            .await
+    }
+    pub async fn prepare_for_project(
+        &self,
+        actor: Uuid,
+        request: PrepareRequest,
+        project: Uuid,
+    ) -> Result<AdmissionStatus> {
+        if cfg!(feature = "scoped_playbooks") {
+            self.inspection_namespace(Some(project)).await?;
+        }
         if self.profile.is_delivery()
             && request.binding == crate::playbooks::domain::host10::DELIVERY_BINDING
         {
@@ -19,6 +31,11 @@ impl Service {
             &request.request_id.to_string(),
         )?
         .to_string();
+        let key = if cfg!(feature = "scoped_playbooks") {
+            format!("{key}/project/{project}")
+        } else {
+            key
+        };
         let mut tx = self.tx().await?;
         self.namespace_locked(&mut tx).await?;
         let scope = self

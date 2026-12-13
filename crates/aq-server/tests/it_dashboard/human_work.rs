@@ -24,6 +24,7 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 mod hold_observation;
+mod list_states;
 mod offer_waits;
 
 #[derive(Clone, Default)]
@@ -73,10 +74,20 @@ async fn read_readiness(State(g): State<Graph>, Path((_, id)): Path<(Uuid, Uuid)
 async fn read_tree(State(g): State<Graph>, Path((_, id)): Path<(Uuid, Uuid)>) -> Response {
     found(g.trees.lock().unwrap().get(&id))
 }
-async fn list_nodes(State(g): State<Graph>) -> Response {
+async fn list_nodes(State(g): State<Graph>, Query(q): Query<HashMap<String, String>>) -> Response {
     let mut items: Vec<Value> = g.nodes.lock().unwrap().values().cloned().collect();
     items.sort_by_key(|n| n["id"].as_str().unwrap().to_owned());
-    reply(200, &json!({"items":items,"next_cursor":null}))
+    let offset = q
+        .get("cursor")
+        .map(|c| c.parse::<usize>().unwrap())
+        .unwrap_or(0);
+    let limit = q
+        .get("limit")
+        .map(|n| n.parse::<usize>().unwrap())
+        .unwrap_or(25);
+    let next = (items.len() > offset + limit).then(|| (offset + limit).to_string());
+    let items: Vec<_> = items.into_iter().skip(offset).take(limit).collect();
+    reply(200, &json!({"items":items,"next_cursor":next}))
 }
 async fn read_history(
     State(g): State<Graph>,
@@ -229,6 +240,7 @@ fn fake_graph(graph: &Graph) -> Router {
             get(read_readiness),
         )
         .route("/v1/workspaces/{w}/nodes/{id}/tree", get(read_tree))
+        .route("/v1/task-list", axum::routing::post(list_states::task_list))
         .route("/v1/workspaces/{w}/nodes/{id}/history", get(read_history))
         .route(
             "/v1/workspaces/{w}/nodes/{id}/revisions/{n}",

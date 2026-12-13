@@ -1,20 +1,18 @@
-//! `pull_request.close` and `pull_request.dequeue`: the owner, or the global
-//! supervisor through the owner bridge, closes a pull request of a project's
-//! onboarded repository or takes it out of the merge queue, giving a reason.
+//! The owner or global supervisor can close, dequeue, or enqueue a pull
+//! request of a project's onboarded repository, giving a reason.
 //!
 //! The forge call uses delivery's GitHub App installation token, which never
 //! leaves the server: the supervisor's `gh` proxy and its credential profile
 //! are not involved. A project supervisor is refused (the bridge already
 //! refuses it, since the path names no project of its own). Each call writes a
 //! `command_audit` row with the reason and the forge's answer, allowed or
-//! refused. A pull request that backs an AQ publication is settled through
-//! [`aq_delivery::pull_request_interventions::settle`], and the receipt is kept
-//! with the backing tasks for their delivery history. The operation ID makes a
-//! retry replay the first answer; reusing it for another request is refused.
+//! refused. Close and dequeue settle backing AQ publication waits through
+//! [`aq_delivery::pull_request_interventions::settle`] and keep receipts in
+//! task delivery history. Successful operations replay their receipt by ID.
 use crate::{AppState, authz::RequireOwner, error::AppError, error::db};
 use aq_delivery::GitHubAdapter;
 use aq_delivery::github::{GitHubApiError, GitHubApp};
-use aq_delivery::pull_request_interventions::{self as interventions, Action, Receipt};
+use aq_delivery::pull_request_interventions::{self as interventions, Receipt};
 use axum::{Json, Router, extract::State, routing::post};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -27,9 +25,10 @@ pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/pull-requests/close", post(close))
         .route("/api/pull-requests/dequeue", post(dequeue))
+        .route("/api/pull-requests/enqueue", post(enqueue))
 }
 
-/// The body both routes take (the command surface adds the outer
+/// The body the routes take (the command surface adds the outer
 /// `operation_id` and `reason`).
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -42,6 +41,22 @@ pub struct Request {
     /// reason is the same 400 as an empty one.
     #[serde(default)]
     pub reason: String,
+    /// Required for enqueue.
+    pub expected_head_sha: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+enum Action<'a> {
+    Stop(interventions::Action),
+    Enqueue(&'a str),
+}
+impl Action<'_> {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Stop(action) => action.as_str(),
+            Self::Enqueue(_) => "enqueue",
+        }
+    }
 }
 
 /// Who asks: the owner, or the global supervisor acting as the owner.
@@ -56,7 +71,13 @@ async fn close(
     RequireOwner(owner): RequireOwner,
     Json(request): Json<Request>,
 ) -> Result<Json<Value>, AppError> {
-    serve(&state, owner.id, Action::Close, request).await
+    serve(
+        &state,
+        owner.id,
+        Action::Stop(interventions::Action::Close),
+        &request,
+    )
+    .await
 }
 
 async fn dequeue(
@@ -64,22 +85,45 @@ async fn dequeue(
     RequireOwner(owner): RequireOwner,
     Json(request): Json<Request>,
 ) -> Result<Json<Value>, AppError> {
-    serve(&state, owner.id, Action::Dequeue, request).await
+    serve(
+        &state,
+        owner.id,
+        Action::Stop(interventions::Action::Dequeue),
+        &request,
+    )
+    .await
+}
+
+async fn enqueue(
+    State(state): State<AppState>,
+    RequireOwner(owner): RequireOwner,
+    Json(request): Json<Request>,
+) -> Result<Json<Value>, AppError> {
+    let head = request
+        .expected_head_sha
+        .as_deref()
+        .filter(|head| {
+            matches!(head.len(), 40 | 64)
+                && head.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
+        .ok_or_else(|| {
+            AppError::BadRequest("enqueue requires a full lowercase expected_head_sha".into())
+        })?;
+    serve(&state, owner.id, Action::Enqueue(head), &request).await
 }
 
 async fn serve(
     state: &AppState,
     owner: Uuid,
-    action: Action,
-    request: Request,
+    action: Action<'_>,
+    request: &Request,
 ) -> Result<Json<Value>, AppError> {
     let caller = match aq_supervisor_control::read::acting_supervisor() {
-        // A project supervisor never closes or dequeues: the bridge refuses
+        // A project supervisor cannot intervene: the bridge refuses
         // it first, and this keeps the rule if that ever changes.
         Some(s) if s.project_id.is_some() => {
             return Err(AppError::Forbidden(
-                "only the owner or the global supervisor can close or dequeue a pull request"
-                    .into(),
+                "only the owner or the global supervisor can intervene on a pull request".into(),
             ));
         }
         Some(s) => Caller {
@@ -91,7 +135,12 @@ async fn serve(
             id: owner,
         },
     };
-    validate(&request)?;
+    validate(request)?;
+    if matches!(action, Action::Stop(_)) && request.expected_head_sha.is_some() {
+        return Err(AppError::BadRequest(
+            "expected_head_sha is only accepted for enqueue".into(),
+        ));
+    }
     let github = state
         .config
         .delivery
@@ -100,7 +149,7 @@ async fn serve(
     let app = GitHubApp::from_config(github)
         .map_err(|_| AppError::UpdatesUnavailable("the GitHub App is not configured".into()))?;
     let repository = repository(state, request.project_id).await?;
-    intervene(state, (caller, action), &request, (&app, &repository)).await
+    intervene(state, (caller, action), request, (&app, &repository)).await
 }
 
 fn validate(request: &Request) -> Result<(), AppError> {
@@ -137,23 +186,29 @@ async fn repository(
         .ok_or_else(|| AppError::Conflict("the project has no onboarded GitHub repository".into()))
 }
 
-fn digest(action: Action, request: &Request) -> String {
-    let canonical = json!({"action": action.as_str(), "project_id": request.project_id,
+fn digest(action: Action<'_>, request: &Request) -> String {
+    let mut canonical = json!({"action": action.as_str(), "project_id": request.project_id,
         "number": request.number, "reason": request.reason});
+    if let Action::Enqueue(head) = action {
+        canonical["expected_head_sha"] = json!(head);
+    }
     hex::encode(Sha256::digest(canonical.to_string().as_bytes()))
 }
 
-/// Close or dequeue `request.number` in `repository` through `forge`, then
-/// settle and record it.
+/// Successful enqueue receipts live in the audit row. Its stable key allows
+/// replay without a scan or a schema change.
+fn enqueue_audit_id(operation: Uuid) -> Uuid {
+    Uuid::new_v5(&operation, b"aq.pull_request.enqueue.audit.v1")
+}
+
 async fn intervene(
     state: &AppState,
-    (caller, action): (Caller, Action),
+    (caller, action): (Caller, Action<'_>),
     request: &Request,
     (forge, repository): (&dyn GitHubAdapter, &aq_delivery::GitHubRepository),
 ) -> Result<Json<Value>, AppError> {
-    validate(request)?;
     let digest = digest(action, request);
-    let audit_id = Uuid::new_v4();
+    let enqueue_audit_id = enqueue_audit_id(request.operation_id);
     let repo = format!("{}/{}", repository.owner, repository.name);
     let mut tx = state.store.pool.begin().await.map_err(db)?;
     // Retries of one operation wait for the first to finish, then replay it.
@@ -165,10 +220,20 @@ async fn intervene(
         .execute(&mut *tx)
         .await
         .map_err(db)?;
-    if let Some((recorded, response)) = interventions::recorded(&mut tx, request.operation_id)
+    let mut receipt = interventions::recorded(&mut tx, request.operation_id)
         .await
-        .map_err(db)?
-    {
+        .map_err(db)?;
+    if receipt.is_none() {
+        receipt = sqlx::query_as(
+            "SELECT target->>'request_digest', target-'request_digest' FROM command_audit
+             WHERE audit_id=$1 AND command='pull_request.enqueue' AND decision='allow'",
+        )
+        .bind(enqueue_audit_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?;
+    }
+    if let Some((recorded, response)) = receipt {
         if recorded != digest {
             return Err(AppError::Conflict(
                 "operation ID reused with changed content".into(),
@@ -181,21 +246,29 @@ async fn intervene(
         .map_err(db)?;
     let now = (state.clock)().timestamp_millis().max(1);
     let target = |forge: Value| {
-        json!({"action": action.as_str(), "repository": repo, "number": request.number,
-            "reason": request.reason, "forge": forge})
+        let mut target = json!({"action": action.as_str(), "repository": repo, "number": request.number,
+            "reason": request.reason, "forge": forge});
+        if let Action::Enqueue(head) = action {
+            target["expected_head_sha"] = json!(head);
+        }
+        target
     };
     let forge_answer = match action {
-        Action::Close => forge.close(repository, request.number).await.map(|pr| {
+        Action::Stop(interventions::Action::Close) => forge.close(repository, request.number).await.map(|pr| {
             json!({"state": match pr.state {
                 aq_delivery::PullRequestState::Merged => "merged",
                 aq_delivery::PullRequestState::Open => "open",
                 aq_delivery::PullRequestState::Closed => "closed",
             }, "url": (!pr.url.is_empty()).then_some(pr.url)})
         }),
-        Action::Dequeue => forge
+        Action::Stop(interventions::Action::Dequeue) => forge
             .dequeue(repository, request.number)
             .await
             .map(|removed| json!({"state": if removed { "dequeued" } else { "not_queued" }})),
+        Action::Enqueue(head) => forge
+            .enqueue(repository, request.number, head)
+            .await
+            .map(|added| json!({"state": if added { "enqueued" } else { "already_queued" }, "head": head})),
     };
     let forge_answer = match forge_answer {
         Ok(answer) => answer,
@@ -208,7 +281,7 @@ async fn intervene(
                 target["forge"]["status"] = json!(status);
             }
             let audit = Audit {
-                id: audit_id,
+                id: Uuid::new_v4(),
                 caller,
                 action,
                 project: request.project_id,
@@ -219,13 +292,14 @@ async fn intervene(
             return Err(refusal);
         }
     };
-    let closed = forge_answer["state"] == "closed";
-    let backing = if action == Action::Dequeue || closed {
-        interventions::settle(&mut tx, (request.project_id, request.number), action, now)
+    let backing = if let Action::Stop(stop) = action
+        && (stop == interventions::Action::Dequeue || forge_answer["state"] == "closed")
+    {
+        interventions::settle(&mut tx, (request.project_id, request.number), stop, now)
             .await
             .map_err(db)?
     } else {
-        // A merged pull request cannot be closed: nothing is settled.
+        // Enqueueing and closing an already merged PR do not settle waits.
         interventions::Backing {
             tasks: interventions::backing_tasks(&mut tx, request.project_id, request.number)
                 .await
@@ -233,7 +307,11 @@ async fn intervene(
             operations: vec![],
         }
     };
-    let response = json!({
+    let audit_id = match action {
+        Action::Stop(_) => Uuid::new_v4(),
+        Action::Enqueue(_) => enqueue_audit_id,
+    };
+    let mut response = json!({
         "operation_id": request.operation_id,
         "action": action.as_str(),
         "project_id": request.project_id,
@@ -245,27 +323,38 @@ async fn intervene(
         "forge": forge_answer,
         "settlement": backing.to_json(),
     });
-    interventions::record(
-        &mut tx,
-        &Receipt {
-            operation_id: request.operation_id,
-            action,
-            project_id: request.project_id,
-            repository: &repo,
-            number: request.number,
-            reason: &request.reason,
-            caller_kind: caller.kind,
-            caller_id: caller.id,
-            payload_digest: &digest,
-            tasks: &backing.tasks,
-            response: &response,
-            recorded_at_ms: now,
-        },
-    )
-    .await
-    .map_err(db)?;
-    let mut target = target(response["forge"].clone());
-    target["settlement"] = response["settlement"].clone();
+    let target = match action {
+        Action::Stop(stop) => {
+            interventions::record(
+                &mut tx,
+                &Receipt {
+                    operation_id: request.operation_id,
+                    action: stop,
+                    project_id: request.project_id,
+                    repository: &repo,
+                    number: request.number,
+                    reason: &request.reason,
+                    caller_kind: caller.kind,
+                    caller_id: caller.id,
+                    payload_digest: &digest,
+                    tasks: &backing.tasks,
+                    response: &response,
+                    recorded_at_ms: now,
+                },
+            )
+            .await
+            .map_err(db)?;
+            let mut target = target(response["forge"].clone());
+            target["settlement"] = response["settlement"].clone();
+            target
+        }
+        Action::Enqueue(head) => {
+            response["expected_head_sha"] = json!(head);
+            let mut target = response.clone();
+            target["request_digest"] = json!(digest);
+            target
+        }
+    };
     Audit {
         id: audit_id,
         caller,
@@ -287,6 +376,14 @@ fn refusal(error: &GitHubApiError) -> (&'static str, AppError) {
     let text = crate::platform_diagnostics::scrub(&error.to_string());
     let text: String = text.chars().take(512).collect();
     match error {
+        GitHubApiError::AppPermissionMissing => (
+            "app_permission_missing",
+            AppError::PullRequestInterventionRefused("app_permission_missing", text),
+        ),
+        GitHubApiError::PullRequestDraft => (
+            "pull_request_draft",
+            AppError::PullRequestInterventionRefused("pull_request_draft", text),
+        ),
         GitHubApiError::NotFound => (
             "pull_request_not_found",
             AppError::NotFound("the forge has no such pull request".into()),
@@ -309,20 +406,21 @@ fn refusal(error: &GitHubApiError) -> (&'static str, AppError) {
     }
 }
 
-struct Audit {
+struct Audit<'a> {
     id: Uuid,
     caller: Caller,
-    action: Action,
+    action: Action<'a>,
     project: Uuid,
     operation: Uuid,
     task: Option<Uuid>,
 }
-impl Audit {
+impl Audit<'_> {
     const INSERT: &'static str = "INSERT INTO command_audit(audit_id,recorded_at_ms,caller_kind,caller_id,task_id,project_id,command,grant_operation,target,decision,reason_code,operation_id,request_id) VALUES($1,$2,$3,$4,$5,$6,$7,'pull_request.admin',$8,$9,$10,$11,$1)";
     fn command(&self) -> &'static str {
         match self.action {
-            Action::Close => "pull_request.close",
-            Action::Dequeue => "pull_request.dequeue",
+            Action::Stop(interventions::Action::Close) => "pull_request.close",
+            Action::Stop(interventions::Action::Dequeue) => "pull_request.dequeue",
+            Action::Enqueue(_) => "pull_request.enqueue",
         }
     }
     async fn insert(

@@ -46,7 +46,7 @@ mod environment_commands;
 mod integration;
 mod messages;
 mod requests;
-mod routing;
+pub(in crate::playbooks) mod routing;
 mod work;
 pub use delivery_commands::{DeliveryOps, ServerDelivery};
 pub use delivery_decisions::{DeliverySettlement, ServerSettlement};
@@ -215,6 +215,24 @@ impl Service {
         revision: i64,
         intent: &Intent,
     ) -> Result<HostResult> {
+        let mut contextual = self.clone();
+        if cfg!(feature = "scoped_playbooks") && contextual.execution_project.is_none() {
+            let project = self.run_project(&intent.run).await?;
+            let namespace = self.inspection_namespace(Some(project)).await?;
+            contextual.execution_project = Some(project);
+            contextual.execution_workspace = Some(namespace.workspace_id);
+        }
+        contextual
+            .host_dispatch_context(owner, id, revision, intent)
+            .await
+    }
+    async fn host_dispatch_context(
+        &self,
+        owner: &RuntimeOwner,
+        id: Uuid,
+        revision: i64,
+        intent: &Intent,
+    ) -> Result<HostResult> {
         let command = HostIntent::new(id, revision, intent);
         match intent.command.name.as_str() {
             name if aq_playbook_host::plugins::command_plugin(name).is_some() => {
@@ -320,7 +338,7 @@ impl Service {
             Some(task) => routing::task_location(&mut **tx, task).await?,
             None => None,
         };
-        let project = located.map_or(self.namespace.project_id, |(_, project)| project);
+        let project = located.map_or(self.project_id(), |(_, project)| project);
         aq_playbook_domain::host_rejection::notify_supervisor(
             tx,
             self.current_time(),
