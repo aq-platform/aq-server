@@ -46,10 +46,10 @@ pub(super) async fn closes_cycle(
          JOIN project_execution_bindings s ON s.project_id=d.subject_project
          WHERE d.removed_by_operation IS NULL",
     )
-    .fetch_all(db)
+    .fetch_all(&mut *db)
     .await
     .map_err(crate::error::db)?;
-    let mut cross = BTreeMap::<Endpoint, Vec<(Endpoint, Uuid)>>::new();
+    let mut edges = BTreeMap::<Endpoint, Vec<(Endpoint, Uuid, bool)>>::new();
     // Only visit workspaces that can reach the blocker by crossing projects.
     let mut reachable = BTreeSet::from([blocker.0]);
     loop {
@@ -65,16 +65,38 @@ pub(super) async fn closes_cycle(
     }
     for (from_workspace, from, to_workspace, to, to_project) in rows {
         if reachable.contains(&to_workspace) {
-            cross
-                .entry((from_workspace, from))
-                .or_default()
-                .push(((to_workspace, to), to_project));
+            edges.entry((from_workspace, from)).or_default().push((
+                (to_workspace, to),
+                to_project,
+                true,
+            ));
         }
     }
     if !reachable.contains(&subject.0)
-        || (!cross_project && !cross.keys().any(|(workspace, _)| *workspace == subject.0))
+        || (!cross_project && !edges.keys().any(|(workspace, _)| *workspace == subject.0))
     {
         return Ok(false);
+    }
+    // A dispatched local write can still take effect or be replayed after its
+    // response is lost. Include those edges while their outcome is unresolved.
+    let workspaces: Vec<_> = reachable.into_iter().collect();
+    let pending: Vec<(Uuid, Uuid, Uuid, Uuid)> = sqlx::query_as(
+        "SELECT i.workspace_id, (e->>'source')::uuid, (e->>'target')::uuid, i.project_id
+         FROM dashboard_graph_intents i JOIN dashboard_operations d USING (operation_id)
+         CROSS JOIN LATERAL jsonb_array_elements(convert_from(i.body, 'UTF8')::jsonb->'operations') e
+         WHERE i.workspace_id=ANY($1) AND d.kind='task.dependency.add'
+           AND d.disposition IN ('pending','unknown')
+           AND e->>'op'='add_edge' AND e->>'edge_type'='blocks'",
+    )
+    .bind(&workspaces)
+    .fetch_all(db)
+    .await
+    .map_err(crate::error::db)?;
+    for (workspace, from, to, project) in pending {
+        edges
+            .entry((workspace, from))
+            .or_default()
+            .push(((workspace, to), project, false));
     }
     let mut queue = VecDeque::from([(subject, cross_project)]);
     let mut seen = BTreeSet::new();
@@ -87,8 +109,8 @@ pub(super) async fn closes_cycle(
         if at == blocker && mixed {
             return Ok(true);
         }
-        if let Some(next) = cross.get(&at) {
-            for &(node, project) in next {
+        if let Some(next) = edges.get(&at) {
+            for &(node, project, crosses_project) in next {
                 let present = match live.entry((node, project)) {
                     std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
                     std::collections::btree_map::Entry::Vacant(entry) => {
@@ -96,10 +118,7 @@ pub(super) async fn closes_cycle(
                     }
                 };
                 if present {
-                    if node == blocker {
-                        return Ok(true);
-                    }
-                    queue.push_back((node, true));
+                    queue.push_back((node, mixed || crosses_project));
                 }
             }
         }

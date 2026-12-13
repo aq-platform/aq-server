@@ -242,3 +242,51 @@ async fn cross_project_dependency_remove_cycle_and_authority() {
     assert_eq!(t.readiness().await["state"], "ready");
     assert!(t.fixture.posts().is_empty());
 }
+
+#[tokio::test]
+async fn cross_project_cycle_check_includes_unresolved_local_writes() {
+    let t = Tasks::new().await;
+    let (_, added) = t.fixture.act(&t.add(t.blocker)).await;
+    assert_eq!(added["data"]["disposition"], "confirmed", "{added}");
+
+    let predecessor = Uuid::new_v4();
+    let local = node(predecessor, t.workspace, "task", 1);
+    t.fixture.put(local.clone());
+    t.fixture
+        .graph
+        .contexts
+        .lock()
+        .unwrap()
+        .insert(predecessor, context(local, vec![]));
+    let add_in_other = |subject, blocker, project| {
+        action(
+            "task.dependency.add",
+            Subject::Task(subject, "1"),
+            json!({"operation_id":Uuid::new_v4(),"expected_version":"1","project_id":t.other,
+                "blocker_id":blocker,"blocker_project_id":project}),
+        )
+    };
+    // Graph gives no receipt. The local edge could still appear on replay.
+    t.fixture.reply(
+        503,
+        json!({"error":{"code":"unavailable","message":"unavailable"}}),
+    );
+    let (_, local) = t
+        .fixture
+        .act(&add_in_other(t.blocker, predecessor, t.other))
+        .await;
+    assert_eq!(local["data"]["disposition"], "unknown", "{local}");
+    assert_eq!(t.fixture.posts().len(), 1);
+
+    let (_, cycle) = t
+        .fixture
+        .act(&add_in_other(predecessor, t.subject, t.fixture.project()))
+        .await;
+    assert_eq!(cycle["data"]["disposition"], "rejected", "{cycle}");
+    assert_eq!(cycle["data"]["reason"], "dependency_cycle", "{cycle}");
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM cross_project_task_dependencies")
+        .fetch_one(&t.fixture.f.db.pool().await)
+        .await
+        .unwrap();
+    assert_eq!(rows, 1);
+}

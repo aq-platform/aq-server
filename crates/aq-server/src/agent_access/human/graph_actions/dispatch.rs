@@ -123,9 +123,13 @@ impl<P: GraphPayload> Dispatch<'_, P> {
         }
         let edge = async {
             // Serialize cycle checks with both kinds of dependency writes.
+            // Queue locally before acquiring a connection so writers waiting
+            // on PostgreSQL leave connections for the active writer's reads.
+            let _writer;
             let _lock = if let Some(change) = self.payload.dependency()
                 && dependencies::available(self.state)
             {
+                _writer = graph.dependency_writes.lock().await;
                 let tx = dependencies::lock(&self.state.store.pool)
                     .await
                     .map_err(crate::error::db)?;

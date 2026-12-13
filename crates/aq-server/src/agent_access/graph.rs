@@ -668,6 +668,7 @@ mod tests {
             });
             let rt = Runtime {
                 mutation_actor: None,
+                dependency_writes: Default::default(),
                 client: reqwest::Client::new(),
                 url: format!("http://{address}").parse().unwrap(),
                 token: "ordinary-service-token-0000000000000000".into(),

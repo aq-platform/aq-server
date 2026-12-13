@@ -675,6 +675,7 @@ mod tests {
             });
             let rt = Runtime {
                 mutation_actor: Some("fixture".into()),
+                dependency_writes: Default::default(),
                 client: reqwest::Client::new(),
                 url: format!("http://{address}/").parse().unwrap(),
                 token: "fixture-token".into(),
