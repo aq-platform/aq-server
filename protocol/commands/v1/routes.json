@@ -61,6 +61,7 @@
     {"path": "/api/projects", "class": "owner_admin", "note": "Owner-only (RequireOwner/DashboardUser) administration or REST mutation outside the command surface."},
     {"path": "/api/projects/{project}/tasks/{task}/results/{report}/workspace-delivery", "class": "owner_admin", "note": "Human installation owner only. Scope is the exact retained Home task result and the approved target repository; delegated supervisors cannot attest or publish."},
     {"path": "/api/projects/{id}/eligibility", "class": "owner_admin", "note": "Owner-only (RequireOwner/DashboardUser) administration or REST mutation outside the command surface."},
+    {"path": "/api/projects/{target}/workspace-requests/{request}", "class": "owner_admin", "note": "Owner-only (RequireOwner) read of one workspace source request for review at its target project."},
     {"path": "/api/repositories/adopt", "class": "owner_admin", "note": "Owner-only adoption of an existing project binding, also available through aq-server adopt-repository. Checks repository identity, binding generation and retained source."},
     {"path": "/api/reviews/combined", "class": "owner_admin", "note": "Owner-only (RequireOwner/DashboardUser) administration or REST mutation outside the command surface."},
     {"path": "/api/reviews/combined/prepare", "class": "owner_admin", "note": "Owner-only (RequireOwner/DashboardUser) administration or REST mutation outside the command surface."},
