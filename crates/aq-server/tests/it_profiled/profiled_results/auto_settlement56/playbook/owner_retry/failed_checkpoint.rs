@@ -173,6 +173,11 @@ async fn revoked_or_cancelled_results_are_not_reannounced_at_later_delivery_tick
         .unwrap();
         assert!(planned.failed.is_empty());
         assert_eq!(planned.due.len(), 1);
+        assert!(
+            port.lock_announcement(&mut conn, &planned.due[0].pending)
+                .await
+                .unwrap()
+        );
         delivery_store::sent(&mut conn, &planned.due[0], NOW as i64, Uuid::new_v4())
             .await
             .unwrap();
@@ -186,6 +191,13 @@ async fn revoked_or_cancelled_results_are_not_reannounced_at_later_delivery_tick
                 .bind(h.attempt).execute(&h.pool).await.unwrap();
         }
         let mut conn = h.pool.acquire().await.unwrap();
+        // A result planned before authority ended must also be refused at enqueue.
+        assert!(
+            !port
+                .lock_announcement(&mut conn, &planned.due[0].pending)
+                .await
+                .unwrap()
+        );
         for elapsed in [0, 120_000, 240_000, 3_600_000] {
             let planned = delivery_store::plan(
                 &mut conn,

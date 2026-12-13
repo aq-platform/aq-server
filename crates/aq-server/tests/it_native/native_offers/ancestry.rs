@@ -1689,8 +1689,16 @@ async fn policy_held_failure() -> (Fixture, NativeOffer, Uuid) {
 
 #[tokio::test]
 async fn quarantined_cancelled_result_retry_recovers_and_offers_the_retained_head() {
+    for outcome in [
+        aq_admission::transport::ProcessOutcome::Failed,
+        aq_admission::transport::ProcessOutcome::Cancelled,
+    ] {
+        quarantined_result_retry(outcome).await;
+    }
+}
+
+async fn quarantined_result_retry(outcome: aq_admission::transport::ProcessOutcome) {
     use super::handoff::{self, Completion};
-    use aq_admission::transport::ProcessOutcome;
     use aq_server::profiled_execution::{cancellation, replacement};
 
     let (mut f, first) = pushed_result_fixture().await;
@@ -1715,13 +1723,7 @@ async fn quarantined_cancelled_result_retry_recovers_and_offers_the_retained_hea
     )
     .await
     .unwrap();
-    handoff::record_result_after_start(
-        &f.case,
-        &start,
-        MERGE,
-        Completion::Pushed(ProcessOutcome::Cancelled),
-    )
-    .await;
+    handoff::record_result_after_start(&f.case, &start, MERGE, Completion::Pushed(outcome)).await;
     let facts = || async {
         sqlx::query_as::<_, (String, String)>("SELECT state#>>'{retention,kind}',state#>>'{effects,kind}' FROM profiled_authority_hot WHERE attempt_id=$1")
             .bind(predecessor).fetch_one(&pool).await.unwrap()
