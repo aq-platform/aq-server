@@ -147,12 +147,16 @@ pub(super) async fn require_base(
 ) -> Result<(), AppError> {
     let admission = &source.admission;
     let observed_base = (
+        admission.project_id,
+        admission.project_revision,
         admission.repository_id,
         admission.repository_binding_generation,
         admission.resolved_object.hex.as_str(),
     );
     if observed_base
         == (
+            export.project_id,
+            export.project_revision,
             export.repository_id,
             export.binding_generation,
             export.base.hex.as_str(),
