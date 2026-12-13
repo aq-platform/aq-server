@@ -63,3 +63,63 @@ After rework, the same command passes all ten result-facts tests on PostgreSQL,
 including all three previously failing cases. These assert the deadline
 boundary, terminal evidence and claim release, late source retention, and
 continued protection when the effect ledger is absent.
+
+The restart fixture also covers a confirmed receipt arriving after the report:
+`node_restart_handoff_keeps_a_late_confirmed_source_receipt`. Both retention
+cases assert the exact import receipt identity, rather than only the retention
+kind. Both source-loss cases assert that terminal evidence carries the report's
+exact stop receipt and original reconcile deadline.
+
+## Supplied-tree validation (2026-12-13)
+
+On disposable PostgreSQL 15.19 (Debian 15.19-0+deb12u1), with
+`CARGO_TARGET_DIR=/tmp/aq-target` and `DATABASE_URL` set to the loopback test
+database, this command passed 11 tests with no failures:
+
+```sh
+cargo test -p aq-server --test it_profiled --locked -- result_facts:: --nocapture
+```
+
+This includes the three previously failing cases:
+
+- `cancelled_dirty_handoff_records_terminal_source_unavailable_at_deadline`
+- `cancelled_handoff_keeps_a_late_confirmed_source_receipt`
+- `node_restart_dirty_handoff_records_terminal_source_unavailable_at_deadline`
+
+An initial invocation without `DATABASE_URL` failed all 11 at database setup;
+the successful run above used the disposable database. A clone of the migrated
+test template had 280 distinct `schema_migrations` rows, covering 1 through 280,
+`meta.state_format_version=280`, all five entries 273 through 277, and an enabled
+`native_incarnation_guard` trigger. `python3 scripts/migration_catalog.py`
+also returned 280. No migrations or incarnation guards were edited.
+
+The runner identifies the supplied tree as retained candidate
+`25d67d9d2e11eb1634216daadb72fbc76e34bfec` integrated with main
+`ee480b65b1221bd24c708286ee071a7c6782af4c`. This sandbox has neither Git
+metadata nor `/aq/main`, so the ancestry of published PR #742 head
+`5ad222a11cf291848f3d759b3206d4c14901f565` and the combined tree cannot be
+independently verified here. These checks validate the supplied files, not a
+newly published commit. No commit, push, PR update or enqueue was performed.
+
+Additional checks on the same supplied source tree:
+
+| Command | Outcome |
+| --- | --- |
+| `cargo test -p aq-server --test it_profiled --locked` | 471 passed, zero failed, four ignored |
+| `cargo test -p aq-server --test it_schema --locked -- migration_catalog:: --nocapture` | Eight passed, zero failed |
+| `cargo test -p aq-server --locked --features recovery-test-support --test it_server -- execution::` | 32 passed, zero failed |
+| `cargo test -p aq-server --locked --features recovery-test-support --test it_server -- readiness::` | Six passed, zero failed |
+| `cargo fmt --all --check` | Passed |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed |
+| `cargo clippy -p aq-server --locked --features recovery-test-support --lib --test it_server -- -D warnings` | Passed |
+| `cargo clippy -p aq-updater --all-targets --locked --features test-verifier -- -D warnings` | Passed |
+| `python3 scripts/build-budget.py` | Ceilings passed: 74 test binaries (limit 75), aq-server 147516 lines (limit 150000); comparison with main unavailable |
+| `python3 scripts/renumber-migrations.py --check` | Could not compare: no Git repository or `origin/main` |
+
+The four ignored profiled tests require an explicitly pinned Graph binary or
+retained aq-git/Git 2.56.0 executables. The other integration binaries and
+CodeScene were not run. Tests use real PostgreSQL; the ownership-only launch
+shim needed by this sandbox's unprivileged root UID mapping applies only to
+the disposable PostgreSQL processes. It does not change SQL guards or server
+code. PostgreSQL packages, database data, build artifacts and test logs stayed
+under `/tmp`.

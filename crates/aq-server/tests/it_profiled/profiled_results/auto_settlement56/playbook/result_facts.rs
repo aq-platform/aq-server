@@ -479,11 +479,17 @@ async fn interrupted_dirty_handoff(cancelled: bool, retained: bool, missing_ledg
                 .unwrap()
                 .is_empty()
         );
-        let (held, retention): (bool, String) = sqlx::query_as(
-            "SELECT a.holds_task,h.state#>>'{retention,kind}' FROM execution_attempts a JOIN profiled_authority_hot h USING(attempt_id) WHERE attempt_id=$1",
+        let (held, retention): (bool, Value) = sqlx::query_as(
+            "SELECT a.holds_task,h.state->'retention' FROM execution_attempts a JOIN profiled_authority_hot h USING(attempt_id) WHERE attempt_id=$1",
         ).bind(attempt).fetch_one(&pool).await.unwrap();
         assert!(held);
-        assert_eq!(retention == "retained", retained);
+        assert_eq!(retention["kind"] == "retained", retained);
+        if retained {
+            assert_eq!(
+                retention["receipt"]["id"],
+                json!(format!("aq.git-import-receipt/{source}"))
+            );
+        }
         let terminal: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM profiled_stopped_dispositions WHERE attempt_id=$1",
         )
@@ -532,6 +538,8 @@ async fn interrupted_dirty_handoff(cancelled: bool, retained: bool, missing_ledg
             .await
             .unwrap();
     assert_eq!(evidence["source_disposition"], "source_unavailable");
+    assert_eq!(evidence["stopped"], json!(receipt.stopped_receipt));
+    assert_eq!(evidence["source_deadline_ms"], json!(deadline));
     assert_eq!(
         evidence["report"]["id"],
         json!(format!("aq.result-record/{}", report.report_id))
@@ -568,6 +576,11 @@ async fn node_restart_dirty_handoff_records_terminal_source_unavailable_at_deadl
 #[tokio::test]
 async fn cancelled_handoff_keeps_a_late_confirmed_source_receipt() {
     interrupted_dirty_handoff(true, true, false).await;
+}
+
+#[tokio::test]
+async fn node_restart_handoff_keeps_a_late_confirmed_source_receipt() {
+    interrupted_dirty_handoff(false, true, false).await;
 }
 
 #[tokio::test]
