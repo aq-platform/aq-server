@@ -294,8 +294,9 @@ mod tests {
             .allowed_models
             .as_ref()
             .unwrap();
-        assert_eq!(models.len(), 25);
-        assert!(models.iter().any(|m| m == "gemini-3.8-flash-medium"));
+        assert_eq!(models.len(), 14);
+        assert!(models.iter().any(|m| m == "gemini-4-carbon-medium"));
+        assert!(!models.iter().any(|m| m.starts_with("gemini-3.")));
         assert!(models.iter().all(|m| {
             m.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))

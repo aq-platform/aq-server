@@ -273,7 +273,7 @@ fn event(id: &str, at: &str, reason: Option<&str>) -> Value {
 
 fn recovery_look(head: &str, events: &[Value]) -> Value {
     json!({"data": {"repository": {"pullRequest": {
-        "id": "PR_7", "isMergeQueueEnabled": true, "state": "OPEN",
+        "id": "PR_7", "isDraft": false, "isMergeQueueEnabled": true, "state": "OPEN",
         "headRefOid": head, "baseRefName": "main", "baseRefOid": sha('c'),
         "mergeQueueEntry": null, "timelineItems": {"nodes": events}
     }}}})
@@ -754,4 +754,40 @@ async fn an_enqueue_reports_position_and_time_from_the_same_entry() {
             (entry_head == sha('a')).then_some(Some(4))
         );
     }
+}
+
+/// Automatic delivery uses the lower-level GraphQL helper. It must never
+/// dispatch the owner/global-only pull_request.enqueue operator command.
+#[tokio::test]
+async fn automatic_enqueue_never_calls_the_operator_command() {
+    let git = FakeGit::start(healthy);
+    let (delivery, mock) = delivery(&git).await;
+    queued(&mock, None, None);
+    enqueued_at(&mock, AFTER, &sha('a'));
+    assert_eq!(
+        merge(&delivery, false, 0).await,
+        Step::Retry("enqueued in the merge queue".into())
+    );
+    let seen = mock.seen();
+    let calls: Vec<_> = seen
+        .iter()
+        .skip(1)
+        .map(|r| (r.method.as_str(), r.path.as_str()))
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            ("GET", "/api/v3/repos/Acme/widgets/pulls/7"),
+            ("POST", "/api/graphql"),
+            ("POST", "/api/graphql"),
+        ]
+    );
+    assert!(seen.iter().all(
+        |r| !r.path.contains("enqueue") && !r.body.to_string().contains("pull_request.enqueue")
+    ));
+    assert_eq!(
+        seen.last().unwrap().body["variables"],
+        json!({"id": "PR_7", "head": sha('a')})
+    );
+    assert!(git.operations().is_empty());
 }

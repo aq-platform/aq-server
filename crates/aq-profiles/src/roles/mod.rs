@@ -26,7 +26,8 @@ pub use startup::{
     StartupError, StartupInput, StartupPart, StartupText, assemble_startup, describe_breakdown,
 };
 pub use validate::{
-    DocumentLimits, DocumentSet, Problem, Snapshot, SourceDocument, compile, validate,
+    DocumentLimits, DocumentSet, Problem, ProblemReason, Snapshot, SourceDocument, compile,
+    validate,
 };
 
 /// The harnesses an execution profile or candidate may name (spec 0014 §5.3):

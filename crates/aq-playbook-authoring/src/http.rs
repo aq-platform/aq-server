@@ -28,7 +28,7 @@ where
     O: FromRequestParts<S> + Into<Uuid> + Send + 'static,
     E: From<Error> + IntoResponse + 'static,
 {
-    Router::new()
+    let routes = Router::new()
         .route(
             "/api/playbooks/sources",
             get(list::<S, O, E>).post(register::<S, O, E>),
@@ -50,7 +50,10 @@ where
         .route(
             "/api/playbooks/sources/routing/recompile",
             post(recompile_routing::<S, O, E>),
-        )
+        );
+    #[cfg(feature = "scoped_playbooks")]
+    let routes = routes.merge(crate::library::routes::<S, O, E>());
+    routes
 }
 
 async fn recompile_routing<S: Server, O: Into<Uuid>, E: From<Error>>(

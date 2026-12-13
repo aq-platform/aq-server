@@ -9,7 +9,7 @@ description = "Central delivery primitives over the aq-git socket: candidates, p
 async-trait.workspace = true
 aq-agent-api = { path = "../aq-agent-api" }
 aq-admission = { path = "../aq-admission", version = "=0.1.13" }
-aq-dashboard-contract = { path = "../aq-dashboard-contract", version = "=0.1.0" }
+aq-dashboard-contract = { path = "../aq-dashboard-contract", version = "=0.1.1" }
 aq-role-settings = { path = "../aq-role-settings" }
 aq-worker-protocol.workspace = true
 base64.workspace = true
@@ -23,7 +23,7 @@ http-body-util.workspace = true
 hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 jsonwebtoken.workspace = true
-nix.workspace = true
+nix = { workspace = true, features = ["dir"] }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

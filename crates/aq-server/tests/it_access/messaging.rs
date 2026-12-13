@@ -39,6 +39,22 @@ fn mailbox(e: &Env, session: bool) -> Value {
 fn message(r: Value) -> Value {
     json!({"operation_id":Uuid::new_v4(),"message_id":Uuid::new_v4(),"thread_id":Uuid::new_v4(),"recipient":r,"body":"Please inspect the retained source."})
 }
+#[tokio::test]
+async fn host_exec_refuses_an_authenticated_worker_attempt() {
+    let e = setup().await;
+    let (status, body) = send(
+        &e.app,
+        "/api/v1/commands/host.exec",
+        Some(&e.token),
+        Some(
+            json!({"operation_id":Uuid::new_v4(),"reason":"Check host","params":{"command":"pwd"}}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "scope_denied");
+    assert_eq!(body["effect"], "not_applied");
+}
 async fn list(e: &Env, r: Value, after: &str) -> (StatusCode, Value) {
     send(
         &e.app,

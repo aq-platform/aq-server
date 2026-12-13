@@ -23,13 +23,21 @@
     },
     {
       "path": "harness-catalog.json",
-      "bytes": 10000,
-      "sha256": "6898e11e102e5bb6306ee8a4a4eaea037cac3b5a462fb27cd1f1119fdc19768e"
+      "bytes": 9617,
+      "sha256": "5605f215521ad219e9099f9fbc2ef056db841909d6e2aa697f8d5b6984334a11",
+      "upstream_bytes": 10000,
+      "upstream_sha256": "6898e11e102e5bb6306ee8a4a4eaea037cac3b5a462fb27cd1f1119fdc19768e"
     },
     {
       "path": "src/lib.rs",
-      "bytes": 12461,
-      "sha256": "52980f79975df072384c290a33003ece015e5790cc31f19937f44010801aa970"
+      "bytes": 12529,
+      "sha256": "6825a2365c3ec8bc34634ee7e8ad630b527009f77e1ecaa1c2c3a16d7932a324",
+      "upstream_bytes": 12461,
+      "upstream_sha256": "52980f79975df072384c290a33003ece015e5790cc31f19937f44010801aa970"
     }
+  ],
+  "local_modifications": [
+    "harness-catalog.json: remove retired Antigravity gemini-3.8/3.7/3.6/3.1 models (operator report 2026-12-13); retain Gemini 4 allowlist.",
+    "src/lib.rs: align catalog assertions with the retired Antigravity model removal."
   ]
 }

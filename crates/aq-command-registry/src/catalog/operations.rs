@@ -6,6 +6,21 @@ use super::*;
 const PULL_REQUEST_INTERVENTION: &str = r#"{"type":"object","additionalProperties":false,"required":["operation_id","project_id","number","reason"],"properties":{"operation_id":{"type":"string","format":"uuid","description":"Your ID for this intervention; repeat it to retry safely"},"project_id":{"type":"string","format":"uuid","description":"The project whose onboarded repository holds the pull request"},"number":{"type":"integer","minimum":1,"maximum":1000000000,"description":"The pull request number"},"reason":{"type":"string","minLength":1,"maxLength":2048,"description":"Why; recorded in the audit log"}}}"#;
 
 pub(super) const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        supervisor: Some(Route::post(
+            "/api/v1/commands/host.exec",
+            Body::Local,
+            Params::Inline(
+                r#"{"type":"object","additionalProperties":false,"required":["operation_id","reason","command"],"properties":{"operation_id":{"type":"string","format":"uuid"},"reason":{"type":"string","minLength":1,"maxLength":1024},"command":{"type":"string","minLength":1,"maxLength":8192},"cwd":{"type":"string","maxLength":4096,"description":"Absolute host working directory, or omit for the execution user's home"}}}"#,
+            ),
+        )),
+        ..mutation(
+            "host.exec",
+            "host.exec",
+            TargetRule::Own,
+            "Run a bounded shell command on the AQ host as the dedicated host user. Global supervisor only, off until the owner enables host_exec_enabled in Settings. Supply a reason and operation_id. Repeat the same request to recover its result.",
+        )
+    },
     owner_write("observation.parser.upload", "intelligence.admin", "Stage bounded archive or transcript chunks for parser qualification; actor-bound and retryable by upload_id and byte_offset; returns next_offset", post_route("/api/intelligence/parsers/upload", &[], r#"{"type":"object","additionalProperties":false,"required":["upload_id","kind","byte_offset","data_base64"],"properties":{"upload_id":{"type":"string","format":"uuid"},"kind":{"enum":["archive","transcript"]},"byte_offset":{"type":"integer","minimum":0},"data_base64":{"type":"string","maxLength":32768,"description":"At most 24576 decoded bytes; retry identical bytes at the same offset"}}}"#)),
 
     read("observation.parser.check", "intelligence.admin", TargetRule::Own, "Report parser drift per harness for every enrolled worker revision against the effective catalog; unknown releases require registration").with_owner(Some(post_route("/api/intelligence/parsers/check", &[], r#"{"type":"object","additionalProperties":false,"properties":{},"required":[]}"#))),
@@ -17,7 +32,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     owner_write(
         "source.exports.orphans",
         "source.admin",
-        "List aged pending source reservations without a live owner; defaults to dry run. Set dry_run=false to release the listed reservations. Each call handles at most 64; repeat for further pages",
+        "Reconcile aged orphaned and settled source exports and delete released aq-git bundles. Defaults to dry run. Set dry_run=false to apply. Each pass handles up to 64 releases and 64 pending deletions",
         post_route(
             "/api/source-exports/orphans",
             &[],
@@ -55,6 +70,16 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "pull_request.admin",
         "Take a pull request of the project's onboarded GitHub repository out of the merge queue with AQ's GitHub App. The pull request stays open. Give a reason to keep in the audit log and the receipt. Running AQ check and merge waits end on the delivery driver's next pass and the playbook holds the result. Retry with the same operation_id (owner or global supervisor)",
         post_route("/api/pull-requests/dequeue", &[], PULL_REQUEST_INTERVENTION),
+    ),
+    owner_write(
+        "pull_request.enqueue",
+        "pull_request.admin",
+        "Put an open pull request of the project's onboarded GitHub repository into the merge queue with AQ's GitHub App. Give the full expected head SHA and a reason for the audit log. Refuses a changed head. Retry with the same operation_id (owner or global supervisor)",
+        post_route(
+            "/api/pull-requests/enqueue",
+            &[],
+            r#"{"type":"object","additionalProperties":false,"required":["operation_id","project_id","number","reason","expected_head_sha"],"properties":{"operation_id":{"type":"string","format":"uuid","description":"Your ID for this intervention; repeat it to retry safely"},"project_id":{"type":"string","format":"uuid","description":"The project whose onboarded repository holds the pull request"},"number":{"type":"integer","minimum":1,"maximum":1000000000,"description":"The pull request number"},"reason":{"type":"string","minLength":1,"maxLength":2048,"description":"Why; recorded in the audit log"},"expected_head_sha":{"type":"string","pattern":"^([0-9a-f]{40}|[0-9a-f]{64})$","description":"The full head commit to enqueue"}}}"#,
+        ),
     ),
     read(
         "performance.delivery.show",
