@@ -28,4 +28,4 @@ CREATE VIEW observation_active_transports AS
    AND o.state->>'current_boot_id'=x.state#>>'{identity,boot_id}'
    AND (g.node_id IS NULL OR l.through_sequence>g.worker_acknowledged_through);
 
-UPDATE meta SET value='284' WHERE key='state_format_version';
+UPDATE meta SET value='285' WHERE key='state_format_version';
