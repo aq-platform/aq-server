@@ -169,15 +169,7 @@ fn check_candidate_harnesses(r: &mut Report<'_>, c: &super::super::Candidate, fi
         .iter()
         .filter(|h| HARNESSES.contains(&h.as_str()))
     {
-        if aq_harness_catalog::catalog()
-            .harness(harness)
-            .is_some_and(|h| {
-                h.model_constraints
-                    .allowed_models
-                    .as_ref()
-                    .is_some_and(|models| !models.contains(&c.model))
-            })
-        {
+        if !crate::roles::model_allowed(harness, &c.model) {
             r.problems.push(Problem {
                 document: r.document.clone(),
                 field: field.into(),

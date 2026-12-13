@@ -85,6 +85,66 @@ pub async fn anchor(pool: &PgPool, operation: Uuid) -> Result<Option<Anchor>, sq
     .await
 }
 
+/// An owner retry grants one start. Delivery must not turn the result of that
+/// start into another approval. Never-granted offers do not consume the start;
+/// a fresh start or disposition ends the earlier lineage's restriction.
+pub async fn single_start_lineage(
+    conn: &mut PgConnection,
+    task: Uuid,
+    attempt: Uuid,
+) -> Result<bool, sqlx::Error> {
+    if !available(conn).await? {
+        return Ok(false);
+    }
+    let startup: bool =
+        sqlx::query_scalar("SELECT to_regclass('task_startup_overrides') IS NOT NULL")
+            .fetch_one(&mut *conn)
+            .await?;
+    let startup = if startup {
+        " OR EXISTS(SELECT 1 FROM task_startup_overrides o WHERE o.operation_id=i.operation_id AND o.task_id=i.task_id)"
+    } else {
+        ""
+    };
+    let query = concat!(
+        "SELECT EXISTS(SELECT 1 FROM owner_task_retry_intents i
+         LEFT JOIN execution_attempts a ON a.attempt_id=i.predecessor
+         JOIN execution_attempts b ON b.attempt_id=$2 AND b.task_id=i.task_id
+         WHERE i.task_id=$1 AND (i.released_at IS NOT NULL
+           OR EXISTS(SELECT 1 FROM task_limit_overrides o
+             WHERE o.operation_id=i.operation_id AND o.task_id=i.task_id){startup}) AND COALESCE(",
+        crate::current_lineage_sql!(generation "a"),
+        ",0) < ",
+        crate::current_lineage_sql!(generation "b"),
+        " AND NOT EXISTS(SELECT 1 FROM task_fresh_starts f
+           JOIN execution_attempts x ON x.attempt_id=f.attempt_id
+           WHERE f.task_id=$1 AND ",
+        crate::current_lineage_sql!(generation "x"),
+        " > COALESCE(",
+        crate::current_lineage_sql!(generation "a"),
+        ",0) AND ",
+        crate::current_lineage_sql!(generation "x"),
+        " < ",
+        crate::current_lineage_sql!(generation "b"),
+        ") AND NOT EXISTS(SELECT 1 FROM profiled_stopped_dispositions d
+           JOIN execution_attempts x ON x.attempt_id=d.attempt_id
+           WHERE d.task_id=$1 AND ",
+        crate::current_lineage_sql!(generation "x"),
+        " >= COALESCE(",
+        crate::current_lineage_sql!(generation "a"),
+        ",0) AND ",
+        crate::current_lineage_sql!(generation "x"),
+        " < ",
+        crate::current_lineage_sql!(generation "b"),
+        "))"
+    )
+    .replace("{startup}", startup);
+    sqlx::query_scalar(&query)
+        .bind(task)
+        .bind(attempt)
+        .fetch_one(conn)
+        .await
+}
+
 pub async fn authorized(
     conn: &mut PgConnection,
     operation: Uuid,
@@ -142,19 +202,20 @@ pub async fn wait_on(
     Ok(waiting)
 }
 
+/// Returns whether this transaction first recorded the operation's release evidence.
 pub async fn released(
     conn: &mut PgConnection,
     operation: Uuid,
     task: Uuid,
     predecessor: Uuid,
     now: DateTime<Utc>,
-) -> Result<(), sqlx::Error> {
+) -> Result<bool, sqlx::Error> {
     if !authorized(conn, operation, task, predecessor).await? {
         return Err(sqlx::Error::RowNotFound);
     }
     let result = sqlx::query(
-        "UPDATE owner_task_retry_intents SET released_at=COALESCE(released_at,$4)
-         WHERE operation_id=$1 AND task_id=$2 AND predecessor=$3",
+        "UPDATE owner_task_retry_intents SET released_at=$4
+         WHERE operation_id=$1 AND task_id=$2 AND predecessor=$3 AND released_at IS NULL",
     )
     .bind(operation)
     .bind(task)
@@ -162,10 +223,7 @@ pub async fn released(
     .bind(now)
     .execute(conn)
     .await?;
-    if result.rows_affected() != 1 {
-        return Err(sqlx::Error::RowNotFound);
-    }
-    Ok(())
+    Ok(result.rows_affected() == 1)
 }
 
 impl Anchor {

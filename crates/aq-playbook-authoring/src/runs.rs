@@ -153,11 +153,22 @@ struct Read {
 /// under the source's row lock, after checking that what was read is still
 /// current, so this holds across server processes.
 pub async fn requested<H: Host>(host: &H, source: &str) -> Result<Option<i64>> {
+    requested_at(host, source, None).await
+}
+
+pub(crate) async fn requested_at<H: Host>(
+    host: &H,
+    source: &str,
+    expected: Option<u64>,
+) -> Result<Option<i64>> {
     let pool = host.as_ref();
     store::require_parent(pool, source).await?;
     for _ in 0..READS {
         let record = (store::get(pool, source).await?).ok_or_else(|| not_found(source))?;
-        let (markdown, markdown_revision) = host.markdown(&record).await?;
+        if expected.is_some_and(|revision| revision != record.revision) {
+            return Err(Error::Conflict("The playbook revision changed".into()));
+        }
+        let (markdown, markdown_revision) = crate::source::markdown(host, &record).await?;
         let facts = host.facts(&record).await?;
         let read = Read {
             revision: i64::try_from(markdown_revision)
@@ -166,7 +177,15 @@ pub async fn requested<H: Host>(host: &H, source: &str) -> Result<Option<i64>> {
             facts: facts_digest(&facts),
             record: record_digest(&record),
         };
-        if let Some(run) = record_read(pool, source, record.revision, &read).await? {
+        if let Some(run) = record_read(
+            pool,
+            source,
+            record.revision,
+            &read,
+            cfg!(feature = "scoped_playbooks") && expected.is_some(),
+        )
+        .await?
+        {
             return Ok(run);
         }
     }
@@ -182,6 +201,7 @@ async fn record_read(
     source: &str,
     record_revision: u64,
     read: &Read,
+    force: bool,
 ) -> Result<Option<Option<i64>>> {
     let mut tx = pool.begin().await?;
     let row: Option<(i64, i64)> = sqlx::query_as(
@@ -195,7 +215,7 @@ async fn record_read(
     if revision(stored)? != record_revision {
         return Ok(None);
     }
-    if read.revision < seen {
+    if !cfg!(feature = "scoped_playbooks") && read.revision < seen {
         tracing::debug!(
             source,
             "authoring request read older Markdown than one before it"
@@ -219,7 +239,7 @@ async fn record_read(
     .bind(&read.record)
     .fetch_one(&mut *tx)
     .await?;
-    if unchanged {
+    if unchanged && !force {
         tracing::debug!(source, "playbook source unchanged since its active run");
         supersede(&mut *tx, source, i64::MAX, now).await?;
         tx.commit().await?;
@@ -249,7 +269,8 @@ impl Read {
     async fn insert(&self, db: &mut sqlx::PgConnection, source: &str, now: i64) -> Result<i64> {
         let id: i64 = sqlx::query_scalar(
             "INSERT INTO playbook_authoring_runs(source_id,source_revision,source_digest,
-            facts_digest,record_digest,created_at_ms) VALUES($1,$2,$3,$4,$5,$6) RETURNING id",
+            facts_digest,record_digest,created_at_ms,description) VALUES($1,$2,$3,$4,$5,$6,
+            (SELECT CASE WHEN $7 THEN COALESCE(description_markdown,markdown) ELSE NULL END FROM playbook_sources WHERE id=$1)) RETURNING id",
         )
         .bind(source)
         .bind(self.revision)
@@ -257,6 +278,7 @@ impl Read {
         .bind(&self.facts)
         .bind(&self.record)
         .bind(now)
+        .bind(cfg!(feature = "scoped_playbooks"))
         .fetch_one(&mut *db)
         .await?;
         supersede(&mut *db, source, id, now).await?;
