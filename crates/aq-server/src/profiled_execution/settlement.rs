@@ -18,7 +18,6 @@ mod reopen;
 pub(crate) use automatic::checkpoint::complete as complete_checkpoint;
 pub(crate) use automatic::deliverable::source_locked as checkpoint_source;
 pub(crate) use automatic::independent;
-pub(crate) use automatic::recover_held_for_retry_exact;
 pub(crate) use automatic::require_squash_eligible;
 pub use automatic::settle_after_record;
 pub use automatic::{
@@ -31,6 +30,7 @@ pub(crate) use automatic::{
     record_delivered_facts, reviewed_overlap_owner_gates, reviewed_revision_owner_gates,
     settle_workspace_checkpoint_locked,
 };
+pub(crate) use automatic::{recover_held_for_retry_exact, refresh_stopped_facts_locked};
 pub use facts::record_facts;
 pub(super) use facts::record_facts_locked;
 pub(crate) use reopen::recover_unretained_completion;

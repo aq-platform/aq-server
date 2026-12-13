@@ -398,7 +398,7 @@ pub(crate) async fn delivered_without_facts(
     .map_err(db)
 }
 
-pub(super) async fn refresh_stopped_facts_locked(
+pub(crate) async fn refresh_stopped_facts_locked(
     tx: &mut Transaction<'_, Postgres>,
     r: &results::RecordedResult,
 ) -> Result<ReplacementFacts> {
@@ -597,7 +597,12 @@ async fn replacement_facts(
         Some(Err(gap)) => (None, Some(gap)),
         None => (None, None),
     };
-    if !(reworked || platform_retry || publication_retry.is_some() || checkpoint_retry.is_some())
+    let cancelled_report = view.cancellation_id.is_some() && view.stopped;
+    if !(reworked
+        || platform_retry
+        || cancelled_report
+        || publication_retry.is_some()
+        || checkpoint_retry.is_some())
         || !r.is_current_report_head
         || !view.holds_task
         || !view.stopped
