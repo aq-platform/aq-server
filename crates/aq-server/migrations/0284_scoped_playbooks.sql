@@ -17,4 +17,4 @@ ALTER TABLE playbook_authoring_runs
     ADD COLUMN differences JSONB NOT NULL DEFAULT '[]'::jsonb,
     ADD COLUMN pending_claim JSONB,
     ADD COLUMN comparison_intended BOOLEAN NOT NULL DEFAULT FALSE;
-UPDATE meta SET value='280' WHERE key='state_format_version';
+UPDATE meta SET value='284' WHERE key='state_format_version';
