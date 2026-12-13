@@ -12,9 +12,9 @@ project_environments = []
 research_loops = []
 
 [dependencies]
-aq-playbooks-model = { path = "../../vendor/aq-playbooks-c21c35fe/crates/aq-playbooks-model", version = "=0.2.0" }
-aq-playbooks-runner = { path = "../../vendor/aq-playbooks-c21c35fe/crates/aq-playbooks-runner", version = "=0.2.0" }
-aq-playbooks-postgres = { path = "../../vendor/aq-playbooks-c21c35fe/crates/aq-playbooks-postgres", version = "=0.2.0" }
+aq-playbooks-model = { path = "../../vendor/aq-playbooks-e8b8241f/crates/aq-playbooks-model", version = "=0.2.0" }
+aq-playbooks-runner = { path = "../../vendor/aq-playbooks-e8b8241f/crates/aq-playbooks-runner", version = "=0.2.0" }
+aq-playbooks-postgres = { path = "../../vendor/aq-playbooks-e8b8241f/crates/aq-playbooks-postgres", version = "=0.2.0" }
 postgres = "0.19"
 nix = { workspace = true, features = ["process", "signal"] }
 hex.workspace = true

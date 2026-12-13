@@ -10,6 +10,7 @@ pub mod offer_waits;
 mod overview;
 mod source_waits;
 pub(crate) mod task_execution;
+pub(crate) mod task_references;
 pub mod task_termination;
 mod work;
 use super::{Runtime, contract};

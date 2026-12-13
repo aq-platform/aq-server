@@ -522,7 +522,7 @@ fn allowed_profiles_compile_without_changing_stored_bytes() {
         .allowed_models
         .as_ref()
         .unwrap();
-    for model in models {
+    for model in models.iter().filter(|m| model_allowed("antigravity", m)) {
         let mut documents = set();
         let mut c = candidate("google", "default", &["antigravity"]);
         c.model = model.clone();

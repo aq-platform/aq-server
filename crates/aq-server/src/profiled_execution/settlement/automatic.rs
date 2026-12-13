@@ -398,7 +398,7 @@ pub(crate) async fn delivered_without_facts(
     .map_err(db)
 }
 
-pub(super) async fn refresh_stopped_facts_locked(
+pub(crate) async fn refresh_stopped_facts_locked(
     tx: &mut Transaction<'_, Postgres>,
     r: &results::RecordedResult,
 ) -> Result<ReplacementFacts> {
@@ -597,7 +597,12 @@ async fn replacement_facts(
         Some(Err(gap)) => (None, Some(gap)),
         None => (None, None),
     };
-    if !(reworked || platform_retry || publication_retry.is_some() || checkpoint_retry.is_some())
+    let cancelled_report = view.cancellation_id.is_some() && view.stopped;
+    if !(reworked
+        || platform_retry
+        || cancelled_report
+        || publication_retry.is_some()
+        || checkpoint_retry.is_some())
         || !r.is_current_report_head
         || !view.holds_task
         || !view.stopped
@@ -1407,6 +1412,17 @@ async fn return_once(state: &AppState, report_id: Uuid, reason: &str) -> Result<
         .as_ref()
         .is_none_or(|s| s.disposition == AutoDisposition::Held);
     let reworked = existing.is_some_and(|s| s.disposition == AutoDisposition::ReworkRequired);
+    if !reworked
+        && aq_machine_control::owner_retry::single_start_lineage(
+            &mut tx,
+            r.spec.task.task_id,
+            r.report.binding.attempt_id,
+        )
+        .await
+        .map_err(db)?
+    {
+        return Ok(Settled::Stale);
+    }
     let expired = reason == aq_playbook_domain::delivery_decisions::HOLD_EXPIRED;
     if expired
         && aq_machine_control::holds::owner_gate(&mut tx, r.spec.task.task_id)
