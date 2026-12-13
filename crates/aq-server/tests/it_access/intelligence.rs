@@ -99,6 +99,7 @@ async fn setup(reg: IntelligenceConfig) -> (TestDb, AppState, Router) {
 }
 mod enrollment;
 mod observations;
+mod parser_authorization;
 #[cfg(feature = "provider_records")]
 mod provider_records;
 mod requests;

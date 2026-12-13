@@ -1245,6 +1245,9 @@ pub fn served_command<'a>(registry: &'a Registry, name: &str) -> Option<&'a Comm
         .get(name)
 }
 
+#[cfg(feature = "scoped_playbooks")]
+pub mod project_facts;
+
 /// Exact host contracts, including the pinned Host9 work.read on Host10 so
 /// the existing routing artifact can be installed in the new namespace, and
 /// the milestone 2.12.0 work.read and catalog 2.9.0's (and
@@ -1257,6 +1260,21 @@ pub fn accepts_command(registry: &Registry, contract: &CommandContract) -> bool 
     let current = registry.commands.get(&contract.name);
     if current == Some(contract) {
         return true;
+    }
+    #[cfg(feature = "scoped_playbooks")]
+    {
+        if current.and_then(project_facts::without_facts).as_ref() == Some(contract) {
+            return true;
+        }
+        if let Some(legacy) = project_facts::without_facts(contract) {
+            let mut registry = registry.clone();
+            if let Some(current) = registry.commands.get_mut("work.read")
+                && let Some(clean) = project_facts::without_facts(current)
+            {
+                *current = clean;
+            }
+            return accepts_command(&registry, &legacy);
+        }
     }
     if contract.name == RENUMBER_MIGRATIONS {
         return served_command(registry, RENUMBER_MIGRATIONS) == Some(contract);

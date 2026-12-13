@@ -9,6 +9,16 @@ fn qualified() -> InstalledHarness {
         id: Text::new("aq.harness.container-confinement").unwrap(),
         version: 1,
     });
+    let catalog = aq_harness_catalog::catalog()
+        .harness("antigravity")
+        .unwrap();
+    h.bundle = Some(BundleInventory {
+        installed: true,
+        version: catalog.cli_version.clone(),
+        bundle_digest: Some(catalog.bundle.archive_sha256.clone()),
+        runnable_models: catalog.runnable_models(&catalog.cli_version),
+        unsupported_models: Some(catalog.unsupported_models(&catalog.cli_version)),
+    });
     h
 }
 
@@ -124,8 +134,11 @@ fn owner_route_selects_only_the_qualified_advertised_container() {
         changed.node.harnesses[0].cli_version = version.into();
         assert!(select(&fx, &changed).unwrap().resolved.is_none());
     }
+    // A node-owned sandbox has no placement; its snapshot alone qualifies it.
     let mut absent = input.clone();
     absent.placement = None;
+    assert!(select(&fx, &absent).unwrap().resolved.is_some());
+    absent.node.harnesses[0].capabilities.clear();
     assert!(select(&fx, &absent).unwrap().resolved.is_none());
     let mut wrong = input.clone();
     wrong.placement.as_mut().unwrap().templates[0].harnesses[0].version = "1.5.24".into();

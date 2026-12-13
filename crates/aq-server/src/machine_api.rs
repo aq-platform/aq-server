@@ -9,6 +9,7 @@ use axum::http::HeaderMap;
 use axum::routing::post;
 use axum::{Json, Router};
 
+pub(crate) mod harness_inventory;
 use crate::AppState;
 use crate::admin_api::ApiJson;
 use crate::error::AppError;
@@ -121,7 +122,7 @@ async fn control(
     if !schemas.contains(&req.schema_version) {
         return Err(AppError::BadRequest("schema_version".into()));
     }
-    // Spec 0022: validate before publishing the ephemeral node bundle report.
+    // Spec 0022: validate before retaining the authenticated bundle report.
     if !req.harnesses.is_empty() && req.schema_version < aq_protocol::NODE_HARNESSES_SCHEMA_VERSION
     {
         return Err(AppError::BadRequest(
@@ -131,24 +132,23 @@ async fn control(
     mc::harness_bundles::validate_report(&req.harnesses).map_err(mapped)?;
     let node = auth.node();
     let now = (state.clock)();
-    let mut conn = state
+    let mut tx = state
         .store
         .pool
-        .acquire()
+        .begin()
         .await
         .map_err(|_| AppError::Internal)?;
-    let me = mc::machine_of(&mut conn, node.id).await.map_err(mapped)?;
+    lock_current_node(&mut tx, &auth).await?;
+    let me = mc::machine_of(&mut tx, node.id).await.map_err(mapped)?;
     let Some(key) = me.machine_key else {
         return Err(AppError::Conflict(
             "this node is not a service machine; enroll it with aq-worker service enroll".into(),
         ));
     };
-    let c = mc::control(&mut conn, &key).await.map_err(mapped)?;
-    let handoff = mc::pending_handoffs(&mut conn, &key)
-        .await
-        .map_err(mapped)?;
+    let c = mc::control(&mut tx, &key).await.map_err(mapped)?;
+    let handoff = mc::pending_handoffs(&mut tx, &key).await.map_err(mapped)?;
     let (slots, limits, harnesses) = if req.schema_version >= 2 {
-        let limits = aq_role_settings::node_limits(&mut conn)
+        let limits = aq_role_settings::node_limits(&mut tx)
             .await
             .map_err(crate::error::db)?
             .0;
@@ -156,7 +156,7 @@ async fn control(
         let harnesses = if req.schema_version == aq_protocol::NODE_HARNESSES_SCHEMA_VERSION {
             // Read stored scope on every reply, including changes made by another
             // server process. Never use this desired set as placement evidence.
-            let records = aq_provider_records::store::load(&mut conn)
+            let records = aq_provider_records::store::load(&mut tx)
                 .await
                 .map_err(crate::error::db)?;
             Some(aq_protocol::DesiredHarnessSet {
@@ -173,21 +173,22 @@ async fn control(
             sandbox_headroom_bytes: limits.sandbox_headroom_bytes,
             build_cache_keys_kept: u32::try_from(limits.build_cache_keys_kept).unwrap_or(u32::MAX),
         };
-        let count = mc::slots::count(&mut conn, node.id).await.map_err(mapped)?;
+        let count = mc::slots::count(&mut tx, node.id).await.map_err(mapped)?;
         (Some(count), Some(limits), harnesses)
     } else {
         (None, None, None)
     };
-    // The service's primary link reports the host's bundles for every sibling
-    // slot node. Placement and the fence run under each slot's node identity.
+    // Legacy requests carry an empty report and invalidate earlier bundle evidence.
+    harness_inventory::record(&mut tx, node.id, now.timestamp_millis(), &req.harnesses).await?;
+    // Share the report with sibling slots for the provider-record placement diagnostics.
     #[cfg(feature = "provider_records")]
     let bundle_nodes: Vec<uuid::Uuid> =
         sqlx::query_scalar("SELECT id FROM nodes WHERE machine_key=$1 AND revoked_at IS NULL")
             .bind(&key)
-            .fetch_all(&mut *conn)
+            .fetch_all(&mut *tx)
             .await
             .map_err(crate::error::db)?;
-    drop(conn);
+    tx.commit().await.map_err(crate::error::db)?;
     state
         .store
         .record_heartbeat(node.id, &node.worker_version, node.protocol_version, now)

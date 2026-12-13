@@ -108,7 +108,7 @@ fn google_login_generates_the_antigravity_definitions_harness_and_source() {
         .harness("antigravity")
         .unwrap();
     assert_eq!(adapter["profile"], h.result_profile.as_str());
-    assert_eq!(adapter["recipe"]["digest"], h.recipe.digest.as_str());
+    assert_eq!(adapter["recipe"]["digest"], h.bundle_recipe.digest.as_str());
     assert_eq!(adapter["runtime"], reference("runtime-code"));
     let [source] = &generated.sources[..] else {
         panic!("one accounting source");
@@ -179,6 +179,17 @@ fn every_catalog_harness_is_generated_and_a_configured_one_is_not_repeated() {
             .unwrap();
         assert_eq!(h.adapter.id.as_str(), p.adapter);
         assert_eq!(h.cli_version, p.cli_version);
+        let definition = generated
+            .definitions
+            .iter()
+            .find(|d| d.artifact == h.adapter)
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_str(&definition.body).unwrap();
+        assert_eq!(body["profile"], p.profile);
+        let (id, version, digest) = p.bundle_recipe;
+        assert_eq!(body["recipe"]["id"], id);
+        assert_eq!(body["recipe"]["version"], version);
+        assert_eq!(body["recipe"]["digest"], digest);
     }
 }
 
@@ -336,4 +347,50 @@ fn every_environment_runtime_pair_gets_its_own_qualification() {
         google[0].qualification.version,
         google[1].qualification.version
     );
+}
+
+#[test]
+fn codex_rollout_definitions_pin_the_updated_recipe_and_content_revision() {
+    let config = configured(&["claude"]);
+    let records = [record(1, spec("openai", "codex_chatgpt_auth"))];
+    let generated = generate(&records, &config.base()).unwrap();
+    let harness = generated
+        .harnesses
+        .iter()
+        .find(|h| h.harness == "codex")
+        .unwrap();
+    assert_eq!(harness.cli_version, "0.177.3");
+    let definition = generated
+        .definitions
+        .iter()
+        .find(|d| d.artifact == harness.adapter)
+        .unwrap();
+    let mut body: Value = serde_json::from_str(&definition.body).unwrap();
+    let codex = aq_harness_catalog::catalog().harness("codex").unwrap();
+    assert_eq!(body["profile"], "codex-docker-local-result-local-v1");
+    assert_eq!(
+        body["recipe"],
+        json!({
+            "id": codex.bundle_recipe.id,
+            "version": codex.bundle_recipe.version,
+            "digest": codex.bundle_recipe.digest,
+        })
+    );
+    assert_eq!(
+        definition.artifact.version,
+        generated_version(&Digest::of(definition.body.as_bytes()))
+    );
+    let historical: Value = serde_json::from_str(include_str!(
+        "../../../protocol/harness-catalog-rollout/v1/image-definitions.json"
+    ))
+    .unwrap();
+    let recipe = &historical["codex_recipe"];
+    body["profile"] = json!("codex-0.166-docker-local-result-local-v1");
+    body["recipe"] = json!({
+        "id": recipe["id"],
+        "version": recipe["version"],
+        "digest": recipe["digest"],
+    });
+    let previous = Digest::of(body.to_string().as_bytes());
+    assert_ne!(definition.artifact.version, generated_version(&previous));
 }

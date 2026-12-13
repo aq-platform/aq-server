@@ -138,6 +138,8 @@ impl Composition<'_> {
             )
             .map_err(|reason| (CandidateState::Unsupported, reason))?;
         }
+        crate::harness_catalog::check_model(harness, candidate.model)
+            .map_err(|reason| (CandidateState::Unsupported, reason))?;
         self.validate_placement(context)?;
         if harness.harness == "opencode" && candidate.provider == "ollama" {
             let native_reasoning = self.reasoning(policy)?;
