@@ -152,16 +152,14 @@ impl Case {
         let pause = Arc::new(GitPause::default());
         *pause_read.lock().unwrap() = Some(pause.clone());
         let acceptance = self.call(Some(decision));
-        let change = async {
-            pause.entered.notified().await;
-            change.await;
-            pause.resume.notify_one();
-        };
-        tokio::pin!(acceptance, change);
+        tokio::pin!(acceptance);
         tokio::select! {
-            () = &mut change => acceptance.await,
-            early = &mut acceptance => panic!("acceptance finished before the paused read resumed: {early:?}"),
+            () = pause.entered.notified() => {}
+            early = &mut acceptance => panic!("acceptance finished before the read: {early:?}"),
         }
+        change.await;
+        pause.resume.notify_one();
+        acceptance.await
     }
 
     async fn refuses_with_change(
@@ -261,6 +259,8 @@ async fn same_head_sync_refresh_during_independent_accept_settles_once() {
         refreshed.synced_at_ms
     );
     let receipt = &accepted["receipt"];
+    assert_eq!(c.forge.check_reads.load(Ordering::SeqCst), 1);
+    assert_eq!(receipt["operation_id"], decision["operation_id"]);
     assert_eq!(receipt["provenance"]["published_head"], main.head);
     assert_eq!(
         receipt["provenance"]["main_retention_handle"],
@@ -281,14 +281,16 @@ async fn same_head_sync_refresh_during_independent_accept_settles_once() {
     assert_eq!(status, StatusCode::OK, "{replayed}");
     assert_eq!(replayed["receipt"], *receipt);
     assert_eq!(c.held.git.operations(), reads);
+    assert_eq!(c.forge.check_reads.load(Ordering::SeqCst), 1);
     assert_eq!(c.decisions().await, 1);
     assert_eq!(settlement_rows(&env.f, env.report.report_id).await, 1);
     let bodies = env.bodies.lock().unwrap();
     assert_eq!(env.writes.load(Ordering::SeqCst), 1);
     assert_eq!(bodies.len(), 1);
     assert_eq!(
-        bodies[0]["operations"][0]["expected_version"],
-        decision["task_version"]
+        bodies[0]["operations"],
+        json!([{"op":"update_node","id":c.task,"expected_version":decision["task_version"],
+            "patch":{"task_state":"completed"}}])
     );
 }
 
@@ -302,6 +304,17 @@ async fn independent_accept_rechecks_main_binding_target_and_claim_after_ci() {
     let changed_basis = "the delivery target, project binding or synced main changed";
     // Change authority after the command has resolved the target for exact CI.
     let pause_ci = &c.forge.pause_status;
+    c.refuses_with_change(
+        decision.clone(),
+        pause_ci,
+        c.hold(),
+        "the task has an owner hold",
+    )
+    .await;
+    assert!(env.holds_task().await);
+    c.clear_hold().await;
+
+    // A different head requires a new handle. A new handle alone also fences acceptance.
     for head in ["6".repeat(40), main.head.clone()] {
         let moved = MainSync {
             head,
@@ -635,6 +648,10 @@ async fn independent_delivery_refuses_stale_unrelated_or_gated_evidence() {
     let env = &c.held.env;
     let basis = c.show().await["basis"].clone();
     let decision = c.decision(&basis);
+    *c.forge.head.lock().unwrap() = "6".repeat(40);
+    c.refuses(decision.clone(), "the protected branch head changed")
+        .await;
+    *c.forge.head.lock().unwrap() = MAIN.into();
     // The forge reports CI for another commit despite the submitted head and commands.
     *c.forge.status_head.lock().unwrap() = "6".repeat(40);
     c.refuses(decision.clone(), "required CI evidence is unavailable")

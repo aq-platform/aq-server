@@ -294,7 +294,7 @@ pub(super) struct Forge {
     pub(super) head: Arc<Mutex<String>>,
     pub(super) status_head: Arc<Mutex<String>>,
     pub(super) pause_status: Arc<Mutex<Option<Arc<GitPause>>>>,
-    check_reads: Arc<AtomicUsize>,
+    pub(super) check_reads: Arc<AtomicUsize>,
 }
 
 pub(super) async fn forge(held: &mut Held, pool: &sqlx::PgPool) -> Forge {
