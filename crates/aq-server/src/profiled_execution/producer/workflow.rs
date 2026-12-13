@@ -1052,13 +1052,17 @@ async fn offers(
                         else {
                             return true;
                         };
-                        route.limits().balancing.is_none_or(|policy| {
-                            !policy.valid()
-                                || !admission::same_harness_requirement(
+                        let excluded = route.limits().balancing.is_some_and(|policy| {
+                            policy.valid()
+                                && admission::same_harness_requirement(
                                     parked,
                                     &policy.required_harnesses,
                                 )
-                        })
+                        });
+                        if excluded {
+                            diagnostics.record(Some(*task), admission::HARNESS_UNAVAILABLE);
+                        }
+                        !excluded
                     });
                 }
                 for candidate in &mut ready.items {

@@ -25,6 +25,12 @@ pub fn default_coding() -> GrantSet {
     use Scope::*;
     let g = Grant::new;
     let grants = vec![
+        #[cfg(feature = "scoped_playbooks")]
+        g(op::PLAYBOOK_START, ProjectSelf),
+        #[cfg(feature = "scoped_playbooks")]
+        g(op::PLAYBOOK_SHOW, ProjectSelf),
+        #[cfg(feature = "scoped_playbooks")]
+        g(op::PLAYBOOK_WAIT, ProjectSelf),
         g(op::TASK_READ, ProjectSelf),
         g(op::COMMENT_READ, ProjectSelf),
         g(op::KNOWLEDGE_READ, ProjectSelf),

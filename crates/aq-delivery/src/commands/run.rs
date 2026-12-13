@@ -5,6 +5,7 @@ pub struct FrozenCommand<'a> {
     pub operation: Uuid,
     pub name: &'a str,
     pub request: &'a Value,
+    pub(super) hold_approved: bool,
 }
 impl<'a> FrozenCommand<'a> {
     pub fn new(operation: Uuid, name: &'a str, request: &'a Value) -> Self {
@@ -12,7 +13,12 @@ impl<'a> FrozenCommand<'a> {
             operation,
             name,
             request,
+            hold_approved: false,
         }
+    }
+    pub fn with_hold_approval(mut self, approved: bool) -> Self {
+        self.hold_approved = approved;
+        self
     }
     fn text(&self, key: &str) -> Option<&'a str> {
         self.request[key].as_str()

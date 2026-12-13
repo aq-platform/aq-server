@@ -186,6 +186,11 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "/api/human/projects/{project}/tasks/{node}/work",
         "A task's attempts and work",
     ),
+    task(
+        "task.admission.inspect",
+        "/api/human/projects/{project}/tasks/{node}/admission",
+        "Inspect one task's worker admission and exclusion evidence",
+    ),
     read(
         "task.overview",
         op::TASK_READ,

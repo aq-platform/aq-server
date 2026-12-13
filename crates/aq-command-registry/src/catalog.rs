@@ -112,6 +112,8 @@ mod collaboration;
 mod dashboard;
 mod identity;
 mod operations;
+#[cfg(feature = "scoped_playbooks")]
+mod playbook_runs;
 #[cfg(feature = "research_loops")]
 mod project_execution;
 mod results;
@@ -129,6 +131,8 @@ pub fn catalog() -> Vec<CommandSpec> {
         automation::COMMANDS,
     ]
     .concat();
+    #[cfg(feature = "scoped_playbooks")]
+    commands.extend_from_slice(playbook_runs::COMMANDS);
     commands.extend(settings::commands());
     commands.extend(operations::held_slot_diagnostics());
     #[cfg(feature = "research_loops")]
@@ -211,6 +215,9 @@ pub fn catalog() -> Vec<CommandSpec> {
                     "/v1/supervisor/read/api/human/projects/{project}/tasks/{node}/graph"
                 }
                 "task.work" => "/v1/supervisor/read/api/human/projects/{project}/tasks/{node}/work",
+                "task.admission.inspect" => {
+                    "/v1/supervisor/read/api/human/projects/{project}/tasks/{node}/admission"
+                }
                 "task.history" => {
                     "/v1/supervisor/read/api/human/projects/{project}/tasks/{node}/history"
                 }

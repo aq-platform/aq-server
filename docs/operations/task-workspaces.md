@@ -17,6 +17,8 @@ A running agent can first call `task.workspace.targets` to list requestable proj
 
 A running agent can submit the same body with the scoped `task.workspace.request` command. Submit related requirements together so AQ checkpoints the current attempt once. The request is idempotent for the same inputs. The successor receives the approved workspace and a fresh database. Preserve any SQL setup in migrations or fixtures in source.
 
+Each source in the response includes a `request_id`. An owner can retrieve the review item with `GET /api/projects/{target}/workspace-requests/{request_id}`. For a command submitted with an `operation_id`, the same attempt can use `aq operation show <operation-id>` to retrieve the recorded outcome, including the HTTP status and reason of a refusal.
+
 ## Target project policy
 
 In the target project's existing execution binding, add an entry under `ceilings.permissions`. Set its `scope_reference` to `project:<home-project-uuid>`. Choose the narrowest operation that fits the relationship.
@@ -28,6 +30,8 @@ In the target project's existing execution binding, add an entry under `ceilings
 | `workspace.share.write` | The home project's tasks can read and propose changes automatically. |
 
 Combine `workspace.share.read` with `workspace.share.request` to allow reads immediately and require approval for edits. AQ resolves the target's configured source and records its repository identity, binding generation, project revision, and commit. Changing the target's binding invalidates the old authority. A task ref and the target's delivery policy govern publication and review.
+
+The home project's binding can also allow its tasks to request a named target. Set `scope_reference` to `project:<target-project-uuid>` on the home binding. `workspace.share.read` makes reads requestable, and `workspace.share.request` makes reads and writes requestable. The target owner reviews those requests unless the target binding already preauthorizes the requested access.
 
 The home checkout remains at `/aq/work`; sibling sources appear under `/aq/projects/<target-project-uuid>`. The agent works with source files. The worker handles Git credentials, transport and return of changed files. Use the sandbox-provided `DATABASE_URL` directly. On a development machine with PostgreSQL server tools installed, `scripts/with-test-db COMMAND [ARG ...]` runs a command against its own socket-only cluster and removes the cluster on exit.
 

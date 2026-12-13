@@ -30,10 +30,17 @@ impl Service {
         &self,
         project: Option<Uuid>,
     ) -> Result<Namespace> {
+        self.project_namespace(project, cfg!(feature = "scoped_playbooks"))
+            .await
+    }
+
+    pub(in crate::playbooks) async fn project_namespace(
+        &self,
+        project: Option<Uuid>,
+        installation: bool,
+    ) -> Result<Namespace> {
         let mut namespace = self.namespace.clone();
-        if cfg!(feature = "scoped_playbooks")
-            && let Some(project) = project
-        {
+        if installation && let Some(project) = project {
             let workspace: Option<String> = sqlx::query_scalar(&format!(
                 "SELECT binding->>'graph_workspace_id' FROM project_execution_bindings b WHERE project_id=$1 AND {}",
                 crate::project_bindings::delete::NOT_DELETED,

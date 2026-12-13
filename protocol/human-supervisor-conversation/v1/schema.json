@@ -447,6 +447,14 @@
             "$ref": "#/$defs/AttachmentDescriptor"
           },
           "description": "Owner files bound to this message, in Create order. Omitted when the message has none."
+        },
+        "task_references": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "$ref": "#/$defs/TaskReference"
+          },
+          "description": "Optional enrichment; omitted when no references resolve or the complete authorized catalog is unavailable. Unresolved body text must remain plain text."
         }
       },
       "required": [
@@ -563,6 +571,14 @@
             "$ref": "#/$defs/SupervisorAttachment"
           },
           "description": "Additive in v1: always present (possibly empty) on current servers; absent on older ones."
+        },
+        "task_references": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "$ref": "#/$defs/TaskReference"
+          },
+          "description": "Optional enrichment; omitted when no references resolve or the complete authorized catalog is unavailable. Unresolved body text must remain plain text."
         }
       },
       "required": [
@@ -1426,6 +1442,40 @@
       "required": [
         "error",
         "message"
+      ],
+      "additionalProperties": false
+    },
+    "TaskReference": {
+      "type": "object",
+      "description": "Resolved task span. Half-open UTF-16 offsets into body; title is plain text. Build dashboard routes only from project_id/task_id, never from message URLs or HTML.",
+      "properties": {
+        "start": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "end": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "project_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "task_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 256
+        }
+      },
+      "required": [
+        "start",
+        "end",
+        "project_id",
+        "task_id",
+        "title"
       ],
       "additionalProperties": false
     }

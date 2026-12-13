@@ -5,7 +5,7 @@ use crate::{Server, SourceRecord, author, author_missed, ensure_builtin};
 
 /// The source's document is empty (or unreadable): there is nothing to author.
 async fn no_document<S: Server>(s: &S, record: &SourceRecord) -> bool {
-    s.markdown(record)
+    crate::source::markdown(s, record)
         .await
         .map_or(true, |(markdown, _)| markdown.trim().is_empty())
 }
@@ -18,7 +18,7 @@ pub async fn author_document<S: Server>(s: &S, record: &SourceRecord) {
     if let Err(error) = ensure_builtin(s.as_ref(), record).await {
         tracing::warn!(source = %record.id, %error, "the source record was not written");
     }
-    if no_document(s, record).await {
+    if cfg!(feature = "scoped_playbooks") || no_document(s, record).await {
         return;
     }
     if let Err(error) = author(s, &record.id).await {
@@ -31,7 +31,10 @@ pub async fn author_document<S: Server>(s: &S, record: &SourceRecord) {
 /// missed save is caught up). The engine may not be open yet; that is only
 /// logged, and the next pass tries again.
 pub async fn catch_up<S: Server>(s: &S, record: &SourceRecord) {
-    if ensure_builtin(s.as_ref(), record).await.is_err() || no_document(s, record).await {
+    if ensure_builtin(s.as_ref(), record).await.is_err()
+        || cfg!(feature = "scoped_playbooks")
+        || no_document(s, record).await
+    {
         return;
     }
     if let Err(error) = author_missed(s, &record.id).await {

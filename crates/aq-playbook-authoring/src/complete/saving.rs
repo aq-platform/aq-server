@@ -9,6 +9,10 @@ use serde_json::{Value, json};
 use sqlx::{PgPool, Postgres, Transaction};
 use std::time::Duration;
 
+#[cfg_attr(
+    feature = "scoped_playbooks",
+    derive(Clone, serde::Serialize, serde::Deserialize)
+)]
 pub(super) struct Claim {
     pub(super) draft: Value,
     pub(super) cases: Vec<Case>,
@@ -57,11 +61,27 @@ pub(super) async fn saved<S: Server>(s: &S, run: &Run, now: Now, claim: Claim) -
         in_effect.as_ref(),
         previous_cases(pool, in_effect.as_ref()).await?,
     )?;
+    #[cfg(feature = "scoped_playbooks")]
+    let inputs = {
+        let mut inputs = inputs;
+        let intended: bool = sqlx::query_scalar(
+            "SELECT comparison_intended FROM playbook_authoring_runs WHERE id=$1",
+        )
+        .bind(run.id)
+        .fetch_one(pool)
+        .await?;
+        if intended {
+            inputs.previous_cases.clear();
+        }
+        inputs
+    };
     let calls = crate::calls::Context::read(s, &inputs.record).await?;
     let markdown = inputs.markdown.clone();
     let record = inputs.record.clone();
     let claimed = claim.artifact.clone();
     let deadline = Duration::from_millis(config.check_deadline_ms);
+    #[cfg(feature = "scoped_playbooks")]
+    let pending_claim = serde_json::to_value(&claim).map_err(|_| Error::Corrupt)?;
     let checked = bounded(deadline, move || {
         check_set(&config, claim, &inputs, &calls, previous_children)
     })
@@ -77,6 +97,9 @@ pub(super) async fn saved<S: Server>(s: &S, run: &Run, now: Now, claim: Claim) -
                 ..Finished::default()
             };
             finish(pool, run.id, &asked).await?;
+            #[cfg(feature = "scoped_playbooks")]
+            sqlx::query("UPDATE playbook_authoring_runs SET pending_claim=$2,differences=$3 WHERE id=$1 AND status='question'")
+                .bind(run.id).bind(pending_claim).bind(json!(refused.differences)).execute(pool).await?;
             return prune(s, source).await;
         }
         Err(refused) => {
@@ -222,7 +245,7 @@ async fn restart_for_facts<S: Server>(s: &S, run: &Run, limit: usize) -> Result<
     let source = &run.source_id;
     // Review focus 3: nothing changes, and authoring starts again.
     fail(pool, run.id, Ended::Refused, FACTS_CHANGED).await?;
-    if facts_restarts(pool, source).await? <= limit {
+    if !cfg!(feature = "scoped_playbooks") && facts_restarts(pool, source).await? <= limit {
         author(s, source).await?;
     }
     Ok(())

@@ -106,11 +106,16 @@ const OTHER_PROJECT: Refused = Refused(
     StatusCode::FORBIDDEN,
     "Project supervisor cannot read another project",
 );
+/// Whether project `$1` has a non-nil Graph workspace no other project shares.
+pub(crate) const OWN_WORKSPACE: &str = "SELECT EXISTS(SELECT 1 FROM project_execution_bindings b WHERE b.project_id=$1 AND b.binding->>'graph_workspace_id'<>'00000000-0000-0000-0000-000000000000' AND NOT EXISTS(SELECT 1 FROM project_execution_bindings o WHERE o.project_id<>b.project_id AND o.binding->>'graph_workspace_id'=b.binding->>'graph_workspace_id'))";
 /// What a read path names, which decides how a project supervisor is scoped.
 #[derive(Debug, PartialEq)]
 enum Reads {
     /// `.../projects/{id}/...`; `None` when the id is not a UUID.
     Project(Option<Uuid>),
+    /// Admission evidence is keyed by Graph task and requires an exclusive
+    /// workspace for a project-scoped supervisor.
+    TaskAdmission(Option<Uuid>),
     /// A metadata list or Dashboard feed the gate narrows to the project.
     Results { metadata: bool },
     /// One result revision, by the result's or report's ID.
@@ -144,6 +149,9 @@ fn reads(path: &str) -> Reads {
         }
         ["api", "execution", "attempts", id] => {
             return id.parse().map_or(Reads::Unserved, Reads::Attempt);
+        }
+        ["api", "human", "projects", project, "tasks", _, "admission"] => {
+            return Reads::TaskAdmission(project.parse().ok());
         }
         _ => {}
     }
@@ -256,7 +264,7 @@ async fn result_scope(
 pub async fn unserved() -> Refused {
     Refused(StatusCode::NOT_FOUND, "No such supervisor route")
 }
-fn narrow_uri(
+pub(crate) fn narrow_uri(
     uri: &axum::http::Uri,
     project: Uuid,
     default_native: bool,
@@ -276,6 +284,15 @@ async fn scoped_read(
     match target {
         Reads::Project(Some(id)) if id == project => Ok(()),
         Reads::Project(_) => Err(OTHER_PROJECT),
+        Reads::TaskAdmission(Some(id)) if id == project => {
+            let owned: bool = sqlx::query_scalar(OWN_WORKSPACE)
+                .bind(id)
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(Error::from)?;
+            owned.then_some(()).ok_or(OTHER_PROJECT)
+        }
+        Reads::TaskAdmission(_) => Err(OTHER_PROJECT),
         Reads::Unserved => Err(unserved().await),
         Reads::Result { id, metadata } => {
             let (owned, native) = result_scope(tx, id, project).await.map_err(Error::from)?;
