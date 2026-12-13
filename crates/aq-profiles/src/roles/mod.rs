@@ -60,6 +60,32 @@ pub fn harness_supports(harness: &str, effort: &str) -> bool {
         None => harness == GEMINI && effort == "default",
     }
 }
+/// Profile compilation and selection apply the same server retirement policy.
+pub fn model_allowed(harness: &str, model: &str) -> bool {
+    // Worker catalog 0.1.2 still records these retired API-key model IDs.
+    if harness == "antigravity"
+        && matches!(
+            model,
+            "gemini-3.8-flash-high"
+                | "gemini-3.8-flash-medium"
+                | "gemini-3.8-flash-low"
+                | "gemini-3.7-flash-high"
+                | "gemini-3.7-flash-medium"
+                | "gemini-3.7-flash-low"
+                | "gemini-3.6-flash-high"
+                | "gemini-3.6-flash-medium"
+                | "gemini-3.6-flash-low"
+                | "gemini-3.1-pro-high"
+                | "gemini-3.1-pro-low"
+        )
+    {
+        return false;
+    }
+    aq_harness_catalog::catalog()
+        .harness(harness)
+        .and_then(|h| h.model_constraints.allowed_models.as_ref())
+        .is_none_or(|models| models.iter().any(|m| m == model))
+}
 /// A harness whose catalog routes all name one provider runs only that
 /// provider's models: Claude Anthropic, Codex OpenAI and Antigravity Google
 /// (the pairing manual sessions already apply). Other harnesses, such as

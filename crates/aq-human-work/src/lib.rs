@@ -16,6 +16,7 @@ pub mod subtree_activation;
 pub mod task_git_author;
 pub mod task_graph;
 pub mod task_list;
+pub mod task_references;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 

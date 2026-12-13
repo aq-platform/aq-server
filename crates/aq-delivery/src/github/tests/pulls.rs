@@ -533,6 +533,7 @@ async fn assert_invalid_open(app: &GitHubApp, mock: &Mock) {
 }
 
 mod checks;
+mod enqueue;
 mod merges;
 
 /// `pull_request.dequeue`: a queued pull request is taken out by its node ID;
