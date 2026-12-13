@@ -99,7 +99,7 @@ impl Service {
         let rows = route_store::candidates(
             &mut tx,
             &self.namespace,
-            self.installation_routing,
+            self.installation_routing || cfg!(feature = "scoped_playbooks"),
             now,
             limit,
         )
@@ -247,7 +247,8 @@ impl Service {
         );
         let mut tx = self.tx().await?;
         self.runtime(&self.namespace_locked(&mut tx).await?, owner)?;
-        let project = (!self.installation_routing).then_some(self.namespace.project_id);
+        let project = (!(self.installation_routing || cfg!(feature = "scoped_playbooks")))
+            .then_some(self.namespace.project_id);
         let planned = store::plan(
             &mut tx,
             ns_key,
@@ -341,7 +342,8 @@ impl Service {
         let (now, ns) = (self.now()?, &self.namespace);
         let mut tx = self.tx().await?;
         self.runtime(&self.namespace_locked(&mut tx).await?, owner)?;
-        let only = (!self.installation_routing).then_some(ns.project_id);
+        let only = (!(self.installation_routing || cfg!(feature = "scoped_playbooks")))
+            .then_some(ns.project_id);
         let due = environments::base_changes(&mut tx, only, limit).await?;
         let contract = self.registry().events["aq.environment.base_changed"].clone();
         for (project, base) in &due {

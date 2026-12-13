@@ -390,7 +390,7 @@ pub async fn named(
         return Ok(Named::Refused("unknown_task"));
     };
     let (latest, at, bound) = locate(port, task, own).await?;
-    if !bound || (at.1 != own.1 && !installation_routing) {
+    if !bound || (at.1 != own.1 && !(installation_routing || cfg!(feature = "scoped_playbooks"))) {
         return Ok(Named::Refused("unknown_task"));
     }
     let Some(latest) = latest else {

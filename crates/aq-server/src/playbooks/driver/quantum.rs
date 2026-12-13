@@ -353,6 +353,9 @@ impl Driver {
         };
         let complete = match status {
             Ok(status) => {
+                self.service
+                    .record_event_projects(&self.runtime, id, event, &status["runs"])
+                    .await?;
                 if event.contract.name == "aq.work.result_ready" {
                     self.service
                         .record_delivery_runs(&self.runtime, id, event, &status["runs"])
