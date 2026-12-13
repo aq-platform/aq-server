@@ -55,6 +55,17 @@ pub struct Latest {
 }
 
 impl Latest {
+    /// Freeze the result resolved from a command's task at the observed Graph version.
+    pub fn ready(&self, task_id: Uuid, version: i64) -> ResultReady {
+        ResultReady {
+            task_id,
+            project_id: self.project_id,
+            attempt_id: self.attempt_id,
+            result_id: self.result_id,
+            version,
+        }
+    }
+
     /// Compare result identities after the caller has looked up the event's task.
     pub(crate) fn matches_event(&self, event: &ResultReady) -> bool {
         self.project_id == event.project_id

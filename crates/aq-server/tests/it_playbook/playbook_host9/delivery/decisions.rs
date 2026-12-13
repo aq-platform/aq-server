@@ -96,21 +96,64 @@ impl D {
 }
 
 #[tokio::test]
-async fn the_delivery_binding_does_not_accept_manual_result_ids() {
+async fn delivery_uses_the_command_task_even_for_another_projects_event() {
+    let h = delivery(true).await;
+    let (source, event) = h.stopped(h.scope.project_id, "success");
+    let run = h.event_run(source).await;
+    let (task, target) = h.stopped(h.other_project, "success");
+    let publish = in_run(
+        h.intent("publish", "branch.publish", json!({"task":task})),
+        &run,
+    );
+    assert_eq!(h.try_run(&publish).await.unwrap().outcome, "accepted");
+    let frozen: Value = sqlx::query_scalar(
+        "SELECT request->'result_ready' FROM playbook_host_operations WHERE intent_id='publish'",
+    )
+    .fetch_one(&h.pool().await)
+    .await
+    .unwrap();
+    assert_eq!(frozen["result_id"], json!(target.result_id));
+    assert_eq!(frozen["project_id"], json!(target.project_id));
+    let held = in_run(
+        h.intent("hold", "work.hold", hold(task, target.result_id, "policy")),
+        &run,
+    );
+    assert_eq!(h.try_run(&held).await.unwrap(), empty("held"));
+    let done = in_run(
+        h.intent("done", "work.complete", decide(task, target.result_id)),
+        &run,
+    );
+    assert_eq!(h.try_run(&done).await.unwrap(), empty("completed"));
+    assert_eq!(h.decision(event.result_id).await, None);
+}
+
+#[tokio::test]
+async fn delivery_refuses_a_grant_without_publish_even_when_its_authority_matches() {
     let h = delivery(false).await;
-    let request = super::PrepareRequest {
-        request_id: Uuid::new_v4(),
-        grant_id: h.grant,
-        grant_revision: 1,
-        binding: "aq.delivery".into(),
-        expected_activation_revision: 1,
-        entry: "main".into(),
-        input: json!({}),
-    };
-    assert!(matches!(
-        h.service.prepare(h.f.actor, request).await,
-        Err(Error::Forbidden)
-    ));
+    let (task, _) = h.stopped(h.scope.project_id, "success");
+    let mut scope = h.scope.clone();
+    assert!(scope.capabilities.remove("branch.publish"));
+    let grant = Uuid::new_v4();
+    h.service
+        .grant(h.f.actor, grant, scope.clone(), h.clock() + 60_000)
+        .await
+        .unwrap();
+    let mut intent = h.intent("publish", "branch.publish", json!({"task":task}));
+    intent.authority = super::CatalogProfile::Host10
+        .authority(grant, 1, &scope)
+        .unwrap();
+    assert_eq!(
+        h.service
+            .host_dispatch(&h.runtime, grant, 1, &intent)
+            .await
+            .unwrap_err(),
+        Error::Forbidden
+    );
+    let operations: i64 = sqlx::query_scalar("SELECT count(*) FROM playbook_host_operations")
+        .fetch_one(&h.pool().await)
+        .await
+        .unwrap();
+    assert_eq!(operations, 0);
 }
 
 #[tokio::test]

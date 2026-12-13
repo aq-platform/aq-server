@@ -215,6 +215,18 @@ impl Service {
         revision: i64,
         intent: &Intent,
     ) -> Result<HostResult> {
+        self.dispatch_with_detail(owner, id, revision, intent, None)
+            .await
+    }
+
+    pub(super) async fn dispatch_with_detail(
+        &self,
+        owner: &RuntimeOwner,
+        id: Uuid,
+        revision: i64,
+        intent: &Intent,
+        detail: Option<&str>,
+    ) -> Result<HostResult> {
         let mut contextual = self.clone();
         if cfg!(feature = "scoped_playbooks") && contextual.execution_project.is_none() {
             let project = self.run_project(&intent.run).await?;
@@ -223,7 +235,7 @@ impl Service {
             contextual.execution_workspace = Some(namespace.workspace_id);
         }
         contextual
-            .host_dispatch_context(owner, id, revision, intent)
+            .host_dispatch_context(owner, id, revision, intent, detail)
             .await
     }
     async fn host_dispatch_context(
@@ -232,6 +244,7 @@ impl Service {
         id: Uuid,
         revision: i64,
         intent: &Intent,
+        detail: Option<&str>,
     ) -> Result<HostResult> {
         let command = HostIntent::new(id, revision, intent);
         match intent.command.name.as_str() {
@@ -247,7 +260,7 @@ impl Service {
             "work.change" => self.work_change(owner, command).await,
             super::review_domain::WORK_ACTIVATE => self.work_activate(owner, command).await,
             "work.complete" | "work.return" => self.work_decide(owner, command, false).await,
-            "work.hold" => self.work_hold(owner, command).await,
+            "work.hold" => self.work_hold(owner, command, detail).await,
             "supervisor.notify" => self.supervisor_notify(owner, command).await,
             "operation.cancel" => self.operation_cancel(owner, command).await,
             "judgment.request" => self.judgment_request(owner, command).await,
