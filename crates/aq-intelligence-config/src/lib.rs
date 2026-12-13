@@ -1,4 +1,5 @@
 //! Startup-owned configuration. Secret bytes never enter selector snapshots.
+pub mod parser_authorization;
 use aq_selection::{AuthorizedCredential, InstalledHarness, Validate};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, path::PathBuf};

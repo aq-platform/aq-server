@@ -3698,6 +3698,588 @@
     },
     {
       "cli": [
+        "observation",
+        "parser",
+        "authorize"
+      ],
+      "grant": "intelligence.admin",
+      "kind": "mutation",
+      "name": "observation.parser.authorize",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:b22c2eabe9feda3b09deab9c408e5d984459712f58074da73a88a38bf90b9cc2",
+          "params_schema": {
+            "additionalProperties": false,
+            "oneOf": [
+              {
+                "required": [
+                  "transcript"
+                ]
+              },
+              {
+                "required": [
+                  "transcript_upload_id"
+                ]
+              }
+            ],
+            "properties": {
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "qualification": {
+                "description": "Schema 1 qualification record, as check-observation-parsers.py authorize accepts",
+                "type": "object"
+              },
+              "reason": {
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              },
+              "transcript": {
+                "description": "Actual CLI transcript JSONL bytes; digest and CLI metadata verified; transcript body is not retained in authorization history",
+                "type": "string"
+              },
+              "transcript_upload_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation_id",
+              "qualification",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/intelligence/parsers/authorize"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:b22c2eabe9feda3b09deab9c408e5d984459712f58074da73a88a38bf90b9cc2",
+          "params_schema": {
+            "additionalProperties": false,
+            "oneOf": [
+              {
+                "required": [
+                  "transcript"
+                ]
+              },
+              {
+                "required": [
+                  "transcript_upload_id"
+                ]
+              }
+            ],
+            "properties": {
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "qualification": {
+                "description": "Schema 1 qualification record, as check-observation-parsers.py authorize accepts",
+                "type": "object"
+              },
+              "reason": {
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              },
+              "transcript": {
+                "description": "Actual CLI transcript JSONL bytes; digest and CLI metadata verified; transcript body is not retained in authorization history",
+                "type": "string"
+              },
+              "transcript_upload_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation_id",
+              "qualification",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/intelligence/parsers/authorize"
+          }
+        }
+      },
+      "summary": "Qualify and authorize a release parser for new attempts without restart; owner or global supervisor; retry the same operation_id",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "observation",
+        "parser",
+        "check"
+      ],
+      "grant": "intelligence.admin",
+      "kind": "read",
+      "name": "observation.parser.check",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:d746974fa9afd5e951f76f9af38954b0ad7f436f2120dc974da65e5ee39f856f",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {},
+            "required": [],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/intelligence/parsers/check"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:d746974fa9afd5e951f76f9af38954b0ad7f436f2120dc974da65e5ee39f856f",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {},
+            "required": [],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/intelligence/parsers/check"
+          }
+        }
+      },
+      "summary": "Report parser drift per harness for every enrolled worker revision against the effective catalog; unknown releases require registration",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "observation",
+        "parser",
+        "release"
+      ],
+      "grant": "intelligence.admin",
+      "kind": "mutation",
+      "name": "observation.parser.release",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:e8370d66ecf40c1897abcc8529a85132bfa156388c311483fe2ffa73e009854b",
+          "params_schema": {
+            "additionalProperties": false,
+            "oneOf": [
+              {
+                "required": [
+                  "archive_base64"
+                ]
+              },
+              {
+                "required": [
+                  "upload_id"
+                ]
+              }
+            ],
+            "properties": {
+              "archive_base64": {
+                "description": "Base64 of the immutable gzip source archive; digest checked against manifest",
+                "type": "string"
+              },
+              "manifest": {
+                "properties": {
+                  "archive_sha256": {
+                    "pattern": "^[0-9a-f]{64}$",
+                    "type": "string"
+                  },
+                  "source_revision": {
+                    "pattern": "^[0-9a-f]{40}$",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "source_revision",
+                  "archive_sha256"
+                ],
+                "type": "object"
+              },
+              "reason": {
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              },
+              "upload_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "worker_version": {
+                "maxLength": 64,
+                "type": "string"
+              }
+            },
+            "required": [
+              "worker_version",
+              "manifest",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/intelligence/parsers/release"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:e8370d66ecf40c1897abcc8529a85132bfa156388c311483fe2ffa73e009854b",
+          "params_schema": {
+            "additionalProperties": false,
+            "oneOf": [
+              {
+                "required": [
+                  "archive_base64"
+                ]
+              },
+              {
+                "required": [
+                  "upload_id"
+                ]
+              }
+            ],
+            "properties": {
+              "archive_base64": {
+                "description": "Base64 of the immutable gzip source archive; digest checked against manifest",
+                "type": "string"
+              },
+              "manifest": {
+                "properties": {
+                  "archive_sha256": {
+                    "pattern": "^[0-9a-f]{64}$",
+                    "type": "string"
+                  },
+                  "source_revision": {
+                    "pattern": "^[0-9a-f]{40}$",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "source_revision",
+                  "archive_sha256"
+                ],
+                "type": "object"
+              },
+              "reason": {
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              },
+              "upload_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "worker_version": {
+                "maxLength": 64,
+                "type": "string"
+              }
+            },
+            "required": [
+              "worker_version",
+              "manifest",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/intelligence/parsers/release"
+          }
+        }
+      },
+      "summary": "Register digest-verified worker source archive evidence; computes parsers and checks capability artifact, retaining references only",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "observation",
+        "parser",
+        "rollback"
+      ],
+      "grant": "intelligence.admin",
+      "kind": "mutation",
+      "name": "observation.parser.rollback",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:cf6f4bdbeac642ab0e0e3f9b12068c40d3d11699d24b7cc6635c405701221b21",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "change_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "reason": {
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation_id",
+              "change_id",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/intelligence/parsers/rollback"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:cf6f4bdbeac642ab0e0e3f9b12068c40d3d11699d24b7cc6635c405701221b21",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "change_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "reason": {
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation_id",
+              "change_id",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/intelligence/parsers/rollback"
+          }
+        }
+      },
+      "summary": "Roll back a stored parser authorization for new attempts; existing generations keep their frozen authority; retry the same operation_id",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "observation",
+        "parser",
+        "upload"
+      ],
+      "grant": "intelligence.admin",
+      "kind": "mutation",
+      "name": "observation.parser.upload",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:07b775d60fb082e4aa162d21208e0ad106c77a1d077435fc63bd02386136aa20",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "byte_offset": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "data_base64": {
+                "description": "At most 24576 decoded bytes; retry identical bytes at the same offset",
+                "maxLength": 32768,
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "archive",
+                  "transcript"
+                ]
+              },
+              "upload_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "upload_id",
+              "kind",
+              "byte_offset",
+              "data_base64"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/intelligence/parsers/upload"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:07b775d60fb082e4aa162d21208e0ad106c77a1d077435fc63bd02386136aa20",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "byte_offset": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "data_base64": {
+                "description": "At most 24576 decoded bytes; retry identical bytes at the same offset",
+                "maxLength": 32768,
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "archive",
+                  "transcript"
+                ]
+              },
+              "upload_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "upload_id",
+              "kind",
+              "byte_offset",
+              "data_base64"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/intelligence/parsers/upload"
+          }
+        }
+      },
+      "summary": "Stage bounded archive or transcript chunks for parser qualification; actor-bound and retryable by upload_id and byte_offset; returns next_offset",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "observation",
+        "parser",
+        "verify-fresh"
+      ],
+      "grant": "intelligence.admin",
+      "kind": "read",
+      "name": "observation.parser.verify_fresh",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:0d5aaf83191a887a488a8f8be7733bbc0f5964693face4bed864b3e085814749",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "after_ms": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "attempt_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "harness": {
+                "enum": [
+                  "codex",
+                  "claude"
+                ]
+              },
+              "worker_source_revision": {
+                "pattern": "^[0-9a-f]{40}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "attempt_id",
+              "worker_source_revision",
+              "harness",
+              "after_ms"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/intelligence/parsers/verify-fresh"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:0d5aaf83191a887a488a8f8be7733bbc0f5964693face4bed864b3e085814749",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "after_ms": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "attempt_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "harness": {
+                "enum": [
+                  "codex",
+                  "claude"
+                ]
+              },
+              "worker_source_revision": {
+                "pattern": "^[0-9a-f]{40}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "attempt_id",
+              "worker_source_revision",
+              "harness",
+              "after_ms"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/intelligence/parsers/verify-fresh"
+          }
+        }
+      },
+      "summary": "Verify fresh session.events usage, model attribution, counter basis, unknown reasons and accounting marks under an authorized parser",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
         "operation",
         "acknowledge"
       ],
