@@ -139,7 +139,7 @@ escalation and check its `transport_message_id` against the Discord channel.
 
 `scripts/supervisor-service-manager.py PRIVATE_CONFIG` is a trusted operator
 service with Docker access. It creates only scope-labelled
-`aq-ms1-supervisor-*` containers from a digest-pinned host image. Each has a
+`aq-supervisor-*` containers from a digest-pinned host image. Each has a
 read-only root filesystem, private writable workspace/home/tmp, private PID namespace, 0.5 CPU, 2 GiB memory, 512 processes, a distinct durable
 state volume, and no Docker socket. Routine reconciliation retains existing
 containers. The explicit upgrade command replaces a controller after a confirmed
@@ -585,6 +585,26 @@ backing tasks show it in `task.work` under `pull_request_interventions`, their
 delivery history. The same `operation_id` replays the first answer, and
 reusing it with a different request is refused. A refused call keeps no
 receipt, so retry it with the same ID.
+
+### Enqueue an existing pull request head
+
+`pull_request.enqueue` uses the same owner/global supervisor scope and audited
+intervention path as dequeue. Send `project_id`, `number`, and the full lowercase
+`expected_head_sha` in `params`, plus `operation_id` and `reason`, to
+`POST /api/v1/commands/pull_request.enqueue`. This explicitly requeues an existing
+published head after a dequeue and a retry that produced no changes; it does
+not push a commit or replace the original result's publication.
+
+The GitHub App installation needs repository Contents write permission for
+`enqueuePullRequest`, and Pull requests read access for the lookup. It must be
+installed on the project's repository. Permission refusals from either the
+lookup or mutation return `app_permission_missing` and are audited with that
+reason. Drafts return `pull_request_draft` before mutation. Closed or merged
+pull requests, changed heads, and branches without a merge queue are refused.
+The mutation also pins `expectedHeadOid`, guarding a head change after lookup.
+Automatic delivery continues using its own GraphQL enqueue path; it does not
+invoke this operator command. Successful receipts are retained in the existing
+command audit, and the same operation ID replays the answer.
 
 ### Reconcile obsolete merge queue runs
 

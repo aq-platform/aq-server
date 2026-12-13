@@ -11,7 +11,7 @@ use aq_admission::{
     Label,
     control::{ControlReply, InitialGrantDelivery, decode_reply},
     startup::NativeOffer,
-    transport::{Feature, ProcessOutcome, ResultReport},
+    transport::{Feature, ProcessOutcome, ResultReport, StopReason},
 };
 use aq_server::{
     execution::{
@@ -91,14 +91,20 @@ pub(super) async fn unpublished(c: &mut Case, offer: &NativeOffer, checkpoint: &
 
 pub(super) async fn failed_with_push(c: &mut Case, offer: &NativeOffer, checkpoint: &str) -> Uuid {
     let grant = granted(c, offer).await;
-    record_stopped_result(c, &grant, checkpoint, Completion::PolicyHold).await
+    record_stopped_result(
+        c,
+        &grant,
+        checkpoint,
+        Completion::Pushed(ProcessOutcome::Failed),
+    )
+    .await
 }
 
 pub(super) enum Completion {
     Handoff,
     WorkspaceExpansion,
     Unpublished,
-    PolicyHold,
+    Pushed(ProcessOutcome),
 }
 
 pub(super) async fn start(
@@ -141,12 +147,21 @@ pub(super) async fn record_stopped_result(
     checkpoint: &str,
     completion: Completion,
 ) -> Uuid {
+    let start = start(c, grant).await;
+    record_result_after_start(c, &start, checkpoint, completion).await
+}
+
+pub(super) async fn record_result_after_start(
+    c: &Case,
+    start: &aq_admission::started::Request,
+    checkpoint: &str,
+    completion: Completion,
+) -> Uuid {
     let expanded = matches!(completion, Completion::WorkspaceExpansion);
     let handoff = matches!(completion, Completion::Handoff);
-    let failed = matches!(completion, Completion::PolicyHold);
+    let pushed = matches!(completion, Completion::Pushed(_));
     let state = &c.env.env.state;
     let auth = auth(c).await;
-    let start = start(c, grant).await;
     if expanded {
         sqlx::query("INSERT INTO task_workspace_services(home_project_id,task_id,service,requested_attempt_id) VALUES($1,$2,'postgres',$3)")
             .bind(c.env.lineage.project_id)
@@ -154,10 +169,13 @@ pub(super) async fn record_stopped_result(
             .bind(start.binding.attempt_id)
             .execute(&c.env.env.pool).await.unwrap();
     }
-    let mut stop = native_started::stop_request(&start);
+    let mut stop = native_started::stop_request(start);
     stop.evidence.stop_operation_id = Uuid::new_v4();
     if !handoff {
-        stop.evidence.reason = aq_admission::transport::StopReason::Completed;
+        stop.evidence.reason = match completion {
+            Completion::Pushed(ProcessOutcome::Cancelled) => StopReason::Cancellation,
+            _ => StopReason::Completed,
+        };
     }
     // The legacy stop and result owners need host stop evidence: the synthetic
     // host advertises it for those reports, then the registration is restored.
@@ -205,7 +223,7 @@ pub(super) async fn record_stopped_result(
         unreachable!()
     };
     let report_id = Uuid::new_v4();
-    let source_receipt_ids = if failed {
+    let source_receipt_ids = if pushed {
         use aq_delivery::{
             commands::{SocketGit, task_branch},
             git_grant::{self, Pushed, PushedRef},
@@ -237,17 +255,17 @@ pub(super) async fn record_stopped_result(
         identity: c.request.identity.clone(),
         binding: binding.clone(),
         supersedes: None,
-        outcome: if handoff || failed {
-            ProcessOutcome::Failed
-        } else {
-            ProcessOutcome::Success
+        outcome: match completion {
+            Completion::Pushed(outcome) => outcome,
+            Completion::Handoff => ProcessOutcome::Failed,
+            _ => ProcessOutcome::Success,
         },
         stop: stop.evidence,
         source_receipt_ids,
         pending_effect_ids: vec![],
         conclusion: Label::new(if matches!(completion, Completion::Unpublished) {
             "Completed work retained after publication refusal"
-        } else if failed {
+        } else if pushed {
             "Stopped with a partial implementation"
         } else {
             "Handoff (owner stop): step1 and step2 saved"
@@ -270,7 +288,7 @@ pub(super) async fn record_stopped_result(
         assert_eq!(reason, "workspace_expansion_requested");
     }
     registered(native).await;
-    if failed {
+    if pushed {
         return report.report_id;
     }
 
@@ -593,9 +611,43 @@ async fn workspace_successor(c: &mut Case) -> aq_profiled_state::git_author::Off
     );
 }
 
+/// Workspace-capable polls that offer nothing; the task's work read then
+/// holds it with `code`, whose reason is returned.
+#[cfg(feature = "project_environments")]
+pub(super) async fn workspace_refused(c: &mut Case, code: &str) -> Value {
+    for _ in 0..5 {
+        c.request.operation_id = Uuid::new_v4();
+        let body = workspace_poll(c).await;
+        let decoded = aq_profiled_state::git_author::decode_poll_reply(
+            &serde_json::to_vec(&body).unwrap(),
+            &c.request,
+        )
+        .unwrap();
+        assert!(decoded.offers.is_empty(), "{body}");
+        native_offer::assembled(c).await;
+        let work = super::holds::full_work(c, c.env.lineage.task_id).await;
+        let reasons = work["readiness"]["reasons"].as_array().cloned();
+        if let Some(reason) = reasons.into_iter().flatten().find(|r| r["code"] == code) {
+            return reason;
+        }
+    }
+    let work = super::holds::full_work(c, c.env.lineage.task_id).await;
+    panic!("no {code} hold: {work}");
+}
+
+/// The sealed workspace plan the node reads for `attempt`.
+#[cfg(feature = "project_environments")]
+pub(super) async fn workspace_plan(c: &Case, attempt: Uuid) -> Value {
+    let path = format!("/v1/git/grants/{attempt}/workspaces");
+    let credential = &c.env.env.credential;
+    let (status, plan) = workspace_requests::call(c, &path, credential, None).await;
+    assert_eq!(status, 200, "{plan}");
+    plan
+}
+
 #[cfg(feature = "project_environments")]
 #[tokio::test]
-async fn workspace_service_falls_back_then_resumes_with_provider_under_the_same_pinned_role() {
+async fn workspace_service_waits_for_a_provider_then_resumes_under_the_same_pinned_role() {
     use super::environments::{TEMPLATE, definition_of, on_web, ready, republish};
     use crate::common::roles;
     use aq_profiles::roles::Kind;
@@ -630,23 +682,12 @@ async fn workspace_service_falls_back_then_resumes_with_provider_under_the_same_
         roles::ENVIRONMENT
     );
     let first_grant = granted(&mut c, &first).await;
-    // An earlier agent requested postgres; the provider is now absent.
+    // An earlier agent requested postgres; the provider is now absent. The
+    // successor is not offered without it: it waits for a node that runs the
+    // providing environment.
     run_and_hand_off(&c, &first_grant, &"5".repeat(40), true).await;
-    let fallback = workspace_successor(&mut c).await;
-    assert!(!fallback.workspace_required);
-    let fallback = &fallback.native;
-    assert_eq!(
-        fallback
-            .offered
-            .offer
-            .manifest
-            .harness
-            .environment
-            .id
-            .as_str(),
-        roles::ENVIRONMENT
-    );
-    let fallback_grant = granted(&mut c, fallback).await;
+    let reason = workspace_refused(&mut c, "no_node_has_environment").await;
+    assert_eq!(reason["environment"], "example.web", "{reason}");
     let work = super::holds::full_work(&c, c.env.lineage.task_id).await;
     assert_eq!(
         work["workspace_services"]["unavailable"],
@@ -659,21 +700,8 @@ async fn workspace_service_falls_back_then_resumes_with_provider_under_the_same_
             .unwrap()
             .contains("no live worker")
     );
-    let (status, checkout) = workspace_requests::call(
-        &c,
-        &format!(
-            "/v1/git/grants/{}/workspaces",
-            fallback.offered.offer.binding.attempt_id
-        ),
-        &c.env.env.credential,
-        None,
-    )
-    .await;
-    assert_eq!(status, 200, "{checkout}");
-    assert_eq!(checkout["services"], json!([]));
-    // Finish the fallback attempt, then advertise the provider. The stored
-    // request must be applied again without a new agent request.
-    run_and_hand_off(&c, &fallback_grant, &"5".repeat(40), false).await;
+    // Advertise the provider. The stored request is applied without a new
+    // agent request.
     ready(&c, json!([TEMPLATE])).await;
     republish(&c).await;
 
@@ -705,6 +733,10 @@ async fn workspace_service_falls_back_then_resumes_with_provider_under_the_same_
             .await
             .unwrap();
     assert_eq!(scope["services"], json!(["postgres"]));
+    assert_eq!(
+        workspace_plan(&c, attempt).await["services"],
+        json!([{"service":"postgres"}])
+    );
     let (_, source) = export_of(&c, attempt).await;
     assert_eq!(source["base"]["hex"], HANDOFF_CANDIDATE);
 
@@ -734,6 +766,84 @@ async fn workspace_service_falls_back_then_resumes_with_provider_under_the_same_
         .unwrap();
     assert_eq!(delivery.original.grant.binding.attempt_id, attempt);
     start(&c, &delivery).await;
+}
+
+/// Tasks e720 and e734: a task whose workspace requests postgres is sealed
+/// with `workspace_required` and the service in its plan, and is offered only
+/// to a node that lists the exact environment definition (digest included)
+/// that provides postgres. A node still listing an older version of the
+/// environment, which does not provide it, is no such node: the task waits
+/// with `no_node_has_environment` instead of running without the service.
+#[cfg(feature = "project_environments")]
+#[tokio::test]
+async fn a_postgres_task_waits_for_a_node_listing_the_providing_environment_digest() {
+    use super::environments::{TEMPLATE, definition_of, on_web, ready, republish};
+    const PROVIDER: &str = "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+
+    let mut c = native_offer::setup().await;
+    let harness = on_web(&mut c).await;
+    // The node lists example.web@1, which provides nothing.
+    ready(&c, json!([TEMPLATE])).await;
+    let listed = republish(&c).await;
+    let old = listed
+        .iter()
+        .find(|h| h.environment.id.as_str() == "example.web")
+        .map(|h| h.environment.clone())
+        .expect("the node lists example.web@1");
+    // example.web@2, on another template, provides postgres; no node runs it yet.
+    let carried = json!([{"harness": harness.harness, "version": harness.cli_version}]);
+    sqlx::query(
+        "INSERT INTO environment_versions(environment_id,version,project_id,template_digest,image,provides,harnesses,warm,admitted_at) \
+         VALUES('example.web','2',$1,$2,'registry.example/web@'||$2,'[\"postgres\"]',$3,'[]',now()+interval '1 second')",
+    )
+    .bind(c.env.lineage.project_id)
+    .bind(PROVIDER)
+    .bind(carried)
+    .execute(&c.env.env.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO task_workspace_services(home_project_id,task_id,service) VALUES($1,$2,'postgres')",
+    )
+    .bind(c.env.lineage.project_id)
+    .bind(c.env.lineage.task_id)
+    .execute(&c.env.env.pool)
+    .await
+    .unwrap();
+
+    let reason = workspace_refused(&mut c, "no_node_has_environment").await;
+    assert_eq!(reason["environment"], "example.web", "{reason}");
+    let launches: i64 = sqlx::query_scalar("SELECT count(*) FROM profiled_launches")
+        .fetch_one(&c.env.env.pool)
+        .await
+        .unwrap();
+    assert_eq!(launches, 0, "no offer is sealed without the service");
+
+    // The node reports the providing template ready and lists @2.
+    ready(&c, json!([PROVIDER])).await;
+    republish(&c).await;
+    let provider = definition_of(&c).await;
+    assert_eq!(provider.version.as_str(), "2");
+    assert_ne!(provider.digest, old.digest);
+    let offer = workspace_successor(&mut c).await;
+    assert!(offer.workspace_required);
+    let attempt = offer.native.offered.offer.binding.attempt_id;
+    assert_eq!(
+        offer.native.offered.offer.manifest.harness.environment,
+        provider
+    );
+    let sealed: Value = sqlx::query_scalar(
+        "SELECT graph_task_observation->'native_offer'->'workspace_required' FROM profiled_launches WHERE attempt_id=$1",
+    )
+    .bind(attempt)
+    .fetch_one(&c.env.env.pool)
+    .await
+    .unwrap();
+    assert_eq!(sealed, json!(true));
+    assert_eq!(
+        workspace_plan(&c, attempt).await["services"],
+        json!([{"service":"postgres"}])
+    );
 }
 
 #[tokio::test]

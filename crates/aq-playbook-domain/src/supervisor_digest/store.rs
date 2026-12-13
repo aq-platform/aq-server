@@ -605,22 +605,29 @@ async fn compose_one<E: Debug>(
     if !free {
         return Ok(None);
     }
-    let (last, delivered, sent_at): (Option<i64>, Option<String>, Option<i64>) = sqlx::query_as(
-        "SELECT (SELECT max(composed_at_ms) FROM supervisor_digests WHERE conversation_id=$1), \
-         (SELECT findings_digest FROM supervisor_digests WHERE conversation_id=$1 AND message_id IS NOT NULL \
-          ORDER BY composed_at_ms DESC LIMIT 1), \
-         (SELECT max(composed_at_ms) FROM supervisor_digests WHERE conversation_id=$1 AND message_id IS NOT NULL)",
-    )
-    .bind(conversation)
-    .fetch_one(&mut *tx)
-    .await?;
+    let global = scope == Scope::Global;
+    // Changed project digests commit with their inbox mail. Later silent
+    // compositions preserve that identity after retention drops the delivery row.
+    let (last, previous_digest, sent_at): (Option<i64>, Option<String>, Option<i64>) =
+        sqlx::query_as(
+            "SELECT (SELECT max(composed_at_ms) FROM supervisor_digests WHERE conversation_id=$1), \
+         (SELECT findings_digest FROM supervisor_digests WHERE conversation_id=$1 \
+          AND (NOT $2 OR message_id IS NOT NULL) ORDER BY composed_at_ms DESC LIMIT 1), \
+         (SELECT max(composed_at_ms) FROM supervisor_digests WHERE conversation_id=$1 \
+          AND $2 AND message_id IS NOT NULL)",
+        )
+        .bind(conversation)
+        .bind(global)
+        .fetch_one(&mut *tx)
+        .await?;
     if last.is_some_and(|last| now.saturating_sub(last) < bound(settings.limits.digest_interval_ms))
     {
         return Ok(None);
     }
     let mut message = None;
-    let changed = should_deliver(&findings, &digest, delivered.as_deref());
-    let follow_up = !changed
+    let changed = should_deliver(&findings, &digest, previous_digest.as_deref());
+    let follow_up = global
+        && !changed
         && sent_at.is_some_and(|sent| reached(now, sent, settings.limits.digest_stale_finding_ms))
         && findings
             .iter()

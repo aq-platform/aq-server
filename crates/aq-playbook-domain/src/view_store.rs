@@ -183,8 +183,10 @@ impl ViewStore<'_> {
         after: Option<Uuid>,
         limit: usize,
     ) -> Result<(Vec<AdmissionView>, Option<String>)> {
-        let rows=sqlx::query("SELECT request_id,status,held_reason,created_at_ms,receipt,engine_key,request_digest,expected_activation_revision FROM playbook_admissions WHERE namespace_id=$1 AND generation=$2 AND ($3::uuid IS NULL OR request_id>$3) ORDER BY request_id LIMIT $4")
-            .bind(self.0.namespace_id).bind(self.0.generation).bind(after).bind((limit+1) as i64).fetch_all(&mut *db).await?;
+        let rows=sqlx::query("SELECT request_id,status,held_reason,created_at_ms,receipt,engine_key,request_digest,expected_activation_revision FROM playbook_admissions WHERE namespace_id=$1 AND generation=$2 AND ($3::uuid IS NULL OR request_id>$3) AND ($5::text IS NULL OR engine_key LIKE '%/project/' || $5 OR (engine_key NOT LIKE '%/project/%' AND EXISTS(SELECT 1 FROM playbook_namespaces n WHERE n.namespace_id=$1 AND n.project_id=$5::uuid))) ORDER BY request_id LIMIT $4")
+            .bind(self.0.namespace_id).bind(self.0.generation).bind(after).bind((limit+1) as i64)
+            .bind(cfg!(feature = "scoped_playbooks").then(|| self.0.project_id.to_string()))
+            .fetch_all(&mut *db).await?;
         let more = rows.len() > limit;
         let items = rows
             .into_iter()

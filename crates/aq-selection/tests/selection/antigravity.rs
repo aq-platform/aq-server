@@ -9,6 +9,16 @@ fn qualified() -> InstalledHarness {
         id: Text::new("aq.harness.container-confinement").unwrap(),
         version: 1,
     });
+    let catalog = aq_harness_catalog::catalog()
+        .harness("antigravity")
+        .unwrap();
+    h.bundle = Some(BundleInventory {
+        installed: true,
+        version: catalog.cli_version.clone(),
+        bundle_digest: Some(catalog.bundle.archive_sha256.clone()),
+        runnable_models: catalog.runnable_models(&catalog.cli_version),
+        unsupported_models: Some(catalog.unsupported_models(&catalog.cli_version)),
+    });
     h
 }
 
@@ -84,6 +94,23 @@ fn owner_route_selects_only_the_qualified_advertised_container() {
         ("antigravity", "google", ANTIGRAVITY_VERSION)
     );
     assert_eq!(recheck(input.placement.as_ref().unwrap(), &choice), Ok(()));
+    // Bundled Antigravity 1.5.25 needs no per-template harness opt-in.
+    let mut bundled = input.clone();
+    let placement = bundled.placement.as_mut().unwrap();
+    placement.node_harnesses = Some(placement.templates[0].harnesses.clone());
+    placement.templates[0].harnesses.clear();
+    assert!(select(&fx, &bundled).unwrap().resolved.is_some());
+    assert_eq!(
+        recheck(bundled.placement.as_ref().unwrap(), &choice),
+        Ok(())
+    );
+    bundled.placement.as_mut().unwrap().node_harnesses = Some(vec![]);
+    assert!(select(&fx, &bundled).unwrap().resolved.is_none());
+    assert_eq!(
+        recheck(bundled.placement.as_ref().unwrap(), &choice),
+        Err("node_missing_selected_harness_version")
+    );
+
     let mut subscription = input.clone();
     subscription.credentials[0].kind = CredentialKind::SubscriptionLogin;
     assert!(select(&fx, &subscription).unwrap().resolved.is_some());
@@ -107,8 +134,11 @@ fn owner_route_selects_only_the_qualified_advertised_container() {
         changed.node.harnesses[0].cli_version = version.into();
         assert!(select(&fx, &changed).unwrap().resolved.is_none());
     }
+    // A node-owned sandbox has no placement; its snapshot alone qualifies it.
     let mut absent = input.clone();
     absent.placement = None;
+    assert!(select(&fx, &absent).unwrap().resolved.is_some());
+    absent.node.harnesses[0].capabilities.clear();
     assert!(select(&fx, &absent).unwrap().resolved.is_none());
     let mut wrong = input.clone();
     wrong.placement.as_mut().unwrap().templates[0].harnesses[0].version = "1.5.24".into();
@@ -135,6 +165,17 @@ fn models_and_api_key_proxy_mapping_are_exact() {
         assert_eq!(validate_antigravity_model(model), Ok(()));
     }
     for model in [
+        "gemini-3.8-flash-high",
+        "gemini-3.8-flash-medium",
+        "gemini-3.8-flash-low",
+        "gemini-3.7-flash-high",
+        "gemini-3.7-flash-medium",
+        "gemini-3.7-flash-low",
+        "gemini-3.6-flash-high",
+        "gemini-3.6-flash-medium",
+        "gemini-3.6-flash-low",
+        "gemini-3.1-pro-high",
+        "gemini-3.1-pro-low",
         "gemini-4-neon",
         "gemini-4-neon-max",
         "unknown",
@@ -191,5 +232,26 @@ fn qualification_archive_and_binary_pin_are_exact() {
     assert_eq!(
         ANTIGRAVITY_INSTALL_PATH,
         "/opt/aq/harnesses/antigravity/agy"
+    );
+}
+
+#[test]
+fn current_gemini_families_are_catalogued() {
+    for family in ["neon", "carbon", "hydrogen"] {
+        for variant in ["low", "medium", "high"] {
+            let model = format!("gemini-4-{family}-{variant}");
+            assert_eq!(validate_antigravity_model(&model), Ok(()));
+        }
+    }
+    for family in ["neon", "hydrogen"] {
+        assert_eq!(
+            validate_antigravity_model(&format!("gemini-4-{family}-xhigh")),
+            Ok(())
+        );
+    }
+    assert!(
+        !ANTIGRAVITY_MODELS
+            .iter()
+            .any(|m| m.starts_with("gemini-3."))
     );
 }

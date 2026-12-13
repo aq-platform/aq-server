@@ -6,6 +6,7 @@ publish = false
 description = "Playbook fixed host contracts, typed grant scope and the HTTP error mapping"
 
 [features]
+scoped_playbooks = []
 # Spec 0017: host catalog 2.5.0 (profile 12).
 project_environments = ["aq-playbook-host/project_environments", "aq-project-policy/project_environments", "aq-role-settings/project_environments"]
 # Epic research-loops: host catalog 2.11.0.

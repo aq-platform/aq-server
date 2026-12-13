@@ -57,7 +57,7 @@ def immutable_image(value):
 
 
 def scoped_prefix(value):
-    if not value.startswith('aq-ms1-supervisor-') or not value.replace('-', '').isalnum():
+    if not value.startswith(('aq-supervisor-', 'aq-ms1-supervisor-')) or not value.replace('-', '').isalnum():
         raise ValueError('scoped namespace required')
     return value
 

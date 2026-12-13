@@ -6,6 +6,7 @@ use aq_playbook_domain::supervisor_digest::{
     store::{self, Tick},
 };
 use aq_server::{agent_access::supervisor_conversation::digest_in, test_support::TestDb};
+use aq_supervisor_control::read::inbox::{Query, page};
 use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -25,20 +26,24 @@ async fn supervised(pool: &PgPool) -> (Uuid, Uuid) {
         .execute(pool)
         .await
         .unwrap();
+    (project, enable_supervisor(pool, Some(project)).await)
+}
+
+async fn enable_supervisor(pool: &PgPool, project: Option<Uuid>) -> Uuid {
     let mut tx = pool.begin().await.unwrap();
     // Fixture construction only: the approving owner is not a stored user.
     sqlx::query("SET LOCAL session_replication_role=replica")
         .execute(&mut *tx)
         .await
         .unwrap();
-    let conversation: Uuid = sqlx::query_scalar("UPDATE supervisor_controls c SET enabled=TRUE,profile='{}',approved_by=$2 FROM supervisor_conversation_ids i WHERE c.conversation_id=i.conversation_id AND i.project_id=$1 RETURNING c.conversation_id")
+    let conversation: Uuid = sqlx::query_scalar("UPDATE supervisor_controls c SET enabled=TRUE,profile='{}',approved_by=$2 FROM supervisor_conversation_ids i WHERE c.conversation_id=i.conversation_id AND i.project_id IS NOT DISTINCT FROM $1 RETURNING c.conversation_id")
         .bind(project)
         .bind(Uuid::new_v4())
         .fetch_one(&mut *tx)
         .await
         .unwrap();
     tx.commit().await.unwrap();
-    (project, conversation)
+    conversation
 }
 
 /// What is wrong in the project: a hold, a publication refused five times
@@ -70,8 +75,8 @@ async fn trouble(pool: &PgPool, project: Uuid) -> Trouble {
     sqlx::query("INSERT INTO task_holds(comment_id,task_id,attempts,project_id,reason,attempt_id,comment_body,held_at) VALUES($1,$2,1,$3,'lineage_retry_budget_exhausted',$4,'budget exhausted',to_timestamp($5))")
         .bind(Uuid::new_v4()).bind(t.held).bind(project).bind(attempt).bind((NOW - 2 * 60 * MINUTE) as f64 / 1000.0)
         .execute(&mut *tx).await.unwrap();
-    sqlx::query("INSERT INTO playbook_namespaces(namespace_id,generation,name,workspace_id,project_id,owner_user_id,catalog_digest,source_digest) VALUES($1,1,'delivery',$2,$3,$4,repeat('a',64),repeat('b',64))")
-        .bind(namespace).bind(Uuid::new_v4()).bind(project).bind(Uuid::new_v4())
+    sqlx::query("INSERT INTO playbook_namespaces(namespace_id,generation,name,workspace_id,project_id,owner_user_id,catalog_digest,source_digest) VALUES($1,1,$2,$3,$4,$5,repeat('a',64),repeat('b',64))")
+        .bind(namespace).bind(format!("delivery-{namespace}")).bind(Uuid::new_v4()).bind(project).bind(Uuid::new_v4())
         .execute(&mut *tx).await.unwrap();
     let operation = "INSERT INTO playbook_host_operations(operation_id,namespace_id,generation,intent_id,command_name,subject_id,subject_revision,request,status,output,created_at_ms,completed_at_ms) VALUES($1,$2,1,$3,$4,$5,1,'{}',$6,$7,$8,$9)";
     for n in 0..5 {
@@ -219,12 +224,176 @@ async fn a_hold_a_repeated_failure_and_a_stuck_operation_make_one_digest_in_thre
         );
         assert_eq!(inbox(&pool, conversation).await.len(), 1);
     }
-    // The reminder follows the last delivery, even when intervening compositions were silent.
-    assert_eq!(tick(&pool, NOW + 60 * MINUTE).await.delivered, 1);
-    let mail = inbox(&pool, conversation).await;
-    assert_eq!(mail.len(), 2);
-    assert!(mail[1].1.contains(&t.held.to_string()));
-    assert_eq!(tick(&pool, NOW + 60 * MINUTE + INTERVAL).await.delivered, 0);
+}
+
+/// Use the same unread page and cursor that the host uses to form a wake.
+/// Correlate its message with both the composition and the exported telemetry.
+async fn digest_wake(
+    pool: &PgPool,
+    conversation: Uuid,
+    now: i64,
+    after: &mut i64,
+) -> (String, Option<String>) {
+    let (digest, message): (String, Option<Uuid>) = sqlx::query_as(
+        "SELECT findings_digest,message_id FROM supervisor_digests
+         WHERE conversation_id=$1 AND composed_at_ms=$2",
+    )
+    .bind(conversation)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let detail: serde_json::Value = sqlx::query_scalar(
+        "SELECT detail FROM supervisor_telemetry
+         WHERE conversation_id=$1 AND at_ms=$2 AND kind='digest_composed'",
+    )
+    .bind(conversation)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        detail,
+        json!({"findings_digest":digest,"message_id":message,"wake_suppressed":message.is_none()})
+    );
+
+    let mut tx = pool.begin().await.unwrap();
+    let wake = page(
+        &mut tx,
+        Query {
+            conversation,
+            owner_after: 0,
+            inbox_after: *after,
+            thread: None,
+            limit: 32,
+            unread_only: true,
+        },
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(wake.messages.len(), usize::from(message.is_some()));
+    *after = wake.inbox_cursor;
+    let body = wake.messages.first().map(|mail| {
+        assert_eq!(mail["message_id"], json!(message));
+        assert_eq!(mail["created_at_ms"], json!(now));
+        assert_eq!(
+            mail["sender"],
+            json!({"kind":"system","component":"digest"})
+        );
+        mail["body"].as_str().unwrap().to_owned()
+    });
+    (digest, body)
+}
+
+#[tokio::test]
+async fn project_digest_wakes_only_for_changes_across_reminder_and_retention() {
+    let db = TestDb::create().await;
+    let _store = db.store().await;
+    let pool = db.pool().await;
+    let (project, conversation) = supervised(&pool).await;
+    let global = enable_supervisor(&pool, None).await;
+    let global_trouble = trouble(&pool, Uuid::new_v4()).await;
+    let trouble = trouble(&pool, project).await;
+    let (mut project_cursor, mut global_cursor) = (0, 0);
+
+    assert_eq!(tick(&pool, NOW).await.delivered, 2);
+    let (project_digest, first) = digest_wake(&pool, conversation, NOW, &mut project_cursor).await;
+    assert!(first.unwrap().contains(&trouble.held.to_string()));
+    let (global_digest, first) = digest_wake(&pool, global, NOW, &mut global_cursor).await;
+    assert!(first.unwrap().contains(&global_trouble.held.to_string()));
+
+    // At the real reminder threshold, the global control still gets its
+    // reminder. Every due project composition has the same identity.
+    let mut repeated_wakes = Vec::new();
+    for interval in 1..=6 {
+        let now = NOW + interval * INTERVAL;
+        assert_eq!(tick(&pool, now).await.composed, 2);
+        let (digest, wake) = digest_wake(&pool, conversation, now, &mut project_cursor).await;
+        assert_eq!(digest, project_digest);
+        if wake.is_some() {
+            repeated_wakes.push(interval);
+        }
+        let (digest, wake) = digest_wake(&pool, global, now, &mut global_cursor).await;
+        assert_eq!(digest, global_digest);
+        assert_eq!(
+            wake.is_some(),
+            interval == 6,
+            "global due interval {interval}"
+        );
+    }
+
+    // Roll the delivery row off while retaining the newest compositions.
+    sqlx::query(
+        "UPDATE role_settings SET supervisor=jsonb_build_object('mail_retained_messages',2)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    for interval in 7..=9 {
+        let now = NOW + interval * INTERVAL;
+        tick(&pool, now).await;
+        let (digest, wake) = digest_wake(&pool, conversation, now, &mut project_cursor).await;
+        assert_eq!(digest, project_digest);
+        if wake.is_some() {
+            repeated_wakes.push(interval);
+        }
+    }
+    assert!(
+        repeated_wakes.is_empty(),
+        "unchanged project wakes at due intervals {repeated_wakes:?}"
+    );
+    let retained_deliveries: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM supervisor_digests WHERE conversation_id=$1 AND message_id IS NOT NULL",
+    )
+    .bind(conversation)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(retained_deliveries, 0);
+
+    // Remove one finding and then the rest through the actual source tables.
+    let changed = NOW + 10 * INTERVAL;
+    sqlx::query("UPDATE task_holds SET cleared_at=to_timestamp($2),cleared_by='task_closed' WHERE task_id=$1")
+        .bind(trouble.held)
+        .bind(changed as f64 / 1000.0)
+        .execute(&pool)
+        .await
+        .unwrap();
+    tick(&pool, changed).await;
+    let (digest, wake) = digest_wake(&pool, conversation, changed, &mut project_cursor).await;
+    assert_ne!(digest, project_digest);
+    let body = wake.unwrap();
+    assert!(body.contains("2 findings in 2 groups"));
+    assert!(body.contains(&trouble.stuck.to_string()));
+
+    // Let the changed delivery roll off as well before checking the all-clear.
+    for now in [changed + INTERVAL, changed + 2 * INTERVAL] {
+        tick(&pool, now).await;
+        assert_eq!(
+            digest_wake(&pool, conversation, now, &mut project_cursor).await,
+            (digest.clone(), None)
+        );
+    }
+    sqlx::query("DELETE FROM playbook_host_operations WHERE subject_id IN ($1,$2)")
+        .bind(trouble.refused.to_string())
+        .bind(trouble.stuck.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let clear = changed + 3 * INTERVAL;
+    tick(&pool, clear).await;
+    let (empty, wake) = digest_wake(&pool, conversation, clear, &mut project_cursor).await;
+    assert_ne!(empty, digest);
+    assert!(
+        wake.unwrap()
+            .contains("the last digest reported has cleared")
+    );
+    tick(&pool, clear + INTERVAL).await;
+    let (digest, wake) =
+        digest_wake(&pool, conversation, clear + INTERVAL, &mut project_cursor).await;
+    assert_eq!(digest, empty);
+    assert!(wake.is_none());
 }
 
 #[tokio::test]

@@ -122,7 +122,7 @@ impl Service {
         let result = match assessed {
             Err(reason) => ended("failed", &reference, subject, reason),
             Ok((reply, (labels, flags, rationale))) => {
-                let (workspace, project) = (self.namespace.workspace_id, self.namespace.project_id);
+                let (workspace, project) = (self.workspace_id(), self.project_id());
                 let credential = provider.and_then(|p| p.credential_profile(workspace, project));
                 let prompt =
                     digest(&("aq.judgment.assess", &request.instructions, &request.schema))?;

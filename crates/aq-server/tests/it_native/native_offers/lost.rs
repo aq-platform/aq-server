@@ -78,7 +78,7 @@ pub(super) fn crash_request(attempt: Uuid) -> LostAttemptRelease {
         attempt_id: attempt,
         proof: StopProof::CgroupTeardown {
             invocation_id: "0123456789abcdef0123456789abcdef".into(),
-            unit: "aq-node@ms1.service".into(),
+            unit: "aq-node@aq.service".into(),
         },
     }
 }

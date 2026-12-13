@@ -1089,7 +1089,6 @@
             "$ref": "#/$defs/HarnessVersion"
           },
           "maxItems": 32,
-          "minItems": 1,
           "type": "array"
         }
       },

@@ -8,6 +8,7 @@ pub mod delivery;
 pub mod epic_retirement;
 pub mod history;
 pub mod knowledge_actions;
+pub mod list_states;
 pub mod overview;
 pub mod projection;
 pub mod service_provisioning;
@@ -138,8 +139,8 @@ mod changes;
 pub use changes::{changes, predecessor};
 mod task_edit;
 pub use task_edit::{
-    DependencyAdd, DependencyRemove, TaskEdit, TaskReprioritize, TaskRoleSet, TaskRouteClear,
-    TaskRouteSet,
+    DependencyAdd, DependencyRemove, TaskEdit, TaskParentSet, TaskReprioritize, TaskRoleSet,
+    TaskRouteClear, TaskRouteSet, ancestors,
 };
 
 pub const STORY_POINTS_KEY: &str = "aq:story_points";

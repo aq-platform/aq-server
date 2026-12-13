@@ -198,7 +198,7 @@ impl Service {
         Ok(DeliveryRuns {
             pool: &self.pool,
             namespace: &self.namespace,
-            installation_routing: self.installation_routing,
+            installation_routing: (self.installation_routing || cfg!(feature = "scoped_playbooks")),
             results: self.delivery.as_ref(),
             operations: self.ports()?.delivery_ops.as_ref(),
         })
@@ -216,6 +216,11 @@ impl Service {
         let ns = self.namespace_locked(&mut tx).await?;
         self.runtime(&ns, owner)?;
         delivery_runs::record_origins(&mut tx, &self.namespace, id, event, runs).await?;
+        if cfg!(feature = "scoped_playbooks") {
+            sqlx::query("UPDATE playbook_outbox SET engine_receipt=engine_receipt || $4::jsonb WHERE namespace_id=$1 AND generation=$2 AND event_id=$3")
+                .bind(self.namespace.namespace_id).bind(self.namespace.generation).bind(id)
+                .bind(json!({"project_id": event.payload["project_id"]})).execute(&mut *tx).await?;
+        }
         tx.commit().await?;
         Ok(())
     }

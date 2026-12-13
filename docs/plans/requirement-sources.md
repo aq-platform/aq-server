@@ -80,7 +80,7 @@ in the current YAML. That records a tracking gap, not an owner-approved deferral
 | AQ-08 | in_progress | `B2`, `B3`, `B4`, `C4`, `C5a1`, `C5a2` |
 | WRK-08 | in_progress | `I0`, `B6a1`, `C6a`, `C6b`, `I4a`, `I4b` |
 | AQ-10 | in_progress | `B3`, `D3` |
-| GATE-04 | in_progress | `I0`, `I4a`, `MS0`, `MS1` |
+| GATE-04 | in_progress | `I0`, `I4a`, `MS0`, `AQ` |
 | WRK-09 | planned | `F3` |
 | AQ-17 | in_progress | `F1a`, `F1b` |
 | AQ-12 | in_progress | `D4`, `D9` |

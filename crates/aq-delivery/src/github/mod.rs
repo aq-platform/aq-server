@@ -202,6 +202,10 @@ pub enum GitHubApiError {
     },
     #[error("github_not_found")]
     NotFound,
+    #[error("app_permission_missing: the GitHub App lacks permission to enqueue this pull request")]
+    AppPermissionMissing,
+    #[error("pull_request_draft: a draft pull request cannot be enqueued")]
+    PullRequestDraft,
     /// 422 with GitHub's message.
     #[error("github_invalid: {message}")]
     Invalid { message: String },
@@ -224,6 +228,8 @@ impl GitHubApiError {
             Self::InvalidInput(_) => "github_invalid_input",
             Self::Retryable { .. } => "retryable",
             Self::NotFound => "not_found",
+            Self::AppPermissionMissing => "app_permission_missing",
+            Self::PullRequestDraft => "pull_request_draft",
             Self::Invalid { .. } => "invalid",
             Self::Status { .. } => "github_status",
             Self::Transport(_) => "github_transport",

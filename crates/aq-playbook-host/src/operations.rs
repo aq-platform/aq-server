@@ -143,7 +143,14 @@ fn tick<S: Storage>(
     let mut now_ms = now_ms.max(host.transition_time(now_ms));
     if shared.plugin_artifacts.load(Ordering::Acquire) && pending_plugin(engine, now_ms)? {
         host.set_mode(HostMode::RetryPlugins);
-        let recovery = engine.recover(host, now_ms);
+        let recovery = engine.recover(
+            &mut PluginCatalogHost {
+                engine,
+                host,
+                stale_artifacts: None,
+            },
+            now_ms,
+        );
         host.set_mode(HostMode::Dispatch);
         recovery.map_err(engine_error)?;
     }
@@ -438,7 +445,14 @@ impl<S: Storage, H: DomainHost> Runtime<'_, S, H> {
         let before = waiting(&self.engine.snapshot().map_err(engine_error)?);
         let attempted = self
             .engine
-            .recover(self.host, now_ms)
+            .recover(
+                &mut PluginCatalogHost {
+                    engine: self.engine,
+                    host: self.host,
+                    stale_artifacts: None,
+                },
+                now_ms,
+            )
             .map_err(engine_error)?;
         let after = self.engine.snapshot().map_err(engine_error)?;
         Ok(recovery_report(&before, &after, attempted))

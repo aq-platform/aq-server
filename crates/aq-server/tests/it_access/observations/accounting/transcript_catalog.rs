@@ -361,3 +361,64 @@ async fn missing_entry_and_unlisted_digest_are_distinct_for_both_harnesses() {
         drop(f);
     }
 }
+
+#[tokio::test]
+async fn parser_authorization_overlay_applies_to_new_attempts_and_preserves_enrolled_generations() {
+    let transcript = transcripts()
+        .into_iter()
+        .find(|t| t.harness == "codex")
+        .unwrap();
+    let f = transcript_fixture(&transcript, catalog_for(&transcript, false)).await;
+    let old = source(&f).await;
+    observations::register_source(&f.state, &old).await.unwrap();
+    let change = Uuid::new_v4();
+    sqlx::query("INSERT INTO observation_parser_changes(change_id,actor,request_digest,reason,kind,harness,parser,qualification,transcript_sha256,recorded_at_ms) VALUES($1,$2,$3,'qualified','authorize','codex',$4,'{}',$3,1)")
+        .bind(change).bind(json!({"kind":"owner","id":f.actor})).bind(Digest::of(b"qualification").as_str()).bind(json!(transcript.parser())).execute(&f.db.pool().await).await.unwrap();
+    let effective = aq_server::intelligence::parser_authorization::effective_catalog(&f.state)
+        .await
+        .unwrap();
+    assert_eq!(
+        aq_intelligence_config::parser_authorization::status(
+            &effective,
+            "codex",
+            transcript.parser()
+        )
+        .unwrap(),
+        "authorized"
+    );
+    let same = source(&f).await;
+    assert_eq!(same.digest().unwrap(), old.digest().unwrap());
+    let mut registry = (*f.state.intelligence().unwrap()).clone();
+    registry.config.accounting = effective;
+    let new = catalog::owner_source(&registry, old.binding.clone(), &f.selection, 2)
+        .unwrap()
+        .unwrap();
+    assert!(
+        new.policy
+            .parsers
+            .iter()
+            .any(|p| &p.parser == transcript.parser())
+    );
+    assert!(
+        !old.policy
+            .parsers
+            .iter()
+            .any(|p| &p.parser == transcript.parser())
+    );
+    observations::register_source(&f.state, &new).await.unwrap();
+    sqlx::query("INSERT INTO observation_parser_changes(change_id,actor,request_digest,reason,kind,harness,parser,rolls_back,recorded_at_ms) VALUES($1,$2,$3,'rollback','rollback','codex',$4,$5,2)")
+        .bind(Uuid::new_v4()).bind(json!({"kind":"owner"})).bind(Digest::of(b"rollback").as_str()).bind(json!(transcript.parser())).bind(change).execute(&f.db.pool().await).await.unwrap();
+    let rolled_back = aq_server::intelligence::parser_authorization::effective_catalog(&f.state)
+        .await
+        .unwrap();
+    assert_eq!(
+        aq_intelligence_config::parser_authorization::status(
+            &rolled_back,
+            "codex",
+            transcript.parser()
+        )
+        .unwrap(),
+        "parser_drift"
+    );
+    assert_eq!(source(&f).await.digest().unwrap(), new.digest().unwrap());
+}

@@ -460,7 +460,7 @@ impl RetryHistory {
 
 #[tokio::test]
 async fn liveness_owner_retry_reconciles_a_stopped_cancellation_with_a_pushed_failure() {
-    use aq_delivery::git_grant::cancelled_failed_report;
+    use aq_delivery::git_grant::cancelled_retry_report;
     use aq_server::profiled_execution::{cancellation, replacement};
 
     let env = Box::pin(held_retry_env(
@@ -471,7 +471,7 @@ async fn liveness_owner_retry_reconciles_a_stopped_cancellation_with_a_pushed_fa
     let attempt = env.report.binding.attempt_id;
     let pool = env.f.db.pool().await;
     super::super::replacement::seed_native_offer_clock(&pool, attempt).await;
-    assert_eq!(cancelled_failed_report(&pool, task).await.unwrap(), None);
+    assert_eq!(cancelled_retry_report(&pool, task).await.unwrap(), None);
     let cancelled = cancellation::cancel(
         &env.f.state,
         attempt,
@@ -485,7 +485,7 @@ async fn liveness_owner_retry_reconciles_a_stopped_cancellation_with_a_pushed_fa
         cancellation::Disposition::Requested
     ));
     assert_eq!(
-        cancelled_failed_report(&pool, task).await.unwrap(),
+        cancelled_retry_report(&pool, task).await.unwrap(),
         Some(env.report.report_id)
     );
     assert_eq!(send_back(&env, "policy").await, Settled::Stale);

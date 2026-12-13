@@ -206,7 +206,22 @@ async fn discover(
         _ => None,
     };
     let all = q.get("all").is_some_and(|v| v == "true");
-    let body = registry().discovery(c.principal(), grants, all);
+    let mut body = registry().discovery(c.principal(), grants, all);
+    if matches!(&c, Caller::Supervisor(p) if p.project_id.is_some()) {
+        let commands = body["commands"].as_array_mut().expect("discovery commands");
+        if let Some(index) = commands.iter().position(|c| c["name"] == "host.exec") {
+            let mut entry = commands.remove(index);
+            if let Some(unavailable) = body["unavailable"].as_array_mut() {
+                entry
+                    .as_object_mut()
+                    .expect("discovery entry")
+                    .remove("scope");
+                entry["reason"] = json!(RefusalCode::ScopeDenied);
+                let index = unavailable.partition_point(|c| c["name"].as_str() < Some("host.exec"));
+                unavailable.insert(index, entry);
+            }
+        }
+    }
     (StatusCode::OK, [("Cache-Control", "no-store")], Json(body)).into_response()
 }
 /// `POST /api/v1/commands/{name}`.
@@ -233,6 +248,15 @@ async fn invoke(
         }
     } else {
         65536
+    };
+    #[cfg(feature = "provider_records")]
+    let limit = if name == "provider.login.import" {
+        match crate::provider_records::import_request_limit(&state).await {
+            Ok(limit) => limit,
+            Err(e) => return e.into_response(),
+        }
+    } else {
+        limit
     };
     let body = match axum::body::to_bytes(request.into_body(), limit).await {
         Ok(body) => body,
@@ -286,6 +310,27 @@ async fn invoke(
         let entry = AuditEntry::caller(c.audit_identity(), checked, operation_id, request_id);
         grants::audit(&state, &entry).await;
     };
+    if spec.name == "host.exec" {
+        let refusal = match &c {
+            Caller::Supervisor(p) if p.project_id.is_none() => {
+                if let Some(call) = crate::host_exec::Call::parse(request) {
+                    return crate::host_exec::invoke(&state, p.actor_id, request_id, call).await;
+                }
+                Refusal::error(
+                    RefusalCode::InvalidRequest,
+                    spec.name,
+                    "A nonempty command and reason, a non-nil operation_id, and an optional absolute cwd are required.",
+                )
+            }
+            _ => Refusal::error(
+                RefusalCode::ScopeDenied,
+                spec.name,
+                "Only the global supervisor can execute host commands.",
+            ),
+        };
+        record(None, &Decision::Deny(refusal.clone())).await;
+        return refuse(refusal, request_id);
+    }
     let Some(route) = principal.and_then(|p| spec.route(p)) else {
         let code = if matches!(c, Caller::Agent(_)) && spec.owner_only() {
             RefusalCode::OwnerOnly

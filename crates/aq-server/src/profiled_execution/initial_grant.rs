@@ -501,7 +501,7 @@ pub async fn prepare(
         before.source.fact(),
     )
     .await?;
-    let registry = state.config.intelligence.clone().ok_or_else(|| refused())?;
+    let registry = state.intelligence().ok_or_else(|| refused())?;
     let lease = before.material.clone();
     let node = auth.id();
     let source = super::login_refresh::lease_source(&state.store.pool, &registry, &lease).await?;
