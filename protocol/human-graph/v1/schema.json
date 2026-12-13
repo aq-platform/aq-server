@@ -630,6 +630,14 @@
           "needs": {
             "$ref": "#/components/schemas/HumanNeeds",
             "description": "Present on every task node of a server built with spec 0017's project_environments feature; absent on knowledge."
+          },
+          "state": {
+            "$ref": "#/components/schemas/HumanListState",
+            "description": "Task pages only, for an open (active or draft) task."
+          },
+          "reason": {
+            "$ref": "#/components/schemas/HumanListReason",
+            "description": "Task pages only, for an open task in a state with a reason."
           }
         },
         "required": [
@@ -1018,6 +1026,49 @@
             "items": {
               "$ref": "#/components/schemas/HumanExecution"
             }
+          },
+          "state_counts": {
+            "type": "object",
+            "description": "Task pages: open tasks of the whole filtered set (q and state) by readiness state; the five counts sum to open. complete is false when a requested workspace is unavailable.",
+            "properties": {
+              "ready": {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]{0,18})$"
+              },
+              "running": {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]{0,18})$"
+              },
+              "waiting": {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]{0,18})$"
+              },
+              "held": {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]{0,18})$"
+              },
+              "draft": {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]{0,18})$"
+              },
+              "open": {
+                "type": "string",
+                "pattern": "^(0|[1-9][0-9]{0,18})$"
+              },
+              "complete": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "ready",
+              "running",
+              "waiting",
+              "held",
+              "draft",
+              "open",
+              "complete"
+            ],
+            "additionalProperties": false
           }
         },
         "required": [
@@ -1131,6 +1182,34 @@
           "node_id",
           "last_event_at_ms",
           "assignment_generation"
+        ],
+        "additionalProperties": false
+      },
+      "HumanReturnHarnessFallback": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "const": "return_harness_ineligible"
+          },
+          "harness": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          },
+          "adapter": {
+            "type": "string"
+          },
+          "accepted_requirement": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "harness",
+          "version",
+          "adapter",
+          "accepted_requirement"
         ],
         "additionalProperties": false
       },
@@ -1584,12 +1663,37 @@
           "workspace_services": {
             "type": "object",
             "properties": {
-              "requested": { "type": "array", "items": { "type": "string" } },
-              "available": { "type": "array", "items": { "type": "string" } },
-              "unavailable": { "type": "array", "items": { "type": "string" } },
-              "message": { "type": ["string", "null"] }
+              "requested": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "available": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "unavailable": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "message": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
             },
-            "required": ["requested", "available", "unavailable", "message"],
+            "required": [
+              "requested",
+              "available",
+              "unavailable",
+              "message"
+            ],
             "additionalProperties": false
           },
           "readiness": {
@@ -1845,18 +1949,6 @@
                 ],
                 "additionalProperties": false
               },
-              "recovery": {
-                "type": "object",
-                "description": "Scheduled evidence recovery for the task's current attempt or retry hold.",
-                "properties": {
-                  "owner": { "type": "string", "minLength": 1, "maxLength": 96 },
-                  "action": { "type": "string", "minLength": 1, "maxLength": 96 },
-                  "next_check_at": { "type": "string", "format": "date-time" },
-                  "owner_decision": { "type": "string", "format": "uuid" }
-                },
-                "required": ["owner", "action", "next_check_at"],
-                "additionalProperties": false
-              },
               "reasons": {
                 "type": "array",
                 "maxItems": 8,
@@ -2105,6 +2197,9 @@
                 "status": {
                   "type": "string",
                   "maxLength": 64
+                },
+                "return_fallback": {
+                  "$ref": "#/components/schemas/HumanReturnHarnessFallback"
                 },
                 "ran_with": {
                   "$ref": "#/components/schemas/HumanRanWith"
@@ -2967,15 +3062,43 @@
         "type": "object",
         "description": "A released policy retry whose retained work requires approval against the current task.",
         "properties": {
-          "code": { "const": "retry_custody_mismatch" },
-          "attempt_id": { "type": "string", "format": "uuid" },
-          "bound_version": { "type": "integer", "minimum": 1 },
-          "bound_content_revision": { "type": "integer", "minimum": 1 },
-          "current_version": { "type": "integer", "minimum": 1 },
-          "current_content_revision": { "type": "integer", "minimum": 1 },
-          "message": { "type": "string", "maxLength": 512 }
+          "code": {
+            "const": "retry_custody_mismatch"
+          },
+          "attempt_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "bound_version": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "bound_content_revision": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "current_version": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "current_content_revision": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "message": {
+            "type": "string",
+            "maxLength": 512
+          }
         },
-        "required": ["code", "attempt_id", "bound_version", "bound_content_revision", "current_version", "current_content_revision", "message"],
+        "required": [
+          "code",
+          "attempt_id",
+          "bound_version",
+          "bound_content_revision",
+          "current_version",
+          "current_content_revision",
+          "message"
+        ],
         "additionalProperties": false
       },
       "HumanAttemptRecoveryWait": {
@@ -3180,6 +3303,9 @@
         "type": "object",
         "description": "The next action on a stopped attempt's recorded result, including delivery and Graph settlement.",
         "properties": {
+          "return_fallback": {
+            "$ref": "#/components/schemas/HumanReturnHarnessFallback"
+          },
           "code": {
             "enum": [
               "result_ready_no_delivery_policy",
@@ -3830,6 +3956,39 @@
           "cpu_millis",
           "memory_bytes",
           "disk_bytes"
+        ],
+        "additionalProperties": false
+      },
+      "HumanListState": {
+        "enum": [
+          "ready",
+          "running",
+          "waiting",
+          "held",
+          "draft"
+        ],
+        "description": "An open task's work readiness state, the same value GET .../tasks/{task}/work returns as readiness.state."
+      },
+      "HumanListReason": {
+        "type": "object",
+        "description": "The most important readiness reason of an open task: blockers_unsatisfied (count of unsatisfied prerequisites), a hierarchy code (count of such relationships), or the code of the first readiness reason (plus hold_reason for task_held).",
+        "properties": {
+          "code": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "hold_reason": {
+            "type": "string",
+            "maxLength": 128
+          }
+        },
+        "required": [
+          "code"
         ],
         "additionalProperties": false
       }

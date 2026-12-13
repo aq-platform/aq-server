@@ -22,6 +22,8 @@ pub struct Refusal {
     /// run is not refused but ends as a question to the owner, whose `owner`
     /// text names the cases.
     pub regressed: Vec<String>,
+    #[cfg(feature = "scoped_playbooks")]
+    pub differences: Vec<Value>,
 }
 
 impl Refusal {
@@ -31,6 +33,8 @@ impl Refusal {
             detail: detail.into(),
             code: None,
             regressed: vec![],
+            #[cfg(feature = "scoped_playbooks")]
+            differences: vec![],
         }
     }
     pub(crate) fn coded(code: &'static str, message: String) -> Self {
@@ -39,6 +43,8 @@ impl Refusal {
             detail: message,
             code: Some(code),
             regressed: vec![],
+            #[cfg(feature = "scoped_playbooks")]
+            differences: vec![],
         }
     }
 }
@@ -194,7 +200,7 @@ impl CaseChanges {
 
 /// The question for the owner when cases the previous artifact proved no
 /// longer pass: it names each of them.
-fn regressed(failed: &[&CaseReport]) -> Refusal {
+fn regressed(failed: &[&CaseReport], _previous: &[Case], _artifact: &Artifact) -> Refusal {
     const LISTED: usize = 10;
     let mut named: Vec<String> = (failed.iter().take(LISTED))
         .map(|r| format!("“{}” ({})", r.name, r.situation))
@@ -215,6 +221,8 @@ fn regressed(failed: &[&CaseReport]) -> Refusal {
         detail,
         code: None,
         regressed: failed.iter().map(|r| r.name.clone()).collect(),
+        #[cfg(feature = "scoped_playbooks")]
+        differences: crate::library::differences::between(failed, _previous, _artifact),
     }
 }
 
@@ -358,7 +366,7 @@ pub(crate) fn check_cases(
     let mut regressed_cases: Vec<&CaseReport> = regressions;
     regressed_cases.extend(carried_failed);
     if !regressed_cases.is_empty() {
-        return Err(regressed(&regressed_cases));
+        return Err(regressed(&regressed_cases, previous_cases, &artifact));
     }
     let comparison = match &inputs.previous {
         None => None,

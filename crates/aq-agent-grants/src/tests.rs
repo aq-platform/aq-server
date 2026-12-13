@@ -292,6 +292,12 @@ fn vocabulary_matches_published_contract() {
     // The published vocabulary is the default build's (spec 0017 adds one).
     #[cfg(feature = "project_environments")]
     let ops = [ops, vec![op::ENVIRONMENT_TRY]].concat();
+    #[cfg(feature = "scoped_playbooks")]
+    let ops = [
+        ops,
+        vec![op::PLAYBOOK_START, op::PLAYBOOK_SHOW, op::PLAYBOOK_WAIT],
+    ]
+    .concat();
     assert_eq!(ops, op::ALL);
     let codes = schema["$defs"]["RefusalCode"]["enum"].as_array().unwrap();
     for code in CODES {

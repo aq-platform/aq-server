@@ -488,6 +488,16 @@ pub trait GitHubAdapter: Send + Sync {
     async fn dequeue(&self, _repo: &GitHubRepository, _pr: u64) -> GitHubResult<bool> {
         Err(GitHubApiError::Unconfigured)
     }
+    /// Admit the exact head to the merge queue. Returns false if that head is
+    /// already queued.
+    async fn enqueue(
+        &self,
+        _repo: &GitHubRepository,
+        _pr: u64,
+        _expected_head_sha: &str,
+    ) -> GitHubResult<bool> {
+        Err(GitHubApiError::Unconfigured)
+    }
     async fn branch_head(
         &self,
         _repo: &GitHubRepository,

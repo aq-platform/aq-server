@@ -578,3 +578,6 @@ mod external_merge;
 mod not_deliverable;
 #[path = "playbook/publication_recovery.rs"]
 mod publication_recovery;
+
+#[path = "playbook/return_harness.rs"]
+mod return_harness;

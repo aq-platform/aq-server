@@ -187,18 +187,18 @@ async fn latest_observation_event_has_an_unfiltered_ordered_index() {
 }
 
 #[tokio::test]
-async fn delivery_holds_upgrade_from_migration_280() {
+async fn delivery_holds_upgrade_from_migration_285() {
     use aq_server::test_support::{TestDb, migrate_profile};
     let db = TestDb::create().await;
     let pool = db.pool().await;
-    migrate_profile(&pool, 280).await.unwrap();
+    migrate_profile(&pool, 285).await.unwrap();
     async fn version(pool: &sqlx::PgPool) -> String {
         sqlx::query_scalar("SELECT value FROM meta WHERE key='state_format_version'")
             .fetch_one(pool)
             .await
             .unwrap()
     }
-    assert_eq!(version(&pool).await, "280");
+    assert_eq!(version(&pool).await, "285");
     assert!(
         !sqlx::query_scalar::<_, bool>(
             "SELECT to_regclass('delivery_admission_holds') IS NOT NULL",

@@ -37,4 +37,4 @@ CREATE TABLE delivery_approved_merge_dispatches (
     dispatched_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (project_id, task_id, result_id, pull_request, published_head)
 );
-UPDATE meta SET value='281' WHERE key='state_format_version';
+UPDATE meta SET value='286' WHERE key='state_format_version';

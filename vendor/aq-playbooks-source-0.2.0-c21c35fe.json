@@ -2,7 +2,7 @@
   "schema_version": 1,
   "source_repository": "aq-playbooks",
   "source_revision": "c21c35fee1d0e335431c6fb17f2883978eec0d3f",
-  "publication_profile": "Exact aq-playbooks protected main source with single-workspace parent and child playbook authoring (PR #25).",
+  "publication_profile": "aq-playbooks protected main source with single-workspace parent and child playbook authoring (PR #25), plus the local scoped_playbooks S7 runner patch recorded in local_patches. The source revision, archive command and archive digest identify the unmodified upstream archive; files records the patched vendored closure.",
   "archive_format": "git archive --format=tar c21c35fee1d0e335431c6fb17f2883978eec0d3f Cargo.toml Cargo.lock crates scripts contracts skills/aq-playbook-author docs/implementation/current-catalog-inspection-design.md docs/specs/0003-live-state-only.md docs/implementation/0003-live-state-only.md docs/implementation/0004-playbook-authoring.md docs/aq-host-integration.md",
   "archive_sha256": "a4955a264da96a9414b982f58fbb9aaca6762a98f88ce81e46469bcd4908c7d2",
   "vendor_root": "vendor/aq-playbooks-c21c35fe",
@@ -2512,8 +2512,8 @@
     {
       "path": "crates/aq-playbooks-runner/Cargo.toml",
       "mode": "100644",
-      "bytes": 274,
-      "sha256": "6a8eca8f26f154a4364c5ba886a94874ea065570110d485d05c661cfa9cfd786"
+      "bytes": 308,
+      "sha256": "2da80966e3e83a9d3aa76cafd3d39ac956f0c1ab02a54367a8610fad72943c2c"
     },
     {
       "path": "crates/aq-playbooks-runner/README.md",
@@ -2692,8 +2692,8 @@
     {
       "path": "crates/aq-playbooks-runner/src/inspection.rs",
       "mode": "100644",
-      "bytes": 8953,
-      "sha256": "876b54029708135e703486a911e67958c3a58ca7a3dda88fb5b6925ec10ea320"
+      "bytes": 9154,
+      "sha256": "979875b4bdef58aaefe0dd58f401769206c4db5b41da010a01864629a51cf4ee"
     },
     {
       "path": "crates/aq-playbooks-runner/src/lazy.rs",
@@ -3270,6 +3270,24 @@
       "mode": "100644",
       "bytes": 39156,
       "sha256": "882b335fd95b16e708d2059073662356c7f76460c785f7ca139332ca96caf45f"
+    }
+  ],
+  "local_patches": [
+    {
+      "name": "scoped_playbooks S7 run output",
+      "description": "Declare the off-by-default scoped_playbooks runner feature and include run output in engine inspection and retained history only with that feature enabled, so task agents can wait for completed output.",
+      "files": [
+        {
+          "path": "crates/aq-playbooks-runner/Cargo.toml",
+          "upstream_bytes": 274,
+          "upstream_sha256": "6a8eca8f26f154a4364c5ba886a94874ea065570110d485d05c661cfa9cfd786"
+        },
+        {
+          "path": "crates/aq-playbooks-runner/src/inspection.rs",
+          "upstream_bytes": 8953,
+          "upstream_sha256": "876b54029708135e703486a911e67958c3a58ca7a3dda88fb5b6925ec10ea320"
+        }
+      ]
     }
   ]
 }

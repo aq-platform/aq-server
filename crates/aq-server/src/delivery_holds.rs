@@ -17,11 +17,11 @@ use uuid::Uuid;
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route(
-            "/api/projects/{project}/tasks/{task}/delivery-holds",
+            "/api/projects/{project_id}/tasks/{task_id}/delivery-holds",
             get(show).post(record),
         )
         .route(
-            "/api/projects/{project}/tasks/{task}/delivery-holds/release",
+            "/api/projects/{project_id}/tasks/{task_id}/delivery-holds/release",
             post(release),
         )
 }

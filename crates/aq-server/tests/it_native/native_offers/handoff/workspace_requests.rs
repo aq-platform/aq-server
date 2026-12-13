@@ -316,8 +316,73 @@ async fn attempt_scoped_read_with_request_share_creates_owner_review_item() {
     assert_eq!(source["task_id"], json!(f.c.env.lineage.task_id));
 }
 
+#[tokio::test]
+async fn home_binding_grants_list_target_and_open_owner_review() {
+    let f = setup(None).await;
+    let home = f.c.env.lineage.project_id;
+    for (grant, access) in [
+        ("workspace.share.read", json!(["read"])),
+        ("workspace.share.request", json!(["read", "write"])),
+    ] {
+        let rules = json!([{"operation":grant,"scope_reference":format!("project:{}", f.target)}]);
+        sqlx::query("UPDATE project_execution_bindings SET binding=jsonb_set(binding,'{ceilings,permissions}',$2), revision=revision+1 WHERE project_id=$1")
+            .bind(home).bind(rules).execute(&f.c.env.env.pool).await.unwrap();
+        listing(&f, access).await;
+    }
+
+    let operation_id = Uuid::new_v4();
+    let params = json!({"operation_id":operation_id,"params":{"target_project_id":f.target,"access":"read"}});
+    let route = "/api/v1/commands/task.workspace.request";
+    let (status, body) = call(&f.c, route, &f.token, Some(params.clone())).await;
+    assert_eq!(status, 200, "{body}");
+    let source = &body["sources"][0];
+    let request_id: Uuid = serde_json::from_value(source["request_id"].clone()).unwrap();
+    assert_eq!(source["state"], "pending");
+    assert_eq!(source["access"], "read");
+    let owner = aq_server::build_admin_router(f.c.env.env.state.clone());
+    let (status, review) = crate::common::selection::call(
+        &owner,
+        &format!("/api/projects/{}/workspace-requests/{request_id}", f.target),
+        None,
+        "owner@localhost",
+    )
+    .await;
+    assert_eq!(status, 200, "{review}");
+    assert_eq!(&review, source);
+    let (status, _) = crate::common::selection::call(
+        &owner,
+        &format!("/api/projects/{home}/workspace-requests/{request_id}"),
+        None,
+        "owner@localhost",
+    )
+    .await;
+    assert_eq!(status, 404);
+    assert_eq!(
+        call(&f.c, route, &f.token, Some(params)).await,
+        (200, body.clone())
+    );
+    let (status, receipt) = call(
+        &f.c,
+        "/api/v1/commands/operation.show",
+        &f.token,
+        Some(json!({"params":{"operation_id":operation_id}})),
+    )
+    .await;
+    assert_eq!(status, 200, "{receipt}");
+    assert_eq!(
+        receipt,
+        json!({"operation_id":operation_id,"state":"confirmed","result":body})
+    );
+}
+
 async fn refused(f: &Fixture, access: &str, missing: &str) {
-    let (status, body) = request(f, access).await;
+    let operation_id = Uuid::new_v4();
+    let (status, body) = call(
+        &f.c,
+        "/api/v1/commands/task.workspace.request",
+        &f.token,
+        Some(json!({"operation_id":operation_id,"params":{"target_project_id":f.target,"access":access}})),
+    ).await;
     assert_eq!(status, 403, "{body}");
     assert_eq!(body["error"], "target_share_not_granted", "{body}");
     let message = body["message"].as_str().unwrap();
@@ -326,6 +391,18 @@ async fn refused(f: &Fixture, access: &str, missing: &str) {
     assert!(
         message.contains(&format!("project:{}", f.c.env.lineage.project_id)),
         "{body}"
+    );
+    let (status, receipt) = call(
+        &f.c,
+        "/api/v1/commands/operation.show",
+        &f.token,
+        Some(json!({"params":{"operation_id":operation_id}})),
+    )
+    .await;
+    assert_eq!(status, 200, "{receipt}");
+    assert_eq!(
+        receipt,
+        json!({"operation_id":operation_id,"state":"rejected","http_status":403,"refusal":body})
     );
     let counts: (i64, i64) = sqlx::query_as("SELECT (SELECT count(*) FROM task_workspace_sources), (SELECT count(*) FROM attempt_handoffs)")
         .fetch_one(&f.c.env.env.pool).await.unwrap();

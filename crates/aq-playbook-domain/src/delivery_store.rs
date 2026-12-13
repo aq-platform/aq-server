@@ -1053,6 +1053,7 @@ pub async fn returned_result_evidence(
 ) -> Result<Option<String>> {
     let record = sqlx::query(
         "SELECT h.report_id,convert_from(r.report_bytes,'UTF8')::jsonb->>'outcome' AS outcome,s.disposition,p.head,
+                CASE WHEN s.reason='return_harness_ineligible' THEN s.evidence->>'detail' END AS fallback_detail,
                 CASE WHEN d.reason='checks_failed' AND char_length(d.detail) BETWEEN 1 AND 512
                           AND d.detail !~ '[[:cntrl:]]' THEN d.detail END AS check_detail
          FROM execution_attempts a JOIN profiled_launches l USING(attempt_id)
@@ -1075,6 +1076,10 @@ pub async fn returned_result_evidence(
             format!("The delivery playbook returned result {result}. Worker outcome: {outcome}.");
         if let Some(disposition) = row.get::<Option<String>, _>("disposition") {
             text.push_str(&format!(" Recorded settlement: {disposition}."));
+        }
+        if let Some(detail) = row.get::<Option<String>, _>("fallback_detail") {
+            text.push(' ');
+            text.push_str(&detail);
         }
         if let Some(head) = row.get::<Option<String>, _>("head") {
             text.push_str(&format!(" Retained commit: {head}."));

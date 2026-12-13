@@ -246,9 +246,14 @@ async fn run_housekeeping(state: AppState, mut stop: watch::Receiver<bool>) {
         }
         tick_count = tick_count.wrapping_add(1);
         // Independent of admission, staging capacity and worker availability.
+        if (tick_count == 1 || tick_count.is_multiple_of(60))
+            && let Err(error) = super::source_exports::deletions::requeue_late_bundles(&state).await
+        {
+            tracing::warn!(?error, "aq-git bundle inventory reconciliation deferred");
+        }
         if let Err(error) = super::source_exports::orphans::reconcile(&state, false, "reaper").await
         {
-            tracing::warn!(?error, "source export orphan reconciliation deferred");
+            tracing::warn!(?error, "source export reconciliation deferred");
         }
         if retry_checks && tick_count.is_multiple_of(3) {
             let retry =
