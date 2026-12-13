@@ -75,19 +75,24 @@ pub async fn setup() -> Case {
 
 /// Add one project with its own Graph workspace and task, sharing the fixture repository.
 pub async fn setup_projects(additional: Option<aq_selection::TaskLineage>) -> Case {
-    setup_with(additional, false, None, None).await
+    setup_with(additional, false, None, None, false).await
 }
 
 pub async fn setup_with_secondary_provider() -> Case {
-    Box::pin(setup_with(None, true, None, None)).await
+    Box::pin(setup_with(None, true, None, None, false)).await
 }
 
 pub async fn setup_with_task_body(body: &str) -> Case {
-    Box::pin(setup_with(None, false, Some(body), None)).await
+    Box::pin(setup_with(None, false, Some(body), None, false)).await
 }
 
 pub async fn setup_with_policy(policy: &str) -> Case {
-    Box::pin(setup_with(None, false, None, Some(policy))).await
+    Box::pin(setup_with(None, false, None, Some(policy), false)).await
+}
+
+#[cfg(feature = "project_environments")]
+pub async fn setup_hosted_workspace() -> Case {
+    Box::pin(setup_with(None, false, None, None, true)).await
 }
 
 async fn setup_with(
@@ -95,6 +100,7 @@ async fn setup_with(
     secondary: bool,
     body: Option<&str>,
     policy: Option<&str>,
+    hosted_workspace: bool,
 ) -> Case {
     let mut env = selection::selection_fixture_with_secondary(secondary).await;
     let pool = env.env.pool.clone();
@@ -328,7 +334,7 @@ async fn setup_with(
         "native-test-runtime-qualification",
         "Synthetic runtime evidence",
     );
-    let capabilities = [
+    let mut capabilities = [
         "aq.profiled-launch",
         "aq.terminal",
         "aq.harness.startup-context",
@@ -341,6 +347,15 @@ async fn setup_with(
         version: 1,
     })
     .collect::<Vec<_>>();
+    if hosted_workspace {
+        let container = aq_selection::ConfinementMode::Container.capability();
+        let capability = aq_session_protocol::Capability {
+            id: aq_admission::Text::new(container).unwrap(),
+            version: 1,
+        };
+        capabilities.push(capability.clone());
+        env.input.node.harnesses[0].capabilities.push(capability);
+    }
     let features = vec![
         Feature::ArtifactTransferV1,
         Feature::ServerMaterialV1,
@@ -439,7 +454,7 @@ async fn setup_with(
     config.profiled_execution = Some(Arc::new(ProfiledConfig {
         revision: 1,
         qualified_runtimes: vec![QualifiedRuntime {
-            backend_kind: None,
+            backend_kind: hosted_workspace.then_some(aq_selection::BackendKind::DockerLocal),
             runtime: runtime.clone(),
             qualification: runtime_q,
             capabilities: capabilities.clone(),

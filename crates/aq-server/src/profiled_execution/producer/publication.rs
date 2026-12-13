@@ -22,6 +22,8 @@ pub(super) enum Outcome {
     Published(Box<OfferDelivery>),
     Unavailable,
     NeedsGitAuthor,
+    #[cfg(feature = "project_environments")]
+    HostedWorkspaceUnavailable,
     TaskBlocked(&'static str),
 }
 
@@ -244,6 +246,12 @@ pub(super) async fn publish(
     }
     if scope.evidence != built.workspace.evidence {
         return Ok(Outcome::TaskBlocked(crate::task_workspace_resume::CHANGED));
+    }
+    #[cfg(feature = "project_environments")]
+    if built.workspace.read_only_git
+        && !crate::task_workspace_resume::hosted_template_ready(&mut *tx, node, boot).await?
+    {
+        return Ok(Outcome::HostedWorkspaceUnavailable);
     }
     // Confirmation can land during assembly. Fence it inside publication
     // before recording a task or slot claim.

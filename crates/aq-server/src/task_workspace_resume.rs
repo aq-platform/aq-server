@@ -12,6 +12,30 @@ pub(crate) const UNSUPPORTED: &str = "workspace_expansion_worker_unsupported";
 pub(crate) const CHANGED: &str = "workspace_expansion_offer_scope_changed";
 pub(crate) const REQUESTED: &str = "workspace_expansion_requested";
 pub(crate) const CHECKPOINT: &str = "workspace_expansion_checkpoint_pending";
+#[cfg(feature = "project_environments")]
+pub(crate) const HOSTED_ENVIRONMENT: &str = "postgres17-canary@2";
+
+#[cfg(feature = "project_environments")]
+pub(crate) async fn hosted_template_ready<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+    node: Uuid,
+    boot: Uuid,
+) -> Result<bool, AppError> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM environment_ready r JOIN environment_versions v
+                ON r.digests ? v.template_digest
+            WHERE r.node_id=$1 AND r.boot_id=$2
+                AND v.environment_id||'@'||v.version=$3 AND v.provides ? 'postgres'
+        )",
+    )
+    .bind(node)
+    .bind(boot)
+    .bind(HOSTED_ENVIRONMENT)
+    .fetch_one(executor)
+    .await
+    .map_err(db)
+}
 
 async fn supported(connection: &mut PgConnection) -> Result<bool, AppError> {
     sqlx::query_scalar("SELECT to_regclass('task_workspace_offer_fences') IS NOT NULL")
@@ -27,12 +51,30 @@ pub(crate) struct Scope {
     blocker: Option<&'static str>,
     requires_workspace: bool,
     supported: bool,
+    pub(crate) read_only_git: bool,
     /// Services the offer is sealed with (with project environments, every
     /// requested one); frozen until the attempt ends.
     services: Vec<String>,
 }
 
 impl Scope {
+    pub(crate) fn apply_project_defaults(
+        &mut self,
+        config: &aq_project_policy::ProjectConfig,
+        project: Uuid,
+        metadata: &Value,
+    ) {
+        if config.hosted_git_postgres_projects.contains(&project)
+            && metadata[aq_project_policy::USE_WORKSPACE_DEFAULTS].as_bool() != Some(false)
+        {
+            self.read_only_git = true;
+            self.requires_workspace = true;
+            if !self.services.iter().any(|service| service == "postgres") {
+                self.services.push("postgres".into());
+            }
+        }
+    }
+
     pub(crate) fn blocker(&self, capable: bool) -> Option<&'static str> {
         self.blocker.or_else(|| {
             if self.requires_workspace() && !capable {
@@ -46,6 +88,7 @@ impl Scope {
     pub(crate) fn requires_workspace(&self) -> bool {
         self.requires_workspace
             && (self.blocker.is_some()
+                || self.read_only_git
                 || self.evidence["sources"]
                     .as_array()
                     .is_some_and(|s| !s.is_empty())
@@ -224,6 +267,7 @@ pub(crate) async fn scope(
             blocker: None,
             requires_workspace: false,
             supported: false,
+            read_only_git: false,
             services: vec![],
         });
     }
@@ -285,6 +329,7 @@ pub(crate) async fn scope(
         },
         requires_workspace: row.get("required"),
         supported: true,
+        read_only_git: false,
     })
 }
 
@@ -294,6 +339,13 @@ pub(crate) async fn freeze(
     mut scope: Scope,
 ) -> Result<(), AppError> {
     if scope.requires_workspace {
+        if scope.read_only_git {
+            use aq_project_policy::workspace::{Requirement, Service};
+            scope.evidence["read_only_git"] = Value::Bool(true);
+            scope.evidence["task_needs"] = serde_json::json!([Requirement::Service {
+                service: Service::Postgres,
+            }]);
+        }
         scope.evidence["available_services"] = serde_json::json!(scope.services);
         sqlx::query("INSERT INTO task_workspace_offer_fences(attempt_id,scope) VALUES($1,$2)")
             .bind(attempt)
@@ -323,12 +375,13 @@ pub(crate) async fn still_current(
             .await
             .map_err(db)?;
     // Inventory changes affect the next offer, not an attempt already offered.
-    if let Some(available) = offered
-        .as_mut()
-        .and_then(Value::as_object_mut)
-        .and_then(|scope| scope.remove("available_services"))
-    {
-        current.services = serde_json::from_value(available).map_err(|_| AppError::Internal)?;
+    if let Some(frozen) = offered.as_mut().and_then(Value::as_object_mut) {
+        if let Some(available) = frozen.remove("available_services") {
+            current.services = serde_json::from_value(available).map_err(|_| AppError::Internal)?;
+        }
+        current.read_only_git = frozen.remove("read_only_git") == Some(Value::Bool(true));
+        current.requires_workspace |= current.read_only_git;
+        frozen.remove("task_needs");
     }
     if let Some(blocker) = current.blocker(capable) {
         return Ok(Some(blocker));

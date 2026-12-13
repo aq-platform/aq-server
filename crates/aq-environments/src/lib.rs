@@ -163,6 +163,13 @@ impl<'a> Catalog<'a> {
         let provided = self.provides(&exact);
         services.iter().all(|service| provided.contains(service))
     }
+    /// Whether the inventory names the admitted definition, including its digest.
+    pub fn is_admitted(&self, environment: &str, listed: &ArtifactRef) -> bool {
+        self.admitted(environment)
+            .and_then(harnesses::reference)
+            .as_ref()
+            == Some(listed)
+    }
     /// The platform text the admitted version of `environment` carries; none
     /// for a boot environment, whose text the server ships.
     pub fn platform_text(&self, environment: &str) -> Option<&str> {
