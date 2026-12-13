@@ -23,8 +23,10 @@ use schemars::JsonSchema;
 type ApiResult<T> = std::result::Result<T, ApiError>;
 
 #[derive(Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(transparent)]
-struct SingleGraph(GraphCreate);
+struct SingleGraph {
+    graph: GraphCreate,
+    workspace: Vec<aq_project_policy::workspace::Requirement>,
+}
 impl GraphPayload for SingleGraph {
     const KIND: &'static str = "task.create";
     const GRANT: &'static str = aq_agent_grants::op::TASK_CREATE_SUBTASK;
@@ -33,58 +35,68 @@ impl GraphPayload for SingleGraph {
         unparented: aq_agent_grants::op::TASK_CREATE_PROJECT,
     };
     const ENTITY: &'static str = "project";
+    const CREATES_WORKSPACE: bool = true;
     fn operation_id(&self) -> Uuid {
-        self.0.operation_id
+        self.graph.operation_id
     }
     fn project_id(&self) -> Uuid {
-        self.0.project_id
+        self.graph.project_id
     }
     fn expected(&self) -> &str {
-        &self.0.expected_version
+        &self.graph.expected_version
     }
     fn valid(&self) -> bool {
-        self.0.valid()
+        self.graph.valid()
     }
     fn tasks(&self) -> Vec<Uuid> {
-        self.0.tasks()
+        self.graph.tasks()
     }
     fn roles(&self) -> Vec<&str> {
-        self.0.roles()
+        self.graph.roles()
+    }
+    fn workspace_requirements(&self) -> &[aq_project_policy::workspace::Requirement] {
+        &self.workspace
     }
     fn operations(&self, c: &Current<'_>) -> ApiResult<Vec<Value>> {
-        self.0.operations(c)
+        self.graph.operations(c)
     }
 }
 struct Single(GraphAction<SingleGraph>);
 fn single(request: &ActionRequest, p: &super::super::commands::Create) -> ApiResult<SingleGraph> {
+    if !aq_project_policy::workspace::valid_list(&p.workspace) {
+        return Err(ApiError::invalid());
+    }
     let project = request
         .subject
         .id
         .parse()
         .map_err(|_| ApiError::invalid())?;
-    Ok(SingleGraph(GraphCreate {
-        operation_id: p.operation_id,
-        project_id: project,
-        expected_version: p.expected_project_revision.clone(),
-        tasks: vec![Task {
-            id: p.operation_id,
-            title: p.title.clone(),
-            body: p.body.clone(),
-            acceptance_criteria: p.acceptance_criteria.clone(),
-            labels: p.labels.clone(),
-            task_state: serde_json::from_value(json!(p.task_state))
-                .map_err(|_| ApiError::invalid())?,
-            parent_id: p.parent_id,
-            priority: p.priority,
-            story_points: p.story_points,
-            role: p.role.clone(),
-            intelligence_hint: p.intelligence_hint.clone(),
-            task_type: p.task_type.clone(),
-            #[cfg(feature = "project_environments")]
-            needs: p.needs.clone(),
-        }],
-        edges: vec![],
-    }))
+    Ok(SingleGraph {
+        graph: GraphCreate {
+            operation_id: p.operation_id,
+            project_id: project,
+            expected_version: p.expected_project_revision.clone(),
+            tasks: vec![Task {
+                id: p.operation_id,
+                title: p.title.clone(),
+                body: p.body.clone(),
+                acceptance_criteria: p.acceptance_criteria.clone(),
+                labels: p.labels.clone(),
+                task_state: serde_json::from_value(json!(p.task_state))
+                    .map_err(|_| ApiError::invalid())?,
+                parent_id: p.parent_id,
+                priority: p.priority,
+                story_points: p.story_points,
+                role: p.role.clone(),
+                intelligence_hint: p.intelligence_hint.clone(),
+                task_type: p.task_type.clone(),
+                #[cfg(feature = "project_environments")]
+                needs: p.needs.clone(),
+            }],
+            edges: vec![],
+        },
+        workspace: p.workspace.clone(),
+    })
 }
 #[async_trait]
 impl ActionKind for Single {

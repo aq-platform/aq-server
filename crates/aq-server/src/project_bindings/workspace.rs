@@ -288,18 +288,13 @@ async fn select_all(
         .any(|r| matches!(r, Requirement::Service { .. }))
     {
         if !cfg!(feature = "project_environments") {
-            return Err(AppError::Maintenance(
-                "Task workspace services require an AQ server built with project_environments"
-                    .into(),
-            ));
+            return Err(AppError::WorkspaceServicesUnsupported);
         }
         if !crate::task_workspace_resume::available_services(s, &home.binding)
             .await?
             .contains("postgres")
         {
-            return Err(conflict(
-                "Workspace service postgres is unavailable: no live worker lists an allowed environment that provides it. Continue without this service; no request was recorded.",
-            ));
+            return Err(AppError::WorkspaceServiceUnavailable);
         }
     }
     let mut requirements = Vec::with_capacity(requested.len());

@@ -46,6 +46,7 @@ pub(crate) trait GraphPayload:
     /// Subject entity type, which is also the Graph node kind ("project" for author).
     const ENTITY: &'static str;
     const ACTIVATE_SUBTREE: bool = false;
+    const CREATES_WORKSPACE: bool = false;
     fn operation_id(&self) -> Uuid;
     fn project_id(&self) -> Uuid;
     fn expected(&self) -> &str;
@@ -79,6 +80,9 @@ pub(crate) trait GraphPayload:
     /// The roles the payload names; each must exist (spec 0014 §5.5).
     fn roles(&self) -> Vec<&str> {
         vec![]
+    }
+    fn workspace_requirements(&self) -> &[aq_project_policy::workspace::Requirement] {
+        &[]
     }
     /// Why the subject's current state refuses the action, as a reason code the
     /// rejected operation records, before anything is written.
