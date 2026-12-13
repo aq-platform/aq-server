@@ -1952,6 +1952,16 @@ async fn offers(
                     tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
                     offer = on_heap(publish).await;
                 }
+                // The offer can expire before the inspection does, or while
+                // publication waits for locks. Keep only the immutable export.
+                // The next poll must rebuild the offer and inspect it again.
+                keep_export = matches!(
+                    offer,
+                    Ok(publication::Outcome::Expired)
+                        | Err(AppError::SourceObservation(
+                            SourceFailure::ObservationExpired
+                        ))
+                );
                 offer
             };
             let offer = Box::pin(assemble).await;
@@ -1996,7 +2006,7 @@ async fn offers(
                     drop(export_owner.take());
                     *offer
                 }
-                publication::Outcome::Unavailable => {
+                publication::Outcome::Expired | publication::Outcome::Unavailable => {
                     diagnostics.record(Some(task.task_id), "publication_unavailable");
                     return Ok(true);
                 }

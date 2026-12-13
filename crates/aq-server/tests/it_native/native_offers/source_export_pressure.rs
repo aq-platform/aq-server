@@ -151,6 +151,7 @@ async fn journaled_export_deadline_and_inspection_replay_admit_two_same_base_tas
     let current = &live["operations"][0];
     let operation: Uuid = serde_json::from_value(current["operation_id"].clone()).unwrap();
     assert_eq!(current["live_owner"], true);
+    assert_eq!(current["action"], "wait_for_live_owner");
     assert_eq!(current["linked"], false);
     assert_eq!(current["reserved_bytes"], 2_097_152);
     assert_eq!(c.export_journal.show(operation)["status"], "pending");
@@ -172,6 +173,10 @@ async fn journaled_export_deadline_and_inspection_replay_admit_two_same_base_tas
         json!(SourceFailure::ExportUnavailable)
     );
     let (_, after_deadline) = owner(&c, "GET", &path).await;
+    let intent = c.export_journal.show(operation);
+    assert_eq!(intent["status"], "pending");
+    assert_eq!(intent["phase"], "intent");
+    assert_eq!(intent["payload"]["operation"], "artifact.export");
 
     // The next poll resumes the same intent. Git completes, but the first
     // export-retention read is unavailable. A completed Git replay must return
@@ -180,11 +185,13 @@ async fn journaled_export_deadline_and_inspection_replay_admit_two_same_base_tas
     native_offer::assembled_in_slot(&c, 1).await;
     let (_, after_inspection) = owner(&c, "GET", &path).await;
     eprintln!(
-        "claim={} poll={} operation={operation} stage={} refusal={}\nfirst deadline: {after_deadline}\nsecond refusal: {after_inspection}",
-        claim.claim_id, claim.poll_operation_id, claim.stage, first_refusal["reason"],
+        "claim={} poll={} operation={operation} stage={} deadline_ms={} Git=pending/intent refusal={}\nfirst deadline: {after_deadline}\nsecond refusal: {after_inspection}",
+        claim.claim_id,
+        claim.poll_operation_id,
+        claim.stage,
+        c.export_journal.deadline_ms(operation),
+        first_refusal["reason"],
     );
-    assert_eq!(claim.git_operation_id, Some(operation));
-    assert_eq!(c.export_journal.deadline_ms(operation), 120_000);
     for (read, status) in [
         (&after_deadline, "pending"),
         (&after_inspection, "complete"),
@@ -196,10 +203,16 @@ async fn journaled_export_deadline_and_inspection_replay_admit_two_same_base_tas
             "{read}"
         );
         assert_eq!(read["operations"][0]["git"]["status"], status, "{read}");
+        assert_eq!(read["operations"][0]["action"], "reconcile", "{read}");
+        assert_eq!(read["operations"][0]["linked"], false, "{read}");
         assert_eq!(read["settled_operations"], json!([]), "{read}");
         assert_eq!(read["staging"]["used_bytes"], 2_097_152, "{read}");
     }
+    assert_eq!(claim.git_operation_id, Some(operation));
+    assert_eq!(c.export_journal.deadline_ms(operation), 120_000);
     assert_eq!(c.export_journal.counts(), (1, 2, 1));
+    let completed = c.export_journal.show(operation);
+    assert_eq!(completed["payload"], intent["payload"]);
 
     // Let verification finalize, then lose the separate publication inspection.
     // The verified row can be reused without another artifact.export call.
@@ -210,6 +223,7 @@ async fn journaled_export_deadline_and_inspection_replay_admit_two_same_base_tas
     native_offer::assembled_in_slot(&c, 1).await;
     assert_eq!(states(&c, &[operation]).await, [("verified".into(), 1)]);
     assert_eq!(c.export_journal.counts(), (1, 3, 1));
+    assert_eq!(c.export_journal.show(operation), completed);
 
     c.mode.store(7, Ordering::SeqCst);
     let (first, second) = tokio::join!(offered(&c, 1), offered(&c, 2));
@@ -246,6 +260,93 @@ async fn journaled_export_deadline_and_inspection_replay_admit_two_same_base_tas
     .await
     .unwrap();
     assert_eq!(reaped["items"], json!([]), "{reaped}");
+}
+
+// Pause the second retention read, after verification and before publication.
+// The clock can cross either the offer deadline or the inspection's own expiry.
+async fn expire_during_publication_inspection(c: &Case, elapsed: i64) -> Uuid {
+    use std::{sync::atomic::Ordering, time::Duration};
+
+    c.mode.store(13, Ordering::SeqCst);
+    let expire = async {
+        tokio::time::timeout(Duration::from_secs(10), c.observation_entered.acquire())
+            .await
+            .unwrap()
+            .unwrap()
+            .forget();
+        let operation: Uuid = sqlx::query_scalar(
+            "SELECT operation_id FROM profiled_source_exports WHERE state='verified'",
+        )
+        .fetch_one(&c.env.env.pool)
+        .await
+        .unwrap();
+        c.mode.store(0, Ordering::SeqCst);
+        c.env.env.time.fetch_add(elapsed, Ordering::SeqCst);
+        c.observation_resume.add_permits(1);
+        operation
+    };
+    let ((status, page), operation) = tokio::join!(poll(c), expire);
+    assert_eq!(status, 200, "{page}");
+    assert!(offers(&page).is_empty());
+    native_offer::assembled(c).await;
+    let attempts: i64 = sqlx::query_scalar("SELECT count(*) FROM execution_attempts")
+        .fetch_one(&c.env.env.pool)
+        .await
+        .unwrap();
+    assert_eq!(attempts, 0);
+    assert_eq!(states(c, &[operation]).await, [("verified".into(), 1)]);
+    assert_eq!(c.export_journal.counts(), (1, 1, 1));
+    operation
+}
+
+#[tokio::test]
+async fn expired_publication_inspection_keeps_the_verified_export_without_issuing_an_offer() {
+    use aq_role_settings::refusals::{self, SourceFailure};
+
+    let c = setup().await;
+    expire_during_publication_inspection(&c, 30_000).await;
+    let refusal = refusals::shown(&c.env.env.pool, c.env.lineage.task_id)
+        .await
+        .unwrap();
+    assert_eq!(refusal["reason"], json!(SourceFailure::ExportUnavailable));
+}
+
+#[tokio::test]
+async fn offer_deadline_during_fresh_inspection_reuses_the_export_with_new_inventory() {
+    let mut c = setup().await;
+    let pool = c.env.env.pool.clone();
+    let node = c.env.env.node;
+    let inventory = |snapshot: Value| {
+        sqlx::query("UPDATE intelligence_node_snapshots SET snapshot=$2 WHERE node_id=$1")
+            .bind(node)
+            .bind(snapshot)
+            .execute(&pool)
+    };
+    // Expire just the inventory inside the five-second Git read budget.
+    let mut snapshot = c.env.input.node.clone();
+    snapshot.expires_at_ms = snapshot.observed_at_ms + 3_000;
+    inventory(json!(snapshot)).await.unwrap();
+    let operation = expire_during_publication_inspection(&c, 3_000).await;
+
+    snapshot.observed_at_ms = snapshot.expires_at_ms;
+    snapshot.expires_at_ms = snapshot.observed_at_ms + 30_000;
+    for credential in &mut snapshot.credential_bindings {
+        credential.observed_at_ms = snapshot.observed_at_ms;
+        credential.expires_at_ms = snapshot.expires_at_ms;
+    }
+    inventory(json!(snapshot)).await.unwrap();
+    c.request.operation_id = Uuid::new_v4();
+    let offer = super::node_slots::offered(&c, 1).await;
+    let attempt = super::lost::running(&mut c, &offer).await;
+    let linked: Uuid = sqlx::query_scalar(
+        "SELECT operation_id FROM profiled_launch_source_exports WHERE attempt_id=$1",
+    )
+    .bind(attempt)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(linked, operation);
+    assert_eq!(c.export_journal.counts(), (1, 1, 1));
 }
 
 #[tokio::test]

@@ -26,7 +26,6 @@ use uuid::Uuid;
 /// The commit the synthetic aq-git peer creates for every `candidate.create`.
 pub const HANDOFF_CANDIDATE: &str = "6666666666666666666666666666666666666666";
 pub const GIT_BUSY_AFTER_EXPORT: u8 = 19;
-<<<<<<< HEAD
 #[derive(Default)]
 pub struct ExportJournal {
     pub deadlines: AtomicU8,
@@ -37,6 +36,7 @@ pub struct ExportJournal {
 struct ExportRecord {
     payload: Value,
     calls: usize,
+    builds: usize,
     deadline_ms: u64,
     result: Option<Value>,
 }
@@ -47,7 +47,7 @@ impl ExportJournal {
         (
             records.len(),
             records.values().map(|r| r.calls).sum(),
-            records.values().filter(|r| r.result.is_some()).count(),
+            records.values().map(|r| r.builds).sum(),
         )
     }
 
@@ -58,6 +58,7 @@ impl ExportJournal {
         let record = records.entry(id).or_insert_with(|| ExportRecord {
             payload: payload.clone(),
             calls: 0,
+            builds: 0,
             deadline_ms: request["deadline_ms"].as_u64().unwrap(),
             result: None,
         });
@@ -106,7 +107,10 @@ impl ExportJournal {
             serde_json::to_vec_pretty(&manifest).unwrap(),
         );
         let result = json!({"artifact_handle":id,"retention_handle":id,"manifest":manifest});
-        self.records.lock().unwrap().get_mut(&id).unwrap().result = Some(result.clone());
+        let mut records = self.records.lock().unwrap();
+        let record = records.get_mut(&id).unwrap();
+        record.builds += 1;
+        record.result = Some(result.clone());
         result
     }
 }
@@ -117,10 +121,8 @@ fn take_fault(counter: &AtomicU8) -> bool {
         .is_ok()
 }
 
-=======
 /// Graph reports a complete context and an empty, ready blocker aggregate.
 pub const READY_WITHOUT_BLOCKERS: u8 = 20;
->>>>>>> refs/remotes/central/main
 pub struct Case {
     pub env: SelectionFixture,
     pub request: Poll,
@@ -690,8 +692,9 @@ async fn setup_with(
                     inspection_entered.add_permits(1);
                     tokio::time::timeout(std::time::Duration::from_secs(10), inspection_resume.acquire())
                         .await.expect("resume export deadline").unwrap().forget();
-                    json!({"refused":{"code":"deadline_exceeded","message":"Deadline exceeded",
-                        "details":{},"retry":"safe_same_operation"}})
+                    json!({"refused":{"code":"deadline_exceeded",
+                        "message":"request deadline expired waiting for coordination",
+                        "details":null,"retry":"safe_same_operation"}})
                 } else {
                     if export_mode.load(Ordering::SeqCst) == 9 {
                         export_clock.fetch_add(16000,Ordering::SeqCst);
