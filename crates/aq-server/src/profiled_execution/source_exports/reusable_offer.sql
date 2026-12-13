@@ -14,5 +14,6 @@ WHERE e.project_id=$1 AND e.state='verified'
     WHERE x.operation_id=e.operation_id
       AND NOT (a.task_id=$6 AND NOT a.holds_task AND profiled_never_granted_valid(a.attempt_id))
   )
-ORDER BY e.created_at_ms,e.operation_id
+-- Stable selection also works on historical stores without created_at_ms.
+ORDER BY e.operation_id
 LIMIT 1

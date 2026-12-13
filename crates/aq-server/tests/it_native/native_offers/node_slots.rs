@@ -165,14 +165,19 @@ async fn abandoning_without_a_source_receipt_allows_a_fresh_retry_and_grant() {
     .unwrap();
     assert!(authority_state(&c, previous).await["retention"]["receipt"].is_null());
 
-    let export_of = |attempt| {
-        sqlx::query_scalar::<_, Uuid>(
-            "SELECT operation_id FROM profiled_launch_source_exports WHERE attempt_id=$1",
+    let source_of = |attempt| {
+        sqlx::query_as::<_, (Uuid, Value, String)>(
+            "SELECT x.operation_id, l.execution_spec->'task',
+                    convert_from(e.request_bytes,'UTF8')::jsonb #>> '{base,hex}'
+             FROM profiled_launch_source_exports x
+             JOIN profiled_launches l USING (attempt_id)
+             JOIN profiled_source_exports e USING (operation_id)
+             WHERE x.attempt_id=$1",
         )
         .bind(attempt)
         .fetch_one(&c.env.env.pool)
     };
-    let old_export = export_of(previous).await.unwrap();
+    let (old_export, old_revision, base) = source_of(previous).await.unwrap();
     *c.refused_retention.lock().unwrap() = Some((old_export, 0));
     let abandonment = aq_server::build_admin_router(c.env.env.state.clone())
         .oneshot(
@@ -201,7 +206,10 @@ async fn abandoning_without_a_source_receipt_allows_a_fresh_retry_and_grant() {
         next.offered.offer.manifest.bindings.task_id,
         c.env.lineage.task_id
     );
-    assert_ne!(export_of(id).await.unwrap(), old_export);
+    let (new_export, new_revision, new_base) = source_of(id).await.unwrap();
+    assert_eq!(new_revision, old_revision);
+    assert_eq!(new_base, base);
+    assert_ne!(new_export, old_export);
     let next = super::lost::running_started(&mut c, &next).await;
     assert_eq!(next.binding.attempt_id, id);
     assert_eq!(*c.refused_retention.lock().unwrap(), Some((old_export, 0)));
