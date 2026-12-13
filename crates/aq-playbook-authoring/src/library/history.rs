@@ -22,7 +22,7 @@ pub(super) async fn called_by(pool: &PgPool, id: &str) -> Result<Value> {
         .await?;
     let rows: Vec<(String, String, Value)> = sqlx::query_as(
         "SELECT s.id,COALESCE(s.name,s.id),r.artifact FROM playbook_sources s
-         JOIN playbook_authoring_runs r ON r.source_id=s.id AND r.active WHERE s.deleted_at_ms IS NULL",
+         JOIN playbook_authoring_runs r ON r.source_id=s.id AND r.active WHERE s.deleted_at_ms IS NULL ORDER BY s.id",
     ).fetch_all(pool).await?;
     let mut callers = Vec::new();
     for (id, name, value) in rows {
@@ -83,14 +83,24 @@ pub(super) async fn graph<S: Server, O, E: From<Error>>(
     _: O,
     Path(id): Path<String>,
     Query(query): Query<GraphQuery>,
-) -> std::result::Result<Json<Value>, E> {
-    node(s.as_ref(), &id).await?;
-    let artifact = artifact(s.as_ref(), &id, query.compile)
-        .await?
-        .ok_or_else(|| Error::NotFound("There is no compiled graph".into()))?;
-    Ok(Json(
-        json!({"entries": artifact.content.playbook.entries, "steps": artifact.content.playbook.steps}),
-    ))
+    axum::Extension(cache): axum::Extension<GraphCache>,
+) -> std::result::Result<Response, E> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM playbook_sources WHERE id=$1 AND deleted_at_ms IS NULL)",
+    )
+    .bind(&id)
+    .fetch_one(s.as_ref())
+    .await
+    .map_err(Error::from)?;
+    if !exists {
+        return Err(Error::NotFound(format!("There is no playbook {id}")).into());
+    }
+    let bytes = cache.graph(s.as_ref(), &id, query.compile).await?;
+    Ok((
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        bytes,
+    )
+        .into_response())
 }
 
 #[derive(Deserialize)]

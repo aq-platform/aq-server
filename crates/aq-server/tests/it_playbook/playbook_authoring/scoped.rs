@@ -504,3 +504,6 @@ mod enabled {
         }
     }
 }
+
+#[cfg(feature = "scoped_playbooks")]
+mod reads;

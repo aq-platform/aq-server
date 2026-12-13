@@ -2,6 +2,8 @@
 //! compilation; the existing authoring engine owns compilation and publication.
 pub(crate) mod differences;
 mod history;
+mod reads;
+pub use reads::GraphCache;
 pub mod settings;
 
 use crate::{Error, Result, Server, store};
@@ -25,6 +27,17 @@ pub enum Scope {
 }
 
 pub fn routes<S, O, E>() -> Router<S>
+where
+    S: Clone + Server,
+    O: FromRequestParts<S> + Into<Uuid> + Send + 'static,
+    E: From<Error> + IntoResponse + 'static,
+{
+    routes_with_graph_cache::<S, O, E>(GraphCache::default())
+}
+
+/// Mount the library with a shared artifact graph cache. Reuse it when rebuilding
+/// a router for the same database; a fresh cache also supports persisted reads.
+pub fn routes_with_graph_cache<S, O, E>(cache: GraphCache) -> Router<S>
 where
     S: Clone + Server,
     O: FromRequestParts<S> + Into<Uuid> + Send + 'static,
@@ -60,6 +73,7 @@ where
             post(history::restore::<S, O, E>),
         )
         .route("/api/playbooks/{id}/graph", get(history::graph::<S, O, E>))
+        .layer(axum::Extension(cache))
         .layer(DefaultBodyLimit::max(6 * 1024 * 1024))
 }
 
@@ -189,39 +203,7 @@ async fn read<S: Server, O, E: From<Error>>(
 ) -> std::result::Result<Json<Value>, E> {
     let mut value = node(s.as_ref(), &id).await?;
     let artifact = history::artifact(s.as_ref(), &id, None).await?;
-    value["calls"] = artifact.as_ref().map_or(json!([]), |a| {
-        json!(
-            a.content
-                .playbook
-                .steps
-                .values()
-                .filter_map(|step| match &step.op {
-                    crate::model::Operation::Invoke { command, .. } => Some(command.name.clone()),
-                    _ => None,
-                })
-                .collect::<std::collections::BTreeSet<_>>()
-        )
-    });
-    value["reacts_to"] = artifact.as_ref().map_or(json!([]), |a| {
-        json!(
-            a.content
-                .playbook
-                .triggers
-                .iter()
-                .map(|trigger| &trigger.event.name)
-                .collect::<std::collections::BTreeSet<_>>()
-        )
-    });
-    let mut entries = serde_json::Map::new();
-    if let Some(a) = &artifact {
-        for (name, entry) in &a.content.playbook.entries {
-            entries.insert(
-                name.clone(),
-                json!({"manual": true, "takes": entry.input, "ends_with": entry.outcomes}),
-            );
-        }
-    }
-    value["entries"] = Value::Object(entries);
+    reads::contract(&mut value, artifact.as_ref());
     value["called_by"] = history::called_by(s.as_ref(), &id).await?;
     Ok(Json(value))
 }
