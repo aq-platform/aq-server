@@ -376,6 +376,14 @@ fn refusal(error: &GitHubApiError) -> (&'static str, AppError) {
     let text = crate::platform_diagnostics::scrub(&error.to_string());
     let text: String = text.chars().take(512).collect();
     match error {
+        GitHubApiError::AppPermissionMissing => (
+            "app_permission_missing",
+            AppError::PullRequestInterventionRefused("app_permission_missing", text),
+        ),
+        GitHubApiError::PullRequestDraft => (
+            "pull_request_draft",
+            AppError::PullRequestInterventionRefused("pull_request_draft", text),
+        ),
         GitHubApiError::NotFound => (
             "pull_request_not_found",
             AppError::NotFound("the forge has no such pull request".into()),

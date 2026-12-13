@@ -589,7 +589,10 @@ async fn dequeue_removes_only_a_queued_pull_request() {
             "message": "Resource not accessible by integration"}]}),
     );
     let error = app.dequeue(&repo(), 615).await.unwrap_err();
-    assert!(matches!(error, GitHubApiError::Invalid { .. }), "{error:?}");
+    assert!(
+        matches!(error, GitHubApiError::Status { status: 403, .. }),
+        "{error:?}"
+    );
     assert_eq!(requests(&mock), [graphql(), graphql()]);
 
     let (app, mock) = ready().await;
@@ -610,7 +613,7 @@ async fn enqueue_pins_the_head_in_the_github_mutation() {
     let entry = json!({"headCommit": {"oid": head}});
     let look = |queue_enabled, queued| {
         json!({"data": {"repository": {"pullRequest": {"id": "PR_615", "state": "OPEN",
-            "isMergeQueueEnabled": queue_enabled, "headRefOid": head,
+            "isDraft": false, "isMergeQueueEnabled": queue_enabled, "headRefOid": head,
             "mergeQueueEntry": queued, "timelineItems": {"nodes": []}}}}})
     };
     let (app, mock) = ready().await;
@@ -661,4 +664,70 @@ async fn enqueue_pins_the_head_in_the_github_mutation() {
     mock.reply(200, vec![], look(false, Value::Null));
     assert!(app.enqueue(&repo(), 615, &head).await.is_err());
     assert_eq!(requests(&mock), [graphql()]);
+}
+
+#[tokio::test]
+async fn enqueue_refuses_draft_closed_and_merged_before_mutation() {
+    for (state, draft) in [("OPEN", true), ("CLOSED", false), ("MERGED", false)] {
+        let head = "a".repeat(40);
+        let (app, mock) = ready().await;
+        mock.reply(
+            200,
+            vec![],
+            json!({"data": {"repository": {"pullRequest": {
+                "id": "PR_615", "state": state, "isDraft": draft,
+                "isMergeQueueEnabled": true, "headRefOid": head,
+                "mergeQueueEntry": null, "timelineItems": {"nodes": []}
+            }}}}),
+        );
+        let error = app.enqueue(&repo(), 615, &head).await.unwrap_err();
+        if draft {
+            assert_eq!(error, GitHubApiError::PullRequestDraft);
+            assert_eq!(error.code(), "pull_request_draft");
+        } else {
+            assert!(matches!(error, GitHubApiError::Invalid { .. }));
+        }
+        assert_eq!(requests(&mock), [graphql()], "no mutation for {state}");
+        assert!(
+            mock.seen()[1].body["query"]
+                .as_str()
+                .unwrap()
+                .contains("isDraft")
+        );
+    }
+}
+
+#[tokio::test]
+async fn enqueue_types_lookup_and_mutation_permission_refusals() {
+    for at_mutation in [false, true] {
+        for http in [false, true] {
+            let head = "a".repeat(40);
+            let (app, mock) = ready().await;
+            if at_mutation {
+                mock.reply(
+                    200,
+                    vec![],
+                    json!({"data": {"repository": {"pullRequest": {
+                        "id": "PR_615", "state": "OPEN", "isDraft": false,
+                        "isMergeQueueEnabled": true, "headRefOid": head,
+                        "mergeQueueEntry": null, "timelineItems": {"nodes": []}
+                    }}}}),
+                );
+            }
+            mock.reply(
+                if http { 403 } else { 200 },
+                vec![],
+                if http {
+                    json!({"message": "Resource not accessible by integration"})
+                } else {
+                    json!({"data": null, "errors": [{"type": "FORBIDDEN",
+                    "message": "Resource not accessible by integration"}]})
+                },
+            );
+            let error = app.enqueue(&repo(), 615, &head).await.unwrap_err();
+            assert_eq!(error, GitHubApiError::AppPermissionMissing);
+            assert_eq!(error.code(), "app_permission_missing");
+            assert_eq!(requests(&mock).len(), if at_mutation { 2 } else { 1 });
+        }
+    }
 }

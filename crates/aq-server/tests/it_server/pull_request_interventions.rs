@@ -43,6 +43,10 @@ struct Forge {
     calls: Vec<String>,
     graphql: Vec<Value>,
     queue_head: Option<String>,
+    queue_state: Option<&'static str>,
+    queue_draft: bool,
+    permission_at: Option<&'static str>,
+    permission_http: bool,
 }
 type Shared = Arc<Mutex<Forge>>;
 
@@ -85,24 +89,42 @@ async fn forge() -> (Shared, String) {
         f.calls.push("POST graphql".into());
         f.graphql.push(body.clone());
         let query = body["query"].as_str().unwrap_or_default();
-        Json(if query.contains("dequeuePullRequest") {
-            assert!(f.queue_head.take().is_some());
-            json!({"data": {"dequeuePullRequest": {"mergeQueueEntry": {"state": "QUEUED"}}}})
-        } else if query.contains("enqueuePullRequest") {
-            assert!(query.contains("expectedHeadOid:$head"));
-            assert_eq!(
-                body["variables"],
-                json!({"id": "PR_615", "head": "a".repeat(40)})
+        if f.permission_at.is_some_and(|at| query.contains(at)) {
+            return (
+                if f.permission_http {
+                    StatusCode::FORBIDDEN
+                } else {
+                    StatusCode::OK
+                },
+                Json(if f.permission_http {
+                    json!({"message": "Resource not accessible by integration"})
+                } else {
+                    json!({"data": null, "errors": [{"type": "FORBIDDEN",
+                        "message": "Resource not accessible by integration"}]})
+                }),
             );
-            assert!(f.queue_head.replace("a".repeat(40)).is_none());
-            json!({"data": {"enqueuePullRequest": {"mergeQueueEntry": {"headCommit": {"oid": f.queue_head}}}}})
-        } else {
-            json!({"data": {"repository": {"pullRequest": {"id": "PR_615", "merged": false,
-                "state": "OPEN", "headRefOid": "a".repeat(40), "isMergeQueueEnabled": true,
-                "timelineItems": {"nodes": []},
-                "mergeQueueEntry": f.queue_head.as_ref().map(|head| json!({"headCommit": {"oid": head}}))
-            }}}})
-        })
+        }
+        (
+            StatusCode::OK,
+            Json(if query.contains("dequeuePullRequest") {
+                assert!(f.queue_head.take().is_some());
+                json!({"data": {"dequeuePullRequest": {"mergeQueueEntry": {"state": "QUEUED"}}}})
+            } else if query.contains("enqueuePullRequest") {
+                assert!(query.contains("expectedHeadOid:$head"));
+                assert_eq!(
+                    body["variables"],
+                    json!({"id": "PR_615", "head": "a".repeat(40)})
+                );
+                assert!(f.queue_head.replace("a".repeat(40)).is_none());
+                json!({"data": {"enqueuePullRequest": {"mergeQueueEntry": {"headCommit": {"oid": f.queue_head}}}}})
+            } else {
+                json!({"data": {"repository": {"pullRequest": {"id": "PR_615", "merged": false,
+                    "state": f.queue_state.unwrap_or("OPEN"), "headRefOid": "a".repeat(40), "isDraft": f.queue_draft, "isMergeQueueEnabled": true,
+                    "timelineItems": {"nodes": []},
+                    "mergeQueueEntry": f.queue_head.as_ref().map(|head| json!({"headCommit": {"oid": head}}))
+                }}}})
+            }),
+        )
     };
     let app = Router::new()
         .route("/app/installations/42/access_tokens", post(mint))
@@ -805,4 +827,82 @@ async fn a_forge_refusal_is_audited_and_keeps_no_receipt() {
     let (status, _) = f.command(None, "pull_request.close", request).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(f.calls(), ["PATCH 616", "PATCH 616"]);
+}
+
+#[tokio::test]
+async fn enqueue_audits_permission_and_draft_refusals_before_queue_changes() {
+    let f = Fixture::new().await;
+    for (state, draft, permission_at, http, code) in [
+        ("OPEN", true, None, false, "pull_request_draft"),
+        ("CLOSED", false, None, false, "forge_refused"),
+        ("MERGED", false, None, false, "forge_refused"),
+        (
+            "OPEN",
+            false,
+            Some("query("),
+            false,
+            "app_permission_missing",
+        ),
+        (
+            "OPEN",
+            false,
+            Some("query("),
+            true,
+            "app_permission_missing",
+        ),
+        (
+            "OPEN",
+            false,
+            Some("enqueuePullRequest"),
+            false,
+            "app_permission_missing",
+        ),
+        (
+            "OPEN",
+            false,
+            Some("enqueuePullRequest"),
+            true,
+            "app_permission_missing",
+        ),
+    ] {
+        {
+            let mut forge = f.forge.lock().unwrap();
+            forge.queue_head = None;
+            forge.queue_state = Some(state);
+            forge.queue_draft = draft;
+            forge.permission_at = permission_at;
+            forge.permission_http = http;
+            forge.calls.clear();
+            forge.graphql.clear();
+        }
+        let operation = Uuid::new_v4();
+        let mut request = intervention(f.project, BACKING, operation, "requeue approved head");
+        request["params"]["expected_head_sha"] = json!("a".repeat(40));
+        let (status, body) = f.command(None, "pull_request.enqueue", request).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        if code != "forge_refused" {
+            let body: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(body["error"], code, "{body}");
+        }
+        let audits = f.audits("pull_request.enqueue").await;
+        let audit = audits
+            .iter()
+            .find(|a| a["operation_id"] == json!(operation))
+            .unwrap();
+        assert_eq!(audit["decision"], "deny");
+        assert_eq!(audit["reason_code"], code);
+        if code != "forge_refused" {
+            assert_eq!(audit["target"]["forge"]["error"], code);
+        }
+        let forge = f.forge.lock().unwrap();
+        assert!(forge.queue_head.is_none());
+        assert_eq!(
+            forge.graphql.len(),
+            if permission_at == Some("enqueuePullRequest") {
+                2
+            } else {
+                1
+            }
+        );
+    }
 }

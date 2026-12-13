@@ -8,7 +8,7 @@ use super::*;
 use crate::policy::{QueueRemoval, RemovalProvenance};
 use chrono::{DateTime, Utc};
 
-const LOOK: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){id state headRefOid baseRefName baseRefOid isMergeQueueEnabled mergeQueueEntry{state position headCommit{oid}} timelineItems(last:3,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename ... on AddedToMergeQueueEvent{id createdAt} ... on RemovedFromMergeQueueEvent{id reason createdAt actor{login ... on Bot{databaseId} ... on User{databaseId}} beforeCommit{oid}}}}}}}";
+const LOOK: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){id state isDraft headRefOid baseRefName baseRefOid isMergeQueueEnabled mergeQueueEntry{state position headCommit{oid}} timelineItems(last:3,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename ... on AddedToMergeQueueEvent{id createdAt} ... on RemovedFromMergeQueueEvent{id reason createdAt actor{login ... on Bot{databaseId} ... on User{databaseId}} beforeCommit{oid}}}}}}}";
 const ENQUEUE: &str = "mutation($id:ID!,$head:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$id,expectedHeadOid:$head}){mergeQueueEntry{state position enqueuedAt headCommit{oid}}}}";
 const ENTRY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){id merged mergeQueueEntry{state}}}}";
 const DEQUEUE: &str =
@@ -70,6 +70,7 @@ struct Repository {
 pub(super) struct QueuedPull {
     id: String,
     is_merge_queue_enabled: bool,
+    is_draft: bool,
     head_ref_oid: Option<String>,
     merge_queue_entry: Option<QueueEntrySnapshot>,
     timeline_items: Timeline,
@@ -237,6 +238,15 @@ fn manual_removal(queue: &QueueWait, actor: Option<&Actor>, at_ms: i64) -> Queue
     }
 }
 
+// Preserve quota holds and head races; permission refusals from either the
+// lookup or mutation have the same operator-facing code.
+fn enqueue_error(error: GitHubApiError) -> GitHubApiError {
+    match error {
+        GitHubApiError::Status { status: 403, .. } => GitHubApiError::AppPermissionMissing,
+        other => other,
+    }
+}
+
 impl Session<'_> {
     pub(super) async fn enqueue(
         &self,
@@ -244,7 +254,10 @@ impl Session<'_> {
         pr: u64,
         head: &str,
     ) -> GitHubResult<bool> {
-        let pull = self.queue_look(repo, pr).await?;
+        let pull = self.queue_look(repo, pr).await.map_err(enqueue_error)?;
+        if pull.is_draft {
+            return Err(GitHubApiError::PullRequestDraft);
+        }
         if pull.head_ref_oid.as_deref() != Some(head) {
             return Err(GitHubApiError::Invalid {
                 message: "the pull request head changed".into(),
@@ -264,7 +277,10 @@ impl Session<'_> {
         {
             return Ok(false);
         }
-        let answer = self.enqueue_at_head(&pull.id, head).await?;
+        let answer = self
+            .enqueue_at_head(&pull.id, head)
+            .await
+            .map_err(enqueue_error)?;
         if answer
             .enqueue_pull_request
             .and_then(|entry| entry.merge_queue_entry)
