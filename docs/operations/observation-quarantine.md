@@ -23,7 +23,7 @@ receipt still acknowledges the whole sequence range so that one source cannot
 stall the node. The worker then deletes every record the receipt covers, so a
 refused record's only copy was gone.
 
-## What the server does now (migration 0267)
+## What the server does now (migration 0280)
 
 Ingest still refuses both classes as `unknown_source`, with the same reply
 bytes, and still advances the node's cursor. In the same transaction that
@@ -70,8 +70,8 @@ Every record must pass all of these:
 | Class | Evidence | Outcome |
 | --- | --- | --- |
 | Expired final drain | The node's stored enrollment (`observation_sources.authority`, digest-checked), with no standing refusal. | Recoverable, `enrolled_authority`. |
-| Missing enrollment, catalog unchanged | The attempt's offer and resolved selection, run through the trusted accounting catalog at the record's generation. The source ID is derived from the attempt, the generation and the catalog entry, so it must equal the record's source ID exactly. | Recoverable, `catalog_derivation`. The derived authority is stored with the admission. |
-| Missing enrollment, catalog changed or not covering the attempt | None: the derivation differs (`source_not_derived`) or does not exist (`no_catalog_derivation`). | Stays quarantined. |
+| Missing enrollment for the launch generation, catalog unchanged | The retained offer pins the entry. The resolved selection and the trusted accounting catalog reproduce that entry and the exact source ID for the attempt at generation 1. | Recoverable, `catalog_derivation`. The derived authority is stored with the admission. |
+| Missing enrollment, catalog entry changed, unpinned, or later generation | The retained offer and trusted catalog cannot establish the claimed source (`no_catalog_derivation` or `source_not_derived`). | Stays quarantined. |
 | A record that claims another attempt's binding, or a source not derived for its own attempt | The checks above fail (`binding`, `provenance`, `parser`, `source_not_derived`). A record can never be admitted under another source's authority. | Stays quarantined. |
 | Attempt retired by retention, or no retained authority | `attempt_closed`, `attempt_unbound`. | Stays quarantined. |
 | A generation superseded by a later enrollment | As above; the source is marked revoked. | Admitted as evidence and never charged (`attribution_changed`), as ingest does. |
@@ -81,9 +81,10 @@ chronology that is used is the server's own: the receipt that quarantined the
 record (message, time) and the node sequence it acknowledged, plus the check
 that no event already holds that sequence or event ID.
 
-Records acknowledged **before** the release cannot be recovered: the server
-never kept them. The report shows them as `refused` (their packet lists the
-refused sources) or `unresolved` (`history_collected`).
+When an unknown-source refusal was acknowledged **before** the release, the
+server kept the packet receipt alone. Reconciliation reports `refused` if
+the receipt survives or `unresolved` (`history_collected`) if it was collected.
+Keep any independent copy with the operator's retained evidence.
 
 ## Commands
 
@@ -94,14 +95,14 @@ into tasks.
 
 ```sh
 # Read-only. Never migrates; every session is read-only. Works against a
-# database that is not yet migrated to 0267.
+# database that is not yet migrated to 0280.
 aq-server observation-preflight --vault /vault --node <node-id> --records queued.json
 
 # Read-only per-sequence report, at most 4096 sequences per call.
 aq-server observation-reconcile --vault /vault --node <node-id> --from <n> --through <m>
 
-# Admits up to --limit (1..=256) quarantined records, oldest first. Repeat
-# with a new operation ID until `recovered` is empty.
+# Examines up to --limit (1..=256) pending records after --after-sequence.
+# Start at 0 and pass scanned_through to the next run with a new operation ID.
 aq-server observation-recover --vault /vault --node <node-id> --operation-id <uuid> --limit 256
 ```
 
@@ -133,11 +134,11 @@ refused sources), `unresolved` (`not_acknowledged`, `history_collected`,
 
 The release and the reconciliation of retained production evidence are done
 by the host operator, separately from the change. Tests never use production
-data; the protected CI evidence is the `it_access` module
-`observations::quarantine` on disposable databases.
+data. Protected CI runs `observations::quarantine` in `it_access` through the
+PostgreSQL nextest shards and the published-image feature job.
 
-1. **Hold the evidence.** Confirm the worker still holds its queued records
-   and that its store has a cold copy. Do not delete or rewrite the queue.
+1. **Hold the evidence.** Pause observation uploads to the old server.
+   Confirm the worker still holds its queued records and save a cold copy.
 2. **Export** the queued records read-only from the copy to `queued.json` on
    the host.
 3. **Preflight with the new release's server binary**, before installing it,
@@ -154,20 +155,22 @@ data; the protected CI evidence is the `it_access` module
    Save the output. Then run `observation-reconcile` over the queued range:
    every sequence is `unresolved`/`not_acknowledged` and the cursor is
    unchanged, which shows the preflight moved nothing.
-4. **Release** through the updater as usual. Migration 0267 is additive; an
+4. **Release** through the updater as usual. Migration 0280 is additive; an
    older server never reads the new tables.
-5. **Let the worker deliver.** From now on every acknowledged record is in the
-   ledger or in quarantine before the worker deletes it.
+5. **Resume uploads** when the upgraded server is ready. Admitted records and
+   records refused for missing enrollment or expired drain are committed
+   before the worker can delete them on ACK.
 6. **Reconcile** the queued range. Every sequence must be `accepted`,
    `quarantined` or `refused`; none `unresolved`. Compare with the preflight;
    differences come from time (a drain that expired in between) or from
    enrollments made in between.
-7. **Recover** with `observation-recover` and a new operation ID, repeating
-   until `recovered` is empty. `held` lists what stays quarantined and why.
+7. **Recover** with `observation-recover` and a new operation ID. For the next
+   page use `--after-sequence` with the report's `scanned_through`, and repeat
+   until `scanned_through` is null. `held` lists what stays quarantined and why.
 8. **Reconcile again** and keep the report as the reconciliation record:
    `recovered` facts with their evidence, `quarantined` facts with the reason
    they cannot be proven, `refused` and `unresolved` sequences. Record counts
    and identifiers, not record contents.
 
-If the release is rolled back, the quarantine stays as it is. Re-release and
-continue at step 6.
+Before a rollback, pause uploads. Keep the cold copy and database evidence.
+Resume uploads after reinstalling the release and continue at step 6.

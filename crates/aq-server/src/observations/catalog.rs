@@ -201,18 +201,19 @@ pub async fn register_attempt(state: &AppState, attempt: Uuid, node: Option<Uuid
     Ok(true)
 }
 
-/// The source the catalog derives for `attempt` at `generation`, read in
-/// `tx`: what enrollment stores for it. `None` when no registry is
-/// configured, the attempt is not a profiled attempt with a selection, its
-/// stored state does not parse, or the catalog does not cover it. Quarantine
-/// recovery authenticates a never-enrolled source with it.
+/// The launch-time source of a never-enrolled attempt. The retained offer
+/// pins the source entry, and only the initial generation is issued by the
+/// offer. A later generation needs retained enrollment authority.
 pub async fn derive_at(
     state: &AppState,
     tx: &mut Transaction<'_, Postgres>,
     attempt: Uuid,
     generation: u64,
 ) -> Result<Option<OwnerSource>> {
-    let Some(registry) = state.config.intelligence.as_ref() else {
+    if generation != 1 {
+        return Ok(None);
+    }
+    let Some(registry) = state.intelligence() else {
         return Ok(None);
     };
     let Some(row) = sqlx::query(
@@ -232,7 +233,11 @@ pub async fn derive_at(
     let Ok(binding) = aq_admission::transport::lifecycle_binding(&profiled.offer) else {
         return Ok(None);
     };
-    match owner_source(registry, binding, &selection, generation) {
+    let Ok(Some(pinned)) = observation_source::entry(&profiled.offer.manifest.modules) else {
+        return Ok(None);
+    };
+    match owner_source(&registry, binding, &selection, generation) {
+        Ok(Some(source)) if source.policy.reference != pinned => Ok(None),
         Err(Error::Invalid) => Ok(None),
         derived => derived,
     }

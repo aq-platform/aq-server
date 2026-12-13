@@ -7,7 +7,7 @@
 //! an acknowledgment never erases a record's only copy. Nothing in the
 //! quarantine counts as observed or accounted.
 //!
-//! Three operator reads and one operator write work on it, each bounded:
+//! Three bounded operator commands work on this evidence:
 //! - [`preflight`] predicts, read-only, what delivering a node's queued
 //!   records would do, record by record, and leaves the cursor untouched.
 //! - [`reconcile`] reports a node's sequence range: accepted, recovered,
@@ -130,7 +130,7 @@ pub enum Unprovable {
     /// The enrolled source carries a standing refusal.
     RefusedSource,
     /// No enrollment, and the catalog derives no source for the attempt
-    /// (no registry, no selection, or the catalog does not cover it).
+    /// (no trusted catalog match for the retained launch and generation).
     NoCatalogDerivation,
     /// No enrollment, and the catalog's source for the record's attempt and
     /// generation is not the record's source.
@@ -335,6 +335,8 @@ pub struct Recovery {
     pub recovered: Vec<Recovered>,
     pub held: Vec<StillHeld>,
     pub remaining: u64,
+    /// Last sequence examined on this page, including records left held.
+    pub scanned_through: Option<u64>,
 }
 
 struct Pending {
@@ -347,14 +349,16 @@ struct Pending {
 async fn pending(
     tx: &mut Transaction<'_, Postgres>,
     node: Uuid,
+    after_sequence: u64,
     limit: u32,
 ) -> Result<Vec<Pending>> {
     let rows = sqlx::query(
-        "SELECT q.sequence,q.message_id,q.class,q.record FROM observation_quarantine q WHERE q.node_id=$1 \
+        "SELECT q.sequence,q.message_id,q.class,q.record FROM observation_quarantine q WHERE q.node_id=$1 AND q.sequence>$2 \
          AND NOT EXISTS(SELECT 1 FROM observation_quarantine_recoveries v WHERE v.node_id=q.node_id AND v.sequence=q.sequence) \
-         ORDER BY q.sequence LIMIT $2",
+         ORDER BY q.sequence LIMIT $3",
     )
     .bind(node)
+    .bind(integer(after_sequence)?)
     .bind(i64::from(limit))
     .fetch_all(&mut **tx)
     .await?;
@@ -371,8 +375,8 @@ async fn pending(
         .collect()
 }
 
-/// Admits up to `limit` of `node`'s quarantined records, oldest sequence
-/// first, whose source [`authenticate`] proves, in one transaction: through
+/// Examines up to `limit` of `node`'s pending records after `after_sequence`,
+/// oldest first. Admits those whose source [`authenticate`] proves through
 /// the ledger ingest uses (call dedup, corrections, revocation and pricing
 /// apply unchanged), charged to the node under its Settings limits and to
 /// the quarantining packet's retention, each with a recovery row naming
@@ -383,6 +387,7 @@ pub async fn recover(
     state: &AppState,
     node: Uuid,
     operation_id: Uuid,
+    after_sequence: u64,
     limit: u32,
 ) -> Result<Recovery> {
     if operation_id.is_nil() || !(1..=MAX_RECOVERY).contains(&limit) {
@@ -395,9 +400,11 @@ pub async fn recover(
     if now <= 0 {
         return Err(Error::Invalid);
     }
-    let mut proven: BTreeMap<Uuid, Vec<(ObservationRecord, Authenticated)>> = BTreeMap::new();
+    let mut proven = Vec::new();
     let mut held = Vec::new();
-    for item in pending(&mut tx, node, limit).await? {
+    let pending = pending(&mut tx, node, after_sequence, limit).await?;
+    let scanned_through = pending.last().map(|item| item.sequence);
+    for item in pending {
         let still = |ids: (Uuid, Uuid, u64), reason| StillHeld {
             sequence: item.sequence,
             event_id: ids.0,
@@ -414,10 +421,7 @@ pub async fn recover(
             continue;
         };
         match authenticate(state, &mut tx, node, &record, Rows::Lock).await? {
-            Ok(proof) => proven
-                .entry(item.message)
-                .or_default()
-                .push((record, proof)),
+            Ok(proof) => proven.push((item.message, record, proof)),
             Err(reason) => {
                 let p = &record.body.provenance;
                 held.push(still(
@@ -437,10 +441,11 @@ pub async fn recover(
     let mut recovered = Vec::new();
     let mut retained_total = 0i64;
     let mut charges = Vec::new();
-    for (message, group) in &proven {
-        let events: Vec<&ObservationRecord> = group.iter().map(|(r, _)| r).collect();
+    // Preserve sequence order across packets so corrections see earlier facts.
+    for group in proven.chunk_by(|a, b| a.0 == b.0) {
+        let events: Vec<&ObservationRecord> = group.iter().map(|(_, r, _)| r).collect();
         let mut sources = BatchSources::new();
-        for (record, proof) in group {
+        for (_, record, proof) in group {
             let p = &record.body.provenance;
             sources.insert(
                 (p.source_id, p.source_generation),
@@ -461,7 +466,7 @@ pub async fn recover(
         projections.persist(&mut tx, now, &events).await?;
         let packet: Option<Vec<Uuid>> = sqlx::query_scalar("UPDATE observation_packet_retention SET charged_bytes=charged_bytes+$3 WHERE node_id=$1 AND message_id=$2 RETURNING attempt_ids")
             .bind(node)
-            .bind(message)
+            .bind(group[0].0)
             .bind(retained)
             .fetch_optional(&mut *tx)
             .await?;
@@ -476,7 +481,7 @@ pub async fn recover(
         retained_total = retained_total
             .checked_add(retained)
             .ok_or(Error::Capacity)?;
-        for (record, proof) in group {
+        for (_, record, proof) in group {
             let authority = (proof.evidence == Evidence::CatalogDerivation)
                 .then(|| value(&proof.source))
                 .transpose()?;
@@ -500,7 +505,6 @@ pub async fn recover(
             });
         }
     }
-    recovered.sort_by_key(|r| r.sequence);
     let added = recovered.len() as i64;
     let used = quota::Held {
         events: row.get("event_count"),
@@ -531,6 +535,7 @@ pub async fn recover(
         recovered,
         held,
         remaining: remaining as u64,
+        scanned_through,
     })
 }
 
@@ -874,18 +879,14 @@ pub async fn preflight(
     let (done, queued): (Vec<_>, Vec<_>) = records
         .into_iter()
         .partition(|r| r.body.sequence <= acknowledged);
-    if let (Some(first), Some(last)) = (done.first(), done.last()) {
-        let range = (first.body.sequence, last.body.sequence);
-        let mut known = BTreeMap::new();
-        for chunk_start in (range.0..=range.1).step_by(MAX_RANGE as usize) {
-            let chunk_end = range.1.min(chunk_start + MAX_RANGE - 1);
-            for entry in
-                entries(state, &mut tx, node, (chunk_start, chunk_end), acknowledged).await?
-            {
-                known.insert(entry.sequence, entry.status);
-            }
-        }
-        for record in done {
+    for group in done.chunk_by(|a, b| b.body.sequence - a.body.sequence <= 1) {
+        let range = (group[0].body.sequence, group[group.len() - 1].body.sequence);
+        let known: BTreeMap<_, _> = entries(state, &mut tx, node, range, acknowledged)
+            .await?
+            .into_iter()
+            .map(|entry| (entry.sequence, entry.status))
+            .collect();
+        for record in group {
             let status = known
                 .get(&record.body.sequence)
                 .copied()

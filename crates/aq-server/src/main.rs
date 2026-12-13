@@ -126,6 +126,9 @@ enum Command {
         /// Recorded with each admission; choose a new one per run.
         #[arg(long)]
         operation_id: uuid::Uuid,
+        /// Continue after the previous run's scanned_through sequence.
+        #[arg(long, default_value_t = 0)]
+        after_sequence: u64,
         #[arg(long, default_value_t = 64)]
         limit: u32,
     },
@@ -207,8 +210,15 @@ async fn main() {
             vault,
             node,
             operation_id,
+            after_sequence,
             limit,
-        } => observation(vault, Observation::Recover(node, operation_id, limit)).await,
+        } => {
+            observation(
+                vault,
+                Observation::Recover(node, operation_id, after_sequence, limit),
+            )
+            .await
+        }
     };
     if let Err(e) = result {
         eprintln!("aq-server: {e:#}");
@@ -295,7 +305,7 @@ async fn owner_state(
 enum Observation {
     Preflight(uuid::Uuid, PathBuf),
     Reconcile(uuid::Uuid, u64, u64),
-    Recover(uuid::Uuid, uuid::Uuid, u32),
+    Recover(uuid::Uuid, uuid::Uuid, u64, u32),
 }
 
 /// The observation quarantine's operator commands (`observations::quarantine`).
@@ -311,7 +321,11 @@ async fn observation(vault: PathBuf, command: Observation) -> anyhow::Result<()>
     let http = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()?;
-    let state = aq_server::build_state(config, store, http).await?;
+    let state = if read_only {
+        aq_server::build_state_read_only(config, store, http).await?
+    } else {
+        aq_server::build_state(config, store, http).await?
+    };
     let fail = |e: aq_server::observations::Error| anyhow::anyhow!("{e}");
     let out = match command {
         Observation::Preflight(node, _) => {
@@ -327,8 +341,8 @@ async fn observation(vault: PathBuf, command: Observation) -> anyhow::Result<()>
                 .await
                 .map_err(fail)?,
         )?,
-        Observation::Recover(node, operation, limit) => serde_json::to_value(
-            quarantine::recover(&state, node, operation, limit)
+        Observation::Recover(node, operation, after_sequence, limit) => serde_json::to_value(
+            quarantine::recover(&state, node, operation, after_sequence, limit)
                 .await
                 .map_err(fail)?,
         )?,
@@ -405,7 +419,6 @@ use aq_server::config::load as load_config;
 use aq_server::config::load_for_start as load_config;
 
 async fn connect(vault: &std::path::Path) -> anyhow::Result<(aq_server::config::Config, Store)> {
-<<<<<<< HEAD
     connect_as(vault, false).await
 }
 
@@ -414,10 +427,7 @@ async fn connect_as(
     vault: &std::path::Path,
     read_only: bool,
 ) -> anyhow::Result<(aq_server::config::Config, Store)> {
-    let config = aq_server::config::load(vault)?;
-=======
     let config = load_config(vault)?;
->>>>>>> refs/remotes/central/main
     aq_machine_control::limits::configure(config.workers.limits);
     // Checked before touching the database so a misconfigured production
     // deployment fails fast.
