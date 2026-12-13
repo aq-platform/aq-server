@@ -102,7 +102,12 @@ def publish(commit, features, server_digest, supervisor_digest, state_format):
     verify_image(server, commit, features, state_format)
     verify_image(supervisor, commit, features)
 
-    # Exercise the exact published binaries in the base, with no host config or network.
+    # Exercise the exact published binaries with no host config or network.
+    if "provider_records" in features.split(","):
+        help_text = run("docker", "run", "--rm", "--network", "none", "--entrypoint",
+                        "/usr/local/bin/aq-server", server, "import-provider-config", "--help")
+        if b"Usage: aq-server import-provider-config" not in help_text:
+            raise ValueError(f"{server}: provider config importer help failed")
     ping = b'{"jsonrpc":"2.0","id":1,"method":"ping"}\n'
     response = run("docker", "run", "--rm", "-i", "--network", "none", supervisor, "mcp", input=ping)
     if json.loads(response) != {"jsonrpc": "2.0", "id": 1, "result": {}}:

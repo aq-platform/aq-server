@@ -267,7 +267,7 @@ pub async fn facts(
         .await
         .map_err(db)?
         .and_then(|policy| policy.placement);
-    facts_in(
+    let facts = facts_in(
         &state.store.pool,
         &Ledger {
             pool: &state.store.observation_pool,
@@ -279,7 +279,21 @@ pub async fn facts(
         environment,
         now_ms,
     )
-    .await
+    .await?;
+    Ok(bundle_facts(state, node_id, facts))
+}
+
+fn bundle_facts(
+    _state: &AppState,
+    _node: Uuid,
+    facts: Option<aq_selection::Placement>,
+) -> Option<aq_selection::Placement> {
+    #[cfg(feature = "provider_records")]
+    let facts = facts.map(|mut facts| {
+        facts.node_harnesses = _state.config.provider_records.node_harnesses(_node);
+        facts
+    });
+    facts
 }
 /// The template digest `environment` resolves to through the catalog, read on
 /// `db` (else the operator's allowlist); `None` when it names none or several.
@@ -478,6 +492,7 @@ pub async fn derive(
         .collect();
     let backend = &own.backend;
     Ok(Some(aq_selection::Placement {
+        node_harnesses: None,
         capabilities: backend
             .capabilities
             .iter()
@@ -569,6 +584,7 @@ pub(crate) async fn fence_locked(
         },
     )
     .await?;
+    let current = bundle_facts(state, project.node_id, current);
     let choice = &decision
         .outcome
         .resolved
@@ -583,6 +599,11 @@ pub fn recheck(
     current: Option<&aq_selection::Placement>,
     choice: &aq_selection::ConcreteChoice,
 ) -> Result<(), AppError> {
+    if selected.is_some_and(|p| p.node_harnesses.is_some())
+        && current.is_none_or(|p| p.node_harnesses.is_none())
+    {
+        return Err(AppError::Conflict("node_harness_advertisement_lost".into()));
+    }
     match (selected, current) {
         (None, None) => Ok(()),
         // Selection did not see this node's sandbox registration, or saw one

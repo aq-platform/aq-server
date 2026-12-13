@@ -156,7 +156,7 @@ impl CapabilitySources<'_> {
         caps.extend(self.decisions());
         caps.extend(aq_dashboard_contract::capabilities::providers(
             a.owner,
-            a.owner && state.config.intelligence.is_some(),
+            a.owner && state.intelligence().is_some(),
         ));
         caps.extend(self.collaboration());
         caps.extend(

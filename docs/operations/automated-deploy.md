@@ -476,6 +476,240 @@ old machine.
 machines with receivers, and the next `:main` worker reaches all three
 through `apply`.
 
+## Provider-records cutover for the aq-ms1 server
+
+### Failed preparation of dbab77ef (2026-12-12)
+
+Operation `62569db4-00b3-42db-8be8-f45b33f1c518` was reported as
+`build_failed`, exit 1, with empty detail, while the server remained on
+`91a4bc6b`. The task's operator report identifies successful server-image
+run `49005512275`, CI run `49005512277`, and merge-group run `49002788807`.
+These are reported evidence, not host logs collected by this checkout.
+
+The repository reproduces a preparation refusal: the workflow now builds
+`project_environments,supervisor_full_access,provider_records`, whereas the
+reported installed adapter expects
+`project_environments,supervisor_full_access`. `release-pair.py pull` rejects
+that receipt before pulling any image; `check-image` rejects the feature-on
+server label after pull/inspect, before executing the importer help check.
+Both return 1 and write the expected and actual features to stderr. Run
+`python3 scripts/test-release-pair.py ReleaseTests.test_pre_cutover_host_refuses_feature_on_release_with_actionable_stderr`
+to exercise both paths with fixture receipts and images. This reproduces the
+suspected gate, but does not establish which command failed on the host.
+
+The installed `deploy_server.py`, `deploy.py` and release adapter are host-owned;
+they are not the repository's `scripts/deploy.py`. Repository host-control
+already drains stderr and stdout into a bounded, redacted failed receipt and
+preserves that detail at settlement. Its focused regression is
+`cargo test -p aq-host-control --locked --lib host::tests::a_failing_build_settles_with_command_exit_code_and_redacted_tail`.
+An old installed binary, or a wrapper that captures stderr without forwarding
+it, still needs a host update. Do not infer the cause of the empty historical
+detail from the repository's current implementation.
+
+Remaining owner/host steps, in order (no redeploy for diagnosis):
+
+1. Retain the original operation row, receipt, host-control journal and build
+   wrapper log for the operation ID above. Identify the installed host-control
+   binary revision, its configured `build` argv and the adapter's expected
+   feature string. Preserve the installed scripts, with secrets omitted from
+   evidence. The predecessor reported that its sandbox's `aq operation show`
+   returned 404 and neither `gh` nor Docker was installed. This local fixture
+   reproduction does not verify the original host failure; collecting those
+   host artifacts is not a prerequisite for completing the local diagnosis.
+2. Using the host service's existing read identities, download the receipt
+   from run `49005512275` using the
+   [production qualification procedure](supervisor-base.md#production-qualification).
+   For an unmigrated host, use its existing `ms1-release-<SHA>-<attempt>`
+   artifact and `ms1-release.json` filename. Take `server_digest` from that
+   receipt. From the qualified checkout, run the following preparation-only
+   check, retaining its stderr and exit status. It pulls/inspects the image;
+   it does not activate it or connect to the database.
+
+   ```sh
+   python3 -I scripts/release-pair.py check-image server "$server_digest" \
+     dbab77efa1cf1a547555a308efdd54e76c2e0ede \
+     project_environments,supervisor_full_access \
+     > /tmp/aq-provider-records-check.stdout 2> /tmp/aq-provider-records-check.stderr
+   check_status=$?
+   cat /tmp/aq-provider-records-check.stderr
+   printf 'check-image exit: %s\n' "$check_status"
+   ```
+
+   Expected: exit 1 and `server image feature set mismatch`, naming both
+   feature strings. Compare it to the retained original build log before
+   declaring the incident's root cause confirmed.
+3. Install the repository's stderr-capturing `aq-host-control` binary and
+   restart only its host service, following [host setup](host-control.md#host-setup).
+   Update any build wrapper that swallows a child's stderr to forward it to
+   its own stderr before returning nonzero. Keep helper JSON stdout separate.
+   Verify with an isolated spool and a failing build command that stderr
+   survives in the receipt and operation detail; do not use a live deploy as
+   the diagnostic test. A host-wrapper fix cannot be specified or verified
+   until its installed source and original log are available.
+4. Obtain the owner's choice of cutover or a separately scoped dual pair.
+   Feature-off dual publishing is deferred by the owner; no compatibility
+   release is supplied here. For cutover, keep deployment paused and execute
+   steps 1–5 below, including the pre-import database backup, feature-on worker
+   upgrades, importer, config cleanup, adapter feature update, bundle reports
+   and both canaries. Changing only the adapter's expected features is
+   insufficient. Resume automation only after those checks pass. Retain the
+   previous server/fleet pair and worker installers for the rollback below.
+
+### Cutover procedure
+
+Pause the server deploy timer before protected main publishes the first
+feature-on release. Use this one-time procedure before
+`~/.local/share/aq-ms1/deploy/deploy_server.py` starts the first server image
+built with `provider_records`. Select
+`ghcr.io/aq-platform/aq-server:sha-<full main commit>` from the successful
+`server-image.yml` run and use its verified digest reference as
+`cutover_image`. For a managed supervisor fleet, use the signed
+`ghcr.io/aq-platform/aq-supervisor-host:sha-<same commit>` receipt and
+[update the adapter's expected features](supervisor-base.md#install-the-host-adapter-update).
+Keep the existing Compose override that reads `AQ_SERVER_IMAGE` from
+`release.env`. Use the live stack's Compose command as `aqc` (see A6).
+Set `DEPLOY` to the live deploy configuration's `[deploy].state_dir` and
+`config` to the host path of the effective vault `config.toml`. On the dev overlay
+the effective file inside the container is `/vault/settlement/config.toml`
+when that file exists, otherwise `/vault/config.toml`. For a named vault volume,
+run the file edits below from a maintenance container with the same volume
+mounted read-write.
+
+The feature-on server requires control schema 3 and verified bundle digests
+for sandbox placement. Template pins on the old workers cannot satisfy that
+check. Keep admission paused from the worker upgrade through server cutover
+and bundle installation.
+
+1. Pause both deploy timers and owner availability, and wait for supervisors to
+   finish their current turns. Save the current `release.env` and deploy
+   `state.json` with the rollback files. Take the database backup **before**
+   the import command, which runs schema migrations. The normal deploy
+   backup taken after this step already contains the cutover.
+
+   ```sh
+   umask 077
+   backup=$(mktemp -d)
+   cp "$config" "$backup/config.toml"
+   cp "$DEPLOY/release.env" "$DEPLOY/state.json" "$backup/"
+   aqc exec -T postgres sh -ec '
+     export PGPASSWORD="$(cat /run/secrets/postgres_password)"
+     exec pg_dump -w -Fc --create -U agent_q -d agent_q
+   ' > "$backup/pre-cutover.dump"
+   aqc exec -T postgres pg_restore --list < "$backup/pre-cutover.dump"
+   ```
+
+2. Upgrade the desktop (`0.5.1+1a32692b`) and laptop (`0.5.1+05b2ca9a`)
+   before switching the server. Use a worker release built with
+   `provider_records` and the same harness catalog as the server. The
+   source pin `0342db01` supports bundle reports, but its worker-image
+   workflow builds with only `project_environments`. Check the actual
+   build flags before rolling it out through the hosted receiver, one
+   machine at a time. Retain the previous installers for rollback.
+
+3. Run the candidate image's importer against the live vault and database
+   with the legacy sections still present. This exits after writing the
+   records and leaves the listeners stopped in the one-off container.
+   Continue after it prints `Provider config cutover complete.`
+
+   ```sh
+   printf 'AQ_SERVER_IMAGE=%s\n' "$cutover_image" > "$backup/candidate.env"
+   aqc --env-file "$backup/candidate.env" run --rm --no-deps --pull always server '
+     export PGPASSWORD="$(cat /run/secrets/postgres_password)"
+     export DATABASE_URL="postgres://agent_q@postgres:5432/agent_q"
+     vault=/vault
+     if test -f /vault/settlement/config.toml; then vault=/vault/settlement; fi
+     exec aq-server import-provider-config --vault "$vault"
+   '
+   ```
+
+4. Copy the saved config to `$backup/clean.toml`. Remove these four keys and
+   all of their array entries and subtables from that copy.
+
+   - `intelligence.credentials`
+   - `intelligence.qualified_harnesses`
+   - `intelligence.accounting.sources`
+   - `profiled_execution.definition_bodies`
+
+   Keep the parent tables and their revisions, the material-store path,
+   runtime qualifications, policies and `[templates]`. The first startup can
+   import the unedited file, but after import every startup requires this edit.
+   Validate the edit and write it through the existing file so a bind mount
+   keeps the same inode.
+
+   ```sh
+   python3 - "$config" "$backup/config.toml" "$backup/clean.toml" <<'PY'
+   import os
+   import sys
+   import tomllib
+   from pathlib import Path
+
+   config, saved, edited = map(Path, sys.argv[1:])
+   original = saved.read_bytes()
+   clean = edited.read_bytes()
+   expected = tomllib.loads(original.decode())
+   found = tomllib.loads(clean.decode())
+   intelligence = expected.get("intelligence", {})
+   intelligence.pop("credentials", None)
+   intelligence.pop("qualified_harnesses", None)
+   intelligence.get("accounting", {}).pop("sources", None)
+   expected.get("profiled_execution", {}).pop("definition_bodies", None)
+   for document in (expected, found):
+       parent = document.get("intelligence", {})
+       if parent.get("accounting") == {}:
+           parent.pop("accounting")
+   if found != expected:
+       raise SystemExit("edited config differs outside the four imported keys")
+   with config.open("r+b") as live:
+       inode = os.fstat(live.fileno()).st_ino
+       if live.read() != original:
+           raise SystemExit("live config changed since the backup")
+       live.seek(0)
+       live.write(clean)
+       live.truncate()
+       live.flush()
+       os.fsync(live.fileno())
+   if config.stat().st_ino != inode:
+       raise SystemExit("config inode changed")
+   PY
+   python3 -I ~/.local/share/aq-ms1/deploy/deploy_server.py apply --image "$cutover_image"
+   ```
+
+5. Check readiness, the Anthropic and OpenAI provider records, and that
+   `aq commands` lists `provider.add` and `provider.login.import` for the
+   owner. Wait for fresh control reports with verified Claude and Codex
+   bundles on the upgraded machines and a fresh inventory for their
+   qualifications. Restore availability, run a Claude and a Codex canary,
+   and resume the server timer once both succeed. Resume the worker timer
+   once its tracked image is built with `provider_records`. Use the
+   [provider login import procedure](../implementation/provider-records.md#import-a-login-from-the-owners-machine)
+   when adding the Antigravity login.
+
+**Rollback.** Keep both timers stopped. Stop the server, restore the saved config
+through the same inode and restore the **pre-cutover** database dump. The
+restore drops database writes made since that dump. Restore the previous
+release pin and deploy state before recreating the server.
+
+```sh
+aqc stop server
+cat "$backup/config.toml" > "$config"
+aqc exec -T postgres sh -ec '
+  export PGPASSWORD="$(cat /run/secrets/postgres_password)"
+  exec psql -X -v ON_ERROR_STOP=1 -U agent_q -d postgres -c "DROP DATABASE agent_q WITH (FORCE)"
+'
+aqc exec -T postgres sh -ec '
+  export PGPASSWORD="$(cat /run/secrets/postgres_password)"
+  exec pg_restore --create --exit-on-error -U agent_q -d postgres
+' < "$backup/pre-cutover.dump"
+cp "$backup/release.env" "$backup/state.json" "$DEPLOY/"
+aqc up -d --no-deps --no-build --pull never --force-recreate server
+```
+
+For a managed fleet, restore the saved fleet image and adapter configuration
+with the existing host rollback. If reverting the worker rollout too, use the
+retained installers after the previous server is back.
+Check the previous image's readiness, then restore owner availability. Resume
+each timer once its tracked image is approved for the restored stack.
+
 ## Day to day
 
 - Status: `python3 -I ~/.local/share/aq/deploy/bin/deploy.py status`

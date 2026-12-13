@@ -7,6 +7,7 @@ pub(crate) mod availability_action;
 mod availability_settlement;
 mod feedback;
 mod observations;
+pub mod parser_authorization;
 use observations::observe;
 mod inventory;
 pub mod login_import;
@@ -62,15 +63,22 @@ fn now(state: &AppState) -> Result<u64> {
         .try_into()
         .map_err(|_| AppError::Internal)
 }
-fn loaded(state: &AppState) -> Result<&config::LoadedRegistry> {
+fn loaded(state: &AppState) -> Result<std::sync::Arc<config::LoadedRegistry>> {
     state
-        .config
-        .intelligence
-        .as_deref()
+        .intelligence()
         .ok_or_else(|| AppError::Conflict("intelligence registry not configured".into()))
+}
+/// Installs `registry` in the caller's transaction (provider records).
+#[cfg(feature = "provider_records")]
+pub(crate) async fn install_registry(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    registry: &config::LoadedRegistry,
+) -> Result<()> {
+    registry::install(tx, registry).await
 }
 pub fn admin_routes() -> Router<AppState> {
     Router::new()
+        .merge(parser_authorization::routes())
         .route("/api/intelligence/registry", get(inspect))
         .route("/api/intelligence/observations", post(observe))
         .route("/api/intelligence/register", post(install))
@@ -93,7 +101,9 @@ async fn inspect(
 ) -> Result<Json<Value>> {
     // The owner's observation catalog: which (provider, harness) launches carry
     // an observation source, the parser digests it authorizes, and warnings.
-    let observation_catalog = loaded(&state)?.config.observation_catalog();
+    let mut registry = (*loaded(&state)?).clone();
+    registry.config.accounting = parser_authorization::effective_catalog(&state).await?;
+    let observation_catalog = registry.config.observation_catalog();
     let row = sqlx::query(
         "SELECT revision,credentials FROM intelligence_registry WHERE singleton=TRUE",
     )

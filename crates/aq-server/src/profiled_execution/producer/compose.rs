@@ -233,6 +233,12 @@ pub async fn compile(
                     ) == environment)
         })
         .collect::<Vec<_>>();
+    // A task with workspace services runs only where the node lists the exact
+    // definition (digest included) that provides them.
+    #[cfg(feature = "project_environments")]
+    let services = workspace.service_needs();
+    #[cfg(feature = "project_environments")]
+    harnesses.retain(|h| services.is_empty() || catalog.serves(&h.environment, services));
     harnesses.sort_by(|a, b| {
         a.harness
             .cmp(&b.harness)
@@ -242,7 +248,8 @@ pub async fn compile(
     #[cfg(feature = "project_environments")]
     if harnesses.is_empty() {
         let (task, project) = (context.revision.task_id, binding.project_id);
-        return Err(unlisted(state, task, project, &environment).await);
+        let listed = (&catalog, environment.as_str(), services);
+        return Err(unlisted(state, task, project, listed).await);
     }
     if harnesses.is_empty() || harnesses.len() > 16 {
         return Err(refused("harness count outside 1..16"));
@@ -400,9 +407,19 @@ pub async fn compile(
 /// This node does not list `environment`: another node may take the task, or,
 /// when no node lists it, the task waits with that reason (spec 0017 §5.4).
 #[cfg(feature = "project_environments")]
-async fn unlisted(state: &AppState, task: Uuid, project: Uuid, environment: &str) -> AppError {
-    let now = (state.clock)().timestamp_millis();
-    if aq_role_settings::environments::listed(&state.store.pool, environment, now).await {
+async fn unlisted(
+    state: &AppState,
+    task: Uuid,
+    project: Uuid,
+    (catalog, environment, services): (&aq_environments::Catalog<'_>, &str, &[String]),
+) -> AppError {
+    let (pool, now) = (&state.store.pool, (state.clock)().timestamp_millis());
+    let listed = if services.is_empty() {
+        aq_role_settings::environments::listed(pool, environment, now).await
+    } else {
+        aq_environments::served(pool, catalog, environment, services, now).await
+    };
+    if listed {
         return AppError::Conflict(format!("{INELIGIBLE}environment_not_on_node"));
     }
     let refusal = refusals::OfferRefusal::NoNodeHasEnvironment {

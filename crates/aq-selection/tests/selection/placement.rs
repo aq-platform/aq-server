@@ -3,6 +3,7 @@ use super::*;
 pub(super) fn sandbox_placement(input: &SelectionInputs, harness_version: &str) -> Placement {
     let template = input.node.harnesses[0].environment.digest.clone();
     Placement {
+        node_harnesses: None,
         capabilities: vec!["vm-isolation".into()],
         required_capabilities: vec![],
         templates: vec![AdvertisedTemplate {
@@ -336,4 +337,59 @@ fn fence_recheck_refuses_frozen_choice_with_selection_reasons() {
                 .all(|t| t.reason_codes.contains(&reason.into()))
         );
     }
+}
+
+#[test]
+fn node_bundle_advertisement_overrides_template_pins_and_fences_changes() {
+    let (catalog, mut input) = fixture();
+    let mut placement = sandbox_placement(&input, "obsolete-image-version");
+    placement.templates[0].harnesses.clear();
+    for version in ["0.166.0", "0.177.3"] {
+        input.node.harnesses[0].cli_version = version.into();
+        placement.node_harnesses = Some(vec![AdvertisedHarness {
+            harness: "codex".into(),
+            version: version.into(),
+        }]);
+        input.placement = Some(placement.clone());
+        let choice = select(&catalog, &input).unwrap().resolved.unwrap().choice;
+        assert_eq!(choice.cli_version, version);
+        assert_eq!(recheck(&placement, &choice), Ok(()));
+    }
+    let choice = select(&catalog, &input).unwrap().resolved.unwrap().choice;
+    placement.node_harnesses = Some(vec![]);
+    input.placement = Some(placement.clone());
+    all_traces_refuse(
+        &select(&catalog, &input).unwrap(),
+        CandidateState::Unsupported,
+        "node_missing_selected_harness_version",
+    );
+    assert_eq!(
+        recheck(&placement, &choice),
+        Err("node_missing_selected_harness_version")
+    );
+    placement.node_harnesses = Some(vec![AdvertisedHarness {
+        harness: "codex".into(),
+        version: "0.177.4".into(),
+    }]);
+    input.placement = Some(placement.clone());
+    all_traces_refuse(
+        &select(&catalog, &input).unwrap(),
+        CandidateState::Unsupported,
+        "node_missing_selected_harness_version",
+    );
+    assert_eq!(
+        recheck(&placement, &choice),
+        Err("node_missing_selected_harness_version")
+    );
+    // A template image pin cannot substitute for a missing node bundle.
+    placement.templates[0].harnesses = vec![AdvertisedHarness {
+        harness: "codex".into(),
+        version: choice.cli_version.clone(),
+    }];
+    assert_eq!(
+        recheck(&placement, &choice),
+        Err("node_missing_selected_harness_version")
+    );
+    placement.node_harnesses = None;
+    assert_eq!(recheck(&placement, &choice), Ok(()));
 }

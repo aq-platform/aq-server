@@ -25,6 +25,7 @@ SHA = re.compile(r"[0-9a-f]{40}")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 SUPERVISOR = "/usr/local/bin/aq-supervisor-host"
+SERVER = "/usr/local/bin/aq-server"
 PLAYBOOKS = "/usr/local/libexec/aq-playbooks"
 MCP_INPUT = (b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}\n'
              b'{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n')
@@ -119,6 +120,8 @@ def load_receipt(commit, features):
                 "invalid release receipt archive contents")
         receipt = json.loads(archive.read(RECEIPT_FILE))
     expected = receipt_body(commit, features, run_id, attempt, receipt["server_digest"], receipt["supervisor_digest"])
+    require(receipt.get("features") == features,
+            f"release receipt feature set mismatch: expected {features!r}, got {receipt.get('features')!r}")
     require(receipt == expected, "release receipt identity or feature set does not match the requested release")
     return receipt
 
@@ -136,8 +139,9 @@ def pull_image(kind, digest, commit, features):
     image = inspect_image(ref)
     require(ref in image["RepoDigests"], f"{kind} image OCI digest mismatch")
     labels = image["Config"]["Labels"] or {}
-    require(labels.get(REVISION_LABEL) == commit and labels.get(FEATURES_LABEL) == features,
-            f"{kind} image revision or feature set mismatch")
+    require(labels.get(REVISION_LABEL) == commit, f"{kind} image revision mismatch")
+    require(labels.get(FEATURES_LABEL) == features,
+            f"{kind} image feature set mismatch: expected {features!r}, got {labels.get(FEATURES_LABEL)!r}")
     return image["Id"]
 
 
@@ -157,6 +161,13 @@ def pull_release(commit, features):
 def run_image(image, entrypoint, *args, data=b"", user="0:0"):
     return command("docker", "run", "--rm", "--pull=never", "--network=none", "--read-only", "-i",
                    "--user", user, "--entrypoint", entrypoint, image, *args, data=data)
+
+
+def server_behavior(image, features):
+    if "provider_records" in features.split(","):
+        help_text = run_image(image, SERVER, "import-provider-config", "--help")
+        require(b"Usage: aq-server import-provider-config" in help_text,
+                "server provider config importer help failed")
 
 
 def supervisor_behavior(image, features):
@@ -231,6 +242,8 @@ def main(argv=None):
             image = pull_image(args.kind, args.digest, args.commit, args.features)
             if args.kind == "supervisor":
                 supervisor_behavior(image, args.features)
+            else:
+                server_behavior(image, args.features)
             print(image)
         elif args.command == "pull":
             print(json.dumps(pull_release(args.commit, args.features)))

@@ -400,6 +400,22 @@ mod tests {
     }
 
     #[test]
+    fn parser_operations_refuse_project_supervisors() {
+        for suffix in [
+            "check",
+            "upload",
+            "release",
+            "authorize",
+            "rollback",
+            "verify-fresh",
+        ] {
+            let path = format!("/api/intelligence/parsers/{suffix}");
+            assert!(!names_only(P, &Method::POST, &path, None));
+            assert!(!reads_own_project(P, &Method::POST, &path));
+        }
+    }
+
+    #[test]
     fn names_only_refuses_another_or_no_project() {
         for path in [
             format!("/api/human/projects/{Q}/tasks"),

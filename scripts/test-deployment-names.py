@@ -3,6 +3,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 
@@ -95,6 +96,32 @@ def test_release_reader_keeps_configured_receipt_names(monkeypatch):
     assert any("name=ms1-release-" in endpoint for endpoint in world.gh_calls)
 
 
+def test_legacy_release_entry_point_pulls_with_legacy_names(monkeypatch, capsys):
+    # Keep the environment changes made by the wrapper inside this test.
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    monkeypatch.delenv("AQ_RELEASE_ARTIFACT_PREFIX", raising=False)
+    monkeypatch.delenv("AQ_RELEASE_RECEIPT_FILE", raising=False)
+    fixture = load("test-release-pair")
+    world = fixture.World(receipt_prefix="ms1-release", receipt_file="ms1-release.json")
+    script = SCRIPTS / "ms1-release.py"
+
+    def check_output(args, *, input):
+        return world.command(*args, data=input)
+
+    monkeypatch.setattr(sys, "argv", [str(script), "pull", fixture.COMMIT, fixture.FEATURES])
+    monkeypatch.setattr(subprocess, "check_output", check_output)
+    with pytest.raises(SystemExit) as result:
+        runpy.run_path(str(script), run_name="__main__")
+
+    assert result.value.code == 0
+    output = capsys.readouterr()
+    assert output.err == ""
+    pair = json.loads(output.out)
+    assert pair["server_ref"] == world.refs["server"]
+    assert pair["supervisor_base_ref"] == world.refs["supervisor"]
+    assert f"runs/15/artifacts?name={world.artifact['name']}" in world.gh_calls
+
+
 def test_profile_binding_keeps_existing_environment(monkeypatch, tmp_path):
     monkeypatch.setenv("AQ_STACK_HOME", str(tmp_path))
     monkeypatch.setenv("AQ_STACK_ENVIRONMENT", "aq-ms1-docker-local-claude")
@@ -104,3 +131,22 @@ def test_profile_binding_keeps_existing_environment(monkeypatch, tmp_path):
         "policy": {"id": "policy", "digest": "digest"}, "permissions": [],
     }, {})
     assert binding["allowed_environments"] == ["aq-ms1-docker-local-claude"]
+
+
+def test_inventory_check_rejects_drift_in_checked_out_tree(tmp_path):
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    checker = scripts / "check-deployment-names.py"
+    checker.write_bytes((SCRIPTS / checker.name).read_bytes())
+    inventory = tmp_path / "docs/operations/deployment-name-inventory.json"
+    inventory.parent.mkdir(parents=True)
+    inventory.write_text("[]")
+
+    clean = subprocess.run([sys.executable, str(checker)], capture_output=True, text=True)
+    assert clean.returncode == 0, clean.stderr
+
+    (tmp_path / "combined-change.txt").write_text("ms" + "1\n")
+    drift = subprocess.run([sys.executable, str(checker)], capture_output=True, text=True)
+    assert drift.returncode != 0
+    assert "Deployment-name inventory differs: combined-change.txt" in drift.stderr
+

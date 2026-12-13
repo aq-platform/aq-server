@@ -154,3 +154,112 @@ pub fn validate_antigravity_model(model: &str) -> Result<(), AntigravityError> {
         Err(AntigravityError::Model)
     }
 }
+/// Public route qualification bytes. This qualifies transport only; the
+/// owner's harness entry still pins the unchanged adapter and environment.
+pub const OPENCODE_OLLAMA: &str = "opencode-ollama";
+pub const OPENCODE_OLLAMA_BODY: &str =
+    r#"{"harness":"opencode","provider":"ollama","cli_version":"1.18.35","credentials":[]}"#;
+pub fn opencode_ollama_qualification() -> crate::ArtifactRef {
+    crate::ArtifactRef {
+        id: crate::Text::new(OPENCODE_OLLAMA).expect("static id"),
+        version: crate::Text::new("1").expect("static version"),
+        digest: crate::Digest::of(OPENCODE_OLLAMA_BODY.as_bytes()),
+    }
+}
+
+/// Unknown keys and non-exact references fail closed, including digest drift.
+pub fn resolve_template_qualifications(
+    entries: &std::collections::BTreeMap<String, crate::ArtifactRef>,
+) -> Result<(), HarnessCatalogError> {
+    if entries.iter().all(|(key, reference)| {
+        key == OPENCODE_OLLAMA && *reference == opencode_ollama_qualification()
+    }) {
+        Ok(())
+    } else {
+        Err(HarnessCatalogError::RouteUnqualified)
+    }
+}
+
+pub fn check_opencode_provider(
+    harness: &InstalledHarness,
+    provider: &str,
+    model: &str,
+) -> Result<(), &'static str> {
+    let ollama = harness.template_harness_qualifications.get(OPENCODE_OLLAMA)
+        == Some(&opencode_ollama_qualification());
+    match provider {
+        "ollama" if !ollama => Err("node_does_not_advertise_opencode_on_ollama"),
+        "ollama" if !harness.ollama_models.iter().any(|m| m == model) => {
+            Err("node_does_not_advertise_ollama_model")
+        }
+        "ollama" => Ok(()),
+        "openai" if ollama => Err("node_does_not_advertise_opencode_on_openai"),
+        "openai" => Ok(()),
+        _ => Err("opencode_route_unqualified"),
+    }
+}
+
+/// Facts copied from a fresh authenticated report of this runtime’s machine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BundleInventory {
+    pub installed: bool,
+    pub version: String,
+    pub bundle_digest: Option<String>,
+    pub runnable_models: Option<Vec<String>>,
+    pub unsupported_models: Option<Vec<String>>,
+}
+
+/// Catalog sandbox adapters need a verified installed bundle. Old inventory can
+/// run models without a known floor, but never establishes support for a floor.
+pub fn check_model(harness: &InstalledHarness, model: &str) -> Result<(), &'static str> {
+    let Some(catalog) = aq_harness_catalog::catalog().harness(&harness.harness) else {
+        return Ok(());
+    };
+    if !catalog.supports_model(&harness.cli_version, model) {
+        return Err("harness_model_unsupported");
+    }
+    if catalog.adapter_id != harness.adapter.id.as_str() && harness.bundle.is_none() {
+        return if catalog
+            .model_constraints
+            .minimum_cli_versions
+            .contains_key(model)
+        {
+            Err("harness_model_capability_unknown")
+        } else {
+            Ok(())
+        };
+    }
+    let bundle = harness
+        .bundle
+        .as_ref()
+        .ok_or("harness_bundle_unavailable")?;
+    if !bundle.installed
+        || bundle.version != harness.cli_version
+        || bundle.version != catalog.cli_version
+        || bundle.bundle_digest.as_deref() != Some(catalog.bundle.archive_sha256.as_str())
+    {
+        return Err("harness_bundle_unavailable");
+    }
+    if bundle
+        .unsupported_models
+        .as_ref()
+        .is_some_and(|v| v.iter().any(|m| m == model))
+        || bundle
+            .runnable_models
+            .as_ref()
+            .is_some_and(|v| !v.iter().any(|m| m == model))
+    {
+        return Err("harness_model_unsupported");
+    }
+    if catalog
+        .model_constraints
+        .minimum_cli_versions
+        .contains_key(model)
+        && bundle.runnable_models.is_none()
+        && bundle.unsupported_models.is_none()
+    {
+        return Err("harness_model_capability_unknown");
+    }
+    Ok(())
+}
