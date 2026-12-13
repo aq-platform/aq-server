@@ -207,6 +207,7 @@ async fn reservation(
     operation: Uuid,
     task: Uuid,
     observed: source::Observation,
+    slot: &tokio::sync::SemaphorePermit<'_>,
 ) -> Result<source_exports::Reservation, AppError> {
     let project = compiled.frozen.project.binding.project_id;
     if let Some(old) = source_exports::recover_existing(state, operation, project)
@@ -220,6 +221,20 @@ async fn reservation(
             } => token,
         };
         source::require_base(state, task, &observed, token.request()).await?;
+        // Named-ref refresh can replace the checkpoint for an unchanged head.
+        // Replaying a fixed source still requires its original pin.
+        if matches!(
+            observed.admission.selection,
+            SourceSelection::Immutable { .. }
+        ) && observed.retention_handle != token.request().source_retention_handle
+        {
+            return Err(AppError::SourceObservation(
+                SourceFailure::RetainedObjectMismatch,
+            ));
+        }
+        if matches!(&old, source_exports::Reservation::Pending(_)) {
+            source_exports::check_replay_flight(state, token).await?;
+        }
         return Ok(old);
     }
     // Original proposal remains Context. Final Source owner publication is a
@@ -257,7 +272,8 @@ async fn reservation(
             source_retention_handle: observed.retention_handle,
             source_observation: observed.artifact,
         },
-        Some(proposal),
+        proposal,
+        slot,
     )
     .await
     .map_err(export_error)
@@ -1536,6 +1552,7 @@ async fn offers(
         let repin = (retained.as_ref().map(|r| r.token().request().clone()))
             .filter(|r| r.project_revision != compiled.frozen.project.revision);
         let mut export_owner = None;
+        let mut keep_export = false;
         let stop_poll: Result<bool, AppError> = async {
             let mut recovered_main = None;
             let (token, fact) = if let Some(retained) = retained.filter(|_| repin.is_none()) {
@@ -1584,6 +1601,18 @@ async fn offers(
                         frozen,
                     )
                     .map_err(|_| AppError::Internal)?;
+                    // Hold actual capacity through verification. Another operation
+                    // cannot take the slot between the reservation and Git I/O.
+                    let runtime =
+                        state
+                            .source_retention
+                            .as_ref()
+                            .ok_or(AppError::SourceObservation(
+                                SourceFailure::GitServiceUnavailable,
+                            ))?;
+                    let bulk = runtime.bulk().try_acquire().map_err(|_| {
+                        AppError::SourceObservation(SourceFailure::ExportCapacityBusy)
+                    })?;
                     // Keep this owner through the launch link or fallback release.
                     claim.stage("source export ownership");
                     let permit = state
@@ -1594,19 +1623,29 @@ async fn offers(
                     let (owner, operation) =
                         source_exports::orphans::own_offer(state, operation).await?;
                     export_owner = Some((owner, operation, permit));
+                    keep_export = true;
                     claim.stage("source export reservation");
                     let reserved = on_heap(|| {
-                        reservation(state, &compiled, operation, task.task_id, observed)
+                        reservation(state, &compiled, operation, task.task_id, observed, &bulk)
                     });
                     Ok(match reserved.await? {
                         source_exports::Reservation::Pending(token) => {
                             claim.stage("source export verification");
-                            let fact = on_heap(|| profiled_base::verify_export(state, &token))
-                                .await
-                                .map_err(export_error)?;
+                            claim.waiting_for_git("artifact.export verification", operation);
+                            let fact = on_heap(|| {
+                                profiled_base::verify_export_with_slot(state, &token, &bulk)
+                            })
+                            .await
+                            .map_err(|error| {
+                                keep_export = !matches!(error, AppError::Conflict(_));
+                                export_error(error)
+                            })?;
+                            // A failed commit can leave either a pending row
+                            // or the verified fact. Both recover by operation ID.
                             on_heap(|| source_exports::finalize(state, &token, &fact))
                                 .await
                                 .map_err(export_error)?;
+                            keep_export = false;
                             (token, fact)
                         }
                         source_exports::Reservation::Verified {
@@ -1618,6 +1657,7 @@ async fn offers(
                                 &canonical_verified,
                             )
                             .map_err(export_error)?;
+                            keep_export = false;
                             (reservation, fact)
                         }
                     })
@@ -1884,9 +1924,13 @@ async fn offers(
                     return Err(refused("slot resources insufficient"));
                 }
                 claim.stage("retained source inspection");
+                claim.waiting_for_git("retention.inspect", source_operation);
                 let inspection = on_heap(|| profiled_base::inspect_retained(state, &token, &fact))
                     .await
-                    .map_err(export_error)?;
+                    .map_err(|error| {
+                        keep_export = matches!(error, AppError::UpdatesUnavailable(_));
+                        export_error(error)
+                    })?;
                 // Publish only while the owner lock still fences orphan cleanup:
                 // PostgreSQL ends an owner idle past `OWNER_IDLE`.
                 if let Some((owner, ..)) = export_owner.as_mut() {
@@ -1983,11 +2027,22 @@ async fn offers(
         }
         .await;
         if let Some((owner, operation, _permit)) = export_owner {
-            claim.stage("source export release");
-            on_heap(|| {
-                source_exports::orphans::release_offer(state, owner, operation, policy.project_id)
-            })
-            .await?;
+            if keep_export {
+                // Keep the immutable intent charged until a later owning poll
+                // can replay it, or the existing orphan policy settles it.
+                owner.rollback().await.map_err(db)?;
+            } else {
+                claim.stage("source export release");
+                on_heap(|| {
+                    source_exports::orphans::release_offer(
+                        state,
+                        owner,
+                        operation,
+                        policy.project_id,
+                    )
+                })
+                .await?;
+            }
         }
         if stop_poll? {
             return Ok(page);
