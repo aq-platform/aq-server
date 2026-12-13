@@ -7,7 +7,7 @@ async fn library_migration_copies_builtin_documents_and_preserves_legacy_records
     use aq_server::test_support::migrate_profile;
 
     // The migration renumbering script rewrites this constant on integration.
-    const FORMAT: u32 = 280;
+    const FORMAT: u32 = 284;
     let db = TestDb::create().await;
     let pool = db.pool().await;
     migrate_profile(&pool, FORMAT - 1).await.unwrap();
