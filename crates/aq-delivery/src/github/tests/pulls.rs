@@ -603,3 +603,62 @@ async fn dequeue_removes_only_a_queued_pull_request() {
         GitHubApiError::NotFound
     );
 }
+
+#[tokio::test]
+async fn enqueue_pins_the_head_in_the_github_mutation() {
+    let head = "a".repeat(40);
+    let entry = json!({"headCommit": {"oid": head}});
+    let look = |queue_enabled, queued| {
+        json!({"data": {"repository": {"pullRequest": {"id": "PR_615", "state": "OPEN",
+            "isMergeQueueEnabled": queue_enabled, "headRefOid": head,
+            "mergeQueueEntry": queued, "timelineItems": {"nodes": []}}}}})
+    };
+    let (app, mock) = ready().await;
+    mock.reply(200, vec![], look(true, Value::Null));
+    mock.reply(
+        200,
+        vec![],
+        json!({"data": {"enqueuePullRequest": {"mergeQueueEntry": entry}}}),
+    );
+    assert!(app.enqueue(&repo(), 615, &head).await.unwrap());
+    assert_eq!(requests(&mock), [graphql(), graphql()]);
+    let mutation = mock.seen()[2].body.clone();
+    assert!(
+        mutation["query"]
+            .as_str()
+            .unwrap()
+            .contains("expectedHeadOid:$head")
+    );
+    assert_eq!(mutation["variables"], json!({"id": "PR_615", "head": head}));
+
+    let (app, mock) = ready().await;
+    mock.reply(200, vec![], look(true, entry));
+    assert!(!app.enqueue(&repo(), 615, &head).await.unwrap());
+    assert_eq!(requests(&mock), [graphql()]);
+
+    let (app, mock) = ready().await;
+    mock.reply(200, vec![], look(true, Value::Null));
+    let error = app
+        .enqueue(&repo(), 615, &"b".repeat(40))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, GitHubApiError::Invalid { message } if message.contains("head changed"))
+    );
+    assert_eq!(requests(&mock), [graphql()]);
+
+    let (app, mock) = ready().await;
+    mock.reply(200, vec![], look(true, Value::Null));
+    mock.reply(
+        200,
+        vec![],
+        json!({"data": null, "errors": [{"message": "Head commit changed"}]}),
+    );
+    assert!(app.enqueue(&repo(), 615, &head).await.is_err());
+    assert_eq!(requests(&mock), [graphql(), graphql()]);
+
+    let (app, mock) = ready().await;
+    mock.reply(200, vec![], look(false, Value::Null));
+    assert!(app.enqueue(&repo(), 615, &head).await.is_err());
+    assert_eq!(requests(&mock), [graphql()]);
+}

@@ -8227,6 +8227,118 @@
     },
     {
       "cli": [
+        "pull-request",
+        "enqueue"
+      ],
+      "grant": "pull_request.admin",
+      "kind": "mutation",
+      "name": "pull_request.enqueue",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:6d54c93f45856cb097e78db83fb4fcc4a753d8b289eef54a6387ed3a9f20ce9f",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "expected_head_sha": {
+                "description": "The full head commit to enqueue",
+                "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$",
+                "type": "string"
+              },
+              "number": {
+                "description": "The pull request number",
+                "maximum": 1000000000,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "operation_id": {
+                "description": "Your ID for this intervention; repeat it to retry safely",
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "description": "The project whose onboarded repository holds the pull request",
+                "format": "uuid",
+                "type": "string"
+              },
+              "reason": {
+                "description": "Why; recorded in the audit log",
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation_id",
+              "project_id",
+              "number",
+              "reason",
+              "expected_head_sha"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/pull-requests/enqueue"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:6d54c93f45856cb097e78db83fb4fcc4a753d8b289eef54a6387ed3a9f20ce9f",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "expected_head_sha": {
+                "description": "The full head commit to enqueue",
+                "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$",
+                "type": "string"
+              },
+              "number": {
+                "description": "The pull request number",
+                "maximum": 1000000000,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "operation_id": {
+                "description": "Your ID for this intervention; repeat it to retry safely",
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "description": "The project whose onboarded repository holds the pull request",
+                "format": "uuid",
+                "type": "string"
+              },
+              "reason": {
+                "description": "Why; recorded in the audit log",
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation_id",
+              "project_id",
+              "number",
+              "reason",
+              "expected_head_sha"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/pull-requests/enqueue"
+          }
+        }
+      },
+      "summary": "Put an open pull request of the project's onboarded GitHub repository into the merge queue with AQ's GitHub App. Give the full expected head SHA and a reason for the audit log. Refuses a changed head. Retry with the same operation_id (owner or global supervisor)",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
         "question",
         "answer"
       ],

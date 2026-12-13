@@ -6,8 +6,11 @@
 //! token private.
 use crate::common::supervisor::supervisor_token;
 use aq_playbook_domain::{
-    Namespace, delivery_runs::DeliveryRuns, delivery_store::PgDelivery,
-    host_operations::Operations, host_values::HostResult,
+    Namespace,
+    delivery_runs::DeliveryRuns,
+    delivery_store::{DeliveryPort, PgDelivery},
+    host_operations::Operations,
+    host_values::HostResult,
 };
 use aq_server::{
     AppState, config::Config, identity::verifier_from_config, project_bindings::domain,
@@ -39,6 +42,7 @@ struct Forge {
     /// `METHOD path` of each call other than the token mint.
     calls: Vec<String>,
     graphql: Vec<Value>,
+    queue_head: Option<String>,
 }
 type Shared = Arc<Mutex<Forge>>;
 
@@ -52,6 +56,7 @@ fn pull(number: u64, state: &str) -> Value {
 async fn forge() -> (Shared, String) {
     let shared: Shared = Arc::new(Mutex::new(Forge {
         token: format!("{}{}0000", ["gh", "s_"].concat(), Uuid::new_v4().simple()),
+        queue_head: Some("a".repeat(40)),
         ..Default::default()
     }));
     let mint = |State(f): State<Shared>| async move {
@@ -81,10 +86,22 @@ async fn forge() -> (Shared, String) {
         f.graphql.push(body.clone());
         let query = body["query"].as_str().unwrap_or_default();
         Json(if query.contains("dequeuePullRequest") {
+            assert!(f.queue_head.take().is_some());
             json!({"data": {"dequeuePullRequest": {"mergeQueueEntry": {"state": "QUEUED"}}}})
+        } else if query.contains("enqueuePullRequest") {
+            assert!(query.contains("expectedHeadOid:$head"));
+            assert_eq!(
+                body["variables"],
+                json!({"id": "PR_615", "head": "a".repeat(40)})
+            );
+            assert!(f.queue_head.replace("a".repeat(40)).is_none());
+            json!({"data": {"enqueuePullRequest": {"mergeQueueEntry": {"headCommit": {"oid": f.queue_head}}}}})
         } else {
             json!({"data": {"repository": {"pullRequest": {"id": "PR_615", "merged": false,
-                "mergeQueueEntry": {"state": "AWAITING_CHECKS"}}}}})
+                "state": "OPEN", "headRefOid": "a".repeat(40), "isMergeQueueEnabled": true,
+                "timelineItems": {"nodes": []},
+                "mergeQueueEntry": f.queue_head.as_ref().map(|head| json!({"headCommit": {"oid": head}}))
+            }}}})
         })
     };
     let app = Router::new()
@@ -107,6 +124,7 @@ struct Fixture {
     machine: Router,
     forge: Shared,
     project: Uuid,
+    repository: Uuid,
     task: Uuid,
     report: Uuid,
     namespace: Namespace,
@@ -290,6 +308,7 @@ enabled=true
             machine,
             forge,
             project,
+            repository,
             task,
             report,
             namespace,
@@ -405,6 +424,215 @@ enabled=true
 fn intervention(project: Uuid, number: u64, operation: Uuid, reason: &str) -> Value {
     json!({"operation_id": operation, "reason": reason,
         "params": {"project_id": project, "number": number}})
+}
+
+/// Seed the attempt/report facts the worker and receipt writer would retain.
+/// Only the original report names a pushed head.
+async fn retained_report(
+    f: &Fixture,
+    report: Uuid,
+    changed: bool,
+    recorded_at_ms: i64,
+) -> (Uuid, String) {
+    let (attempt, node) = (Uuid::new_v4(), Uuid::new_v4());
+    let mut tx = f.pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role=replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO execution_attempts(attempt_id,task_id,node_id,offer_id,session_id,state)
+                 VALUES($1,$2,$3,$4,$5,'{}')",
+    )
+    .bind(attempt)
+    .bind(f.task)
+    .bind(node)
+    .bind(Uuid::new_v4())
+    .bind(Uuid::new_v4())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let spec = json!({"lifecycle":{"project_id":f.project},
+        "task":{"workspace_id":f.namespace.workspace_id},
+        "source":{"repository_id":f.repository,"repository_binding_generation":1,
+            "resolved_object":{"hex": if changed { "b".repeat(40) } else { "a".repeat(40) }}}});
+    sqlx::query("INSERT INTO profiled_launches(attempt_id,decision_id,source_observation_id,launch_binding,launch_manifest,manifest_digest,execution_spec,execution_spec_digest,graph_task_observation,source_binding,offer_expires_at_ms)
+                 VALUES($1,$2,$2,'{}','{}',repeat('b',64),$3,repeat('b',64),'{}','{}',$4)")
+        .bind(attempt).bind(Uuid::new_v4()).bind(spec).bind(recorded_at_ms)
+        .execute(&mut *tx).await.unwrap();
+    let revision: String = sqlx::query_scalar(
+        "INSERT INTO profiled_result_reports(report_id,attempt_id,node_id,operation_id,report_bytes,report_digest,receipt_bytes,outcome_artifact_id)
+         VALUES($1,$2,$3,$4,$5,encode(sha256($5),'hex'),$6,$7) RETURNING report_digest",
+    )
+    .bind(report).bind(attempt).bind(node).bind(Uuid::new_v4())
+    .bind(json!({"outcome":"success","conclusion": if changed { "Changes made" } else { "Changes: none" }}).to_string().into_bytes())
+    .bind(json!({"recorded_at_ms":recorded_at_ms}).to_string().into_bytes()).bind(Uuid::new_v4())
+    .fetch_one(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO profiled_result_heads(attempt_id,report_id) VALUES($1,$2)")
+        .bind(attempt)
+        .bind(report)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let task_ref = format!("refs/heads/aq/{}", f.task);
+    sqlx::query(
+        "INSERT INTO delivery_git_grants(attempt_id,repository_id,base,task_ref)
+                 VALUES($1,$2,repeat('b',40),$3)",
+    )
+    .bind(attempt)
+    .bind(f.repository)
+    .bind(&task_ref)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    if changed {
+        sqlx::query(
+            "INSERT INTO delivery_pushed_results(report_id,attempt_id,task_ref,head)
+                     VALUES($1,$2,$3,repeat('a',40))",
+        )
+        .bind(report)
+        .bind(attempt)
+        .bind(&task_ref)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        let request = json!({"task": f.task, "project": f.project, "result_head": "a".repeat(40),
+            "result_ready":{"result_id":report,"attempt_id":attempt,"task_id":f.task,"project_id":f.project}});
+        sqlx::query("INSERT INTO playbook_host_operations(operation_id,namespace_id,generation,intent_id,command_name,subject_id,subject_revision,request,status,output,created_at_ms,completed_at_ms)
+                     VALUES($1,$2,1,'publish','branch.publish',$3,1,$4,'published',$5,1,$6)")
+            .bind(Uuid::new_v4()).bind(f.namespace.namespace_id).bind(f.task.to_string())
+            .bind(request).bind(json!({"head":"a".repeat(40)})).bind(recorded_at_ms)
+            .execute(&mut *tx).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    (attempt, revision)
+}
+
+async fn confirmed_enqueue_retry(f: &Fixture, predecessor: Uuid) {
+    let mut tx = f.pool.begin().await.unwrap();
+    let operation = Uuid::new_v4();
+    let owner = f.namespace.owner_user_id;
+    let digest = format!("sha256:{}", "a".repeat(64));
+    sqlx::query("INSERT INTO dashboard_operations(operation_id,principal_id,owner_id,kind,scope,request_digest,disposition,response,created_at,updated_at)
+        VALUES($1,$2,$2,'task.retry','{}',$3,'confirmed',
+          jsonb_build_object('operation_id',$1::text,'request_digest',$3::text,'disposition','confirmed','scope','{}'::jsonb),
+          to_timestamp($4::double precision/1000),to_timestamp($4::double precision/1000))")
+        .bind(operation).bind(owner).bind(digest).bind(NOW+1)
+        .execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO owner_task_retry_intents(operation_id,project_id,project_revision,task_id,predecessor,request,next_check_at,released_at)
+                 VALUES($1,$2,1,$3,$4,$5,to_timestamp($6::double precision/1000),to_timestamp($6::double precision/1000))")
+        .bind(operation).bind(f.project).bind(f.task).bind(predecessor)
+        .bind(json!({"payload":{"enqueue":true}})).bind(NOW+1)
+        .execute(&mut *tx).await.unwrap();
+    sqlx::query("UPDATE execution_attempts SET holds_task=false WHERE attempt_id=$1")
+        .bind(predecessor)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn enqueue_restores_the_original_head_after_a_no_change_retry() {
+    use aq_delivery::retained_publication as publication;
+
+    let f = Fixture::new().await;
+    let (original, revision) = retained_report(&f, f.report, true, NOW - 1).await;
+    let dequeue = intervention(f.project, BACKING, Uuid::new_v4(), "main is red");
+    #[cfg(feature = "supervisor_full_access")]
+    let global = Some(supervisor_token(&f.state, &f.pool, None).await);
+    #[cfg(not(feature = "supervisor_full_access"))]
+    let global: Option<String> = None;
+    let (status, body) = f
+        .command(global.as_deref(), "pull_request.dequeue", dequeue)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(f.forge.lock().unwrap().queue_head.is_none());
+    f.complete_waits("not_mergeable", Some("merge_queue_manual_removal"))
+        .await;
+
+    confirmed_enqueue_retry(&f, original).await;
+    let replacement = Uuid::new_v4();
+    retained_report(&f, replacement, false, NOW + 2).await;
+    let latest = PgDelivery(f.pool.clone())
+        .latest(f.task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(latest.result_id, replacement);
+    assert!(!latest.changed && latest.head.is_empty());
+
+    let head = "a".repeat(40);
+    let operation = Uuid::new_v4();
+    let mut request = intervention(f.project, BACKING, operation, "main is green");
+    request["params"]["expected_head_sha"] = json!(head);
+    let (status, body) = f
+        .command(global.as_deref(), "pull_request.enqueue", request.clone())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let receipt: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(receipt["forge"], json!({"state":"enqueued","head":head}));
+    assert_eq!(receipt["settlement"]["tasks"], json!([f.task]));
+    assert_eq!(
+        f.forge.lock().unwrap().queue_head.as_deref(),
+        Some(head.as_str())
+    );
+    assert_eq!(f.calls(), ["POST graphql"; 4]);
+
+    let (status, body) = f
+        .command(global.as_deref(), "pull_request.enqueue", request.clone())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), receipt);
+    request["params"]["expected_head_sha"] = json!("d".repeat(40));
+    let (status, body) = f.command(None, "pull_request.enqueue", request).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(f.calls(), ["POST graphql"; 4]);
+
+    let id = publication::identity(&f.pool, f.project, f.report, &revision, f.repository)
+        .await
+        .unwrap();
+    let retained = publication::inspect(&f.pool, &id, None).await.unwrap();
+    assert_eq!(retained["identity"]["head"], head);
+    assert_eq!(retained["operations"].as_array().unwrap().len(), 1);
+    assert_eq!(retained["operations"][0]["status"], "published");
+    let audits = f.audits("pull_request.enqueue").await;
+    assert_eq!(audits.len(), 1, "{audits:?}");
+    assert_eq!(audits[0]["decision"], "allow");
+    assert_eq!(audits[0]["target"]["reason"], "main is green");
+    assert_eq!(audits[0]["target"]["expected_head_sha"], head);
+    assert_eq!(audits[0]["operation_id"], json!(operation));
+}
+
+#[tokio::test]
+async fn enqueue_requires_the_current_full_head_and_is_audited_on_refusal() {
+    let f = Fixture::new().await;
+    let mut request = intervention(f.project, BACKING, Uuid::new_v4(), "requeue after CI");
+    let (status, body) = f
+        .command(None, "pull_request.enqueue", request.clone())
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    request["params"]["expected_head_sha"] = json!("a".repeat(40));
+    let project = supervisor_token(&f.state, &f.pool, Some(f.project)).await;
+    let (status, body) = f
+        .command(Some(&project), "pull_request.enqueue", request.clone())
+        .await;
+    assert!(
+        matches!(status, StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED),
+        "{status} {body}"
+    );
+    assert!(f.calls().is_empty());
+
+    request["params"]["expected_head_sha"] = json!("d".repeat(40));
+    let (status, body) = f.command(None, "pull_request.enqueue", request).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body.contains("the pull request head changed"), "{body}");
+    assert_eq!(f.calls(), ["POST graphql"]);
+    let audits = f.audits("pull_request.enqueue").await;
+    assert_eq!(audits.len(), 1, "{audits:?}");
+    assert_eq!(audits[0]["decision"], "deny");
+    assert_eq!(audits[0]["reason_code"], "forge_refused");
+    assert_eq!(audits[0]["target"]["expected_head_sha"], "d".repeat(40));
 }
 
 #[tokio::test]

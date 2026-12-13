@@ -238,6 +238,50 @@ fn manual_removal(queue: &QueueWait, actor: Option<&Actor>, at_ms: i64) -> Queue
 }
 
 impl Session<'_> {
+    pub(super) async fn enqueue(
+        &self,
+        repo: &GitHubRepository,
+        pr: u64,
+        head: &str,
+    ) -> GitHubResult<bool> {
+        let pull = self.queue_look(repo, pr).await?;
+        if pull.head_ref_oid.as_deref() != Some(head) {
+            return Err(GitHubApiError::Invalid {
+                message: "the pull request head changed".into(),
+            });
+        }
+        if pull.state.as_deref() != Some("OPEN") || !pull.is_merge_queue_enabled {
+            return Err(GitHubApiError::Invalid {
+                message: "the pull request must be open and target a branch with a merge queue"
+                    .into(),
+            });
+        }
+        if pull
+            .merge_queue_entry
+            .as_ref()
+            .and_then(|entry| entry.at_head(head))
+            .is_some()
+        {
+            return Ok(false);
+        }
+        let answer = self.enqueue_at_head(&pull.id, head).await?;
+        if answer
+            .enqueue_pull_request
+            .and_then(|entry| entry.merge_queue_entry)
+            .and_then(|entry| entry.at_head(head))
+            .is_none()
+        {
+            return Err(GitHubApiError::Protocol(
+                "GitHub did not confirm a merge queue entry at the expected head".into(),
+            ));
+        }
+        Ok(true)
+    }
+
+    async fn enqueue_at_head(&self, id: &str, head: &str) -> GitHubResult<Enqueued> {
+        self.graphql(ENQUEUE, json!({"id": id, "head": head})).await
+    }
+
     pub(super) async fn queue_look(
         &self,
         repo: &GitHubRepository,
@@ -370,8 +414,7 @@ impl MergeTarget<'_> {
         id: &str,
         observation: &mut MergeObservation,
     ) -> GitHubResult<MergeOutcome> {
-        let enqueue = json!({"id": id, "head": self.head});
-        match s.graphql::<Enqueued>(ENQUEUE, enqueue).await {
+        match s.enqueue_at_head(id, self.head).await {
             Ok(answer) => Ok(self.enqueued(answer, observation)),
             Err(GitHubApiError::Invalid { message }) => {
                 Ok(self.refused(s, message, observation).await)
