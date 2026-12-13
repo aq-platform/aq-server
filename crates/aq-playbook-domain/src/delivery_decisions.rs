@@ -5,7 +5,7 @@
 //! `delivery_notifications`). The server's intent rows, settlement and
 //! supervisor message are in aq-server.
 //!
-//! Decisions are per result. `completed` and `returned` are final. A `held`
+//! Decisions are per result. `completed`, `returned` and `evidence_only` are final. A `held`
 //! result can rejoin delivery when the host verifies its publication lease.
 //! `returns` counts each charged result sent back once.
 use crate::{
@@ -37,6 +37,8 @@ pub use stopped_hold::stopped_hold_expires;
 pub enum Settled {
     /// A validated Graph receipt completed the task and released the claim.
     Completed,
+    /// Publication is settled; retained evidence does not complete the task.
+    EvidenceOnly,
     /// The result is refused for rework: the task goes to a new attempt.
     Returned,
     /// Nothing changed: the attempt moved past the result (it is not the
@@ -449,7 +451,7 @@ pub fn already(command: &str, decision: Option<&str>) -> Option<HostResult> {
     let own = outcome_of(command);
     match decision {
         Some(d @ ("completed" | "returned")) if d == own => Some(answer(own)),
-        Some("completed" | "returned") => Some(refused("stale_result")),
+        Some("completed" | "returned" | "evidence_only") => Some(refused("stale_result")),
         _ => None,
     }
 }
@@ -462,7 +464,9 @@ pub fn settled(command: &str, settled: Settled) -> Option<(HostResult, Option<&'
         Settled::Completed | Settled::Returned if decision_of(settled) == own => {
             Some((answer(own), Some(own)))
         }
-        Settled::Stale => Some((refused("stale_result"), None)),
+        Settled::Stale | Settled::EvidenceOnly => Some((refused("stale_result"), None)),
+        // Catalog 2.3.0 has no evidence-only success outcome. Publication is
+        // durably settled already; refuse completion using its existing reason.
         // The catalog's refusal reasons are fixed; the hold the settlement
         // recorded names the cause (`delivery_decisions.reason`).
         Settled::NotDeliverable => Some((refused("stale_result"), None)),
@@ -589,7 +593,7 @@ pub async fn hold(
 ) -> Result<()> {
     if matches!(
         decision(db, result).await?.as_deref(),
-        Some("completed" | "returned")
+        Some("completed" | "returned" | "evidence_only")
     ) {
         return Err(Error::Conflict);
     }
@@ -902,6 +906,14 @@ mod tests {
 
     #[test]
     fn a_settlement_answers_once_it_is_known_and_stays_pending_otherwise() {
+        assert_eq!(
+            already("work.complete", Some("evidence_only")),
+            Some(refused("stale_result"))
+        );
+        assert_eq!(
+            settled("work.complete", Settled::EvidenceOnly),
+            Some((refused("stale_result"), None))
+        );
         let completed = settled("work.complete", Settled::Completed);
         assert_eq!(completed, Some((answer("completed"), Some("completed"))));
         let returned = settled("work.return", Settled::Returned);

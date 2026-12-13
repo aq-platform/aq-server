@@ -127,7 +127,7 @@ dependencies = [
 name = "aq-admission"
 version = "0.1.13"
 dependencies = [
- "aq-admission 0.3.5",
+ "aq-admission 0.3.6",
  "aq-harness-catalog",
  "aq-lifecycle-protocol",
  "aq-session-protocol",
@@ -140,7 +140,7 @@ dependencies = [
 
 [[package]]
 name = "aq-admission"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "aq-harness-catalog",
  "aq-lifecycle-protocol",
@@ -245,7 +245,7 @@ dependencies = [
 name = "aq-delegated-permits"
 version = "0.1.0"
 dependencies = [
- "aq-admission 0.3.5",
+ "aq-admission 0.3.6",
  "base64 0.22.1",
  "hmac 0.12.1",
  "serde",
@@ -291,6 +291,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "unicode-normalization",
  "uuid",
 ]
@@ -343,7 +344,7 @@ dependencies = [
 
 [[package]]
 name = "aq-harness-catalog"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -711,6 +712,7 @@ dependencies = [
  "aq-project-policy",
  "aq-role-settings",
  "aq-routing",
+ "aq-row-retention",
  "aq-session-protocol",
  "aq-stall-ladder",
  "async-trait",
@@ -1010,6 +1012,7 @@ name = "aq-row-retention"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aq-role-settings",
  "aq-stall-ladder",
  "async-trait",
  "serde",
@@ -1042,7 +1045,7 @@ dependencies = [
  "anyhow",
  "aq-accounting",
  "aq-admission 0.1.13",
- "aq-admission 0.3.5",
+ "aq-admission 0.3.6",
  "aq-agent-api",
  "aq-agent-grants",
  "aq-command-registry",

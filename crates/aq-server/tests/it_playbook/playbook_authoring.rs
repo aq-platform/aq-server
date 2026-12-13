@@ -60,6 +60,22 @@ impl authoring::Deployer for Host {
         &self,
         bindings: &[String],
     ) -> authoring::Result<BTreeMap<String, authoring::model::Artifact>> {
+        #[cfg(feature = "scoped_playbooks")]
+        if self.runner.is_none() {
+            let rows: Vec<(String, sqlx::types::Json<authoring::model::Artifact>)> =
+                sqlx::query_as(
+                    "SELECT s.binding,r.artifact FROM playbook_sources s
+                 JOIN playbook_authoring_runs r ON r.source_id=s.id AND r.active
+                 WHERE s.binding=ANY($1) AND s.deleted_at_ms IS NULL",
+                )
+                .bind(bindings)
+                .fetch_all(&self.pool)
+                .await?;
+            return Ok(rows
+                .into_iter()
+                .map(|(binding, artifact)| (binding, artifact.0))
+                .collect());
+        }
         let state = self.runner.as_ref().unwrap().snapshot().unwrap();
         Ok(bindings
             .iter()
@@ -573,5 +589,6 @@ mod recovery;
 mod registration;
 mod requests;
 mod results;
+mod scoped;
 mod settings_sources;
 mod supersession;

@@ -107,6 +107,15 @@ impl MergeTarget<'_> {
         if pull.mergeability(PullRequestState::Open) == Mergeability::Behind {
             return Ok(MergeOutcome::Behind);
         }
+        if !observation.reserve_dispatch().await? {
+            return Ok(if self.queue.give_up {
+                MergeOutcome::NotMergeable {
+                    message: "the approved merge was already dispatched".into(),
+                }
+            } else {
+                MergeOutcome::Queued
+            });
+        }
         let body = json!({"merge_method": method.as_str(), "sha": self.head});
         let merged: GitHubResult<MergeResponse> = s
             .call(ApiRequest::new(Method::PUT, &format!("/pulls/{pr}/merge")).json(&body))

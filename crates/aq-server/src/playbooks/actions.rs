@@ -266,7 +266,11 @@ impl ActionKind for CancelRun {
 impl ActionKind for StartRun {
     type Payload = RunStart;
     const KIND: &'static str = "playbook.run.start";
-    const GRANT: &'static str = "playbook.run";
+    const GRANT: &'static str = if cfg!(feature = "scoped_playbooks") {
+        "playbook.run.start"
+    } else {
+        "playbook.run"
+    };
     const TARGET: aq_command_registry::TargetRule = aq_command_registry::TargetRule::Subject;
     async fn authorize(
         &self,

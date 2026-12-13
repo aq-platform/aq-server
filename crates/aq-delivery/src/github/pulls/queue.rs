@@ -481,6 +481,9 @@ impl MergeTarget<'_> {
         id: &str,
         observation: &mut MergeObservation,
     ) -> GitHubResult<MergeOutcome> {
+        if !observation.reserve_dispatch().await? {
+            return Ok(MergeOutcome::Queued);
+        }
         match s.enqueue_at_head(id, self.head).await {
             Ok(answer) => Ok(self.enqueued(answer, observation)),
             Err(GitHubApiError::Invalid { message }) => {

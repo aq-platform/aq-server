@@ -44,6 +44,20 @@ impl Service {
         after: Option<String>,
         limit: usize,
     ) -> Result<Page<AdmissionView>> {
+        let scope = self.execution_namespace();
+        let project = cfg!(feature = "scoped_playbooks").then_some(scope.project_id);
+        self.inspect_admissions_in(actor, scope, project, after, limit)
+            .await
+    }
+
+    pub(crate) async fn inspect_admissions_in(
+        &self,
+        actor: Uuid,
+        scope: crate::playbooks::domain::Namespace,
+        project: Option<Uuid>,
+        after: Option<String>,
+        limit: usize,
+    ) -> Result<Page<AdmissionView>> {
         if actor != self.namespace.owner_user_id || !(1..=25).contains(&limit) {
             return Err(Error::Forbidden);
         }
@@ -52,14 +66,14 @@ impl Service {
             .transpose()?;
         let mut tx = self.tx().await?;
         Self::owner(&mut tx, actor).await?;
-        self.namespace_locked(&mut tx).await?;
-        let (items, next_cursor) = ViewStore(&self.execution_namespace())
-            .admissions(&mut tx, after, limit)
+        self.namespace_read(&mut tx).await?;
+        let (items, next_cursor) = ViewStore(&scope)
+            .admissions(&mut tx, project, after, limit)
             .await?;
         tx.commit().await?;
         Ok(Page {
             api_version: VERSION,
-            namespace: NamespaceView::from(&self.execution_namespace()),
+            namespace: NamespaceView::from(&scope),
             server_time_ms: self.current_time(),
             revision: None,
             items,

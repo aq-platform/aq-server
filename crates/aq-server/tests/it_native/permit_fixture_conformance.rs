@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fs, path::Path};
 
 const FIXTURES: &str =
-    include_str!("../../../../vendor/aq-admission-0.3.5/artifacts/sandbox-v1.fixtures.json");
+    include_str!("../../../../vendor/aq-admission-0.3.6/artifacts/sandbox-v1.fixtures.json");
 
 fn fixture_kind(case: &FixtureCase) -> &'static str {
     match case {
@@ -94,7 +94,7 @@ fn permit_fixture_conformance() {
         ])
     );
     let published_schema: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../../vendor/aq-admission-0.3.5/artifacts/sandbox-v1.schema.json"
+        "../../../../vendor/aq-admission-0.3.6/artifacts/sandbox-v1.schema.json"
     ))
     .unwrap();
     assert_eq!(sandbox::schema(), published_schema);
@@ -333,17 +333,29 @@ fn assert_readoption_receipts(adoption: serde_json::Value, replay: serde_json::V
 
 #[test]
 fn rollout_publication_fixtures_are_accepted_by_the_retained_sandbox_contract() {
-    let fixtures: Vec<Fixture> = serde_json::from_str(include_str!(
-        "../../../../vendor/aq-admission-0.3.4/artifacts/sandbox-v1.fixtures.json"
-    ))
-    .unwrap();
-    assert_eq!(fixtures.len(), 132);
-    for fixture in &fixtures {
-        assert_eq!(
-            sandbox::validate_fixture(fixture),
-            fixture.expected,
-            "rollout owner vector {}",
-            fixture.name
-        );
+    for (publication, count) in [
+        (
+            include_str!(
+                "../../../../vendor/aq-admission-0.3.4/artifacts/sandbox-v1.fixtures.json"
+            ),
+            132,
+        ),
+        (
+            include_str!(
+                "../../../../vendor/aq-admission-0.3.5/artifacts/sandbox-v1.fixtures.json"
+            ),
+            134,
+        ),
+    ] {
+        let fixtures: Vec<Fixture> = serde_json::from_str(publication).unwrap();
+        assert_eq!(fixtures.len(), count);
+        for fixture in &fixtures {
+            assert_eq!(
+                sandbox::validate_fixture(fixture),
+                fixture.expected,
+                "rollout owner vector {}",
+                fixture.name
+            );
+        }
     }
 }

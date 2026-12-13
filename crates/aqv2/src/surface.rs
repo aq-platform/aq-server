@@ -195,6 +195,24 @@ impl Invocation {
             }
             return Err(r);
         }
+        if self.name == "task.workspace.request"
+            && let Some(code) = raw.body["error"].as_str()
+            && matches!(
+                (raw.status, code),
+                (400 | 422, "bad_request" | "invalid_request")
+                    | (403, "forbidden" | "target_share_not_granted")
+                    | (404, "not_found")
+                    | (409, "conflict")
+                    | (503, "maintenance" | "overloaded")
+            )
+            && let Some(message) = raw.body["message"]
+                .as_str()
+                .filter(|message| !message.is_empty() && message.len() <= 4096)
+        {
+            let mut refusal = error(code, message);
+            refusal["http_status"] = json!(raw.status);
+            return Err(self.failure(mode, refusal));
+        }
         Err(self.failure(
             mode,
             client::response(raw)
