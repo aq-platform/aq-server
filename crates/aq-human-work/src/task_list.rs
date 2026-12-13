@@ -38,7 +38,7 @@ pub struct Query {
     q: Option<String>,
     state: Option<String>,
     /// `updated` (default: most recent update first) or `readiness` (open
-    /// tasks ready, running, waiting, held, draft, then unknown).
+    /// tasks ready, running, waiting, held, draft).
     sort: Option<String>,
 }
 
@@ -259,11 +259,11 @@ fn open_states(state: Option<&str>) -> &'static [&'static str] {
     }
 }
 
-/// The open tasks of a filtered set, at most [`list_states::MAX_OPEN`].
+/// Every open task of a filtered set.
 pub struct Open {
     pub tasks: Vec<Task>,
     pub unavailable_workspaces: BTreeSet<Uuid>,
-    /// False when the set has more open tasks than were read.
+    /// False when Graph could not read every requested workspace.
     pub complete: bool,
 }
 
@@ -303,11 +303,7 @@ pub async fn open_tasks(
             }
             before = page.items.last().map(|t| (t.updated_at, t.id));
             open.tasks.extend(page.items);
-            if open.tasks.len() >= list_states::MAX_OPEN {
-                open.complete &= !page.has_more && open.tasks.len() == list_states::MAX_OPEN;
-                open.tasks.truncate(list_states::MAX_OPEN);
-                return Ok(open);
-            }
+            open.complete &= page.unavailable_workspaces.is_empty();
             if !page.has_more {
                 break;
             }
@@ -317,10 +313,17 @@ pub async fn open_tasks(
 }
 
 /// Counts `tasks` by the state of their `readiness`.
-pub fn count(tasks: &[Task], readiness: &HashMap<Uuid, Value>, complete: bool) -> Counts {
+pub fn count(
+    tasks: &[Task],
+    readiness: &HashMap<Uuid, Value>,
+    complete: bool,
+    filter: Option<&str>,
+) -> Counts {
     let mut counts = Counts::new(complete);
     for t in tasks {
-        if let Some(state) = readiness.get(&t.id).and_then(list_states::state) {
+        if let Some(state) = readiness.get(&t.id).and_then(list_states::state)
+            && filter.is_none_or(|f| state == f)
+        {
             counts.add(state);
         }
     }
@@ -402,7 +405,12 @@ pub async fn read(
             .collect()
     };
     let mut readiness = assess.assess(to_assess(&open.tasks)).await?;
-    let counts = count(&open.tasks, &readiness, open.complete);
+    let counts = count(
+        &open.tasks,
+        &readiness,
+        open.complete,
+        query.readiness_filter(),
+    );
     let paged = if query.by_readiness() {
         // A state filter or order needs every open task.
         if !open.complete {
@@ -627,5 +635,84 @@ impl Owner<'_> {
         identity
             && user.get::<String, _>("role") == "owner"
             && user.get::<String, _>("email") == self.email
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Graph {
+        workspace: Uuid,
+    }
+    impl GraphRead for Graph {
+        async fn read(&self, body: Value) -> Result<Value, Error> {
+            let limit = body["limit"].as_u64().unwrap() as usize;
+            let before: Option<PageKey> = serde_json::from_value(body["before"].clone()).unwrap();
+            let mut items: Vec<Task> = (1..=600)
+                .map(|i| Task {
+                    id: Uuid::from_u128(i),
+                    workspace_id: self.workspace,
+                    title: format!("Task {i}"),
+                    task_state: body["state"].as_str().unwrap().to_owned(),
+                    updated_at: DateTime::from_timestamp(1_800_000_000, 0).unwrap(),
+                    state: None,
+                    reason: None,
+                })
+                .filter(|t| before.is_none_or(|b| (t.updated_at, t.id) < b))
+                .collect();
+            items.sort_by_key(|t| std::cmp::Reverse((t.updated_at, t.id)));
+            let has_more = items.len() > limit;
+            items.truncate(limit);
+            Ok(json!({"items":items,"has_more":has_more,"unavailable_workspaces":[]}))
+        }
+    }
+
+    #[tokio::test]
+    async fn counts_include_all_pages_and_respect_readiness_filters() {
+        let graph = Graph {
+            workspace: Uuid::from_u128(1000),
+        };
+        let open = open_tasks(
+            &BTreeSet::from([graph.workspace]),
+            None,
+            Some("active"),
+            &graph,
+        )
+        .await
+        .unwrap();
+        assert!(open.complete);
+        assert_eq!(open.tasks.len(), 600);
+        let readiness: HashMap<_, _> = open
+            .tasks
+            .iter()
+            .map(|t| {
+                let state = if t.id.as_u128() % 2 == 0 {
+                    "ready"
+                } else {
+                    "waiting"
+                };
+                (t.id, json!({"state":state}))
+            })
+            .collect();
+        let all = count(&open.tasks, &readiness, open.complete, None).to_json(|n| json!(n));
+        assert_eq!(all["open"], 600);
+        assert_eq!(all["ready"], 300);
+        assert_eq!(all["waiting"], 300);
+        for state in list_states::ORDER {
+            let counts =
+                count(&open.tasks, &readiness, open.complete, Some(state)).to_json(|n| json!(n));
+            assert_eq!(counts["open"], all[state]);
+            for bucket in list_states::ORDER {
+                assert_eq!(
+                    counts[bucket],
+                    if bucket == state {
+                        all[state].clone()
+                    } else {
+                        json!(0)
+                    }
+                );
+            }
+        }
     }
 }

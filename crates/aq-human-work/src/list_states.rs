@@ -7,15 +7,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-/// Open-task states in the ready-first order. `unknown` (an incomplete
-/// Context) comes last; the work read returns it too, so a list must count it
-/// for the per-state counts to sum to the open count.
-pub const ORDER: [&str; 6] = ["ready", "running", "waiting", "held", "draft", "unknown"];
-/// Most open tasks a list read enumerates for its counts, filters and sort.
-pub const MAX_OPEN: usize = 512;
+/// Open-task states in the ready-first order. An incomplete assessment must
+/// be retried rather than projected as one of these states.
+pub const ORDER: [&str; 5] = ["ready", "running", "waiting", "held", "draft"];
 
 /// The list bucket of a work readiness, or None for a completed or canceled
-/// task (not an open task).
+/// task or an incomplete assessment.
 pub fn state(readiness: &Value) -> Option<&'static str> {
     let s = readiness["state"].as_str()?;
     ORDER.iter().copied().find(|o| *o == s)
@@ -39,8 +36,7 @@ pub fn is_readiness_filter(filter: &str) -> bool {
 /// work readiness, with a count where it helps. None for `ready` and `draft`.
 /// `waiting` names the unsatisfied prerequisites first
 /// (`blockers_unsatisfied`), then the hierarchy code, then the first
-/// readiness reason (such as a swarm or harness wait). `held`, `running` and
-/// `unknown` name the first readiness reason; a `task_held` hold also carries
+/// readiness reason (such as a swarm or harness wait). `held` and `running` name the first readiness reason; a `task_held` hold also carries
 /// its `hold_reason`.
 pub fn reason(readiness: &Value) -> Option<Value> {
     let first_reason = || {
@@ -71,7 +67,7 @@ pub fn reason(readiness: &Value) -> Option<Value> {
             }
             first_reason()
         }
-        "held" | "running" | "unknown" => first_reason(),
+        "held" | "running" => first_reason(),
         _ => None,
     }
 }
@@ -80,8 +76,7 @@ pub fn reason(readiness: &Value) -> Option<Value> {
 #[derive(Default, Clone)]
 pub struct Counts {
     by_state: [u64; ORDER.len()],
-    /// False when the set held more than [`MAX_OPEN`] open tasks, so the
-    /// counts cover only the first ones.
+    /// Whether every workspace in the filtered set was available.
     pub complete: bool,
 }
 impl Counts {
@@ -99,7 +94,7 @@ impl Counts {
     pub fn open(&self) -> u64 {
         self.by_state.iter().sum()
     }
-    /// `{ready,running,waiting,held,draft,unknown,open,complete}`, counts made
+    /// `{ready,running,waiting,held,draft,open,complete}`, counts made
     /// by `number` (decimal strings or integers, as the contract uses).
     pub fn to_json(&self, number: impl Fn(u64) -> Value) -> Value {
         let mut map: Map<String, Value> = ORDER
@@ -214,23 +209,22 @@ mod tests {
         }
         assert_eq!(state(&json!({"state":"completed"})), None);
         assert_eq!(state(&json!({"state":"held"})), Some("held"));
+        assert_eq!(state(&json!({"state":"unknown"})), None);
     }
 
     #[test]
     fn counts_cover_every_open_state_and_sum_to_the_open_count() {
         let mut counts = Counts::new(true);
-        for s in [
-            "ready", "ready", "running", "waiting", "held", "draft", "unknown",
-        ] {
+        for s in ["ready", "ready", "running", "waiting", "held", "draft"] {
             counts.add(s);
         }
         counts.add("completed");
         let numbers = counts.to_json(|n| json!(n));
         assert_eq!(numbers["ready"], 2);
-        assert_eq!(numbers["open"], 7);
+        assert_eq!(numbers["open"], 6);
         let sum: u64 = ORDER.iter().map(|s| numbers[*s].as_u64().unwrap()).sum();
-        assert_eq!(sum, 7);
-        assert_eq!(counts.to_json(|n| json!(n.to_string()))["open"], "7");
+        assert_eq!(sum, 6);
+        assert_eq!(counts.to_json(|n| json!(n.to_string()))["open"], "6");
     }
 
     #[test]

@@ -1029,7 +1029,7 @@
           },
           "state_counts": {
             "type": "object",
-            "description": "Task pages: open tasks of the whole filtered set (q) by readiness state; the six counts sum to open. complete is false when the set has more than 512 open tasks and only the first were counted.",
+            "description": "Task pages: open tasks of the whole filtered set (q and state) by readiness state; the five counts sum to open. complete is false when a requested workspace is unavailable.",
             "properties": {
               "ready": {
                 "type": "string",
@@ -1051,10 +1051,6 @@
                 "type": "string",
                 "pattern": "^(0|[1-9][0-9]{0,18})$"
               },
-              "unknown": {
-                "type": "string",
-                "pattern": "^(0|[1-9][0-9]{0,18})$"
-              },
               "open": {
                 "type": "string",
                 "pattern": "^(0|[1-9][0-9]{0,18})$"
@@ -1069,7 +1065,6 @@
               "waiting",
               "held",
               "draft",
-              "unknown",
               "open",
               "complete"
             ],
@@ -3856,8 +3851,7 @@
           "running",
           "waiting",
           "held",
-          "draft",
-          "unknown"
+          "draft"
         ],
         "description": "An open task's work readiness state, the same value GET .../tasks/{task}/work returns as readiness.state."
       },

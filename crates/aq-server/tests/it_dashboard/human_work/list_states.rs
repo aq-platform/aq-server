@@ -156,6 +156,34 @@ fn ids(rows: &[Value]) -> Vec<Uuid> {
 }
 
 #[tokio::test]
+async fn task_lists_refuse_incomplete_readiness_instead_of_a_sixth_state() {
+    let (x, t) = list_fixture().await;
+    let mut raw = alone(&task(t.ready, x.w(), "Ready", "active"));
+    raw["truncated"] = json!(true);
+    x.put_context(t.ready, raw);
+    for path in [
+        format!(
+            "/api/human/projects/{}/tasks",
+            x.f.selection.lineage.project_id
+        ),
+        "/api/human/work/tasks".to_owned(),
+    ] {
+        let response = x
+            .app
+            .clone()
+            .oneshot(
+                Request::get(path)
+                    .header("x-aq-dev-email", "owner@localhost")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+}
+
+#[tokio::test]
 async fn task_lists_show_the_work_readiness_state_counts_filters_and_order() {
     let (x, t) = list_fixture().await;
     for all in [false, true] {
@@ -190,7 +218,6 @@ async fn task_lists_show_the_work_readiness_state_counts_filters_and_order() {
         ("waiting", "1"),
         ("held", "1"),
         ("draft", "1"),
-        ("unknown", "0"),
         ("open", "6"),
     ];
     for (k, n) in expected {
@@ -214,6 +241,29 @@ async fn task_lists_show_the_work_readiness_state_counts_filters_and_order() {
             let mut got = ids(&x.rows(all, &format!("limit=1&state={state}")).await);
             got.sort();
             assert_eq!(got, expected, "{state} all={all}");
+            let query = format!("limit=1&state={state}");
+            let page = if all {
+                x.all(&query).await
+            } else {
+                x.get(&format!("/tasks?{query}")).await
+            };
+            let number = |key: &str| {
+                let value = &page["state_counts"][key];
+                value
+                    .as_u64()
+                    .unwrap_or_else(|| value.as_str().unwrap().parse().unwrap())
+            };
+            assert_eq!(number("open"), expected.len() as u64);
+            for bucket in ["ready", "running", "waiting", "held", "draft"] {
+                assert_eq!(
+                    number(bucket),
+                    if bucket == state {
+                        expected.len() as u64
+                    } else {
+                        0
+                    }
+                );
+            }
         }
     }
     // Ready first, then running, waiting, held, draft, across pages.

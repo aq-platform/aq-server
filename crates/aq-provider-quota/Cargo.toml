@@ -7,7 +7,7 @@ description = "Router-owned provider quota collection and the configured-account
 
 [dependencies]
 aq-selection = { path = "../aq-selection", version = "=0.1.5" }
-aq-dashboard-contract = { path = "../aq-dashboard-contract", version = "=0.1.0" }
+aq-dashboard-contract = { path = "../aq-dashboard-contract", version = "=0.1.1" }
 base64.workspace = true
 chrono.workspace = true
 hex.workspace = true

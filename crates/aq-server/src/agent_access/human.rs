@@ -164,7 +164,7 @@ struct Page {
     cursor: Option<String>,
     q: Option<String>,
     /// Task pages: one open-task readiness state (`ready`, `running`,
-    /// `waiting`, `held`, `draft` or `unknown`).
+    /// `waiting`, `held` or `draft`).
     state: Option<String>,
     /// Task pages: `updated` (Graph's order, the default) or `readiness`.
     sort: Option<String>,
@@ -444,11 +444,11 @@ impl task_list::Assess for ListAssess<'_> {
     ) -> std::result::Result<std::collections::HashMap<Uuid, Value>, task_list::Error> {
         let mut records = std::collections::HashMap::new();
         for t in &tasks {
-            if !records.contains_key(&t.project) {
+            if let std::collections::hash_map::Entry::Vacant(entry) = records.entry(t.project) {
                 let record = project_bindings::current(self.view, t.project)
                     .await
                     .map_err(|_| task_list::Error::Changed)?;
-                records.insert(t.project, record);
+                entry.insert(record);
             }
         }
         let mut list = Vec::with_capacity(tasks.len());
@@ -463,7 +463,9 @@ impl task_list::Assess for ListAssess<'_> {
                 task_state: t.task_state,
             });
         }
-        let found = work::list_readiness(self.state, self.pool, self.requested, list).await;
+        let found = work::list_readiness(self.state, self.pool, self.requested, list)
+            .await
+            .map_err(|_| task_list::Error::Unavailable)?;
         Ok(found.into_iter().map(|(id, (r, _))| (id, r)).collect())
     }
 }
@@ -580,7 +582,7 @@ async fn list(
             .collect::<Result<_>>()?;
         data["executions"] = json!(work::executions(&r.pool, project, &ids).await?);
         let open = OpenTasks::read(state, r, &a, binding.q.as_deref()).await?;
-        data["state_counts"] = open.counts();
+        data["state_counts"] = open.counts(None);
         let rows = data["items"].as_array_mut().ok_or_else(unavailable)?;
         open.show(state, r, &a, rows).await?;
     }
@@ -610,7 +612,7 @@ impl OpenTasks {
             id: t.id,
             task_state: t.task_state.clone(),
         });
-        let readiness = work::list_readiness(state, &r.pool, a.requested, tasks.collect()).await;
+        let readiness = work::list_readiness(state, &r.pool, a.requested, tasks.collect()).await?;
         Ok(Self { open, readiness })
     }
     fn readiness(&self) -> std::collections::HashMap<Uuid, Value> {
@@ -618,9 +620,14 @@ impl OpenTasks {
         all.map(|(id, (r, _))| (*id, r.clone())).collect()
     }
     /// Per-state counts as decimal strings.
-    fn counts(&self) -> Value {
-        task_list::count(&self.open.tasks, &self.readiness(), self.open.complete)
-            .to_json(|n| json!(n.to_string()))
+    fn counts(&self, filter: Option<&str>) -> Value {
+        task_list::count(
+            &self.open.tasks,
+            &self.readiness(),
+            self.open.complete,
+            filter,
+        )
+        .to_json(|n| json!(n.to_string()))
     }
     /// Shows each open task row's state and short reason; a row that opened
     /// after the enumeration is assessed on its own.
@@ -650,7 +657,7 @@ impl OpenTasks {
             }
         }
         if !missing.is_empty() {
-            let found = work::list_readiness(state, &r.pool, a.requested, missing).await;
+            let found = work::list_readiness(state, &r.pool, a.requested, missing).await?;
             self.readiness.extend(found);
         }
         for row in rows.iter_mut().filter(|row| open_row(row)) {
@@ -676,7 +683,7 @@ fn show_state(row: &mut Value, readiness: &Value) {
 
 /// A task page selected and ordered by the open tasks' readiness: `state`
 /// keeps one state, `sort=readiness` orders ready, running, waiting, held,
-/// draft, then unknown, each most recently updated first.
+/// draft, each most recently updated first.
 async fn readiness_page(
     state: &AppState,
     r: &ReadRuntime,
@@ -731,7 +738,7 @@ async fn readiness_page(
     let ids: Vec<Uuid> = rows.iter().map(|row| row.id).collect();
     let executions = work::executions(&r.pool, a.record.binding.project_id, &ids).await?;
     let data = json!({"items":items,"next_cursor":next,"executions":executions,
-        "state_counts":open.counts()});
+        "state_counts":open.counts(filter)});
     finish(state, r, a, data).await
 }
 /// Internal sanitized search adapter; retains the same owner and binding fences.

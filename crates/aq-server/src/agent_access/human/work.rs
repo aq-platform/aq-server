@@ -629,18 +629,18 @@ pub(super) struct ListTask<'a> {
 
 /// The work read's readiness of each open task, by task ID, with the Graph node
 /// its Context returned. A draft's state is `draft` whatever else holds it, so
-/// it is classified without the reads. A task whose reads fail is `unknown`
-/// with `readiness_unavailable`, so one unreadable task does not fail the list.
+/// it is classified without the reads. Incomplete or failed assessments make
+/// the list unavailable rather than inventing a state outside its five states.
 pub(super) async fn list_readiness(
     s: &AppState,
     pool: &PgPool,
     requested: i64,
     tasks: Vec<ListTask<'_>>,
-) -> std::collections::HashMap<Uuid, (Value, Option<Value>)> {
-    use futures_util::StreamExt;
+) -> Result<std::collections::HashMap<Uuid, (Value, Option<Value>)>> {
+    use futures_util::{StreamExt, TryStreamExt};
     // Boxed as Send futures: a stream of borrowing closures is not provably Send in a handler.
     type One<'a> = std::pin::Pin<
-        Box<dyn std::future::Future<Output = (Uuid, (Value, Option<Value>))> + Send + 'a>,
+        Box<dyn std::future::Future<Output = Result<(Uuid, (Value, Option<Value>))>> + Send + 'a>,
     >;
     let reads: Vec<One<'_>> = tasks
         .into_iter()
@@ -648,7 +648,7 @@ pub(super) async fn list_readiness(
         .collect();
     futures_util::stream::iter(reads)
         .buffer_unordered(LIST_CONCURRENCY)
-        .collect()
+        .try_collect()
         .await
 }
 
@@ -657,20 +657,12 @@ async fn list_one(
     pool: &PgPool,
     requested: i64,
     t: ListTask<'_>,
-) -> (Uuid, (Value, Option<Value>)) {
+) -> Result<(Uuid, (Value, Option<Value>))> {
     let mut node = None;
     let readiness = if t.task_state == "active" {
-        match assess(s, pool, t.record, requested, t.id).await {
-            Ok(assessed) => {
-                node = Some(assessed.raw["node"].clone());
-                assessed.readiness
-            }
-            Err(error) => {
-                tracing::warn!(task = %t.id, class = error_class(&error), "list readiness unavailable");
-                json!({"state":"unknown","reasons":[{"code":"readiness_unavailable",
-                    "message":"AQ could not read this task's readiness."}]})
-            }
-        }
+        let assessed = assess(s, pool, t.record, requested, t.id).await?;
+        node = Some(assessed.raw["node"].clone());
+        assessed.readiness
     } else {
         aq_human_work::readiness(
             Some(&t.task_state),
@@ -679,5 +671,8 @@ async fn list_one(
             aq_human_work::TaskDependencies::new(Vec::new(), true),
         )
     };
-    (t.id, (readiness, node))
+    if aq_human_work::list_states::state(&readiness).is_none() {
+        return Err(unavailable());
+    }
+    Ok((t.id, (readiness, node)))
 }
