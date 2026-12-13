@@ -67,6 +67,10 @@ pub trait DeliverySettlement: Send + Sync {
     async fn merged_elsewhere(&self, _result: Uuid, _owner: Uuid) -> Result<bool> {
         Ok(false)
     }
+    /// End interrupted results whose source custody could not be established in time.
+    async fn release_unavailable_source(&self, _owner: Uuid) -> Result<Vec<Uuid>> {
+        Ok(Vec::new())
+    }
     /// For hold expiry outside delivery: release, in `owner`'s name, the tasks of attempts
     /// that stopped at or before `cutoff_ms` and that nothing can settle. Returns the tasks.
     async fn release_stopped(&self, _owner: Uuid, _cutoff_ms: i64) -> Result<Vec<Uuid>> {
