@@ -487,6 +487,7 @@ pub fn prepare(input: PrepareInput<'_>) -> Result<Prepared> {
     )?;
     let capabilities = capabilities()?;
     let harness = aq_selection::InstalledHarness {
+        bundle: None,
         template_harness_qualifications: Default::default(),
         ollama_models: Vec::new(),
         harness: "codex".into(),

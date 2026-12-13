@@ -16,10 +16,10 @@ const ADAPTER_ID: &str = "aq.codex-result-local-adapter";
 fn result_adapter(id: &str) -> bool {
     id == ADAPTER_ID || DOCKER_LOCAL_PROFILES.iter().any(|p| p.adapter == id)
 }
-const PROFILE: &str = "codex-0.166-trusted-node-named-readonly-result-local-v1";
-const INTERACTIVE_PROFILE: &str = "codex-0.166-chatgpt-interactive-result-local-v1";
+const PROFILE: &str = "codex-trusted-node-named-readonly-result-local-v1";
+const INTERACTIVE_PROFILE: &str = "codex-chatgpt-interactive-result-local-v1";
 const INTERACTIVE_RECIPE_DIGEST: &str =
-    "563a2303cd64d6f481b662327ab5dcb3ccbe34554443c446850574a0f14fe254";
+    "882280ee4d196f55f3550f17fb9018b02cb2ef73cd2194c48c4928e999108687";
 // This is a metadata projection of the independently selected whole definition,
 // not a second executable-adapter parser. Its installed owner validates the full
 // body; ignoring other fields here neither executes nor qualifies them.
@@ -288,7 +288,7 @@ mod tests {
                 version: Text::new(version).unwrap(),
                 ..public_reference(id, digest).unwrap()
             };
-            let (adapter, defs) = select(sandbox.adapter, bundle);
+            let (adapter, defs) = select(sandbox.adapter, bundle.clone());
             assert_eq!(
                 from_definitions(&adapter, &defs).is_ok(),
                 cfg!(feature = "provider_records"),
@@ -299,6 +299,14 @@ mod tests {
             for (adapter, recipe) in [
                 // Another recipe body under the same profile is refused.
                 (sandbox.adapter, reference(sandbox.recipe_id)),
+                // A bundle recipe cannot use an image recipe's digest.
+                (
+                    sandbox.adapter,
+                    ArtifactRef {
+                        digest: pin.digest.clone(),
+                        ..bundle
+                    },
+                ),
                 // A docker-local profile under the Codex result adapter identity is refused.
                 (ADAPTER_ID, pin.clone()),
             ] {
@@ -309,15 +317,50 @@ mod tests {
         }
     }
     #[test]
+    fn legacy_profile_and_recipe_ids_are_not_launch_aliases() {
+        for (sandbox, old_version) in DOCKER_LOCAL_PROFILES
+            .iter()
+            .zip(["2.1.318", "0.166", "1.18.35", "1.5.25"])
+        {
+            let mut value = body();
+            value["profile"] = json!(format!(
+                "{}-{old_version}-docker-local-result-local-v1",
+                sandbox.harness
+            ));
+            let digest = sandbox.recipe_digest.unwrap();
+            value["recipe"] = json!(public_reference(sandbox.recipe_id, digest).unwrap());
+            let (adapter, defs) = selected(reference(sandbox.adapter), &value);
+            assert!(from_definitions(&adapter, &defs).is_err());
+
+            value["profile"] = json!(sandbox.profile);
+            let old_recipe = format!(
+                "aq.{}-{old_version}-docker-local-result-local-recipe",
+                sandbox.harness
+            );
+            value["recipe"] = json!(public_reference(&old_recipe, digest).unwrap());
+            let (adapter, defs) = selected(reference(sandbox.adapter), &value);
+            assert!(from_definitions(&adapter, &defs).is_err());
+        }
+        for profile in [
+            "codex-0.166-trusted-node-named-readonly-result-local-v1",
+            "codex-0.166-chatgpt-interactive-result-local-v1",
+        ] {
+            let mut value = body();
+            value["profile"] = json!(profile);
+            let (adapter, defs) = definitions(value);
+            assert!(from_definitions(&adapter, &defs).is_err());
+        }
+    }
+    #[test]
     fn opencode_docker_local_requires_the_worker_profile_and_recipe_for_long_phase() {
         let sandbox = DOCKER_LOCAL_PROFILES
             .iter()
             .find(|p| p.harness == "opencode")
             .unwrap();
         let adapter = reference("aq.opencode-result-local-adapter");
-        let profile = "opencode-1.18.35-docker-local-result-local-v1";
+        let profile = "opencode-docker-local-result-local-v1";
         let recipe_id = "aq.opencode-docker-local-result-local-recipe";
-        let digest = "e6f3c5a36377a0402d2ef48b8a535c298b06911953ef4741bc281e0fc8cb1a93";
+        let digest = "2a8c0a3ea607043f7620bbd3b84bc285abef8d640a52469387a70e5eeb71d845";
         assert_eq!(sandbox.cli_version, "1.18.35");
         assert_eq!(sandbox.adapter, adapter.id.as_str());
         assert_eq!(sandbox.profile, profile);

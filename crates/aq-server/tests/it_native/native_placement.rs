@@ -500,6 +500,8 @@ fn bundle_reports_require_verified_catalog_digest_and_explain_fetch_waits() {
         installed: true,
         waiting: None,
         bundle_digest: Some(harness.bundle.archive_sha256.clone()),
+        runnable_models: None,
+        unsupported_models: None,
     };
     let report = |status| live.report_bundles(node, "desktop".into(), vec![status]);
     report(status.clone());
@@ -633,6 +635,8 @@ fn desired_scope_never_substitutes_for_installed_node_harnesses() {
             bundle_digest: Some(want[0].bundle_digest.clone()),
             installed: false,
             waiting: None,
+            runnable_models: None,
+            unsupported_models: None,
         }]),
     ] {
         if let Some(report) = report {
@@ -653,6 +657,8 @@ fn desired_scope_never_substitutes_for_installed_node_harnesses() {
             bundle_digest: Some(want[0].bundle_digest.clone()),
             installed: true,
             waiting: None,
+            runnable_models: None,
+            unsupported_models: None,
         }],
     );
     facts.node_harnesses = live.node_harnesses(node);
@@ -707,7 +713,7 @@ fn sandbox_registration_accepts_a_template_without_harnesses() {
 
 #[cfg(feature = "provider_records")]
 #[test]
-fn bundle_recipes_and_legacy_recipes_pass_startup_with_exact_pins() {
+fn bundle_and_image_recipes_pass_startup_with_exact_pins() {
     use aq_admission::{ArtifactKind, ArtifactRef, Digest, Text};
     use aq_server::profiled_execution::{
         definitions::Definition, producer::result_startup_accepts,

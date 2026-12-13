@@ -19,12 +19,12 @@ SPEC.loader.exec_module(CHECK)
 
 # The example catalog retains legacy pins; the selected bundle worker computes new digests.
 LEGACY_CODEX = "feadbbde6a051b5f839c6592b92f3fdf04b42a609a2beb14aef2e832f5373b22"
-RELEASE_CODEX = "a6855e88540d36fff894720f6ee66abd805689fdd7b4823f5ae4d272e343e901"
+RELEASE_CODEX = "5d59c8ee1e7674a548971fc859d215f41ffd26ff39b0cf33dbe7b5e5e6b31a0c"
 LEGACY_CLAUDE = "9288a6738990e4f9c64681c523adb32dc0fb8178509be0506cfb78ce9a201c11"
-CLAUDE = "6f8896b857a6b84b1149a36db5223a3f16766f762408dc0c2bb5491ba752fb04"
-WORKER_REVISION = "0342db018a654e005098aaa7bbf5714f969b56f8"
+CLAUDE = "b166876daf59f1971bb92f98a06e5da4cd69d34dc152c7e9a36314ea9d95614d"
+WORKER_REVISION = "21109e21f176d9572238534a095aedee7a842375"
 CODEX_ID, VERSION = "codex-rollout-67f0994", "0.0.1-engine"
-SELECTED_CLI = "0.166.0"
+SELECTED_CLI = "0.177.3"
 UNRELATED = hashlib.sha256(b"an unrelated parser build").hexdigest()
 
 
@@ -83,7 +83,7 @@ class ParserDriftTests(unittest.TestCase):
         self.assertEqual(codex["status"], "parser_drift")
         self.assertEqual(codex["worker_parser"], {"id": CODEX_ID, "version": VERSION, "digest": RELEASE_CODEX})
         self.assertEqual([p["digest"] for p in codex["catalog_parsers"]], [LEGACY_CODEX])
-        self.assertIn("a6855e88540d36ff vs feadbbde6a051b5f", codex["drift"])
+        self.assertIn(f"{RELEASE_CODEX[:16]} vs {LEGACY_CODEX[:16]}", codex["drift"])
         self.assertIn("reason parser", codex["consequence"])
         # The release's own capability artifact says it is not CLI-qualified.
         self.assertIn("synthetic", report["fixture_provenance"])
@@ -135,10 +135,11 @@ class ParserDriftTests(unittest.TestCase):
             with tarfile.open(CHECK.DEFAULT_MANIFEST.parent / manifest["archive"]) as src, \
                     tarfile.open(archive, "w:gz") as dst:
                 for name in ("normalize.rs", "framing.rs", "json.rs", "rows.rs", "formats/codex.rs",
-                             "formats/claude.rs", "formats/gemini.rs", "formats/opencode.rs"):
+                             "formats/claude.rs", "formats/gemini.rs", "formats/opencode.rs",
+                             "formats/antigravity.rs"):
                     self.add(dst, f"{CHECK.ENGINE}src/{name}", src.extractfile(f"{CHECK.ENGINE}src/{name}").read())
-                caps = src.extractfile(CHECK.ENGINE + "artifacts/capabilities.json").read()
-                self.add(dst, CHECK.ENGINE + "artifacts/capabilities.json", caps)
+                for name in (CHECK.ENGINE + "artifacts/capabilities.json", CHECK.HARNESS_CATALOG):
+                    self.add(dst, name, src.extractfile(name).read())
                 self.add(dst, *edit)
         manifest["archive_sha256"] = digest or hashlib.sha256(archive.read_bytes()).hexdigest()
         path = self.dir / "worker-candidate.json"
@@ -156,10 +157,12 @@ class ParserDriftTests(unittest.TestCase):
         code, _, err = self.run_check("--config", str(self.config()), "check", manifest=tampered)
         self.assertEqual(code, 2)
         self.assertIn("not the selected release", err)
-        drifted = self.release_copy(edit=(f"{CHECK.ENGINE}src/formats/codex.rs", b"// a later parser\n"))
-        code, _, err = self.run_check("--config", str(self.config()), "check", manifest=drifted)
-        self.assertEqual(code, 2)
-        self.assertIn("inconsistent", err)
+        for parser in ("codex", "antigravity"):
+            with self.subTest(parser=parser):
+                drifted = self.release_copy(edit=(f"{CHECK.ENGINE}src/formats/{parser}.rs", b"// a later parser\n"))
+                code, _, err = self.run_check("--config", str(self.config()), "check", manifest=drifted)
+                self.assertEqual(code, 2)
+                self.assertIn("inconsistent", err)
         reshaped = self.release_copy(edit=(f"{CHECK.ENGINE}src/normalize.rs", b"pub fn parser(&self) -> ArtifactRef {}\n"))
         code, _, err = self.run_check("--config", str(self.config()), "check", manifest=reshaped)
         self.assertEqual(code, 2)
