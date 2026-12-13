@@ -98,11 +98,15 @@ fn google_login_generates_the_antigravity_definitions_harness_and_source() {
     };
     assert_eq!(harness.harness, "antigravity");
     aq_selection::harness_catalog::validate_antigravity(harness).unwrap();
-    assert_eq!(generated.definitions.len(), 2);
-    for d in &generated.definitions {
+    assert_eq!(generated.definitions.len(), 3);
+    for d in &generated.definitions[..2] {
         assert_eq!(d.artifact.digest, Digest::of(d.body.as_bytes()));
         assert_eq!(d.artifact.version, generated_version(&d.artifact.digest));
     }
+    // The record's credential profile has its body too: an offer retains it.
+    let profile = &generated.definitions[2];
+    assert_eq!(profile.artifact, records[0].profile().unwrap());
+    assert_eq!(profile.artifact.digest, Digest::of(profile.body.as_bytes()));
     let adapter: Value = serde_json::from_str(&generated.definitions[0].body).unwrap();
     let h = aq_harness_catalog::catalog()
         .harness("antigravity")
@@ -207,7 +211,9 @@ fn changed_content_gets_a_new_version_and_the_same_content_the_same_one() {
     b.bodies[0].0.digest = Digest::of(b.bodies[0].1.as_bytes());
     b.harnesses[0].adapter = b.bodies[0].0.clone();
     let changed = generate(&records, &b.base()).unwrap();
-    for (old, new) in first.definitions.iter().zip(&changed.definitions) {
+    // The record's profile (last) does not depend on the configuration.
+    assert_eq!(first.definitions.last(), changed.definitions.last());
+    for (old, new) in first.definitions[..2].iter().zip(&changed.definitions) {
         assert_eq!(old.artifact.id, new.artifact.id);
         assert_ne!(old.artifact.version, new.artifact.version);
         assert_ne!(old.body, new.body);
