@@ -141,4 +141,4 @@ BEGIN
  END IF;
  RETURN NEW;
 END $$;
-UPDATE meta SET value='280' WHERE key='state_format_version';
+UPDATE meta SET value='281' WHERE key='state_format_version';
