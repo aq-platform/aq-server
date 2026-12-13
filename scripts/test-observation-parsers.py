@@ -12,6 +12,7 @@ import shutil
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
 SPEC = importlib.util.spec_from_file_location("observation_parsers", Path(__file__).with_name("check-observation-parsers.py"))
 CHECK = importlib.util.module_from_spec(SPEC)
@@ -19,6 +20,7 @@ SPEC.loader.exec_module(CHECK)
 
 # The example catalog retains legacy pins; the selected bundle worker computes new digests.
 LEGACY_CODEX = "feadbbde6a051b5f839c6592b92f3fdf04b42a609a2beb14aef2e832f5373b22"
+LAPTOP_CODEX = "a6855e88540d36fff894720f6ee66abd805689fdd7b4823f5ae4d272e343e901"
 RELEASE_CODEX = "5d59c8ee1e7674a548971fc859d215f41ffd26ff39b0cf33dbe7b5e5e6b31a0c"
 LEGACY_CLAUDE = "9288a6738990e4f9c64681c523adb32dc0fb8178509be0506cfb78ce9a201c11"
 CLAUDE = "b166876daf59f1971bb92f98a06e5da4cd69d34dc152c7e9a36314ea9d95614d"
@@ -59,7 +61,7 @@ class ParserDriftTests(unittest.TestCase):
     def codex_catalog(self, *digests):
         # Qualified Claude fixture keeps the Codex cases focused on Codex.
         catalog = example_catalog().replace(LEGACY_CLAUDE, CLAUDE)
-        legacy = parser_line(LEGACY_CODEX)
+        legacy = parser_line(LEGACY_CODEX, LAPTOP_CODEX)
         self.assertIn(legacy, catalog)
         return catalog.replace(legacy, parser_line(*digests))
 
@@ -72,6 +74,18 @@ class ParserDriftTests(unittest.TestCase):
 
     # ------------------------------------------------------------ check
 
+    def test_laptop_worker_parser_must_be_in_the_catalog(self):
+        # Use the exact reference from the historical worker without fetching its archive.
+        release = CHECK.release(CHECK.DEFAULT_MANIFEST)
+        release["source_revision"] = "05b2ca9af3b95f723471131e47a7b1be6e66d89f"
+        release["parsers"]["codex"]["parser"] = (CODEX_ID, VERSION, LAPTOP_CODEX)
+        with patch.object(CHECK, "release", return_value=release):
+            for catalog, expected in ((example_catalog(), (0, "authorized")),
+                                      (self.codex_catalog(LEGACY_CODEX), (1, "parser_drift"))):
+                code, report, _ = self.run_check("--config", str(self.config(catalog, cli="0.166.0")),
+                                                 "check", "--harness", "codex")
+                self.assertEqual((code, report["harnesses"]["codex"]["status"]), expected)
+
     def test_real_release_against_the_live_catalog_detects_codex_and_claude_drift(self):
         code, report, err = self.run_check("--config", str(self.config()), "check")
         self.assertEqual(code, 1, err)
@@ -82,7 +96,7 @@ class ParserDriftTests(unittest.TestCase):
         self.assertEqual(claude["worker_parser"]["digest"], CLAUDE)
         self.assertEqual(codex["status"], "parser_drift")
         self.assertEqual(codex["worker_parser"], {"id": CODEX_ID, "version": VERSION, "digest": RELEASE_CODEX})
-        self.assertEqual([p["digest"] for p in codex["catalog_parsers"]], [LEGACY_CODEX])
+        self.assertEqual([p["digest"] for p in codex["catalog_parsers"]], [LEGACY_CODEX, LAPTOP_CODEX])
         self.assertIn(f"{RELEASE_CODEX[:16]} vs {LEGACY_CODEX[:16]}", codex["drift"])
         self.assertIn("reason parser", codex["consequence"])
         # The release's own capability artifact says it is not CLI-qualified.
@@ -207,9 +221,9 @@ class ParserDriftTests(unittest.TestCase):
                                            "--qualification", str(self.record()))
         self.assertEqual(code, 0, err)
         self.assertEqual(change["added_parser"]["digest"], RELEASE_CODEX)
-        self.assertEqual([p["digest"] for p in change["kept_parsers"]], [LEGACY_CODEX])
-        self.assertEqual(change["before"], parser_line(LEGACY_CODEX))
-        self.assertEqual(change["after"], parser_line(LEGACY_CODEX, RELEASE_CODEX))
+        self.assertEqual([p["digest"] for p in change["kept_parsers"]], [LEGACY_CODEX, LAPTOP_CODEX])
+        self.assertEqual(change["before"], parser_line(LEGACY_CODEX, LAPTOP_CODEX))
+        self.assertEqual(change["after"], parser_line(LEGACY_CODEX, LAPTOP_CODEX, RELEASE_CODEX))
         self.assertEqual(change["rollback"], change["before"])
         self.assertEqual(change["selected_cli_version"], SELECTED_CLI)
         # The printed change makes the Codex check pass; Claude has its own drift.
