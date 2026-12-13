@@ -801,6 +801,7 @@ fn owner_mutation_schemas_require_their_path_parameters() {
 #[test]
 fn owner_commands_follow_the_supervisor_route_policy() {
     let unbridged = [
+        "observation.transport.recover",
         "provider.login.import",
         "project.workspace.decide",
         "project.workspace.requests",

@@ -21,6 +21,16 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             "Run a bounded shell command on the AQ host as the dedicated host user. Global supervisor only, off until the owner enables host_exec_enabled in Settings. Supply a reason and operation_id. Repeat the same request to recover its result.",
         )
     },
+    owner_write(
+        "observation.transport.recover",
+        "observation.transport.admin",
+        "Record the lost observation sequence range and advance a node's server cursor to its worker's acknowledged cursor. Owner only. Repeat the same operation_id and evidence to retrieve the original receipt.",
+        post_route(
+            "/api/observations/transport/recover",
+            &[],
+            r#"{"type":"object","additionalProperties":false,"required":["operation_id","reason","gap"],"properties":{"operation_id":{"type":"string","format":"uuid"},"reason":{"type":"string","minLength":1,"maxLength":2048},"gap":{"type":"object","additionalProperties":false,"required":["node_id","owner_id","store_id","admitted_boot_id","server_owner_revision","worker_owner_revision","server_through","worker_acknowledged_through"],"properties":{"node_id":{"type":"string","format":"uuid"},"owner_id":{"type":"string","format":"uuid"},"store_id":{"type":"string","format":"uuid"},"admitted_boot_id":{"type":"string","format":"uuid"},"server_owner_revision":{"type":"integer","minimum":2},"worker_owner_revision":{"type":"integer","minimum":2},"server_through":{"type":"integer","minimum":0},"worker_acknowledged_through":{"type":"integer","minimum":0},"retained":{"type":["object","null"],"additionalProperties":false,"required":["first","last"],"properties":{"first":{"type":"integer","minimum":1},"last":{"type":"integer","minimum":1}}}}}}}"#,
+        ),
+    ),
     owner_write("observation.parser.upload", "intelligence.admin", "Stage bounded archive or transcript chunks for parser qualification; actor-bound and retryable by upload_id and byte_offset; returns next_offset", post_route("/api/intelligence/parsers/upload", &[], r#"{"type":"object","additionalProperties":false,"required":["upload_id","kind","byte_offset","data_base64"],"properties":{"upload_id":{"type":"string","format":"uuid"},"kind":{"enum":["archive","transcript"]},"byte_offset":{"type":"integer","minimum":0},"data_base64":{"type":"string","maxLength":32768,"description":"At most 24576 decoded bytes; retry identical bytes at the same offset"}}}"#)),
 
     read("observation.parser.check", "intelligence.admin", TargetRule::Own, "Report parser drift per harness for every enrolled worker revision against the effective catalog; unknown releases require registration").with_owner(Some(post_route("/api/intelligence/parsers/check", &[], r#"{"type":"object","additionalProperties":false,"properties":{},"required":[]}"#))),

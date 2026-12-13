@@ -67,6 +67,7 @@ impl Case {
 /// registered terminal whose peer has just made contact.
 async fn case() -> Case {
     let (f, start) = setup(true).await;
+    activate_transport(&f).await;
     let auth = context(&f).await;
     started::record(&f.state, &auth, &start).await.unwrap();
     let pool = f.db.pool().await;
@@ -112,6 +113,34 @@ async fn case() -> Case {
         start,
         f,
     }
+}
+
+async fn activate_transport(f: &Fixture) {
+    use aq_observation_admission::{Operation, Request, VERSION};
+    use aq_server::observations::transport;
+
+    let prepare = Request {
+        version: VERSION,
+        operation_id: Uuid::new_v4(),
+        node_id: f.node.node_id,
+        operation: Operation::Prepare {
+            boot_id: f.node.boot_id,
+            store_id: Uuid::new_v4(),
+        },
+    };
+    let prepared = transport::mutate(&f.state, f.node.node_id, &prepare)
+        .await
+        .unwrap();
+    let activate = Request {
+        operation_id: Uuid::new_v4(),
+        operation: Operation::Activate {
+            marker: prepared.current_owner.marker,
+        },
+        ..prepare
+    };
+    transport::mutate(&f.state, f.node.node_id, &activate)
+        .await
+        .unwrap();
 }
 
 async fn heartbeat(c: &Case, now: u64) {
@@ -308,6 +337,103 @@ async fn pending_silence_stop_rechecks_output_before_cancelling() {
             .unwrap()
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn inactive_transport_is_signal_missing_and_blocks_pending_silence_stop() {
+    use aq_observation_admission::CursorGap;
+    use aq_server::{
+        observations::transport,
+        stall::{
+            engine::{self, Ports, Target, Tick},
+            evidence::Explanation,
+            ladder::{self, Intent},
+            policy::ExecutionPolicy,
+            ports::DbPorts,
+            store,
+        },
+    };
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let c = case().await;
+    let target = Target {
+        attempt_id: c.attempt,
+        session_id: c.session,
+        task_id: c.task,
+        project_id: c.project,
+        workspace_id: c.f.selection.lineage.workspace_id,
+        generation: 1,
+    };
+    let policy = ExecutionPolicy::v1();
+    let now = NOW + policy.silence_bound_ms;
+    heartbeat(&c, now).await;
+    let ports = DbPorts {
+        state: c.f.state.clone(),
+    };
+    let ep = store::open(&c.pool, &target, &policy, now).await.unwrap();
+    let evidence = ports.evidence(&target, &policy, now).await.unwrap();
+    assert_eq!(evidence.explanation, Some(Explanation::SessionSilent));
+    let (next, intent) = ladder::step(&ep, &evidence, &policy, now);
+    let intent = intent.unwrap();
+    assert_eq!(intent, Intent::SilenceStop { ordinal: 2 });
+    let action = engine::Action::new(Uuid::new_v4(), &intent);
+    assert!(
+        store::commit(&c.pool, (&next, ep.revision), Some(action), now)
+            .await
+            .unwrap()
+    );
+
+    let status = transport::status(&c.f.state, c.f.node.node_id)
+        .await
+        .unwrap();
+    let owner = status.owner.unwrap();
+    let report = CursorGap {
+        node_id: c.f.node.node_id,
+        owner_id: owner.marker.owner_id,
+        store_id: owner.marker.store_id,
+        admitted_boot_id: status.admitted_node_boot_id,
+        server_owner_revision: owner.revision,
+        worker_owner_revision: owner.revision,
+        server_through: status.accepted_through,
+        worker_acknowledged_through: 1,
+        retained: None,
+    };
+    let response = c
+        .machine
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/worker/observations/transport/cursor-gap")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {}", c.f.credential))
+                .body(Body::from(serde_json::to_vec(&report).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let evidence = ports.evidence(&target, &policy, now).await.unwrap();
+    assert_eq!(evidence.explanation, Some(Explanation::SignalMissing));
+    assert_eq!(evidence.silence_since_ms, None);
+    let (_, intent) = ladder::step(&ep, &evidence, &policy, now);
+    assert!(matches!(intent, Some(Intent::MonitoringIncident { .. })));
+
+    // The stored intent was created while the signal was active. Its effect
+    // must recheck the transport and clear the old silence observation.
+    engine::tick(&c.pool, &ports, &target, Tick::new(&policy, now))
+        .await
+        .unwrap();
+    let receipt: Value = sqlx::query_scalar("SELECT receipt FROM stall_actions WHERE action_id=$1")
+        .bind(action.id)
+        .fetch_one(&c.pool)
+        .await
+        .unwrap();
+    assert_eq!(receipt["kind"], "silence_cleared");
+    let effects: (i64, i64) = sqlx::query_as("SELECT (SELECT count(*) FROM profiled_cancellations WHERE attempt_id=$1),(SELECT count(*) FROM stall_quarantines WHERE attempt_id=$1)")
+        .bind(c.attempt).fetch_one(&c.pool).await.unwrap();
+    assert_eq!(effects, (0, 0));
 }
 
 #[tokio::test]
