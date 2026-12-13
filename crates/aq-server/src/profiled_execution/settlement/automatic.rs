@@ -20,6 +20,7 @@ use uuid::Uuid;
 
 pub(super) mod checkpoint;
 pub(super) mod deliverable;
+mod evidence_only;
 pub(super) mod failed_checkpoint;
 pub(crate) mod independent;
 pub(super) mod publication_retry;
@@ -157,7 +158,7 @@ async fn settle_after_record_at(
     if let Some(row) = &existing {
         let s = status(row)?;
         match s.disposition {
-            AutoDisposition::Confirmed => {
+            AutoDisposition::Confirmed | AutoDisposition::EvidenceOnly => {
                 tx.commit().await.map_err(db)?;
                 return Ok(Some(s));
             }
@@ -243,6 +244,11 @@ async fn settle_after_record_at(
         tx.commit().await.map_err(db)?;
         Box::pin(replacement_facts_after_rework(state, report_id)).await;
         return Ok(Some(s));
+    }
+    if verdict == Verdict::Complete && evidence_only::designated(state, &r) {
+        let settlement = evidence_only::record(state, &mut tx, &r, "default_policy").await?;
+        tx.commit().await.map_err(db)?;
+        return Ok(Some(settlement));
     }
     let time = now(state)?;
     let (disposition, reason) = match verdict {
@@ -1231,6 +1237,7 @@ pub(super) async fn complete_at(
 ) -> Result<Settled> {
     let settled = |s: &AutoSettlement| match s.disposition {
         AutoDisposition::Confirmed => Settled::Completed,
+        AutoDisposition::EvidenceOnly => Settled::EvidenceOnly,
         AutoDisposition::Prepared | AutoDisposition::Possible => Settled::Pending,
         AutoDisposition::Held | AutoDisposition::ReworkRequired => Settled::Stale,
     };
@@ -1326,6 +1333,11 @@ pub(super) async fn complete_at(
     }
     if let Some(receipt) = &correction {
         reviewed_revision::check_basis(state, &mut tx, &r, receipt).await?;
+    }
+    if evidence_only::designated(state, &r) {
+        evidence_only::record(state, &mut tx, &r, "playbook").await?;
+        tx.commit().await.map_err(db)?;
+        return Ok(Settled::EvidenceOnly);
     }
     let overlap = correction
         .as_ref()
