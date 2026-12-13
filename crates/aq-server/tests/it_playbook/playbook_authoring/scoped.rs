@@ -2,6 +2,69 @@ use super::*;
 
 const LIBRARY: &str = "/api/playbooks";
 
+#[tokio::test]
+async fn library_migration_copies_builtin_documents_and_preserves_legacy_records() {
+    use aq_server::test_support::migrate_profile;
+
+    // The migration renumbering script rewrites this constant on integration.
+    const FORMAT: u32 = 280;
+    let db = TestDb::create().await;
+    let pool = db.pool().await;
+    migrate_profile(&pool, FORMAT - 1).await.unwrap();
+    sqlx::query(
+        "UPDATE role_settings SET delivery_markdown='Delivery policy',
+         routing_markdown='Routing policy' WHERE singleton",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO playbook_sources(id,kind,binding,scope,purpose,judgment_purpose,
+         commands,events,capabilities,facts,revision,updated_at_ms)
+         SELECT id,'builtin','aq.'||id,'project','Installed policy','playbook_call',
+         '[]','[]','[]','[]',7,123 FROM unnest(ARRAY['delivery','routing']) AS id",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let before: Vec<Value> =
+        sqlx::query_scalar("SELECT to_jsonb(s) FROM playbook_sources s ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let settings: Value = sqlx::query_scalar("SELECT to_jsonb(r) FROM role_settings r")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    migrate_profile(&pool, FORMAT).await.unwrap();
+    let after: Vec<Value> = sqlx::query_scalar(
+        "SELECT to_jsonb(s)-'name'-'description_markdown' FROM playbook_sources s ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(after, before);
+    let documents: Vec<(String, String)> =
+        sqlx::query_as("SELECT id,description_markdown FROM playbook_sources ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        documents,
+        vec![
+            ("delivery".into(), "Delivery policy".into()),
+            ("routing".into(), "Routing policy".into()),
+        ]
+    );
+    let unchanged: Value = sqlx::query_scalar("SELECT to_jsonb(r) FROM role_settings r")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(unchanged, settings);
+    assert_eq!(runs(&pool).await, 0);
+}
+
 fn api_without_database() -> Api {
     let pool = sqlx::postgres::PgPoolOptions::new()
         .connect_lazy("postgresql://localhost/unused")
