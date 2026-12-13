@@ -8,6 +8,7 @@ Routes:
 - `GET /api/human/projects/{project}/tasks/{task}`
 - `GET /api/human/projects/{project}/tasks/{task}/graph?limit=200`
 - `GET /api/human/projects/{project}/tasks/{task}/work`
+- `GET /api/human/projects/{project}/tasks/{task}/admission`
 - `GET /api/human/projects/{project}/tasks/{task}/history?cursor=...`
 - `GET /api/human/projects/{project}/tasks/{task}/summary`
 - `GET /api/human/projects/{project}/tasks/{task}/comments?limit=50&cursor=...`
@@ -21,6 +22,8 @@ Limits: list default 25 / max 64; q nonempty <=256 bytes and no controls; cursor
 Graph view is depth 1 with up to `limits.graph.context_relationship_limit` nodes (default and maximum 200, set through `settings.profiles.limits.set`), <=256 retained edges and a 262144-byte upstream budget. It filters cross-kind nodes/edges and reports truncation when the neighborhood cannot be represented. Nodes and edges retain exact graph-owned revisions. Full response <=1 MiB. Four running requests (twelve more wait up to 2 seconds, then 503) and a separate four-connection read pool bound this API; total handler timeout 5 seconds. Reads never hold database locks across Graph HTTP.
 
 Ordinary errors use existing AQ `{error,message}` semantics: invalid bounds 400, unauthorized human 401/403, absent project/node 404, cursor/binding/authorization drift 409, unavailable/unsupported upstream 503. AQ rechecks the human role and project binding before response delivery. No automatic fallback to mock data or machine routes exists.
+
+`task.admission.inspect` returns the task's Graph readiness and worker admission evidence. `candidate` names a task with live offer assembly. `excluded` includes a typed reason from current admission gates or a recent poll decision with its observation time. `unobserved` reports that no current gate or recent poll decision explained the lack of a candidate. Project supervisors may inspect tasks in their own project's exclusive Graph workspace.
 
 Integration requires mounting `agent_access::human::routes(&state)` inside AQ's protected human router, then publishing `human.graph.read`, `tasks.read`, `knowledge.read` v1 only for eligible Owner access with an installed Graph Runtime. Bootstrap wiring and the actual UI adapter must land together; this module alone does not enable those capabilities.
 

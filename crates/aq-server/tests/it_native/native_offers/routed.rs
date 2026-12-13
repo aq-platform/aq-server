@@ -753,6 +753,7 @@ async fn provider_capacity_honors_a_current_owner_harness_route() {
     let (project, task) = (c.env.lineage.project_id, c.env.lineage.task_id);
     let pool = &c.env.env.pool;
     let work = format!("/api/human/projects/{project}/tasks/{task}/work");
+    let admission = format!("/api/human/projects/{project}/tasks/{task}/admission");
     let capacity = format!("/api/projects/{project}/admission-capacity");
     let read = async |path: &str| {
         let (status, body) =
@@ -786,6 +787,40 @@ async fn provider_capacity_honors_a_current_owner_harness_route() {
     assert_eq!(reason["harnesses"], json!(["antigravity", "opencode"]));
     assert_eq!(read(&capacity).await["candidate_count"], 0);
     assert!(decisions().contains(&(Some(task), "route_all_excluded".into())));
+    c.mode.store(16, Ordering::SeqCst);
+    let inspection = read(&admission).await;
+    let schema: Value = serde_json::from_str(include_str!(
+        "../../../../../protocol/human-graph/v1/schema.json"
+    ))
+    .unwrap();
+    assert!(
+        aq_agent_api::check(&schema, &schema, &inspection),
+        "{inspection}"
+    );
+    assert_eq!(inspection["data"]["graph_ready"], true, "{inspection}");
+    assert_eq!(
+        inspection["data"]["admission"],
+        json!({"state":"excluded","reason":{"code":HARNESS_UNAVAILABLE,
+            "harnesses":["antigravity","opencode"]}}),
+    );
+    let machine = aq_server::build_worker_router_with_owner_app(
+        c.env.env.state.clone(),
+        c.env.env.app.clone(),
+    );
+    use crate::common::supervisor::{supervised, supervisor_token};
+    for scope in [Some(project), None] {
+        let token = supervisor_token(&c.env.env.state, pool, scope).await;
+        let (status, view) = supervised(
+            &machine,
+            &token,
+            "task.admission.inspect",
+            json!({"project_id":project,"task_id":task}),
+        )
+        .await;
+        assert_eq!(status, 200, "{view}");
+        assert_eq!(view["data"]["admission"], inspection["data"]["admission"]);
+    }
+    c.mode.store(0, Ordering::SeqCst);
 
     let wait = async || {
         sqlx::query_as::<_, (i64, i64)>(
@@ -805,9 +840,7 @@ async fn provider_capacity_honors_a_current_owner_harness_route() {
         assert!(offered(&body).is_empty(), "{body}");
         assembled(&c).await;
         assert_eq!(wait().await, parked);
-        let polled = decisions();
-        assert!(!polled.is_empty(), "the scheduler ran");
-        assert!(polled.iter().all(|(id, _)| *id != Some(task)), "{polled:?}");
+        assert_eq!(decisions(), [(Some(task), HARNESS_UNAVAILABLE.into())]);
     }
 
     *c.metadata.lock().unwrap() = json!({"aq:route": owner(&[roles::HARNESS])});

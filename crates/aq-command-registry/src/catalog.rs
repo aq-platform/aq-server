@@ -211,6 +211,9 @@ pub fn catalog() -> Vec<CommandSpec> {
                     "/v1/supervisor/read/api/human/projects/{project}/tasks/{node}/graph"
                 }
                 "task.work" => "/v1/supervisor/read/api/human/projects/{project}/tasks/{node}/work",
+                "task.admission.inspect" => {
+                    "/v1/supervisor/read/api/human/projects/{project}/tasks/{node}/admission"
+                }
                 "task.history" => {
                     "/v1/supervisor/read/api/human/projects/{project}/tasks/{node}/history"
                 }

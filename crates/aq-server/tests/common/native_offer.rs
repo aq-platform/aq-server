@@ -245,12 +245,13 @@ async fn setup_with(
             } else if uri.path().ends_with(&format!("/nodes/{second_task}")) {
                 second
             } else if uri.path().ends_with(&format!("/nodes/{task}/readiness"))
-                && [14, 15].contains(&mode)
+                && [14, 15, 16].contains(&mode)
             {
-                // Graph's blocker aggregate: 120 completed blockers, plus one
-                // open one in mode 15. Other modes answer no aggregate.
+                // Modes 14 and 15 have 120 completed blockers, plus one open
+                // in mode 15. Mode 16 has an empty, ready aggregate.
                 let open: Vec<Uuid> = (mode == 15).then(|| open_blocker(task)).into_iter().collect();
-                json!({"ready":open.is_empty(),"total_blockers":120 + open.len(),"satisfied_blockers":120,
+                let completed = if mode == 16 { 0 } else { 120 };
+                json!({"ready":open.is_empty(),"total_blockers":completed + open.len(),"satisfied_blockers":completed,
                     "unsatisfied_blocker_ids":open,"unsatisfied_blockers_truncated":false})
             } else if uri.path().ends_with(&format!("/nodes/{task}/relationships"))
                 && mode == 14
