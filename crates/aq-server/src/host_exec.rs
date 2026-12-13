@@ -172,7 +172,7 @@ async fn admit(
     .await?;
     let refusal = if !enabled {
         Some(Status::Disabled)
-    } else if call.request().mentions_credentials(&[]) {
+    } else if call.request().mentions_credentials(&[], None) {
         Some(Status::CredentialPath)
     } else if socket.is_none() {
         Some(Status::NotConfigured)

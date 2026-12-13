@@ -2,7 +2,7 @@
 use serde::{Deserialize, Serialize};
 use std::{
     io,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     time::Duration,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -49,7 +49,7 @@ impl Request {
             })
     }
 
-    pub fn mentions_credentials(&self, paths: &[PathBuf]) -> bool {
+    pub fn mentions_credentials(&self, paths: &[PathBuf], cwd: Option<&Path>) -> bool {
         // The filesystem and dedicated UID enforce access even when a path is
         // computed by a shell expression. This check labels direct requests.
         let command = self.command.replace(['\'', '"', '\\'], "");
@@ -72,15 +72,34 @@ impl Request {
                     .any(|word| {
                         word.starts_with("/proc/")
                             || word.split('/').any(|part| names.contains(&part))
-                            || paths.iter().any(|path| {
-                                word == path.to_string_lossy()
-                                    || Path::new(word).starts_with(path)
-                                    || word
-                                        == path.file_name().unwrap_or_default().to_string_lossy()
-                            })
+                            || mentions_configured_path(Path::new(word), paths, cwd)
                     })
             })
     }
+}
+
+fn mentions_configured_path(word: &Path, paths: &[PathBuf], cwd: Option<&Path>) -> bool {
+    if paths.is_empty() || word.as_os_str().is_empty() {
+        return false;
+    }
+    let normalized = cwd.map(|cwd| {
+        let mut normalized = PathBuf::new();
+        for component in cwd.join(word).components() {
+            if component == Component::ParentDir {
+                normalized.pop();
+            } else {
+                normalized.push(component);
+            }
+        }
+        normalized
+    });
+    paths.iter().any(|path| {
+        word.starts_with(path)
+            || path.file_name().is_some_and(|name| word == Path::new(name))
+            || normalized
+                .as_ref()
+                .is_some_and(|word| word.starts_with(path))
+    })
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]

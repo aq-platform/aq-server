@@ -46,8 +46,9 @@ Project supervisors and worker attempts receive a typed scope refusal.
    redaction reads UTF-8 files up to 64 KiB, including JSON string values.
    Keep the execution account unable to read credentials through filesystem
    permissions as well. The host refuses direct references to known credential
-   names or configured paths. Shell commands and reasons belong in the audit
-   trail. Keep credential values out of both.
+   names or configured paths, including paths relative to the command's working
+   directory. Shell commands and reasons belong in the audit trail. Keep
+   credential values out of both.
 4. Run `systemctl daemon-reload` and `systemctl enable --now aq-host-exec.service`.
    Mount the **directory** containing the socket read-only into a containerized
    aq-server and grant the server process the socket group's numeric GID.

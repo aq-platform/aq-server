@@ -137,7 +137,7 @@ impl Runner {
     async fn run(&self, request: Request, cancel: impl std::future::Future<Output = ()>) -> Result {
         let cwd = request.cwd.as_deref().map(Path::new).unwrap_or(&self.home);
         let result = |status| Result::empty(status, Some(cwd.to_string_lossy().into_owned()));
-        if request.mentions_credentials(&self.config.credential_paths) {
+        if request.mentions_credentials(&self.config.credential_paths, Some(cwd)) {
             return result(Status::CredentialPath);
         }
         let Ok(resolved) = cwd.canonicalize() else {
@@ -149,7 +149,9 @@ impl Runner {
         if !resolved.is_dir() || resolved.to_str().is_none() {
             return result(Status::InvalidCwd);
         }
-        if paths.iter().any(|path| resolved.starts_with(path)) {
+        if paths.iter().any(|path| resolved.starts_with(path))
+            || request.mentions_credentials(&paths, Some(&resolved))
+        {
             return result(Status::CredentialPath);
         }
         let unit = format!("aq-host-exec-{}.service", Uuid::new_v4());
@@ -474,7 +476,9 @@ mod tests {
     #[tokio::test]
     async fn direct_credential_paths_are_refused_and_file_values_are_scrubbed() {
         let dir = tempfile::tempdir().unwrap();
-        let credential_path = dir.path().join("provider-store");
+        let stores = dir.path().join("stores");
+        fs::create_dir(&stores).unwrap();
+        let credential_path = stores.join("provider-store");
         let raw_secret = ["opaque", "file", "value"].join(":");
         let provider_key = ["sk", "-", "unitTestValue", "1234567890"].concat();
         let admin_token = ["aqsv1", "_", &"ab".repeat(32)].concat();
@@ -499,6 +503,8 @@ mod tests {
         for command in [
             "cat auth.json".to_string(),
             format!("cat '{}'", credential_path.display()),
+            "cat stores/provider-store".to_string(),
+            "cat stores/../stores/provider-store".to_string(),
         ] {
             let result = runner.run(Request { command, cwd: None }, ready(())).await;
             assert_eq!(result.status, Status::CredentialPath);
