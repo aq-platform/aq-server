@@ -56,7 +56,7 @@ pub(crate) async fn result_retry_hold(
              SELECT 1 FROM task_fresh_starts f WHERE f.task_id=$1 AND f.attempt_id=p.attempt_id
            ) OR x.receipt->>'reason'<>'hold_expired' THEN NULL
            WHEN d.decision='held' THEN 'held'
-           WHEN x.attempt_id IS NOT NULL THEN 'retry'
+           WHEN x.attempt_id IS NOT NULL AND h.report_id IS NOT NULL THEN 'retry'
            -- Delivery can project an earlier return after redispatch. Only the
            -- settlement establishes when policy authorized the retry.
            WHEN q.created_at IS NOT NULL AND
