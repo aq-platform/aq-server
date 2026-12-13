@@ -1,4 +1,4 @@
-//! Bounded independent cleanup of unowned staging reservations.
+//! Bounded reconciliation of orphaned and settled source exports.
 use crate::{AppState, authz::RequireOwner, error::AppError};
 use axum::{Json, Router, extract::State, routing::post};
 use serde::Deserialize;
@@ -112,7 +112,7 @@ pub(in crate::profiled_execution) async fn release_offer(
     use aq_history_caps::source_exports as storage;
     storage::set_timeouts(&mut owner).await.map_err(db)?;
     storage::lock_staging(&mut owner).await.map_err(db)?;
-    storage::orphans::release_owned(
+    let released = storage::orphans::release_owned(
         &mut owner,
         operation,
         project,
@@ -121,7 +121,11 @@ pub(in crate::profiled_execution) async fn release_offer(
     )
     .await
     .map_err(db)?;
-    owner.commit().await.map_err(db)
+    owner.commit().await.map_err(db)?;
+    if released && let Err(error) = super::deletions::drain(state, Some(operation)).await {
+        tracing::warn!(%operation, ?error, "released source bundle deletion deferred");
+    }
+    Ok(())
 }
 
 /// Dry run and release use the same current eligibility predicate and locks.
@@ -145,7 +149,28 @@ pub async fn reconcile(state: &AppState, dry_run: bool, actor: &str) -> Result<V
     .await
     .map_err(crate::error::db)?;
     tx.commit().await.map_err(crate::error::db)?;
-    Ok(json!({"dry_run":dry_run,"max_age_ms":age,"items":items}))
+    let bundles = if dry_run {
+        let operations = items
+            .iter()
+            .map(|item| (item.operation_id, item.project_id))
+            .collect();
+        super::deletions::preview(state, operations).await?
+    } else {
+        super::deletions::drain(state, None).await?
+    };
+    let released = items.iter().filter(|item| item.released).count();
+    if !dry_run && (released > 0 || bundles.bundles > 0) {
+        tracing::info!(
+            released_exports = released,
+            deleted_bundles = bundles.bundles,
+            deleted_bytes = bundles.bytes,
+            "source exports reconciled"
+        );
+    }
+    Ok(json!({
+        "dry_run":dry_run,"max_age_ms":age,"items":items,
+        "released_exports":released,"bundle_deletions":bundles,
+    }))
 }
 
 pub(crate) fn routes() -> Router<AppState> {

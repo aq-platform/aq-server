@@ -949,3 +949,6 @@ async fn independent_housekeeping_reaps_orphans_on_successive_ticks_without_exec
 
 #[path = "profiled_source_exports/pressure.rs"]
 mod pressure;
+
+#[path = "profiled_source_exports/bundles.rs"]
+mod bundles;
