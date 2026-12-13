@@ -1819,6 +1819,60 @@
     },
     {
       "cli": [
+        "host",
+        "exec"
+      ],
+      "grant": "host.exec",
+      "kind": "mutation",
+      "name": "host.exec",
+      "owner_only": true,
+      "principals": {
+        "supervisor": {
+          "body": "local",
+          "params_digest": "sha256:488143794dd1646bfe5dc7f744adb369e4ab74c159d10a38ab2dc797c012382c",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "command": {
+                "maxLength": 8192,
+                "minLength": 1,
+                "type": "string"
+              },
+              "cwd": {
+                "description": "Absolute host working directory, or omit for the execution user's home",
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "reason": {
+                "maxLength": 1024,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation_id",
+              "reason",
+              "command"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/v1/commands/host.exec"
+          }
+        }
+      },
+      "summary": "Run a bounded shell command on the AQ host as the dedicated host user. Global supervisor only, off until the owner enables host_exec_enabled in Settings. Supply a reason and operation_id. Repeat the same request to recover its result.",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
         "intelligence",
         "list"
       ],

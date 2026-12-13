@@ -25,7 +25,7 @@ const SECRET_NAMES: [&str; 11] = [
     "database_url",
 ];
 /// Prefixes of provider keys; a word with one, 16 bytes or longer, is redacted.
-const KEY_PREFIXES: [&str; 9] = [
+const KEY_PREFIXES: [&str; 14] = [
     "sk-",
     "ghp_",
     "gho_",
@@ -35,6 +35,11 @@ const KEY_PREFIXES: [&str; 9] = [
     "github_pat_",
     "glpat-",
     "xox",
+    "aqa_",
+    "aqsv1_",
+    "aqn_",
+    "aqp_",
+    "aqe_",
 ];
 
 /// The last [`KEEP_BYTES`] of one stream; `cut` when earlier bytes were dropped.
@@ -149,7 +154,7 @@ fn fit_front(text: &str, max: usize) -> &str {
 
 /// Removes ANSI escape sequences and every control character but newline and
 /// tab; a carriage return only ends a progress line.
-fn strip_controls(text: &str) -> String {
+pub(crate) fn strip_controls(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
