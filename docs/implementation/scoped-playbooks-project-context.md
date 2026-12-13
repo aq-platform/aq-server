@@ -1,8 +1,8 @@
 # Scoped playbooks S4: project reads
 
 `aq-server/scoped_playbooks` is off by default and forwards to the playbook
-host and domain crates. There is still one namespace, engine owner, catalog,
-and set of bindings. No playbook kinds, command allowlists, call restrictions,
+authoring, host and domain crates. There is still one namespace, engine owner,
+catalog, and set of bindings. No playbook kinds, command allowlists, call restrictions,
 settings, or timing limits are added.
 
 With the flag, an inspection query or dashboard action checks the requested
