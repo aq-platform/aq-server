@@ -2,7 +2,8 @@
 //! `task.retry` authorizes the lineage it starts. Delivery's automatic
 //! recovery of a failed check (`work.return`, then a replacement without an
 //! action of its own) carries that authorization, so the recovery's result is
-//! not held as `actorless_lineage`. A chain without any action still is.
+//! not held as `actorless_lineage`. Legacy rework without any authorization
+//! still is; recorded automatic policy retries also authorize a launch.
 use super::*;
 use aq_delivery::result_guard::ACTORLESS_LINEAGE;
 
@@ -53,7 +54,7 @@ async fn released_retry(tx: &mut sqlx::PgConnection, env: &AutoEnv, predecessor:
 /// result failed a check and was returned), then the fixture's attempt, the
 /// automatic recovery that finished. Answers the recovery result's hold.
 async fn recovery_after_failed_check(retry: bool) -> (AutoEnv, Settled, Option<String>) {
-    recovery_after_failure(retry, false).await
+    recovery_after_failure(retry, false, false).await
 }
 
 /// An execution failure may never reach settlement. Its B4 release is the
@@ -61,6 +62,7 @@ async fn recovery_after_failed_check(retry: bool) -> (AutoEnv, Settled, Option<S
 async fn recovery_after_failure(
     retry: bool,
     execution_failure: bool,
+    retained_result: bool,
 ) -> (AutoEnv, Settled, Option<String>) {
     let env = auto_env("not_required", axum::http::StatusCode::OK).await;
     let pool = env.f.db.pool().await;
@@ -78,6 +80,32 @@ async fn recovery_after_failure(
     } else {
         // The scheduler's first attempt also failed a check and was returned.
         returned_for_checks(&mut tx, released).await;
+    }
+    if retained_result {
+        // Execution recovery may have retained a report without ever settling it.
+        // Preserve that distinction: a no-result release is itself authorized
+        // by current policy, while this edge must inherit earlier authorization.
+        let report = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO profiled_result_reports
+            SELECT (jsonb_populate_record(NULL::profiled_result_reports,to_jsonb(r)||
+                jsonb_build_object('attempt_id',$2::uuid,'report_id',$3::uuid,
+                    'operation_id',$4::uuid))).*
+            FROM profiled_result_reports r WHERE r.report_id=$1",
+        )
+        .bind(env.report.report_id)
+        .bind(retried)
+        .bind(report)
+        .bind(Uuid::new_v4())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO profiled_result_heads(attempt_id,report_id) VALUES($1,$2)")
+            .bind(retried)
+            .bind(report)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
     }
     if execution_failure {
         sqlx::query("INSERT INTO profiled_replacement_releases(attempt_id,task_id,reason,
@@ -120,7 +148,7 @@ async fn recovery_after_failure(
 
 #[tokio::test]
 async fn a_recovery_of_a_retried_execution_failure_can_return_after_its_required_check_fails() {
-    let (env, settled, reason) = recovery_after_failure(true, true).await;
+    let (env, settled, reason) = recovery_after_failure(true, true, true).await;
     assert_ne!(reason.as_deref(), Some(ACTORLESS_LINEAGE));
     assert_eq!(settled, Settled::Returned);
     assert_eq!(
@@ -139,8 +167,15 @@ async fn a_recovery_of_a_retried_execution_failure_can_return_after_its_required
 }
 
 #[tokio::test]
-async fn an_execution_recovery_without_any_owner_action_is_still_held_actorless() {
-    let (_, settled, reason) = recovery_after_failure(false, true).await;
+async fn a_recorded_no_result_recovery_can_return_without_an_owner_retry() {
+    let (_, settled, reason) = recovery_after_failure(false, true, false).await;
+    assert_ne!(reason.as_deref(), Some(ACTORLESS_LINEAGE));
+    assert_eq!(settled, Settled::Returned);
+}
+
+#[tokio::test]
+async fn an_execution_recovery_with_a_result_but_no_authorization_is_still_held_actorless() {
+    let (_, settled, reason) = recovery_after_failure(false, true, true).await;
     assert_eq!(reason.as_deref(), Some(ACTORLESS_LINEAGE));
     assert_eq!(settled, Settled::Stale);
 }

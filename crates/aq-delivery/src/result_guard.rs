@@ -53,22 +53,11 @@ enum RunStart {
 }
 
 /// A wait handoff continues the same run. Every other successor needs an
-<<<<<<< HEAD
-/// actual owner retry or fresh start of its predecessor, or must be the
-/// automatic recovery of a predecessor whose own lineage had one: delivery's
-/// `work.return` (for example after `checks_failed`) and settlement rework
-/// replace the attempt without an action, and the lineage stays authorized
-/// by the action that started it (task 0890c907-cb15-4970-91bc-20261210e151).
-/// Execution recovery instead records `profiled_replacement_releases`, even
-/// when no result reached settlement. That release also carries the lineage's
-/// authorization; it does not supply a new owner action or reset its budget.
-/// A chain with no owner or supervisor action anywhere is held, including
-/// a recovery of the scheduler's first attempt. Read launch and action
-/// history so results retained by older servers get the same check.
-=======
 /// owner action or a recorded automatic policy decision. Legacy rework rows
 /// without the policy's full evidence continue the predecessor's lineage.
->>>>>>> refs/remotes/central/main
+/// Execution recovery can leave a replacement release without a settlement;
+/// when a result exists, that release also continues the predecessor's
+/// authorization instead of granting a new action or resetting its budget.
 async fn actorless(db: &mut PgConnection, task: Uuid, attempt: Uuid) -> sqlx::Result<bool> {
     let mut seen = std::collections::HashSet::new();
     let mut current = attempt;
@@ -119,12 +108,10 @@ async fn run_start(db: &mut PgConnection, task: Uuid, attempt: Uuid) -> sqlx::Re
            ) OR EXISTS(
              SELECT 1 FROM profiled_stopped_dispositions s WHERE s.task_id=$1 AND s.attempt_id=pr.attempt_id
                AND (s.receipt->>'recorded_at_ms')::bigint < l.offer_expires_at_ms
-<<<<<<< HEAD
-           )), (EXISTS(
-=======
            ) OR EXISTS(
              SELECT 1 FROM profiled_replacement_releases r
-             WHERE r.attempt_id=pr.attempt_id AND r.recorded_at_ms<l.offer_expires_at_ms
+             WHERE r.attempt_id=pr.attempt_id AND r.task_id=$1
+               AND r.recorded_at_ms<l.offer_expires_at_ms
                AND NOT EXISTS(SELECT 1 FROM profiled_result_heads h WHERE h.attempt_id=pr.attempt_id)
            ) OR EXISTS(
              SELECT 1 FROM checkpoint_continuation_requests c WHERE c.predecessor=pr.attempt_id
@@ -135,8 +122,7 @@ async fn run_start(db: &mut PgConnection, task: Uuid, attempt: Uuid) -> sqlx::Re
              LEFT JOIN delivery_decisions d ON d.result_id=s.report_id AND d.task_id=$1
              WHERE h.attempt_id=pr.attempt_id AND s.updated_at_ms<l.offer_expires_at_ms
                AND {RECORDED_POLICY_RETRY_SQL}
-           )), EXISTS(
->>>>>>> refs/remotes/central/main
+           )), (EXISTS(
              SELECT 1 FROM profiled_auto_settlements s
              WHERE s.attempt_id=pr.attempt_id AND s.disposition='rework_required'
                AND s.updated_at_ms < l.offer_expires_at_ms
