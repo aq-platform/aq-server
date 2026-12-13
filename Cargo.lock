@@ -712,6 +712,7 @@ dependencies = [
  "aq-project-policy",
  "aq-role-settings",
  "aq-routing",
+ "aq-row-retention",
  "aq-session-protocol",
  "aq-stall-ladder",
  "async-trait",
@@ -1011,6 +1012,7 @@ name = "aq-row-retention"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aq-role-settings",
  "aq-stall-ladder",
  "async-trait",
  "serde",
