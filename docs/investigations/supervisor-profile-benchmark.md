@@ -49,6 +49,31 @@ listed only the aq-dashboard checkout. `session/mod.rs` still calls
 `self.renew(...)` before `self.deliver(...)`, and `aq-role-settings`
 (`supervisor.rs`) still defaults to 150,000 renew tokens and 65,536 notes bytes.
 
+Re-checked on 2026-12-13 against the supplied merged tree (main
+`24b055a38d5facace7cfc6fcd49b22bf37cee030`). The telemetry dependency is now
+present in source: `session.supervisor.telemetry` is registered in
+`crates/aq-command-registry/src/catalog/dashboard.rs`, and
+`docs/operations/supervisors.md` documents wake, turn, model/tool, cache and
+lifecycle records with sequence paging and time windows. However,
+`/opt/aq/bin/aq commands` succeeds and still does **not** grant that command,
+`session.events`, `session.usage`, diagnostics or profile reads to this worker.
+Source availability is not scoped runtime access. The same attempt's
+`/opt/aq/bin/aq task workspace targets` succeeds and lists only aq-dashboard;
+`DATABASE_URL` is unset. No benchmark supervisor target or resolved control
+profile is available through those interfaces, so matched samples remain
+**0 per candidate**. No ungranted telemetry route was called.
+
+The earlier retry notes' reference to `self.renew(...)` is not evidence of
+context renewal: that method renews credentials. The relevant context-renewal
+branch is the idle-point `Stage::Warn` / `Stage::Wait` / `Stage::Due` handling,
+which still stops and returns through `RestartMode::Fresh` before delivery.
+The bounded-notes and idle-only context-renewal proposals below remain
+unmeasured proposals. No production settings were changed.
+
+The historical owner-decision reference above is abbreviated.
+`/opt/aq/bin/aq question show 8a3f5d21` fails argument validation (a full UUID is
+required), so its current status was not verified in this attempt.
+
 So no latency, tool count, cache-usage or quality number is reported here, and
 **no profile change is recommended**: the quality gate below has not been
 passed. The rest of this document is the executable protocol, plus the notes
