@@ -1,5 +1,6 @@
 //! Pure deterministic selection over bounded snapshots. No inputs confer authority.
 //! Server-owned adapters authenticate facts and recheck them at actual admission.
+pub mod antigravity_quota;
 mod candidate_core;
 mod credential_policy;
 pub use credential_policy::*;

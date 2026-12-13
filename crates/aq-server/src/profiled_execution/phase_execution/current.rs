@@ -66,7 +66,8 @@ fn pin(id: String, version: u64, hash: Digest) -> Result<ArtifactRef, AppError> 
 }
 fn relevant(o: &AvailabilityObservation, c: &ConcreteChoice, revision: u64, node: Uuid) -> bool {
     let s = &o.scope;
-    s.credential_profile == c.credential_profile
+    o.antigravity_quota.is_none()
+        && s.credential_profile == c.credential_profile
         && s.credential_revision == revision
         && s.provider == c.provider
         && s.account_reference == c.account_reference
@@ -324,6 +325,10 @@ pub(super) async fn fence_locked(
         return Err(refused());
     }
     super::validate_observation_revisions(&availability, &registry)?;
+    let quota = availability
+        .iter()
+        .filter(|o| crate::intelligence::current_antigravity_quota(&loaded, o));
+    crate::intelligence::fence_antigravity_quota(c, quota, time)?;
     if inventory.observed_at_ms == 0
         || inventory.observed_at_ms > time
         || inventory
@@ -437,6 +442,7 @@ mod tests {
             received_at_ms: 100,
             expires_at_ms: 1000,
             cooldown_until_ms: 100,
+            antigravity_quota: None,
         };
         (s, o)
     }
