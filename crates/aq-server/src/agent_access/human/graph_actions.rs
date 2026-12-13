@@ -98,12 +98,11 @@ pub(crate) trait GraphPayload:
     fn resume_held(&self) -> Option<Uuid> {
         None
     }
-<<<<<<< HEAD
     fn dependency(&self) -> Option<dependency::Change> {
-=======
+        None
+    }
     /// `task.parent.set`, whose refusals need fresh reads of the new parent.
     fn parent_set(&self) -> Option<&TaskParentSet> {
->>>>>>> refs/remotes/central/main
         None
     }
 }

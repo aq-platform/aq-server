@@ -93,6 +93,20 @@ impl Tasks {
             .clone()
     }
 
+    async fn command_read(&self, name: &str, project: Uuid, task: Uuid) -> Value {
+        let request = Request::post(format!("/api/v1/commands/{name}"))
+            .header("x-aq-dev-email", "owner@localhost")
+            .header("x-aq-request", "1")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"params":{"project_id":project,"task_id":task}}).to_string(),
+            ))
+            .unwrap();
+        let (status, body) = self.call(request).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body["data"].clone()
+    }
+
     fn blocker_state(&self, state: &str, deleted: bool) {
         let mut nodes = self.fixture.graph.nodes.lock().unwrap();
         let node = nodes.get_mut(&self.blocker).unwrap();
@@ -134,17 +148,20 @@ async fn cross_project_dependency_follows_live_blocker_and_lists_both_directions
         }])
     );
     assert_eq!(
-        t.read(project, t.subject, "").await["blockers"],
+        t.command_read("task.show", project, t.subject).await["blockers"],
         readiness["blockers"]
     );
-    let reverse = t.read(t.other, t.blocker, "").await;
+    let reverse = t.command_read("task.show", t.other, t.blocker).await;
     assert_eq!(reverse["blocks"][0]["id"], json!(t.subject));
     assert_eq!(reverse["blocks"][0]["project_id"], json!(project));
-    let graph = t.read(project, t.subject, "/graph").await;
+    let graph = t.command_read("task.graph.show", project, t.subject).await;
     assert_eq!(graph["edges"][0]["id"], edge_id);
     assert_eq!(graph["edges"][0]["source"], json!(t.blocker));
     assert_eq!(graph["edges"][0]["target"], json!(t.subject));
     assert_eq!(graph["edges"][0]["project_id"], json!(t.other));
+    assert_eq!(graph["edges"][0]["project_label"], "Blocker project");
+    assert_eq!(graph["edges"][0]["title"], "Finish the prerequisite");
+    assert_eq!(graph["edges"][0]["task_state"], "active");
 
     t.blocker_state("canceled", false);
     assert_eq!(t.readiness().await["state"], "waiting");

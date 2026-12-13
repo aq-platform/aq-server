@@ -8,7 +8,7 @@ use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use uuid::Uuid;
 
-const FORMAT: u32 = 275;
+const FORMAT: u32 = 280;
 /// The work and detail schemas' longest dependency list.
 pub(super) const MAX_DEPENDENCIES: usize = 800;
 

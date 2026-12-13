@@ -20,4 +20,4 @@ CREATE INDEX cross_project_task_dependencies_live_blocker
     ON cross_project_task_dependencies(blocker_project, blocker_task)
     WHERE removed_by_operation IS NULL;
 
-UPDATE meta SET value='275' WHERE key='state_format_version';
+UPDATE meta SET value='280' WHERE key='state_format_version';

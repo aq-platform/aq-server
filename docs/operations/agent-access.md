@@ -105,9 +105,10 @@ and both must be tasks in the batch. The batch is applied atomically.
 
 With `edit_drafts = true`, the attempt can call `task.edit`,
 `task.dependency.add`, `task.dependency.remove` and `task.cancel` on drafts
-in that scope. Both endpoints of a dependency must be in-scope drafts. Supply
-the current task `expected_version`, plus `blocker_id` for adding a
-dependency or `edge_id` and `edge_version` for removing one.
+in that scope. A dependency's subject and any blocker in the same project
+must be in-scope drafts. Supply the current task `expected_version`, plus
+`blocker_id` for adding a dependency or `edge_id` and `edge_version` for
+removing one.
 
 Use `aq commands` to see the attempt's available commands. Invoke the task
 actions through `aq run <command>` or the equivalent `aq task …` commands.
