@@ -12,6 +12,116 @@ use common::{
 };
 use std::sync::{Arc, atomic::Ordering};
 use uuid::Uuid;
+
+#[tokio::test]
+async fn released_failures_do_not_accumulate_metadata_quota() {
+    use aq_history_caps::{Kind, source_exports as storage};
+
+    let (f, mut request, _dir) = setup().await;
+    let pool = f.db.pool().await;
+    common::set_source_limits(&pool, 67_108_864, 65_536).await;
+    let Reservation::Pending(verified) = source_exports::reserve(&f.state, request.clone())
+        .await
+        .unwrap()
+    else {
+        panic!("new reservation")
+    };
+    let fact = synthetic_fact(&verified);
+    source_exports::finalize(&f.state, &verified, &fact)
+        .await
+        .unwrap();
+    request.operation_id = Uuid::new_v4();
+    let Reservation::Pending(live) = source_exports::reserve(&f.state, request.clone())
+        .await
+        .unwrap()
+    else {
+        panic!("live reservation")
+    };
+    let mut conn = pool.acquire().await.unwrap();
+    let baseline = aq_history_caps::usage(
+        &mut conn,
+        Kind::SourceExports,
+        Some(request.project_id),
+        NOW,
+    )
+    .await
+    .unwrap();
+    let request_bytes = request.clone().encode().unwrap().bytes.len() as i64;
+    let pending_bytes = request_bytes + 4_194_304;
+    assert_eq!(baseline.scope_rows, 2);
+    assert_eq!(
+        baseline.scope_bytes,
+        pending_bytes + request_bytes + fact.canonical_bytes().unwrap().len() as i64
+    );
+    let staging = aq_history_caps::staging_used(&mut conn, NOW as i64)
+        .await
+        .unwrap();
+
+    // Twenty failures exceed the 64 MiB cap under the former ten-minute rule.
+    // All operations use the same clock: no expiry or reconciliation can help.
+    assert!(20 * pending_bytes > 67_108_864);
+    for _ in 0..20 {
+        request.operation_id = Uuid::new_v4();
+        assert!(matches!(
+            source_exports::reserve(&f.state, request.clone())
+                .await
+                .unwrap(),
+            Reservation::Pending(_)
+        ));
+        let mut owner = source_exports::orphans::own_operation(&f.state, request.operation_id)
+            .await
+            .unwrap();
+        storage::lock_staging(&mut owner).await.unwrap();
+        assert!(
+            storage::orphans::release_owned(
+                &mut owner,
+                request.operation_id,
+                request.project_id,
+                NOW as i64,
+                "offer_assembly",
+            )
+            .await
+            .unwrap()
+        );
+        owner.commit().await.unwrap();
+        assert_eq!(
+            aq_history_caps::usage(
+                &mut conn,
+                Kind::SourceExports,
+                Some(request.project_id),
+                NOW
+            )
+            .await
+            .unwrap(),
+            baseline
+        );
+        assert_eq!(
+            aq_history_caps::staging_used(&mut conn, NOW as i64)
+                .await
+                .unwrap(),
+            staging
+        );
+    }
+    // The diagnostic reads the same usage above and these pending/release pages.
+    let (pending, totals) = storage::pressure::pending(&mut conn, request.project_id, 64)
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(totals.rows, 1);
+    assert_eq!(totals.metadata_bytes, pending_bytes);
+    assert_eq!(totals.reserved_bytes, live.reserved_bytes() as i64);
+    let releases = storage::pressure::recent_releases(&mut conn, request.project_id, 64)
+        .await
+        .unwrap();
+    assert_eq!(releases.len(), 20);
+    assert!(releases.iter().all(|r| r["charged_bytes"] == 0));
+    request.operation_id = Uuid::new_v4();
+    assert!(matches!(
+        source_exports::reserve(&f.state, request).await.unwrap(),
+        Reservation::Pending(_)
+    ));
+}
+
 #[tokio::test]
 async fn durable_reservation_precedes_io_exact_retry_survives_capacity_without_grant() {
     let (f, request, _dir) = setup().await;
