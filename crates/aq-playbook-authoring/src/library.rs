@@ -337,7 +337,7 @@ async fn remove<S: Server, O, E: From<Error>>(
 }
 
 /// Legacy compiler headers describe the catalog available to a source. Library
-/// records expose the entire catalog and every other playbook, without storing
+/// records expose the entire catalog and every active playbook, without storing
 /// a permitted-command list or a caller policy on the record.
 pub(crate) async fn engine_record(
     pool: &PgPool,
@@ -350,7 +350,7 @@ pub(crate) async fn engine_record(
         crate::compiler::draft::retain_registry(&catalog, &record.commands, &record.events)
             .map_err(|e| Error::Invalid(e.to_string()))?
             .1;
-    record.callees = sqlx::query_scalar("SELECT s.binding FROM playbook_sources s JOIN playbook_authoring_runs r ON r.source_id=s.id AND r.active WHERE s.id<>$1 AND s.deleted_at_ms IS NULL ORDER BY s.binding")
-        .bind(&record.id).fetch_all(pool).await?;
+    record.callees = sqlx::query_scalar("SELECT s.binding FROM playbook_sources s JOIN playbook_authoring_runs r ON r.source_id=s.id AND r.active WHERE s.deleted_at_ms IS NULL ORDER BY s.binding")
+        .fetch_all(pool).await?;
     Ok(record)
 }

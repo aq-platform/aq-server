@@ -25,8 +25,15 @@ async fn library_routes_are_absent_without_the_flag() {
         ("GET", LIBRARY),
         ("POST", LIBRARY),
         ("GET", "/api/playbooks/absent"),
+        ("DELETE", "/api/playbooks/absent?expected_revision=1"),
+        ("GET", "/api/playbooks/absent/description"),
         ("PUT", "/api/playbooks/absent/description"),
         ("POST", "/api/playbooks/absent/compiles"),
+        ("GET", "/api/playbooks/absent/compiles"),
+        ("GET", "/api/playbooks/absent/compiles/1/description"),
+        ("POST", "/api/playbooks/absent/compiles/1/answer"),
+        ("POST", "/api/playbooks/absent/compiles/1/restore"),
+        ("GET", "/api/playbooks/absent/graph"),
     ] {
         assert_eq!(api.call(method, path, None).await.0, 404, "{method} {path}");
     }
@@ -96,6 +103,8 @@ mod enabled {
         )
         .await;
         let body = json!({"name":"Release","scope":{"kind":"server"},"purpose":"Duplicate"});
+        assert_eq!(api.call("POST", LIBRARY, Some(body)).await.0, 409);
+        let body = json!({"name":"Release","scope":{"kind":"project","project_id":project},"purpose":"Duplicate"});
         assert_eq!(api.call("POST", LIBRARY, Some(body)).await.0, 409);
         assert_eq!(runs(&host.pool).await, 0);
         let (status, list) = api
@@ -191,6 +200,10 @@ mod enabled {
         assert_eq!(history["items"][0]["status"], "saved");
         assert_eq!(history["items"][0]["active"], true);
         assert_eq!(api.call("GET", &format!("{path}/graph"), None).await.0, 200);
+        // The callable catalog includes the active playbook itself: there is
+        // no separate policy controlling which playbook may call which.
+        let catalog = authoring::get(&host.pool, id).await.unwrap().unwrap();
+        assert!(catalog.callees.iter().any(|binding| binding == id));
         let before = api.call("GET", &path, None).await.1;
         assert_eq!(before["status"], "compiled");
         let (status, again) = api
@@ -286,7 +299,7 @@ mod enabled {
                 String::new(),
             ),
         ] {
-            sqlx::query("INSERT INTO playbook_library_settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value")
+            sqlx::query("INSERT INTO scoped_playbook_settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value")
                 .bind(key).bind(json!(value)).execute(&host.pool).await.unwrap();
         }
         let path = format!("{LIBRARY}/{id}?expected_revision=1");
@@ -298,7 +311,7 @@ mod enabled {
         assert!(places.contains(&json!({"project_id":null,"role":"delivery"})));
         assert!(places.contains(&json!({"project_id":projects[0],"role":"delivery"})));
         assert!(places.contains(&json!({"project_id":projects[1],"role":"routing"})));
-        sqlx::query("UPDATE playbook_library_settings SET value='\"\"' WHERE value=$1")
+        sqlx::query("DELETE FROM scoped_playbook_settings WHERE value=$1")
             .bind(json!(id))
             .execute(&host.pool)
             .await
@@ -355,6 +368,40 @@ mod enabled {
         assert_eq!(
             refusal["assigned"],
             json!([{"project_id":null,"role":"routing"}])
+        );
+    }
+
+    #[tokio::test]
+    async fn overriding_a_default_releases_the_builtin_and_protects_its_replacement() {
+        let (_db, host, api) = api().await;
+        ensure_builtin(&host.pool, &routing()).await.unwrap();
+        let replacement = create(&api, "Replacement", json!({"kind":"server"})).await;
+        let id = replacement["id"].as_str().unwrap();
+        sqlx::query(
+            "INSERT INTO scoped_playbook_settings(key,value) VALUES('global.playbooks.routing',$1)",
+        )
+        .bind(json!(id))
+        .execute(&host.pool)
+        .await
+        .unwrap();
+        let (status, body) = api
+            .call(
+                "DELETE",
+                &format!("{LIBRARY}/{id}?expected_revision=1"),
+                None,
+            )
+            .await;
+        assert_eq!(status, 409, "{body}");
+        assert_eq!(body["code"], "playbook_assigned");
+        assert_eq!(
+            body["assigned"],
+            json!([{"project_id":null,"role":"routing"}])
+        );
+        assert_eq!(
+            api.call("DELETE", "/api/playbooks/routing?expected_revision=1", None)
+                .await
+                .0,
+            204
         );
     }
 
