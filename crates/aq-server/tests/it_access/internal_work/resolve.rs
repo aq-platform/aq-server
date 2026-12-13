@@ -121,6 +121,7 @@ fn observation(
         received_at_ms: NOW - 10,
         expires_at_ms,
         cooldown_until_ms,
+        antigravity_quota: None,
     }
 }
 
