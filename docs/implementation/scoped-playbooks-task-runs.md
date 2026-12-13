@@ -43,3 +43,14 @@ nesting boundaries and forbidden caller fields, output after engine settlement,
 and `messaging::playbook_runs::task_starts_waits_and_observes_only_own_project_runs`
 against PostgreSQL. The latter checks real task credentials, start replay,
 provenance, zero-wait running/completed outcomes, and project refusals.
+
+The runner changes are a local patch over the pinned aq-playbooks revision
+`c21c35fee1d0e335431c6fb17f2883978eec0d3f`. The source manifest
+`vendor/aq-playbooks-source-0.2.0-c21c35fe.json` records the patched byte lengths
+and SHA-256 hashes for `crates/aq-playbooks-runner/Cargo.toml` (the feature
+declaration) and `crates/aq-playbooks-runner/src/inspection.rs` (gated output).
+Its `local_patches` section preserves their upstream lengths and hashes. The
+upstream archive, archive digest and source revision remain the upstream
+provenance; they do not identify the patched closure. All other files keep
+their upstream hashes. Run `python3 scripts/check-playbook-source.py` to verify
+the complete vendored closure, including the local patch.
