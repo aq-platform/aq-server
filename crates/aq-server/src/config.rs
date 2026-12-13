@@ -179,7 +179,7 @@ impl Default for EnrollmentConfig {
 pub struct WorkersConfig {
     pub heartbeat_interval_secs: u64,
     pub offline_after_secs: u64,
-    /// Silence between harness output/events before H3 requests a stop and hold.
+    /// Initial global.stall_limits.harness_silence_secs; stored Settings take precedence.
     pub harness_silence_secs: u64,
     /// `[workers.heartbeat_log]`: rolling deletion of the heartbeat log.
     pub heartbeat_log: aq_row_retention::HeartbeatLog,

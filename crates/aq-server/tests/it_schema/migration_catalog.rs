@@ -185,3 +185,34 @@ async fn latest_observation_event_has_an_unfiltered_ordered_index() {
     );
     tx.rollback().await.unwrap();
 }
+
+#[tokio::test]
+async fn stall_settings_284_upgrade_leaves_the_toml_seed_to_the_application() {
+    use aq_server::test_support::{TestDb, migrate_profile};
+    let db = TestDb::create().await;
+    let pool = db.pool().await;
+    migrate_profile(&pool, 283).await.unwrap();
+    migrate_profile(&pool, 284).await.unwrap();
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM stall_settings")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+    let store = aq_server::stall::settings::Store(pool.clone());
+    store.seed(21600).await.unwrap();
+    store.seed(3600).await.unwrap();
+    migrate_profile(&pool, 284).await.unwrap();
+    let (value, revision): (serde_json::Value, i64) =
+        sqlx::query_as("SELECT value,revision FROM stall_settings WHERE singleton")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(value["harness_silence_secs"], 21600);
+    assert_eq!(revision, 1);
+    let version: String =
+        sqlx::query_scalar("SELECT value FROM meta WHERE key='state_format_version'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(version, "284");
+}

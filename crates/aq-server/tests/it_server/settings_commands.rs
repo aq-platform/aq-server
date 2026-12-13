@@ -2,6 +2,7 @@
 mod controls;
 mod credentials;
 mod host_exec;
+mod stall;
 mod stores;
 mod values;
 use crate::common::supervisor::supervisor_token;
