@@ -16,7 +16,7 @@ subject to delivery-hold expiry.
 The existing host catalog has no evidence-only success outcome for
 `work.complete`. That command refuses task completion with `stale_result`;
 the separate delivery decision records that publication has settled.
-Migration 0282 extends the two disposition constraints without altering
+Migration 0283 extends the two disposition constraints without altering
 historical results. It does not repair tasks already completed by prior code.
 
 The regression names worker task 385fa29d / PR 261 and exercises recorded-merge
