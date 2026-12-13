@@ -16,6 +16,8 @@ use uuid::Uuid;
 mod delivery;
 mod fixture;
 mod limits;
+#[cfg(feature = "scoped_playbooks")]
+mod playbook_runs;
 mod read_lock;
 mod receipts;
 mod successor;

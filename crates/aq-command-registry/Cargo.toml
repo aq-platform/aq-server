@@ -6,6 +6,7 @@ publish = false
 description = "The AQ command registry (spec 0006 §4): command specs, per-principal dispatch, discovery, commands.json and the route classification"
 
 [features]
+scoped_playbooks = ["aq-agent-grants/scoped_playbooks"]
 default = ["supervisor_full_access"]
 # Supervisors use the owner bridge and command registry by default.
 supervisor_full_access = []

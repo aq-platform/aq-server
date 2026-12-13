@@ -1,0 +1,45 @@
+# Task agents running playbooks (S7)
+
+With `scoped_playbooks`, a task's default grants include `playbook.run.start`,
+`playbook.run.show` and `playbook.run.wait` at `project:self`. Project ceilings,
+profile restrictions and inherited grants still apply. The flag is off by default.
+
+From a task sandbox, use the generic CLI command parameters:
+
+```sh
+aq playbook run start --param playbook_id=review
+aq playbook run wait --param run_id=RUN_ID --param timeout_ms=30000
+aq playbook run show --param run_id=RUN_ID
+```
+
+Start also accepts `entry`, `input` (JSON), and `operation_id`. It selects `main`
+when available, otherwise the sole manual entry; multiple entries require a name.
+A playbook without entries refuses with an explanation. The source ID resolves to
+its active binding. Server sources and sources owned by the caller's project are
+available, including children with their root's ownership. There are no new
+playbook kinds or command restrictions.
+
+The project and `started_by_task` come from the authenticated task binding. A task
+cannot supply another project, provenance, authority or depth. Execution retains
+the live activation's playbook grant. Admission records `started_by_task` and
+`run_depth` atomically; a task-bound operation ID replays its admission.
+
+`global.playbooks.max_run_depth` defaults to 3. An ordinary task starts at depth 1.
+A task created by `work.ensure` inherits the creating run's root admission depth,
+including when the creating run is an engine child call. Its next run adds one.
+Event and owner root admissions have depth 0. Refusals name the Setting. Both
+synchronous work receipts and asynchronous tracked work identify the creating run.
+
+Show and wait first resolve the engine run's root to its retained project. Other
+projects' runs and missing runs answer 404. Wait returns `status`, `outcome` and
+`output`; terminal statuses are `completed`, `failed`, and `cancelled`. An elapsed
+wait returns `{"status":"running","outcome":null,"output":null}`. A zero wait is
+an immediate observation. With the feature enabled, engine inspection retains the
+run's output in history so waiting after settlement still returns it. Public
+human inspection projections continue to omit output.
+
+Focused coverage includes grant/registry discovery, manual-entry selection,
+nesting boundaries and forbidden caller fields, output after engine settlement,
+and `messaging::playbook_runs::task_starts_waits_and_observes_only_own_project_runs`
+against PostgreSQL. The latter checks real task credentials, start replay,
+provenance, zero-wait running/completed outcomes, and project refusals.

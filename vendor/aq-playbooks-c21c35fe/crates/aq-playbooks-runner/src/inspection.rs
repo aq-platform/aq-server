@@ -58,7 +58,14 @@ pub struct InspectionRow {
     pub value: Value,
 }
 pub fn public_run(r: &Run) -> Value {
-    json!({"id":r.id,"artifact":r.artifact,"entry":r.entry,"step":r.step,"status":r.status,"outcome":r.outcome,"reason":r.reason.as_ref().map(|_|"Progress requires attention; see transition receipts and host recovery status"),"root":r.root,"parent":r.parent,"origin":r.origin,"children":r.children,"dependencies":r.dependencies,"pending":r.pending,"visits":r.visits,"admitted_at_ms":r.admitted_at_ms})
+    let value = json!({"id":r.id,"artifact":r.artifact,"entry":r.entry,"step":r.step,"status":r.status,"outcome":r.outcome,"reason":r.reason.as_ref().map(|_|"Progress requires attention; see transition receipts and host recovery status"),"root":r.root,"parent":r.parent,"origin":r.origin,"children":r.children,"dependencies":r.dependencies,"pending":r.pending,"visits":r.visits,"admitted_at_ms":r.admitted_at_ms});
+    #[cfg(feature = "scoped_playbooks")]
+    let value = {
+        let mut value = value;
+        value["output"] = r.output.clone().unwrap_or(Value::Null);
+        value
+    };
+    value
 }
 pub fn public_intent(i: &Intent) -> Value {
     json!({"id":i.id,"run":i.run,"step":i.step,"command":i.command.name,"fingerprint":i.command.fingerprint().ok(),"status":i.status,"handle":i.handle,"reason":i.reason.as_ref().map(|_|"Host detail omitted from public inspection"),"recovery":i.command.recovery,"deadline_at_ms":i.deadline_at_ms,"cancel_requested":i.cancel_requested,"cancel_dispatched":i.cancel_dispatched})
