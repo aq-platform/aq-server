@@ -7,7 +7,8 @@ No production code, settings, deployments, or supervisor sessions were changed.
 Current evidence status (2026-12-09, task revision 14): 81 retained messages,
 72 anchored replies; global accepted-to-post p50/p95 **22.462 / 1542.098 s**,
 project **46.492 / 393.257 s**. Component attribution, cache/context metrics
-and deployed wake-fix verification remain unavailable. Read the dated
+and production wake-suppression verification remain unavailable. Server
+deployment of the wake fixes is attested (see the 2026-12-13 recheck). Read the dated
 follow-ups below for current coverage: the original source observations are
 historical. In particular, bounded inline mail is now present in source, and
 `2d7f4b91` identifies a task rather than a commit.
@@ -611,3 +612,69 @@ Attempt of 2026-12-11, started after the owner overrode the hold
 The criterion is unchanged and remains not met for component attribution,
 cache/context metrics and production wake verification. No production code
 changed.
+
+## Recheck 2026-12-13: telemetry command exists, worker cannot read it
+
+Attempt `4351955f-cf56-51de-8224-e640b5be278c`, 2026-12-13 ~06:00 UTC. The
+runner merged main `8998bb3f` cleanly into retained task commit `0dda9c1b`.
+Prerequisite `923feb59` (supervisor-session telemetry read, PR #693) is
+completed. The owner's 2026-12-13 comment names the deployed command
+`session.supervisor.telemetry`, keyed by `conversation_id`.
+
+**Telemetry access from this worker.**
+`aq run session.supervisor.telemetry --param conversation_id=ea5785f9-3da2-4bf4-8f64-e9558147b2f3 --json`
+answered `owner_only` ("This command has no route for this principal",
+operation `fe855b17-92e0-4d35-8681-e63799c2d67c`). A second call with
+`conversation_id=fa8ec013` got the same answer. `aq commands` for this attempt
+lists no session, telemetry, diagnostics or deployment read. The command is
+supervisor/owner-scoped, so this worker profile cannot export supervisor
+telemetry.
+
+**Deployment evidence now recorded (knowledge
+`6b1f0c2e-4a7d-4e59-9c3a-2f8e1d7b5a90`, project supervisor, 2026-12-11
+~16:40Z).**
+- Deployed aq-server was `6c648d12813601a7c39d090c1b52eb84ada10d21`
+  (boot `35a69f94`, 16:07Z).
+- Task `2d7f4b91` (stale inbox cursor replay) became PR #389, merge
+  `87bd0d93`.
+- Task `ca5f8831` (owner mail behind the throttle; unchanged digests as wakes)
+  became PR #402, merge `aa06139a`.
+- A GitHub compare reports both merges as ancestors of `6c648d12`
+  (`behind_by=0`).
+- The server-side fixes were therefore deployed as of 2026-12-11. Fleet worker
+  install revisions are **not** verified.
+- The same record notes, qualitatively, that unchanged-findings digests still
+  reach the project supervisor as inline mail and wake it (16:06Z digest, 9
+  findings all unchanged). Deployment-verification nudges also wake it. This
+  is not quantified. Without per-turn wake-cause telemetry it can be neither
+  confirmed nor refuted as a suppression failure.
+
+**Still unavailable to this profile.**
+
+| Interval or metric | Status |
+| --- | --- |
+| Accepted to first post, accepted to ack, ack to post (p50/p95) | Measured: 81 messages, 72 pairs; values unchanged (top of this doc) |
+| Delivery/notifier delay | Unavailable: needs per-turn delivery timestamps |
+| Idle wait / input throttle | Unavailable |
+| Harness startup/resume | Unavailable |
+| Model think time; tool round trips | Unavailable |
+| Token usage, cache read/write, context size | Unavailable |
+| Restart/adoption repeat-cursor wakes | Unverified in production; source tests only |
+| Unchanged-digest wake suppression | Unverified; qualitative counter-indication above |
+| Server revision contains wake fixes | Attested by knowledge `6b1f0c2e` |
+| Fleet worker revisions | Unverified |
+
+**Handoff.** One request went to the global supervisor: message
+`18147b45-327a-474d-b75e-1f89557568f9`, operation
+`dc8fe8a3-07c8-4fc5-b2d0-73bf1180ddc1`, disposition `queued`. It asks the
+supervisor to run `session.supervisor.telemetry` for conversations
+`ea5785f9`, `fa8ec013` and `0890c907` over the sample window, including one
+restart/adoption and two unchanged-digest intervals, and to save the rows and
+the fleet revisions as project knowledge. A later attempt, or a profile with
+that read, can then compute the component split from those rows without double
+counting. `aq message inbox` returned zero messages at the start of this
+attempt. No production code, setting or task state was changed.
+
+Checks: `python3 docs/investigations/supervisor-latency-summary.py` exit 0,
+same 81 messages, 72 pairs and p50/p95. No Rust code changed, so no cargo
+check was rerun.
