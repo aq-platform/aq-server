@@ -64,13 +64,21 @@ impl Operation {
         request: &aq_command_registry::CommandRequest,
     ) -> Option<Self> {
         let id = request.operation_id?;
-        let mut params = json!(request.params);
-        params.sort_all_objects();
-        Some(Self {
+        Some(Self::from_payload(attempt, id, json!(request.params), ""))
+    }
+
+    pub(crate) fn malformed(attempt: Uuid, payload: Value) -> Option<Self> {
+        let id = payload.get("operation_id")?.as_str()?.parse().ok()?;
+        Some(Self::from_payload(attempt, id, payload, "malformed:"))
+    }
+
+    fn from_payload(attempt: Uuid, id: Uuid, mut payload: Value, prefix: &str) -> Self {
+        payload.sort_all_objects();
+        Self {
             attempt,
             id,
-            digest: format!("{:x}", Sha256::digest(params.to_string())),
-        })
+            digest: format!("{prefix}{:x}", Sha256::digest(payload.to_string())),
+        }
     }
 
     async fn replay_from<'e>(

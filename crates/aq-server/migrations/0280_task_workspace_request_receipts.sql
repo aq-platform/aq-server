@@ -10,4 +10,4 @@ CREATE TABLE task_workspace_request_operations (
 );
 CREATE INDEX task_workspace_request_operations_attempt ON task_workspace_request_operations(attempt_id);
 
-UPDATE meta SET value='277' WHERE key='state_format_version';
+UPDATE meta SET value='280' WHERE key='state_format_version';

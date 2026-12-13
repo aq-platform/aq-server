@@ -279,12 +279,25 @@ async fn invoke(
         Some(r) => r,
         None if body.is_empty() => CommandRequest::default(),
         None => {
-            return error(
+            let refusal = error(
                 RefusalCode::InvalidRequest,
                 spec.name,
                 "The body must be a CommandRequest.",
                 request_id,
             );
+            if spec.name == "task.workspace.request"
+                && s.listener == Listener::Machine
+                && let Ok(payload) = serde_json::from_slice::<Value>(&body)
+                && let Ok(agent) = grants::agent_caller(&state, &headers).await
+                && let Some(operation) =
+                    operation::Operation::malformed(agent.ids.attempt_id, payload)
+            {
+                return match operation.retain_refusal(&state, refusal).await {
+                    Ok(response) => response,
+                    Err(e) => e.into_response(),
+                };
+            }
+            return refusal;
         }
     };
     let supervisor_scope = if aq_settings::transport::is_settings(spec.name) {
