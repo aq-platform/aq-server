@@ -6,7 +6,6 @@ use super::*;
 const PULL_REQUEST_INTERVENTION: &str = r#"{"type":"object","additionalProperties":false,"required":["operation_id","project_id","number","reason"],"properties":{"operation_id":{"type":"string","format":"uuid","description":"Your ID for this intervention; repeat it to retry safely"},"project_id":{"type":"string","format":"uuid","description":"The project whose onboarded repository holds the pull request"},"number":{"type":"integer","minimum":1,"maximum":1000000000,"description":"The pull request number"},"reason":{"type":"string","minLength":1,"maxLength":2048,"description":"Why; recorded in the audit log"}}}"#;
 
 pub(super) const COMMANDS: &[CommandSpec] = &[
-<<<<<<< HEAD
     CommandSpec {
         supervisor: Some(Route::post(
             "/api/v1/commands/host.exec",
@@ -22,7 +21,6 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             "Run a bounded shell command on the AQ host as the dedicated host user. Global supervisor only, off until the owner enables host_exec_enabled in Settings. Supply a reason and operation_id. Repeat the same request to recover its result.",
         )
     },
-=======
     owner_write("observation.parser.upload", "intelligence.admin", "Stage bounded archive or transcript chunks for parser qualification; actor-bound and retryable by upload_id and byte_offset; returns next_offset", post_route("/api/intelligence/parsers/upload", &[], r#"{"type":"object","additionalProperties":false,"required":["upload_id","kind","byte_offset","data_base64"],"properties":{"upload_id":{"type":"string","format":"uuid"},"kind":{"enum":["archive","transcript"]},"byte_offset":{"type":"integer","minimum":0},"data_base64":{"type":"string","maxLength":32768,"description":"At most 24576 decoded bytes; retry identical bytes at the same offset"}}}"#)),
 
     read("observation.parser.check", "intelligence.admin", TargetRule::Own, "Report parser drift per harness for every enrolled worker revision against the effective catalog; unknown releases require registration").with_owner(Some(post_route("/api/intelligence/parsers/check", &[], r#"{"type":"object","additionalProperties":false,"properties":{},"required":[]}"#))),
@@ -31,7 +29,6 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     owner_write("observation.parser.rollback", "intelligence.admin", "Roll back a stored parser authorization for new attempts; existing generations keep their frozen authority; retry the same operation_id", post_route("/api/intelligence/parsers/rollback", &[], r#"{"type":"object","additionalProperties":false,"properties":{"operation_id":{"type":"string","format":"uuid"},"change_id":{"type":"string","format":"uuid"},"reason":{"type":"string","minLength":1,"maxLength":2048}},"required":["operation_id","change_id","reason"]}"#)),
     read("observation.parser.verify_fresh", "intelligence.admin", TargetRule::Own, "Verify fresh session.events usage, model attribution, counter basis, unknown reasons and accounting marks under an authorized parser").with_owner(Some(post_route("/api/intelligence/parsers/verify-fresh", &[], r#"{"type":"object","additionalProperties":false,"properties":{"attempt_id":{"type":"string","format":"uuid"},"worker_source_revision":{"type":"string","pattern":"^[0-9a-f]{40}$"},"harness":{"enum":["codex","claude"]},"after_ms":{"type":"integer","minimum":0}},"required":["attempt_id","worker_source_revision","harness","after_ms"]}"#))),
 
->>>>>>> refs/remotes/central/main
     owner_write(
         "source.exports.orphans",
         "source.admin",

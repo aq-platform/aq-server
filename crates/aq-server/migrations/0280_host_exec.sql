@@ -29,4 +29,4 @@ $$;
 CREATE TRIGGER role_settings_cancel_host_exec AFTER UPDATE OF supervisor ON role_settings
     FOR EACH ROW EXECUTE FUNCTION cancel_host_exec_on_disable();
 
-UPDATE meta SET value='277' WHERE key='state_format_version';
+UPDATE meta SET value='280' WHERE key='state_format_version';
