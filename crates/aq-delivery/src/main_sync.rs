@@ -157,8 +157,8 @@ pub fn source_failure(error: &DeliveryError) -> SourceFailure {
         DeliveryError::Transport => SourceFailure::GitTransport,
         DeliveryError::Protocol => SourceFailure::GitProtocol,
         DeliveryError::Database(_) => SourceFailure::SourceDatabase,
-        DeliveryError::GitReadBusy => SourceFailure::GitReadBusy,
-        DeliveryError::GitReadRefused => SourceFailure::GitOperationFailed,
+        DeliveryError::GitReadBusy { .. } => SourceFailure::GitReadBusy,
+        DeliveryError::GitReadRefused { .. } => SourceFailure::GitOperationFailed,
         DeliveryError::ObservationExpired => SourceFailure::ObservationExpired,
         _ => SourceFailure::InvalidObservation,
     }
