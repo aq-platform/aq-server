@@ -319,7 +319,9 @@ pub async fn release_as(
     fresh: Option<&aq_machine_control::fresh::FreshStart>,
     owner_operation: Option<Uuid>,
 ) -> Result<(), AppError> {
-    release_with_policy_input(state, task, replacement, fresh, owner_operation, None).await
+    release_with_policy_input(state, task, replacement, fresh, owner_operation, None)
+        .await
+        .map(|_| ())
 }
 
 pub(crate) async fn release_with_policy_input(
@@ -329,10 +331,7 @@ pub(crate) async fn release_with_policy_input(
     fresh: Option<&aq_machine_control::fresh::FreshStart>,
     owner_operation: Option<Uuid>,
     policy_input: Option<&super::policy_retry::Input>,
-) -> Result<(), AppError> {
-    if !replacement.needs_release && fresh.is_none() && owner_operation.is_none() {
-        return Ok(());
-    }
+) -> Result<bool, AppError> {
     let integration =
         match fresh.filter(|f| f.hold_code == aq_machine_control::fresh::UNPUBLISHED_HOLD) {
             Some(f) => {
@@ -423,7 +422,7 @@ pub(crate) async fn release_with_policy_input(
             return Err(AppError::Conflict(code.into()));
         }
         if !locked.needs_release {
-            return Ok(());
+            return Ok(false);
         }
     }
     if locked.needs_release
@@ -481,7 +480,7 @@ pub(crate) async fn release_with_policy_input(
     if policy_input.is_some() {
         aq_machine_control::skip_memo::forget(task);
     }
-    Ok(())
+    Ok(locked.needs_release)
 }
 
 /// Whether a replacement of `predecessor` observes the project's moving ref, as a new offer

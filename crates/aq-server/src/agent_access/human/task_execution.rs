@@ -204,7 +204,9 @@ async fn fresh_start(
         recorded_at_ms: i64::try_from(now).map_err(|_| AppError::Internal)?,
         project_revision: revision,
     };
-    replacement::release_as(state, task, &r, Some(&f), owner_operation).await?;
+    let created =
+        replacement::release_with_policy_input(state, task, &r, Some(&f), owner_operation, None)
+            .await?;
     fresh::post(
         &state.store.pool,
         aq_task_comments::Thread {
@@ -215,13 +217,23 @@ async fn fresh_start(
         (state.clock)(),
     )
     .await;
-    Ok(released(r.predecessor))
+    Ok(released(r.predecessor, created))
 }
 
-fn released(predecessor: Uuid) -> Outcome {
+/// A retry authorizes release, not creation of an execution attempt. A second
+/// operation observing that release must say that it changed nothing.
+fn released(predecessor: Uuid, created: bool) -> Outcome {
     Outcome::confirmed(
-        vec![existing::entity("replacement_release", predecessor, None)],
-        vec![existing::entity("execution_attempt", predecessor, None)],
+        vec![existing::entity(
+            if created {
+                "replacement_release"
+            } else {
+                "existing_replacement_release"
+            },
+            predecessor,
+            None,
+        )],
+        vec![],
     )
 }
 fn override_confirmed(task: Uuid) -> Outcome {
@@ -261,7 +273,7 @@ async fn expire_retry(state: &AppState, operation: Uuid, task: Uuid) -> Result<O
     .map_err(crate::error::db)?;
     let outcome = || {
         if let Some(predecessor) = predecessor.filter(|_| released) {
-            self::released(predecessor)
+            self::released(predecessor, false)
         } else if overridden {
             override_confirmed(task)
         } else {
@@ -414,7 +426,7 @@ async fn settle(
     .map_err(crate::error::db)?;
     Ok(match receipt {
         None => None,
-        Some((true, Some(predecessor), _)) => Some(released(predecessor)),
+        Some((true, Some(predecessor), _)) => Some(released(predecessor, false)),
         Some((_, _, true)) => Some(override_confirmed(task)),
         Some(_) => Some(Outcome::conflict(
             [("task".to_string(), live.to_string())].into(),
@@ -522,7 +534,7 @@ async fn execute(
             .filter(|a| a.released)
             .and_then(|a| a.predecessor)
         {
-            return Ok(released(previous));
+            return Ok(released(previous, false));
         }
         let prior_override = anchor.as_ref().is_some_and(|a| a.overridden);
         if anchor.as_ref().is_some_and(|a| a.expired((state.clock)())) {
@@ -688,7 +700,7 @@ async fn execute(
                             .await
                             .map_err(crate::error::db)?;
                             tx.commit().await.map_err(crate::error::db)?;
-                            return Ok(released(predecessor));
+                            return Ok(released(predecessor, false));
                         }
                         return Ok(override_confirmed(task));
                     }
@@ -701,7 +713,7 @@ async fn execute(
         {
             return Ok(stale_or_overridden(task, prior_override));
         }
-        replacement::release_with_policy_input(
+        let created = replacement::release_with_policy_input(
             state,
             task,
             r,
@@ -710,7 +722,7 @@ async fn execute(
             policy_input.as_ref(),
         )
         .await?;
-        Ok::<_, AppError>(released(r.predecessor))
+        Ok::<_, AppError>(released(r.predecessor, created))
     };
     run.await.unwrap_or_else(|error| {
         if let AppError::Conflict(reason) = &error {

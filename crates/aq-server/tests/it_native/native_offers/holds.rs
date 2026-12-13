@@ -1147,6 +1147,22 @@ async fn an_owner_retry_overrides_the_never_granted_bound_and_the_task_is_offere
     let (status, body) = poll_offered(&c).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(offered_tasks(&body), [task], "{body}");
+    let successor = super::handoff::sole_offer(&body)
+        .offered
+        .lifecycle_binding
+        .attempt_id;
+    let mut conn = pool.acquire().await.unwrap();
+    assert!(
+        aq_machine_control::owner_retry::single_start_lineage(&mut conn, task, successor)
+            .await
+            .unwrap(),
+        "an override-only retry also grants just one start"
+    );
+    drop(conn);
+    native_offer::fail(&c, successor).await;
+    second_slot(&c).await;
+    nothing_offered(&c).await;
+    assert_eq!(attempts(&c).await, 2);
 }
 
 /// A selector can finish after a retry but before a replacement is offered. Only a
@@ -1830,7 +1846,9 @@ async fn record_delivery_return_settlement(pool: &sqlx::PgPool, predecessor: Uui
         "INSERT INTO profiled_auto_settlements
          (report_id,attempt_id,policy_actor,disposition,reason,evidence,created_at_ms,updated_at_ms)
          VALUES($1,$2,'aq.settlement.default-policy@1','rework_required','checks_failed',
-                '{\"decided_by\":\"playbook\",\"decision\":\"work.return\"}',1000,1000)",
+                '{\"decided_by\":\"playbook\",\"decision\":\"work.return\"}',1000,1000)
+         ON CONFLICT(report_id) DO UPDATE SET disposition=EXCLUDED.disposition,
+           reason=EXCLUDED.reason,evidence=EXCLUDED.evidence,updated_at_ms=EXCLUDED.updated_at_ms",
     )
     .bind(report)
     .bind(predecessor)
@@ -2094,4 +2112,133 @@ async fn owner_gates_survive_server_restart_and_worker_reconnect_after_claim_rel
             assert_eq!(holds::owner_gate(&mut conn, task).await.unwrap(), None);
         }
     }
+}
+
+/// Expire an intervening offer without a grant, using the expiry owner. The
+/// fixture's inventory clock is restored just as in the never-granted test.
+async fn expire_retry_offer(c: &Case, offer: &aq_admission::startup::NativeOffer) {
+    let attempt = offer.offered.lifecycle_binding.attempt_id;
+    c.env.env.time.fetch_add(30_000, Ordering::SeqCst);
+    aq_server::profiled_execution::no_grant::close_expired(
+        &c.env.env.state,
+        c.env.env.node,
+        attempt,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    c.env.env.time.fetch_sub(30_000, Ordering::SeqCst);
+    let mut tx = c.env.env.pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role=replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE profiled_never_granted_closures SET closed_at_ms=closed_at_ms-30000 WHERE attempt_id=$1")
+        .bind(attempt).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+}
+
+/// The incident's gen8 owner retry must not admit the gen9 delivery return.
+/// Repeated retries can acknowledge one pending release; only the next explicit
+/// retry may start the later (gen11 in the incident) run.
+#[tokio::test]
+async fn owner_retry_delivery_return_requires_another_single_start_authorization() {
+    use aq_playbook_domain::delivery_decisions::Settled;
+    use aq_server::profiled_execution::settlement;
+
+    let (mut c, _git, predecessor, _) = delivery_retry_case("checks_failed").await;
+    owner_actions(&mut c).await;
+    let first_operation = Uuid::new_v4();
+    let (_, first) = retry(&c, first_operation, Some("one start")).await;
+    assert_eq!(first["data"]["disposition"], "confirmed", "{first}");
+    assert_eq!(
+        first["data"]["receipt_refs"],
+        serde_json::json!([
+            {"type":"replacement_release", "id":predecessor}
+        ])
+    );
+    assert_eq!(first["data"]["affected_entities"], serde_json::json!([]));
+    let (_, duplicate) = retry(&c, Uuid::new_v4(), Some("same pending retry")).await;
+    assert_eq!(duplicate["data"]["disposition"], "confirmed", "{duplicate}");
+    assert_eq!(
+        duplicate["data"]["receipt_refs"],
+        serde_json::json!([
+            {"type":"existing_replacement_release", "id":predecessor}
+        ])
+    );
+    let stale = aq_server::profiled_execution::replacement::assess_task(
+        &c.env.env.state,
+        c.env.lineage.task_id,
+        (c.env.env.state.clock)().timestamp_millis() as u64,
+    )
+    .await
+    .unwrap()
+    .replacement()
+    .unwrap()
+    .clone();
+    let gen7 = super::node_slots::offered(&c, 2).await;
+    expire_retry_offer(&c, &gen7).await;
+    let gen8 = super::node_slots::offered(&c, 2).await;
+    assert_eq!(
+        gen8.offered.offer.binding.assignment_generation,
+        gen7.offered.offer.binding.assignment_generation + 1
+    );
+    let attempt = gen8.offered.lifecycle_binding.attempt_id;
+    assert!(super::node_slots::poll_slot(&c, 1).await.is_empty());
+    let report = super::handoff::failed_with_push(&mut c, &gen8, &"a".repeat(40)).await;
+    assert!(
+        aq_server::profiled_execution::replacement::release(
+            &c.env.env.state,
+            c.env.lineage.task_id,
+            &stale,
+        )
+        .await
+        .is_err(),
+        "a stale prepared offer cannot reuse the consumed release"
+    );
+    record_delivery_return_settlement(&c.env.env.pool, attempt, report).await;
+    let mut tx = c.env.env.pool.begin().await.unwrap();
+    sqlx::query("SELECT set_config('aq.settlement_owner','aq.settlement-owner.auto.1',true)")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE profiled_auto_settlements SET disposition='held',reason='checks_failed',evidence='{}' WHERE report_id=$1")
+        .bind(report).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms) VALUES($1,$2,'held','checks_failed',1000) ON CONFLICT(result_id) DO UPDATE SET decision='held',reason='checks_failed'")
+        .bind(report).bind(c.env.lineage.task_id).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(
+        settlement::return_by_playbook(&c.env.env.state, report, "checks_failed")
+            .await
+            .unwrap(),
+        Settled::Stale,
+        "delivery cannot authorize an extra start after the owner's one start",
+    );
+    // Retained decisions from before this fix must be fenced at admission too.
+    record_delivery_return_settlement(&c.env.env.pool, attempt, report).await;
+    sqlx::query("INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms) VALUES($1,$2,'returned','checks_failed',1000) ON CONFLICT(result_id) DO UPDATE SET decision='returned',reason='checks_failed'")
+        .bind(report).bind(c.env.lineage.task_id).execute(&c.env.env.pool).await.unwrap();
+    let facts = settlement::record_replacement_facts(&c.env.env.state, report)
+        .await
+        .unwrap();
+    assert!(facts.source_retained && facts.effects_quiescent);
+    nothing_offered(&c).await;
+    assert_eq!(attempts(&c).await, 3, "no unauthorized gen9");
+    let (_, explicit) = retry(&c, Uuid::new_v4(), Some("one more start")).await;
+    assert_eq!(explicit["data"]["disposition"], "confirmed", "{explicit}");
+    let gen10 = super::node_slots::offered(&c, 2).await;
+    expire_retry_offer(&c, &gen10).await;
+    let gen11 = super::node_slots::offered(&c, 2).await;
+    assert_ne!(gen11.offered.lifecycle_binding.attempt_id, attempt);
+    let grant = super::handoff::granted(&mut c, &gen11).await;
+    super::handoff::start(&c, &grant).await;
+    nothing_offered(&c).await;
+    native_offer::fail(&c, gen11.offered.lifecycle_binding.attempt_id).await;
+    nothing_offered(&c).await;
+    assert_eq!(attempts(&c).await, 5);
+    let (_, replay) = retry(&c, first_operation, Some("one start")).await;
+    assert_eq!(
+        replay["data"]["receipt_refs"],
+        first["data"]["receipt_refs"]
+    );
 }
