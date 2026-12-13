@@ -228,7 +228,8 @@ impl GitHubClient {
     /// One GraphQL request (`POST /graphql`; `/api/graphql` beside a GitHub
     /// Enterprise `/api/v3` base), its `data` decoded as `T`. GraphQL reports
     /// a refusal in `errors` with status 200: a rate limit comes back as
-    /// `retryable`, `NOT_FOUND` as `not_found`, anything else as `invalid`
+    /// `retryable`, `NOT_FOUND` as `not_found`, `FORBIDDEN` as status 403,
+    /// anything else as `invalid`
     /// with GitHub's messages.
     pub async fn graphql<T: DeserializeOwned>(
         &self,
@@ -270,6 +271,10 @@ impl GitHubClient {
             return Err(match error["type"].as_str() {
                 Some("RATE_LIMITED") => GitHubApiError::Retryable { reset_at: None },
                 Some("NOT_FOUND") => GitHubApiError::NotFound,
+                Some("FORBIDDEN") => GitHubApiError::Status {
+                    status: 403,
+                    message: message(&bytes),
+                },
                 _ => GitHubApiError::Invalid {
                     message: message(&bytes),
                 },

@@ -170,23 +170,7 @@ impl Session<'_> {
             })
             .await?;
         for run in runs {
-            if !allow_skipped && run["head_sha"].as_str() != Some(sha) {
-                return Err(GitHubApiError::Protocol(
-                    "required check run does not name the requested commit".into(),
-                ));
-            }
-            let Some(name) = run["name"].as_str() else {
-                return Err(GitHubApiError::Protocol("check run without a name".into()));
-            };
-            let state = match (run["status"].as_str(), run["conclusion"].as_str()) {
-                (Some("completed"), Some("success")) => ChecksState::Passed,
-                (Some("completed"), Some("neutral" | "skipped")) if allow_skipped => {
-                    ChecksState::Passed
-                }
-                (Some("completed"), Some(_)) => ChecksState::Failed,
-                _ => ChecksState::Pending,
-            };
-            record(&mut reported, name, run["app"]["id"].as_u64(), state);
+            record_run(&mut reported, &run, sha, allow_skipped)?;
         }
         let statuses = self
             .pages(&format!("/commits/{sha}/status"), |v| {
@@ -214,6 +198,36 @@ impl Session<'_> {
         }
         Ok(reported)
     }
+}
+
+fn record_run(
+    reported: &mut ReportedChecks,
+    run: &Value,
+    sha: &str,
+    allow_skipped: bool,
+) -> GitHubResult<()> {
+    if !allow_skipped && run["head_sha"].as_str() != Some(sha) {
+        return Err(GitHubApiError::Protocol(
+            "required check run does not name the requested commit".into(),
+        ));
+    }
+    let Some(name) = run["name"].as_str() else {
+        return Err(GitHubApiError::Protocol("check run without a name".into()));
+    };
+    // A skipped push job supplies no strict evidence. A successful merge-group
+    // run for this name and App can still satisfy the requirement; skipped-only
+    // requirements remain missing (pending), and real failures still dominate.
+    if !allow_skipped && run["status"] == "completed" && run["conclusion"] == "skipped" {
+        return Ok(());
+    }
+    let state = match (run["status"].as_str(), run["conclusion"].as_str()) {
+        (Some("completed"), Some("success")) => ChecksState::Passed,
+        (Some("completed"), Some("neutral" | "skipped")) if allow_skipped => ChecksState::Passed,
+        (Some("completed"), Some(_)) => ChecksState::Failed,
+        _ => ChecksState::Pending,
+    };
+    record(reported, name, run["app"]["id"].as_u64(), state);
+    Ok(())
 }
 
 /// The array at `key` (or the body itself).
@@ -381,5 +395,80 @@ fn apply_branch_protection(required: &mut RequiredChecks, branch: &Value) {
         for check in checks["checks"].as_array().into_iter().flatten() {
             require_check(required, check, "app_id");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strict_runs_reduce_by_name_and_app() {
+        let sha = "3440045dbbc004e2f22f40cbc42b60b51a366d5b";
+        let names = [
+            "fmt",
+            "clippy",
+            "tests (shard 1/6)",
+            "tests (shard 2/6)",
+            "tests (shard 3/6)",
+            "tests (shard 4/6)",
+            "tests (shard 5/6)",
+            "tests (shard 6/6)",
+        ];
+        let cases: &[(&[&str], ChecksState)] = &[
+            (&["success", "skipped"], ChecksState::Passed),
+            (&["skipped", "success"], ChecksState::Passed),
+            (&["success", "skipped", "failure"], ChecksState::Failed),
+            (&["failure", "skipped", "success"], ChecksState::Failed),
+            (&["success", "skipped", "cancelled"], ChecksState::Failed),
+            (&["cancelled", "skipped", "success"], ChecksState::Failed),
+            (&["skipped"], ChecksState::Pending),
+            (&["skipped", "skipped"], ChecksState::Pending),
+            (&["success", "queued", "skipped"], ChecksState::Pending),
+            (&["success", "neutral"], ChecksState::Failed),
+        ];
+        for name in names {
+            let required = BTreeMap::from([(name.to_owned(), BTreeSet::from([15368]))]);
+            for (conclusions, expected) in cases {
+                let mut reports = ReportedChecks::new();
+                for conclusion in *conclusions {
+                    let run = json!({
+                        "name": name, "head_sha": sha, "app": {"id": 15368},
+                        "status": if *conclusion == "queued" { "queued" } else { "completed" },
+                        "conclusion": conclusion,
+                    });
+                    record_run(&mut reports, &run, sha, false).unwrap();
+                }
+                let (state, failed, _) = evaluate(&required, &reports);
+                assert_eq!(state, *expected, "{name}: {conclusions:?}");
+                assert_eq!(
+                    failed.contains(&name.to_owned()),
+                    *expected == ChecksState::Failed
+                );
+            }
+            // A success from another App cannot satisfy the pinned producer.
+            let mut reports = ReportedChecks::new();
+            for (app, conclusion) in [(15368, "skipped"), (42, "success")] {
+                let run = json!({
+                    "name": name, "head_sha": sha, "app": {"id": app},
+                    "status": "completed", "conclusion": conclusion,
+                });
+                record_run(&mut reports, &run, sha, false).unwrap();
+            }
+            assert_eq!(evaluate(&required, &reports).0, ChecksState::Pending);
+        }
+    }
+
+    #[test]
+    fn skipped_runs_preserve_sha_validation_and_permissive_reads() {
+        let sha = "3440045dbbc004e2f22f40cbc42b60b51a366d5b";
+        let run = json!({
+            "name": "fmt", "head_sha": sha, "app": {"id": 15368},
+            "status": "completed", "conclusion": "skipped",
+        });
+        let mut reports = ReportedChecks::new();
+        assert!(record_run(&mut reports, &run, &"a".repeat(40), false).is_err());
+        record_run(&mut reports, &run, sha, true).unwrap();
+        assert_eq!(reports["fmt"][&Some(15368)], ChecksState::Passed);
     }
 }

@@ -41,8 +41,11 @@ pub async fn attempts(
     task: Uuid,
 ) -> Result<(Vec<Value>, bool), sqlx::Error> {
     let attempts = sqlx::query(
-        "SELECT e.attempt_id,e.session_id,e.holds_task,COALESCE(h.state->>'status',e.state->>'status','unknown') AS status \
+        "SELECT e.attempt_id,e.session_id,e.holds_task,COALESCE(h.state->>'status',e.state->>'status','unknown') AS status, \
+         CASE WHEN s.reason='return_harness_ineligible' THEN s.evidence->'return_fallback' END AS return_fallback \
          FROM execution_attempts e LEFT JOIN profiled_authority_hot h USING(attempt_id) \
+         LEFT JOIN profiled_result_heads r USING(attempt_id) \
+         LEFT JOIN profiled_auto_settlements s ON s.attempt_id=e.attempt_id AND s.report_id=r.report_id \
          WHERE e.task_id=$1 AND e.kind='profiled_v1' \
          AND e.state->'offer'->'manifest'->'bindings'->>'project_id'=$2 \
          ORDER BY e.holds_task DESC,e.attempt_id LIMIT $3",
@@ -69,6 +72,9 @@ pub async fn attempts(
                 "holds_task": row.try_get::<bool, _>("holds_task")?,
                 "status": row.try_get::<String, _>("status")?,
             });
+            if let Some(fallback) = row.try_get::<Option<Value>, _>("return_fallback")? {
+                shown["return_fallback"] = fallback;
+            }
             if let Some(summary) = ran_with.get(&attempt) {
                 shown["ran_with"] = json!(summary);
             }

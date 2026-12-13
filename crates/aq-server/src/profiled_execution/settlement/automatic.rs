@@ -444,8 +444,8 @@ pub async fn recover_held_for_retry(state: &AppState, task: Uuid) -> Result<()> 
         .await
         .map(drop)
 }
-/// The owner's retry also recovers a stopped failed result with a confirmed partial checkpoint
-/// and no delivery decision; the returned code names the proof that retry still misses.
+/// Owner retry also reconciles confirmed pushed source after cancellation and
+/// failed checkpoints without a delivery decision. The code names missing proof.
 pub(crate) async fn recover_held_for_retry_exact(
     state: &AppState,
     task: Uuid,
@@ -457,7 +457,7 @@ pub(crate) async fn recover_held_for_retry_exact(
         .map_err(db)?;
     let report = match report {
         Some(_) => report,
-        None => aq_delivery::git_grant::cancelled_failed_report(&state.store.pool, task)
+        None => aq_delivery::git_grant::cancelled_retry_report(&state.store.pool, task)
             .await
             .map_err(db)?,
     };
@@ -523,11 +523,10 @@ async fn replacement_facts(
         authority::Policy::IdentityOnly,
     )
     .await?;
-    // An owner can request a replacement of a proven stopped cancellation with
-    // a pinned failed result. Recheck the exact eligible report under the attempt locks.
+    // Recheck the exact pushed result of a proven cancellation under the attempt locks.
     let cancelled_retry = owner_retry
         && view.cancellation_id.is_some()
-        && aq_delivery::git_grant::cancelled_failed_report(&mut *tx, r.spec.task.task_id)
+        && aq_delivery::git_grant::cancelled_retry_report(&mut *tx, r.spec.task.task_id)
             .await
             .map_err(db)?
             == Some(report_id);
@@ -1487,9 +1486,23 @@ async fn return_once(state: &AppState, report_id: Uuid, reason: &str) -> Result<
         {
             return Ok(Settled::Stale);
         }
-        let evidence = json!({"policy_actor": ACTOR, "decided_by": "playbook", "decision": "work.return", "reason": reason, "report": r.receipt_artifact, "expired_hold_reason": if expired { held_as.as_deref() } else { None }});
+        // Read current eligibility only after the historical result and custody
+        // fences. An obsolete harness is final rework, never a pending error.
+        let manifest: Option<sqlx::types::Json<aq_session_protocol::LaunchManifest>> = sqlx::query_scalar(
+            "SELECT l.launch_manifest FROM profiled_launches l JOIN profiled_v2_proposals p USING(attempt_id) WHERE l.attempt_id=$1 AND p.proposal#>>'{policy,schema_version}'='3'",
+        ).bind(r.report.binding.attempt_id).fetch_optional(&mut *tx).await.map_err(db)?;
+        let refusal = manifest
+            .as_ref()
+            .and_then(|m| aq_admission::long_return_refusal(&m.0));
+        let settlement_reason = refusal.as_ref().map_or(reason, |r| r.code);
+        let mut evidence = json!({"policy_actor": ACTOR, "decided_by": "playbook", "decision": "work.return", "reason": settlement_reason, "report": r.receipt_artifact, "expired_hold_reason": if expired { held_as.as_deref() } else { None }});
+        if let Some(refusal) = refusal {
+            evidence["requested_reason"] = json!(reason);
+            evidence["return_fallback"] = json!(refusal);
+            evidence["detail"] = json!(refusal.detail());
+        }
         sqlx::query("INSERT INTO profiled_auto_settlements(report_id,attempt_id,policy_actor,disposition,reason,evidence,created_at_ms,updated_at_ms) VALUES($1,$2,$3,'rework_required',$4,$5,$6,$6) ON CONFLICT(report_id) DO UPDATE SET disposition=EXCLUDED.disposition,reason=EXCLUDED.reason,evidence=EXCLUDED.evidence,updated_at_ms=EXCLUDED.updated_at_ms")
-            .bind(report_id).bind(r.report.binding.attempt_id).bind(ACTOR).bind(reason).bind(evidence).bind(now(state)?)
+            .bind(report_id).bind(r.report.binding.attempt_id).bind(ACTOR).bind(settlement_reason).bind(evidence).bind(now(state)?)
             .execute(&mut *tx).await.map_err(db)?;
     }
     tx.commit().await.map_err(db)?;

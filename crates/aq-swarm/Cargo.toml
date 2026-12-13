@@ -7,7 +7,7 @@ description = "Swarm read model (spec 0007): capacity assembly, machine reports,
 
 [dependencies]
 aq-history-caps = { path = "../aq-history-caps", version = "=0.1.0" }
-aq-dashboard-contract = { path = "../aq-dashboard-contract", version = "=0.1.0" }
+aq-dashboard-contract = { path = "../aq-dashboard-contract", version = "=0.1.1" }
 aq-machine-control = { path = "../aq-machine-control" }
 aq-role-settings = { path = "../aq-role-settings" }
 aq-selection = { path = "../aq-selection", version = "=0.1.5" }

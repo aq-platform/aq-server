@@ -270,9 +270,11 @@ impl Proposal {
             require(self.policy.maximum_execution_lease_ms <= 3_600_000
                 && (codex || claude),
                 "historical interactive one-hour policy/manifest")?;
-        } else {
-            self.policy.validate_for_manifest(m)?;
         }
+        // Current-dialect proposals are also immutable receipt history. A
+        // catalog upgrade must not invalidate their original manifest/digest.
+        // Live proposal/accept/prepare owners separately require
+        // policy.validate_for_manifest(m) against the current harness pins.
         require(
             self.choice.permission_digest == Digest::of(&bytes(&m.permissions)?),
             "phase original permission digest",

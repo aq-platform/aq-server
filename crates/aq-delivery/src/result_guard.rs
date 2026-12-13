@@ -14,7 +14,8 @@ pub const ACTORLESS_LINEAGE: &str = "actorless_lineage";
 pub const RECORDED_POLICY_RETRY_SQL: &str =
     "(s.disposition='rework_required' AND s.evidence->>'owner_operation_id' IS NULL
       AND NULLIF(btrim(s.reason),'') IS NOT NULL
-      AND (s.reason<>'hold_expired' OR s.evidence->>'expired_hold_reason' IS NOT NULL)
+      AND (COALESCE(s.evidence->>'requested_reason',s.reason)<>'hold_expired'
+           OR s.evidence->>'expired_hold_reason' IS NOT NULL)
       AND CASE WHEN s.evidence->>'decision'='work.return' THEN
         d.decision='returned' AND d.reason=s.reason
       ELSE s.policy_actor='aq.settlement.default-policy@1' END)";

@@ -10,6 +10,10 @@ The server reads harness facts from one vendored copy of aq-worker's
 - Source: aq-worker `3f06b424743bb89838a676092e48511c69634862` (PR #249).
   The fresh vendor directory is the byte-for-byte output of that revision's
   `scripts/vendor-harness-catalog.py --output /aq/work/vendor/aq-harness-catalog-0.1.1`.
+  The task-specific local catalog correction of 2026-12-13 removes retired
+  Antigravity Gemini 3 model names; the source record retains the upstream
+  hash and size alongside the patched hash and size. Gemini 4 variants were
+  already present and remain allowed.
   Every file's size and SHA-256 is recorded in
   `vendor/aq-harness-catalog-0.1.1-source.json`.
 - Admission metadata: `vendor/admission-contract.json` pins the same revision's

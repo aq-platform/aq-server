@@ -586,6 +586,26 @@ delivery history. The same `operation_id` replays the first answer, and
 reusing it with a different request is refused. A refused call keeps no
 receipt, so retry it with the same ID.
 
+### Enqueue an existing pull request head
+
+`pull_request.enqueue` uses the same owner/global supervisor scope and audited
+intervention path as dequeue. Send `project_id`, `number`, and the full lowercase
+`expected_head_sha` in `params`, plus `operation_id` and `reason`, to
+`POST /api/v1/commands/pull_request.enqueue`. This explicitly requeues an existing
+published head after a dequeue and a retry that produced no changes; it does
+not push a commit or replace the original result's publication.
+
+The GitHub App installation needs repository Contents write permission for
+`enqueuePullRequest`, and Pull requests read access for the lookup. It must be
+installed on the project's repository. Permission refusals from either the
+lookup or mutation return `app_permission_missing` and are audited with that
+reason. Drafts return `pull_request_draft` before mutation. Closed or merged
+pull requests, changed heads, and branches without a merge queue are refused.
+The mutation also pins `expectedHeadOid`, guarding a head change after lookup.
+Automatic delivery continues using its own GraphQL enqueue path; it does not
+invoke this operator command. Successful receipts are retained in the existing
+command audit, and the same operation ID replays the answer.
+
 ### Reconcile obsolete merge queue runs
 
 When a queue rebuild leaves old runs waiting for runners, run

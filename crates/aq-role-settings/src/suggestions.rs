@@ -1,7 +1,7 @@
 //! Model suggestions for the level editor: the models a host tool discovered
 //! per harness (`scripts/refresh-model-catalog.py` writes the cache file).
-//! They are suggestions only: any model a level names is allowed, and nothing
-//! here is read when an offer is made.
+//! These suggestions do not override the harness catalog model constraints.
+//! Nothing here is read when an offer is made.
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, io::Read, path::Path};
 
