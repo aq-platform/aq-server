@@ -371,7 +371,7 @@ async fn dispatch(
         let refusal = match &c {
             Caller::Supervisor(p) if p.project_id.is_none() => {
                 if let Some(call) = crate::host_exec::Call::parse(request) {
-                    return crate::host_exec::invoke(&state, p.actor_id, request_id, call).await;
+                    return crate::host_exec::invoke(state, p.actor_id, request_id, call).await;
                 }
                 Refusal::error(
                     RefusalCode::InvalidRequest,
