@@ -276,6 +276,17 @@ async fn highlight_flow() {
         aq_dashboard_contract::feedback_contract::HighlightsPage,
     > = serde_json::from_value(scoped).unwrap();
     assert_eq!(page.data.items.len(), 2);
+    // Project-scoped cursors preserve the same ordering as the all-project read.
+    let path = format!("/api/v1/results/highlights?scope=project&project_id={project}&limit=1");
+    let (status, scoped_first) = send(&app, "GET", &path, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{scoped_first}");
+    let cursor = scoped_first["data"]["next_cursor"].as_str().unwrap();
+    let (status, scoped_next) =
+        send(&app, "GET", &format!("{path}&cursor={cursor}"), Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{scoped_next}");
+    assert!(scoped_next["data"]["next_cursor"].is_null());
+    assert_eq!(scoped_first["data"]["items"], first["data"]["items"]);
+    assert_eq!(scoped_next["data"]["items"], second["data"]["items"]);
     let path = format!("/api/v1/results/progress?scope=project&project_id={project}");
     let (status, read) = send(&app, "GET", &path, Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{read}");
@@ -393,6 +404,64 @@ async fn highlight_flow() {
     let (status, inspector) = send(&app, "GET", &path, Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{inspector}");
     assert_eq!(inspector["data"]["items"].as_array().unwrap().len(), 1);
+
+    // A newer delivery in a second project leads the global feed but cannot
+    // leak into the first project's feed or progress numbers.
+    let other_project = Uuid::new_v4();
+    let other_task = Uuid::new_v4();
+    let mut other = task(
+        other_task,
+        "Launch search",
+        &["shop"],
+        "active",
+        Some(8),
+        1,
+        now,
+    );
+    observe_scan(&pool, other_project, std::slice::from_ref(&other), now)
+        .await
+        .unwrap();
+    other.task_state = "completed".into();
+    other.version = 2;
+    other.updated_at_ms = now + 1;
+    assert_eq!(
+        observe_scan(&pool, other_project, &[other], now + 1)
+            .await
+            .unwrap(),
+        1
+    );
+    let (status, global) = send(
+        &app,
+        "GET",
+        "/api/v1/results/highlights?scope=all_authorized&limit=1",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{global}");
+    assert_eq!(
+        global["data"]["items"][0]["project_id"],
+        json!(other_project)
+    );
+    let path = format!("/api/v1/results/highlights?scope=project&project_id={project}");
+    let (status, scoped) = send(&app, "GET", &path, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{scoped}");
+    assert_eq!(scoped["data"]["items"].as_array().unwrap().len(), 2);
+    assert!(
+        scoped["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["project_id"] == json!(project))
+    );
+    let entries = progress(&pool, Some(other_project), now + 1, 500)
+        .await
+        .unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!((entries[0].tasks_completed, entries[0].tasks_total), (1, 1));
+    assert_eq!(
+        (entries[0].points_completed, entries[0].points_total),
+        (8, 8)
+    );
 }
 
 // A full scan must be visible before deciding a label has no open work.
