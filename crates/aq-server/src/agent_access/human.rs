@@ -489,6 +489,7 @@ async fn list(
     project: Uuid,
     page: Page,
     kind: &str,
+    readiness: bool,
 ) -> Result<Json<Envelope>> {
     let limit = page.limit.unwrap_or(25);
     if !(1..=64).contains(&limit)
@@ -581,10 +582,21 @@ async fn list(
             })
             .collect::<Result<_>>()?;
         data["executions"] = json!(work::executions(&r.pool, project, &ids).await?);
-        let open = OpenTasks::read(state, r, &a, binding.q.as_deref()).await?;
-        data["state_counts"] = open.counts(None);
-        let rows = data["items"].as_array_mut().ok_or_else(unavailable)?;
-        open.show(state, r, &a, rows).await?;
+        if readiness {
+            // Additive on Graph's page: when the open tasks' readiness cannot
+            // be read, the page keeps its rows without the optional fields.
+            let mut rows = data["items"].as_array().ok_or_else(unavailable)?.clone();
+            let shown = async {
+                let open = OpenTasks::read(state, r, &a, binding.q.as_deref()).await?;
+                let counts = open.counts(None);
+                open.show(state, r, &a, &mut rows).await?;
+                Ok::<_, AppError>(counts)
+            };
+            if let Ok(counts) = shown.await {
+                data["items"] = json!(rows);
+                data["state_counts"] = counts;
+            }
+        }
     }
     finish(state, r, a, data).await
 }
@@ -766,6 +778,8 @@ pub(crate) async fn search_display(
             sort: None,
         },
         kind,
+        // Search hits show no readiness, so they pay none of its reads.
+        false,
     )
     .await?;
     Ok(envelope.data)
@@ -778,7 +792,7 @@ async fn tasks(
     q: std::result::Result<Query<Page>, axum::extract::rejection::QueryRejection>,
 ) -> Result<Json<Envelope>> {
     let Query(q) = q.map_err(|_| invalid())?;
-    list(&s, &r, u, p, q, "task").await
+    list(&s, &r, u, p, q, "task", true).await
 }
 async fn knowledge(
     State(s): State<AppState>,
@@ -788,7 +802,7 @@ async fn knowledge(
     q: std::result::Result<Query<Page>, axum::extract::rejection::QueryRejection>,
 ) -> Result<Json<Envelope>> {
     let Query(q) = q.map_err(|_| invalid())?;
-    list(&s, &r, u, p, q, "knowledge").await
+    list(&s, &r, u, p, q, "knowledge", false).await
 }
 async fn detail(
     s: &AppState,

@@ -161,26 +161,43 @@ async fn task_lists_refuse_incomplete_readiness_instead_of_a_sixth_state() {
     let mut raw = alone(&task(t.ready, x.w(), "Ready", "active"));
     raw["truncated"] = json!(true);
     x.put_context(t.ready, raw);
+    let project = x.f.selection.lineage.project_id;
+    let get = |path: String| {
+        let app = x.app.clone();
+        async move {
+            let response = app
+                .oneshot(
+                    Request::get(path)
+                        .header("x-aq-dev-email", "owner@localhost")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            (
+                status,
+                serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+            )
+        }
+    };
     for path in [
-        format!(
-            "/api/human/projects/{}/tasks",
-            x.f.selection.lineage.project_id
-        ),
+        format!("/api/human/projects/{project}/tasks?state=ready"),
+        format!("/api/human/projects/{project}/tasks?sort=readiness"),
         "/api/human/work/tasks".to_owned(),
     ] {
-        let response = x
-            .app
-            .clone()
-            .oneshot(
-                Request::get(path)
-                    .header("x-aq-dev-email", "owner@localhost")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let (status, _) = get(path.clone()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
     }
+    // A page in Graph's order keeps its rows, without the readiness fields.
+    let (status, page) = get(format!("/api/human/projects/{project}/tasks")).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let data = &page["data"];
+    assert!(!data["items"].as_array().unwrap().is_empty(), "{page}");
+    assert!(data.get("state_counts").is_none(), "{page}");
+    let rows = data["items"].as_array().unwrap();
+    assert!(rows.iter().all(|r| r.get("state").is_none()), "{page}");
 }
 
 #[tokio::test]

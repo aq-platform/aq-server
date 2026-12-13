@@ -35,16 +35,20 @@ AQ sends one bounded request to Graph's `POST /v1/task-list` for each page, plus
 Both task lists (`GET /api/human/projects/{project}/tasks` and `GET /api/human/work/tasks`) show each open (active or draft) task's work state, so the Work list and the Gantt show the same state for the same task:
 
 - `state` on the row: `ready`, `running`, `waiting`, `held`, `draft`. It is the value the task's work read returns as `readiness.state`, computed by the same server code for each open task. Completed and canceled rows carry no `state`.
-- `reason` on the row (optional): `{code, count?, hold_reason?}`, the most important reason of that readiness. `waiting` gives `blockers_unsatisfied` with the number of unsatisfied prerequisites, otherwise the hierarchy code (`ancestor_draft`, `ancestor_retired`, `has_live_children`) with its count, otherwise the first readiness reason code (for example `harness_unavailable`). `held` and `running` give the first readiness reason code (`task_held` adds its `hold_reason`). `ready` and `draft` have none. A failed or incomplete readiness assessment makes the list unavailable; no additional list state is invented.
+- `reason` on the row (optional): `{code, count?, hold_reason?}`, the most important reason of that readiness. `waiting` gives `blockers_unsatisfied` with the number of unsatisfied prerequisites, otherwise the hierarchy code (`ancestor_draft`, `ancestor_retired`, `has_live_children`) with its count, otherwise the first readiness reason code (for example `harness_unavailable`). `held` and `running` give the first readiness reason code (`task_held` adds its `hold_reason`). `ready` and `draft` have none. A failed or incomplete readiness assessment makes a state-filtered or `sort=readiness` page and the all-project list unavailable; no additional list state is invented. A project list page in Graph's order (no `state`, no `sort=readiness`) still returns its rows and `executions` and leaves out `state`, `reason` and `state_counts`. Search hits carry no readiness.
 - `state_counts` on the page: `{ready,running,waiting,held,draft,open,complete}` over the open tasks of the whole filtered set (`q` and `state`), not only the page. The five counts sum to `open`. A readiness-state filter narrows both rows and counts. The project list writes them as decimal strings, the all-project list as integers. `complete` is false when Graph could not read every requested workspace.
 - `state` filter: the all-project list also accepts `ready`, `running`, `waiting`, `held` (`draft` was already a task state); the project list accepts `ready`, `running`, `waiting`, `held` and `draft`.
 - `sort`: `updated` (default, Graph's order) or `readiness`, which lists open tasks ready, running, waiting, held, draft, each most recently updated first. On the all-project list it cannot be combined with `state=completed` or `state=canceled`.
 
 A state filter or `sort=readiness` pages the open tasks AQ read, with an opaque cursor bound to the filter and order; counts enumerate the whole filtered set, across all Graph pages. To compute the states, AQ reads the open tasks of the filtered set from Graph's `POST /v1/task-list` (64 a request) and runs the work read's readiness for each active task, three at a time. Drafts need no reads.
 
-Live before/after list timing has not been measured in the task sandbox: it has
-no database, live dataset, or baseline checkout. This remains required evidence
-for the PR. Measure both list endpoints on the same dataset (about 500 project
+Live before/after list timing has not been measured: the task sandbox has no
+live dataset or baseline deployment. This remains required evidence for the PR.
+A local sandbox measurement (2026-12-13; debug build, local PostgreSQL 15, the
+`human_work` fake Graph over loopback, 500 project tasks of which 100 active,
+`GET /api/human/projects/{project}/tasks?limit=25`, 21 requests after 21 warm-up)
+gave median 29.5 ms / p95 33.8 ms without the readiness reads and median
+868 ms / p95 1069 ms with them; it is indicative only. Measure both list endpoints on the same dataset (about 500 project
 tasks and 100 open tasks across projects), with the same filters, page size,
 build profile and server resources, and report request counts and median/p95
 latency before and after. The 600-task fixture checks counts and paging without
