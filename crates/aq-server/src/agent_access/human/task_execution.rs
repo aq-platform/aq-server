@@ -559,14 +559,22 @@ async fn execute(
         if held == Some(replacement::OWNER_QUESTION_PENDING) {
             return Ok(Outcome::refused(replacement::OWNER_QUESTION_PENDING));
         }
+        let quarantine = held == Some("stall_quarantined");
+        if quarantine && !explicit_reason(request) {
+            return Ok(Outcome::refused("stall_quarantined"));
+        }
         let fresh = p.fresh && !stale_base(state, p.project_id, task, held).await?;
         // The exact proof a failed checkpoint's recovery still misses, if that is the case.
         let mut missing = None;
+        // Quarantine masks these same proof gaps. Recover before the override,
+        // which is committed only when the ordinary replacement checks pass.
         if !fresh
             && matches!(
                 assessment,
                 replacement::Assessment::Blocked(
-                    "replacement_effects_unreconciled" | "replacement_source_retention_unknown"
+                    "replacement_effects_unreconciled"
+                        | "replacement_source_retention_unknown"
+                        | "stall_quarantined"
                 )
             )
         {
@@ -596,10 +604,6 @@ async fn execute(
         let at = (p.project_id, task);
         let limit = sql::limit_hold(&state.store.pool, at, &assessment).await;
         let limit = limit.map_err(|_| AppError::Internal)?;
-        let quarantine = held == Some("stall_quarantined");
-        if quarantine && !explicit_reason(request) {
-            return Ok(Outcome::refused("stall_quarantined"));
-        }
         let limit = if quarantine {
             Some("stall_quarantined")
         } else {

@@ -58,7 +58,20 @@ async fn node_snapshot(state: &AppState, node_id: Uuid) -> Result<CapabilitySnap
             .await
             .map_err(db)?
             .ok_or_else(|| conflict("installed harness/credential evidence unavailable"))?;
-    serde_json::from_value(node).map_err(|_| AppError::Internal)
+    let mut snapshot: CapabilitySnapshot =
+        serde_json::from_value(node).map_err(|_| AppError::Internal)?;
+    if let ExecutionTarget::Worker { node_id, boot_id } = snapshot.target {
+        let mut conn = state.store.pool.acquire().await.map_err(db)?;
+        crate::machine_api::harness_inventory::attach(
+            &mut conn,
+            node_id,
+            boot_id,
+            (state.clock)().timestamp_millis() as u64,
+            &mut snapshot.harnesses,
+        )
+        .await?;
+    }
+    Ok(snapshot)
 }
 pub(super) fn observed(
     observations: Vec<Value>,

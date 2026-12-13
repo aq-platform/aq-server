@@ -893,9 +893,8 @@ async fn control_sends_node_count_only_to_schema_two_and_counts_are_per_node() {
     }
 }
 
-/// Spec 0022 (aq-protocol 0.1.7): a schema-3 control request may report the node's harness
-/// bundles with or without `bundle_digest`. The report is checked, not stored, and the reply
-/// carries the schema-2 fields and, with provider records, the desired set.
+/// Spec 0022: schema 3 retains authenticated bundle inventory for selection and
+/// includes the desired set when provider records are enabled.
 #[tokio::test]
 async fn control_accepts_a_schema_three_bundle_report_and_refuses_a_malformed_one() {
     let h = harness().await;
@@ -924,7 +923,17 @@ async fn control_accepts_a_schema_three_bundle_report_and_refuses_a_malformed_on
     let (status, two) = control(json!({"schema_version": 2})).await;
     assert_eq!(status, StatusCode::OK, "{two}");
     assert!(two["slots"].is_u64() && two["limits"].is_object(), "{two}");
-    for report in [vec![bundle(Some(digest))], vec![bundle(None)], vec![]] {
+    let mut capable = bundle(Some(digest));
+    capable["runnable_models"] = json!(["gemini-4-neon-high"]);
+    capable["unsupported_models"] = json!([]);
+    for report in [
+        vec![capable],
+        vec![bundle(Some(digest))],
+        vec![bundle(None)],
+        vec![],
+    ] {
+        let expected = json!(report);
+
         let (status, body) = control(json!({"schema_version": 3, "harnesses": report})).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["schema_version"], 3);
@@ -935,6 +944,13 @@ async fn control_accepts_a_schema_three_bundle_report_and_refuses_a_malformed_on
         } else {
             assert!(body.get("harnesses").is_none(), "{body}");
         }
+        let retained: Value =
+            sqlx::query_scalar("SELECT harnesses FROM node_harness_bundles WHERE node_id=$1")
+                .bind(r.node_id)
+                .fetch_one(aq_server::test_support::store_pool(&h.store))
+                .await
+                .unwrap();
+        assert_eq!(retained, expected);
     }
     let upper = digest.to_uppercase();
     for refused in [

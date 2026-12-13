@@ -385,9 +385,9 @@ pub async fn held_gate(
     ))
 }
 
-/// The current failed result an owner can reconcile after a proven cancellation.
-/// A stopped attempt with no result needs a separate source-custody proof.
-pub async fn cancelled_failed_report<'e>(
+/// The current pushed result an owner can reconcile after a proven cancellation.
+/// A stall quarantine supplies the reason to retry regardless of the worker's outcome.
+pub async fn cancelled_retry_report<'e>(
     db: impl sqlx::PgExecutor<'e>,
     task: Uuid,
 ) -> sqlx::Result<Option<Uuid>> {
@@ -403,7 +403,9 @@ pub async fn cancelled_failed_report<'e>(
          AND hot.state#>>'{stop,kind}'='stopped'
          AND hot.state#>>'{stop,receipt,digest}'=c.stop_receipt_digest
          AND hot.state->>'cancellation_id'=c.cancellation_id::text
-         AND convert_from(r.report_bytes,'UTF8')::jsonb->>'outcome'='failed'
+         AND (convert_from(r.report_bytes,'UTF8')::jsonb->>'outcome'='failed'
+              OR EXISTS(SELECT 1 FROM stall_quarantines q
+                        WHERE q.attempt_id=a.attempt_id AND q.lineage_id=a.task_id))
          AND NOT EXISTS(SELECT 1 FROM delivery_decisions d WHERE d.result_id=h.report_id
                         AND d.decision='completed')
          AND NOT EXISTS(SELECT 1 FROM profiled_delivery_evidence d WHERE d.attempt_id=a.attempt_id

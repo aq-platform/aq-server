@@ -115,9 +115,12 @@ async fn execute_at(
     let mut bearer =
         reqwest::header::HeaderValue::from_str(&format!("Bearer {}", std::str::from_utf8(token)?))?;
     bearer.set_sensitive(true);
+    // A host command may spend 60 seconds running, followed by cleanup.
+    // Its reserved operation can take up to two minutes to settle after a restart.
+    let timeout_secs = if name == "host.exec" { 125 } else { 60 };
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(60))
+        .timeout(std::time::Duration::from_secs(timeout_secs))
         .build()?;
     let ToolRequest {
         request,

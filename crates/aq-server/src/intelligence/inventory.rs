@@ -113,6 +113,15 @@ impl<'a> Report<'a> {
             self.state, &mut *tx, node_id, harnesses,
         )
         .await?;
+        let mut harnesses = harnesses;
+        crate::machine_api::harness_inventory::attach(
+            tx,
+            node_id,
+            self.identity.boot_id,
+            window.observed_at_ms,
+            &mut harnesses,
+        )
+        .await?;
         let snapshot = CapabilitySnapshot {
             backend_kind: None,
             material_delivery: material.delivery.clone(),

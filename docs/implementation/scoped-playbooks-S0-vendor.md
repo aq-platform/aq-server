@@ -12,7 +12,6 @@ format. The archive also includes `docs/steps`, which the model embeds with
 `include_str!`. `scripts/check-playbook-source.py` verifies the source closure.
 
 The server's existing `scoped_playbooks` feature enables the model's matching
-feature through aq-playbook-host. The default build keeps it disabled. Production
-code does not yet use project scopes or the explain API. The server integration
-test `playbook_contract::vendored_explain_is_callable_from_server` calls both
-`describe` and `step_reference` through the host's model re-export.
+feature through aq-playbook-host. The default build keeps it disabled. The
+server integration test `playbook_contract::vendored_explain_is_callable_from_server`
+calls both `describe` and `step_reference` through the host's model re-export.

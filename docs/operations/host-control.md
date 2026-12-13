@@ -304,6 +304,9 @@ rollback against the retained previous pair before promoting the change.
 
 ## Related
 
+[Global supervisor host execution](host-exec.md) documents the separate
+owner-enabled shell service and its kill switch.
+
 `docs/operations/automated-deploy.md` describes the aq timer that
 deploys `:main` images; use `aq-host-control` instead of, not alongside, such a
 timer, or the two will fight over which build runs.

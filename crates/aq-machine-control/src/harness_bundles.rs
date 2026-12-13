@@ -1,5 +1,5 @@
 //! Spec 0022 §3: the node's harness bundle report, `ControlRequest.harnesses` (aq-protocol
-//! 0.1.7, schema 3). The server checks and compares it; it never persists it.
+//! 0.1.7, schema 3). The server checks it before retaining it for selection.
 use aq_protocol::{DesiredHarness, HarnessBundleStatus, MAX_DESIRED_HARNESSES};
 
 /// A bundle digest as the catalog writes it (`bundle.archive_sha256`): 64 lowercase hex.
@@ -64,6 +64,8 @@ mod tests {
 
     fn status(digest: Option<&str>) -> HarnessBundleStatus {
         HarnessBundleStatus {
+            runnable_models: None,
+            unsupported_models: None,
             name: "antigravity".into(),
             version: "1.5.25".into(),
             installed: true,
