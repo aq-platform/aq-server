@@ -209,6 +209,12 @@ fn mounted() -> BTreeMap<String, BTreeSet<String>> {
             if !cfg!(feature = "provider_records") && path.ends_with("src/provider_records.rs") {
                 continue;
             }
+            // Spec 0023: the playbook library is compiled only with `scoped_playbooks`.
+            if !cfg!(feature = "scoped_playbooks")
+                && path.ends_with("aq-playbook-authoring/src/library.rs")
+            {
+                continue;
+            }
             let text = std::fs::read_to_string(&path).unwrap();
             for route in parse_source_routes(&path, &text, &consts) {
                 out.entry(route).or_default().insert(name.clone());
