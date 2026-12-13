@@ -1723,7 +1723,26 @@ async fn quarantined_result_retry(outcome: aq_admission::transport::ProcessOutco
     )
     .await
     .unwrap();
-    handoff::record_result_after_start(&f.case, &start, MERGE, Completion::Pushed(outcome)).await;
+    let report =
+        handoff::record_result_after_start(&f.case, &start, MERGE, Completion::Pushed(outcome))
+            .await;
+    let (revoked, cancellation, stop, pushed): (bool, String, String, String) = sqlx::query_as(
+        "SELECT (h.state->>'revoked')::boolean,h.state->>'cancellation_id',
+                h.state#>>'{stop,kind}',p.head
+         FROM profiled_authority_hot h JOIN delivery_pushed_results p USING(attempt_id)
+         JOIN profiled_cancelled_settlements c USING(attempt_id)
+         WHERE h.attempt_id=$1 AND p.report_id=$2
+           AND c.stop_receipt_digest=h.state#>>'{stop,receipt,digest}'",
+    )
+    .bind(predecessor)
+    .bind(report)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(revoked);
+    assert_eq!(cancellation, cancel.to_string());
+    assert_eq!(stop, "stopped");
+    assert_eq!(pushed, MERGE);
     let facts = || async {
         sqlx::query_as::<_, (String, String)>("SELECT state#>>'{retention,kind}',state#>>'{effects,kind}' FROM profiled_authority_hot WHERE attempt_id=$1")
             .bind(predecessor).fetch_one(&pool).await.unwrap()
@@ -1810,7 +1829,7 @@ async fn result_ready_is_not_repeated_after_attempt_authority_ends() {
     };
     use std::{os::unix::fs::PermissionsExt, sync::atomic::AtomicI64};
 
-    for revoke_node in [false, true] {
+    for authority_end in ["cancelled", "revoked", "node_revoked"] {
         let (mut f, first) = pushed_result_fixture().await;
         let result = super::handoff::failed_with_push(&mut f.case, &first, MERGE).await;
         let pool = &f.case.env.env.pool;
@@ -1880,7 +1899,7 @@ async fn result_ready_is_not_repeated_after_attempt_authority_ends() {
             .unwrap();
 
         let binding = &first.offered.offer.binding;
-        if revoke_node {
+        if authority_end == "node_revoked" {
             assert!(
                 state
                     .store
@@ -1888,6 +1907,9 @@ async fn result_ready_is_not_repeated_after_attempt_authority_ends() {
                     .await
                     .unwrap()
             );
+        } else if authority_end == "revoked" {
+            sqlx::query("UPDATE profiled_authority_hot SET state=jsonb_set(state,'{revoked}','true') WHERE attempt_id=$1")
+                .bind(binding.attempt_id).execute(pool).await.unwrap();
         } else {
             cancellation::cancel(
                 &state,
