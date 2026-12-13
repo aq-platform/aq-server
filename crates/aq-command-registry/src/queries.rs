@@ -360,6 +360,8 @@ pub fn declared(path: &str) -> Option<&'static [QueryParam]> {
         "/api/human/projects/{project}/tasks/{node}"
         | "/api/human/projects/{project}/tasks/{node}/summary"
         | "/api/human/projects/{project}/tasks/{node}/work" => NONE,
+        // agent_access/human/admission.rs::read
+        "/api/human/projects/{project}/tasks/{node}/admission" => NONE,
         // agent_access/human.rs::graph (`GraphPage`)
         "/api/human/projects/{project}/tasks/{node}/graph" => TASK_GRAPH,
         // agent_access/human/work.rs::history (`HistoryPage`)

@@ -17057,6 +17057,82 @@
     {
       "cli": [
         "task",
+        "admission",
+        "inspect"
+      ],
+      "grant": "task.read",
+      "kind": "read",
+      "name": "task.admission.inspect",
+      "owner_only": false,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:6d20f94ae0de624fdac6f3a8ef486cb8a311b55dcd7b0864b654e10ee683279c",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "project_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "task_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "task_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/human/projects/{project}/tasks/{node}/admission"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:6d20f94ae0de624fdac6f3a8ef486cb8a311b55dcd7b0864b654e10ee683279c",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "project_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "task_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "task_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/owner/api/human/projects/{project}/tasks/{node}/admission"
+          }
+        }
+      },
+      "summary": "Inspect one task's worker admission and exclusion evidence",
+      "target": {
+        "param": "task_id",
+        "rule": "task"
+      }
+    },
+    {
+      "cli": [
+        "task",
         "cancel"
       ],
       "grant": "task.cancel",
