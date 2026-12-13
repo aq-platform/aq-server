@@ -76,6 +76,8 @@ pub enum DeliveryError {
     Indeterminate,
     #[error("destination_blocked: unresolved publication")]
     DestinationBlocked,
+    #[error("not_a_publication_operation: operation kind {operation_kind}")]
+    NotAPublicationOperation { operation_kind: String },
     #[error("invalid delivery input: {0}")]
     InvalidInput(&'static str),
     #[error("invalid or incompatible aq-git response")]
@@ -83,9 +85,15 @@ pub enum DeliveryError {
     #[error("aq-git transport unavailable; retry the same non-publication operation")]
     Transport,
     #[error("aq-git temporarily refused the main read")]
-    GitReadBusy,
+    GitReadBusy {
+        code: Option<String>,
+        operation_state: Option<OperationStatus>,
+    },
     #[error("aq-git refused the main read")]
-    GitReadRefused,
+    GitReadRefused {
+        code: Option<String>,
+        operation_state: Option<OperationStatus>,
+    },
     #[error("retained main observation expired before use")]
     ObservationExpired,
     #[error("delivery database error")]

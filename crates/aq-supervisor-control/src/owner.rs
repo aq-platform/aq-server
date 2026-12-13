@@ -117,6 +117,7 @@ async fn project_body(
     // data directly to the project.
     if !reads_own_project(project, method, uri.path())
         && !project_result_delivery(method, uri.path())
+        && !workspace_withdrawal(method, uri.path())
     {
         let owned = sqlx::query_scalar::<_, bool>(OWN_WORKSPACE)
             .bind(project)
@@ -130,6 +131,23 @@ async fn project_body(
         }
     }
     Ok(body)
+}
+
+fn workspace_withdrawal(method: &Method, path: &str) -> bool {
+    method == Method::POST
+        && matches!(
+            path.split('/').collect::<Vec<_>>().as_slice(),
+            [
+                "",
+                "api",
+                "projects",
+                _,
+                "tasks",
+                _,
+                "workspace",
+                "withdraw"
+            ]
+        )
 }
 
 fn project_result_delivery(method: &Method, path: &str) -> bool {
@@ -314,6 +332,15 @@ mod tests {
     const Q: Uuid = Uuid::from_u128(2);
 
     #[test]
+    fn workspace_withdrawal_is_scoped_to_its_home_project() {
+        let path = format!("/api/projects/{P}/tasks/{Q}/workspace/withdraw");
+        assert!(super::workspace_withdrawal(&Method::POST, &path));
+        assert!(!super::workspace_withdrawal(&Method::GET, &path));
+        assert!(names_only(P, &Method::POST, &path, None));
+        assert!(!names_only(Q, &Method::POST, &path, None));
+    }
+
+    #[test]
     fn names_only_accepts_the_own_project_path() {
         let path = format!("/api/human/projects/{P}/tasks");
         assert!(names_only(P, &Method::GET, &path, None));
@@ -370,6 +397,22 @@ mod tests {
             &Method::GET,
             &format!("/api/human/projects/{P}/tasks")
         ));
+    }
+
+    #[test]
+    fn parser_operations_refuse_project_supervisors() {
+        for suffix in [
+            "check",
+            "upload",
+            "release",
+            "authorize",
+            "rollback",
+            "verify-fresh",
+        ] {
+            let path = format!("/api/intelligence/parsers/{suffix}");
+            assert!(!names_only(P, &Method::POST, &path, None));
+            assert!(!reads_own_project(P, &Method::POST, &path));
+        }
     }
 
     #[test]

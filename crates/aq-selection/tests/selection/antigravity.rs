@@ -9,11 +9,25 @@ fn qualified() -> InstalledHarness {
         id: Text::new("aq.harness.container-confinement").unwrap(),
         version: 1,
     });
+    let catalog = aq_harness_catalog::catalog()
+        .harness("antigravity")
+        .unwrap();
+    h.bundle = Some(BundleInventory {
+        installed: true,
+        version: catalog.cli_version.clone(),
+        bundle_digest: Some(catalog.bundle.archive_sha256.clone()),
+        runnable_models: catalog.runnable_models(&catalog.cli_version),
+        unsupported_models: Some(catalog.unsupported_models(&catalog.cli_version)),
+    });
     h
 }
 
 #[test]
 fn catalog_refuses_unknown_versions_adapters_and_missing_confinement() {
+    assert_eq!(
+        ANTIGRAVITY_ADAPTER,
+        "aq.antigravity-docker-result-local-adapter"
+    );
     let mut h = qualified();
     assert_eq!(validate_antigravity(&h), Ok(()));
     for version in ["", "unknown", "1.5.24", "1.5.26", "latest"] {
@@ -22,6 +36,8 @@ fn catalog_refuses_unknown_versions_adapters_and_missing_confinement() {
     }
     h = qualified();
     h.adapter = artifact("unknown-adapter");
+    assert_eq!(validate_antigravity(&h), Err(AntigravityError::Adapter));
+    h.adapter = artifact("aq.antigravity-result-local-adapter");
     assert_eq!(validate_antigravity(&h), Err(AntigravityError::Adapter));
     h = qualified();
     h.capabilities.push(aq_session_protocol::Capability {
@@ -78,9 +94,58 @@ fn owner_route_selects_only_the_qualified_advertised_container() {
         ("antigravity", "google", ANTIGRAVITY_VERSION)
     );
     assert_eq!(recheck(input.placement.as_ref().unwrap(), &choice), Ok(()));
+    // Bundled Antigravity 1.5.25 needs no per-template harness opt-in.
+    let mut bundled = input.clone();
+    let placement = bundled.placement.as_mut().unwrap();
+    placement.node_harnesses = Some(placement.templates[0].harnesses.clone());
+    placement.templates[0].harnesses.clear();
+    assert!(select(&fx, &bundled).unwrap().resolved.is_some());
+    assert_eq!(
+        recheck(bundled.placement.as_ref().unwrap(), &choice),
+        Ok(())
+    );
+    bundled.placement.as_mut().unwrap().node_harnesses = Some(vec![]);
+    assert!(select(&fx, &bundled).unwrap().resolved.is_none());
+    assert_eq!(
+        recheck(bundled.placement.as_ref().unwrap(), &choice),
+        Err("node_missing_selected_harness_version")
+    );
+
     let mut subscription = input.clone();
     subscription.credentials[0].kind = CredentialKind::SubscriptionLogin;
     assert!(select(&fx, &subscription).unwrap().resolved.is_some());
+    for (model, api_key, signed_in) in [
+        ("gemini-4-argon-high", true, false),
+        ("gemini-pro-orchestrator", false, true),
+        ("claude-opus-5-5-medium", false, true),
+    ] {
+        let mut changed = fx.clone();
+        changed.intelligence.candidates[0].model = model.into();
+        for (mut routed, expected) in [(input.clone(), api_key), (subscription.clone(), signed_in)]
+        {
+            routed.observations[0].scope.model = Some(model.into());
+            let outcome = select(&changed, &routed).unwrap();
+            assert_eq!(outcome.resolved.is_some(), expected, "{model}: {outcome:?}");
+        }
+    }
+    // A 0.1.1 node reports a smaller exhaustive model list at the same CLI and bundle pin.
+    let mut legacy = subscription.clone();
+    legacy.node.harnesses[0]
+        .bundle
+        .as_mut()
+        .unwrap()
+        .runnable_models = Some(vec![ANTIGRAVITY_MODELS[0].into()]);
+    assert!(select(&fx, &legacy).unwrap().resolved.is_some());
+    let mut expanded = fx.clone();
+    expanded.intelligence.candidates[0].model = "gemini-pro-orchestrator".into();
+    legacy.observations[0].scope.model = Some("gemini-pro-orchestrator".into());
+    let outcome = select(&expanded, &legacy).unwrap();
+    assert!(outcome.resolved.is_none());
+    assert!(outcome.traces.iter().any(|t| {
+        t.reason_codes
+            .iter()
+            .any(|r| r == "harness_model_unsupported")
+    }));
     subscription.node.material_delivery = None;
     assert!(select(&fx, &subscription).unwrap().resolved.is_none());
     let mut no_lease = input.clone();
@@ -101,8 +166,11 @@ fn owner_route_selects_only_the_qualified_advertised_container() {
         changed.node.harnesses[0].cli_version = version.into();
         assert!(select(&fx, &changed).unwrap().resolved.is_none());
     }
+    // A node-owned sandbox has no placement; its snapshot alone qualifies it.
     let mut absent = input.clone();
     absent.placement = None;
+    assert!(select(&fx, &absent).unwrap().resolved.is_some());
+    absent.node.harnesses[0].capabilities.clear();
     assert!(select(&fx, &absent).unwrap().resolved.is_none());
     let mut wrong = input.clone();
     wrong.placement.as_mut().unwrap().templates[0].harnesses[0].version = "1.5.24".into();
@@ -126,9 +194,22 @@ fn owner_route_selects_only_the_qualified_advertised_container() {
 fn models_and_api_key_proxy_mapping_are_exact() {
     assert!(serde_json::from_value::<CredentialKind>(serde_json::json!("adc")).is_err());
     for model in ANTIGRAVITY_MODELS {
-        assert_eq!(validate_antigravity_model(model), Ok(()));
+        if !model.starts_with("gemini-3.") {
+            assert_eq!(validate_antigravity_model(model), Ok(()));
+        }
     }
     for model in [
+        "gemini-3.8-flash-high",
+        "gemini-3.8-flash-medium",
+        "gemini-3.8-flash-low",
+        "gemini-3.7-flash-high",
+        "gemini-3.7-flash-medium",
+        "gemini-3.7-flash-low",
+        "gemini-3.6-flash-high",
+        "gemini-3.6-flash-medium",
+        "gemini-3.6-flash-low",
+        "gemini-3.1-pro-high",
+        "gemini-3.1-pro-low",
         "gemini-4-neon",
         "gemini-4-neon-max",
         "unknown",
@@ -186,4 +267,20 @@ fn qualification_archive_and_binary_pin_are_exact() {
         ANTIGRAVITY_INSTALL_PATH,
         "/opt/aq/harnesses/antigravity/agy"
     );
+}
+
+#[test]
+fn current_gemini_families_are_catalogued() {
+    for family in ["neon", "carbon", "hydrogen"] {
+        for variant in ["low", "medium", "high"] {
+            let model = format!("gemini-4-{family}-{variant}");
+            assert_eq!(validate_antigravity_model(&model), Ok(()));
+        }
+    }
+    for family in ["neon", "hydrogen"] {
+        assert_eq!(
+            validate_antigravity_model(&format!("gemini-4-{family}-xhigh")),
+            Ok(())
+        );
+    }
 }

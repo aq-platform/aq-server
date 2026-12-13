@@ -74,6 +74,7 @@ async fn session_login_leases_writes_back_and_refuses_a_stale_base_or_missing_cr
             allow_enrolled_nodes: true,
             secret_file: Some(path),
             delivery_mode: Some(MaterialDeliveryMode::ServerMaterialV1),
+            local_endpoint: false,
         }],
         qualified_harnesses: vec![],
     }

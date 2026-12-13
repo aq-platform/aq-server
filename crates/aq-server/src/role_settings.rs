@@ -31,16 +31,35 @@ pub(crate) fn admin_routes() -> Router<AppState> {
 }
 /// `GET /api/settings/model-suggestions`: per harness, the models a host tool
 /// discovered (`intelligence_preferences_file`). Suggestions for the level
-/// editor only: any model a level names is allowed.
+/// editor; candidate models must satisfy their harness catalog constraints.
 async fn model_suggestions(
     State(state): State<AppState>,
     RequireOwner(_): RequireOwner,
-) -> Json<Value> {
+) -> Result<Json<Value>, AppError> {
     let path = state.config.intelligence_preferences_file.clone();
     let read =
         tokio::task::spawn_blocking(move || aq_role_settings::suggestions::read(path.as_deref()));
     let harnesses = read.await.unwrap_or_default();
-    Json(serde_json::json!({ "harnesses": harnesses }))
+    let snapshots: Vec<Value> =
+        sqlx::query_scalar("SELECT snapshot FROM intelligence_node_snapshots")
+            .fetch_all(&state.store.pool)
+            .await
+            .map_err(crate::error::db)?;
+    let now = (state.clock)().timestamp_millis().max(0) as u64;
+    let models = snapshots
+        .into_iter()
+        .filter_map(|value| serde_json::from_value::<aq_selection::CapabilitySnapshot>(value).ok())
+        .filter(|snapshot| snapshot.observed_at_ms <= now && now < snapshot.expires_at_ms)
+        .flat_map(|snapshot| snapshot.harnesses)
+        .filter(|h| {
+            h.harness == "opencode"
+                && h.template_harness_qualifications
+                    .get(aq_selection::harness_catalog::OPENCODE_OLLAMA)
+                    == Some(&aq_selection::harness_catalog::opencode_ollama_qualification())
+        })
+        .flat_map(|h| h.ollama_models);
+    let harnesses = aq_role_settings::suggestions::with_ollama(harnesses, models);
+    Ok(Json(serde_json::json!({ "harnesses": harnesses })))
 }
 async fn read(
     State(state): State<AppState>,

@@ -281,9 +281,7 @@ fn rate_card(state: &AppState, offer: Option<&ProfiledOffer>) -> Option<RateCard
             o.manifest.model.model.as_str(),
         );
         state
-            .config
-            .intelligence
-            .as_ref()?
+            .intelligence()?
             .config
             .accounting
             .rate_cards

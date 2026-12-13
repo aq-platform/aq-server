@@ -4,6 +4,8 @@
 use aq_accounting::wire::{ObservationKind, TextRole};
 use serde::{Deserialize, Serialize};
 
+pub const HARNESS_SILENCE: &str = "harness_silence";
+
 /// Distinct non-stall explanations surfaced at rung 1. Each holds the ladder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -16,9 +18,7 @@ pub enum Explanation {
     /// Observations are missing or gapped: raise a monitoring incident, never
     /// recover destructively.
     ObservationsUnavailable,
-    /// The observation source is expected and the session records nothing at
-    /// all. Held like an unavailable source until the policy's silence bound,
-    /// then the ladder stops the session.
+    /// A running attempt on a heartbeating worker has stopped sending evidence.
     SessionSilent,
 }
 
@@ -59,6 +59,8 @@ pub struct Evidence {
     pub last_progress_ms: Option<u64>,
     /// Freshness: the latest observation of any kind.
     pub observed_through_ms: Option<u64>,
+    /// Start or last output/event of a running attempt eligible for a silence stop.
+    pub silence_since_ms: Option<u64>,
     pub explanation: Option<Explanation>,
     pub input: InputState,
     pub admission: Admission,
@@ -70,6 +72,7 @@ impl Evidence {
         Self {
             last_progress_ms: Some(started_ms),
             observed_through_ms: Some(started_ms),
+            silence_since_ms: None,
             explanation: None,
             input: InputState::Ready,
             admission: Admission::default(),

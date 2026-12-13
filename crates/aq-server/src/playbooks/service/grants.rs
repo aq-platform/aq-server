@@ -18,7 +18,9 @@ impl Service {
     }
     fn scoped_grant(&self, id: Uuid, scope: &GrantScope) -> bool {
         let expected = (self.namespace.project_id, self.namespace.workspace_id);
-        !id.is_nil() && (scope.project_id, scope.workspace_id) == expected
+        !id.is_nil()
+            && (cfg!(feature = "scoped_playbooks")
+                || (scope.project_id, scope.workspace_id) == expected)
     }
     pub async fn grant(
         &self,
@@ -40,6 +42,12 @@ impl Service {
         resume: Option<Uuid>,
     ) -> Result<()> {
         self.validate_new_scope(&scope)?;
+        if cfg!(feature = "scoped_playbooks") {
+            let namespace = self.inspection_namespace(Some(scope.project_id)).await?;
+            if scope.workspace_id != namespace.workspace_id {
+                return Err(Error::Forbidden);
+            }
+        }
         if actor != self.namespace.owner_user_id {
             return Err(Error::Forbidden);
         }
@@ -67,6 +75,12 @@ impl Service {
     /// never expires. [`Self::grant`] keeps its 24 h cap.
     pub async fn source_grant(&self, id: Uuid, scope: GrantScope) -> Result<()> {
         self.validate_new_scope(&scope)?;
+        if cfg!(feature = "scoped_playbooks") {
+            let namespace = self.inspection_namespace(Some(scope.project_id)).await?;
+            if scope.workspace_id != namespace.workspace_id {
+                return Err(Error::Forbidden);
+            }
+        }
         let (ns, actor) = (&self.namespace, self.namespace.owner_user_id);
         if !self.scoped_grant(id, &scope) {
             return Err(Error::Forbidden);

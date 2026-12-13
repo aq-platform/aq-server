@@ -18,6 +18,7 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 const OWNER: &str = "owner@localhost";
+mod task_references;
 const CONFIG: &str = concat!(
     "format_version=1\n",
     "environment='development'\n",

@@ -89,7 +89,7 @@ fn snapshot_digest_changes_with_any_content() {
         |s| s.intelligence[3].id.push('x'),
         |s| s.execution[0].limits.wall_time_ms += 1,
         |s| s.execution[0].confinement = Confinement::ContainerPermitted,
-        |s| s.execution[0].environment = env("aq-ms1-docker-local-claudex"),
+        |s| s.execution[0].environment = env("aq-docker-local-claudex"),
         |s| {
             s.execution[0]
                 .credentials

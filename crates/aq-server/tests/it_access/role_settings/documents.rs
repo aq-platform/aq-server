@@ -490,3 +490,70 @@ async fn graph_context_limit_defaults_saves_and_rejects_above_graph_maximum() {
         .unwrap();
     assert_eq!(settings::graph_limits(&f.pool).await.unwrap(), defaults);
 }
+
+#[tokio::test]
+async fn retired_antigravity_models_are_refused_and_reported_at_startup() {
+    let f = started().await;
+    let id = "standard-medium";
+    let original = settings::get(&f.pool, Kind::Intelligence, id)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut profile = roles::parse_intelligence(&original.markdown).unwrap();
+    profile.candidates = vec![roles::Candidate {
+        provider: "google".into(),
+        model: "gemini-4-carbon-medium".into(),
+        reasoning: "default".into(),
+        harnesses: vec!["antigravity".into()],
+    }];
+    let allowed = profile.to_markdown();
+    f.save(Kind::Intelligence, id, &allowed).await.unwrap();
+    let before = f.active().await;
+    let start = settings::startup(&f.pool, NOW + 1).await.unwrap();
+    assert!(start.problems.is_empty());
+    assert_eq!(f.active().await, before);
+
+    let retired = allowed.replace("gemini-4-carbon-medium", "gemini-3.8-flash-medium");
+    let Error::Problems(refused) = f.save(Kind::Intelligence, id, &retired).await.unwrap_err()
+    else {
+        panic!("expected typed validation problems");
+    };
+    assert_eq!(refused.len(), 1);
+    assert_eq!(
+        refused[0].reason,
+        Some(roles::ProblemReason::ModelNotAllowed {
+            model: "gemini-3.8-flash-medium".into(),
+            harness: "antigravity".into(),
+        })
+    );
+    assert_eq!(f.active().await, before);
+    assert_eq!(
+        settings::get(&f.pool, Kind::Intelligence, id)
+            .await
+            .unwrap()
+            .unwrap()
+            .markdown,
+        allowed
+    );
+
+    // Simulate a profile persisted by an older server with the retired allowlist.
+    sqlx::query("UPDATE role_documents SET markdown=$1 WHERE kind='intelligence' AND id=$2")
+        .bind(&retired)
+        .bind(id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let start = settings::startup(&f.pool, NOW + 2).await.unwrap();
+    assert_eq!(start.problems, refused);
+    assert!(start.problems[0].document.contains(id));
+    assert_eq!(start.active_digest.as_deref(), Some(before.1.as_str()));
+    assert_eq!(f.active().await, before);
+    assert_eq!(
+        settings::get(&f.pool, Kind::Intelligence, id)
+            .await
+            .unwrap()
+            .unwrap()
+            .markdown,
+        retired
+    );
+}

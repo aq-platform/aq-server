@@ -134,7 +134,7 @@ pub(super) async fn hold_repeated_refusal(
     let earlier: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM playbook_host_operations WHERE command_name='branch.publish'
          AND status='refused' AND operation_id<>$2 AND request#>>'{result_ready,result_id}'=$1::text
-         AND request->>'answer_note'='publication_not_dispatched' AND output->>'reason'=$3
+         AND split_part(request->>'answer_note', ':', 1)='publication_not_dispatched' AND output->>'reason'=$3
          AND completed_at_ms > COALESCE((SELECT (extract(epoch FROM max(created_at))*1000)::bigint
            FROM retained_publication_redispatch_requests WHERE report_id=$1),0)",
     )

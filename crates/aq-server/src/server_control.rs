@@ -513,8 +513,18 @@ pub async fn settle_open(state: &AppState, boot: &Boot) -> Result<Option<Uuid>, 
         }
         Ok(None) => return Ok(None),
     };
+    let (settled, error, detail) = (outcome.state, outcome.error, outcome.detail.clone());
     if !end(pool, operation, outcome, now_ms, boot.id).await? {
         return Ok(None);
+    }
+    // The receipt detail (for a failed step: the command, its exit and the
+    // redacted tail of its output) also goes to the server log.
+    let error = error.map(ErrorCode::as_str);
+    match settled {
+        State::Succeeded => tracing::info!(%operation, %detail, "server operation succeeded"),
+        _ => {
+            tracing::warn!(%operation, state = settled.as_str(), error, %detail, "server operation did not succeed")
+        }
     }
     notify(state, pool, operation).await;
     Ok(Some(operation))
@@ -609,6 +619,15 @@ pub async fn run(state: AppState, mut stop: tokio::sync::watch::Receiver<bool>) 
         }
         if let Err(error) = settle_open(&state, boot()).await {
             tracing::warn!(%error, "cannot settle a server operation");
+        }
+        if state
+            .config
+            .host_control
+            .as_ref()
+            .is_some_and(|c| c.exec_socket.is_some())
+            && let Err(error) = crate::host_exec::settle_expired(&state.store.pool).await
+        {
+            tracing::warn!(%error, "cannot settle expired host.exec calls");
         }
         let trimmed = sqlx::query("DELETE FROM server_operations WHERE state<>'requested' AND operation_id NOT IN (SELECT operation_id FROM server_operations ORDER BY requested_at_ms DESC LIMIT $1)")
             .bind(KEEP)

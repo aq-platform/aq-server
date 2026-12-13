@@ -1,10 +1,38 @@
-//! Bounded independent cleanup of unowned staging reservations.
+//! Bounded reconciliation of orphaned and settled source exports.
 use crate::{AppState, authz::RequireOwner, error::AppError};
 use axum::{Json, Router, extract::State, routing::post};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
+
+/// How long an owner transaction may sit idle while its assembly reads,
+/// exports and observes main on other connections. It was unbounded (`0`):
+/// a stalled assembly left its control connection `idle in transaction`
+/// (task d71e4a92). The longest single wait under the owner is a main sync
+/// within `git_transfer_timeout_ms` (default 10 min). Past this bound
+/// PostgreSQL ends the session and its lock; publication then refuses
+/// through [`confirm_owner`] and a later poll owns the operation again.
+pub const OWNER_IDLE: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+async fn bound_idle(tx: &mut Transaction<'static, Postgres>) -> Result<(), AppError> {
+    sqlx::query("SELECT set_config('idle_in_transaction_session_timeout',$1,true)")
+        .bind(format!("{}ms", OWNER_IDLE.as_millis()))
+        .execute(&mut **tx)
+        .await
+        .map(drop)
+        .map_err(crate::error::db)
+}
+
+/// Fails once PostgreSQL has ended the owner session (and so its lock).
+/// A success proves the lock was held throughout, and restarts the idle bound.
+pub async fn confirm_owner(owner: &mut Transaction<'static, Postgres>) -> Result<(), AppError> {
+    sqlx::query("SELECT 1")
+        .execute(&mut **owner)
+        .await
+        .map(drop)
+        .map_err(crate::error::db)
+}
 
 /// The producer holds this transaction through I/O and finalization. An age
 /// alone never overrides a live operation. Transaction locks disappear on crash.
@@ -13,11 +41,8 @@ pub async fn own_operation(
     operation: Uuid,
 ) -> Result<Transaction<'static, Postgres>, AppError> {
     let mut tx = state.store.pool.begin().await.map_err(crate::error::db)?;
-    // The guard stays live during external I/O, beyond the pool idle deadline.
-    sqlx::query("SET LOCAL idle_in_transaction_session_timeout=0")
-        .execute(&mut *tx)
-        .await
-        .map_err(crate::error::db)?;
+    // The guard stays live during external I/O, up to `OWNER_IDLE`.
+    bound_idle(&mut tx).await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,719247032))")
         .bind(operation.to_string())
         .execute(&mut *tx)
@@ -33,10 +58,7 @@ pub(crate) async fn try_own_operation(
     operation: Uuid,
 ) -> Result<Option<Transaction<'static, Postgres>>, AppError> {
     let mut tx = state.store.pool.begin().await.map_err(crate::error::db)?;
-    sqlx::query("SET LOCAL idle_in_transaction_session_timeout=0")
-        .execute(&mut *tx)
-        .await
-        .map_err(crate::error::db)?;
+    bound_idle(&mut tx).await?;
     let owned: bool =
         sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1,719247032))")
             .bind(operation.to_string())
@@ -90,7 +112,7 @@ pub(in crate::profiled_execution) async fn release_offer(
     use aq_history_caps::source_exports as storage;
     storage::set_timeouts(&mut owner).await.map_err(db)?;
     storage::lock_staging(&mut owner).await.map_err(db)?;
-    storage::orphans::release_owned(
+    let released = storage::orphans::release_owned(
         &mut owner,
         operation,
         project,
@@ -99,7 +121,11 @@ pub(in crate::profiled_execution) async fn release_offer(
     )
     .await
     .map_err(db)?;
-    owner.commit().await.map_err(db)
+    owner.commit().await.map_err(db)?;
+    if released && let Err(error) = super::deletions::drain(state, Some(operation)).await {
+        tracing::warn!(%operation, ?error, "released source bundle deletion deferred");
+    }
+    Ok(())
 }
 
 /// Dry run and release use the same current eligibility predicate and locks.
@@ -123,7 +149,28 @@ pub async fn reconcile(state: &AppState, dry_run: bool, actor: &str) -> Result<V
     .await
     .map_err(crate::error::db)?;
     tx.commit().await.map_err(crate::error::db)?;
-    Ok(json!({"dry_run":dry_run,"max_age_ms":age,"items":items}))
+    let bundles = if dry_run {
+        let operations = items
+            .iter()
+            .map(|item| (item.operation_id, item.project_id))
+            .collect();
+        super::deletions::preview(state, operations).await?
+    } else {
+        super::deletions::drain(state, None).await?
+    };
+    let released = items.iter().filter(|item| item.released).count();
+    if !dry_run && (released > 0 || bundles.bundles > 0) {
+        tracing::info!(
+            released_exports = released,
+            deleted_bundles = bundles.bundles,
+            deleted_bytes = bundles.bytes,
+            "source exports reconciled"
+        );
+    }
+    Ok(json!({
+        "dry_run":dry_run,"max_age_ms":age,"items":items,
+        "released_exports":released,"bundle_deletions":bundles,
+    }))
 }
 
 pub(crate) fn routes() -> Router<AppState> {
@@ -143,9 +190,16 @@ async fn command(
     RequireOwner(owner): RequireOwner,
     Json(body): Json<Command>,
 ) -> Result<Json<Value>, AppError> {
-    reconcile(&state, body.dry_run, &owner.id.to_string())
-        .await
-        .map(Json)
+    let inventory = if body.dry_run {
+        Ok(())
+    } else {
+        super::deletions::requeue_late_bundles(&state).await
+    };
+    let mut report = reconcile(&state, body.dry_run, &owner.id.to_string()).await?;
+    if let Err(error) = inventory {
+        report["bundle_deletions"]["inventory_error"] = json!(error.to_string());
+    }
+    Ok(Json(report))
 }
 
 #[cfg(test)]

@@ -18,6 +18,8 @@ pub mod http;
 pub mod request;
 pub mod runs;
 pub mod save;
+#[cfg(feature = "scoped_playbooks")]
+pub mod scoped_settings;
 pub mod settings_backend;
 pub mod source;
 pub mod store;

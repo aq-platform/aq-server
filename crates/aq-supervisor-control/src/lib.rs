@@ -16,6 +16,7 @@ pub mod owner;
 pub mod panes;
 pub mod read;
 pub mod settings_backend;
+pub mod telemetry;
 pub mod wire;
 mod zip;
 pub use api::{Auth, Service, resolve_stored, supports_profile, supports_settings};

@@ -15,6 +15,7 @@ use crate::{
     host_values::{HostResult, text},
     host10::ResultReady,
 };
+use aq_delivery::retained_publication::HOST_REFUSAL_HOLD;
 use serde::Serialize;
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool};
@@ -23,9 +24,11 @@ use uuid::Uuid;
 
 mod deliverable;
 mod recorded_merge;
+mod stopped_hold;
 pub use aq_delivery::result_guard::{ACTORLESS_LINEAGE, OWNER_DRAFT};
 pub use deliverable::*;
 pub use recorded_merge::*;
+pub use stopped_hold::stopped_hold_expires;
 
 /// What the server's settlement did to a result for `work.complete` or
 /// `work.return`.
@@ -63,6 +66,10 @@ pub trait DeliverySettlement: Send + Sync {
     /// `owner`'s name, with the hold removed, so the playbook completes it.
     async fn merged_elsewhere(&self, _result: Uuid, _owner: Uuid) -> Result<bool> {
         Ok(false)
+    }
+    /// End interrupted results whose source custody could not be established in time.
+    async fn release_unavailable_source(&self, _owner: Uuid) -> Result<Vec<Uuid>> {
+        Ok(Vec::new())
     }
     /// For hold expiry outside delivery: release, in `owner`'s name, the tasks of attempts
     /// that stopped at or before `cutoff_ms` and that nothing can settle. Returns the tasks.
@@ -182,16 +189,36 @@ pub async fn settle(
     };
     let (answer, decision) = settled(command, resolution).ok_or(Error::Unknown)?;
     if let Some(decision) = decision {
+        let mut tx = crate::bridge_tx(pool).await?;
+        // The native settlement owns the fallback reason; replay projects the
+        // same durable detail even if the current harness pins change again.
+        let fallback: Option<String> = if decision == "returned" {
+            sqlx::query_scalar("SELECT evidence->>'detail' FROM profiled_auto_settlements WHERE report_id=$1 AND reason=$2")
+                .bind(result).bind("return_harness_ineligible")
+                .fetch_optional(&mut *tx).await?.flatten()
+        } else {
+            None
+        };
         let d = Decision {
             task,
             result,
             decision,
-            reason,
-            detail: input["detail"].as_str(),
+            reason: if fallback.is_some() {
+                Some("return_harness_ineligible")
+            } else {
+                reason
+            },
+            detail: fallback.as_deref().or_else(|| input["detail"].as_str()),
             update_from_main: input["update_from_main"].as_bool(),
         };
-        let mut tx = crate::bridge_tx(pool).await?;
-        record(&mut tx, &d, now()?).await?;
+        let at = now()?;
+        let recorded = record(&mut tx, &d, at).await?;
+        if recorded && decision == "returned" && reason != Some(HOLD_EXPIRED) {
+            // An admitted explicit work.return releases delivery's gate. Ordinary claim
+            // release and the automatic expiry sweep never authorize this transition.
+            sqlx::query("UPDATE task_holds SET cleared_at=to_timestamp($2::bigint/1000.0),cleared_by='claim_released' WHERE task_id=$1 AND cleared_at IS NULL AND reason IN ('delivery_policy_held','returns_exhausted','delivery_result_held') AND attempt_id IN (SELECT attempt_id FROM profiled_result_reports WHERE report_id=$3)")
+                .bind(task).bind(at).bind(result).execute(&mut *tx).await?;
+        }
         tx.commit().await?;
     }
     Ok(answer)
@@ -261,8 +288,28 @@ pub async fn record_hold_watch(
     Ok(())
 }
 
-/// No hold is kept for good. The oldest hold that has lasted `after_ms` while this server
-/// watched it ([`hold_expiry_cutoff`]) ends. If the task's
+/// Delivery hold reasons that no timer ends (task 0890c907): the playbook's `policy` and
+/// `returns_exhausted` holds hand the result to the supervisor and owner, and an owner draft or
+/// an actorless lineage waits for its owner. A supervisor dequeue also waits for a command.
+/// A permanent publication host refusal waits for an authorized redispatch.
+pub const OWNER_GATED_HOLDS: [&str; 7] = [
+    "policy",
+    "supervisor_dequeued",
+    NOT_DELIVERABLE,
+    "returns_exhausted",
+    OWNER_DRAFT,
+    ACTORLESS_LINEAGE,
+    HOST_REFUSAL_HOLD,
+];
+
+/// Whether a delivery hold with `reason` waits for an explicit command ([`OWNER_GATED_HOLDS`]).
+pub fn owner_gated(reason: Option<&str>) -> bool {
+    reason.is_some_and(|r| OWNER_GATED_HOLDS.contains(&r))
+}
+
+/// Follow up the oldest eligible hold after `after_ms` of watching it
+/// ([`hold_expiry_cutoff`]). Owner-gated holds, mergeability holds and results with
+/// a redispatch receipt stay in delivery. If the eligible task's
 /// pull request was merged outside delivery, that merge is recorded and the playbook
 /// completes the task. Otherwise the task returns to an agent on its branch with current
 /// main merged in, told to test again. One per call. A result that can go neither way now
@@ -280,15 +327,18 @@ pub async fn expire_hold(
     let held: Option<(Uuid, Uuid)> = sqlx::query_as(
         // A result whose attempt no longer holds the task has nothing to send back.
         "SELECT d.task_id,d.result_id FROM delivery_decisions d \
-         WHERE d.decision='held' AND d.decided_at_ms<=$1 AND d.reason IS DISTINCT FROM $2
-           AND d.reason IS DISTINCT FROM $3 AND NOT EXISTS(\
+         WHERE d.decision='held' AND d.decided_at_ms<=$1 AND (d.reason=ANY($2)) IS NOT TRUE
+           AND d.reason IS DISTINCT FROM 'not_mergeable'
+           AND NOT EXISTS(SELECT 1 FROM task_holds_current h WHERE h.task_id=d.task_id AND h.reason=ANY($3)) \
+           AND NOT EXISTS(SELECT 1 FROM retained_publication_redispatch_requests q WHERE q.report_id=d.result_id) \
+           AND NOT EXISTS(\
              SELECT 1 FROM profiled_result_reports r JOIN execution_attempts a ON a.attempt_id=r.attempt_id \
              WHERE r.report_id=d.result_id AND NOT a.holds_task) \
          ORDER BY d.decided_at_ms,d.result_id LIMIT 1",
     )
     .bind(cutoff)
-    .bind(OWNER_DRAFT)
-    .bind(ACTORLESS_LINEAGE)
+    .bind(&OWNER_GATED_HOLDS[..])
+    .bind(&aq_machine_control::holds::OWNER_GATED_TASK_HOLDS[..])
     .fetch_optional(pool)
     .await?;
     let Some((task, result)) = held else {
@@ -315,13 +365,15 @@ pub async fn expire_hold(
         return Ok(Some(task));
     }
     sqlx::query(
-        "UPDATE delivery_decisions SET decided_at_ms=$2 WHERE result_id=$1 AND decision='held'
-         AND reason IS DISTINCT FROM $3 AND reason IS DISTINCT FROM $4",
+        "UPDATE delivery_decisions d SET decided_at_ms=$2 WHERE result_id=$1 AND decision='held'
+         AND (reason=ANY($3)) IS NOT TRUE AND d.reason IS DISTINCT FROM 'not_mergeable'
+         AND NOT EXISTS(SELECT 1 FROM retained_publication_redispatch_requests q WHERE q.report_id=d.result_id)
+         AND NOT EXISTS(SELECT 1 FROM task_holds_current h WHERE h.task_id=d.task_id AND h.reason=ANY($4))",
     )
     .bind(result)
     .bind(now_ms)
-    .bind(OWNER_DRAFT)
-    .bind(ACTORLESS_LINEAGE)
+    .bind(&OWNER_GATED_HOLDS[..])
+    .bind(&aq_machine_control::holds::OWNER_GATED_TASK_HOLDS[..])
     .execute(pool)
     .await?;
     ended.map(|_| None)
@@ -355,7 +407,7 @@ pub async fn named(
         return Ok(Named::Refused("unknown_task"));
     };
     let (latest, at, bound) = locate(port, task, own).await?;
-    if !bound || (at.1 != own.1 && !installation_routing) {
+    if !bound || (at.1 != own.1 && !(installation_routing || cfg!(feature = "scoped_playbooks"))) {
         return Ok(Named::Refused("unknown_task"));
     }
     let Some(latest) = latest else {
@@ -448,8 +500,7 @@ pub async fn decision(db: &mut PgConnection, result: Uuid) -> Result<Option<Stri
     )
 }
 
-/// A decision on one result. `detail` and `update_from_main` are given only
-/// for `returned`.
+/// A decision on one result. `detail` can explain a return.
 #[derive(Clone, Copy, Debug)]
 pub struct Decision<'a> {
     pub task: Uuid,
@@ -725,6 +776,34 @@ mod tests {
         );
         // A server that has watched for longer ends a hold after the interval, as before.
         assert_eq!(hold_expiry_cutoff(boot, DAY, 0), Some(boot - DAY));
+    }
+
+    // Task 0890c907: a policy or returns_exhausted hold waits for an explicit command.
+    #[test]
+    fn only_holds_a_timer_may_end_are_expired() {
+        for reason in [
+            "policy",
+            "supervisor_dequeued",
+            NOT_DELIVERABLE,
+            "returns_exhausted",
+            OWNER_DRAFT,
+            ACTORLESS_LINEAGE,
+            HOST_REFUSAL_HOLD,
+        ] {
+            assert!(owner_gated(Some(reason)), "{reason}");
+        }
+        for reason in [
+            "checks_failed",
+            "checks_timed_out",
+            "merge_conflict",
+            "not_mergeable",
+            "publish_conflict",
+            "pull_request_closed",
+            "publication_stuck",
+        ] {
+            assert!(!owner_gated(Some(reason)), "{reason}");
+        }
+        assert!(!owner_gated(None));
     }
 
     #[test]

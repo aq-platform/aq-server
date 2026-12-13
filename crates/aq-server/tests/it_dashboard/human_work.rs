@@ -24,6 +24,7 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 mod hold_observation;
+mod list_states;
 mod offer_waits;
 
 #[derive(Clone, Default)]
@@ -73,10 +74,20 @@ async fn read_readiness(State(g): State<Graph>, Path((_, id)): Path<(Uuid, Uuid)
 async fn read_tree(State(g): State<Graph>, Path((_, id)): Path<(Uuid, Uuid)>) -> Response {
     found(g.trees.lock().unwrap().get(&id))
 }
-async fn list_nodes(State(g): State<Graph>) -> Response {
+async fn list_nodes(State(g): State<Graph>, Query(q): Query<HashMap<String, String>>) -> Response {
     let mut items: Vec<Value> = g.nodes.lock().unwrap().values().cloned().collect();
     items.sort_by_key(|n| n["id"].as_str().unwrap().to_owned());
-    reply(200, &json!({"items":items,"next_cursor":null}))
+    let offset = q
+        .get("cursor")
+        .map(|c| c.parse::<usize>().unwrap())
+        .unwrap_or(0);
+    let limit = q
+        .get("limit")
+        .map(|n| n.parse::<usize>().unwrap())
+        .unwrap_or(25);
+    let next = (items.len() > offset + limit).then(|| (offset + limit).to_string());
+    let items: Vec<_> = items.into_iter().skip(offset).take(limit).collect();
+    reply(200, &json!({"items":items,"next_cursor":next}))
 }
 async fn read_history(
     State(g): State<Graph>,
@@ -229,6 +240,7 @@ fn fake_graph(graph: &Graph) -> Router {
             get(read_readiness),
         )
         .route("/v1/workspaces/{w}/nodes/{id}/tree", get(read_tree))
+        .route("/v1/task-list", axum::routing::post(list_states::task_list))
         .route("/v1/workspaces/{w}/nodes/{id}/history", get(read_history))
         .route(
             "/v1/workspaces/{w}/nodes/{id}/revisions/{n}",
@@ -958,7 +970,7 @@ async fn summary_counts_descendant_completion_and_marks_truncation() {
 
 #[tokio::test]
 async fn work_reports_a_stopped_holding_attempt_as_held_with_its_reason() {
-    // QA P1-01: the MS1 cancel drill's attempt was cancelled and stopped, but
+    // QA P1-01: the AQ cancel drill's attempt was cancelled and stopped, but
     // keeps the task claim; readiness said `running`.
     let x = setup().await;
     let held = x.held();
@@ -1085,6 +1097,49 @@ fn work_and_history_examples_match_the_schema() {
         aq_human_work::TaskDependencies::new(vec![], false),
     );
     assert!(aq_agent_api::check(&schema, &schema, &work), "{work}");
+}
+
+#[test]
+fn work_schema_accepts_milestone_capture_policy() {
+    let schema: Value = serde_json::from_str(include_str!(
+        "../../../../protocol/human-graph/v1/schema.json"
+    ))
+    .unwrap();
+    let mut work: Value = serde_json::from_str(include_str!(
+        "../../../../protocol/human-graph/v1/examples/work.json"
+    ))
+    .unwrap();
+    // The endpoint emits these fields even on ordinary tasks.
+    work["data"]["milestone"] = json!(false);
+    work["data"]["capture_policy"] = Value::Null;
+    assert!(aq_agent_api::check(&schema, &schema, &work), "{work}");
+    work["data"]["milestone"] = json!(true);
+    work["data"]["capture_policy"] = json!({"revision":"1","requirements":[]});
+    assert!(aq_agent_api::check(&schema, &schema, &work), "{work}");
+    let feedback: Value = serde_json::from_str(include_str!(
+        "../../../../protocol/results-feedback/v1/schema.json"
+    ))
+    .unwrap();
+    // Reuse the result policy contract, including its nested closed objects.
+    for name in ["CapturePolicy", "CaptureRequirement", "Viewport"] {
+        assert_eq!(schema["$defs"][name], feedback["$defs"][name]);
+    }
+    for kind in ["image", "video"] {
+        work["data"]["capture_policy"]["requirements"] = json!([{
+            "id":"capture-1", "policy_revision":"1", "kind":kind,
+            "scenario":"Show checkout", "steps":[],
+            "viewport":{"width_css":1280,"height_css":720,"dpr_milli":1000},
+            "environment":"milestone:capture-1", "count":1,"required":true,
+            "applicability":"always","gate_binding":"delivery_playbook"
+        }]);
+        assert!(aq_agent_api::check(&schema, &schema, &work), "{work}");
+    }
+    let valid = work.clone();
+    work["data"]["capture_policy"]["requirements"][0]["count"] = json!("1");
+    assert!(!aq_agent_api::check(&schema, &schema, &work));
+    work = valid;
+    work["data"]["capture_policy"]["requirements"][0]["unexpected"] = json!(true);
+    assert!(!aq_agent_api::check(&schema, &schema, &work));
 }
 
 async fn set_routing(pool: &sqlx::PgPool, enabled: bool) {

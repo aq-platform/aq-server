@@ -24,6 +24,8 @@ pub struct HostControlConfig {
     /// Absent: that read answers `not_configured`. Deploys are unaffected.
     #[serde(default)]
     pub release_checks: Option<ReleaseChecksConfig>,
+    /// Socket exposed by the host's optional exec service.
+    pub exec_socket: Option<PathBuf>,
 }
 
 /// `[host_control.release_checks]`: the repository, branch and workflow files
@@ -104,6 +106,9 @@ fn yes() -> bool {
 impl HostControlConfig {
     /// The first problem, as `(key, message)`.
     pub fn validate(&self) -> Result<(), (&'static str, &'static str)> {
+        if self.exec_socket.as_ref().is_some_and(|p| !p.is_absolute()) {
+            return Err(("host_control.exec_socket", "must be an absolute path"));
+        }
         if !self.spool_dir.is_absolute() {
             return Err(("host_control.spool_dir", "must be an absolute path"));
         }

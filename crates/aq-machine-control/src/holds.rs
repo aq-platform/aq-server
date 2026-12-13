@@ -6,12 +6,64 @@
 //!
 //! "Held" has one definition, the `task_holds_current` view: the task view ([`current`]) and the
 //! swarm read ([`counts`]) both read it. A hold is cleared when the task gets a new attempt or
-//! its claim is released (migration 0106 triggers, whatever the path), and when AQ observes the
-//! task closed or retired in Graph ([`clear_closed`] from the task view, [`sweep`]).
+//! its claim is released (owner gates survive ordinary releases since migration 0268), and when
+//! AQ observes the task closed or retired in Graph ([`clear_closed`] from the task view, [`sweep`]).
 use crate::Error;
 use chrono::{DateTime, Utc};
 use sqlx::{Connection, PgConnection, PgPool, Row};
 use uuid::Uuid;
+
+/// First format with owner gates independent of the attempt's claim.
+pub const OWNER_HOLDS_FORMAT: u32 = 268;
+
+/// Holds whose release requires an explicit owner or delivery command. Keep in sync with
+/// migration 0268's claim-release predicate; transient recovery holds still clear normally.
+pub const OWNER_GATED_TASK_HOLDS: [&str; 10] = [
+    "lineage_retry_budget_exhausted",
+    "lineage_cost_budget_exhausted",
+    "never_granted_retry_bound_exhausted",
+    "replacement_policy_retry_budget_exhausted",
+    "replacement_policy_time_budget_exhausted",
+    "returns_exhausted",
+    "delivery_policy_held",
+    "delivery_result_held",
+    "stall_quarantined",
+    "owner_question_pending",
+];
+
+/// A durable owner gate, even after its attempt released its claim. Read on the caller's
+/// transaction so offer publication fences holds recorded after selection.
+pub async fn owner_gate(
+    conn: &mut PgConnection,
+    task: Uuid,
+) -> Result<Option<&'static str>, Error> {
+    let version: String =
+        sqlx::query_scalar("SELECT value FROM meta WHERE key='state_format_version'")
+            .fetch_one(&mut *conn)
+            .await?;
+    let version = version
+        .parse::<u32>()
+        .map_err(|_| Error::Invalid("format"))?;
+    let code: Option<String> = if version >= OWNER_HOLDS_FORMAT {
+        sqlx::query_scalar("SELECT task_owner_hold_reason($1)")
+            .bind(task)
+            .fetch_one(conn)
+            .await?
+    } else if version >= HOLDS_FORMAT {
+        sqlx::query_scalar(
+            "SELECT reason FROM task_holds_current WHERE task_id=$1 AND reason=ANY($2)",
+        )
+        .bind(task)
+        .bind(&OWNER_GATED_TASK_HOLDS[..])
+        .fetch_optional(conn)
+        .await?
+    } else {
+        None
+    };
+    Ok(OWNER_GATED_TASK_HOLDS
+        .into_iter()
+        .find(|c| Some(*c) == code.as_deref()))
+}
 
 /// First `state_format_version` with `task_holds` and `successor_skips`.
 pub const HOLDS_FORMAT: u32 = 106;
@@ -80,6 +132,12 @@ pub fn phrase(code: &str) -> String {
         "replacement_delivery_effects_pending" => {
             "a delivery operation for its held result is still running"
         }
+        "replacement_publication_redispatch_pending" => {
+            "its result keeps the claim until delivery carries out the publication result.publication.redispatch queued"
+        }
+        "replacement_publication_unreachable" => {
+            "its result's publication was refused before dispatch as unreachable, which a new attempt does not change"
+        }
         _ => return format!("held by the retry policy: {code}"),
     };
     fixed.into()
@@ -106,14 +164,15 @@ pub fn retry_refusal(code: &str) -> String {
 /// A hold that is only a limit: attempts, cost or never-granted offers used up (the
 /// `replacement_policy_*` codes are holds recorded before the budgets became one). An owner retry overrides it and
 /// every budget starts again (owner decision 2026-11-18). So does the delivery playbook's hold of
-/// a result an owner retry reconciles: its return limit, or its policy hold.
+/// a result an owner retry reconciles: its return limit, or its policy hold, and the publication
+/// wait of a result with no delivery decision (`aq_delivery::git_grant::held_gate`).
 /// Quarantine is separately retryable with an explicit reason; other safety holds remain.
 pub fn is_budget_hold(code: &str) -> bool {
     budget_code(code).is_some()
 }
 /// `code` as the fixed code of a limit hold, if it is one.
 pub fn budget_code(code: &str) -> Option<&'static str> {
-    const CODES: [&str; 7] = [
+    const CODES: [&str; 9] = [
         "lineage_retry_budget_exhausted",
         "lineage_cost_budget_exhausted",
         "never_granted_retry_bound_exhausted",
@@ -121,6 +180,8 @@ pub fn budget_code(code: &str) -> Option<&'static str> {
         "replacement_policy_time_budget_exhausted",
         "returns_exhausted",
         "delivery_policy_held",
+        "replacement_publication_redispatch_pending",
+        "replacement_publication_unreachable",
     ];
     CODES.into_iter().find(|c| *c == code)
 }
@@ -893,6 +954,8 @@ mod tests {
             "handoff_successor_stuck",
             "replacement_successor_stuck",
             "route_class_unassigned",
+            "replacement_publication_redispatch_pending",
+            "replacement_publication_unreachable",
         ];
         let phrases: std::collections::BTreeSet<String> = known.iter().map(|c| phrase(c)).collect();
         assert_eq!(phrases.len(), known.len(), "one distinct phrase per code");
@@ -934,8 +997,14 @@ mod tests {
         ] {
             assert!(is_budget_hold(code) && is_hold(code), "{code}");
         }
-        // A delivery hold is the playbook's, never recorded by the offer path.
-        for code in ["returns_exhausted", "delivery_policy_held"] {
+        // A delivery hold is the playbook's, never recorded by the offer path. So is the
+        // publication wait of a result with no delivery decision: an owner retry overrides it.
+        for code in [
+            "returns_exhausted",
+            "delivery_policy_held",
+            "replacement_publication_redispatch_pending",
+            "replacement_publication_unreachable",
+        ] {
             assert!(is_budget_hold(code) && !is_hold(code), "{code}");
         }
         // These are not budget holds; quarantine has its own explicit retry path.

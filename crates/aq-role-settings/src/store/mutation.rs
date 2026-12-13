@@ -269,6 +269,7 @@ impl Candidate {
     fn save(&mut self, kind: Kind, id: &str, markdown: &str) -> i64 {
         if let Some(stated) = stated_id(kind, markdown).filter(|stated| stated != id) {
             self.problems.push(Problem {
+                reason: None,
                 document: format!("{} document `{id}`", kind.label()),
                 field: "id".into(),
                 message: format!("is `{stated}`; a document saved as `{id}` must have that id"),
@@ -305,6 +306,7 @@ impl Candidate {
             for reference in read(conn).await? {
                 if reference.kind == *kind && reference.id == *id {
                     self.problems.push(Problem {
+                        reason: None,
                         document: format!("{} `{id}`", kind.label()),
                         field: String::new(),
                         message: format!("is {}", reference.by),
@@ -316,6 +318,12 @@ impl Candidate {
     }
     fn snapshot(&mut self, change: &Change) -> Result<Option<Snapshot>> {
         if let Change::Limits(limits) = change {
+            if !(1..=crate::MAX_PROFILED_PROJECTS).contains(&limits.profiled_projects) {
+                return Err(invalid(&format!(
+                    "profiled_projects must be between 1 and {}",
+                    crate::MAX_PROFILED_PROJECTS
+                )));
+            }
             limits
                 .graph
                 .validate()

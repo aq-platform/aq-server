@@ -1,0 +1,33 @@
+{
+  "name": "open-refused",
+  "situation": "open refused",
+  "start": {
+    "kind": "entry",
+    "entry": "main",
+    "input": {
+      "task": "task-24",
+      "expected_head_sha": "head-1"
+    }
+  },
+  "returns": {
+    "pull_request.open": [
+      {
+        "outcome": "refused",
+        "output": {
+          "reason": "not_published"
+        }
+      }
+    ]
+  },
+  "expect": {
+    "outcome": "failed",
+    "calls": [
+      {
+        "command": "pull_request.open",
+        "input": {
+          "task": "task-24"
+        }
+      }
+    ]
+  }
+}

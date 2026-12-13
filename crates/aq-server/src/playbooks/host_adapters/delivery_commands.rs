@@ -198,7 +198,7 @@ impl Service {
         Ok(DeliveryRuns {
             pool: &self.pool,
             namespace: &self.namespace,
-            installation_routing: self.installation_routing,
+            installation_routing: (self.installation_routing || cfg!(feature = "scoped_playbooks")),
             results: self.delivery.as_ref(),
             operations: self.ports()?.delivery_ops.as_ref(),
         })
@@ -216,8 +216,42 @@ impl Service {
         let ns = self.namespace_locked(&mut tx).await?;
         self.runtime(&ns, owner)?;
         delivery_runs::record_origins(&mut tx, &self.namespace, id, event, runs).await?;
+        if cfg!(feature = "scoped_playbooks") {
+            sqlx::query("UPDATE playbook_outbox SET engine_receipt=engine_receipt || $4::jsonb WHERE namespace_id=$1 AND generation=$2 AND event_id=$3")
+                .bind(self.namespace.namespace_id).bind(self.namespace.generation).bind(id)
+                .bind(json!({"project_id": event.payload["project_id"]})).execute(&mut *tx).await?;
+        }
         tx.commit().await?;
         Ok(())
+    }
+
+    pub(super) async fn publish_branch(
+        &self,
+        owner: &RuntimeOwner,
+        command: HostIntent<'_>,
+    ) -> Result<HostResult> {
+        let result = self.delivery_command(owner, command).await;
+        if let Err(error) = &result
+            && error.class() == aq_playbook_domain::FailureClass::Permanent
+            && *error != Error::PublicationHeld
+        {
+            let mut tx = self.tx().await?;
+            self.runtime(&self.namespace_locked(&mut tx).await?, owner)?;
+            let grant = GrantRevision::new(command.grant, command.revision);
+            let scope = self.grant_locked(&mut tx, grant, false).await?;
+            if command.intent.authority
+                != self.grant_authority(command.grant, command.revision, &scope)?
+                || !scope.capabilities.contains("branch.publish")
+            {
+                return Err(Error::Forbidden);
+            }
+            let cause = aq_playbook_domain::host_rejection::classify(Some(&error.to_string()));
+            self.delivery_runs()?
+                .hold_refused_publication(&mut tx, command.intent, &cause, self.now()?)
+                .await?;
+            tx.commit().await?;
+        }
+        result
     }
 
     /// Dispatches one of the asynchronous delivery commands.

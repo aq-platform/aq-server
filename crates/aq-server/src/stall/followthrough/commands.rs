@@ -436,6 +436,7 @@ pub(super) async fn run(
             delivery_ancestry::SYNC_CHANGED,
             delivery_ancestry::LANDING_CHANGED,
             delivery_ancestry::PUBLICATION_IN_FLIGHT,
+            delivery_ancestry::MERGE_IN_FLIGHT,
         ]
         .iter()
         .any(|reason| message.contains(reason))

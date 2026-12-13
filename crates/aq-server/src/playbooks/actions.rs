@@ -90,7 +90,16 @@ impl<'a> ActionOwner<'a> {
             return Err(ApiError::invalid());
         }
         self.require_owner().await?;
-        if project_id != self.driver.service.namespace.project_id {
+        if cfg!(feature = "scoped_playbooks") {
+            self.driver
+                .service
+                .inspection_namespace(Some(project_id))
+                .await
+                .map_err(|e| match e {
+                    Error::Forbidden => ApiError::for_status(StatusCode::NOT_FOUND),
+                    _ => ApiError::unavailable(),
+                })?;
+        } else if project_id != self.driver.service.namespace.project_id {
             return Err(ApiError::for_status(StatusCode::NOT_FOUND));
         }
         Ok(Scope::Project { project_id })
@@ -102,7 +111,16 @@ impl<'a> ActionOwner<'a> {
         kind: &str,
     ) -> std::result::Result<(), ApiError> {
         self.require_owner().await?;
-        if !matches!(scope, Scope::Project {project_id} if *project_id == self.driver.service.namespace.project_id)
+        if let Scope::Project { project_id } = scope
+            && cfg!(feature = "scoped_playbooks")
+        {
+            self.driver
+                .service
+                .inspection_namespace(Some(*project_id))
+                .await
+                .map_err(|_| ApiError::for_status(StatusCode::NOT_FOUND))?;
+        }
+        if !matches!(scope, Scope::Project {project_id} if cfg!(feature = "scoped_playbooks") || *project_id == self.driver.service.namespace.project_id)
         {
             return Err(ApiError::invalid());
         }
@@ -121,6 +139,7 @@ fn outcome(error: Error) -> Outcome {
         | Error::Forbidden
         | Error::DeadlineExpired
         | Error::DeadlineElapsed
+        | Error::PublicationHeld
         | Error::RollbackUnavailable(_) => Disposition::Rejected,
         Error::Conflict | Error::Fenced => Disposition::Conflict,
         Error::Overloaded | Error::Unknown => Disposition::Unknown,
@@ -321,7 +340,7 @@ impl ActionKind for StartRun {
         let prepared = self
             .0
             .service
-            .prepare(
+            .prepare_for_project(
                 user.id,
                 PrepareRequest {
                     request_id: p.operation_id,
@@ -332,6 +351,7 @@ impl ActionKind for StartRun {
                     entry: p.entry,
                     input,
                 },
+                p.project_id,
             )
             .await;
         if let Err(e) = prepared {

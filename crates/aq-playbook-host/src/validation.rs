@@ -40,6 +40,17 @@ impl Request {
             Self::Admission { key } => valid_bounded(key, 256),
             Self::Binding { binding } => valid(binding),
             Self::InstalledArtifact { digest } => valid(digest),
+            Self::PublishBindings { set } => {
+                valid_authority(&set.authority)
+                    && set.removed.iter().all(|binding| valid(binding))
+                    && set.artifacts.iter().all(|artifact| {
+                        authorized(
+                            &artifact.content.playbook.id,
+                            &artifact.digest,
+                            &set.authority,
+                        )
+                    })
+            }
             Self::Event {
                 authenticated_producer,
                 ..

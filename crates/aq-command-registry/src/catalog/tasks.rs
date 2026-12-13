@@ -65,6 +65,8 @@ const TARGET_REQUEST: &[(&str, &str)] = &[
 const OWNER_WORKSPACE_PATH: &str = "/api/projects/{home}/tasks/{task}/workspace";
 const OWNER_WORKSPACE_REQUEST: &str = r##"{"type":"object","additionalProperties":false,"properties":{"home_project_id":{"type":"string","format":"uuid"},"task_id":{"type":"string","format":"uuid"},"target_project_id":{"type":"string","format":"uuid"},"access":{"enum":["read","write"]},"service":{"const":"postgres"},"workspace":{"type":"array","minItems":1,"maxItems":17,"uniqueItems":true,"description":"At most 16 distinct target projects and one PostgreSQL request","items":{"$ref":"#/$defs/requirement"}}},"$defs":{"requirement":{"oneOf":[{"type":"object","additionalProperties":false,"properties":{"target_project_id":{"type":"string","format":"uuid"},"access":{"enum":["read","write"]}},"required":["target_project_id","access"]},{"type":"object","additionalProperties":false,"properties":{"service":{"const":"postgres"}},"required":["service"]}]}},"oneOf":[{"required":["target_project_id","access"],"not":{"anyOf":[{"required":["service"]},{"required":["workspace"]}]}},{"required":["service"],"not":{"anyOf":[{"required":["target_project_id"]},{"required":["access"]},{"required":["workspace"]}]}},{"required":["workspace"],"not":{"anyOf":[{"required":["target_project_id"]},{"required":["access"]},{"required":["service"]}]}}],"required":["home_project_id","task_id"]}"##;
 const AGENT_WORKSPACE_REQUEST: &str = r##"{"type":"object","additionalProperties":false,"properties":{"target_project_id":{"type":"string","format":"uuid"},"access":{"enum":["read","write"]},"service":{"const":"postgres"},"workspace":{"type":"array","minItems":1,"maxItems":17,"uniqueItems":true,"description":"At most 16 distinct target projects and one PostgreSQL request","items":{"$ref":"#/$defs/requirement"}}},"$defs":{"requirement":{"oneOf":[{"type":"object","additionalProperties":false,"properties":{"target_project_id":{"type":"string","format":"uuid"},"access":{"enum":["read","write"]}},"required":["target_project_id","access"]},{"type":"object","additionalProperties":false,"properties":{"service":{"const":"postgres"}},"required":["service"]}]}},"oneOf":[{"required":["target_project_id","access"],"not":{"anyOf":[{"required":["service"]},{"required":["workspace"]}]}},{"required":["service"],"not":{"anyOf":[{"required":["target_project_id"]},{"required":["access"]},{"required":["workspace"]}]}},{"required":["workspace"],"not":{"anyOf":[{"required":["target_project_id"]},{"required":["access"]},{"required":["service"]}]}}]}"##;
+const AGENT_WORKSPACE_WITHDRAW: &str = r#"{"type":"object","additionalProperties":false,"properties":{"target_project_id":{"type":"string","format":"uuid"},"service":{"const":"postgres"}},"oneOf":[{"required":["target_project_id"],"not":{"required":["service"]}},{"required":["service"],"not":{"required":["target_project_id"]}}]}"#;
+const OWNER_WORKSPACE_WITHDRAW: &str = r#"{"type":"object","additionalProperties":false,"properties":{"target_project_id":{"type":"string","format":"uuid"},"service":{"const":"postgres"},"home_project_id":{"type":"string","format":"uuid"},"task_id":{"type":"string","format":"uuid"}},"oneOf":[{"required":["target_project_id"],"not":{"required":["service"]}},{"required":["service"],"not":{"required":["target_project_id"]}}],"required":["home_project_id","task_id"]}"#;
 const OWNER_WORKSPACE_DECISION: &str = r#"{"type":"object","additionalProperties":false,"required":["target_project_id","home_project_id","task_id","project_revision","commit_oid","access","decision"],"properties":{"target_project_id":{"type":"string","format":"uuid"},"home_project_id":{"type":"string","format":"uuid"},"task_id":{"type":"string","format":"uuid"},"project_revision":{"type":"integer","minimum":1},"commit_oid":{"type":"string","pattern":"^[0-9a-f]{40}$"},"access":{"enum":["read","write"]},"decision":{"enum":["approved","denied"]}}}"#;
 
 pub(super) const COMMANDS: &[CommandSpec] = &[
@@ -94,6 +96,17 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             Body::Params,
             Params::Inline(AGENT_WORKSPACE_REQUEST),
         ),
+    ),
+    agent(
+        mutation(
+            "task.workspace.withdraw",
+            op::WORKSPACE_REQUEST,
+            TargetRule::AttemptTask,
+            "Remove a service or source request from this task's workspace",
+        ).with_owner(Some(post_route(
+            "/api/projects/{home}/tasks/{task}/workspace/withdraw", HOME_TASK, OWNER_WORKSPACE_WITHDRAW,
+        ))),
+        Route::post("/v1/agent/workspace/withdraw", Body::Params, Params::Inline(AGENT_WORKSPACE_WITHDRAW)),
     ),
     read("task.workspace.show", "project.admin", T, "Show a task's requested sources and services")
         .with_owner(Some(Route::get(OWNER_WORKSPACE_PATH, HOME_TASK))),

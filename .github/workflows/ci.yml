@@ -134,7 +134,8 @@ jobs:
   #   tests-build  compiles every test binary once into a nextest archive
   #   tests-shard  runs 1/N of the archive's tests per runner (nextest
   #                --partition hash:i/N), each with its own PostgreSQL
-  #   tests-extra  the two feature-on runs, which need their own build
+  #   tests-extra  focused feature-on runs, which need their own builds
+  #   tests-release-features  the published server configuration, built in parallel
   #   tests-doc    doctests (nextest does not run them)
   #   tests        the single aggregate check: fails unless every job above
   #                succeeded. This is the name to read (and to require).
@@ -320,44 +321,37 @@ jobs:
       SHARD: "6"
     steps: *shard-steps
 
-  # The feature-on runs rebuild aq-updater and aq-server with different
-  # features, so they cannot use the archive. They run beside the build job.
+  # The feature-on runs cannot use the default-feature archive. They run
+  # beside the build job and share builds where they use the same features.
   tests-extra:
     needs: postgres-only
     name: tests (feature-on runs)
     if: github.event_name != 'pull_request' && needs.postgres-only.outputs.scope != 'docs'
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    services:
-      postgres:
-        image: postgres:17-bookworm
-        env:
-          POSTGRES_PASSWORD: test
-        ports:
-          - 5432:5432
-        options: >-
-          --tmpfs /var/lib/postgresql/data
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 2s
-          --health-timeout 5s
-          --health-retries 30
-    env:
+    services: *shard-services
+    env: &feature-test-env
       CI_SCOPE: ${{ needs.postgres-only.outputs.scope }}
       CI_DOMAINS: ${{ needs.postgres-only.outputs.domains }}
       DATABASE_URL: postgres://postgres:test@localhost:5432/postgres
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - &feature-checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - name: Install the pinned Rust toolchain
+      - &feature-toolchain
+        name: Install the pinned Rust toolchain
         run: |
           toolchain=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
           rustup toolchain install "$toolchain" --profile minimal
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-      - uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # v2.87.30
+      - &feature-cache
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - &feature-nextest
+        uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # v2.87.30
         with:
           tool: cargo-nextest@0.9.148
-      - name: Check the build is unstamped
+      - &feature-unstamped
+        name: Check the build is unstamped
         run: |
           if [ -n "${AQ_SOURCE_REVISION:-}" ]; then
             echo "::error::AQ_SOURCE_REVISION is set; cargo test must build unstamped"
@@ -367,20 +361,55 @@ jobs:
         run: python3 scripts/ci-feature-run.py cargo nextest run -p aq-updater --locked --no-fail-fast --profile ci --features test-verifier
       # One aq-server build with the sandbox environments flag (spec 0017).
       - name: Delivery document activation, result decisions, PR operations and environments
-        run: python3 scripts/ci-feature-run.py cargo nextest run --locked --profile ci -p aq-server --features project_environments --test it_playbook --test it_access --test it_native --test it_profiled -E 'test(/^playbook_host9::delivery::/) | test(/^playbook_delivery_document::/) | test(/^repository_onboarding::/) | test(/^playbook_environments::/) | test(/^playbook_host9::environments::/) | test(/^worker_environments::/) | test(/^agent_access::environment_try::/) | test(/^native_offers::environments::/) | test(/^granted_closure::attested::/) | test(/::successor_needs_requires_an_exact_quiescent_predecessor$/) | test(/^profiled_results::auto_settlement56::playbook::/)'
+        run: >-
+          python3 scripts/ci-feature-run.py cargo nextest run --locked --profile ci -p aq-server
+          --features project_environments --test it_playbook --test it_access --test it_native --test it_profiled
+          -E 'test(/^playbook_host9::delivery::/) | test(/^playbook_delivery_document::/) | test(/^repository_onboarding::/)
+          | test(/^playbook_environments::/) | test(/^playbook_host9::environments::/) | test(/^worker_environments::/)
+          | test(/^agent_access::environment_try::/) | test(=agent_route_grants::route_contracts_publish_the_grant_each_route_checks)
+          | test(/^native_offers::environments::/) | test(=native_offers::handoff::workspace_service_falls_back_then_resumes_with_provider_under_the_same_pinned_role)
+          | test(=native_offers::handoff::workspace_requests::unavailable_service_request_is_refused_without_recording_or_checkpointing)
+          | test(/^granted_closure::attested::/) | test(/::successor_needs_requires_an_exact_quiescent_predecessor$/)
+          | test(/^profiled_results::auto_settlement56::playbook::/)'
       # One aq-server build with the research loops flag (epic research-loops).
       - name: Research loops
-        run: python3 scripts/ci-feature-run.py cargo nextest run --locked --profile ci -p aq-server --features research_loops --test it_schema --test it_native --test it_playbook -E 'test(/^research_loops_migration::/) | test(/^native_offers::ancestry::/) | test(/^playbook_authoring::registration::a_source_may_register_research_commands_and_the_round_event$/)'
+        run: python3 scripts/ci-feature-run.py cargo nextest run --locked --profile ci -p aq-server --features research_loops --test it_schema --test it_native --test it_playbook -E 'test(/^research_loops_migration::/) | test(/^native_offers::ancestry::/) | test(/^native_offers::project_execution::/) | test(/^playbook_authoring::registration::a_source_may_register_research_commands_and_the_round_event$/)'
       - name: Research loops host catalog 2.11.0
         run: python3 scripts/ci-feature-run.py cargo nextest run --locked --profile ci -p aq-playbook-domain -p aq-playbook-host -p aq-playbook-authoring --lib --features research_loops
       - name: Recovery authority and reserved control capacity regressions
         run: python3 scripts/ci-feature-run.py cargo nextest run -p aq-server --locked --no-fail-fast --profile ci --features recovery-test-support --test it_server -E 'test(/^execution::/) | test(/^readiness::/)'
-      - name: Supervisor full-access command registry, control, internal work and host
-        run: python3 scripts/ci-feature-run.py cargo nextest run -p aq-command-registry -p aq-supervisor-control -p aq-internal-work -p aq-supervisor-host --lib --locked --profile ci --features supervisor_full_access,project_environments
-      - name: Supervisor full-access server commands
-        run: python3 scripts/ci-feature-run.py cargo nextest run -p aq-server --locked --no-fail-fast --profile ci --features supervisor_full_access --test it_server -E 'test(/^commands::/)'
-      - name: Supervisor full-access turns
-        run: python3 scripts/ci-feature-run.py cargo nextest run -p aq-server --locked --no-fail-fast --profile ci --features supervisor_full_access,project_environments --test it_dashboard -E 'test(/^supervisor_turns::/)'
+      - name: Published image features in the supervisor host, command registry and provider records
+        run: >-
+          python3 scripts/ci-feature-run.py cargo nextest run --locked --profile ci
+          -p aq-command-registry -p aq-supervisor-control -p aq-internal-work -p aq-supervisor-host -p aq-provider-records
+          --lib --features project_environments,supervisor_full_access,provider_records
+
+  # The server integration targets and the host library suite resolve different
+  # dev dependencies. Build them in parallel on separate runners.
+  tests-release-features:
+    needs: postgres-only
+    name: tests (published image features)
+    if: github.event_name != 'pull_request' && needs.postgres-only.outputs.scope != 'docs'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services: *shard-services
+    env: *feature-test-env
+    steps:
+      - *feature-checkout
+      - *feature-toolchain
+      - *feature-cache
+      - *feature-nextest
+      - *feature-unstamped
+      # Use the same feature combination as server-image.yml and build each
+      # affected domain binary once for commands, supervisor turns and cutover.
+      - name: Published image features in server commands, supervisor turns and provider cutover
+        run: >-
+          python3 scripts/ci-feature-run.py cargo nextest run --locked --no-fail-fast --profile ci -p aq-server
+          --features project_environments,supervisor_full_access,provider_records
+          --test it_server --test it_dashboard --test it_access --test it_native
+          -E 'test(/^commands::/) | test(/^supervisor_turns::/)
+          | test(/^intelligence::provider_records::/) | test(/^worker_api::control_.*(bundle_report|machine_scope)/)
+          | test(/^native_placement::(bundle|desired_scope)/)'
 
   # nextest does not run doctests.
   tests-doc:
@@ -420,7 +449,7 @@ jobs:
   # run (and fail) when a shard fails or is skipped, instead of being skipped.
   tests:
     name: tests
-    needs: [postgres-only, tests-build, tests-shard-1, tests-shard-2, tests-shard-3, tests-shard-4, tests-shard-5, tests-shard-6, tests-extra, tests-doc, smoke, execution-smoke, recovery-smoke, update-lifecycle, musl]
+    needs: [postgres-only, tests-build, tests-shard-1, tests-shard-2, tests-shard-3, tests-shard-4, tests-shard-5, tests-shard-6, tests-extra, tests-release-features, tests-doc, smoke, execution-smoke, recovery-smoke, update-lifecycle, musl]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -442,7 +471,7 @@ jobs:
               expected.add("musl")
           if os.environ["EVENT"] != "pull_request":
               if scope != "docs":
-                  expected.update(["tests-build", "tests-extra"])
+                  expected.update(["tests-build", "tests-extra", "tests-release-features"])
                   expected.update(shards)
               if scope in {"full", "rust"}:
                   expected.add("tests-doc")

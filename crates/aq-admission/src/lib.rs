@@ -530,6 +530,8 @@ pub mod scoped_presence;
 
 mod delivery_clock_interactive;
 mod docker_local;
+mod return_harness;
+pub use return_harness::*;
 pub mod never_started;
 pub mod node_slots;
 pub mod observation_source;
@@ -537,3 +539,5 @@ pub mod preparation_family;
 pub mod preparation_refresh_v1;
 mod preparation_shared;
 pub use docker_local::*;
+/// Optional worker evidence about requested workspace services (task bd9a1c5e).
+pub mod service_provisioning;

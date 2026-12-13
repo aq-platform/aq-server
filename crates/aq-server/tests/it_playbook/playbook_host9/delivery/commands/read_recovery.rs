@@ -30,6 +30,7 @@ const DRAFT: &str = include_str!("../../../fixtures/delivery_publishes_the_resul
 
 mod dispatch;
 mod published;
+mod refusal;
 mod scheduling;
 
 /// The retained identity `branch.publish` is fenced on, for result `p` at `head`.

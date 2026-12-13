@@ -109,7 +109,7 @@ fn queue_look(enabled: bool, entry: Option<&str>, last: Option<(&str, &str, &str
         .map(|(kind, reason, at)| json!({"__typename": kind, "reason": reason, "createdAt": at}))
         .collect();
     json!({"data": {"repository": {"pullRequest": {
-        "id": "PR_7", "isMergeQueueEnabled": enabled,
+        "id": "PR_7", "isDraft": false, "isMergeQueueEnabled": enabled,
         "mergeQueueEntry": entry.map(|state| json!({"state": state})),
         "timelineItems": {"nodes": nodes}
     }}}})

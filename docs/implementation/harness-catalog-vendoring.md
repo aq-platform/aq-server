@@ -1,0 +1,116 @@
+# Vendored harness catalog (spec 0022 §1)
+
+Slice 1 of [spec 0022](../specs/0022-provider-records-and-harness-bundles.md).
+The server reads harness facts from one vendored copy of aq-worker's
+`aq-harness-catalog` crate:
+
+- The workspace dependency and crates.io patch select
+  `vendor/aq-harness-catalog-0.1.2` at `=0.1.2`. All five files come from
+  aq-worker `a90cc88938cd8f2dc65677c51b5cf34e1d4db9fa`, produced by that
+  revision's `scripts/vendor-harness-catalog.py`. Their sizes and SHA-256
+  digests are in `vendor/aq-harness-catalog-0.1.2-source.json`.
+- `vendor/admission-contract.json` pins the same revision's admission 0.3.6
+  archive. Its extracted source retains the server's opt-in shared-build-cache
+  capability. The manifest names the five files carrying that extension.
+  Both upstream archives and release manifests are retained in `vendor/`.
+- Catalog 0.1.1 remains available to the retained admission 0.3.5 source.
+  Profile validation and selection still refuse the eleven retired Gemini 3
+  Antigravity model IDs.
+- Node protocol: `vendor/aq-protocol-0.1.7-source.json` pins the exact worker
+  protocol source and model-capability fixture. The official worker source
+  candidate at `21109e21f176d9572238534a095aedee7a842375` contains the same bytes.
+
+New launch IDs have no CLI versions and no legacy aliases. See the
+[PR description and rollout window](harness-catalog-pr-description.md).
+
+## Where the server reads it
+
+| Location | What comes from the catalog |
+| --- | --- |
+| `aq-admission::DOCKER_LOCAL_PROFILES` | `crates/aq-admission/build.rs` generates one row per catalog harness in catalog order (Claude, Codex, OpenCode, Antigravity). Each row pins the CLI version, adapter ID, result profile, image recipe and bundle recipe. |
+| `aq-selection::harness_catalog` | `<HARNESS>_VERSION` and `<HARNESS>_ADAPTER` for each harness, Antigravity's bundle pin (`ANTIGRAVITY_ARCHIVE_*`, `ANTIGRAVITY_BINARY_SHA256`) and `ANTIGRAVITY_MODELS` (`crates/aq-selection/build.rs`). The required capabilities and the OpenCode and Antigravity route resolution are read at run time. `placement::NODE_SANDBOX_*_ADAPTER` and `is_node_sandbox_adapter` use the catalog's adapters. |
+| `aq-profiles::roles` | `harness_supports` reads the catalog's reasoning levels. `provider_fits_harness` reads the route providers: a harness whose routes all name one provider runs only that provider, and other harnesses take any provider. `HARNESSES` is the catalog's names plus `gemini`. Gemini has no executor, so it has no catalog entry, and a unit test keeps the list equal to the catalog. |
+| `aq-intelligence-config::worker_observed_provider` | The single provider of the harness's catalog observation sources. It replaces the former `WORKER_OBSERVED_PROVIDERS` table. |
+
+The constants stay `pub const` (generated into `OUT_DIR` by build scripts), so
+their callers and tests are unchanged.
+
+Facts the catalog does not hold stay where they were:
+
+- The OpenCode Responses proxy route (an `openai` API key), which has no
+  catalog row.
+- `ANTIGRAVITY_INSTALL_PATH`.
+- Antigravity's refusal of `aq.harness.confined-worktree`.
+- The interactive Codex adapter (`aq.codex-result-local-adapter`) and its
+  recipe in `result_startup.rs`.
+- The historical Claude and Codex pins in `aq-admission::preparation_shared`
+  stay fixed. Current interactive Codex admission uses the catalog CLI version.
+
+## Behaviour change
+
+All four catalog harnesses use version-free result profiles, with exact image
+recipe (version 1) and installed-bundle recipe (version 2) digests generated into
+admission metadata. Provider-record Definitions select the bundle recipe the
+worker compiles with `provider_records`. Startup validates that recipe's exact
+version and digest when the server enables the feature. New launches require
+version-free profile and recipe IDs. Retained Definitions and historical
+admission dialects stay intact.
+
+The image and bundle Definition exports in `protocol/harness-catalog-rollout/v2/`
+still match both recipe modes in catalog 0.1.2. The four CLI versions, recipe
+bodies, bundle pins, adapters and profiles are identical to 0.1.1.
+
+Antigravity node reports advertise the union of runnable models. Selection
+checks the model against the chosen Google credential route as well as the
+node's own inventory. API keys use the Gemini API proxy. Subscription logins
+use Google login egress, including for the Claude model IDs on that route.
+The catalog also maps each model to a provider quota pool. The server's
+availability observations are account- or model-scoped. They do not identify
+a Google pool or verify its weekly and five-hour windows.
+
+Selection requires catalog sandbox adapters to have a fresh installed bundle
+with the exact catalog archive digest. A present `runnable_models` is exhaustive,
+including an empty list; `unsupported_models` denies even provider-selected
+models. A model with `minimum_cli_versions` needs both a qualifying CLI and a
+model capability report. Current interactive Codex admission also follows the
+catalog CLI pin; historical dialects keep their original pins.
+
+## Checks
+
+- `aq-admission` `docker_local::tests::docker_local_profiles_pin_the_catalog_recipes`
+  fails when the current compiled recipe pins (and version, adapter, profile) differ
+  from the vendored catalog.
+- `aq-admission` `docker_local::tests::vendored_catalog_matches_its_source_pin`
+  fails when a vendored file, including a recipe digest in
+  `harness-catalog.json`, differs from the source pin record.
+- `aq-profiles` `roles::tests::validation::harnesses_are_the_catalog_harnesses_and_gemini`.
+- `aq-intelligence-config` `tests::worker_observed_providers_come_from_the_harness_catalog`.
+- The vendored crate's own `catalog_is_complete_and_unambiguous`:
+  `cargo test -p aq-harness-catalog`.
+
+## Updating the vendored copy
+
+A CLI version, recipe or route change ships as an aq-worker release first. The
+server follows it:
+
+1. Take the merged aq-worker commit that holds the new catalog. Note its full
+   SHA and the crate version in `crates/aq-harness-catalog/Cargo.toml`.
+2. Run that worker revision's `scripts/vendor-harness-catalog.py --output
+   /path/to/aq-server/vendor/aq-harness-catalog-<version>` with a fresh output
+   directory. Never hand-edit its output. Update the workspace dependency and
+   exclusion to the exact version. Keep an older catalog when a retained
+   admission package still pins it.
+3. Record the worker revision and each output file's bytes and SHA-256 in
+   `vendor/aq-harness-catalog-<version>-source.json`. Update the source-pin test's
+   directory names when the version changes.
+4. Run `cargo update -p aq-harness-catalog` if the version changed. Then run
+   `cargo test -p aq-harness-catalog -p aq-admission -p aq-selection -p aq-profiles -p aq-intelligence-config`. A test that pins an old value fails here
+   on purpose: check that the change is intended, then update it.
+5. A new harness gets a docker-local row by itself. Check that the server has
+   an executor path for it (selection validation, routes, material) before you
+   enable it in a profile.
+
+The [earlier Codex rollout pin record](codex-cli-0.177.3-rollout.md) preserves
+the release hashes and Definition exports for catalog 0.1.0. The current
+preparation families use the CLI pin from catalog 0.1.2. The historical
+one-hour dialect retains its original version rules and receipt digests.

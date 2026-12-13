@@ -2,7 +2,7 @@
 //! PostgreSQL pool, so held general/bulk work cannot consume their connections.
 pub(crate) mod telemetry;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -19,6 +19,7 @@ use tokio::{
     sync::{Semaphore, SemaphorePermit},
     time::Instant,
 };
+use uuid::Uuid;
 
 use aq_machine_control::limits::LaunchLimits;
 pub const CONTROL_LIMIT: usize = LaunchLimits::DEFAULT.control_requests;
@@ -27,9 +28,10 @@ pub const BULK_LIMIT: usize = LaunchLimits::DEFAULT.bulk_transfers;
 pub(crate) const TERMINAL_UPLOAD_LIMIT: u32 = 4;
 // Leave time to send the response before the pinned worker's four-second timeout.
 const TERMINAL_UPLOAD_DEADLINE: Duration = Duration::from_millis(3750);
-// A queued upload still gets the upload pool's 1 s acquire plus 750 ms statement
-// budget before the deadline. Four slots at <= 500 ms each drain 16 waiters in
-// that window; a deeper queue would only time out (boot burst, task baa7f2ad).
+// Four slots at <= 500 ms each drain 16 waiters in the queue wait; a deeper
+// queue would only time out (boot burst, task baa7f2ad). A running upload may
+// wait up to the upload pool's 1.5 s lock timeout for its attempt row (an
+// observation batch holds it, task e7a3c915); the deadline bounds the total.
 const TERMINAL_UPLOAD_QUEUE: usize = 16;
 const TERMINAL_UPLOAD_QUEUE_WAIT: Duration = Duration::from_millis(2000);
 // Other lanes: a burst over a lane's size (a worker booting with a backlog)
@@ -72,6 +74,7 @@ impl Lane {
 struct TelemetryRefusals {
     last: Option<Instant>,
     terminal_uploads: BTreeMap<&'static str, u64>,
+    observation_quota: BTreeMap<Uuid, Instant>,
 }
 
 pub struct Admission {
@@ -134,6 +137,39 @@ impl Admission {
             .unwrap()
             .last
             .is_some_and(|at| at.elapsed() <= Duration::from_millis(grace_ms))
+    }
+
+    pub(crate) fn observation_quota_refused(&self, node: Uuid) {
+        let mut refusals = self.telemetry_refusals.lock().unwrap();
+        let nodes = &mut refusals.observation_quota;
+        nodes.insert(node, Instant::now());
+        // One entry per authenticated node, bounded by the most recent refusals.
+        if nodes.len() > 256
+            && let Some(oldest) = nodes.iter().min_by_key(|(_, at)| **at).map(|(id, _)| *id)
+        {
+            nodes.remove(&oldest);
+        }
+    }
+
+    pub(crate) fn quota_refused_on(&self, node: Uuid, grace_ms: u64) -> bool {
+        self.telemetry_refusals
+            .lock()
+            .unwrap()
+            .observation_quota
+            .get(&node)
+            .is_some_and(|at| at.elapsed() <= Duration::from_millis(grace_ms))
+    }
+
+    pub(crate) fn quota_refused_nodes(&self, grace_ms: u64) -> BTreeSet<Uuid> {
+        self.telemetry_refusals
+            .lock()
+            .unwrap()
+            .observation_quota
+            .iter()
+            .filter_map(|(&node, at)| {
+                (at.elapsed() <= Duration::from_millis(grace_ms)).then_some(node)
+            })
+            .collect()
     }
 
     pub fn terminal_upload_refusals(&self) -> BTreeMap<&'static str, u64> {
@@ -292,7 +328,8 @@ pub fn classify(path: &str) -> Class {
 
 async fn terminal_upload(admission: &Admission, request: Request, next: Next) -> Response {
     let class = Class::TerminalOutput;
-    let deadline = Instant::now() + TERMINAL_UPLOAD_DEADLINE;
+    let arrival = Instant::now();
+    let deadline = arrival + TERMINAL_UPLOAD_DEADLINE;
     let path = request.uri().path();
     let _permits = match admission
         .terminal_output
@@ -307,24 +344,46 @@ async fn terminal_upload(admission: &Admission, request: Request, next: Next) ->
             } else {
                 "terminal upload queue wait exceeded"
             };
-            return busy(path, message);
+            return busy(class, path, message, arrival.elapsed());
         }
     };
     match tokio::time::timeout_at(deadline, next.run(request)).await {
         Ok(mut response) => {
-            if response.status() == StatusCode::SERVICE_UNAVAILABLE {
-                admission.refused(class, "unavailable");
+            let status = response.status();
+            if status.is_server_error() {
+                // The relay endpoint names its refusal (`terminal::api::refusal`).
+                let reason = response
+                    .extensions()
+                    .get::<telemetry::AdmissionReason>()
+                    .map_or(
+                        if status == StatusCode::SERVICE_UNAVAILABLE {
+                            "unavailable"
+                        } else {
+                            "handler_error"
+                        },
+                        |r| r.0,
+                    );
+                admission.refused(class, reason);
+                tracing::warn!(
+                    route = "/v1/terminal-relay/upload",
+                    status = status.as_u16(),
+                    reason,
+                    elapsed_ms = arrival.elapsed().as_millis(),
+                    "terminal upload refused by its handler"
+                );
+            }
+            if status == StatusCode::SERVICE_UNAVAILABLE {
                 terminal_backpressure(&mut response);
-            } else if response.status().is_server_error() {
-                admission.refused(class, "handler_error");
             }
             response
         }
         Err(_) => {
             admission.refused(class, "deadline");
             busy(
+                class,
                 "/v1/terminal-relay/upload",
                 "terminal upload deadline exceeded",
+                arrival.elapsed(),
             )
         }
     }
@@ -374,11 +433,12 @@ fn profiled_class(path: &str) -> Option<Class> {
     None
 }
 
-fn busy(path: &str, message: &'static str) -> Response {
+fn busy(class: Class, path: &str, message: &'static str, elapsed: Duration) -> Response {
     if path == "/v1/worker/observations/batch" {
         tracing::warn!(route = %path, status = 503, code = "overloaded", gate = "request_admission", worker = "unauthenticated", reason = message, "observation batch refused");
     }
-    tracing::warn!(%path, "request refused with 503: {message}");
+    tracing::warn!(%path, lane = ?class, elapsed_ms = elapsed.as_millis(),
+        "request refused with 503: {message}");
     let mut response = if matches!(
         path,
         "/v1/worker/profiled/renew" | "/v1/worker/profiled/reconcile"
@@ -478,8 +538,10 @@ async fn gate_inner(
     let Ok(_permits) = lane.admit((timeout / 4).min(MAX_QUEUE_WAIT)).await else {
         admission.refused(class, "capacity");
         return busy(
+            class,
             &path,
             "request capacity exhausted; retry the same operation",
+            arrival.elapsed(),
         );
     };
     let handled = next.run(request);
@@ -497,8 +559,10 @@ async fn gate_inner(
         Err(_) => {
             admission.refused(class, "deadline");
             busy(
+                class,
                 &path,
                 "request deadline exceeded; reconcile or retry the same operation",
+                arrival.elapsed(),
             )
         }
     }
