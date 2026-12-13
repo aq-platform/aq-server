@@ -23,7 +23,7 @@ http-body-util.workspace = true
 hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 jsonwebtoken.workspace = true
-nix.workspace = true
+nix = { workspace = true, features = ["dir"] }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

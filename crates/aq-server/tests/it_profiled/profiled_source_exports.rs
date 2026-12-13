@@ -879,17 +879,22 @@ async fn independent_housekeeping_reaps_orphans_on_successive_ticks_without_exec
     source_exports::reserve(&f.state, live.clone())
         .await
         .unwrap();
+    let orphan_bundle = bundles::bundle(&f, request.operation_id);
+    let live_bundle = bundles::bundle(&f, live.operation_id);
+    for path in [&orphan_bundle, &live_bundle] {
+        std::fs::write(path, bundles::BUNDLE).unwrap();
+    }
 
-    // Synchronize with committed releases rather than sleeping or polling.
+    // Synchronize with committed deletions rather than sleeping or polling.
     let mut listener = sqlx::postgres::PgListener::connect_with(&pool)
         .await
         .unwrap();
-    listener.listen("source_export_released").await.unwrap();
+    listener.listen("source_bundle_deleted").await.unwrap();
     sqlx::raw_sql(
-        "CREATE FUNCTION test_source_export_release_notify() RETURNS trigger LANGUAGE plpgsql AS $$
-         BEGIN PERFORM pg_notify('source_export_released',NEW.operation_id::TEXT); RETURN NEW; END $$;
-         CREATE TRIGGER test_source_export_release_notify AFTER UPDATE ON profiled_source_exports
-         FOR EACH ROW WHEN (NEW.state='released') EXECUTE FUNCTION test_source_export_release_notify();",
+        "CREATE FUNCTION test_source_bundle_deleted_notify() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN PERFORM pg_notify('source_bundle_deleted',NEW.operation_id::TEXT); RETURN NEW; END $$;
+         CREATE TRIGGER test_source_bundle_deleted_notify AFTER UPDATE ON profiled_source_bundle_deletions
+         FOR EACH ROW WHEN (NEW.deleted_at_ms IS NOT NULL) EXECUTE FUNCTION test_source_bundle_deleted_notify();",
     )
     .execute(&pool)
     .await
@@ -899,7 +904,6 @@ async fn independent_housekeeping_reaps_orphans_on_successive_ticks_without_exec
     let mut config = (*f.state.config).clone();
     config.profiled_execution = None;
     f.state.config = Arc::new(config);
-    f.state.source_retention = None;
     let (stop, receiver) = tokio::sync::watch::channel(false);
     let task = tokio::spawn(aq_server::profiled_execution::expiry::run(
         f.state, receiver,
@@ -909,6 +913,8 @@ async fn independent_housekeeping_reaps_orphans_on_successive_ticks_without_exec
         .unwrap()
         .unwrap();
     assert_eq!(first.payload(), request.operation_id.to_string());
+    assert!(!orphan_bundle.exists());
+    assert!(live_bundle.is_file());
     assert_eq!(
         sqlx::query_scalar::<_, String>(
             "SELECT state FROM profiled_source_exports WHERE operation_id=$1"
@@ -927,6 +933,7 @@ async fn independent_housekeeping_reaps_orphans_on_successive_ticks_without_exec
     stop.send(true).unwrap();
     task.await.unwrap();
     assert_eq!(second.payload(), live.operation_id.to_string());
+    assert!(!live_bundle.exists());
     assert_eq!(
         sqlx::query_scalar::<_, i64>(
             "SELECT count(*) FROM profiled_source_exports WHERE state='released' AND charged_bytes=0 AND release_actor='reaper'"
@@ -949,3 +956,6 @@ async fn independent_housekeeping_reaps_orphans_on_successive_ticks_without_exec
 
 #[path = "profiled_source_exports/pressure.rs"]
 mod pressure;
+
+#[path = "profiled_source_exports/bundles.rs"]
+mod bundles;

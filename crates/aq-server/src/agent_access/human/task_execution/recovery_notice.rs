@@ -49,6 +49,11 @@ fn action(blocker: &str, delivery: bool) -> Option<Action> {
             "reconcile_delivery_effects",
             "Ask delivery to reconcile the original publication and operation receipts for this result.",
         ),
+        "source_unavailable" => (
+            "project_supervisor",
+            "inspect_unavailable_source",
+            "Source custody was not established within the reconcile window. Inspect the stopped result and resolve its protected effects or owner gates before explicitly abandoning the old lineage; do not reuse unproven partial work.",
+        ),
         "replacement_prior_execution_uncertain" => (
             "aq_worker",
             "verify_stop",
@@ -269,17 +274,35 @@ pub(crate) async fn deliver(state: &AppState) -> Result<(), AppError> {
     } else {
         None
     };
+    let source_expired = still_current
+        && row.get::<bool, _>("source_interrupted")
+        && report.is_some()
+        && row.get::<Option<String>, _>("stop_receipt").is_some()
+        && row.get::<Option<String>, _>("source_receipt").is_none()
+        && row
+            .get::<Option<i64>, _>("report_recorded_at_ms")
+            .is_some_and(|at| {
+                now_ms.saturating_sub(at)
+                    >= crate::profiled_execution::disposition::SOURCE_RECONCILE_MS
+            });
     let revision = row.get::<Option<String>, _>("report_revision");
     let evidence = json!({
         "report_id": report, "report_revision": revision,
+        "source_disposition": source_expired.then_some("source_unavailable"),
         "authority_revision": row.get::<Option<i64>, _>("authority_revision"),
         "stop_receipt": row.get::<Option<String>, _>("stop_receipt"),
         "source_receipt": row.get::<Option<String>, _>("source_receipt"),
         "effects_receipt": row.get::<Option<String>, _>("effects_receipt"),
         "delivery_pending": row.get::<bool, _>("delivery_pending"),
     });
-    let plan =
-        blocker.and_then(|code| action(code, row.get("delivery_pending")).map(|a| (code, a)));
+    let plan = blocker.and_then(|code| {
+        let owner_action = if source_expired {
+            "source_unavailable"
+        } else {
+            code
+        };
+        action(owner_action, row.get("delivery_pending")).map(|a| (code, a))
+    });
     finish(state, &check, plan, evidence, now_ms).await
 }
 

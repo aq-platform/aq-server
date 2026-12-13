@@ -32,7 +32,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     owner_write(
         "source.exports.orphans",
         "source.admin",
-        "List aged pending source reservations without a live owner; defaults to dry run. Set dry_run=false to release the listed reservations. Each call handles at most 64; repeat for further pages",
+        "Reconcile aged orphaned and settled source exports and delete released aq-git bundles. Defaults to dry run. Set dry_run=false to apply. Each pass handles up to 64 releases and 64 pending deletions",
         post_route(
             "/api/source-exports/orphans",
             &[],

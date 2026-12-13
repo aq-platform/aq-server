@@ -45,6 +45,9 @@ struct Forge {
     queue_head: Option<String>,
     queue_state: Option<&'static str>,
     queue_draft: bool,
+    null_queue_head: bool,
+    unavailable_pull: bool,
+    lose_enqueue_response: bool,
     permission_at: Option<&'static str>,
     permission_http: bool,
 }
@@ -84,6 +87,19 @@ async fn forge() -> (Shared, String) {
         }
         (StatusCode::OK, Json(pull(number, "closed")))
     };
+    let read = |State(f): State<Shared>, axum::extract::Path(number): axum::extract::Path<u64>| async move {
+        let mut f = f.lock().unwrap();
+        f.calls.push(format!("GET {number}"));
+        if f.unavailable_pull {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"message": "read unavailable"})),
+            );
+        }
+        let mut answer = pull(number, "open");
+        answer["draft"] = json!(false);
+        (StatusCode::OK, Json(answer))
+    };
     let graphql = |State(f): State<Shared>, Json(body): Json<Value>| async move {
         let mut f = f.lock().unwrap();
         f.calls.push("POST graphql".into());
@@ -116,19 +132,27 @@ async fn forge() -> (Shared, String) {
                     json!({"id": "PR_615", "head": "a".repeat(40)})
                 );
                 assert!(f.queue_head.replace("a".repeat(40)).is_none());
-                json!({"data": {"enqueuePullRequest": {"mergeQueueEntry": {"headCommit": {"oid": f.queue_head}}}}})
+                if f.lose_enqueue_response {
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        Json(json!({"message": "enqueue response lost"})),
+                    );
+                }
+                json!({"data": {"enqueuePullRequest": {"mergeQueueEntry": {
+                    "headCommit": if f.null_queue_head { Value::Null } else { json!({"oid": f.queue_head}) }
+                }}}})
             } else {
                 json!({"data": {"repository": {"pullRequest": {"id": "PR_615", "merged": false,
                     "state": f.queue_state.unwrap_or("OPEN"), "headRefOid": "a".repeat(40), "isDraft": f.queue_draft, "isMergeQueueEnabled": true,
                     "timelineItems": {"nodes": []},
-                    "mergeQueueEntry": f.queue_head.as_ref().map(|head| json!({"headCommit": {"oid": head}}))
+                    "mergeQueueEntry": f.queue_head.as_ref().map(|head| json!({"headCommit": if f.null_queue_head { Value::Null } else { json!({"oid": head}) }}))
                 }}}})
             }),
         )
     };
     let app = Router::new()
         .route("/app/installations/42/access_tokens", post(mint))
-        .route("/repos/aq/fixture/pulls/{number}", patch(close))
+        .route("/repos/aq/fixture/pulls/{number}", patch(close).get(read))
         .route("/graphql", post(graphql))
         .with_state(shared.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -903,6 +927,89 @@ async fn enqueue_audits_permission_and_draft_refusals_before_queue_changes() {
             } else {
                 1
             }
+        );
+    }
+}
+
+/// The same operation recovers after a forge mutation with no usable answer,
+/// then replays its durable audit receipt without touching the forge again.
+#[tokio::test]
+async fn enqueue_null_head_and_uncertain_response_recover_one_mutation_and_receipt() {
+    let f = Fixture::new().await;
+    for (lost, unavailable) in [(false, false), (false, true), (true, false)] {
+        {
+            let mut forge = f.forge.lock().unwrap();
+            forge.queue_head = None;
+            forge.null_queue_head = true;
+            forge.lose_enqueue_response = lost;
+            forge.unavailable_pull = unavailable;
+            forge.calls.clear();
+            forge.graphql.clear();
+        }
+        let operation = Uuid::new_v4();
+        let mut request = intervention(f.project, BACKING, operation, "confirm approved head");
+        request["params"]["expected_head_sha"] = json!("a".repeat(40));
+        let (status, body) = f
+            .command(None, "pull_request.enqueue", request.clone())
+            .await;
+        if lost || unavailable {
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            let audits = f.audits("pull_request.enqueue").await;
+            assert!(
+                audits
+                    .iter()
+                    .any(|a| a["operation_id"] == json!(operation) && a["decision"] == "deny")
+            );
+            // The entry survived the missing response. GitHub has since built
+            // its group commit; that SHA is different from the source head.
+            let mut forge = f.forge.lock().unwrap();
+            forge.null_queue_head = false;
+            forge.queue_head = Some("b".repeat(40));
+            forge.unavailable_pull = false;
+            forge.lose_enqueue_response = false;
+        } else {
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+        let (status, body) = f
+            .command(None, "pull_request.enqueue", request.clone())
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let receipt: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(receipt["forge"]["head"], "a".repeat(40));
+        assert_eq!(
+            receipt["forge"]["state"],
+            if lost || unavailable {
+                "already_queued"
+            } else {
+                "enqueued"
+            }
+        );
+        let calls = f.calls();
+        let (status, body) = f.command(None, "pull_request.enqueue", request).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), receipt);
+        assert_eq!(
+            f.calls(),
+            calls,
+            "durable receipt replay makes no forge calls"
+        );
+        assert_eq!(
+            f.forge
+                .lock()
+                .unwrap()
+                .graphql
+                .iter()
+                .filter(|r| r["query"].as_str().unwrap().contains("enqueuePullRequest"))
+                .count(),
+            1
+        );
+        let audits = f.audits("pull_request.enqueue").await;
+        assert_eq!(
+            audits
+                .iter()
+                .filter(|a| a["operation_id"] == json!(operation) && a["decision"] == "allow")
+                .count(),
+            1
         );
     }
 }
