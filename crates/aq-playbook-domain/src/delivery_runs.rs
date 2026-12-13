@@ -6,6 +6,7 @@ use crate::{
     host_values::{HostResult, text},
     host10::ResultReady,
 };
+use aq_delivery::admission_holds::{Revision, Task};
 use aq_delivery::commands::{self as delivery, Accepting, Completion, Delivery, DeliveryTarget};
 use aq_delivery::retained_publication::HOST_REFUSAL_HOLD;
 use aq_playbook_host::{model::EventEnvelope, runner::Intent};
@@ -461,6 +462,13 @@ impl DeliveryRuns<'_> {
             .as_str()
             .and_then(|p| Uuid::parse_str(p).ok())
             .ok_or(Error::Unknown)?;
+        let admission = request["task"]
+            .as_str()
+            .and_then(|task| task.parse().ok())
+            .map(|task| Task { project, task });
+        if let Some(task) = admission {
+            task.lock(db).await?;
+        }
         if let Some(number) = request["pull_request"].as_u64()
             && let Some(completion) = aq_delivery::pull_request_interventions::complete_wait(
                 db, project, number, operation, command,
@@ -476,6 +484,8 @@ impl DeliveryRuns<'_> {
         let result_required = command != "main.sync"
             && !(request["task"].is_null()
                 && matches!(command, "pull_request.await_checks" | "pull_request.close"));
+        let mut guarded_merge = false;
+        let mut deferred = false;
         if result_required {
             let Ok(origin) = serde_json::from_value::<ResultReady>(request["result_ready"].clone())
             else {
@@ -487,6 +497,54 @@ impl DeliveryRuns<'_> {
                 && delivery_decisions::merge_settled(db, operation, origin.result_id).await?
             {
                 return Ok(Some(Completion::new("merged", json!({}))));
+            }
+            if let Some(task) = admission {
+                if (task.project, task.task) != (origin.project_id, origin.task_id) {
+                    return Ok(Some(stale_completion(command)));
+                }
+                let merging = command == "pull_request.merge";
+                let mut revision = Revision {
+                    result_id: Some(origin.result_id),
+                    ..Revision::default()
+                };
+                let (mut blocked, queue_hold) = task.gate(db, &revision, merging).await?;
+                if merging && queue_hold {
+                    if let Some((number, head)) =
+                        task.published_revision(db, origin.result_id).await?
+                    {
+                        revision.pull_request = Some(number);
+                        revision.published_head = Some(head);
+                    }
+                    // A queue approval always pins the exact PR and head the
+                    // operation will submit, including an AQ refresh.
+                    let (active, _) = task.gate(db, &revision, true).await?;
+                    blocked = active || revision.published_head.is_none();
+                    guarded_merge = !blocked;
+                    if guarded_merge
+                        && (revision.pull_request != request["pull_request"].as_i64()
+                            || revision.published_head.as_deref()
+                                != request["pull_request_head"]
+                                    .as_str()
+                                    .or_else(|| request["expected_head_sha"].as_str()))
+                    {
+                        return Ok(Some(stale_completion(command)));
+                    }
+                }
+                if blocked {
+                    if !self.results.lock_current(db, &origin).await? {
+                        return Ok(Some(stale_completion(command)));
+                    }
+                    if merging && !request["delivery_admission_waited"].is_boolean() {
+                        sqlx::query("UPDATE playbook_host_operations
+                                     SET request=request || jsonb_build_object('delivery_admission_waited',true)
+                                     WHERE operation_id=$1 AND status='running'")
+                            .bind(operation).execute(&mut **db).await?;
+                    }
+                    return Ok(None);
+                }
+                deferred = merging
+                    && request["delivery_admission_waited"] == true
+                    && request["delivery_admission_started"].is_null();
             }
             // The workspace port loads retained owner facts under the common
             // node→attempt lock order. Fence below before exposing any answer.
@@ -562,6 +620,36 @@ impl DeliveryRuns<'_> {
             }
         }
 
+        let mut timing = Value::Null;
+        if matches!(
+            command,
+            "branch.publish"
+                | "branch.renumber_migrations"
+                | "pull_request.open"
+                | "pull_request.merge"
+        ) && request["delivery_admission_started"].is_null()
+        {
+            let mut marker = json!({"delivery_admission_started": now});
+            if deferred
+                && let (Some(since), Some(deadline)) = (
+                    request["queued_since_ms"].as_i64(),
+                    request["queue_deadline_at_ms"].as_i64(),
+                )
+            {
+                marker["queued_since_ms"] = json!(now);
+                marker["queue_deadline_at_ms"] =
+                    json!(now.saturating_add(deadline.saturating_sub(since)));
+                timing = request.clone();
+                timing["queued_since_ms"] = marker["queued_since_ms"].clone();
+                timing["queue_deadline_at_ms"] = marker["queue_deadline_at_ms"].clone();
+            }
+            // Commit before any mutation. The task lock still excludes a hold
+            // writer, including between the forge reply and host completion.
+            sqlx::query("UPDATE playbook_host_operations SET request=request || $2
+                         WHERE operation_id=$1 AND status='running' AND NOT request?'delivery_admission_started'")
+                .bind(operation).bind(marker).execute(self.pool).await?;
+        }
+        let request = if timing.is_null() { request } else { &timing };
         let completion = delivery::run_step(
             self.pool,
             db,
@@ -569,7 +657,8 @@ impl DeliveryRuns<'_> {
                 service: commands.as_ref(),
                 target: target.as_ref(),
             },
-            delivery::FrozenCommand::new(operation, command, request),
+            delivery::FrozenCommand::new(operation, command, request)
+                .with_hold_approval(guarded_merge),
             now,
         )
         .await

@@ -56,6 +56,31 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "Take a pull request of the project's onboarded GitHub repository out of the merge queue with AQ's GitHub App. The pull request stays open. Give a reason to keep in the audit log and the receipt. Running AQ check and merge waits end on the delivery driver's next pass and the playbook holds the result. Retry with the same operation_id (owner or global supervisor)",
         post_route("/api/pull-requests/dequeue", &[], PULL_REQUEST_INTERVENTION),
     ),
+    owner_write(
+        "task.delivery.hold",
+        "project.admin",
+        "Hold a task before delivery. Publish mode retains the result without publishing it. Queue mode permits a reviewable pull request and requires separate approval before enqueue.",
+        post_route(
+            "/api/projects/{project_id}/tasks/{task_id}/delivery-holds",
+            &[],
+            r#"{"type":"object","additionalProperties":false,"required":["project_id","task_id","operation_id","mode","reason","release_condition"],"properties":{"project_id":{"type":"string","format":"uuid"},"task_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid"},"mode":{"enum":["publish","queue"]},"reason":{"type":"string","minLength":1,"maxLength":2048},"release_condition":{"type":"string","minLength":1,"maxLength":512}}}"#,
+        ),
+    ),
+    owner_write(
+        "task.delivery.release",
+        "project.admin",
+        "Attest that a delivery hold's named condition was met for the exact current result and published pull request head. Give evidence and retry with the same operation ID.",
+        post_route(
+            "/api/projects/{project_id}/tasks/{task_id}/delivery-holds/release",
+            &[],
+            r#"{"type":"object","additionalProperties":false,"required":["project_id","task_id","operation_id","hold_id","result_id","evidence"],"properties":{"project_id":{"type":"string","format":"uuid"},"task_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid"},"hold_id":{"type":"string","format":"uuid"},"result_id":{"type":"string","format":"uuid"},"pull_request":{"type":"integer","minimum":1,"maximum":1000000000},"published_head":{"type":"string","pattern":"^[0-9a-f]{40}([0-9a-f]{24})?$"},"evidence":{"type":"string","minLength":1,"maxLength":2048}}}"#,
+        ),
+    ),
+    read("task.delivery.show", "project.admin", T, "Inspect a task's delivery holds and exact current approval")
+        .with_owner(Some(Route::get(
+            "/api/projects/{project_id}/tasks/{task_id}/delivery-holds",
+            &[("project_id", "project_id"), ("task_id", "task_id")],
+        ))),
     read(
         "performance.delivery.show",
         "dashboard.read",

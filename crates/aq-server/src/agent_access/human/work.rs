@@ -321,8 +321,23 @@ pub(super) async fn work(
     } else {
         None
     };
+    let delivery_holds = crate::delivery_holds::inspect(&s, p, id).await?;
+    let admission = delivery_holds
+        .iter()
+        .filter(|hold| hold["active"] == true && hold["current_revision"]["result_id"].is_string())
+        .map(|hold| {
+            json!({
+                "code": "delivery_admission_held",
+                "hold_id": hold["hold_id"],
+                "mode": hold["mode"],
+                "message": hold["reason"],
+                "blocker_owner": hold["owner"],
+                "wake_condition": hold["release_condition"],
+            })
+        });
     let held = held
         .into_iter()
+        .chain(admission)
         .chain(owner_question)
         .chain(workspace_wait)
         .chain(merge_wait)
@@ -384,6 +399,9 @@ pub(super) async fn work(
     let capture_policy = crate::milestones::policy(&r.pool, p, id).await?;
     data["milestone"] = json!(capture_policy.is_some());
     data["capture_policy"] = json!(capture_policy);
+    if !delivery_holds.is_empty() {
+        data["delivery_holds"] = json!(delivery_holds);
+    }
     data["workspace_services"] = crate::task_workspace_resume::service_status(&s, p, id).await?;
     crate::role_settings::show(&mut data, &raw["node"], &a.record.binding.default_role);
     aq_human_work::show_no_change_settlement(&mut data, &r.pool, id).await;

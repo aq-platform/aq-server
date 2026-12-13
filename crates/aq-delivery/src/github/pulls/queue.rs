@@ -370,6 +370,9 @@ impl MergeTarget<'_> {
         id: &str,
         observation: &mut MergeObservation,
     ) -> GitHubResult<MergeOutcome> {
+        if !observation.reserve_dispatch().await? {
+            return Ok(MergeOutcome::Queued);
+        }
         let enqueue = json!({"id": id, "head": self.head});
         match s.graphql::<Enqueued>(ENQUEUE, enqueue).await {
             Ok(answer) => Ok(self.enqueued(answer, observation)),

@@ -1887,6 +1887,9 @@
                       "$ref": "#/components/schemas/HumanResultHoldReason"
                     },
                     {
+                      "$ref": "#/components/schemas/HumanDeliveryHoldReason"
+                    },
+                    {
                       "$ref": "#/components/schemas/HumanOwnerRetryWait"
                     },
                     {
@@ -1935,6 +1938,11 @@
           "completed_without_changes": {
             "const": true,
             "description": "Present on a completed task whose latest confirmed default-policy settlement found no file change (delivery state no_change)."
+          },
+          "delivery_holds": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "$ref": "#/components/schemas/HumanDeliveryHold" }
           },
           "pull_request_interventions": {
             "type": "array",
@@ -3094,6 +3102,78 @@
           "wake_condition",
           "message"
         ],
+        "additionalProperties": false
+      },
+      "HumanDeliveryHoldActor": {
+        "type": "object",
+        "properties": {
+          "kind": { "enum": ["owner", "supervisor"] },
+          "id": { "type": "string", "format": "uuid" },
+          "owner_id": { "type": "string", "format": "uuid" }
+        },
+        "required": ["kind", "id"],
+        "additionalProperties": false
+      },
+      "HumanDeliveryHoldRevision": {
+        "type": "object",
+        "properties": {
+          "result_id": { "type": ["string", "null"], "format": "uuid" },
+          "pull_request": { "type": ["integer", "null"], "minimum": 1 },
+          "published_head": { "type": ["string", "null"], "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$" }
+        },
+        "required": ["result_id", "pull_request", "published_head"],
+        "additionalProperties": false
+      },
+      "HumanDeliveryHoldRelease": {
+        "type": "object",
+        "properties": {
+          "operation_id": { "type": "string", "format": "uuid" },
+          "hold_id": { "type": "string", "format": "uuid" },
+          "result_id": { "type": "string", "format": "uuid" },
+          "pull_request": { "type": ["integer", "null"], "minimum": 1 },
+          "published_head": { "type": ["string", "null"], "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$" },
+          "evidence": { "type": "string", "minLength": 1, "maxLength": 2048 },
+          "actor": { "$ref": "#/components/schemas/HumanDeliveryHoldActor" },
+          "recorded_at_ms": { "type": "integer", "minimum": 1 }
+        },
+        "required": ["operation_id", "hold_id", "result_id", "pull_request", "published_head", "evidence", "actor", "recorded_at_ms"],
+        "additionalProperties": false
+      },
+      "HumanDeliveryHold": {
+        "type": "object",
+        "properties": {
+          "hold_id": { "type": "string", "format": "uuid" },
+          "project_id": { "type": "string", "format": "uuid" },
+          "task_id": { "type": "string", "format": "uuid" },
+          "mode": { "enum": ["publish", "queue"] },
+          "reason": { "type": "string", "minLength": 1, "maxLength": 2048 },
+          "release_condition": { "type": "string", "minLength": 1, "maxLength": 512 },
+          "owner": { "$ref": "#/components/schemas/HumanDeliveryHoldActor" },
+          "activation": { "$ref": "#/components/schemas/HumanDeliveryHoldRevision" },
+          "recorded_at_ms": { "type": "integer", "minimum": 1 },
+          "active": { "type": "boolean" },
+          "current_revision": { "$ref": "#/components/schemas/HumanDeliveryHoldRevision" },
+          "release": {
+            "anyOf": [
+              { "type": "null" },
+              { "$ref": "#/components/schemas/HumanDeliveryHoldRelease" }
+            ]
+          }
+        },
+        "required": ["hold_id", "project_id", "task_id", "mode", "reason", "release_condition", "owner", "activation", "recorded_at_ms", "active", "current_revision", "release"],
+        "additionalProperties": false
+      },
+      "HumanDeliveryHoldReason": {
+        "type": "object",
+        "properties": {
+          "code": { "const": "delivery_admission_held" },
+          "hold_id": { "type": "string", "format": "uuid" },
+          "mode": { "enum": ["publish", "queue"] },
+          "message": { "type": "string", "minLength": 1, "maxLength": 2048 },
+          "blocker_owner": { "$ref": "#/components/schemas/HumanDeliveryHoldActor" },
+          "wake_condition": { "type": "string", "minLength": 1, "maxLength": 512 }
+        },
+        "required": ["code", "hold_id", "mode", "message", "blocker_owner", "wake_condition"],
         "additionalProperties": false
       },
       "HumanResultHoldReason": {
