@@ -2,6 +2,19 @@ use super::*;
 use aq_admission::{execution_spec::ProfiledExecutionSpec, transport::ProcessOutcome};
 use sqlx::{Postgres, Transaction};
 
+/// The sandbox driver can push its prepared HEAD even if the harness changed
+/// nothing. Its bounded summary puts the copy-back evidence before free text.
+pub(super) fn reports_no_changes(report: &ResultReport) -> bool {
+    let mut fields = report.conclusion.as_str().split("; ");
+    match fields.next() {
+        Some("Changes: none" | "Changes: none (copy-back refused)") => true,
+        Some(outcome) if outcome.starts_with("Outcome: ") => {
+            fields.next() == Some("Changes: none") && fields.next() == Some("Copied: none")
+        }
+        _ => false,
+    }
+}
+
 /// The report and its exact launch have been checked under the attempt lock.
 /// Preserve a confirmed push (including a recorded push conflict).
 pub(super) async fn bind_locked(
@@ -9,7 +22,10 @@ pub(super) async fn bind_locked(
     report: &ResultReport,
     spec: &ProfiledExecutionSpec,
 ) -> Result<bool, AppError> {
-    if !matches!(report.outcome, ProcessOutcome::Success) || report.source_receipt_ids.is_empty() {
+    if !matches!(report.outcome, ProcessOutcome::Success)
+        || report.source_receipt_ids.is_empty()
+        || reports_no_changes(report)
+    {
         return Ok(false);
     }
     let attempt = report.binding.attempt_id;

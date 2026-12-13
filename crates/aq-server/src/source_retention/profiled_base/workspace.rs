@@ -122,13 +122,8 @@ async fn recover_handle(
     // Rows written before this migration carry the exact source but no handle.
     // Recover only a trusted historical handle or the current policy's handle
     // if it still owns that object, without resolving a moving ref.
-    let config = state
-        .config
-        .profiled_execution
-        .as_ref()
-        .ok_or_else(refused)?;
-    let policy = config
-        .project_policy_record(project)
+    let policy = crate::profiled_execution::config::effective::record(state, pool, project)
+        .await
         .map_err(|_| refused())?;
     let historic: Option<Uuid> = sqlx::query_scalar(
         "SELECT retention_handle FROM profiled_main_syncs WHERE project_id=$1

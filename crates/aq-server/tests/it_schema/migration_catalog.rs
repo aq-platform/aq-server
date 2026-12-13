@@ -155,6 +155,17 @@ fn state_format_is_the_latest_migration() {
     }
 }
 
+#[test]
+fn catalog_contains_one_provider_records_migration() {
+    assert_eq!(
+        MIGRATIONS
+            .iter()
+            .filter(|(_, sql)| sql.contains("CREATE TABLE provider_records ("))
+            .count(),
+        1
+    );
+}
+
 #[tokio::test]
 async fn latest_observation_event_has_an_unfiltered_ordered_index() {
     let db = aq_server::test_support::TestDb::create().await;

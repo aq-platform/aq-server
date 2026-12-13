@@ -16,11 +16,13 @@
 //! - [`ancestry`]: a deploy commit must be an ancestor of `origin/main`.
 //! - [`executor`]: the host's sequence, including rollback on a failed health check.
 //! - [`host`]: the executor's steps as configured commands and an HTTP health check.
+//! - [`output`]: a failed command's receipt detail: command, exit, redacted output tail.
 pub mod ancestry;
 pub mod config;
 pub mod executor;
 pub mod guard;
 pub mod host;
+pub mod output;
 pub mod protocol;
 pub mod settle;
 pub mod spool;

@@ -43,6 +43,7 @@ default = ["supervisor_full_access"]
 test-support = []
 supervisor_full_access = ["aq-server/supervisor_full_access"]
 project_environments = ["aq-server/project_environments"]
+provider_records = ["aq-server/provider_records"]
 
 [dev-dependencies]
 aq-profiles = { path = "../aq-profiles" }

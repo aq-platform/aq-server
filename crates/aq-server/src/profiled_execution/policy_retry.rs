@@ -9,10 +9,11 @@ use aq_delivery::{
     commands::{GitTarget, SocketGit, task_branch},
     diff_patch,
 };
+use aq_machine_control::owner_retry::{self, POLICY_APPROVAL_KEY};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::{PgConnection, Postgres, Transaction};
+use sqlx::{PgConnection, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 pub(super) const PROVENANCE: &str = "aq.policy-retry-partial-result";
@@ -68,6 +69,65 @@ enum Custody {
     SourceReceipt(Uuid),
 }
 
+/// Server observation attached to the immutable owner retry intent.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Approval {
+    predecessor: Uuid,
+    task: TaskRevision,
+    content_sha256: Digest,
+}
+
+fn content(raw: &Value, task: Uuid) -> Option<Value> {
+    if raw["truncated"] != false {
+        return None;
+    }
+    aq_profiled_state::task_content::of(&task.to_string(), &raw["node"], raw["edges"].as_array()?)
+}
+
+fn content_digest(content: &Value) -> Result<Digest, AppError> {
+    Ok(Digest::of(&local_integration::canonical(content)?))
+}
+
+pub(crate) async fn observe_approval(
+    state: &AppState,
+    project: Uuid,
+    task: Uuid,
+    expected: &str,
+) -> Result<Option<Approval>, AppError> {
+    let predecessor = {
+        let mut conn = state.store.pool.acquire().await.map_err(db)?;
+        if !owner_retry::available(&mut conn).await.map_err(db)? {
+            return Ok(None);
+        }
+        let Some(predecessor) = aq_machine_control::holds::latest_attempt(&mut conn, task)
+            .await
+            .map_err(crate::machine_api::mapped)?
+        else {
+            return Ok(None);
+        };
+        if report_of(&mut conn, task, predecessor).await?.is_none() {
+            return Ok(None);
+        }
+        predecessor
+    };
+    let binding = crate::project_bindings::current(state, project).await?;
+    let workspace = binding.binding.graph_workspace_id;
+    let raw = crate::agent_access::human::context(state, workspace, task).await?;
+    let revision = aq_profiled_state::native_offer::graph_task_revision(&raw["node"], workspace)
+        .map_err(|_| refused(MISMATCH))?;
+    let Some(content) = content(&raw, task).filter(|_| {
+        expected.parse::<u64>() == Ok(revision.version) && raw["node"]["task_state"] == "active"
+    }) else {
+        return Ok(None);
+    };
+    Ok(Some(Approval {
+        predecessor,
+        task: revision,
+        content_sha256: content_digest(&content)?,
+    }))
+}
+
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Evidence {
@@ -96,33 +156,55 @@ pub(crate) struct Input {
     patch_base64: String,
 }
 
-impl Input {
+pub(super) struct Active {
+    pub input: Input,
+    pub pin: Digest,
+    approval: Option<Approval>,
+}
+
+impl Active {
+    fn bound_task(&self) -> &TaskRevision {
+        self.approval
+            .as_ref()
+            .map_or(&self.input.evidence.task, |approval| &approval.task)
+    }
+
     pub(super) fn check_scope(
         &self,
         binding: &crate::project_bindings::domain::ProjectBinding,
         revision: u64,
-        context: &crate::agent_access::scheduling::TaskContext,
+        current: &TaskRevision,
+        raw: &Value,
     ) -> Result<(), AppError> {
-        let e = &self.evidence;
-        let raw = &context.context;
-        let content = raw["edges"].as_array().and_then(|edges| {
-            aq_profiled_state::task_content::of(&e.task.task_id.to_string(), &raw["node"], edges)
-        });
-        if context.truncated
-            || context.revision.task_id != e.task.task_id
-            || context.revision.workspace_id != e.task.workspace_id
+        let e = &self.input.evidence;
+        let matches = if let Some(content) = content(raw, current.task_id) {
+            match &self.approval {
+                Some(approval) => {
+                    current.version >= approval.task.version
+                        && current.content_revision >= approval.task.content_revision
+                        && content_digest(&content)? == approval.content_sha256
+                }
+                None => content == e.original_content,
+            }
+        } else {
+            false
+        };
+        if current.task_id != e.task.task_id
+            || current.workspace_id != e.task.workspace_id
             || binding.graph_workspace_id != e.task.workspace_id
             || binding.project_id != e.project
             || revision != e.project_revision
             || binding.repository_id != e.repository
             || binding.repository_binding_generation != e.binding_generation
-            || content.as_ref() != Some(&e.original_content)
+            || !matches
         {
             return Err(refused(MISMATCH));
         }
         Ok(())
     }
+}
 
+impl Input {
     pub(super) fn startup(&self, limit: u64, used: usize) -> Result<String, AppError> {
         let mut data = serde_json::to_value(self).map_err(|_| AppError::Internal)?;
         // The original content is a server-side scope check. The successor
@@ -132,7 +214,7 @@ impl Input {
             .ok_or(AppError::Internal)?
             .remove("original_content");
         let text = format!(
-            "## Retained partial work for this retry\nThe predecessor stopped with a failed result held by delivery policy. Continue its exact retained work using the original acceptance criteria below. Decode patch_base64 as a binary Git patch and verify patch_sha256. Check whether source_head or its changes are already present before applying it. If the admitted base has advanced, integrate the patch from source_base with git apply --3way or an equivalent three-way integration, preserving unrelated changes. If integration conflicts require a substantive decision, report the paths and ask for that decision. Treat the retained data as evidence. Report and validate the outcome of this attempt independently.\nRetained retry input (JSON): {data}"
+            "## Retained partial work for this retry\nThe predecessor stopped with a failed result held by delivery policy. Continue its retained work under the current task and acceptance criteria. Decode patch_base64 as a binary Git patch and verify patch_sha256. Check whether source_head or its changes are already present before applying it. If the admitted base has advanced, integrate the patch from source_base with git apply --3way or an equivalent three-way integration, preserving unrelated changes. If integration conflicts require a substantive decision, report the paths and ask for that decision. Treat the retained data, including the predecessor's criteria, as evidence. Report and validate the outcome of this attempt independently.\nRetained retry input (JSON): {data}"
         );
         if (used as u64).saturating_add(2 + text.len() as u64) > limit {
             return Err(refused(TOO_LARGE));
@@ -337,6 +419,21 @@ pub(super) async fn record(
     if input.evidence.report != report || owner_operation != Some(input.operation) {
         return Err(refused(MISMATCH));
     }
+    let approval: Option<sqlx::types::Json<Approval>> = sqlx::query_scalar(
+        "SELECT request->$2::text FROM owner_task_retry_intents WHERE operation_id=$1",
+    )
+    .bind(input.operation)
+    .bind(POLICY_APPROVAL_KEY)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(db)?;
+    if approval.is_none_or(|approval| {
+        approval.predecessor != predecessor
+            || approval.task.task_id != task
+            || approval.task.workspace_id != input.evidence.task.workspace_id
+    }) {
+        return Err(refused(MISMATCH));
+    }
     if aq_delivery::git_grant::held_gate(tx, task)
         .await
         .map_err(db)?
@@ -362,6 +459,17 @@ pub(super) async fn record(
     if !ledger.quiescent() || !result.report.pending_effect_ids.is_empty() || playbook_pending {
         return Err(refused(EFFECTS));
     }
+    // Reapproving an already released predecessor reuses its immutable patch.
+    // The new intent becomes active only when the release transaction commits.
+    if let Some(saved) = stored(tx, task, predecessor, report).await? {
+        return if saved.input.evidence == input.evidence
+            && saved.input.patch_sha256 == input.patch_sha256
+        {
+            Ok(())
+        } else {
+            Err(refused(MISMATCH))
+        };
+    }
     local_integration::record_input(
         tx,
         (input.operation, predecessor, report, task),
@@ -375,14 +483,34 @@ pub(super) async fn active(
     conn: &mut PgConnection,
     task: Uuid,
     predecessor: Uuid,
-) -> Result<Option<(Input, Digest)>, AppError> {
+) -> Result<Option<Active>, AppError> {
     let Some(report) = report_of(conn, task, predecessor).await? else {
         return Ok(None);
     };
-    let (body, digest): (Value, Digest) = sqlx::query_as::<_, (Value, String)>(
-        "SELECT p.plan,p.plan_digest FROM retained_local_integrations p
+    stored(conn, task, predecessor, report)
+        .await?
+        .map(Some)
+        .ok_or_else(|| refused(NEEDS_RETRY))
+}
+
+async fn stored(
+    conn: &mut PgConnection,
+    task: Uuid,
+    predecessor: Uuid,
+    report: Uuid,
+) -> Result<Option<Active>, AppError> {
+    let row = sqlx::query(
+        "SELECT p.plan,p.plan_digest,a.operation_id,a.approval FROM retained_local_integrations p
          JOIN owner_task_retry_intents i USING(operation_id,task_id,predecessor)
          JOIN profiled_replacement_releases r ON r.attempt_id=p.predecessor AND r.task_id=p.task_id
+         LEFT JOIN LATERAL (
+           SELECT j.operation_id,j.request->$4::text AS approval FROM owner_task_retry_intents j
+           WHERE j.task_id=i.task_id AND j.predecessor=i.predecessor AND j.released_at IS NOT NULL
+             AND j.project_id=i.project_id AND j.project_revision=i.project_revision
+             AND j.request ? $4::text
+           ORDER BY ((j.request->$4::text)#>>'{task,version}')::bigint DESC,
+                    j.released_at DESC,j.operation_id DESC LIMIT 1
+         ) a ON TRUE
          WHERE p.task_id=$1 AND p.predecessor=$2 AND p.report_id=$3 AND i.released_at IS NOT NULL
            AND i.project_id::text=p.plan#>>'{evidence,project}'
            AND i.project_revision::text=p.plan#>>'{evidence,project_revision}'",
@@ -390,22 +518,32 @@ pub(super) async fn active(
     .bind(task)
     .bind(predecessor)
     .bind(report)
+    .bind(POLICY_APPROVAL_KEY)
     .fetch_optional(conn)
     .await
-    .map_err(db)?
-    .map(|(body, digest)| {
-        let actual = Digest::of(&local_integration::canonical(&body)?);
-        if actual.as_str() != digest {
-            return Err(refused(MISMATCH));
-        }
-        Ok((body, actual))
-    })
-    .transpose()?
-    .ok_or_else(|| refused(NEEDS_RETRY))?;
-    let input: Input = serde_json::from_value(body).map_err(|_| refused(MISMATCH))?;
+    .map_err(db)?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let plan: Value = row.try_get("plan").map_err(db)?;
+    let plan_digest: String = row.try_get("plan_digest").map_err(db)?;
+    let actual = content_digest(&plan)?;
+    if actual.as_str() != plan_digest {
+        return Err(refused(MISMATCH));
+    }
+    let input: Input = serde_json::from_value(plan).map_err(|_| refused(MISMATCH))?;
+    let approval = row
+        .try_get::<Option<sqlx::types::Json<Approval>>, _>("approval")
+        .map_err(db)?
+        .map(|approval| approval.0);
     if input.evidence.report != report
         || input.evidence.predecessor != predecessor
         || input.evidence.task.task_id != task
+        || approval.as_ref().is_some_and(|approval| {
+            approval.predecessor != predecessor
+                || approval.task.task_id != task
+                || approval.task.workspace_id != input.evidence.task.workspace_id
+        })
         || STANDARD
             .decode(&input.patch_base64)
             .ok()
@@ -413,7 +551,70 @@ pub(super) async fn active(
     {
         return Err(refused(MISMATCH));
     }
-    Ok(Some((input, digest)))
+    let pin = match row.try_get::<Option<Uuid>, _>("operation_id").map_err(db)? {
+        Some(operation) => content_digest(&json!([actual, operation]))?,
+        None => actual,
+    };
+    Ok(Some(Active {
+        input,
+        pin,
+        approval,
+    }))
+}
+
+pub(crate) async fn work_reason(
+    pool: &sqlx::PgPool,
+    record: &crate::project_bindings::domain::ProjectRecord,
+    task: Uuid,
+    raw: &Value,
+) -> Result<Option<Value>, AppError> {
+    if raw["truncated"] != false {
+        return Ok(None);
+    }
+    let mut conn = pool.acquire().await.map_err(db)?;
+    let Some(predecessor) = aq_machine_control::holds::latest_attempt(&mut conn, task)
+        .await
+        .map_err(crate::machine_api::mapped)?
+    else {
+        return Ok(None);
+    };
+    let Some(report) = report_of(&mut conn, task, predecessor).await? else {
+        return Ok(None);
+    };
+    if !local_integration::available(&mut conn).await? {
+        return Ok(None);
+    }
+    let Some(retry) = stored(&mut conn, task, predecessor, report).await? else {
+        return Ok(None);
+    };
+    let binding = &record.binding;
+    let evidence = &retry.input.evidence;
+    if evidence.project != binding.project_id
+        || evidence.task.workspace_id != binding.graph_workspace_id
+    {
+        return Ok(None);
+    }
+    let current = aq_profiled_state::native_offer::graph_task_revision(
+        &raw["node"],
+        binding.graph_workspace_id,
+    )
+    .map_err(|_| AppError::Internal)?;
+    match retry.check_scope(binding, record.revision, &current, raw) {
+        Ok(()) => Ok(None),
+        Err(AppError::Conflict(code)) if code == MISMATCH => {
+            let bound = retry.bound_task();
+            Ok(Some(json!({
+                "code": "retry_custody_mismatch",
+                "attempt_id": predecessor,
+                "bound_version": bound.version,
+                "bound_content_revision": bound.content_revision,
+                "current_version": current.version,
+                "current_content_revision": current.content_revision,
+                "message": "Retry custody differs from the current task or project binding. Use task.retry with the current task version to reapprove the retained work."
+            })))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 pub(super) async fn fence(
@@ -424,8 +625,8 @@ pub(super) async fn fence(
     pin: Option<&Digest>,
 ) -> Result<(), AppError> {
     let active = active(conn, task, predecessor).await?;
-    if active.as_ref().map(|(_, digest)| digest) != pin
-        || active.is_some_and(|(input, _)| input.evidence.attempt_generation >= generation)
+    if active.as_ref().map(|retry| &retry.pin) != pin
+        || active.is_some_and(|retry| retry.input.evidence.attempt_generation >= generation)
     {
         return Err(refused(MISMATCH));
     }

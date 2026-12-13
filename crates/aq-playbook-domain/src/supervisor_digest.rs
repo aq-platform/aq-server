@@ -57,6 +57,8 @@ pub struct ActiveAttempt {
     pub stall_rung: Option<String>,
     /// Whether telemetry was enrolled, rather than merely configured.
     pub observation_enrolled: bool,
+    /// The worker last contacted AQ on the launch boot within the offline window.
+    pub worker_heartbeating: bool,
     /// The server's terminal refusal of the attempt's current observation
     /// source, when it has one: its records are dropped from then on.
     pub observation_refusal: Option<ObservationRefusal>,
@@ -530,7 +532,7 @@ fn project_findings(
                 ));
                 continue;
             }
-            if !a.observation_enrolled {
+            if !a.observation_enrolled && !a.worker_heartbeating {
                 out.push(finding(
                     Signal::ObservationGap,
                     "no_observation_source",
@@ -543,6 +545,22 @@ fn project_findings(
             }
             if let Some(r) = &a.observation_refusal {
                 out.push(refused_observations(a, r, now));
+                continue;
+            }
+            if !a.observation_enrolled {
+                out.push(finding(
+                    Signal::NoProgress,
+                    "no harness activity observed on a heartbeating worker",
+                    Some(a.project),
+                    a.task.to_string(),
+                    (1, a.active_at_ms),
+                    format!(
+                        "Task {} attempt {} has had no observed harness activity for {} while the worker continues to heartbeat.",
+                        a.task,
+                        a.attempt,
+                        age(now - a.active_at_ms)
+                    ),
+                ));
                 continue;
             }
             let cause = match &a.stall_rung {

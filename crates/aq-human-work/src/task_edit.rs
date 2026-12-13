@@ -201,6 +201,97 @@ pub struct DependencyRemove {
     pub edge_version: String,
 }
 
+/// `task.parent.set`: set, replace or clear the parent of an existing task.
+#[derive(Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TaskParentSet {
+    pub operation_id: Uuid,
+    pub project_id: Uuid,
+    #[schemars(regex(pattern = "^[1-9][0-9]{0,18}$"))]
+    pub expected_version: String,
+    /// The new parent: a live, unretired, open task of the same project that
+    /// is neither the task nor one of its descendants. Null or absent clears
+    /// the parent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<Uuid>,
+}
+
+impl TaskParentSet {
+    pub fn valid(&self) -> bool {
+        self.parent_id.is_none_or(|id| !id.is_nil())
+    }
+    /// Graph's own parent assignment: one atomic membership change that
+    /// removes any current parent edge and adds the new one.
+    pub fn operation(&self, task: Uuid, version: u64) -> Value {
+        json!({"op":"set_parent","id":task,"expected_version":version,"parent_id":self.parent_id})
+    }
+    /// Why the change is refused, as a reason code, from the subject `task`
+    /// node, the parent's node read (None when Graph has no such record) and
+    /// the parent's incoming Context (its ancestry). An incomplete ancestry
+    /// leaves the cycle check to Graph, which refuses cycles itself.
+    pub fn refusal(
+        &self,
+        (workspace, task): (Uuid, &Value),
+        parent: Option<&Value>,
+        ancestry: Option<&Value>,
+    ) -> Option<&'static str> {
+        let project = json!(self.project_id);
+        if task["metadata"]["aq:project_id"] != project {
+            return Some("task_not_in_project");
+        }
+        let id = self.parent_id?;
+        if task["id"] == json!(id) {
+            return Some("parent_is_task");
+        }
+        let Some(parent) = parent.filter(|p| {
+            p["id"] == json!(id)
+                && p["workspace_id"] == json!(workspace)
+                && p["kind"] == "task"
+                && p["metadata"]["aq:project_id"] == project
+        }) else {
+            return Some("parent_not_in_project");
+        };
+        if parent["deleted"] != false {
+            return Some("parent_deleted");
+        }
+        if parent["retired"] != false {
+            return Some("parent_retired");
+        }
+        if matches!(
+            parent["task_state"].as_str(),
+            Some("completed" | "canceled")
+        ) {
+            return Some("parent_closed");
+        }
+        let task = task["id"].as_str().and_then(|t| t.parse().ok())?;
+        ancestry
+            .is_some_and(|c| ancestors(c, id).contains(&task))
+            .then_some("parent_cycle")
+    }
+}
+
+/// The ancestors of `id`, nearest first, along the live `parent-child`
+/// edges of a Context (a forest: one parent per child).
+pub fn ancestors(context: &Value, id: Uuid) -> Vec<Uuid> {
+    let edges: Vec<&Value> = (context["edges"].as_array().into_iter().flatten())
+        .filter(|e| e["edge_type"] == "parent-child" && e["deleted"] == false)
+        .collect();
+    let mut out = Vec::new();
+    let mut current = id;
+    while let Some(parent) = edges
+        .iter()
+        .find(|e| e["target"] == json!(current))
+        .and_then(|e| e["source"].as_str()?.parse::<Uuid>().ok())
+    {
+        if parent == id || out.contains(&parent) || out.len() >= edges.len() {
+            break;
+        }
+        out.push(parent);
+        current = parent;
+    }
+    out
+}
+
 #[cfg(test)]
 mod story_points_tests {
     use super::*;
@@ -252,5 +343,108 @@ mod story_points_tests {
         let mut invalid = input;
         invalid["story_points"] = json!(1001);
         assert!(!serde_json::from_value::<TaskEdit>(invalid).unwrap().valid());
+    }
+}
+
+#[cfg(test)]
+mod parent_tests {
+    use super::*;
+
+    fn task(id: Uuid, workspace: Uuid, project: Uuid) -> Value {
+        json!({"id":id,"workspace_id":workspace,"kind":"task","task_state":"draft","deleted":false,
+            "retired":false,"metadata":{"aq:project_id":project}})
+    }
+    fn child(parent: Uuid, child: Uuid) -> Value {
+        json!({"id":Uuid::new_v4(),"edge_type":"parent-child","source":parent,"target":child,"deleted":false})
+    }
+    fn set(project: Uuid, parent: Option<Uuid>) -> TaskParentSet {
+        TaskParentSet {
+            operation_id: Uuid::new_v4(),
+            project_id: project,
+            expected_version: "3".into(),
+            parent_id: parent,
+        }
+    }
+
+    #[test]
+    fn parent_set_names_each_refusal() {
+        let (workspace, project) = (Uuid::new_v4(), Uuid::new_v4());
+        let [t, p, grandchild, other] = std::array::from_fn(|_| Uuid::new_v4());
+        let subject = task(t, workspace, project);
+        let parent = task(p, workspace, project);
+        let none = json!({"edges":[]});
+        let refusal = |parent_id: Option<Uuid>, node: Option<&Value>, ancestry: &Value| {
+            set(project, parent_id).refusal((workspace, &subject), node, Some(ancestry))
+        };
+        assert_eq!(refusal(Some(p), Some(&parent), &none), None);
+        assert_eq!(refusal(None, None, &none), None);
+        assert_eq!(
+            refusal(Some(t), Some(&subject), &none),
+            Some("parent_is_task")
+        );
+        assert_eq!(refusal(Some(p), None, &none), Some("parent_not_in_project"));
+        let elsewhere = task(p, workspace, Uuid::new_v4());
+        assert_eq!(
+            refusal(Some(p), Some(&elsewhere), &none),
+            Some("parent_not_in_project")
+        );
+        let other_workspace = task(p, Uuid::new_v4(), project);
+        assert_eq!(
+            refusal(Some(p), Some(&other_workspace), &none),
+            Some("parent_not_in_project")
+        );
+        let mut knowledge = parent.clone();
+        knowledge["kind"] = json!("knowledge");
+        assert_eq!(
+            refusal(Some(p), Some(&knowledge), &none),
+            Some("parent_not_in_project")
+        );
+        for (key, value, code) in [
+            ("deleted", json!(true), "parent_deleted"),
+            ("retired", json!(true), "parent_retired"),
+            ("task_state", json!("completed"), "parent_closed"),
+            ("task_state", json!("canceled"), "parent_closed"),
+        ] {
+            let mut changed = parent.clone();
+            changed[key] = value;
+            assert_eq!(refusal(Some(p), Some(&changed), &none), Some(code), "{key}");
+        }
+        // The new parent is a grandchild of the task.
+        let ancestry = json!({"edges":[child(t, other), child(other, p), child(p, grandchild)]});
+        assert_eq!(ancestors(&ancestry, p), vec![other, t]);
+        assert_eq!(
+            refusal(Some(p), Some(&parent), &ancestry),
+            Some("parent_cycle")
+        );
+        // A removed edge is not ancestry.
+        let mut removed = ancestry.clone();
+        removed["edges"][0]["deleted"] = json!(true);
+        assert_eq!(refusal(Some(p), Some(&parent), &removed), None);
+        // A subject of another project is refused, also for a clear.
+        let foreign = task(t, workspace, Uuid::new_v4());
+        assert_eq!(
+            set(project, None).refusal((workspace, &foreign), None, None),
+            Some("task_not_in_project")
+        );
+    }
+
+    #[test]
+    fn parent_set_is_one_graph_parent_assignment() {
+        let (t, p) = (Uuid::new_v4(), Uuid::new_v4());
+        let project = Uuid::new_v4();
+        assert_eq!(
+            set(project, Some(p)).operation(t, 4),
+            json!({"op":"set_parent","id":t,"expected_version":4,"parent_id":p})
+        );
+        assert_eq!(
+            set(project, None).operation(t, 4),
+            json!({"op":"set_parent","id":t,"expected_version":4,"parent_id":null})
+        );
+        assert!(!set(project, Some(Uuid::nil())).valid());
+        let parsed: TaskParentSet = serde_json::from_value(
+            json!({"operation_id":t,"project_id":project,"expected_version":"4","parent_id":null}),
+        )
+        .unwrap();
+        assert!(parsed.valid() && parsed.parent_id.is_none());
     }
 }

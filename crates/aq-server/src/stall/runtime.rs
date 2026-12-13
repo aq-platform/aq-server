@@ -45,7 +45,8 @@ impl Sweep {
              JOIN agent_launch_bindings b USING(attempt_id) \
              WHERE a.kind='profiled_v1' \
              AND ((a.holds_task AND NOT b.revoked) OR EXISTS(SELECT 1 FROM stall_episodes e \
-                  WHERE e.attempt_id=a.attempt_id AND e.state->>'rung' NOT IN ('observing','replaced','quarantined'))) \
+                  WHERE e.attempt_id=a.attempt_id AND (e.rung NOT IN ('observing','replaced','quarantined') \
+                  OR EXISTS(SELECT 1 FROM stall_actions s WHERE s.episode_id=e.episode_id AND s.receipt IS NULL)))) \
              AND ($1::UUID IS NULL OR a.attempt_id>$1) ORDER BY a.attempt_id LIMIT $2",
         )
         .bind(self.after)
@@ -88,7 +89,14 @@ pub async fn run(state: AppState, mut stop: watch::Receiver<bool>) {
     if state.config.profiled_execution.is_none() {
         return;
     }
-    let policy = ExecutionPolicy::v1();
+    let policy = ExecutionPolicy {
+        silence_bound_ms: state
+            .config
+            .workers
+            .harness_silence_secs
+            .saturating_mul(1000),
+        ..ExecutionPolicy::v1()
+    };
     let mut sweep = Sweep::default();
     let mut ticks = tokio::time::interval(Duration::from_secs(15));
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

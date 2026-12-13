@@ -319,6 +319,8 @@ pub struct Store {
     pub(crate) fixture_profile: Option<u32>,
     pub(crate) pool: PgPool,
     control_pool: PgPool,
+    /// Readiness only: never shared with request or background work.
+    probe_pool: PgPool,
     pub(crate) offer_export_owners: std::sync::Arc<tokio::sync::Semaphore>,
     renewal_pool: PgPool,
     presence_pool: PgPool,
@@ -484,6 +486,19 @@ impl Store {
             ..self.clone()
         }
     }
+    /// The readiness probe's own sessions. A saturated control or general
+    /// pool is load, not an unavailable database, so `/readyz` must not wait
+    /// behind it (task d71e4a92).
+    pub(crate) fn probe_view(&self) -> Self {
+        Self {
+            pool: self.probe_pool.clone(),
+            ..self.clone()
+        }
+    }
+    #[cfg(feature = "test-support")]
+    pub fn control_pool_for_testing(&self) -> PgPool {
+        self.control_pool.clone()
+    }
 
     #[cfg(feature = "test-support")]
     pub fn profiled_cache_stats(&self) -> Option<(usize, usize, u64, u64)> {
@@ -512,6 +527,7 @@ impl Store {
     pub async fn close(&self) {
         self.pool.close().await;
         self.control_pool.close().await;
+        self.probe_pool.close().await;
         self.renewal_pool.close().await;
         self.presence_pool.close().await;
         self.report_pool.close().await;
@@ -593,6 +609,12 @@ impl Store {
             Waits::of(ms(1000), "2s", "250ms", "2s"),
             Some("aq-background-reports"),
         );
+        let probe_pool = timed(
+            &pool,
+            aq_machine_control::connections::READINESS_POOL,
+            Waits::of(ms(1000), "1s", "500ms", "1s"),
+            Some("aq-readiness"),
+        );
         let notification_pool = timed(&pool, 4, Waits::of(ms(2000), "3s", "2s", "0"), None);
         let observation = || Waits::of(ms(2000), "3s", "2s", "0");
         let observation_pool = timed(&pool, 4, observation(), Some("aq-observation"));
@@ -601,10 +623,14 @@ impl Store {
         let terminal_pool = timed(&pool, 4, terminal(), Some("aq-terminal"));
         // Human tail/info/output reads use separate connections from upload ingress.
         let terminal_data_pool = timed(&pool, 4, terminal(), Some("aq-terminal-data"));
+        // Upload transactions row-lock the attempt, which an observation batch of
+        // the node also holds while it waits for `observation_nodes` (up to its 2 s
+        // lock timeout). A 100 ms wait refused ordinary uploads with 503 at fleet
+        // load (task e7a3c915), so uploads wait within their 3.75 s budget instead.
         let terminal_upload_pool = timed(
             &pool,
             crate::admission::TERMINAL_UPLOAD_LIMIT,
-            terminal(),
+            Waits::of(ms(1000), "2500ms", "1500ms", "2s"),
             Some("aq-terminal-upload"),
         );
         Ok(Store {
@@ -624,6 +650,7 @@ impl Store {
             report_pool,
             pool,
             control_pool,
+            probe_pool,
             // Each export owner holds one control connection while its assembler
             // uses other connections for reads and publication.
             offer_export_owners: tokio::sync::Semaphore::new(

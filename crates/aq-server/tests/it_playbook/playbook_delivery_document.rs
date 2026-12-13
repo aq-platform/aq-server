@@ -154,7 +154,7 @@ async fn assert_delivery_authoring_request(pool: &sqlx::PgPool, environments: bo
     };
     assert_eq!(record["events"], events);
     let catalog: Value = serde_json::from_str(&files["catalog.json"]).unwrap();
-    assert_eq!(catalog["commands"]["work.read"]["version"], "2.9.0");
+    assert_eq!(catalog["commands"]["work.read"]["version"], "2.12.0");
     for command in [
         "judgment.assess",
         "work.complete",
@@ -202,7 +202,7 @@ async fn a_saved_delivery_document_starts_authoring_and_an_activated_artifact_re
     delivery_document_on(profile).await;
 }
 
-/// A build with environments may run a Host10 namespace (aq-ms1 does): the
+/// A build with environments may run a Host10 namespace (aq does): the
 /// delivery record must ask only what that namespace grants, or every save is
 /// refused with `playbook_invalid_request` and no run starts.
 #[cfg(feature = "project_environments")]

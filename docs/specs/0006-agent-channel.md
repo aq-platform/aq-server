@@ -1,6 +1,6 @@
 # Agent channel: the `aq` CLI from inside a sandbox
 
-**Status:** Approved by the owner on 2026-11-06 (decisions in §13). Phases 1 to 6 are merged and proven live on `aq-ms1`. Phase 7 stopped before removing the old path, and the boat channel is a design note only (aq-worker `docs/implementation/0006-P7.md`). Current state: [`../status.md`](../status.md).
+**Status:** Approved by the owner on 2026-11-06 (decisions in §13). Phases 1 to 6 are merged and proven live on `aq`. Phase 7 stopped before removing the old path, and the boat channel is a design note only (aq-worker `docs/implementation/0006-P7.md`). Current state: [`../status.md`](../status.md).
 
 **Date:** 2026-11-06
 
@@ -64,9 +64,9 @@ v1 owns the name `aq` on the owner's host. The B7 runtime bundle build fails if 
 
 ### 2.4 The sandbox has no path to the server
 
-- **No channel at launch.** The MS1 docker-local driver (aq-worker `crates/aq-worker/src/sandbox_driver.rs`) uploads the worktree, prompt and settings, and delivers the Claude token as private material. It "never talks to aq-server": it issues no agent credential, uploads no state directory and provides no endpoint.
+- **No channel at launch.** The AQ docker-local driver (aq-worker `crates/aq-worker/src/sandbox_driver.rs`) uploads the worktree, prompt and settings, and delivers the Claude token as private material. It "never talks to aq-server": it issues no agent credential, uploads no state directory and provides no endpoint.
 - **No route to the server.** The container uses `NetworkMode: bridge` (`backend/docker_local/policy.rs`). The local server listens on host loopback, which a bridge container cannot reach. `aq-agent` also refuses plain HTTP to anything but loopback.
-- **B7 and B6b are library-only.** B7 (`native/runner/sandbox/agent_access.rs`, `aq-agent-client/src/provision.rs`) installs a delivered credential for the agent. B6b `AqApiProxy` (`native/runner/sandbox/proxy.rs`) is a fixed-upstream, route-agnostic loopback forwarder that injects the runner's Access headers. Both are tested but not wired into any launch (B7 "Limits"). MS1 has no in-sandbox runner process or runner user to host them: the runner is a bash script.
+- **B7 and B6b are library-only.** B7 (`native/runner/sandbox/agent_access.rs`, `aq-agent-client/src/provision.rs`) installs a delivered credential for the agent. B6b `AqApiProxy` (`native/runner/sandbox/proxy.rs`) is a fixed-upstream, route-agnostic loopback forwarder that injects the runner's Access headers. Both are tested but not wired into any launch (B7 "Limits"). AQ has no in-sandbox runner process or runner user to host them: the runner is a bash script.
 - **Retrospective W77** records the gap: every agent-side feature (comments, F5 questions, H4 waits, messaging) has server routes and no working path from a real sandbox.
 
 ### 2.5 v1, the reference the owner likes

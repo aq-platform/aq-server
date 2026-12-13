@@ -32,7 +32,7 @@ class RecoveryTest(unittest.TestCase):
         self.enterContext(patch('supervisor_recovery.time.time', side_effect=lambda: self.now / 1000))
         self.commands = []
         self.fleet = manager.Fleet({
-            'image': IMAGE, 'prefix': 'aq-ms1-supervisor-test-', 'network': 'test',
+            'image': IMAGE, 'prefix': 'aq-supervisor-test-', 'network': 'test',
             'service': {'native': '/opt/codex/codex', 'native_digest': NATIVE}})
         self.config = {'state_file': self.directory + '/recovery.json', 'server_container': 'server',
                        'failure_ms': 100, 'stop_ms': 100, 'verify_ms': 100,

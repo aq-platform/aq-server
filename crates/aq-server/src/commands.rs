@@ -7,7 +7,7 @@ use aq_agent_grants::{AuditEntry, Decision, Refusal, RefusalCode};
 use aq_command_registry::{self as registry, CommandRequest, Principal, Registry};
 use axum::{
     Extension, Json, Router,
-    body::{Body, Bytes},
+    body::Body,
     extract::{Path, Query, State},
     http::{HeaderMap, HeaderValue, Request, StatusCode},
     response::{IntoResponse, Response},
@@ -215,7 +215,7 @@ async fn invoke(
     Extension(s): Extension<Surface>,
     Path(name): Path<String>,
     headers: HeaderMap,
-    body: Bytes,
+    request: Request<Body>,
 ) -> Response {
     let request_id = Uuid::new_v4();
     let Some(spec) = registry().get(&name) else {
@@ -226,9 +226,34 @@ async fn invoke(
             request_id,
         );
     };
+    let limit = if name == "result.present" {
+        match crate::milestones::Limits::load(&state.store.pool).await {
+            Ok(limits) => limits.request_bytes(),
+            Err(e) => return e.into_response(),
+        }
+    } else {
+        65536
+    };
+    #[cfg(feature = "provider_records")]
+    let limit = if name == "provider.login.import" {
+        match crate::provider_records::import_request_limit(&state).await {
+            Ok(limit) => limit,
+            Err(e) => return e.into_response(),
+        }
+    } else {
+        limit
+    };
+    let body = match axum::body::to_bytes(request.into_body(), limit).await {
+        Ok(body) => body,
+        Err(_) => {
+            return crate::error::AppError::PayloadTooLarge(
+                "command exceeds configured request limit".into(),
+            )
+            .into_response();
+        }
+    };
     let request: CommandRequest = match serde_json::from_slice::<Value>(&body)
         .ok()
-        .filter(|_| body.len() <= 65536)
         .and_then(|v| serde_json::from_value(v).ok())
     {
         Some(r) => r,

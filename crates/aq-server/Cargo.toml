@@ -50,7 +50,7 @@ aq-session-host.workspace = true
 aq-wait-engine = { path = "../aq-wait-engine", version = "=0.1.0" }
 # Frozen installed endpoints retain 0.1.11; B2 can use the delegated contract.
 aq-admission = { path = "../aq-admission", version = "=0.1.13" }
-aq-admission-sandbox = { package = "aq-admission", path = "../../vendor/aq-admission-0.3.3", version = "=0.3.3" }
+aq-admission-sandbox = { package = "aq-admission", path = "../../vendor/aq-admission-0.3.5", version = "=0.3.5" }
 aq-phase-terminal-protocol = { path = "../aq-phase-terminal-protocol", version = "=0.1.3" }
 aq-agent-api = { path = "../aq-agent-api", version = "=0.1.0" }
 aq-session-protocol = { path = "../../vendor/aq-session-protocol-0.1.0", version = "=0.1.0" }
@@ -63,6 +63,7 @@ aq-project-policy = { path = "../aq-project-policy" }
 aq-provider-quota = { path = "../aq-provider-quota" }
 aq-environment-templates = { path = "../aq-environment-templates" }
 aq-environments = { path = "../aq-environments", optional = true }
+aq-provider-records = { path = "../aq-provider-records", optional = true }
 aq-research = { path = "../aq-research", optional = true }
 aq-selection = { path = "../aq-selection", version = "=0.1.5" }
 aq-swarm-settings = { path = "../aq-swarm-settings" }
@@ -71,6 +72,7 @@ aq-swarm = { path = "../aq-swarm", version = "=0.1.0" }
 aq-history-caps = { path = "../aq-history-caps", version = "=0.1.0" }
 aq-request-site = { path = "../aq-request-site" }
 aq-profiles = { path = "../aq-profiles", version = "=0.1.2" }
+aq-harness-catalog.workspace = true
 aq-protocol.workspace = true
 aq-worker-protocol.workspace = true
 aq-release.workspace = true
@@ -78,6 +80,7 @@ anyhow.workspace = true
 async-trait.workspace = true
 axum.workspace = true
 base64.workspace = true
+png = { path = "../../vendor/png-0.18.1-aq1" }
 chrono.workspace = true
 clap.workspace = true
 futures-util = "0.3"
@@ -101,11 +104,14 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 
 [features]
+scoped_playbooks = ["aq-playbook-authoring/scoped_playbooks", "aq-playbook-host/scoped_playbooks"]
 default = ["supervisor_full_access"]
 # Spec 0017 (sandbox environments per project and per task), off by default.
 project_environments = ["aq-agent-grants/project_environments", "aq-playbook-authoring/project_environments", "aq-playbook-domain/project_environments", "aq-command-registry/project_environments", "aq-environments/project_environments", "aq-human-work/project_environments", "aq-project-policy/project_environments", "aq-role-settings/project_environments", "aq-profiles/project_environments", "aq-selection/project_environments"]
+# Spec 0022 §2 (provider records and generated definitions), off by default.
+provider_records = ["dep:aq-provider-records", "aq-command-registry/provider_records", "aq-swarm-settings/provider_records"]
 # Epic research-loops (Part B): unattended research loops, off by default.
-research_loops = ["aq-research/research_loops", "aq-delivery/research_loops", "aq-playbook-authoring/research_loops", "aq-playbook-domain/research_loops", "aq-playbook-host/research_loops"]
+research_loops = ["aq-research/research_loops", "aq-command-registry/research_loops", "aq-delivery/research_loops", "aq-manual-sessions/research_loops", "aq-playbook-authoring/research_loops", "aq-playbook-domain/research_loops", "aq-playbook-host/research_loops", "aq-role-settings/research_loops"]
 # Supervisors get full access (owner scope), off by default.
 supervisor_full_access = ["aq-command-registry/supervisor_full_access", "aq-supervisor-control/supervisor_full_access", "aq-internal-work/supervisor_full_access"]
 test-support = ["aq-notifications/test-support", "aq-delivery/test-support", "aq-login-store/test-support"]

@@ -541,14 +541,14 @@ inside a ceiling of 150.
 | Consumer | Worst case | Notes |
 | --- | --- | --- |
 | Server general, control, renewal, presence pools | 10, 16, 4, 4 | `[workers.limits]` `connections`, `control_connections`, `renewal_connections`, `presence_connections`. Control and renewal/presence keep reserved capacity; do not trade it for general capacity. |
-| Server notification, observation (ingress and read), terminal (control, read and upload), background reports, dashboard (2), graph read/messaging/conversation (3), playbook bridge, diagnostics | 4, 8, 12, 2, 5, 8, 2, 1 | Background reports use `aq-background-reports` with a 1 s acquire, 2 s statement and 250 ms lock budget. |
+| Server notification, observation (ingress and read), terminal (control, read and upload), background reports, readiness probe, dashboard (2), graph read/messaging/conversation (3), playbook bridge, diagnostics | 4, 8, 12, 2, 2, 5, 8, 2, 1 | Background reports use `aq-background-reports` with a 1 s acquire, 2 s statement and 250 ms lock budget. The loopback `/readyz` and `/dependency-readyz` ping on `aq-readiness` (1 s acquire, 1 s statement), never on a request pool, so a saturated control pool does not read as `database: error`. |
 | Supervisor hosts (7) | 7 x 6 | Service pool 4 (controller 3), the lease connection and the advisory-lock connection. One short connection per reply publish. |
 | Graph | 9 | Observed peak. |
 | Internal-work host | 3 | Two runs and one. |
 | Maintenance reserve | 8 | Never planned for: psql, backups, migrations. |
 
-The planned worst case is 130 plus the 8 reserve, so with PostgreSQL's default
-three superuser slots a desktop needs `max_connections` of at least 141 (150 recommended). The stock 100 does not hold
+The planned worst case is 132 plus the 8 reserve, so with PostgreSQL's default
+three superuser slots a desktop needs `max_connections` of at least 143 (150 recommended). The stock 100 does not hold
 it. At start the server compares the plan with the instance's real ceiling
 (`max_connections` less `superuser_reserved_connections`) and logs a warning that
 names every consumer when it does not fit. Steady use is far lower, because pools

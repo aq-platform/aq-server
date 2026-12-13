@@ -33,6 +33,12 @@ impl crate::epic_retirement::dispatch::Reads for Served<'_> {
     fn fail(&self, refusal: Option<Refusal>) -> String {
         refusal.unwrap_or("unavailable").into()
     }
+    fn newer(&self, newer: Newer) -> String {
+        format!(
+            "newer content: revision {} current {}",
+            newer.revision, newer.current
+        )
+    }
 }
 
 impl Served<'_> {
@@ -120,6 +126,34 @@ async fn released_cleanup_requires_a_journal_read() {
     let r = Served(&f.graph, f.workspace);
     let unread = plan(r.reads(&pool), at, &subject, Action::Decide(&decide)).await;
     assert_eq!(unread.unwrap_err(), "unavailable");
+}
+
+#[tokio::test]
+async fn restore_names_both_revisions_when_it_would_discard_newer_content() {
+    let pool = unreachable_database();
+    let mut f = fixture();
+    f.graph.apply(&f.plan_restore(f.guarded).unwrap()).unwrap();
+    let verified = f.graph.get(f.closure)["content_revision"].as_i64().unwrap();
+    f.edit(f.closure, json!({"title":"Rewritten gate"}));
+    let gate = f.graph.get(f.closure);
+    f.graph
+        .apply(&[json!({"op":"delete_node","id":f.closure,"expected_version":gate["version"]})])
+        .unwrap();
+    let current = f.graph.get(f.closure)["content_revision"].as_i64().unwrap();
+    let subject = f.graph.get(f.registration);
+    let r = Served(&f.graph, f.workspace);
+    let restore = f.restore(verified);
+    let refused = plan(
+        r.reads(&pool),
+        f.scope(),
+        &subject,
+        Action::Restore(&restore),
+    )
+    .await;
+    assert_eq!(
+        refused.unwrap_err(),
+        format!("newer content: revision {verified} current {current}")
+    );
 }
 
 fn unreachable_database() -> sqlx::PgPool {

@@ -1,10 +1,14 @@
-# Protected supervisor build cache for MS1 releases
+# Protected supervisor build cache for AQ releases
+
+Examples use default deployment names. For an existing installation, preserve
+its configured units, Compose project, images and state paths; see
+[existing host configuration](deployment-name-audit.md#existing-host-configuration).
 
 For normal deploys, use the immutable base described in
-[MS1 immutable image preparation](host-control.md#ms1-immutable-image-preparation).
+[AQ immutable image preparation](host-control.md#aq-immutable-image-preparation).
 The cache policy below applies to release preparations that compile locally.
 
-The MS1 release adapter, `~/.local/share/aq-ms1/deploy/host-control/release.py`
+The AQ release adapter, `~/.local/share/aq/deploy/host-control/release.py`
 (`prepare`), builds `Dockerfile.supervisor-host` from a pristine `git archive`
 of a protected main commit. The adapter file is installed on the host and is
 not kept in any repository. Until now its cache step was this rewrite:
@@ -66,7 +70,7 @@ Do this after the change is on protected main. `$AQ_SERVER` is a clone of
 aq-server and `$REV` is the qualified main commit.
 
 ```sh
-HC=~/.local/share/aq-ms1/deploy/host-control
+HC=~/.local/share/aq/deploy/host-control
 Q=$(mktemp -d)
 git -C "$AQ_SERVER" fetch origin
 git -C "$AQ_SERVER" merge-base --is-ancestor "$REV" origin/main      # must succeed
@@ -116,7 +120,7 @@ in place and are not used again.
    log. Cargo should compile only the crates that changed. Record the elapsed
    time.
 4. Check the image labels:
-   `docker image inspect aq-ms1-supervisor-base:sha-<sha12> --format '{{json .Config.Labels}}'`
+   `docker image inspect aq-supervisor-base:sha-<sha12> --format '{{json .Config.Labels}}'`
    must show `org.opencontainers.image.revision` equal to the full commit, and
    `io.agent-q.supervisor-features` equal to the features.
 5. Add the observed times and the cache id to the task. The operational issue
