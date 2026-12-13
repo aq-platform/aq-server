@@ -444,8 +444,8 @@ pub async fn recover_held_for_retry(state: &AppState, task: Uuid) -> Result<()> 
         .await
         .map(drop)
 }
-/// The owner's retry also recovers a stopped failed result with a confirmed partial checkpoint
-/// and no delivery decision; the returned code names the proof that retry still misses.
+/// Owner retry also reconciles confirmed pushed source after cancellation and
+/// failed checkpoints without a delivery decision. The code names missing proof.
 pub(crate) async fn recover_held_for_retry_exact(
     state: &AppState,
     task: Uuid,
@@ -457,7 +457,7 @@ pub(crate) async fn recover_held_for_retry_exact(
         .map_err(db)?;
     let report = match report {
         Some(_) => report,
-        None => aq_delivery::git_grant::cancelled_failed_report(&state.store.pool, task)
+        None => aq_delivery::git_grant::cancelled_retry_report(&state.store.pool, task)
             .await
             .map_err(db)?,
     };
@@ -523,11 +523,10 @@ async fn replacement_facts(
         authority::Policy::IdentityOnly,
     )
     .await?;
-    // An owner can request a replacement of a proven stopped cancellation with
-    // a pinned failed result. Recheck the exact eligible report under the attempt locks.
+    // Recheck the exact pushed result of a proven cancellation under the attempt locks.
     let cancelled_retry = owner_retry
         && view.cancellation_id.is_some()
-        && aq_delivery::git_grant::cancelled_failed_report(&mut *tx, r.spec.task.task_id)
+        && aq_delivery::git_grant::cancelled_retry_report(&mut *tx, r.spec.task.task_id)
             .await
             .map_err(db)?
             == Some(report_id);
