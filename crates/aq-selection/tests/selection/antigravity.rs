@@ -134,8 +134,11 @@ fn owner_route_selects_only_the_qualified_advertised_container() {
         changed.node.harnesses[0].cli_version = version.into();
         assert!(select(&fx, &changed).unwrap().resolved.is_none());
     }
+    // A node-owned sandbox has no placement; its snapshot alone qualifies it.
     let mut absent = input.clone();
     absent.placement = None;
+    assert!(select(&fx, &absent).unwrap().resolved.is_some());
+    absent.node.harnesses[0].capabilities.clear();
     assert!(select(&fx, &absent).unwrap().resolved.is_none());
     let mut wrong = input.clone();
     wrong.placement.as_mut().unwrap().templates[0].harnesses[0].version = "1.5.24".into();
