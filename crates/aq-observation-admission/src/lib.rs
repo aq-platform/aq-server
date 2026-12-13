@@ -453,7 +453,11 @@ impl Refusals {
         self.0.insert(Self::key(record), (reason, enrolled));
     }
     /// The adapter supplies the enrolled source only when its attempt may be observed.
-    pub fn check(&mut self, record: &wire::ObservationRecord, source: Option<EnrolledSource<'_>>) {
+    pub fn check(
+        &mut self,
+        record: &wire::ObservationRecord,
+        source: Option<EnrolledSource<'_>>,
+    ) -> Option<RefusalReason> {
         let reason = match source {
             Some(source) => refusal(
                 record,
@@ -466,6 +470,7 @@ impl Refusals {
         if let Some(reason) = reason {
             self.refuse(record, reason, true);
         }
+        reason
     }
     pub fn admitted<'a>(
         &self,

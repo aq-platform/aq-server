@@ -6,6 +6,14 @@ use super::*;
 const PULL_REQUEST_INTERVENTION: &str = r#"{"type":"object","additionalProperties":false,"required":["operation_id","project_id","number","reason"],"properties":{"operation_id":{"type":"string","format":"uuid","description":"Your ID for this intervention; repeat it to retry safely"},"project_id":{"type":"string","format":"uuid","description":"The project whose onboarded repository holds the pull request"},"number":{"type":"integer","minimum":1,"maximum":1000000000,"description":"The pull request number"},"reason":{"type":"string","minLength":1,"maxLength":2048,"description":"Why; recorded in the audit log"}}}"#;
 
 pub(super) const COMMANDS: &[CommandSpec] = &[
+    owner_write("observation.parser.upload", "intelligence.admin", "Stage bounded archive or transcript chunks for parser qualification; actor-bound and retryable by upload_id and byte_offset; returns next_offset", post_route("/api/intelligence/parsers/upload", &[], r#"{"type":"object","additionalProperties":false,"required":["upload_id","kind","byte_offset","data_base64"],"properties":{"upload_id":{"type":"string","format":"uuid"},"kind":{"enum":["archive","transcript"]},"byte_offset":{"type":"integer","minimum":0},"data_base64":{"type":"string","maxLength":32768,"description":"At most 24576 decoded bytes; retry identical bytes at the same offset"}}}"#)),
+
+    read("observation.parser.check", "intelligence.admin", TargetRule::Own, "Report parser drift per harness for every enrolled worker revision against the effective catalog; unknown releases require registration").with_owner(Some(post_route("/api/intelligence/parsers/check", &[], r#"{"type":"object","additionalProperties":false,"properties":{},"required":[]}"#))),
+    owner_write("observation.parser.release", "intelligence.admin", "Register digest-verified worker source archive evidence; computes parsers and checks capability artifact, retaining references only", post_route("/api/intelligence/parsers/release", &[], r#"{"type":"object","additionalProperties":false,"properties":{"worker_version":{"type":"string","maxLength":64},"manifest":{"type":"object","required":["source_revision","archive_sha256"],"properties":{"source_revision":{"type":"string","pattern":"^[0-9a-f]{40}$"},"archive_sha256":{"type":"string","pattern":"^[0-9a-f]{64}$"}}},"archive_base64":{"type":"string","description":"Base64 of the immutable gzip source archive; digest checked against manifest"},"reason":{"type":"string","minLength":1,"maxLength":2048},"upload_id":{"type":"string","format":"uuid"}},"required":["worker_version","manifest","reason"],"oneOf":[{"required":["archive_base64"]},{"required":["upload_id"]}]}"#)),
+    owner_write("observation.parser.authorize", "intelligence.admin", "Qualify and authorize a release parser for new attempts without restart; owner or global supervisor; retry the same operation_id", post_route("/api/intelligence/parsers/authorize", &[], r#"{"type":"object","additionalProperties":false,"properties":{"operation_id":{"type":"string","format":"uuid"},"qualification":{"type":"object","description":"Schema 1 qualification record, as check-observation-parsers.py authorize accepts"},"transcript":{"type":"string","description":"Actual CLI transcript JSONL bytes; digest and CLI metadata verified; transcript body is not retained in authorization history"},"reason":{"type":"string","minLength":1,"maxLength":2048},"transcript_upload_id":{"type":"string","format":"uuid"}},"required":["operation_id","qualification","reason"],"oneOf":[{"required":["transcript"]},{"required":["transcript_upload_id"]}]}"#)),
+    owner_write("observation.parser.rollback", "intelligence.admin", "Roll back a stored parser authorization for new attempts; existing generations keep their frozen authority; retry the same operation_id", post_route("/api/intelligence/parsers/rollback", &[], r#"{"type":"object","additionalProperties":false,"properties":{"operation_id":{"type":"string","format":"uuid"},"change_id":{"type":"string","format":"uuid"},"reason":{"type":"string","minLength":1,"maxLength":2048}},"required":["operation_id","change_id","reason"]}"#)),
+    read("observation.parser.verify_fresh", "intelligence.admin", TargetRule::Own, "Verify fresh session.events usage, model attribution, counter basis, unknown reasons and accounting marks under an authorized parser").with_owner(Some(post_route("/api/intelligence/parsers/verify-fresh", &[], r#"{"type":"object","additionalProperties":false,"properties":{"attempt_id":{"type":"string","format":"uuid"},"worker_source_revision":{"type":"string","pattern":"^[0-9a-f]{40}$"},"harness":{"enum":["codex","claude"]},"after_ms":{"type":"integer","minimum":0}},"required":["attempt_id","worker_source_revision","harness","after_ms"]}"#))),
+
     owner_write(
         "source.exports.orphans",
         "source.admin",
@@ -245,7 +253,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         post_route(
             "/api/manual-agents/workers/{node}/projects/{project}/slots",
             &[("node", "node_id"), ("project", "project_id")],
-            r#"{"type":"object","additionalProperties":false,"required":["node_id","project_id","operation_id","expected_revision","slots"],"properties":{"node_id":{"type":"string","format":"uuid"},"project_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"expected_revision":{"type":"integer","minimum":0},"slots":{"type":"integer","minimum":0,"maximum":8}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["node_id","project_id","operation_id","expected_revision","slots"],"properties":{"node_id":{"type":"string","format":"uuid"},"project_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"expected_revision":{"type":"integer","minimum":0},"slots":{"type":"integer","minimum":0,"maximum":1024}}}"#,
         ),
     ),
     owner_write(
@@ -330,6 +338,31 @@ pub(super) fn held_slot_diagnostics() -> [CommandSpec; 2] {
     );
     show.supervisor = Some(Route::get(
         "/v1/supervisor/held-slot-diagnostics/{operation_id}",
+        &[],
+    ));
+    [request, show]
+}
+
+pub(super) fn receipt_recoveries() -> [CommandSpec; 2] {
+    let mut request = mutation(
+        "worker.receipt_recovery.request",
+        "enqueue",
+        TargetRule::Own,
+        "Request enrolled-worker receipt recovery for one held attempt in the supervisor’s project. Give an audit reason and reuse the operation ID when retrying",
+    );
+    request.supervisor = Some(post_route(
+        "/v1/supervisor/receipt-recoveries",
+        &[],
+        r#"{"type":"object","additionalProperties":false,"required":["operation_id","reason","target"],"properties":{"reason":{"type":"string","minLength":1,"maxLength":512},"operation_id":{"type":"string","format":"uuid"},"target":{"type":"object","additionalProperties":false,"required":["machine_id","node_id","boot_id","slot","expected_attempt_id","expected_generation"],"properties":{"machine_id":{"type":"string","pattern":"^[a-z0-9][a-z0-9-]{0,62}$"},"node_id":{"type":"string","format":"uuid"},"boot_id":{"type":"string","format":"uuid"},"slot":{"type":"integer","minimum":1,"maximum":1024},"expected_attempt_id":{"type":"string","format":"uuid"},"expected_generation":{"type":"integer","minimum":1}}}}}"#,
+    ));
+    let mut show = read(
+        "worker.receipt_recovery.show",
+        "graph.read",
+        TargetRule::Own,
+        "Read the verified outcome or blocker for a supervised receipt recovery",
+    );
+    show.supervisor = Some(Route::get(
+        "/v1/supervisor/receipt-recoveries/{operation_id}",
         &[],
     ));
     [request, show]

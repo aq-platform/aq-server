@@ -37,6 +37,8 @@ async fn newer_result_after_merge(forge_head: char) {
         .execute(&pool)
         .await
         .unwrap();
+    h.record_owner_retry(&mut pool.acquire().await.unwrap(), &old)
+        .await;
 
     let newer = Pending {
         attempt_id: Uuid::new_v4(),
@@ -145,10 +147,10 @@ async fn newer_result_after_merge(forge_head: char) {
     assert!(!held);
 }
 
-/// Someone pushed to the open pull request; the hold that followed expired and
-/// returned the task. The next result replaces the branch as the forge has it.
+/// An expired hold sent work back without an owner action. Even if the legacy
+/// request has a lease on the owner's commit, its next result leaves it alone.
 #[tokio::test]
-async fn a_result_after_an_expired_hold_replaces_what_was_pushed_to_the_pull_request() {
+async fn a_result_after_an_expired_hold_preserves_the_pull_request_head() {
     let (h, fake) = harness().await;
     let (task, old) = h.stopped(h.scope.project_id, "success");
     let input = json!({"task": task});
@@ -198,8 +200,13 @@ async fn a_result_after_an_expired_hold_replaces_what_was_pushed_to_the_pull_req
         .filter(|line| line.starts_with("publish "))
         .cloned()
         .collect();
-    assert_eq!(
-        pushes,
-        [format!("publish refs/heads/aq/{task} lease {}", oid('c'))]
-    );
+    assert!(pushes.is_empty());
+    let hold: String = sqlx::query_scalar(
+        "SELECT reason FROM delivery_decisions WHERE result_id=$1 AND decision='held'",
+    )
+    .bind(newer.result_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(hold, aq_delivery::result_guard::ACTORLESS_LINEAGE);
 }

@@ -286,8 +286,10 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         harness.qualification.clone(),
         selected.choice.adapter.clone(),
         selected.choice.environment.clone(),
-        selected.choice.credential_profile.clone(),
     ];
+    if !selected.choice.is_local_ollama() {
+        needed.push(selected.choice.credential_profile.clone());
+    }
     let project = &compiled.frozen.project.binding;
     let validation = ArtifactRef {
         id: Text::new(&project.policy.identity).map_err(|_| refused("project policy id"))?,
@@ -357,10 +359,17 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
     #[cfg(feature = "project_environments")]
     let catalog = super::super::definitions::catalog(state, &state.store.pool).await?;
     #[cfg(feature = "project_environments")]
-    let body = |r: &ArtifactRef| catalog.definition(r);
+    let generated = super::super::definitions::with_generated(state, &[]);
+    #[cfg(feature = "project_environments")]
+    let body = |r: &ArtifactRef| {
+        let mut bodies = generated.iter();
+        (catalog.definition(r)).or_else(|| bodies.find(|d| d.artifact() == r).map(|d| d.body()))
+    };
+    #[cfg(not(feature = "project_environments"))]
+    let all = super::super::definitions::with_generated(state, &configuration.definition_bodies);
     #[cfg(not(feature = "project_environments"))]
     let body = |r: &ArtifactRef| {
-        let mut bodies = configuration.definition_bodies.iter();
+        let mut bodies = all.iter();
         bodies.find(|d| d.artifact() == r).map(|d| d.body())
     };
     let review = if enrolled {
@@ -432,12 +441,11 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
     modules.push(policy_ref);
     // The accounting catalog entry of the selection, when there is one: the
     // worker derives its observation source identity from it.
-    let accounting = (state.config.intelligence.as_ref()).map(|r| &r.config.accounting);
-    if let Some(entry) =
-        accounting.and_then(|a| a.source(&selected.choice.provider, &selected.choice.harness))
+    if let Some((module, bytes)) =
+        crate::observations::catalog::effective_offer_module(state, &selected.choice)
+            .await
+            .map_err(|_| refused("accounting observation source module"))?
     {
-        let (module, bytes) = aq_admission::observation_source::module(&entry.reference)
-            .map_err(|_| refused("accounting observation source module"))?;
         let (kind, owner) = (ArtifactKind::Definition, OwnerKind::Composition);
         on_heap(|| {
             let artifact_body = ArtifactBody::new(kind, module.clone(), &bytes);
@@ -445,6 +453,15 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         })
         .await?;
         modules.push(module);
+    } else {
+        // Visible in platform.diagnostics: the session will report
+        // no_observation_source, and the worker only logs this at info.
+        tracing::warn!(
+            %attempt_id,
+            provider = %selected.choice.provider,
+            harness = %selected.choice.harness,
+            "launch carries no observation source: the accounting catalog has no [[intelligence.accounting.sources]] entry for this provider and harness, so the session's observations are refused and stall detection cannot see its progress"
+        );
     }
     let model = aq_profiles::ResolvedGraphModel {
         provider: selected.choice.provider.clone(),
@@ -706,11 +723,7 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
             environment: selected.choice.environment.clone(),
             required_capabilities: required_caps[2..].to_vec(),
         },
-        credentials: vec![wire::SecretRef {
-            credential_profile: selected.choice.credential_profile.clone(),
-            purpose: Text::new("model-authentication")
-                .map_err(|_| refused("credential purpose text"))?,
-        }],
+        credentials: selected.choice.manifest_credentials(),
         permissions: wire::PermissionPlan {
             requested,
             effective: effective.clone(),

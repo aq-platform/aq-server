@@ -78,18 +78,17 @@ impl Backend for Routes {
         PATTERNS
     }
 
-    async fn list(&self, _: &Pattern) -> Result<Vec<Unit>, Error> {
+    async fn list(&self, pattern: &Pattern, _: Option<Uuid>) -> Result<Vec<Unit>, Error> {
         let rows: Vec<(Uuid, i64)> =
             sqlx::query_as("SELECT route_id,revision FROM notification_routes ORDER BY route_id")
                 .fetch_all(&self.pool)
                 .await?;
-        Ok(rows
-            .into_iter()
-            .map(|(id, revision)| Unit {
-                id: id.to_string(),
-                revision: revision.to_string(),
-            })
-            .collect())
+        let mut units = vec![Unit::collection(pattern.key.into())];
+        units.extend(
+            rows.into_iter()
+                .map(|(id, revision)| Unit::new(format!("{}.{id}", pattern.key), revision)),
+        );
+        Ok(units)
     }
 
     async fn read(&self, member: Member<'_>) -> Result<Option<Read>, Error> {
@@ -104,9 +103,7 @@ impl Backend for Routes {
         Ok(row.map(|(definition, revision)| Read {
             revision: revision.to_string(),
             value: unit_value(definition),
-            default: None,
-            parsed: None,
-            problem: None,
+            ..Read::default()
         }))
     }
 

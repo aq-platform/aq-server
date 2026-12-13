@@ -57,6 +57,8 @@ pub struct ActiveAttempt {
     pub stall_rung: Option<String>,
     /// Whether telemetry was enrolled, rather than merely configured.
     pub observation_enrolled: bool,
+    /// The worker last contacted AQ on the launch boot within the offline window.
+    pub worker_heartbeating: bool,
     /// The server's terminal refusal of the attempt's current observation
     /// source, when it has one: its records are dropped from then on.
     pub observation_refusal: Option<ObservationRefusal>,
@@ -196,6 +198,8 @@ pub struct Sources {
     pub worker_slots: Vec<(Uuid, String, String)>,
     pub default_branch_checks: Vec<aq_delivery::default_branch_checks::Observation>,
     pub active: Vec<ActiveAttempt>,
+    /// Recent worker ingress refusals make a lack of progress inconclusive.
+    pub telemetry_degraded: bool,
     pub failures: Vec<StepFailures>,
     pub running: Vec<RunningOperation>,
     pub holds: Vec<Hold>,
@@ -514,7 +518,21 @@ fn project_findings(
     }
     for a in sources.active.iter().filter(|a| mine(a.project)) {
         if reached(now, a.active_at_ms, limits.digest_no_progress_ms) {
-            if !a.observation_enrolled {
+            if sources.telemetry_degraded {
+                out.push(finding(
+                    Signal::ObservationGap,
+                    "telemetry_ingress_refused",
+                    Some(a.project),
+                    a.task.to_string(),
+                    (1, a.active_at_ms),
+                    format!(
+                        "task {}, attempt {}: worker telemetry degraded; progress is unknown",
+                        a.task, a.attempt
+                    ),
+                ));
+                continue;
+            }
+            if !a.observation_enrolled && !a.worker_heartbeating {
                 out.push(finding(
                     Signal::ObservationGap,
                     "no_observation_source",
@@ -527,6 +545,22 @@ fn project_findings(
             }
             if let Some(r) = &a.observation_refusal {
                 out.push(refused_observations(a, r, now));
+                continue;
+            }
+            if !a.observation_enrolled {
+                out.push(finding(
+                    Signal::NoProgress,
+                    "no harness activity observed on a heartbeating worker",
+                    Some(a.project),
+                    a.task.to_string(),
+                    (1, a.active_at_ms),
+                    format!(
+                        "Task {} attempt {} has had no observed harness activity for {} while the worker continues to heartbeat.",
+                        a.task,
+                        a.attempt,
+                        age(now - a.active_at_ms)
+                    ),
+                ));
                 continue;
             }
             let cause = match &a.stall_rung {

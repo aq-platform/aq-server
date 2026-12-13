@@ -20,7 +20,7 @@ pub(super) async fn collect(
     )
     .await?;
     let accounting = budget::accounting(state, &request).await?;
-    let inventory = crate::provider_accounts::project(state.config.intelligence.as_deref(), time);
+    let inventory = crate::provider_accounts::project(state.intelligence().as_deref(), time);
     let (usage, _) = aq_provider_quota::shared()
         .collect(inventory.accounts, &state.config.provider_quota, time)
         .await;

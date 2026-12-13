@@ -205,19 +205,41 @@ impl Ports for DbPorts {
         let latest: Option<serde_json::Value> = row.get("latest");
         let mut tx = pool.begin().await.map_err(db)?;
         let input = input_state(&mut tx, target.attempt_id).await?;
+        let silence_since_ms = if input != InputState::HumanControlled {
+            super::silence::sample(&mut tx, &self.state, target.attempt_id, policy, now)
+                .await?
+                .map(|sample| sample.since())
+        } else {
+            None
+        };
         tx.rollback().await.map_err(db)?;
         // A gap/incomplete/fence record as the newest one, or a refused source: unknown, not stuck.
-        let blind = !row.get::<bool, _>("enrolled")
+        let enrolled: bool = row.get("enrolled");
+        let blind = !enrolled
             || row.get::<bool, _>("refused")
             || latest.as_ref().is_some_and(|k| k["kind"] == "gap");
         let unobserved = observed.is_none_or(|t| now.saturating_sub(t) > policy.grace_ms);
-        // Not seeing a source that should report (no refusal, no gap) is a silent session, not
-        // a monitoring gap: the ladder stops it at the silence bound. A deployment that has no
-        // observation source for the attempt, or a human at the pane, stays unavailable.
-        let silent = unobserved && !blind && input != InputState::HumanControlled;
-        let explanation = if silent {
+        let progress = ms("progress");
+        let facts = super::freshness::Facts {
+            ended: false,
+            enrolled,
+            last_observation_ms: observed,
+            last_progress_ms: progress,
+        };
+        let recently_refused = self
+            .state
+            .store
+            .admission
+            .telemetry_degraded(policy.grace_ms);
+        let degraded = super::freshness::state_with_ingress(&facts, policy, now, recently_refused)
+            .0
+            == super::freshness::State::Degraded;
+        let explanation = if unobserved
+            && !degraded
+            && silence_since_ms.is_some_and(|at| now.saturating_sub(at) >= policy.grace_ms)
+        {
             Some(Explanation::SessionSilent)
-        } else if blind || unobserved {
+        } else if degraded || blind || unobserved {
             Some(Explanation::ObservationsUnavailable)
         } else if input == InputState::HumanControlled {
             Some(Explanation::HumanControl)
@@ -233,8 +255,9 @@ impl Ports for DbPorts {
         };
         // Held, hibernated and H4 registered waits have no durable source yet.
         Ok(Evidence {
-            last_progress_ms: ms("progress"),
+            last_progress_ms: progress,
             observed_through_ms: observed,
+            silence_since_ms,
             explanation,
             input,
             admission: Admission {
@@ -286,6 +309,15 @@ impl Ports for DbPorts {
                 cancellation::cancel(state, target.attempt_id, action_id, "stall_ladder_stop")
                     .await?;
                 Ok(Outcome::Done)
+            }
+            Intent::SilenceStop { .. } => {
+                let held =
+                    cancellation::cancel_silent(state, target, action_id, tick.policy).await?;
+                Ok(if held {
+                    Outcome::Done
+                } else {
+                    Outcome::SilenceCleared
+                })
             }
             Intent::Replace => match replacement::assess_task(state, target.task_id, now).await? {
                 Assessment::Replace(r) => {

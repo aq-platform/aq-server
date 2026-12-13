@@ -1,5 +1,5 @@
 //! Settings REST request and refusal shapes shared by both listeners.
-use crate::{Backend, Error, List, Service, Set};
+use crate::{Error, List, Service, Set};
 use aq_agent_grants::Refusal;
 use axum::{
     Json,
@@ -66,9 +66,9 @@ impl Request {
         }
     }
 
-    pub async fn run<B: Backend>(
+    pub async fn run(
         &self,
-        service: &Service<'_, B>,
+        service: &Service<'_>,
         actor: crate::Actor,
         now_ms: i64,
     ) -> Result<Value, Error> {

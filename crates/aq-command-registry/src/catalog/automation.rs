@@ -3,8 +3,9 @@ use super::*;
 
 pub(super) const COMMANDS: &[CommandSpec] = &[
     // Playbook sources and authoring (spec 0013 §4.4), internal work
-    // (spec 0012) and routing (spec 0011). The source and run routes
-    // take no operation ID; each summary says what repeating one does.
+    // (spec 0012) and routing (spec 0011). Of the source and run routes
+    // only the document edit takes an operation ID (optional); each other
+    // summary says what repeating one does.
     owner(
         "playbook.source.list",
         "dashboard.read",
@@ -28,18 +29,18 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         post_route(
             "/api/playbooks/sources",
             &[],
-            r#"{"type":"object","additionalProperties":false,"required":["id","binding","purpose","markdown","commands","events"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128,"description":"The new source's ID; no '/' or control characters"},"binding":{"type":"string","minLength":1,"maxLength":128,"description":"The binding its playbook is activated under"},"purpose":{"type":"string","minLength":1,"maxLength":1024,"description":"What the playbook is for"},"markdown":{"type":"string","description":"The document the playbook is authored from"},"commands":{"type":"array","minItems":1,"uniqueItems":true,"items":{"type":"string"},"description":"Host catalog commands the playbook may call; its abilities follow from these"},"events":{"type":"array","uniqueItems":true,"items":{"type":"string"},"description":"Host catalog events the playbook may react to"}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["id","binding","purpose","markdown","commands","events"],"properties":{"callees":{"type":"array","items":{"type":"string"},"description":"Bindings of other sources this playbook may call"},"id":{"type":"string","minLength":1,"maxLength":128,"description":"The new source's ID; no '/' or control characters"},"binding":{"type":"string","minLength":1,"maxLength":128,"description":"The binding its playbook is activated under"},"purpose":{"type":"string","minLength":1,"maxLength":1024,"description":"What the playbook is for"},"markdown":{"type":"string","description":"The document the playbook is authored from"},"commands":{"type":"array","minItems":1,"uniqueItems":true,"items":{"type":"string"},"description":"Host catalog commands the playbook may call; its abilities follow from these"},"events":{"type":"array","uniqueItems":true,"items":{"type":"string"},"description":"Host catalog events the playbook may react to"}}}"#,
         ),
     ),
     with_method(
         owner_write(
             "playbook.source.edit",
             "playbook.author",
-            "Replace a registered source's document at an expected revision and start authoring it",
+            "Replace a registered source's document and optional callees at an expected revision and start authoring it",
             post_route(
                 "/api/playbooks/sources/{id}/markdown",
                 &[("id", "source_id")],
-                r#"{"type":"object","additionalProperties":false,"required":["source_id","markdown","expected_revision"],"properties":{"source_id":{"type":"string","minLength":1,"maxLength":128,"description":"The playbook source's ID"},"markdown":{"type":"string"},"expected_revision":{"type":"integer","minimum":0,"description":"The source's revision as last read"}}}"#,
+                r#"{"type":"object","additionalProperties":false,"required":["source_id","markdown","expected_revision"],"properties":{"callees":{"type":"array","items":{"type":"string"},"description":"Bindings of other sources this playbook may call"},"source_id":{"type":"string","minLength":1,"maxLength":128,"description":"The playbook source's ID"},"markdown":{"type":"string"},"expected_revision":{"type":"integer","minimum":0,"description":"The source's revision as last read"},"operation_id":{"type":"string","format":"uuid","description":"Optional: your ID for this edit; repeating it answers as the first did"}}}"#,
             ),
         ),
         "PUT",

@@ -15,16 +15,86 @@ to reload credentials read at startup) and deploy a merged commit
 (`server.deploy`). Both are off until the owner enables them in Settings and
 need the host program described in [host-control.md](host-control.md).
 
+## Session telemetry
+
+Use `aq run session.supervisor.telemetry --param 'conversation_id=<uuid>' --param 'limit:=50'`
+or invoke the same command through MCP. Owners and global supervisors may read
+any supervisor conversation. Project supervisors may read conversations in
+their own project. Supply the optional `session_id` to check the conversation's
+stable session identity.
+
+Events page forward by sequence. Reuse `next_after_sequence` as
+`after_sequence` while `has_more` is true, keeping the same filters. The optional
+`through_sequence` is inclusive. The time window uses Unix milliseconds
+`from_ms` (inclusive) and `until_ms` (exclusive). Transcript events can arrive
+after their timestamps, so poll by sequence for new observations. AQ retains
+the latest 10,000 events per conversation.
+
+- `wake_ready` includes each message's cause and enqueue time, plus the
+  controller's idle observation. Join `wake_delivered` and native turn/input
+  records by `wake_id`. A throttled message may later share a batch, so match its
+  ID against the messages in `wake_ready`. Delivery records a successful
+  terminal paste.
+- Join turn, model and tool events by `cli_session_id` and `turn_id`, and match
+  tool boundaries by `tool_call_id`. A model span ends at the transcript's usage
+  timestamp. Its optional start is the prior observed turn, model or tool
+  boundary, so this window can include CLI overhead. For Claude, use the
+  latest usage snapshot per `request_id` when totaling tokens. Claude reports
+  cache tokens separately from its input count. Codex includes cache reads in
+  its input count. Unavailable counters and boundaries are absent or null.
+- `launch_started` and `launch_completed` bound the controller's pane startup.
+  Use `instance_id` to align these with native turn start, adoption, restart and
+  renewal. `digest_composed` with `wake_suppressed: true` identifies a composition
+  that produced no inbox message. A delivered digest carries its message ID.
+
+AQ captures runtime metadata and numeric usage from the supervisor controller and
+native transcripts. Coverage starts with the retained observations available to
+the updated controller and can vary by harness.
+
+## Asking the owner
+
+Every owner decision a supervisor needs is an AQ question with choices
+(owner decision 2026-12-09), answered in one place: `question.answer` (the
+Decisions page, `question.list` and `/api/questions/decisions`), a Discord
+button or reply, or AQ chat.
+
+- `question.ask` (owner route `POST /api/projects/{id}/owner-questions`,
+  reached through the owner bridge) asks for one project: the global
+  supervisor for any project, a project supervisor for its own only (the
+  bridge refuses another project's path with 403, and the handler refuses it
+  again). Name the `project_id`, an optional `task_id` (and `task_title`), the
+  exact `question` (at most 600 characters), 2 to 10 `choices`, the
+  `recommended_choice` (one of them), a short `rationale` and an
+  `operation_id`. A retry with the same operation ID replays. Fewer than two
+  choices is refused with `400 question_choices_required`.
+- `supervisor.owner_escalate` (global supervisor) with a `decision_id` that
+  names no existing AQ decision records the same question from its own choices
+  and recommendation, at that decision ID and revision. It is no longer a
+  notification-only escalation. Text-only escalations recorded before this
+  change are not converted; they lapse at their TTL.
+- AQ stores the question in `question_decisions` (migration 256) with
+  `asked_by` (`global_supervisor` or `project_supervisor`), the choices as
+  options `c1`..`c10`, `recommended_option_id` and `recommendation_reason`,
+  and escalates it at once: one `supervisor.owner_escalation` notification and
+  one Discord prompt with the choices as buttons (below and
+  [discord-owner-decisions.md](discord-owner-decisions.md#escalated-decisions)).
+- The owner answers with a choice or, instead, in free text
+  (`question.answer` with `answer`). The answer goes to the asking
+  supervisor's inbox exactly once (the project's supervisor for a project
+  supervisor's question, else the global supervisor), in the answer's
+  transaction; the question's `delivery` reads `supervisor_inbox` with the
+  message ID. The answer also closes the escalation's notification episode.
+
 ## Owner escalations to Discord
 
 When a decision is the owner's, the global supervisor calls
 `supervisor.owner_escalate` (owner route `POST /api/owner-escalations`). The
 path names no project, so the owner bridge refuses a project supervisor; a
-project supervisor escalates to the global supervisor with
-`supervisor.escalate` instead. The request names the project, an optional task
-(and its title), a `decision_id` with its `revision`, the exact decision, two
-to six choices of the supervisor's own, the `recommended_choice` (one of them)
-and an optional rationale. AQ records one notification episode
+project supervisor asks with `question.ask` (above) or escalates to the global
+supervisor with `supervisor.escalate`. The request names the project, an
+optional task (and its title), a `decision_id` with its `revision`, the exact
+decision, two to ten choices of the supervisor's own, the `recommended_choice`
+(one of them) and an optional rationale. AQ records one notification episode
 (`supervisor.owner_escalation`, migration 0221) per decision revision and sends
 it to the owner's notification routes of that project, so it reaches Discord
 through the same durable queue, rate-limit handling, retry budget and restart
@@ -52,7 +122,8 @@ the AQ link, and says that delivery is not an approval.
 - When `decision_id` is an open F5 owner question or startup exception, AQ
   checks the project, task and revision against that decision, links the
   escalation to it and has the Discord bot prompt the owner with buttons that
-  answer it directly. See
+  answer it directly. Any other `decision_id` first becomes a supervisor
+  question (see "Asking the owner"), so it gets the same prompt. See
   [discord-owner-decisions.md](discord-owner-decisions.md#escalated-decisions).
 
 Deployment: the webhook URL is a protected secret, never configuration. Put
@@ -68,7 +139,7 @@ escalation and check its `transport_message_id` against the Discord channel.
 
 `scripts/supervisor-service-manager.py PRIVATE_CONFIG` is a trusted operator
 service with Docker access. It creates only scope-labelled
-`aq-ms1-supervisor-*` containers from a digest-pinned host image. Each has a
+`aq-supervisor-*` containers from a digest-pinned host image. Each has a
 read-only root filesystem, private writable workspace/home/tmp, private PID namespace, 0.5 CPU, 2 GiB memory, 512 processes, a distinct durable
 state volume, and no Docker socket. Routine reconciliation retains existing
 containers. The explicit upgrade command replaces a controller after a confirmed
@@ -241,15 +312,25 @@ task now. `task_id` lists that task's attempts, stopped ones included, and
 
 Each attempt carries:
 
-- `assessment`: `working`, `declared_wait`, `quiet`, `telemetry_missing` or
-  `ended`. It is computed from the observation ledger with the stall ladder's
-  windows (`windows` in the reply) and from declared waits only.
+- `assessment`: `working`, `declared_wait`, `telemetry_degraded`, `quiet`,
+  `running_unobserved`, `telemetry_missing` or `ended`. It is computed from
+  the observation ledger with the stall ladder's windows (`windows` in the
+  reply), from declared waits and, for missing telemetry only, from the
+  terminal peer's contact. `running_unobserved` means no provider telemetry
+  (none yet, or none within the grace window) while the terminal peer made
+  contact within the grace window: the worker still relays the attempt, so
+  this is a monitoring gap, not a stall. Do not cancel on it; check the
+  attempt's terminal or wait for its result. `telemetry_missing` means the
+  peer has not made contact within the grace window either.
 - `activity`: the ledger `state` and `reason`, `telemetry` (`fresh`,
-  `expired` or `missing`), last progress and observation times with their
-  ages, the terminal's last output time (`output_recent` when inside the
-  evidence window) and the terminal peer's last contact. Peer contact shows a
-  connected worker. It never counts as progress, and neither it nor terminal
-  output changes the assessment.
+  `expired` or `missing`), `observation_source` (a source is enrolled),
+  `observation_refusal` (the `reason` and `refused_at_ms` of a durable ingest
+  refusal of the newest source generation, such as `parser`, else null), last
+  progress and observation times with their ages, the terminal's last output
+  time (`output_recent` when inside the evidence window) and the terminal
+  peer's last contact with `peer_live`. Peer contact shows a connected worker.
+  It never counts as progress, and terminal output never changes the
+  assessment.
 - `declared_waits`: open agent waits and pending owner questions, with their
   due times. Neither the wait's predicate nor the question text is read.
 - `recovery`: stall ladder rung, nudge count and last nudge, the stop request,
@@ -304,6 +385,12 @@ to 64 pending exports, oldest first. Each export shows its age, reserved and
 metadata bytes, base commit, binding generation, whether a launch links it,
 whether a live owner holds it, its central Git journal status
 (`operation.show`) and an `action`.
+
+When offer assembly ends without a launch link, AQ releases the export under
+the assembly's owner lock and returns its staging reservation. Housekeeping
+also releases pending and verified exports without a link or live owner once
+the configured orphan age elapses. The `settled_operations` field lists up to
+64 recent release receipts, including the release time, actor and zero charge.
 
 For an export whose action is `reconcile`, invoke `source.export.reconcile`
 with `project_id` and `operation_id`. The Server takes the operation's owner
@@ -667,7 +754,11 @@ row.
   automatic delivery can use `result.delivery.ancestry` with existing passing
   CI evidence for the exact synced main commit. A definitively unpublished
   result can use `task.retry` with `fresh=true`. An exact terminal rejection
-  of a Git-granted publication can use ordinary `task.retry`. When a Git-granted result was merged outside AQ,
+  of a Git-granted publication can use ordinary `task.retry`. AQ holds automatic
+  replacement while an owner question on the task or on one of its pinned
+  checkpoint results is unanswered. Both forms of `task.retry` refuse with
+  `owner_question_pending` during that hold. The `task.work` reason names the
+  decision to answer. When a Git-granted result was merged outside AQ,
   the supervisor can attest the exact synced main and its passing CI. AQ
   verifies the retained head and settles through the delivery playbook once.
   A running or queued publication returns `publication_in_flight`.

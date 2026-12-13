@@ -379,8 +379,10 @@ async fn read(
     let (limits, _) = aq_role_settings::supervisor_limits(pool)
         .await
         .map_err(crate::role_settings::error)?;
-    let diagnostics = collect(pool, LogRing::global(), &limits, (state.clock)())
+    let mut diagnostics = collect(pool, LogRing::global(), &limits, (state.clock)())
         .await
         .map_err(crate::error::db)?;
+    diagnostics["terminal_upload_refused_total"] =
+        json!(state.store.admission.terminal_upload_refusals());
     Ok(Json(diagnostics))
 }

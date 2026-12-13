@@ -63,7 +63,18 @@ async fn authorize(
             .parse()
             .map_err(|_| ApiError::invalid())?;
         let revision = crate::project_bindings::current(state, p.project_id).await?;
-        let held = replacement::retry_hold(state, task, now(state)?, revision.revision).await?;
+        let assessment =
+            replacement::assess_task_for_revision(state, task, now(state)?, revision.revision)
+                .await?;
+        if assessment.blocked() == Some(replacement::OWNER_QUESTION_PENDING) {
+            return Err(ApiError::new(
+                axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                replacement::OWNER_QUESTION_PENDING,
+                "",
+            )
+            .with_message("Answer the pending owner question before retrying this task."));
+        }
+        let held = assessment.blocked().filter(|code| holds::is_hold(code));
         if held == Some("stall_quarantined") && !explicit_reason(request) {
             return Err(ApiError::new(
                 axum::http::StatusCode::UNPROCESSABLE_ENTITY,
@@ -545,6 +556,9 @@ async fn execute(
         let mut assessment =
             replacement::assess_task_for_revision(state, task, now, revision).await?;
         let held = assessment.blocked();
+        if held == Some(replacement::OWNER_QUESTION_PENDING) {
+            return Ok(Outcome::refused(replacement::OWNER_QUESTION_PENDING));
+        }
         let fresh = p.fresh && !stale_base(state, p.project_id, task, held).await?;
         // The exact proof a failed checkpoint's recovery still misses, if that is the case.
         let mut missing = None;
@@ -646,15 +660,32 @@ async fn execute(
                 // Abandonment ends the old lineage. Retry acknowledges the fresh
                 // start without releasing anything or manufacturing an attempt.
                 if let Some(predecessor) = anchor.as_ref().and_then(|a| a.predecessor) {
-                    let abandoned: bool = sqlx::query_scalar(
-                        "SELECT EXISTS(SELECT 1 FROM profiled_stopped_dispositions WHERE attempt_id=$1 AND task_id=$2)",
+                    let abandoned: Option<bool> = sqlx::query_scalar(
+                        "SELECT receipt->>'reason'='hold_expired'
+                           AND EXISTS(SELECT 1 FROM profiled_result_heads WHERE attempt_id=$1)
+                         FROM profiled_stopped_dispositions WHERE attempt_id=$1 AND task_id=$2",
                     )
                     .bind(predecessor)
                     .bind(task)
-                    .fetch_one(&state.store.pool)
+                    .fetch_optional(&state.store.pool)
                     .await
                     .map_err(crate::error::db)?;
-                    if abandoned {
+                    if let Some(expired_result) = abandoned {
+                        if expired_result && let Some(operation) = owner_operation {
+                            let mut tx =
+                                state.store.pool.begin().await.map_err(crate::error::db)?;
+                            owner_retry::released(
+                                &mut tx,
+                                operation,
+                                task,
+                                predecessor,
+                                (state.clock)(),
+                            )
+                            .await
+                            .map_err(crate::error::db)?;
+                            tx.commit().await.map_err(crate::error::db)?;
+                            return Ok(released(predecessor));
+                        }
                         return Ok(override_confirmed(task));
                     }
                 }
@@ -678,10 +709,13 @@ async fn execute(
         Ok::<_, AppError>(released(r.predecessor))
     };
     run.await.unwrap_or_else(|error| {
-        if let AppError::Conflict(reason) = &error
-            && let Some(code) = policy_retry::refusal_code(reason)
-        {
-            return Outcome::refused(code);
+        if let AppError::Conflict(reason) = &error {
+            if reason == replacement::OWNER_QUESTION_PENDING {
+                return Outcome::refused(replacement::OWNER_QUESTION_PENDING);
+            }
+            if let Some(code) = policy_retry::refusal_code(reason) {
+                return Outcome::refused(code);
+            }
         }
         existing::failure(error)
     })

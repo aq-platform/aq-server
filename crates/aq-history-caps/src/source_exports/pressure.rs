@@ -7,11 +7,11 @@ use uuid::Uuid;
 /// A granted transaction lock on the operation's owner key, the key
 /// `own_operation` and the orphan reaper take: a producer or reconciler is
 /// still working on `e.operation_id`. A crashed owner holds no lock.
-const LIVE_OWNER: &str = "EXISTS(SELECT 1 FROM pg_locks k WHERE k.locktype='advisory' AND k.granted AND k.objsubid=1 \
+pub(super) const LIVE_OWNER: &str = "EXISTS(SELECT 1 FROM pg_locks k WHERE k.locktype='advisory' AND k.granted AND k.objsubid=1 \
  AND k.database=(SELECT d.oid FROM pg_database d WHERE d.datname=current_database()) \
  AND k.classid::BIGINT=((hashtextextended(e.operation_id::TEXT,719247032)>>32)&4294967295) \
  AND k.objid::BIGINT=(hashtextextended(e.operation_id::TEXT,719247032)&4294967295))";
-const LINKED: &str = "(EXISTS(SELECT 1 FROM profiled_launch_source_exports l WHERE l.operation_id=e.operation_id) \
+pub(super) const LINKED: &str = "(EXISTS(SELECT 1 FROM profiled_launch_source_exports l WHERE l.operation_id=e.operation_id) \
  OR EXISTS(SELECT 1 FROM source_bases b WHERE b.profiled_export_operation_id=e.operation_id))";
 const REQUEST: &str = "convert_from(e.request_bytes,'UTF8')::JSONB";
 
@@ -139,4 +139,23 @@ pub async fn owned_state(
         .fetch_optional(conn)
         .await?;
     Ok(row.map(|r| (r.get("project_id"), r.get("state"), r.get("linked"))))
+}
+
+/// Terminal release receipts, newest first, independent of the pending page.
+pub async fn recent_releases(
+    conn: &mut PgConnection,
+    project: Uuid,
+    limit: i64,
+) -> Result<Vec<serde_json::Value>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT jsonb_build_object('operation_id',operation_id,'state',state, \
+         'released_at_ms',released_at_ms,'release_actor',release_actor, \
+         'reserved_bytes',reserved_bytes,'charged_bytes',charged_bytes) \
+         FROM profiled_source_exports WHERE project_id=$1 AND state='released' \
+         ORDER BY released_at_ms DESC,operation_id LIMIT $2",
+    )
+    .bind(project)
+    .bind(limit)
+    .fetch_all(conn)
+    .await
 }

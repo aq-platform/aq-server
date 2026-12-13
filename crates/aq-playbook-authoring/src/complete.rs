@@ -8,6 +8,7 @@ use crate::{
     in_flight, now_ms, record_digest, request, requested, running, running_for_task, runs,
     source_digest, store, stranded, task_for,
 };
+mod family;
 mod saving;
 use aq_internal_work::{Outcome, Reason, store as internal};
 use aq_playbooks_model::Artifact;
@@ -43,6 +44,7 @@ async fn fail(pool: &PgPool, run: i64, status: Ended, owner: &str) -> Result<boo
 /// see changed since the active playbook was authored.
 pub async fn author<S: Server>(s: &S, source: &str) -> Result<Option<i64>> {
     let pool: &PgPool = s.as_ref();
+    store::require_parent(pool, source).await?;
     let record = (store::get(pool, source).await?).ok_or_else(|| not_found(source))?;
     s.ensure_grant(source, &record.capabilities).await?;
     let Some(run) = requested(s, source).await? else {
@@ -83,30 +85,34 @@ impl Now {
 }
 
 /// The previous playbook as the next run's agent is shown it.
-async fn previous(pool: &PgPool, source: &str) -> Result<Option<request::PreviousPlaybook>> {
+async fn previous(pool: &PgPool, source: &str) -> Result<Option<(i64, request::PreviousPlaybook)>> {
     type Row = (
+        i64,
         sqlx::types::Json<Value>,
         Option<String>,
         Option<sqlx::types::Json<Vec<Value>>>,
     );
     let row: Option<Row> = sqlx::query_as(
-        "SELECT artifact,markdown,case_files FROM playbook_authoring_runs
+        "SELECT id,artifact,markdown,case_files FROM playbook_authoring_runs
          WHERE source_id=$1 AND status='saved' AND active",
     )
     .bind(source)
     .fetch_optional(pool)
     .await?;
-    let Some((artifact, markdown, cases)) = row else {
+    let Some((run, artifact, markdown, cases)) = row else {
         return Ok(None);
     };
     // An artifact this engine no longer reads is shown as no previous one.
-    Ok(
-        (serde_json::from_value(artifact.0).ok()).map(|artifact| request::PreviousPlaybook {
-            artifact,
-            markdown,
-            cases: cases.map(|c| c.0).unwrap_or_default(),
-        }),
-    )
+    Ok((serde_json::from_value(artifact.0).ok()).map(|artifact| {
+        (
+            run,
+            request::PreviousPlaybook {
+                artifact,
+                markdown,
+                cases: cases.map(|c| c.0).unwrap_or_default(),
+            },
+        )
+    }))
 }
 
 /// Builds the workspace of run `id` and submits its internal task. A run
@@ -136,10 +142,7 @@ async fn submit_workspace<S: Server>(s: &S, run: &Run, now: Now) -> Result<()> {
     let pool: &PgPool = s.as_ref();
     let previous = previous(pool, &run.source_id).await?;
     let catalog = s.catalog(&now.record)?;
-    #[cfg(feature = "playbook_calls")]
     let callables = crate::calls::callables(s, &now.record).await?;
-    #[cfg(not(feature = "playbook_calls"))]
-    let callables = Default::default();
     let files = request::workspace_files_with_callables(
         &now.record,
         request::WorkspaceSource {
@@ -148,10 +151,10 @@ async fn submit_workspace<S: Server>(s: &S, run: &Run, now: Now) -> Result<()> {
             facts_version: &run.facts_digest,
         },
         &catalog,
-        previous.as_ref(),
+        previous.as_ref().map(|(_, playbook)| playbook),
         callables,
     );
-    let files = match files {
+    let mut files = match files {
         Ok(files) => files,
         Err(e) => {
             tracing::warn!(source = %run.source_id, error = %e, "authoring workspace refused");
@@ -160,6 +163,12 @@ async fn submit_workspace<S: Server>(s: &S, run: &Run, now: Now) -> Result<()> {
             return Ok(());
         }
     };
+    if let Some((previous, _)) = previous {
+        for (name, child) in family::previous(pool, previous).await? {
+            let path = format!("previous/children/{name}");
+            request::write_previous(&mut files, &path, &format!("{path}/artifact.json"), &child)?;
+        }
+    }
     let Some(task) = task_for(pool, run.id).await? else {
         return Ok(());
     };
@@ -273,6 +282,7 @@ async fn record_outcome<S: Server>(s: &S, run: &Run, now: Now, authored: Authore
             draft,
             cases,
             artifact,
+            children,
             ..
         } => {
             return saving::saved(
@@ -283,6 +293,7 @@ async fn record_outcome<S: Server>(s: &S, run: &Run, now: Now, authored: Authore
                     draft,
                     cases,
                     artifact,
+                    children,
                 },
             )
             .await;
@@ -318,7 +329,8 @@ pub(crate) async fn rollback_target(
     let row: Option<Row> = sqlx::query_as(&format!(
         "SELECT p.id,p.artifact,p.activated_at_ms,p.finished_at_ms
          FROM playbook_authoring_runs a JOIN playbook_authoring_runs p
-           ON p.source_id=a.source_id AND p.artifact_digest=a.previous_digest
+           ON p.source_id=a.source_id AND
+             (p.id=a.previous_run_id OR (a.previous_run_id IS NULL AND p.artifact_digest=a.previous_digest))
           AND p.status='saved' AND NOT p.active
          WHERE a.source_id=$1 AND a.active ORDER BY p.id DESC LIMIT 1 {lock}"
     ))
@@ -339,10 +351,8 @@ pub(crate) async fn rollback_target(
 pub async fn rollback<S: Server>(s: &S, source: &str) -> Result<()> {
     let pool: &PgPool = s.as_ref();
     let record = (store::get(pool, source).await?).ok_or_else(|| not_found(source))?;
-    #[cfg(feature = "playbook_calls")]
     let (_gate, mut tx) = crate::calls::lock(pool).await?;
-    #[cfg(not(feature = "playbook_calls"))]
-    let mut tx = pool.begin().await?;
+    store::require_parent(&mut *tx, source).await?;
     sqlx::query("SELECT 1 FROM playbook_sources WHERE id=$1 FOR UPDATE")
         .bind(source)
         .execute(&mut *tx)
@@ -353,16 +363,20 @@ pub async fn rollback<S: Server>(s: &S, source: &str) -> Result<()> {
         ));
     };
     let artifact: Artifact = serde_json::from_value(artifact).map_err(|_| Error::Corrupt)?;
-    #[cfg(feature = "playbook_calls")]
     {
         let callers = crate::calls::callers(s, &mut *tx, &record.binding).await?;
         crate::calls::verify_callers(&artifact, &callers)
             .map_err(|refused| Error::Conflict(refused.owner))?;
     }
     s.ensure_grant(source, &record.capabilities).await?;
-    s.install(&artifact).await?;
-    s.activate(source, &record.binding, &artifact.digest)
-        .await?;
+    let children = family::bindings(&mut *tx, source).await?;
+    if children.is_empty() {
+        s.install(&artifact).await?;
+        s.activate(source, &record.binding, &artifact.digest)
+            .await?;
+    } else {
+        family::switch_children(&mut tx, source, target).await?;
+    }
     let now = now_ms();
     sqlx::query("UPDATE playbook_authoring_runs SET active=FALSE WHERE source_id=$1 AND active")
         .bind(source)
@@ -390,6 +404,9 @@ pub async fn rollback<S: Server>(s: &S, source: &str) -> Result<()> {
     .bind(now)
     .execute(&mut *tx)
     .await?;
+    if !children.is_empty() {
+        family::publish(s, &mut *tx, &record, target, artifact, children).await?;
+    }
     tx.commit().await?;
     Ok(())
 }
@@ -399,14 +416,23 @@ pub async fn rollback<S: Server>(s: &S, source: &str) -> Result<()> {
 /// history is kept. The built-in source is refused.
 pub async fn remove<S: Server>(s: &S, source: &str) -> Result<()> {
     let pool: &PgPool = s.as_ref();
+    let (_gate, mut tx) = crate::calls::lock(pool).await?;
+    store::require_parent(&mut *tx, source).await?;
     let record = (store::get(pool, source).await?).ok_or_else(|| not_found(source))?;
     if record.kind != SourceKind::Registered {
         return Err(Error::Conflict(format!(
             "{source} is a built-in source and cannot be deleted"
         )));
     }
+    let mut bindings = family::bindings(&mut *tx, source).await?;
+    store::remove(&mut tx, source).await?;
+    if !bindings.is_empty() {
+        bindings.push(record.binding);
+        s.publish_family(source, &[], &bindings).await?;
+    }
     s.revoke_grant(source).await?;
-    store::remove(pool, source).await
+    tx.commit().await?;
+    Ok(())
 }
 
 /// Installs and activates every active run's artifact again, as the server
@@ -414,23 +440,45 @@ pub async fn remove<S: Server>(s: &S, source: &str) -> Result<()> {
 /// save and activating it, is repaired. Returns how many are active.
 pub async fn reinstall_active<S: Server>(s: &S) -> Result<usize> {
     let pool: &PgPool = s.as_ref();
-    type Row = (String, String, sqlx::types::Json<Value>);
+    let (_gate, tx) = crate::calls::lock(pool).await?;
+    type Row = (i64, String, String, sqlx::types::Json<Value>);
     let rows: Vec<Row> = sqlx::query_as(
-        "SELECT r.source_id,s.binding,r.artifact FROM playbook_authoring_runs r
+        "SELECT r.id,r.source_id,s.binding,r.artifact FROM playbook_authoring_runs r
          JOIN playbook_sources s ON s.id=r.source_id
-         WHERE r.status='saved' AND r.active AND s.deleted_at_ms IS NULL ORDER BY r.id",
+         WHERE r.status='saved' AND r.active AND s.deleted_at_ms IS NULL
+           AND s.parent_source_id IS NULL ORDER BY r.id",
     )
     .fetch_all(pool)
     .await?;
     // One source that cannot be put back does not keep the others out.
     let mut first = Ok(rows.len());
-    for (source, binding, artifact) in &rows {
-        if let Err(e) = reinstall(s, source, binding, &artifact.0).await {
+    for (run, source, binding, artifact) in &rows {
+        if let Err(e) = reinstall_set(s, *run, source, binding, &artifact.0).await {
             tracing::warn!(%source, error = %e, "active playbook not reinstalled");
             first = first.and(Err(e));
         }
     }
+    tx.commit().await?;
     first
+}
+
+async fn reinstall_set(
+    s: &impl Server,
+    run: i64,
+    source: &str,
+    binding: &str,
+    artifact: &Value,
+) -> Result<()> {
+    let children = family::bindings(s.as_ref(), source).await?;
+    if children.is_empty() {
+        return reinstall(s, source, binding, artifact).await;
+    }
+    let record = store::get(s.as_ref(), source)
+        .await?
+        .ok_or_else(|| not_found(source))?;
+    s.ensure_grant(source, &record.capabilities).await?;
+    let artifact = serde_json::from_value(artifact.clone()).map_err(|_| Error::Corrupt)?;
+    family::publish(s, s.as_ref(), &record, run, artifact, children).await
 }
 
 async fn reinstall<S: Server>(s: &S, source: &str, binding: &str, artifact: &Value) -> Result<()> {

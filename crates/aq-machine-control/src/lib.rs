@@ -16,6 +16,7 @@ pub mod connections;
 pub mod failed_checkpoint;
 pub mod fresh;
 mod handoffs;
+pub mod harness_bundles;
 pub mod hold_memo;
 pub mod holds;
 pub use handoffs::{
@@ -35,6 +36,7 @@ pub mod offer_assembly;
 pub mod owner_retry;
 pub mod platform_retry;
 pub mod recent;
+pub mod settings_backend;
 pub mod skip_memo;
 pub mod slots;
 

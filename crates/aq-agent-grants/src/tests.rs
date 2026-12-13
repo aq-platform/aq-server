@@ -235,8 +235,12 @@ fn every_route_grant_is_grantable() {
             Target::OwnAttempt
         );
     }
-    // Workspace discovery and requests always target the caller's own task.
-    for path in ["/v1/agent/workspace/targets", "/v1/agent/workspace/request"] {
+    // Workspace commands always target the caller's own task.
+    for path in [
+        "/v1/agent/workspace/targets",
+        "/v1/agent/workspace/request",
+        "/v1/agent/workspace/withdraw",
+    ] {
         let target = route_grant(path, h, Relation::Other).unwrap().target;
         assert_eq!(target, Target::AttemptTask(h.project));
         for (scope, allowed) in [

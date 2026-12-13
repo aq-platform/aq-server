@@ -47,6 +47,7 @@ pub enum AppError {
     EnrollmentInvalid,
     UpdateInProgress(String),
     Maintenance(String),
+    ObservationQuota(String),
     UpdatesUnavailable(String),
     PhasePrepareUnavailable {
         stage: &'static str,
@@ -84,6 +85,7 @@ impl AppError {
             AppError::EnrollmentInvalid => StatusCode::BAD_REQUEST,
             AppError::UpdateInProgress(_) => StatusCode::CONFLICT,
             AppError::Maintenance(_)
+            | AppError::ObservationQuota(_)
             | AppError::UpdatesUnavailable(_)
             | AppError::PhasePrepareUnavailable { .. }
             | AppError::Busy => StatusCode::SERVICE_UNAVAILABLE,
@@ -136,6 +138,10 @@ impl AppError {
             ),
             AppError::UpdateInProgress(m) => (UPDATE_IN_PROGRESS, m.clone()),
             AppError::Maintenance(m) => (MAINTENANCE, m.clone()),
+            AppError::ObservationQuota(m) => (
+                "observation_quota_exhausted",
+                format!("{m}; retry the same batch after observation capacity is released or the observation limit is raised"),
+            ),
             AppError::UpdatesUnavailable(m) => (UPDATES_UNAVAILABLE, m.clone()),
             AppError::PhasePrepareUnavailable { stage, cause } => (
                 UPDATES_UNAVAILABLE,
@@ -169,6 +175,9 @@ impl IntoResponse for AppError {
         let mut response = (self.status(), Json(body)).into_response();
         if matches!(self, AppError::Busy) {
             (response.headers_mut()).insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+        }
+        if matches!(self, AppError::ObservationQuota(_)) {
+            (response.headers_mut()).insert(header::RETRY_AFTER, HeaderValue::from_static("30"));
         }
         response.extensions_mut().insert(context);
         response

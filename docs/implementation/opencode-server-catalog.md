@@ -18,12 +18,12 @@ The route mapping matches the worker recipe in architecture 0005 §8.3:
 | --- | --- | --- |
 | openai | subscription-login | subscription |
 | openai | api-key | responses-proxy |
-| ollama | api-key (local endpoint profile) | ollama |
+| ollama | none (node-reported local service) | ollama |
 
-The Ollama recipe itself requires no credential file. This change does not
-introduce credentialless server selection: the existing authorized endpoint
-profile and availability checks still apply. Route names describe the worker's
-transport; they are not new `task.route.set` fields.
+The Ollama recipe requires no credential file. Credentialless server selection
+requires the node's exact `opencode-ollama` catalog reference and reported model
+inventory; see [the wire contract](opencode-ollama-pr.md). Route names describe
+the worker's transport; they are not new `task.route.set` fields.
 
 ## Docker-local result startup
 

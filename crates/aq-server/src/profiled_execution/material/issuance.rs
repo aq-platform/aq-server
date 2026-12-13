@@ -41,6 +41,9 @@ pub fn issue_for_selection_from(
     backend_kind: Option<aq_selection::BackendKind>,
     head: Option<&HeadSource>,
 ) -> Result<MaterialLease, MaterialError> {
+    if selection.choice.is_local_ollama() {
+        return Err(MaterialError::Scope);
+    }
     let ExecutionTarget::Worker { node_id, boot_id } = selection.target else {
         return Err(MaterialError::Scope);
     };
@@ -64,6 +67,13 @@ pub fn issue_for_selection_from(
             registry.config.material_store.is_some(),
             material.bytes(),
         )?;
+    }
+    if selection.choice.harness == "antigravity"
+        && credential.kind == aq_selection::CredentialKind::SubscriptionLogin
+        && (registry.config.material_store.is_none()
+            || !aq_login_store::antigravity::valid(material.bytes()))
+    {
+        return Err(MaterialError::Scope);
     }
     let lease = MaterialLease {
         schema_version: 1,

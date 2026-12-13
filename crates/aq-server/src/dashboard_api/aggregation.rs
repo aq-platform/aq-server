@@ -118,7 +118,7 @@ pub(super) async fn overview(
         );
     }
     let read = OverviewRead::load(request, &scope).await?;
-    let mut data = read.collect(&mounted).await?;
+    let (mut data, pending) = read.collect(&mounted).await?;
     read.fence_projects().await?;
     fence(state, runtime, user, &a).await?;
     let now = stamp(state)?;
@@ -140,12 +140,6 @@ pub(super) async fn overview(
             .cmp(&a.at.0)
             .then_with(|| a.subject.id.cmp(&b.subject.id))
     });
-    let pending = data
-        .attention
-        .iter()
-        .filter(|a| matches!(a.kind, AttentionKind::UncertainOperation))
-        .map(|a| a.subject.id)
-        .collect();
     let mut reply = envelope(
         state,
         scope,
@@ -244,11 +238,13 @@ impl<'a> OverviewRead<'a> {
         }
         Ok(())
     }
-    async fn collect(&self, mounted: &MountedOwners) -> Result<Overview> {
+    /// The overview and the uncertain operations of this principal. Those are
+    /// not attention entries; the envelope names them as pending operations.
+    async fn collect(&self, mounted: &MountedOwners) -> Result<(Overview, Vec<Uuid>)> {
         // SO-01: results holds node row locks for its whole page while attempts
         // locks each node with a 250 ms timeout. Run concurrently, attempts lost
         // that wait on ~40% of reads, so these two sources run in turn.
-        let ((results, attempts), ready, reviews, settlements, operations, internal) = tokio::join!(
+        let ((results, attempts), ready, reviews, questions, settlements, operations) = tokio::join!(
             Box::pin(async {
                 let results = bounded_source("results", self.results(mounted.results)).await;
                 // Another request (a sessions or terminal read) may still hold one
@@ -265,28 +261,33 @@ impl<'a> OverviewRead<'a> {
             }),
             Box::pin(bounded_source("graph_ready", self.ready(mounted.graph))),
             Box::pin(bounded_source("reviews", self.reviews())),
+            Box::pin(bounded_source(
+                "questions",
+                self.questions(mounted.questions)
+            )),
             Box::pin(bounded_source("settlement", self.settlements())),
             Box::pin(bounded_source("operations", self.operations())),
-            Box::pin(bounded_source("internal_work", self.internal_work())),
         );
+        let pending = operations.attention.iter().map(|a| a.subject.id).collect();
         let sources = OverviewSources {
             attempts,
             ready,
             reviews,
+            questions,
             results,
             settlements,
             operations,
-            internal,
         };
         let mut data = sources.overview(
             self.projects.iter().map(|p| p.label.clone()),
             self.truncated,
         );
         super::attention::filter(&self.request.runtime, self.request.user.id, &mut data).await?;
-        Ok(data)
+        Ok((data, pending))
     }
 }
 
 mod activity;
 mod graph;
 mod owners;
+mod questions;

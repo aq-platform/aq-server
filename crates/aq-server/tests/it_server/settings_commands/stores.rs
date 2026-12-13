@@ -21,14 +21,14 @@ const KEYS: &[&str] = &[
 ];
 
 impl Fixture {
-    async fn node(&self, machine: &str) -> Uuid {
+    pub(super) async fn node(&self, machine: &str) -> Uuid {
         let node = Uuid::new_v4();
         sqlx::query("INSERT INTO nodes(id,name,credential_hash,worker_version,protocol_version,enrolled_at,machine_key,slot) VALUES($1,'settings-node',$2,'0.1.0',1,now(),$3,1)")
             .bind(node).bind(format!("settings-{node}")).bind(machine).execute(&self.pool).await.unwrap();
         node
     }
 
-    fn route(&self, workspace: &str, project: Uuid) -> Value {
+    pub(super) fn route(&self, workspace: &str, project: Uuid) -> Value {
         json!({
             "scope": {"project_id": project, "workspace_id": workspace},
             "recipient_user_id": self.owner, "endpoint_key": "discord-owner",

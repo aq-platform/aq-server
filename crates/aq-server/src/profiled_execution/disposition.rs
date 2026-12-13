@@ -76,7 +76,7 @@ pub async fn abandon(
 ) -> Result<Receipt, AppError> {
     // Shared authorization and launch helpers also perform database I/O and can
     // return Internal. Keep their failures within this operation's refusal contract.
-    abandon_inner(state, actor, attempt, request)
+    abandon_inner(state, actor, attempt, request, false)
         .await
         .map_err(|error| {
             if matches!(error, AppError::Internal) {
@@ -90,11 +90,81 @@ pub async fn abandon(
         })
 }
 
+/// The reason hold expiry records on the attempts it abandons.
+pub const HOLD_EXPIRED: &str = "hold_expired";
+
+// Facts only: the portable playbook condition owns the expiry policy.
+const EXPIRY_FACTS: &str = include_str!("disposition_expiry_facts.sql");
+
+/// Task hold codes whose release requires an explicit owner command.
+pub use aq_machine_control::holds::OWNER_GATED_TASK_HOLDS;
+
+/// Expire stopped holds allowed by the playbook condition over current facts.
+/// Returns the tasks released; the same facts are rechecked under disposition locks.
+pub async fn expire(state: &AppState, owner: Uuid, cutoff_ms: i64) -> Result<Vec<Uuid>, AppError> {
+    // Page past protected attempts so they cannot hide an expirable hold behind
+    // the batch limit. The playbook alone decides which facts permit release.
+    let mut cursor = Uuid::nil();
+    let stopped = loop {
+        let rows: Vec<(Uuid, Value)> = sqlx::query_as(&format!(
+            "SELECT a.attempt_id,{EXPIRY_FACTS} AS facts FROM execution_attempts a JOIN profiled_authority_hot h USING(attempt_id) \
+             JOIN profiled_stopped_receipts s USING(attempt_id) \
+             WHERE a.holds_task AND h.state->>'status'='finished' AND h.state#>>'{{stop,kind}}'='stopped' \
+             AND (convert_from(s.receipt_bytes,'UTF8')::jsonb->>'recorded_at_ms')::bigint<=$1 \
+             AND a.attempt_id>$2 ORDER BY a.attempt_id LIMIT 16",
+        ))
+        .bind(cutoff_ms)
+        .bind(cursor)
+        .fetch_all(&state.store.pool)
+        .await
+        .map_err(db)?;
+        let Some((last, _)) = rows.last() else {
+            return Ok(Vec::new());
+        };
+        cursor = *last;
+        let stopped: Vec<_> = rows
+            .into_iter()
+            .map(|(attempt, facts)| {
+                (
+                    attempt,
+                    aq_playbook_domain::delivery_decisions::stopped_hold_expires(facts),
+                )
+            })
+            .collect();
+        if stopped.iter().any(|(_, ready)| *ready) {
+            break stopped;
+        }
+    };
+
+    let owner = state
+        .store
+        .find_user(owner)
+        .await
+        .map_err(|_| AppError::Internal)?
+        .ok_or(AppError::Internal)?;
+    let mut released = Vec::new();
+    for (attempt, _) in stopped.into_iter().filter(|(_, ready)| *ready) {
+        let request = Request {
+            operation_id: Uuid::new_v5(&attempt, b"aq.hold-expired.abandon"),
+            reason: HOLD_EXPIRED.into(),
+        };
+        // An attempt abandonment refuses (its result is being settled) stays for the next pass.
+        match abandon_inner(state, &owner, attempt, &request, true).await {
+            Ok(receipt) => released.push(receipt.task_id),
+            Err(error) => {
+                tracing::debug!(%attempt, ?error, "expired stopped attempt not abandoned")
+            }
+        }
+    }
+    Ok(released)
+}
+
 async fn abandon_inner(
     state: &AppState,
     actor: &User,
     attempt: Uuid,
     request: &Request,
+    from_expiry: bool,
 ) -> Result<Receipt, AppError> {
     if attempt.is_nil()
         || request.operation_id.is_nil()
@@ -151,6 +221,21 @@ async fn abandon_inner(
         return Ok(receipt);
     }
     let hot: Value = row.get("state");
+    if from_expiry {
+        // Recheck under the same attempt/hot locks as the disposition.
+        let facts: Value = sqlx::query_scalar(&format!(
+            "SELECT {EXPIRY_FACTS}
+            FROM execution_attempts a JOIN profiled_authority_hot h USING(attempt_id)
+            WHERE a.attempt_id=$1"
+        ))
+        .bind(attempt)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db)?;
+        if !aq_playbook_domain::delivery_decisions::stopped_hold_expires(facts) {
+            return Err(conflict());
+        }
+    }
     let unsettled: bool = sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM profiled_settlement_evaluations WHERE attempt_id=$1 AND disposition='accepted') AND NOT EXISTS(SELECT 1 FROM profiled_task_completions WHERE attempt_id=$1) AND NOT EXISTS(SELECT 1 FROM profiled_auto_settlements WHERE attempt_id=$1 AND disposition IN ('prepared','possible','confirmed')) AND NOT EXISTS(SELECT 1 FROM profiled_delivery_evidence WHERE attempt_id=$1 AND state='indeterminate')")
         .bind(attempt).fetch_one(&mut *tx).await.map_err(db)?;
     // A published delivery no longer blocks: a result delivered while its settlement was

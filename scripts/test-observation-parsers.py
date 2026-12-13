@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Parser/catalog drift check against the pinned worker release and the
-production example catalog: the real Codex mismatch, the matching Claude pin,
+production example catalog: the real Codex and Claude mismatches,
 the happy path after a qualified change, and incompatible inputs."""
 import contextlib
 import hashlib
@@ -17,12 +17,14 @@ SPEC = importlib.util.spec_from_file_location("observation_parsers", Path(__file
 CHECK = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(CHECK)
 
-# Observed on 2026-12-06: the live catalog authorizes the first, the worker computes the second.
+# The example catalog retains legacy pins; the selected bundle worker computes new digests.
 LEGACY_CODEX = "feadbbde6a051b5f839c6592b92f3fdf04b42a609a2beb14aef2e832f5373b22"
-RELEASE_CODEX = "cc88934723d19e09123b50bb5325f2b2cdb5bfbdd2cb8c306273e0292d066de3"
-CLAUDE = "9288a6738990e4f9c64681c523adb32dc0fb8178509be0506cfb78ce9a201c11"
+RELEASE_CODEX = "5d59c8ee1e7674a548971fc859d215f41ffd26ff39b0cf33dbe7b5e5e6b31a0c"
+LEGACY_CLAUDE = "9288a6738990e4f9c64681c523adb32dc0fb8178509be0506cfb78ce9a201c11"
+CLAUDE = "b166876daf59f1971bb92f98a06e5da4cd69d34dc152c7e9a36314ea9d95614d"
+WORKER_REVISION = "21109e21f176d9572238534a095aedee7a842375"
 CODEX_ID, VERSION = "codex-rollout-67f0994", "0.0.1-engine"
-SELECTED_CLI = "0.166.0"
+SELECTED_CLI = "0.177.3"
 UNRELATED = hashlib.sha256(b"an unrelated parser build").hexdigest()
 
 
@@ -55,7 +57,8 @@ class ParserDriftTests(unittest.TestCase):
         return path
 
     def codex_catalog(self, *digests):
-        catalog = example_catalog()
+        # Qualified Claude fixture keeps the Codex cases focused on Codex.
+        catalog = example_catalog().replace(LEGACY_CLAUDE, CLAUDE)
         legacy = parser_line(LEGACY_CODEX)
         self.assertIn(legacy, catalog)
         return catalog.replace(legacy, parser_line(*digests))
@@ -69,17 +72,18 @@ class ParserDriftTests(unittest.TestCase):
 
     # ------------------------------------------------------------ check
 
-    def test_real_release_against_the_live_catalog_detects_codex_drift_and_the_claude_pin(self):
+    def test_real_release_against_the_live_catalog_detects_codex_and_claude_drift(self):
         code, report, err = self.run_check("--config", str(self.config()), "check")
         self.assertEqual(code, 1, err)
-        self.assertEqual(report["worker_release"]["source_revision"], "e192de5cb5cfb46a35ae2fdf7c6b0f16bb4f945c")
+        self.assertEqual(report["worker_release"]["source_revision"], WORKER_REVISION)
         claude, codex = report["harnesses"]["claude"], report["harnesses"]["codex"]
-        self.assertEqual(claude["status"], "authorized")
+        self.assertEqual(claude["status"], "parser_drift")
+        self.assertEqual([p["digest"] for p in claude["catalog_parsers"]], [LEGACY_CLAUDE])
         self.assertEqual(claude["worker_parser"]["digest"], CLAUDE)
         self.assertEqual(codex["status"], "parser_drift")
         self.assertEqual(codex["worker_parser"], {"id": CODEX_ID, "version": VERSION, "digest": RELEASE_CODEX})
         self.assertEqual([p["digest"] for p in codex["catalog_parsers"]], [LEGACY_CODEX])
-        self.assertIn("cc88934723d19e09 vs feadbbde6a051b5f", codex["drift"])
+        self.assertIn(f"{RELEASE_CODEX[:16]} vs {LEGACY_CODEX[:16]}", codex["drift"])
         self.assertIn("reason parser", codex["consequence"])
         # The release's own capability artifact says it is not CLI-qualified.
         self.assertIn("synthetic", report["fixture_provenance"])
@@ -112,6 +116,15 @@ class ParserDriftTests(unittest.TestCase):
         code, report, _ = self.run_check("--config", str(self.config(claude_only)), "check")
         self.assertEqual((code, report["harnesses"]["codex"]["status"]), (1, "no_source"))
 
+    def test_the_provider_and_harness_must_both_match(self):
+        incorrect = example_catalog().replace('provider = "anthropic"', 'provider = "other"')
+        incorrect = incorrect.replace('provider = "openai"', 'provider = "other"')
+        code, report, _ = self.run_check("--config", str(self.config(incorrect)), "check")
+        self.assertEqual(code, 1)
+        for harness, provider in (("claude", "anthropic"), ("codex", "openai")):
+            self.assertEqual(report["harnesses"][harness]["provider"], provider)
+            self.assertEqual(report["harnesses"][harness]["status"], "no_source")
+
     def release_copy(self, edit=None, digest=None):
         """A copy of the pinned release, optionally with one engine file changed."""
         manifest = json.loads(CHECK.DEFAULT_MANIFEST.read_text())
@@ -122,10 +135,11 @@ class ParserDriftTests(unittest.TestCase):
             with tarfile.open(CHECK.DEFAULT_MANIFEST.parent / manifest["archive"]) as src, \
                     tarfile.open(archive, "w:gz") as dst:
                 for name in ("normalize.rs", "framing.rs", "json.rs", "rows.rs", "formats/codex.rs",
-                             "formats/claude.rs", "formats/gemini.rs", "formats/opencode.rs"):
+                             "formats/claude.rs", "formats/gemini.rs", "formats/opencode.rs",
+                             "formats/antigravity.rs"):
                     self.add(dst, f"{CHECK.ENGINE}src/{name}", src.extractfile(f"{CHECK.ENGINE}src/{name}").read())
-                caps = src.extractfile(CHECK.ENGINE + "artifacts/capabilities.json").read()
-                self.add(dst, CHECK.ENGINE + "artifacts/capabilities.json", caps)
+                for name in (CHECK.ENGINE + "artifacts/capabilities.json", CHECK.HARNESS_CATALOG):
+                    self.add(dst, name, src.extractfile(name).read())
                 self.add(dst, *edit)
         manifest["archive_sha256"] = digest or hashlib.sha256(archive.read_bytes()).hexdigest()
         path = self.dir / "worker-candidate.json"
@@ -143,10 +157,12 @@ class ParserDriftTests(unittest.TestCase):
         code, _, err = self.run_check("--config", str(self.config()), "check", manifest=tampered)
         self.assertEqual(code, 2)
         self.assertIn("not the selected release", err)
-        drifted = self.release_copy(edit=(f"{CHECK.ENGINE}src/formats/codex.rs", b"// a later parser\n"))
-        code, _, err = self.run_check("--config", str(self.config()), "check", manifest=drifted)
-        self.assertEqual(code, 2)
-        self.assertIn("inconsistent", err)
+        for parser in ("codex", "antigravity"):
+            with self.subTest(parser=parser):
+                drifted = self.release_copy(edit=(f"{CHECK.ENGINE}src/formats/{parser}.rs", b"// a later parser\n"))
+                code, _, err = self.run_check("--config", str(self.config()), "check", manifest=drifted)
+                self.assertEqual(code, 2)
+                self.assertIn("inconsistent", err)
         reshaped = self.release_copy(edit=(f"{CHECK.ENGINE}src/normalize.rs", b"pub fn parser(&self) -> ArtifactRef {}\n"))
         code, _, err = self.run_check("--config", str(self.config()), "check", manifest=reshaped)
         self.assertEqual(code, 2)
@@ -173,7 +189,7 @@ class ParserDriftTests(unittest.TestCase):
             "schema_version": 1,
             "harness": "codex",
             "parser": {"id": CODEX_ID, "version": VERSION, "digest": digest},
-            "worker_source_revision": "e192de5cb5cfb46a35ae2fdf7c6b0f16bb4f945c",
+            "worker_source_revision": WORKER_REVISION,
             "cli": {"name": "codex", "version": SELECTED_CLI},
             "transcript": {"path": path.name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()},
             "model_attribution": {"models": list(models), "verified": True},
@@ -196,8 +212,37 @@ class ParserDriftTests(unittest.TestCase):
         self.assertEqual(change["after"], parser_line(LEGACY_CODEX, RELEASE_CODEX))
         self.assertEqual(change["rollback"], change["before"])
         self.assertEqual(change["selected_cli_version"], SELECTED_CLI)
-        # The printed change is what makes `check` pass.
+        # The printed change makes the Codex check pass; Claude has its own drift.
         config = self.config(example_catalog().replace(change["before"], change["after"]))
+        self.assertEqual(self.run_check("--config", str(config), "check", "--harness", "codex")[0], 0)
+
+    def test_authorize_prints_a_complete_source_when_the_exact_pair_is_missing(self):
+        qualifications = [self.record()]
+        fixtures = CHECK.ROOT / "crates/aq-server/tests/fixtures/observations"
+        transcript = fixtures / "claude-2.1.318.jsonl"
+        claude = json.loads(qualifications[0].read_text())
+        claude.update(
+            harness="claude",
+            parser={"id": "claude-v1-9a9b8e8", "version": VERSION, "digest": CLAUDE},
+            cli={"name": "claude", "version": "2.1.318"},
+            transcript={"path": str(transcript), "sha256": hashlib.sha256(transcript.read_bytes()).hexdigest()},
+            model_attribution={"models": ["claude-sonnet-5-5"], "verified": True},
+            counter_semantics={"counter_basis": "native_message_call", "verified": True},
+        )
+        path = self.dir / "claude-qualification.json"
+        path.write_text(json.dumps(claude))
+        qualifications.append(path)
+        catalog = example_catalog().replace('provider = "openai"', 'provider = "other"')
+        catalog = catalog.replace('provider = "anthropic"', 'provider = "other"')
+        config = self.config(catalog)
+        for qualification in qualifications:
+            code, change, err = self.run_check("--config", str(config), "authorize",
+                                               "--qualification", str(qualification))
+            self.assertEqual(code, 0, err)
+            self.assertEqual(change["rollback"], "")
+            self.assertTrue(change["after"].startswith("[[intelligence.accounting.sources]]\n"))
+            catalog += change["after"] + "\n"
+            config = self.config(catalog)
         self.assertEqual(self.run_check("--config", str(config), "check")[0], 0)
 
     def test_authorization_is_refused_without_proof_against_the_selected_cli(self):

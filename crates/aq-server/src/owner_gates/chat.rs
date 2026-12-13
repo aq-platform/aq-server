@@ -68,7 +68,7 @@ async fn list(
             })
         })
         .collect();
-    let questions: Vec<(Uuid, i64, Uuid, Uuid, Value, String)> = sqlx::query_as(
+    let questions: Vec<(Uuid, i64, Option<Uuid>, Uuid, Value, String)> = sqlx::query_as(
         "SELECT e.decision_id,e.revision,e.task_id,e.project_id,e.choices,e.content
          FROM owner_decision_escalations e
          JOIN question_decisions q ON q.decision_id=e.decision_id AND q.state='pending'
@@ -210,7 +210,7 @@ async fn show(
             "choices": choice_list(&choices::startup()),
         })
     } else {
-        let row: (Uuid, Uuid, i64, bool) = sqlx::query_as(
+        let row: (Uuid, Option<Uuid>, i64, bool) = sqlx::query_as(
             "SELECT project_id,task_id,decision_revision,state='pending' AND expires_at_ms>$2
              FROM question_decisions WHERE decision_id=$1",
         )

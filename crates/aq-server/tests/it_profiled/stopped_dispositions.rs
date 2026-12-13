@@ -426,6 +426,105 @@ async fn admitted_automatic_completion_cannot_be_terminally_disposed() {
     }
 }
 
+#[tokio::test]
+async fn hold_expiry_waits_for_retention_effects_and_publication_evidence() {
+    let (f, start) = stopped_attempt().await;
+    let attempt = start.binding.attempt_id;
+    let pool = f.db.pool().await;
+    let stopped_at: i64 = sqlx::query_scalar("SELECT (convert_from(receipt_bytes,'UTF8')::jsonb->>'recorded_at_ms')::bigint FROM profiled_stopped_receipts WHERE attempt_id=$1")
+        .bind(attempt).fetch_one(&pool).await.unwrap();
+    let set_facts = async |retention, effects| {
+        sqlx::query("UPDATE profiled_authority_hot SET state=jsonb_set(jsonb_set(state,'{retention}',$2),'{effects}',$3) WHERE attempt_id=$1")
+            .bind(attempt).bind(retention).bind(effects).execute(&pool).await.unwrap();
+    };
+    let quiescent = json!({"kind":"quiescent","receipt":{
+        "id":"effects","version":"1","digest":aq_admission::Digest::of(b"settled effects")
+    }});
+    let retained = json!({"kind":"retained","receipt":{
+        "id":"source","version":"1","digest":aq_admission::Digest::of(b"retained source")
+    }});
+    for (retention, effects) in [
+        (json!({"kind":"pending"}), quiescent.clone()),
+        (retained.clone(), json!({"kind":"pending","count":1})),
+        (retained.clone(), json!({"kind":"unknown"})),
+    ] {
+        set_facts(retention, effects).await;
+        assert!(
+            disposition::expire(&f.state, f.actor, stopped_at)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(held(&f, attempt).await);
+    }
+    set_facts(retained, quiescent).await;
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SELECT set_config('aq.settlement_owner','aq.settlement-owner.auto.1',true)")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO profiled_delivery_evidence(attempt_id,source_operation_id,state,evidence,recorded_at_ms) VALUES($1,$2,'indeterminate','{}',$3)")
+        .bind(attempt).bind(Uuid::new_v4()).bind(stopped_at).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(
+        call(&f, attempt, "POST", json!(request()), "owner@localhost")
+            .await
+            .0,
+        409,
+        "the owner's command refuses an unknown publication"
+    );
+    assert!(
+        disposition::expire(&f.state, f.actor, stopped_at)
+            .await
+            .unwrap()
+            .is_empty(),
+        "automatic expiry preserves the hold while publication is unknown"
+    );
+    assert!(held(&f, attempt).await);
+    sqlx::query("UPDATE profiled_delivery_evidence SET state='unpublished' WHERE attempt_id=$1")
+        .bind(attempt)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        disposition::expire(&f.state, f.actor, stopped_at - 1)
+            .await
+            .unwrap()
+            .is_empty(),
+        "not yet expired"
+    );
+    assert!(held(&f, attempt).await);
+    assert_eq!(
+        disposition::expire(&f.state, f.actor, stopped_at)
+            .await
+            .unwrap(),
+        [f.selection.lineage.task_id]
+    );
+    assert!(!held(&f, attempt).await);
+    assert_eq!(
+        replacement::assess_task(&f.state, f.selection.lineage.task_id, common::profiled::NOW)
+            .await
+            .unwrap(),
+        replacement::Assessment::Fresh,
+        "expiry permits the task to retry as a new lineage"
+    );
+    let reason: String = sqlx::query_scalar(
+        "SELECT receipt->>'reason' FROM profiled_stopped_dispositions WHERE attempt_id=$1",
+    )
+    .bind(attempt)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(reason, disposition::HOLD_EXPIRED);
+    assert!(
+        disposition::expire(&f.state, f.actor, stopped_at)
+            .await
+            .unwrap()
+            .is_empty(),
+        "a released attempt is not looked at again"
+    );
+}
+
 /// R6, W83: an operator release of the task's claim (here the owner's disposition of its
 /// stopped attempt) clears the task's hold in the task view and the swarm read alike.
 #[tokio::test]
@@ -487,4 +586,254 @@ async fn an_owner_disposition_clears_the_tasks_hold_in_both_reads() {
             .await
             .unwrap();
     assert_eq!(by.as_deref(), Some("claim_released"));
+}
+
+// These are synthetic expiry-policy fixtures, not settlement/Graph proofs.
+async fn expiry_ready(f: &Fixture, attempt: Uuid) {
+    sqlx::query("UPDATE profiled_authority_hot SET state=jsonb_set(jsonb_set(state,'{retention}',$2),'{effects}',$3) WHERE attempt_id=$1")
+        .bind(attempt).bind(json!({"kind":"retained","receipt":{"id":"source","version":"1",
+            "digest":aq_admission::Digest::of(b"retained source")}}))
+        .bind(json!({"kind":"quiescent","receipt":{"id":"effects","version":"1",
+            "digest":aq_admission::Digest::of(b"settled effects")}}))
+        .execute(&f.db.pool().await).await.unwrap();
+    assert!(
+        aq_playbook_domain::delivery_decisions::stopped_hold_expires(
+            expiry_facts(f, attempt).await
+        ),
+        "the baseline must be expirable before adding the protective fact"
+    );
+}
+
+async fn expiry_facts(f: &Fixture, attempt: Uuid) -> Value {
+    let facts = include_str!("../../src/profiled_execution/disposition_expiry_facts.sql");
+    sqlx::query_scalar(&format!(
+        "SELECT {facts} FROM execution_attempts a JOIN profiled_authority_hot h USING(attempt_id) WHERE a.attempt_id=$1"
+    ))
+    .bind(attempt)
+    .fetch_one(&f.db.pool().await)
+    .await
+    .unwrap()
+}
+
+async fn assert_expiry_preserves(f: &Fixture, attempt: Uuid) {
+    // Arbitrarily far past the fixed fixture clock, without sleeping.
+    for cutoff in [
+        common::profiled::NOW,
+        common::profiled::NOW + 100 * 365 * 86_400_000,
+    ] {
+        assert!(
+            disposition::expire(&f.state, f.actor, cutoff as i64)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(held(f, attempt).await);
+    }
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM profiled_stopped_dispositions WHERE attempt_id=$1",
+    )
+    .bind(attempt)
+    .fetch_one(&f.db.pool().await)
+    .await
+    .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[tokio::test]
+async fn hold_expiry_preserves_recorded_results_with_held_or_no_auto_settlement() {
+    // D6/D7: delivery_indeterminate; H7: delivery_evidence_missing.
+    // Also protect results that have never reached auto-settlement.
+    for reason in [
+        Some("delivery_indeterminate"),
+        Some("delivery_evidence_missing"),
+        None,
+    ] {
+        let (f, start) = stopped_attempt().await;
+        let attempt = start.binding.attempt_id;
+        expiry_ready(&f, attempt).await;
+        let pool = f.db.pool().await;
+        let report = Uuid::new_v4();
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SET LOCAL session_replication_role=replica")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO profiled_result_reports(report_id,attempt_id,node_id,operation_id,report_bytes,report_digest,receipt_bytes,outcome_artifact_id) VALUES($1,$2,$3,$4,$5,encode(sha256($5),'hex'),'{}'::bytea,$4)")
+            .bind(report).bind(attempt).bind(f.node.node_id).bind(Uuid::new_v4())
+            .bind(br#"{"outcome":"success"}"#.as_slice()).execute(&mut *tx).await.unwrap();
+        if let Some(reason) = reason {
+            sqlx::query("INSERT INTO profiled_auto_settlements(report_id,attempt_id,policy_actor,disposition,reason,evidence,created_at_ms,updated_at_ms) VALUES($1,$2,'aq.settlement.default-policy@1','held',$3,'{}',1,1)")
+                .bind(report).bind(attempt).bind(reason).execute(&mut *tx).await.unwrap();
+        }
+        tx.commit().await.unwrap();
+        assert_eq!(expiry_facts(&f, attempt).await["has_result"], true);
+        assert_expiry_preserves(&f, attempt).await;
+    }
+}
+
+#[tokio::test]
+async fn hold_expiry_preserves_pending_retention_with_node_reported_held_slot() {
+    // H9/c7510b4a: no result; the node still owns work waiting for transfer.
+    let (f, start) = stopped_attempt().await;
+    let attempt = start.binding.attempt_id;
+    expiry_ready(&f, attempt).await;
+    let pool = f.db.pool().await;
+    sqlx::query("UPDATE profiled_authority_hot SET state=jsonb_set(state,'{retention}',$2) WHERE attempt_id=$1")
+        .bind(attempt).bind(json!({"kind":"pending"})).execute(&pool).await.unwrap();
+    // The synthetic Started fixture predates slot allocation; seed the mapping
+    // that real admission records before the node can report this slot held.
+    let slot: i32 = sqlx::query_scalar(
+        "INSERT INTO execution_attempt_slots(attempt_id,node_id,slot) VALUES($1,$2,1) RETURNING slot",
+    )
+    .bind(attempt)
+    .bind(f.node.node_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO node_machine_reports(node_id,report,received_at_ms) VALUES($1,$2,$3) ON CONFLICT(node_id) DO UPDATE SET report=excluded.report,received_at_ms=excluded.received_at_ms")
+        .bind(f.node.node_id).bind(json!({"slot_availability":{
+            "node_id":f.node.node_id,"boot_id":f.node.boot_id,
+            "observed_at_ms":common::profiled::NOW,"unavailable":[{
+                "slot":slot,"code":"local_recovery","since_ms":common::profiled::NOW}]}}))
+        .bind(common::profiled::NOW as i64).execute(&pool).await.unwrap();
+    let facts = expiry_facts(&f, attempt).await;
+    assert_eq!(facts["retention"], "pending");
+    assert_eq!(facts["node_slot_held"], true);
+    assert_expiry_preserves(&f, attempt).await;
+}
+
+#[tokio::test]
+async fn hold_expiry_preserves_an_open_owner_hold_without_a_result() {
+    let (f, start) = stopped_attempt().await;
+    let attempt = start.binding.attempt_id;
+    expiry_ready(&f, attempt).await;
+    let pool = f.db.pool().await;
+    let task = f.selection.lineage.task_id;
+    // Record an explicit hold, rather than using the offer-path helper, which
+    // ignores reasons outside its scheduling refusal allowlist.
+    let mut conn = pool.acquire().await.unwrap();
+    aq_machine_control::holds::note(
+        &mut conn,
+        &aq_machine_control::holds::Decision {
+            project: f.selection.lineage.project_id,
+            task,
+            reason: "owner_review_pending",
+            seen: aq_machine_control::holds::attempts(&pool, task)
+                .await
+                .unwrap(),
+            attempt: Some(attempt),
+        },
+        None,
+        (f.state.clock)(),
+    )
+    .await
+    .unwrap()
+    .expect("the owner hold was recorded");
+    drop(conn);
+    assert_eq!(expiry_facts(&f, attempt).await["owner_hold"], true);
+    assert_expiry_preserves(&f, attempt).await;
+}
+
+#[tokio::test]
+async fn hold_expiry_preserves_a_pending_owner_decision_without_a_result() {
+    let (f, start) = stopped_attempt().await;
+    let attempt = start.binding.attempt_id;
+    expiry_ready(&f, attempt).await;
+    let pool = f.db.pool().await;
+    sqlx::query("INSERT INTO question_decisions(decision_id,attempt_id,operation_id,node_id,project_id,workspace_id,task_id,session,attempt_generation,question,question_digest,subject_revision,decision_revision,state,expires_at_ms,wait_id,created_at_ms) VALUES($1,$2,$3,$4,$5,$6,$7,'{}',1,'Keep this work?','fixture','1',1,'pending',$8,$9,1)")
+        .bind(Uuid::new_v4()).bind(attempt).bind(Uuid::new_v4()).bind(f.node.node_id)
+        .bind(f.selection.lineage.project_id).bind(f.selection.lineage.workspace_id)
+        .bind(f.selection.lineage.task_id).bind((common::profiled::NOW + 86_400_000) as i64)
+        .bind(Uuid::new_v4()).execute(&pool).await.unwrap();
+    assert_eq!(expiry_facts(&f, attempt).await["owner_decision"], true);
+    assert_expiry_preserves(&f, attempt).await;
+}
+
+/// Task 0890c907: hold expiry after a restart abandoned held tasks' stopped attempts, so
+/// their next attempt began a new lineage whose budgets started again. An owner-gated task
+/// hold keeps the attempt's claim through every expiry pass until an explicit command ends it.
+#[tokio::test]
+async fn hold_expiry_never_releases_a_task_under_an_owner_gated_hold() {
+    use aq_machine_control::holds;
+    let (f, start) = stopped_attempt().await;
+    let attempt = start.binding.attempt_id;
+    let pool = f.db.pool().await;
+    let (project, task) = (f.selection.lineage.project_id, f.selection.lineage.task_id);
+    sqlx::query("UPDATE profiled_authority_hot SET state=jsonb_set(jsonb_set(state,'{retention}',$2),'{effects}',$3) WHERE attempt_id=$1")
+        .bind(attempt)
+        .bind(json!({"kind":"retained","receipt":{
+            "id":"source","version":"1","digest":aq_admission::Digest::of(b"retained source")}}))
+        .bind(json!({"kind":"quiescent","receipt":{
+            "id":"effects","version":"1","digest":aq_admission::Digest::of(b"settled effects")}}))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let seen = holds::attempts(&pool, task).await.unwrap();
+    let d = holds::Decision {
+        project,
+        task,
+        reason: "lineage_retry_budget_exhausted",
+        seen,
+        attempt: Some(attempt),
+    };
+    holds::hold(&pool, Some(d), (f.state.clock)()).await;
+    let original = holds::current(&pool, project, task).await.unwrap().unwrap();
+    // Every pass after a restart, however late its cutoff, leaves the held task alone.
+    for cutoff in [0, 1, 7] {
+        let cutoff = (f.state.clock)().timestamp_millis() + cutoff * 86_400_000;
+        let released = disposition::expire(&f.state, f.actor, cutoff)
+            .await
+            .unwrap();
+        assert!(released.is_empty(), "an owner-gated hold expired");
+        assert!(held(&f, attempt).await);
+        holds::hold(
+            &pool,
+            Some(d),
+            chrono::DateTime::from_timestamp_millis(cutoff).unwrap(),
+        )
+        .await;
+        assert_eq!(
+            holds::current(&pool, project, task).await.unwrap().unwrap(),
+            original,
+            "reobserving the task must preserve its hold and held_at"
+        );
+    }
+    // Once the hold is ended explicitly (here as an owner override ends it), expiry applies.
+    sqlx::query("UPDATE task_holds SET cleared_at=$2,cleared_by='owner_override' WHERE task_id=$1")
+        .bind(task)
+        .bind((f.state.clock)())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let cutoff = (f.state.clock)().timestamp_millis() + 86_400_000;
+    assert_eq!(
+        disposition::expire(&f.state, f.actor, cutoff)
+            .await
+            .unwrap(),
+        [task]
+    );
+    assert!(!held(&f, attempt).await);
+}
+
+#[test]
+fn every_limit_hold_an_owner_retry_overrides_is_owner_gated() {
+    use aq_machine_control::holds;
+    for code in disposition::OWNER_GATED_TASK_HOLDS {
+        assert!(holds::valid_code(code), "{code}");
+    }
+    for code in [
+        "lineage_retry_budget_exhausted",
+        "lineage_cost_budget_exhausted",
+        "never_granted_retry_bound_exhausted",
+        "replacement_policy_retry_budget_exhausted",
+        "replacement_policy_time_budget_exhausted",
+        "returns_exhausted",
+        "delivery_policy_held",
+    ] {
+        assert!(holds::is_budget_hold(code), "{code}");
+        assert!(
+            disposition::OWNER_GATED_TASK_HOLDS.contains(&code),
+            "{code}"
+        );
+    }
 }

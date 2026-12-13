@@ -201,7 +201,7 @@ impl Service {
     ) -> Result<HostResult> {
         let (input, name) = (&intent.input, intent.command.name.as_str());
         if name == "work.read" && self.profile.is_delivery() && intent.command.version != "1.0.0" {
-            return self.read_delivery(tx, input, &intent.command.version).await;
+            return self.read_delivery(tx, intent).await;
         }
         let id = text(&input["subject"], "id")?;
         let asked = input["subject"]["revision"]
@@ -217,10 +217,19 @@ impl Service {
             let (charged, ended) = routing.attempts(task).await?;
             let ours = self.namespace_work(tx, task).await?;
             let facts = WorkFacts::of(&node, ours, charged, ended);
-            return Ok(host_result(
-                "observed",
-                host9::read_output(task, version, &facts),
-            ));
+            let output = host9::read_output(task, version, &facts);
+            #[cfg(feature = "scoped_playbooks")]
+            let output = if aq_playbook_host::project_facts::requested(&intent.command) {
+                let mut output = output;
+                output["project_facts"] =
+                    aq_playbook_authoring::scoped_settings::project_facts(tx, project)
+                        .await
+                        .map_err(|_| Error::Unknown)?;
+                output
+            } else {
+                output
+            };
+            return Ok(host_result("observed", output));
         }
         let stored = host9::route_source(&node["metadata"]);
         let target = RouteTarget {
@@ -334,9 +343,9 @@ impl Service {
     async fn read_delivery(
         &self,
         tx: &mut Transaction<'_, Postgres>,
-        input: &Value,
-        version: &str,
+        intent: &Intent,
     ) -> Result<HostResult> {
+        let (input, version) = (&intent.input, intent.command.version.as_str());
         use aq_playbook_domain::{delivery_store as store, host10};
         let (ports, id) = (self.ports()?, text(&input["subject"], "id")?);
         let asked = input["subject"]["revision"]
@@ -368,7 +377,7 @@ impl Service {
         let output = store::observed(tx, task, at, latest.as_ref(), &node, facts).await?;
         let output = host10::for_catalog(output, version);
         let output = match version {
-            "2.6.0" | "2.7.0" | "2.8.0" | "2.9.0" => {
+            "2.6.0" | "2.7.0" | "2.8.0" | "2.9.0" | "2.12.0" => {
                 let conclusion = match &latest {
                     Some(l) => self.final_message(task, l).await?,
                     None => None,
@@ -384,6 +393,17 @@ impl Service {
                 (ports.routing.environments(at.1).await?).read_output(output, &node["metadata"])
             }
             _ => output,
+        };
+        #[cfg(feature = "scoped_playbooks")]
+        let output = if aq_playbook_host::project_facts::requested(&intent.command) {
+            let mut output = output;
+            output["project_facts"] =
+                aq_playbook_authoring::scoped_settings::project_facts(tx, at.1)
+                    .await
+                    .map_err(|_| Error::Unknown)?;
+            output
+        } else {
+            output
         };
         Ok(host_result("observed", output))
     }

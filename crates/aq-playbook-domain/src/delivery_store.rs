@@ -335,6 +335,11 @@ pub async fn result_facts(
         ..Default::default()
     };
     if let Some(latest) = latest {
+        facts.milestone_handin_complete =
+            sqlx::query_scalar("SELECT milestone_handin_complete($1)")
+                .bind(latest.result_id)
+                .fetch_one(&mut *db)
+                .await?;
         facts.outcome = latest.outcome.clone();
         facts.changed = latest.changed;
         facts.branch = branch_of(task);
@@ -569,6 +574,12 @@ async fn recover_held_delivery(
     let row = sqlx::query(
         "SELECT a.task_id,a.attempt_id,h.report_id,p.head,g.repository_id,d.reason,check_run.request,check_run.status,
          s.reason AS refusal,
+         EXISTS(SELECT 1 FROM playbook_host_operations m WHERE m.subject_id=a.task_id::text
+           AND m.command_name='pull_request.merge' AND m.status='not_mergeable'
+           AND m.request#>>'{result_ready,result_id}'=h.report_id::text
+           AND m.request#>>'{result_ready,attempt_id}'=a.attempt_id::text
+           AND m.request->>'expected_head_sha'=p.head
+           AND starts_with(m.request->>'answer_note','invalid_merge_commit_unrecovered: ')) AS queue_gate,
          COALESCE((SELECT split_part(m.request->>'answer_note', ':', 1)
                   FROM playbook_host_operations m WHERE m.subject_id=a.task_id::text
                   AND m.command_name='pull_request.merge' AND m.request->>'result_id'=h.report_id::text
@@ -696,11 +707,11 @@ async fn recover_held_delivery(
                 Ok(Some(seen)) if seen.state == aq_delivery::PullRequestState::Open => {
                     sqlx::query("UPDATE delivery_pull_requests SET state='open',updated_at_ms=$3 WHERE task_id=$1 AND number=$2")
                         .bind(task).bind(pr as i64).bind(now_ms).execute(&mut *db).await?;
-                    if row.get::<bool, _>("manually_removed") {
-                        return Ok(false);
-                    }
                 }
                 _ => {}
+            }
+            if row.get::<bool, _>("queue_gate") || row.get::<bool, _>("manually_removed") {
+                return Ok(false);
             }
         }
         // Clean and green again: a transient refusal is retried by the playbook's merge.
@@ -868,6 +879,15 @@ struct Refusal<'a> {
 
 /// What the recorded diagnostic of a refused publication means and what to do about it.
 fn publication_refusal_text(r: &Refusal<'_>) -> String {
+    if let Some((_, cause, action)) = r
+        .note
+        .and_then(aq_delivery::retained_publication::pre_dispatch_issue)
+    {
+        return format!(
+            "Publication of commit {} stopped before dispatch. {cause}. {action} See result.publication.show for delivery operation {}.",
+            r.head, r.id
+        );
+    }
     let (cause, action) = match r.note {
         Some("remote_rejected") => (
             "AQ Git recorded a rejection from the remote",
@@ -927,7 +947,7 @@ pub async fn preflight_refusal(db: &mut PgConnection, result: Uuid) -> Result<Op
          FROM playbook_host_operations o
          WHERE o.command_name='branch.publish' AND o.status='refused'
            AND o.request#>>'{result_ready,result_id}'=$1::text
-           AND o.request->>'answer_note'='publication_not_dispatched'
+           AND split_part(o.request->>'answer_note', ':', 1)='publication_not_dispatched'
          ORDER BY o.completed_at_ms DESC,o.operation_id LIMIT 1",
     )
     .bind(result)
@@ -1158,7 +1178,7 @@ pub(crate) async fn failed_check(
              AND ((o.command_name='pull_request.await_checks' AND o.status='failed'
                    AND o.request->>'result_head'=p.head)
                OR (o.command_name='pull_request.merge' AND o.status='conflict'
-                   AND o.request->>'answer_note'='merge_group_failed'
+                   AND o.request->>'answer_note' IN ('merge_group_failed','head_checks_failed')
                    AND o.request->>'expected_head_sha'=p.head))
              AND o.request#>>'{result_ready,result_id}'=p.report_id::text
              AND o.request#>>'{result_ready,attempt_id}'=a.attempt_id::text)",

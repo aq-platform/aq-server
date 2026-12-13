@@ -168,18 +168,32 @@ impl Forge {
         }
     }
     async fn renumber(&self, branch: &str, accepted: &[&str], operation: Uuid) -> Renumbered {
+        self.renumber_with_draft_check(branch, accepted, operation, false)
+            .await
+    }
+
+    async fn renumber_with_draft_check(
+        &self,
+        branch: &str,
+        accepted: &[&str],
+        operation: Uuid,
+        draft_at_push: bool,
+    ) -> Renumbered {
         let remote = self.remote();
-        renumber(&RenumberJob {
-            remote: &remote,
-            branch,
-            default_branch: "main",
-            accepted,
-            operation,
-            at_s: 1_800_000_000,
-            scratch: &self.scratch,
-            timeout: Duration::from_secs(120),
-            output_bytes: 4096,
-        })
+        renumber(
+            &RenumberJob {
+                remote: &remote,
+                branch,
+                default_branch: "main",
+                accepted,
+                operation,
+                at_s: 1_800_000_000,
+                scratch: &self.scratch,
+                timeout: Duration::from_secs(120),
+                output_bytes: 4096,
+            },
+            async { Ok(draft_at_push) },
+        )
         .await
         .unwrap()
     }
@@ -243,6 +257,17 @@ async fn the_second_result_adding_the_same_number_is_renumbered_after_main() {
     let (names, catalog) = forge.catalog_at(&main);
     assert!(catalog.status.success(), "main passes: {names:?}");
 
+    assert_eq!(
+        forge
+            .renumber_with_draft_check(BRANCH_B, &[&b], operation, true)
+            .await,
+        Renumbered::OwnerDraft
+    );
+    assert_eq!(
+        forge.head(BRANCH_B),
+        b,
+        "draft conversion keeps the branch head"
+    );
     let pushed = forge.renumber(BRANCH_B, &[&b], operation).await;
     let Renumbered::Pushed {
         from,

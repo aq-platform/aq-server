@@ -3,6 +3,7 @@ use crate::{
     AppState,
     error::AppError,
     execution::{authority::hot::HotState, profiled::Status},
+    stall::{engine::Target, evidence::HARNESS_SILENCE, policy::ExecutionPolicy, silence},
     worker_api::AuthenticatedNode,
 };
 use aq_admission::{
@@ -53,6 +54,28 @@ pub async fn cancel(
     operation: Uuid,
     reason: &str,
 ) -> Result<Receipt, AppError> {
+    cancel_inner(state, (attempt, operation, reason), None)
+        .await?
+        .ok_or(AppError::Internal)
+}
+
+pub(crate) async fn cancel_silent(
+    state: &AppState,
+    target: &Target,
+    operation: Uuid,
+    policy: &ExecutionPolicy,
+) -> Result<bool, AppError> {
+    let request = (target.attempt_id, operation, HARNESS_SILENCE);
+    Ok(cancel_inner(state, request, Some((target, policy)))
+        .await?
+        .is_some())
+}
+
+async fn cancel_inner(
+    state: &AppState,
+    (attempt, operation, reason): (Uuid, Uuid, &str),
+    silence: Option<(&Target, &ExecutionPolicy)>,
+) -> Result<Option<Receipt>, AppError> {
     if attempt.is_nil() || operation.is_nil() || reason.trim().is_empty() || reason.len() > 4096 {
         return Err(AppError::BadRequest(
             "invalid cancellation identity or reason".into(),
@@ -99,7 +122,7 @@ pub async fn cancel(
         let receipt =
             serde_json::from_value(old.get("response")).map_err(|_| AppError::Internal)?;
         tx.commit().await.map_err(db)?;
-        return Ok(receipt);
+        return Ok(Some(receipt));
     }
     let row = sqlx::query("SELECT l.launch_binding,h.state,h.authority_revision FROM execution_attempts a JOIN profiled_authority_hot h USING(attempt_id) JOIN profiled_launches l USING(attempt_id) WHERE a.attempt_id=$1 AND a.node_id=$2 FOR UPDATE OF a,h")
         .bind(attempt).bind(node).fetch_one(&mut *tx).await.map_err(db)?;
@@ -119,6 +142,14 @@ pub async fn cancel(
     // re-checking acceptance, so a cancel never silently races a publish.
     let publishing: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM profiled_delivery_evidence WHERE attempt_id=$1 AND state IN ('indeterminate','published'))")
         .bind(attempt).fetch_one(&mut *tx).await.map_err(db)?;
+    if let Some((target, policy)) = silence
+        && (publishing
+            || accepted
+            || hot.cancellation_id.is_some()
+            || !silence::hold(&mut tx, state, target, operation, (policy, now)).await?)
+    {
+        return Ok(None);
+    }
     let disposition = if publishing && hot.cancellation_id.is_none() {
         Disposition::AlreadyPublishing
     } else if accepted {
@@ -176,7 +207,7 @@ pub async fn cancel(
     sqlx::query("INSERT INTO profiled_cancel_operations(operation_id,attempt_id,request,response) VALUES($1,$2,$3,$4)")
         .bind(operation).bind(attempt).bind(request).bind(json!(receipt)).execute(&mut *tx).await.map_err(db)?;
     tx.commit().await.map_err(db)?;
-    Ok(receipt)
+    Ok(Some(receipt))
 }
 
 fn revoke_hot(

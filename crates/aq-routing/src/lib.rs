@@ -204,8 +204,10 @@ pub struct CompactRoute {
 pub struct RouteLimits {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub balancing: Option<BalancingPolicy>,
-    // Retained decision format. These historical lists no longer order selection;
-    // explicit requirements live in the balancing policy.
+    /// Current owner routes order eligible compositions by this harness list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preferred_harnesses: Vec<String>,
+    // Retained decision format. Explicit requirements live in the balancing policy.
     pub harnesses: Vec<String>,
     pub providers: Vec<String>,
     pub prefer: Vec<String>,
@@ -301,6 +303,11 @@ impl CompactRoute {
     pub fn limits(&self) -> RouteLimits {
         RouteLimits {
             balancing: self.policy(),
+            preferred_harnesses: if self.s == Source::Owner && self.i == ProviderIntent::Any {
+                self.preferred_harnesses()
+            } else {
+                Vec::new()
+            },
             harnesses: self.h.clone(),
             providers: self.p.clone(),
             prefer: self.pf.clone(),

@@ -53,7 +53,6 @@ pub struct SourceRecord {
     /// Fact provider names, in the order the agent is shown them.
     pub facts: Vec<String>,
     /// Bindings this source may call when authored.
-    #[cfg(feature = "playbook_calls")]
     pub callees: Vec<String>,
     pub revision: u64,
 }
@@ -114,7 +113,6 @@ pub fn record_digest(record: &SourceRecord) -> String {
         "capabilities": record.capabilities,
         "facts": record.facts,
     });
-    #[cfg(feature = "playbook_calls")]
     let value = if record.callees.is_empty() {
         value
     } else {
@@ -204,7 +202,6 @@ mod tests {
             events: BTreeSet::new(),
             capabilities: BTreeSet::from(["work.read".to_string()]),
             facts: vec!["routing_options".into()],
-            #[cfg(feature = "playbook_calls")]
             callees: vec![],
             revision: 1,
         };
@@ -220,6 +217,12 @@ mod tests {
         };
         assert!(!record.same_as(&wider));
         assert_ne!(record_digest(&record), record_digest(&wider));
+        let caller = SourceRecord {
+            callees: vec!["aq.child".into()],
+            ..record.clone()
+        };
+        assert!(!record.same_as(&caller));
+        assert_ne!(record_digest(&record), record_digest(&caller));
         let narrower = SourceRecord {
             events: BTreeSet::from(["aq.work.route_needed".to_string()]),
             ..record.clone()

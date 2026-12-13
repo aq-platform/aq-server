@@ -8,14 +8,14 @@ macro_rules! group {
             replaced(owner(
                 concat!("settings.", $name, ".show"),
                 "dashboard.read",
-                concat!("Read Settings ", $path, " and its revision (owner or global supervisor)"),
+                concat!("Deprecated: use settings.get ", $key),
                 concat!("/api/settings/", $path),
             ), "settings.get", $key),
             replaced(with_method(
                 owner_write(
                     concat!("settings.", $name, ".set"),
                     "intelligence.admin",
-                    concat!("Set Settings ", $path, " at expected_revision; retry with the same operation_id (owner or global supervisor)"),
+                    concat!("Deprecated: use settings.set ", $key),
                     post_route(
                         concat!("/api/settings/", $path),
                         &[],
@@ -171,4 +171,49 @@ pub(super) fn commands() -> Vec<CommandSpec> {
         ),
     ]);
     commands
+}
+
+/// Keep legacy routes working for one release while discovery points at settings.*.
+pub(super) fn deprecate(commands: &mut [CommandSpec]) {
+    macro_rules! replacement {
+        ($command:literal, $key:literal) => {
+            (
+                ReplacedBy {
+                    command: $command,
+                    key: $key,
+                },
+                concat!("Deprecated: use ", $command, " ", $key),
+            )
+        };
+    }
+    for command in commands {
+        let (replacement, summary) = match command.name {
+            "intelligence.list" => replacement!("settings.list", "global.intelligence.profiles"),
+            "internal.settings.show" | "internal.settings.operation.show" => {
+                replacement!("settings.get", "global.internal_work")
+            }
+            "internal.settings.set" => replacement!("settings.set", "global.internal_work"),
+            "routing.document.show" => replacement!("settings.get", "global.documents.routing"),
+            "routing.show" => replacement!("settings.get", "global.routing.enabled"),
+            "routing.set" => replacement!("settings.set", "global.routing.enabled"),
+            "performance.delivery.show" => {
+                replacement!("settings.get", "project.<id>.delivery_reporting")
+            }
+            "performance.delivery.set" => {
+                replacement!("settings.set", "project.<id>.delivery_reporting")
+            }
+            "supervisor.set" => replacement!("settings.set", "global.supervisors.<id>"),
+            "session.manual.slots.set" => {
+                replacement!("settings.set", "project.<id>.manual_slots.<node_id>")
+            }
+            "project.set" => replacement!("settings.set", "project.<id>.binding"),
+            _ => continue,
+        };
+        command.replaced_by = Some(replacement);
+        command.summary = if command.name == "project.set" {
+            "Deprecated: use settings.set project.<id>.binding for edits; project.set still creates at expected_revision 0"
+        } else {
+            summary
+        };
+    }
 }

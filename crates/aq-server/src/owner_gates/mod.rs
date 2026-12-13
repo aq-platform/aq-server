@@ -1,8 +1,10 @@
 //! Owner decisions answered from Discord and AQ supervisor chat: the startup
 //! checkpoint exception (a scheduler-owned, individually waivable condition)
-//! and F5 owner questions that a supervisor escalated with its own choices.
+//! and F5 owner questions that a supervisor escalated with its own choices or
+//! asked itself ([`ask`]).
 //! Every entry point resolves through [`apply`] against the decision's own
 //! table; nothing here is a second gate.
+mod ask;
 mod chat;
 mod choices;
 pub(crate) mod discord;
@@ -10,6 +12,7 @@ mod escalation;
 mod question;
 mod startup;
 
+pub(crate) use ask::{ask, too_few_choices};
 pub(crate) use chat::routes;
 pub(crate) use escalation::escalate;
 pub(crate) use startup::{StartupGate, resolve_startup};

@@ -537,3 +537,5 @@ pub mod preparation_family;
 pub mod preparation_refresh_v1;
 mod preparation_shared;
 pub use docker_local::*;
+/// Optional worker evidence about requested workspace services (task bd9a1c5e).
+pub mod service_provisioning;

@@ -66,7 +66,7 @@ pub async fn accept(
         before.source.fact(),
     )
     .await?;
-    let registry = state.config.intelligence.clone().ok_or_else(|| refused())?;
+    let registry = state.intelligence().ok_or_else(|| refused())?;
     let selection = before.selection.clone();
     let backend_kind = before.backend_kind;
     let binding = request.original.acceptance.binding.clone();
