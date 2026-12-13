@@ -4,10 +4,14 @@ Date: 2026-12-05. Assignment: `3a0f6c29-c4d1-4e58-b7a4-6f9e1d8c2b31`.
 Scope: global and project supervisors; investigation and draft proposals only.
 No production code, settings, deployments, or supervisor sessions were changed.
 
-Current evidence status (2026-12-09, task revision 14): 81 retained messages,
-72 anchored replies; global accepted-to-post p50/p95 **22.462 / 1542.098 s**,
-project **46.492 / 393.257 s**. Component attribution, cache/context metrics
-and production wake-suppression verification remain unavailable. Server
+Current evidence status: two separate windows. Week ending 2026-12-08: 81
+retained messages, 72 anchored replies; global accepted-to-post p50/p95
+**22.462 / 1542.098 s**, project **46.492 / 393.257 s**. 2026-12-12 03:15Z to
+2026-12-13 06:01Z: 982 supervisor turns from telemetry, with global owner-mail
+wake-ready-to-finish p50/p95 **19.726 / 54.893 s**, delivery + pickup about
+0.25 s, cache read share above 97 %, and 14 unchanged-digest wakes on project
+supervisors. Owner message/reply IDs and pre-wake wait are unavailable there.
+See the [2026-12-13 measurement](#measurement-2026-12-13-982-turn-supervisor-telemetry-sample). Server
 deployment of the wake fixes is attested (see the 2026-12-13 recheck). Read the dated
 follow-ups below for current coverage: the original source observations are
 historical. In particular, bounded inline mail is now present in source, and
@@ -678,3 +682,223 @@ attempt. No production code, setting or task state was changed.
 Checks: `python3 docs/investigations/supervisor-latency-summary.py` exit 0,
 same 81 messages, 72 pairs and p50/p95. No Rust code changed, so no cargo
 check was rerun.
+
+## Measurement 2026-12-13: 982-turn supervisor telemetry sample
+
+Attempt `3588031f-96b1-5354-9adf-9e82412da98f`, 2026-12-13, under owner
+decision `06c09051` (comment `7c25fdcc`). Before editing, the checkout was
+checked against retained commit `adf65e49`: the retained patch (sha256
+`b134a9ec…f1e6`, verified) reverse-applies cleanly to `/aq/work`, so its
+changes were already present. This worker still cannot run
+`session.supervisor.telemetry`. The global supervisor ran it and saved the
+rows as project knowledge: summary `2d6c08ce-4f7b-4a02-b92e-4d3ed5471304`,
+time-range correction in comment `6a1f3c8e`, and raw CSV parts `57d6f552`,
+`ebcb45fe`, `2f5c5399`, `f1f0a9ef` and `2fd9010c`.
+
+**Separate windows.** This sample covers 2026-12-12 03:15:16Z to 2026-12-13
+06:01:11Z (Unix ms `1797045316010` to `1797141670863`). The 81-message sample
+at the top of this document (knowledge `5b640412`) covers the seven days
+ending 2026-12-08 07:15Z. The windows do not overlap, and no row can be
+joined across them. Their numbers are reported separately and must not be
+combined.
+
+**Retained data and reproduction.** The 982 rows (one per `turn_started`)
+are in `supervisor-telemetry-turns-2026-12-12.csv`.
+`python3 docs/investigations/supervisor-telemetry-summary.py` checks the row
+invariants and prints every figure below. Percentiles are nearest-rank.
+
+| Conversation | Scope | Turns |
+| --- | --- | --- |
+| `ea5785f9-3da2-4bf4-8f64-e9558147b2f3` | global | 484 |
+| `0890c907-cb15-4970-91bc-f10b28e35dac` | project aq-server | 370 |
+| `fa8ec013-f4e3-401c-a615-90d7ac9001ff` | project aq-worker | 128 |
+
+### Coverage limits of this sample
+
+- **No owner message or reply IDs.** The rows carry the wake cause
+  (`owner_mail`, `inbox_mail`, `digest`, `nudge` or `none`) but no owner
+  message ID, wake ID, cursor or `supervisor.post` ID. The export also drops
+  `cause_at_ms` (mail creation time), although `wake_ready` records it
+  (`session/deliver.rs`). So this sample measures **wake ready -> turn
+  finished**, not owner message -> first reply. Time from mail creation to
+  `wake_ready` (idle wait, busy wait, throttle) is unmeasured. So is the
+  position of the first post inside a turn.
+- **114 unpaired finishes.** The telemetry has 1096 `turn_finished` against
+  982 `turn_started`. The 114 extra finishes have no retained start and are not
+  rows. Their cause is unknown. One candidate: the Claude branch of
+  `session/telemetry/native.rs` emits `turn_finished` on every `end_turn`,
+  so one turn can finish more than once. Two rows (the last open turns) have
+  no finish.
+- **Unattributed tail, 51 turns.** At 2026-12-13 04:11:38Z both project
+  supervisors relaunched fresh in the same second. From then on their turns
+  have UUIDv7 turn IDs, `input_tokens` that include cache reads, and no cache
+  writes. This matches the Codex branch of `native.rs`. None of these 51
+  turns (38 aq-server, 13 aq-worker; 46 non-launch) is matched to a wake.
+  The script reports them as `unattributed_tail`, not as wakes. The global
+  conversation is unaffected. The first 8 characters of a UUIDv7 are a
+  timestamp, so 7 tail rows share a `turn8` prefix with another row.
+- **Model and tool time not separable inside a turn.** The rows give the
+  model-span count and token sums, not span durations. `tool_ms` sums
+  per-call spans. No turn's `tool_ms` exceeds its duration, but parallel
+  calls could still overlap, so `tool_ms` is an upper bound on tool wall time.
+  `turn - tool_ms` is a lower bound on model + harness time.
+- **Startup duration not in rows.** The rows mark launches (17 fresh,
+  22 crash -> renewal, 1 fresh -> renewal, 1 resume -> resume) but carry no
+  `launch_started` time. The cost of a launch is visible only as cache writes
+  and context size on the first turn.
+- **Project owner mail.** Only the global conversation has `owner_mail`
+  wakes (29, counting combined causes). Owner messages to project
+  supervisors appear to arrive as `inbox_mail`. They cannot be told apart in
+  these rows.
+
+### Interval breakdown (wake ready -> turn finished)
+
+Each wake turn is split into three non-overlapping intervals:
+
+- **delivery** = `wake_delivered - wake_ready`. Cursors are saved, then the
+  text is pasted into the CLI.
+- **pickup** = `turn_started - wake_delivered`. The CLI records the input.
+- **turn** = `turn_finished - turn_started`. Model, tools and harness.
+
+They sum to `ready_to_finish`. All values are p50 / p95 in seconds.
+
+| Scope, wake cause | n | delivery | pickup | turn | tool sum (upper bound) | turn - tool sum |
+| --- | --- | --- | --- | --- | --- | --- |
+| global, owner_mail | 29 | 0.088 / 0.169 | 0.159 / 0.424 | 19.556 / 54.752 | 1.253 / 3.535 | 18.415 / 49.230 |
+| global, inbox_mail | 293 | 0.096 / 0.170 | 0.131 / 0.493 | 9.740 / 35.070 | 0.420 / 4.349 | 9.266 / 30.656 |
+| global, digest | 118 | 0.085 / 0.128 | 0.147 / 0.472 | 7.062 / 23.344 | 0.482 / 3.299 | 6.155 / 20.302 |
+| global, nudge | 20 | 0.082 / 0.119 | 0.103 / 0.263 | 6.224 / 39.989 | 0.368 / 3.590 | 6.014 / 24.709 |
+| aq-server, inbox_mail | 245 | 0.096 / 0.149 | 0.133 / 0.432 | 13.668 / 45.518 | 0.920 / 6.273 | 12.592 / 40.432 |
+| aq-server, digest | 60 | 0.089 / 0.142 | 0.167 / 0.407 | 8.505 / 33.825 | 0.672 / 3.313 | 8.222 / 30.512 |
+| aq-worker, inbox_mail | 57 | 0.082 / 0.283 | 0.205 / 0.638 | 30.423 / 106.174 | 2.630 / 23.039 | 28.666 / 78.779 |
+| aq-worker, digest | 34 | 0.079 / 0.167 | 0.186 / 0.451 | 8.700 / 30.162 | 0.678 / 2.122 | 8.017 / 28.475 |
+
+Global owner-mail wakes take 19.726 s at p50 and 54.893 s at p95 from wake
+ready to turn finished, with a maximum of 57.039 s. The finish comes at or
+after the reply post.
+
+A combined cause (for example `inbox_mail+owner_mail`) is counted once, under
+the first of owner_mail, inbox_mail or digest that it contains. One
+global inbox_mail turn has no finish yet.
+
+**What this shows for this window:**
+
+1. Delivery and pickup are small. Together they are about 0.25 s at p50 and
+   under 1 s at p95 in every group. No single interval exceeds 1.63 s. The pointer paste and
+   the CLI consuming it are not where the time goes.
+2. Turn time dominates. For global owner mail, tools (upper bound) are about
+   6 % of the turn at p50. Most of the rest is model time: about 6 model spans
+   at p50 and 15 at p95. Each span is a round trip over a 84k (p50) to 145k
+   (p95) token context.
+3. Busy wait is visible but unmeasured. In 4 of 29 global owner wakes, the
+   wake was ready less than 1 s after the previous turn finished. The same
+   holds for 56/293 global inbox, 63/245 aq-server inbox and 16/57 aq-worker
+   inbox wakes. Those wakes were probably queued behind a running turn, but
+   the wait itself needs `cause_at_ms`.
+4. The historical global p95 of 1542 s (week ending 2026-12-08) cannot come
+   from the post-wake path measured here, whose maximum is 57 s for owner
+   wakes. If the same holds for that week, it lies before `wake_ready`:
+   outage, restart, busy wait or throttle. This is an inference across
+   windows, not a measurement.
+
+### Session warmth, cache and context
+
+| Conversation | Cache read share | Context p50 / p95 / max (tokens) | Output tokens |
+| --- | --- | --- | --- |
+| global | 0.9870 (all 484 turns) | 89,450 / 146,595 / 156,791 | 884,043 |
+| aq-server | 0.9878 (332 Anthropic-shape turns); 0.9820 (38 tail turns) | 95,995 / 153,585 / 164,571 | 895,077 + tail |
+| aq-worker | 0.9722 (115 Anthropic-shape turns); 0.9753 (13 tail turns) | 88,123 / 154,964 / 171,696 | 661,126 + tail |
+
+For Anthropic-shape turns, read share is cache read / (cache read + cache
+write + uncached input). For tail turns, where input already includes cache
+reads, it is cache read / input. Context is the per-turn maximum
+`context_tokens`.
+
+- **Prompt caching works on warm turns.** More than 97 % of input tokens are
+  cache reads. Warm wake turns write a median of 2.4k to 12.6k cache tokens.
+- **Launch turns are cold.** First turns after a launch write a median of
+  22.5k (global), 30.4k (aq-server) and 32.8k (aq-worker) cache tokens.
+  They start at a 32k to 40k context, against 84k to 99k on warm turns. The
+  launch turn itself (median 17 s to 36 s) is not much longer than a warm
+  turn, but the launch-to-first-turn time is unrecorded.
+- **Crashes, not renewals, drive restarts.** There were 22 crash restarts in
+  about 27 hours (global 8, aq-server 10, aq-worker 4), each followed by a
+  fresh renewal launch, and 1 resume restart (global `2db7fb64`). The crash
+  cause is not in the rows. Every crash throws away the warm cache and
+  context, so crashes cost more warmth than the 150k renewal threshold does.
+- **Context runs near the renewal threshold.** Context p95 is 147k to 155k,
+  with a maximum of 172k, against the 150k default. Turns with wake `none`
+  outside the tail (renewal follow-ons and post-launch turns) have a median
+  context of 154k for global (n=10) and aq-server (n=14). They look like
+  renewal handoff turns: about 17 s each, before the fresh launch.
+
+### Wake fixes: restart/adoption and unchanged digests
+
+**Repeated delivered-cursor wakes across restart/adoption: not verified.**
+None of the 24 restarts was followed by an immediate wake. The first
+attributed wake came 24.2 s to 1057.8 s after the restart turn started
+(mostly `inbox_mail`). For 5 restarts the first later wake falls in the
+unattributed tail. Without wake or message IDs, re-delivery of a
+pre-restart cursor cannot be ruled out. This is the evidence available, not
+proof.
+
+**Unchanged-digest suppression: not effective for project supervisors.**
+The export compares each digest wake's `findings_digest` with the
+conversation's previous one.
+
+| Conversation | Digest wakes | Unchanged-findings wakes |
+| --- | --- | --- |
+| global | 118 | 0 |
+| aq-server | 63 | 3 |
+| aq-worker | 34 | 11 |
+
+The 14 unchanged wakes each cost a full turn: 8.321 s at p50 and 28.957 s at
+p95, 67 model spans and 20,452 output tokens in total. For aq-worker, 6 of
+the 10 gaps between unchanged wakes are 61.0 to 62.6 minutes, and the others
+are 96.9 to 312.0 minutes. Something re-delivers an unchanged digest
+about hourly. In this tree, `should_deliver` compares only with the last
+*delivered* digest, so that path should not re-send. The hourly sender has
+not been identified.
+
+**Revisions.** The deployed aq-server contained PR #389 (`2d7f4b91`) and
+PR #402 (`ca5f8831`) as of 2026-12-11 (knowledge `6b1f0c2e`). Summary
+`2d6c08ce` records both fleet workers at `0.5.1+9b5472a2467cf757babd69274b69b16313171603`.
+This workspace has no git history, so ancestry was not checked.
+
+### Updated recommendations (this sample)
+
+These refine the ranked table above. Gains are bounded by what the sample
+measured.
+
+1. **Fix unchanged-digest re-delivery to project supervisors.** Find the
+   roughly hourly sender and gate it on the last delivered findings digest.
+   Saves the 14 measured turns per 27 h (11 of them on aq-worker), about
+   8 s each.
+2. **Find and fix supervisor crashes.** 22 crash -> renewal restarts in
+   27 h each lose a warm cache and context. This costs more warmth than the
+   renewal threshold does.
+3. **Restore wake attribution and add the missing fields to the export.**
+   Fix wake attribution for the post-04:11Z transcript shape, so that
+   `turn_started` carries a `wake_id`. Export `wake_id`, message IDs and
+   `cause_at_ms`, so owner message -> wake ready (busy wait and throttle)
+   and replay across restarts can be measured.
+4. **Look for the remaining latency in model turn time, not delivery.**
+   Delivery and pickup are already under 1 s. Turn time comes from the
+   number of model spans over a 90k to 150k context. Inline bodies
+   (recommendation 2 above) and lower reasoning settings act on that number.
+   Benchmark them before changing defaults.
+5. **Thinking indicator.** The 0.25 s from wake ready to turn start means
+   `wake_delivered` and `turn_started` can drive a "reading/working" state
+   almost immediately. Model and tool span events can refine it.
+
+### Criterion status after this sample
+
+| Item | Status |
+| --- | --- |
+| ≥10 real samples with IDs and timestamps, or explicit coverage limits | 982 turns with turn IDs and ms timestamps (29 global owner-mail wakes); owner message/reply IDs unavailable, limits stated above |
+| Delivery, idle wait/throttle, startup/resume, model, tool intervals without double counting | Delivery, pickup and turn split measured without overlap. Idle wait/throttle unmeasured (no `cause_at_ms`). Startup duration unmeasured, warmth cost measured. Model and tool split only as bounds. |
+| p50/p95 and cache/context metrics | Reported above |
+| No repeated delivered-cursor wakes across restart/adoption | Not verified (no wake IDs); no immediate post-restart wake observed |
+| Unchanged-digest suppression | Verified for global (0/118); fails for projects (14/97) |
+
+No production code, setting or task state was changed by this attempt.
