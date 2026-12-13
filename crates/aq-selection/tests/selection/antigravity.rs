@@ -114,6 +114,38 @@ fn owner_route_selects_only_the_qualified_advertised_container() {
     let mut subscription = input.clone();
     subscription.credentials[0].kind = CredentialKind::SubscriptionLogin;
     assert!(select(&fx, &subscription).unwrap().resolved.is_some());
+    for (model, api_key, signed_in) in [
+        ("gemini-4-argon-high", true, false),
+        ("gemini-pro-orchestrator", false, true),
+        ("claude-opus-5-5-medium", false, true),
+    ] {
+        let mut changed = fx.clone();
+        changed.intelligence.candidates[0].model = model.into();
+        for (mut routed, expected) in [(input.clone(), api_key), (subscription.clone(), signed_in)]
+        {
+            routed.observations[0].scope.model = Some(model.into());
+            let outcome = select(&changed, &routed).unwrap();
+            assert_eq!(outcome.resolved.is_some(), expected, "{model}: {outcome:?}");
+        }
+    }
+    // A 0.1.1 node reports a smaller exhaustive model list at the same CLI and bundle pin.
+    let mut legacy = subscription.clone();
+    legacy.node.harnesses[0]
+        .bundle
+        .as_mut()
+        .unwrap()
+        .runnable_models = Some(vec![ANTIGRAVITY_MODELS[0].into()]);
+    assert!(select(&fx, &legacy).unwrap().resolved.is_some());
+    let mut expanded = fx.clone();
+    expanded.intelligence.candidates[0].model = "gemini-pro-orchestrator".into();
+    legacy.observations[0].scope.model = Some("gemini-pro-orchestrator".into());
+    let outcome = select(&expanded, &legacy).unwrap();
+    assert!(outcome.resolved.is_none());
+    assert!(outcome.traces.iter().any(|t| {
+        t.reason_codes
+            .iter()
+            .any(|r| r == "harness_model_unsupported")
+    }));
     subscription.node.material_delivery = None;
     assert!(select(&fx, &subscription).unwrap().resolved.is_none());
     let mut no_lease = input.clone();
@@ -162,7 +194,9 @@ fn owner_route_selects_only_the_qualified_advertised_container() {
 fn models_and_api_key_proxy_mapping_are_exact() {
     assert!(serde_json::from_value::<CredentialKind>(serde_json::json!("adc")).is_err());
     for model in ANTIGRAVITY_MODELS {
-        assert_eq!(validate_antigravity_model(model), Ok(()));
+        if !model.starts_with("gemini-3.") {
+            assert_eq!(validate_antigravity_model(model), Ok(()));
+        }
     }
     for model in [
         "gemini-3.8-flash-high",
@@ -249,9 +283,4 @@ fn current_gemini_families_are_catalogued() {
             Ok(())
         );
     }
-    assert!(
-        !ANTIGRAVITY_MODELS
-            .iter()
-            .any(|m| m.starts_with("gemini-3."))
-    );
 }

@@ -2,6 +2,8 @@
 //! provisioned by the node once the target policy and fresh attempt agree.
 use super::*;
 use crate::project_bindings::workspace::{Caller, RequestBody, apply};
+pub(crate) mod operation;
+
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
         .route("/v1/agent/workspace/request", post(request))
@@ -20,18 +22,24 @@ async fn request(
     };
     let home = match crate::project_bindings::current(&s, caller.ids.project_id).await {
         Ok(r) => r,
+        Err(crate::error::AppError::NotFound(_)) => {
+            return crate::error::AppError::NotFound("Workspace home binding not found".into())
+                .into_response();
+        }
         Err(e) => return e.into_response(),
     };
+    let operation = operation::CURRENT.try_with(Clone::clone).ok().flatten();
     match apply(
         &s,
         &home,
         caller.ids.task_id,
         body,
         Caller::Attempt(&caller, &headers),
+        operation.as_ref(),
     )
     .await
     {
-        Ok(v) => ok(v),
+        Ok(receipt) => receipt.into_response(),
         Err(e) => e.into_response(),
     }
 }

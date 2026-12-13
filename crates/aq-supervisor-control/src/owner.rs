@@ -1,6 +1,6 @@
 //! The owner bridge: a supervisor bearer with the `owner` scope reaches the
 //! live owner app in process, as the owner who approved the supervisor.
-use crate::read::{Clock, ReadOwner, bearer};
+use crate::read::{Clock, OWN_WORKSPACE, ReadOwner, bearer};
 use axum::{
     body::Body,
     extract::{ConnectInfo, Request},
@@ -91,6 +91,10 @@ async fn project_body(
         )
         .into_response()
     };
+    if method == Method::GET && uri.path() == "/api/playbooks/inspection/admissions" {
+        *uri = crate::read::narrow_uri(uri, project, false).ok_or_else(refusal)?;
+        return Ok(body);
+    }
     if uri.path() == "/api/manual-agents" || uri.path().starts_with("/api/manual-agents/") {
         return Err(aq_manual_sessions::Error(
             StatusCode::FORBIDDEN,
@@ -252,9 +256,6 @@ pub fn names_only(project: uuid::Uuid, method: &Method, path: &str, body: Option
     !named.is_empty() && named.iter().all(|n| *n == Some(project))
 }
 
-/// Whether project `$1` has a non-nil Graph workspace no other project shares.
-const OWN_WORKSPACE: &str = "SELECT EXISTS(SELECT 1 FROM project_execution_bindings b WHERE b.project_id=$1 AND b.binding->>'graph_workspace_id'<>'00000000-0000-0000-0000-000000000000' AND NOT EXISTS(SELECT 1 FROM project_execution_bindings o WHERE o.project_id<>b.project_id AND o.binding->>'graph_workspace_id'=b.binding->>'graph_workspace_id'))";
-
 /// Mounts `{PREFIX}/{*rest}` for every method; each request is forwarded to
 /// `owner_app` at `/{rest}` with the owner's identity and none of the caller's.
 pub fn routes<S: Clone + Send + Sync + 'static>(
@@ -330,6 +331,43 @@ mod tests {
 
     const P: Uuid = Uuid::from_u128(1);
     const Q: Uuid = Uuid::from_u128(2);
+
+    #[tokio::test]
+    async fn playbook_admission_reads_pin_the_supervisors_project() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgresql://localhost/unused")
+            .unwrap();
+        let path = "/api/playbooks/inspection/admissions";
+        for (query, expected) in [
+            (
+                "?limit=5".to_owned(),
+                Some(format!("limit=5&project_id={P}")),
+            ),
+            (format!("?project_id={P}"), Some(format!("project_id={P}"))),
+            (format!("?project_id={Q}"), None),
+            (format!("?project_id={P}&project_id={Q}"), None),
+            (format!("?project%5Fid={Q}"), None),
+        ] {
+            let mut uri = format!("{path}{query}").parse().unwrap();
+            let result = super::project_body(
+                &pool,
+                P,
+                (&Method::GET, &mut uri),
+                axum::body::Body::empty(),
+            )
+            .await;
+            match expected {
+                Some(expected) => {
+                    assert!(result.is_ok());
+                    assert_eq!(uri.query(), Some(expected.as_str()));
+                }
+                None => assert_eq!(
+                    result.unwrap_err().status(),
+                    axum::http::StatusCode::FORBIDDEN
+                ),
+            }
+        }
+    }
 
     #[test]
     fn workspace_withdrawal_is_scoped_to_its_home_project() {

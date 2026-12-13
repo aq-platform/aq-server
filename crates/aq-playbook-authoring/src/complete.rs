@@ -20,8 +20,11 @@ use uuid::Uuid;
 
 /// The refusal of a save whose facts changed while the agent worked.
 pub const FACTS_CHANGED: &str = "Settings changed while the playbook was being written, so it was not put into effect. Authoring has started again with the new settings.";
-const DOCUMENT_CHANGED: &str =
-    "The document changed while the playbook was being written. Authoring has started again.";
+const DOCUMENT_CHANGED: &str = if cfg!(feature = "scoped_playbooks") {
+    "The description changed while the playbook was being written. Start a compile to use the saved description."
+} else {
+    "The document changed while the playbook was being written. Authoring has started again."
+};
 /// What the owner reads beside an `unable` that blames a host file.
 const UNREADABLE: &str = "The agent's result could not be read.";
 const HOST_FAULT: &str = "This is a fault in what the server gave the agent, not in your document.";
@@ -65,7 +68,7 @@ impl Now {
     async fn read<S: Server>(s: &S, source: &str) -> Result<Self> {
         let pool: &PgPool = s.as_ref();
         let record = (store::get(pool, source).await?).ok_or_else(|| not_found(source))?;
-        let (markdown, _) = s.markdown(&record).await?;
+        let (markdown, _) = crate::source::markdown(s, &record).await?;
         let facts = s.facts(&record).await?;
         Ok(Self {
             record,
@@ -126,8 +129,13 @@ pub async fn submit_run<S: Server>(s: &S, id: i64) -> Result<()> {
             return Ok(());
         };
         let now = Now::read(s, &run.source_id).await?;
+        if cfg!(feature = "scoped_playbooks") && !now.document_is(&run) {
+            fail(pool, run.id, Ended::Failed, DOCUMENT_CHANGED).await?;
+            return Ok(());
+        }
         if !now.document_is(&run) || !now.facts_are(&run) {
-            match requested(s, &run.source_id).await? {
+            let expected = cfg!(feature = "scoped_playbooks").then_some(run.source_revision);
+            match runs::requested_at(s, &run.source_id, expected).await? {
                 Some(newer) if newer != id => id = newer,
                 _ => return Ok(()),
             }
@@ -227,6 +235,9 @@ pub async fn completed<S: Server>(s: &S, internal_task: Uuid, outcome: &Outcome)
     let now = Now::read(s, &run.source_id).await?;
     if !now.document_is(&run) {
         fail(pool, run.id, Ended::Failed, DOCUMENT_CHANGED).await?;
+        if cfg!(feature = "scoped_playbooks") {
+            return Ok(());
+        }
         return author(s, &run.source_id).await.map(drop);
     }
     record_outcome(s, &run, now, authored).await
@@ -585,6 +596,9 @@ pub async fn deploy<S: Server>(s: &S, id: i64) -> Result<bool> {
 /// save whose authoring was missed is authored, and a question or a refusal
 /// is not asked again until something changes.
 pub async fn author_missed<S: Server>(s: &S, source: &str) -> Result<Option<i64>> {
+    if cfg!(feature = "scoped_playbooks") {
+        return Ok(None);
+    }
     let pool: &PgPool = s.as_ref();
     let now = Now::read(s, source).await?;
     let newest: Option<(String, String, String)> = sqlx::query_as(
@@ -641,4 +655,133 @@ pub async fn serve<S: Server>(s: S, mut stop: tokio::sync::watch::Receiver<bool>
             () = tokio::time::sleep(poll) => {}
         }
     }
+}
+
+#[cfg(feature = "scoped_playbooks")]
+pub async fn restore_compile<S: Server>(s: &S, source: &str, selected: i64) -> Result<()> {
+    let pool: &PgPool = s.as_ref();
+    let record = (store::get(pool, source).await?).ok_or_else(|| not_found(source))?;
+    let (_gate, mut tx) = crate::calls::lock(pool).await?;
+    store::require_parent(&mut *tx, source).await?;
+    sqlx::query("SELECT 1 FROM playbook_sources WHERE id=$1 FOR UPDATE")
+        .bind(source)
+        .execute(&mut *tx)
+        .await?;
+    let row: Option<(i64, sqlx::types::Json<Value>)> = sqlx::query_as(
+        "SELECT id,artifact FROM playbook_authoring_runs WHERE source_id=$1 AND id=$2 AND status='saved' AND parent_run_id IS NULL FOR UPDATE"
+    ).bind(source).bind(selected).fetch_optional(&mut *tx).await?;
+    let (target, artifact) =
+        row.ok_or_else(|| Error::NotFound("There is no saved compile to restore".into()))?;
+    let artifact = artifact.0;
+    let artifact: Artifact = serde_json::from_value(artifact).map_err(|_| Error::Corrupt)?;
+    {
+        let callers = crate::calls::callers(s, &mut *tx, &record.binding).await?;
+        crate::calls::verify_callers(&artifact, &callers)
+            .map_err(|refused| Error::Conflict(refused.owner))?;
+    }
+    s.ensure_grant(source, &record.capabilities).await?;
+    let children = family::bindings(&mut *tx, source).await?;
+    if children.is_empty() {
+        s.install(&artifact).await?;
+        s.activate(source, &record.binding, &artifact.digest)
+            .await?;
+    } else {
+        family::switch_children(&mut tx, source, target).await?;
+    }
+    let now = now_ms();
+    sqlx::query("UPDATE playbook_authoring_runs SET active=FALSE WHERE source_id=$1 AND active")
+        .bind(source)
+        .execute(&mut *tx)
+        .await?;
+    let activated = sqlx::query(
+        "UPDATE playbook_authoring_runs SET active=TRUE,deployed=TRUE,activated_at_ms=$2
+         WHERE id=$1 AND status='saved'",
+    )
+    .bind(target)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    if activated.rows_affected() != 1 {
+        // Dropping the transaction leaves what was active as it was.
+        return Err(Error::Conflict(
+            "The earlier playbook is no longer kept; nothing was changed.".into(),
+        ));
+    }
+    sqlx::query(
+        "UPDATE playbook_authoring_runs SET status='superseded',finished_at_ms=$2
+         WHERE source_id=$1 AND status='running'",
+    )
+    .bind(source)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    if !children.is_empty() {
+        family::publish(s, &mut *tx, &record, target, artifact, children).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+#[cfg(feature = "scoped_playbooks")]
+pub async fn answer_compile<S: Server>(s: &S, source: &str, id: i64, intended: bool) -> Result<()> {
+    let pool: &PgPool = s.as_ref();
+    let mut tx = pool.begin().await?;
+    let row: Option<(i64, String, String, String, Option<Value>)> = sqlx::query_as(
+        "SELECT r.source_revision,r.source_digest,r.facts_digest,r.record_digest,r.pending_claim
+         FROM playbook_authoring_runs r JOIN playbook_sources s ON s.id=r.source_id
+         WHERE r.source_id=$1 AND r.id=$2 AND r.status='question' AND s.deleted_at_ms IS NULL
+         AND s.revision=r.source_revision
+         AND NOT EXISTS(SELECT 1 FROM playbook_authoring_runs newer WHERE newer.source_id=$1 AND newer.id>r.id)
+         FOR UPDATE OF s,r",
+    ).bind(source).bind(id).fetch_optional(&mut *tx).await?;
+    let (revision, digest, facts, record, claim) = row.ok_or_else(|| Error::Conflict("This compile is no longer awaiting an answer; edit the description for a clarification".into()))?;
+    let claim = claim.ok_or_else(|| {
+        Error::Conflict(
+            "This compile needs a description edit to answer the agent's question".into(),
+        )
+    })?;
+    sqlx::query("UPDATE playbook_authoring_runs SET status=$2,comparison_intended=$3 WHERE id=$1")
+        .bind(id)
+        .bind(if intended { "running" } else { "refused" })
+        .bind(intended)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    if intended {
+        let run = Run {
+            id,
+            source_id: source.into(),
+            source_revision: u64::try_from(revision).map_err(|_| Error::Corrupt)?,
+            source_digest: digest,
+            facts_digest: facts,
+            record_digest: record,
+            internal_task_id: None,
+            created_at_ms: s.now_ms(),
+        };
+        let now = Now::read(s, source).await?;
+        if !now.document_is(&run) {
+            return Err(Error::Conflict("The description changed".into()));
+        }
+        let claim = serde_json::from_value(claim).map_err(|_| Error::Corrupt)?;
+        saving::saved(s, &run, now, claim).await?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "scoped_playbooks")]
+pub(crate) async fn remove_unassigned<S: Server>(
+    s: &S,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    source: &str,
+) -> Result<()> {
+    let record = store::get(s.as_ref(), source)
+        .await?
+        .ok_or_else(|| not_found(source))?;
+    let mut bindings = family::bindings(&mut **tx, source).await?;
+    store::remove(tx, source).await?;
+    if !bindings.is_empty() {
+        bindings.push(record.binding);
+        s.publish_family(source, &[], &bindings).await?;
+    }
+    s.revoke_grant(source).await
 }
