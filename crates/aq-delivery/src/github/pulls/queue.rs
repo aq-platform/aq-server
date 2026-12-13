@@ -145,6 +145,24 @@ enum Since<'a> {
     Removed(&'a QueueEvent),
 }
 impl QueuedPull {
+    fn validate_enqueue(&self, head: &str) -> GitHubResult<()> {
+        if self.is_draft {
+            return Err(GitHubApiError::PullRequestDraft);
+        }
+        if self.head_ref_oid.as_deref() != Some(head) {
+            return Err(GitHubApiError::Invalid {
+                message: "the pull request head changed".into(),
+            });
+        }
+        if self.state.as_deref() != Some("OPEN") || !self.is_merge_queue_enabled {
+            return Err(GitHubApiError::Invalid {
+                message: "the pull request must be open and target a branch with a merge queue"
+                    .into(),
+            });
+        }
+        Ok(())
+    }
+
     /// The last queue event that belongs to this operation. Once the
     /// operation has enqueued, the bound is GitHub's own enqueue time for it
     /// (`enqueued_at_ms`), compared with GitHub's event times: neither a
@@ -255,26 +273,11 @@ impl Session<'_> {
         head: &str,
     ) -> GitHubResult<bool> {
         let pull = self.queue_look(repo, pr).await.map_err(enqueue_error)?;
-        if pull.is_draft {
-            return Err(GitHubApiError::PullRequestDraft);
-        }
-        if pull.head_ref_oid.as_deref() != Some(head) {
-            return Err(GitHubApiError::Invalid {
-                message: "the pull request head changed".into(),
-            });
-        }
-        if pull.state.as_deref() != Some("OPEN") || !pull.is_merge_queue_enabled {
-            return Err(GitHubApiError::Invalid {
-                message: "the pull request must be open and target a branch with a merge queue"
-                    .into(),
-            });
-        }
-        if pull
-            .merge_queue_entry
-            .as_ref()
-            .and_then(|entry| entry.at_head(head))
-            .is_some()
-        {
+        pull.validate_enqueue(head)?;
+        if pull.merge_queue_entry.is_some() {
+            self.confirm_enqueue(&pull, pr, head)
+                .await
+                .map_err(enqueue_error)?;
             return Ok(false);
         }
         let answer = self
@@ -287,11 +290,59 @@ impl Session<'_> {
             .and_then(|entry| entry.at_head(head))
             .is_none()
         {
-            return Err(GitHubApiError::Protocol(
-                "GitHub did not confirm a merge queue entry at the expected head".into(),
-            ));
+            // headCommit can be absent while GitHub builds the merge group,
+            // or identify that group rather than the PR's source commit.
+            let fresh = self.queue_look(repo, pr).await.map_err(enqueue_error)?;
+            if fresh.id != pull.id {
+                return Err(GitHubApiError::Protocol(
+                    "GitHub returned a different pull request during enqueue readback".into(),
+                ));
+            }
+            self.confirm_enqueue(&fresh, pr, head)
+                .await
+                .map_err(enqueue_error)?;
         }
         Ok(true)
+    }
+
+    /// Explicit operator enqueue only. The entry is associated with this PR
+    /// by the fresh GraphQL lookup; REST independently proves its source head.
+    /// An existing but unproven entry must never cause a second mutation.
+    async fn confirm_enqueue(&self, queued: &QueuedPull, pr: u64, head: &str) -> GitHubResult<()> {
+        queued.validate_enqueue(head)?;
+        if queued.merge_queue_entry.is_none() {
+            return Err(GitHubApiError::Protocol(
+                "GitHub did not confirm a merge queue entry for the pull request".into(),
+            ));
+        }
+        if queued
+            .merge_queue_entry
+            .as_ref()
+            .and_then(|entry| entry.at_head(head))
+            .is_some()
+        {
+            return Ok(());
+        }
+        let pull = self.pull(pr).await?;
+        if pull.draft == Some(true) {
+            return Err(GitHubApiError::PullRequestDraft);
+        }
+        if pull.head.sha != head {
+            return Err(GitHubApiError::Invalid {
+                message: "the pull request head changed".into(),
+            });
+        }
+        if pull.state()? != PullRequestState::Open {
+            return Err(GitHubApiError::Invalid {
+                message: "the pull request must be open".into(),
+            });
+        }
+        if pull.draft.is_none() {
+            return Err(GitHubApiError::Protocol(
+                "GitHub did not independently confirm a non-draft pull request".into(),
+            ));
+        }
+        Ok(())
     }
 
     async fn enqueue_at_head(&self, id: &str, head: &str) -> GitHubResult<Enqueued> {
