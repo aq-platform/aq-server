@@ -151,7 +151,7 @@ fn expected_catalog(supported: u32) -> Result<serde_json::Value> {
                 .map_err(|_| corrupt())?;
         expected.as_array_mut().ok_or_else(corrupt)?.extend(indexes);
     }
-    if supported >= 274 {
+    if supported >= 279 {
         let indexes: Vec<serde_json::Value> =
             serde_json::from_str(include_str!("settlement39_results_feed_catalog.json"))
                 .map_err(|_| corrupt())?;

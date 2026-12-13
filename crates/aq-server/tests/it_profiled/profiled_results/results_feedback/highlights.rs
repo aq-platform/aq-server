@@ -341,6 +341,19 @@ async fn highlight_flow() {
         .await
         .unwrap();
     assert_eq!(count, 5001);
+    // Report local response measurements without a timing assertion. These
+    // functional reads run against the same 5,001-result fixture as pagination.
+    for route in [
+        "/api/v1/results/highlights",
+        "/api/v1/results/progress",
+        "/api/v1/results",
+    ] {
+        let started = std::time::Instant::now();
+        let (status, body) = send(&app, "GET", route, Value::Null).await;
+        let elapsed = started.elapsed();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        eprintln!("{route}: {elapsed:?} ({count} results)");
+    }
     // Match the complete projection of the exact read, including presentation
     // and the assessment version, before checking a second SQL page.
     let detail_path = format!(

@@ -18,11 +18,11 @@ kinds `result.follow`, `result.comment`, `comment.revise`, `thread.resolve`,
   inclusive `since_ms`/`until_ms`, `limit` (default 20, maximum 100), `cursor`.
   Pages are keyset positions (submitted time, report ID) read with SQL `LIMIT`;
   there is no result-count ceiling. Every page rechecks current authority and
-  retained report provenance, and a page's items are rebuilt concurrently.
+  projects its recorded reports and supplemental feedback in one batched SQL query.
   Cursors bind all filters, identity and size and expire after 15 minutes.
-  `needs_review` inspects at most 1000 results per request and may return a
-  short page with a cursor. At most eight concurrent feed/comment readers per
-  router.
+  `needs_review` inspects at most `global.results.feed.review_scan_limit`
+  results per request (default 1000) and may return a short page with a cursor.
+  At most eight concurrent feed/comment readers per router.
 - GET `/api/v1/results/highlights`, optionally `scope=all_authorized|project`,
   `project_id`, `limit` (default 20, maximum 100), `cursor`: stored highlight
   cards (`HighlightsPage`), newest `delivered_at_ms` first, one indexed query
