@@ -3,6 +3,7 @@ mod antigravity;
 mod auth;
 pub use antigravity::antigravity_usage;
 pub mod inventory;
+mod ollama;
 mod snapshot;
 mod usage;
 use aq_dashboard_contract::{
@@ -343,7 +344,10 @@ impl Collector {
             .as_ref()
             .and_then(|s| s.account_label.clone())
             .unwrap_or_else(|| account.account_reference.clone());
-        let (value, mut partial) = self.cached_value(self.cell(&account), source, now).await;
+        let (value, mut partial) = match ollama::configured_quota(&account, now) {
+            Some(local) => (Some(local), false),
+            None => self.cached_value(self.cell(&account), source, now).await,
+        };
         let reset_credits = value.as_ref().and_then(|v| v.reset_credits.clone());
         let prepaid_credits = value.as_ref().and_then(|v| v.prepaid_credits.clone());
         let windows = value.map(|v| v.windows).unwrap_or_else(|| {
