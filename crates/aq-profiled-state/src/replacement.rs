@@ -740,6 +740,53 @@ mod tests {
     }
 
     #[test]
+    fn obsolete_harness_return_fallback_obeys_retry_budget_and_custody() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../aq-admission/artifacts/preparation-v2.fixture.json"
+        ))
+        .unwrap();
+        let mut manifest: aq_session_protocol::LaunchManifest = serde_json::from_value(
+            fixture["proposal"]["original"]["offered"]["offer"]["manifest"].clone(),
+        )
+        .unwrap();
+        manifest.terminal.input_enabled = true;
+        manifest.harness.harness = Text::new("codex").unwrap();
+        manifest.harness.cli_version = Text::new("0.166.0").unwrap();
+        manifest.harness.adapter.id = Text::new("aq.codex-result-local-adapter").unwrap();
+        let refusal = aq_admission::long_return_refusal(&manifest).unwrap();
+        assert_eq!(refusal.code, "return_harness_ineligible");
+        assert!(refusal.detail().contains("0.166.0"));
+        let prior = failed_prior(900_000);
+        let history = std::slice::from_ref(&prior);
+        let available = assess(history, &budget(), 1_000_000);
+        let replacement = available
+            .replacement()
+            .expect("fallback admits a replacement");
+        assert_eq!(replacement.predecessor, prior.attempt_id);
+        assert!(
+            replacement.needs_release,
+            "custody still belongs to the stopped attempt"
+        );
+        assert_eq!(
+            assess(
+                history,
+                &Limits {
+                    max_attempts: 1,
+                    ..budget()
+                },
+                1_000_000
+            ),
+            Assessment::Blocked("lineage_retry_budget_exhausted")
+        );
+        let mut uncertain = prior;
+        uncertain.effects = Effects::Unknown;
+        assert_eq!(
+            assess(&[uncertain], &budget(), 1_000_000),
+            Assessment::Blocked("replacement_effects_unreconciled")
+        );
+    }
+
+    #[test]
     fn retry_budget_exhaustion_blocks_task() {
         let now = 1_000_000;
         let limits = Limits {

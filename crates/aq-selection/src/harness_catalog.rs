@@ -20,18 +20,21 @@ fn advertises_required(name: &str, harness: &InstalledHarness) -> bool {
             .any(|c| c.id.as_str() == required.id && c.version == required.version)
     })
 }
-/// The catalog transport `harness` uses for `provider` with a server
+/// The catalog route `harness` uses for `provider` with a server
 /// credential of `kind`. A catalog `api_key` route, and the credential-free
 /// (`none`) local endpoint route, is an API-key credential on the server;
 /// every other catalog credential kind is a subscription login.
-fn catalog_transport(harness: &str, provider: &str, kind: CredentialKind) -> Option<Transport> {
+fn catalog_route(
+    harness: &str,
+    provider: &str,
+    kind: CredentialKind,
+) -> Option<&'static aq_harness_catalog::Route> {
     let server_kind = |catalog_kind: &str| match catalog_kind {
         "api_key" | "none" => CredentialKind::ApiKey,
         _ => CredentialKind::SubscriptionLogin,
     };
     (entry(harness).routes.iter())
         .find(|r| r.provider == provider && server_kind(&r.credential_kind) == kind)
-        .map(|r| r.transport)
 }
 /// The provider of the catalog route of `harness` that uses `transport`.
 fn route_provider(harness: &str, transport: Transport) -> &'static str {
@@ -87,7 +90,7 @@ impl OpenCodeRoute {
     /// The catalog routes come first. The Responses proxy, the server's route
     /// for an API key of the subscription route's provider, has no catalog row.
     pub fn resolve(provider: &str, kind: CredentialKind) -> Result<Self, HarnessCatalogError> {
-        match catalog_transport("opencode", provider, kind) {
+        match catalog_route("opencode", provider, kind).map(|r| r.transport) {
             Some(Transport::OpenaiSubscription) => Ok(Self::Subscription),
             Some(Transport::LocalOpenaiCompatible) => Ok(Self::Ollama),
             None if kind == CredentialKind::ApiKey
@@ -139,17 +142,41 @@ pub enum AntigravityRoute {
     GeminiApiProxy,
 }
 impl AntigravityRoute {
+    fn catalog_route(
+        provider: &str,
+        kind: CredentialKind,
+    ) -> Result<(Self, &'static aq_harness_catalog::Route), AntigravityError> {
+        let route = catalog_route("antigravity", provider, kind).ok_or(AntigravityError::Route)?;
+        let transport = match route.transport {
+            Transport::GoogleLoginEgress => Self::Subscription,
+            Transport::GeminiApiProxy => Self::GeminiApiProxy,
+            _ => return Err(AntigravityError::Route),
+        };
+        Ok((transport, route))
+    }
+
     pub fn resolve(provider: &str, kind: CredentialKind) -> Result<Self, AntigravityError> {
-        match catalog_transport("antigravity", provider, kind) {
-            Some(Transport::GoogleLoginEgress) => Ok(Self::Subscription),
-            Some(Transport::GeminiApiProxy) => Ok(Self::GeminiApiProxy),
-            _ => Err(AntigravityError::Route),
-        }
+        Self::catalog_route(provider, kind).map(|(transport, _)| transport)
     }
 }
 pub fn validate_antigravity_model(model: &str) -> Result<(), AntigravityError> {
-    if ANTIGRAVITY_MODELS.contains(&model) {
+    if aq_profiles::roles::model_allowed("antigravity", model) {
         Ok(())
+    } else {
+        Err(AntigravityError::Model)
+    }
+}
+/// Node inventory advertises a union. Only the selected credential's route can run the model.
+pub fn validate_antigravity_model_on_route(
+    provider: &str,
+    kind: CredentialKind,
+    model: &str,
+) -> Result<(), AntigravityError> {
+    let (_, route) = AntigravityRoute::catalog_route(provider, kind)?;
+    let harness = entry("antigravity");
+    if harness.supports_model_on_route(ANTIGRAVITY_VERSION, provider, &route.credential_kind, model)
+    {
+        validate_antigravity_model(model)
     } else {
         Err(AntigravityError::Model)
     }
@@ -197,4 +224,71 @@ pub fn check_opencode_provider(
         "openai" => Ok(()),
         _ => Err("opencode_route_unqualified"),
     }
+}
+
+/// Facts copied from a fresh authenticated report of this runtime’s machine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BundleInventory {
+    pub installed: bool,
+    pub version: String,
+    pub bundle_digest: Option<String>,
+    pub runnable_models: Option<Vec<String>>,
+    pub unsupported_models: Option<Vec<String>>,
+}
+
+/// Catalog sandbox adapters need a verified installed bundle. Old inventory can
+/// run models without a known floor, but never establishes support for a floor.
+pub fn check_model(harness: &InstalledHarness, model: &str) -> Result<(), &'static str> {
+    let Some(catalog) = aq_harness_catalog::catalog().harness(&harness.harness) else {
+        return Ok(());
+    };
+    if !catalog.supports_model(&harness.cli_version, model)
+        || (harness.harness == "antigravity" && validate_antigravity_model(model).is_err())
+    {
+        return Err("harness_model_unsupported");
+    }
+    if catalog.adapter_id != harness.adapter.id.as_str() && harness.bundle.is_none() {
+        return if catalog
+            .model_constraints
+            .minimum_cli_versions
+            .contains_key(model)
+        {
+            Err("harness_model_capability_unknown")
+        } else {
+            Ok(())
+        };
+    }
+    let bundle = harness
+        .bundle
+        .as_ref()
+        .ok_or("harness_bundle_unavailable")?;
+    if !bundle.installed
+        || bundle.version != harness.cli_version
+        || bundle.version != catalog.cli_version
+        || bundle.bundle_digest.as_deref() != Some(catalog.bundle.archive_sha256.as_str())
+    {
+        return Err("harness_bundle_unavailable");
+    }
+    if bundle
+        .unsupported_models
+        .as_ref()
+        .is_some_and(|v| v.iter().any(|m| m == model))
+        || bundle
+            .runnable_models
+            .as_ref()
+            .is_some_and(|v| !v.iter().any(|m| m == model))
+    {
+        return Err("harness_model_unsupported");
+    }
+    if catalog
+        .model_constraints
+        .minimum_cli_versions
+        .contains_key(model)
+        && bundle.runnable_models.is_none()
+        && bundle.unsupported_models.is_none()
+    {
+        return Err("harness_model_capability_unknown");
+    }
+    Ok(())
 }

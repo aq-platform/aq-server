@@ -8,6 +8,7 @@ pub mod config;
 pub mod dashboard_api;
 pub mod dashboard_assets;
 pub mod delegated_permits;
+mod host_exec;
 mod scheduling_diagnostics;
 mod task_workspace_resume;
 pub use aq_delivery as delivery;
@@ -31,6 +32,7 @@ mod owner_gates;
 pub mod panic_guard;
 
 mod credential_reload;
+mod delivery_holds;
 pub mod platform_diagnostics;
 pub mod playbooks;
 pub mod profiled_execution;
@@ -342,6 +344,7 @@ pub fn build_admin_router_with_optional_owners(
         .merge(credential_reload::routes())
         .merge(provider_record_routes())
         .merge(pull_request_interventions::routes())
+        .merge(delivery_holds::routes())
         .merge(notifications::api::routes(state.clone()))
         .merge(observations::api::admin_routes(state.clone()))
         .merge(terminal::api::human_routes(state.clone()))
@@ -466,6 +469,8 @@ fn build_worker_router_inner(
     ));
 
     let supervisor_terminals = manual_agents::supervisor_terminals(&state).1;
+    #[cfg(feature = "scoped_playbooks")]
+    let closure = closure.merge(playbooks::agent_runs::routes());
 
     let router = Router::new()
         .merge(supervisor_terminals)

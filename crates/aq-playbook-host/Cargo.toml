@@ -5,15 +5,16 @@ edition.workspace = true
 publish.workspace = true
 
 [features]
+scoped_playbooks = ["aq-playbooks-runner/scoped_playbooks"]
 # Spec 0017: admits the environment commands of host catalog 2.5.0.
 project_environments = []
 # Epic research-loops: admits the research commands and events of host catalog 2.11.0.
 research_loops = []
 
 [dependencies]
-aq-playbooks-model = { path = "../../vendor/aq-playbooks-c21c35fe/crates/aq-playbooks-model", version = "=0.2.0" }
-aq-playbooks-runner = { path = "../../vendor/aq-playbooks-c21c35fe/crates/aq-playbooks-runner", version = "=0.2.0" }
-aq-playbooks-postgres = { path = "../../vendor/aq-playbooks-c21c35fe/crates/aq-playbooks-postgres", version = "=0.2.0" }
+aq-playbooks-model = { path = "../../vendor/aq-playbooks-e8b8241f/crates/aq-playbooks-model", version = "=0.2.0" }
+aq-playbooks-runner = { path = "../../vendor/aq-playbooks-e8b8241f/crates/aq-playbooks-runner", version = "=0.2.0" }
+aq-playbooks-postgres = { path = "../../vendor/aq-playbooks-e8b8241f/crates/aq-playbooks-postgres", version = "=0.2.0" }
 postgres = "0.19"
 nix = { workspace = true, features = ["process", "signal"] }
 hex.workspace = true

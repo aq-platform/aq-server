@@ -34,10 +34,11 @@ impl Driver {
         actor: Uuid,
         query: DefinitionsQuery,
     ) -> Result<DefinitionsPage> {
-        query.validate(&self.service.namespace)?;
+        let namespace = self.service.inspection_namespace(query.project_id).await?;
+        query.validate(&namespace)?;
         self.service.authorize_inspection(actor).await?;
         let snapshot = self.loaded_definitions.get().ok_or(Error::Unknown)?;
-        let page = snapshot.page(&self.service.namespace, self.service.current_time());
+        let page = snapshot.page(&namespace, self.service.current_time());
         self.service.authorize_inspection(actor).await?;
         Ok(page)
     }

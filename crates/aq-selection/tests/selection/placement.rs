@@ -343,14 +343,19 @@ fn fence_recheck_refuses_frozen_choice_with_selection_reasons() {
 fn node_bundle_advertisement_overrides_template_pins_and_fences_changes() {
     let (catalog, mut input) = fixture();
     let mut placement = sandbox_placement(&input, "obsolete-image-version");
-    placement.node_harnesses = Some(vec![AdvertisedHarness {
-        harness: "codex".into(),
-        version: "fixture-1".into(),
-    }]);
     placement.templates[0].harnesses.clear();
-    input.placement = Some(placement.clone());
+    for version in ["0.166.0", "0.177.3"] {
+        input.node.harnesses[0].cli_version = version.into();
+        placement.node_harnesses = Some(vec![AdvertisedHarness {
+            harness: "codex".into(),
+            version: version.into(),
+        }]);
+        input.placement = Some(placement.clone());
+        let choice = select(&catalog, &input).unwrap().resolved.unwrap().choice;
+        assert_eq!(choice.cli_version, version);
+        assert_eq!(recheck(&placement, &choice), Ok(()));
+    }
     let choice = select(&catalog, &input).unwrap().resolved.unwrap().choice;
-    assert_eq!(recheck(&placement, &choice), Ok(()));
     placement.node_harnesses = Some(vec![]);
     input.placement = Some(placement.clone());
     all_traces_refuse(
@@ -364,8 +369,14 @@ fn node_bundle_advertisement_overrides_template_pins_and_fences_changes() {
     );
     placement.node_harnesses = Some(vec![AdvertisedHarness {
         harness: "codex".into(),
-        version: "fixture-2".into(),
+        version: "0.177.4".into(),
     }]);
+    input.placement = Some(placement.clone());
+    all_traces_refuse(
+        &select(&catalog, &input).unwrap(),
+        CandidateState::Unsupported,
+        "node_missing_selected_harness_version",
+    );
     assert_eq!(
         recheck(&placement, &choice),
         Err("node_missing_selected_harness_version")
@@ -373,7 +384,7 @@ fn node_bundle_advertisement_overrides_template_pins_and_fences_changes() {
     // A template image pin cannot substitute for a missing node bundle.
     placement.templates[0].harnesses = vec![AdvertisedHarness {
         harness: "codex".into(),
-        version: "fixture-1".into(),
+        version: choice.cli_version.clone(),
     }];
     assert_eq!(
         recheck(&placement, &choice),

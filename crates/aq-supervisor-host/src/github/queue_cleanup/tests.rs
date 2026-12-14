@@ -122,9 +122,14 @@ impl Gh for Mutex<Remote> {
             } else {
                 vec![]
             };
+            let page: usize = path.rsplit_once("&page=").unwrap().1.parse().unwrap();
+            let start = (page - 1) * 5;
+            if start + 5 < runs.len() {
+                headers.push_str("Link: <https://api.github.com/next>; rel=\"next\"\n");
+            }
             json!({
                 "total_count":runs.len() + usize::from(matches!(remote.fault, Fault::PartialRunPage)),
-                "workflow_runs":runs,
+                "workflow_runs":runs.iter().skip(start).take(5).collect::<Vec<_>>(),
             })
         } else if let Some((_, target)) = path.split_once("/actions/runs/") {
             let id: u64 = target.split('/').next().unwrap().parse().unwrap();
@@ -508,6 +513,9 @@ mod recorded {
     const MAIN_HEAD: &str = "4d01703a020614161d05bfad3bea51d7c10ddd2c";
     const RUN: &str = include_str!("fixtures/run-48237296995.json");
     const RUNS: &str = include_str!("fixtures/runs-in_progress.json");
+    // Expanded from the two recorded responses above: queued state restored,
+    // live run IDs varied to exercise pagination; repository objects unchanged.
+    const LARGE_RUNS: &str = include_str!("fixtures/runs-queued-large.json");
     const REFS: &str = include_str!("fixtures/matching-refs.json");
     const COMPARE_QUEUE: &str = include_str!("fixtures/compare-b68ef309-304f5fb0.json");
     const COMPARE_MAIN: &str = include_str!("fixtures/compare-b68ef309-4d01703a.json");
@@ -524,6 +532,8 @@ mod recorded {
     struct Recorded {
         dir: tempfile::TempDir,
         old_scrub: bool,
+        large: bool,
+        malformed_last_page: bool,
         cancelled: Mutex<bool>,
         calls: Mutex<Vec<String>>,
     }
@@ -533,6 +543,8 @@ mod recorded {
             Self {
                 dir: tempfile::tempdir().unwrap(),
                 old_scrub,
+                large: false,
+                malformed_last_page: false,
                 cancelled: Mutex::new(false),
                 calls: Mutex::new(Vec::new()),
             }
@@ -557,6 +569,27 @@ mod recorded {
             } else if path.ends_with("/git/matching-refs/heads/gh-readonly-queue") {
                 (200, REFS.into())
             } else if let Some(query) = path.strip_prefix(&format!("{runs}?")) {
+                if self.large {
+                    if !query.contains("status=queued") {
+                        return (200, json!({"total_count":0,"workflow_runs":[]}).to_string());
+                    }
+                    assert!(query.contains("per_page=5&"), "{query}");
+                    let number: usize = query.rsplit_once("&page=").unwrap().1.parse().unwrap();
+                    let mut page: Value = serde_json::from_str(LARGE_RUNS).unwrap();
+                    let runs = page["workflow_runs"].as_array().unwrap();
+                    page["workflow_runs"] = json!(
+                        runs.iter()
+                            .skip((number - 1) * 5)
+                            .take(5)
+                            .collect::<Vec<_>>()
+                    );
+                    let mut body = page.to_string();
+                    assert!(body.len() < 100_000);
+                    if self.malformed_last_page && number == 3 {
+                        body.pop();
+                    }
+                    return (200, body);
+                }
                 if !query.contains("status=in_progress") {
                     return (200, json!({"total_count":0,"workflow_runs":[]}).to_string());
                 }
@@ -582,7 +615,11 @@ mod recorded {
                 if *self.cancelled.lock().unwrap() {
                     (200, RUN.into())
                 } else {
-                    (200, obsolete_in_progress().to_string())
+                    let mut run = obsolete_in_progress();
+                    if self.large {
+                        run["status"] = json!("queued");
+                    }
+                    (200, run.to_string())
                 }
             } else {
                 panic!("unexpected GitHub API call {method} {path}")
@@ -597,9 +634,15 @@ mod recorded {
             let (status, body) = self.body(method, path);
             let date = Utc::now().format("%a, %d %b %Y %H:%M:%S GMT");
             let file = self.dir.path().join("reply");
+            let next = if self.large && path.contains("status=queued") && !path.ends_with("&page=3")
+            {
+                "Link: <https://api.github.com/next>; rel=\"next\"\r\n"
+            } else {
+                ""
+            };
             std::fs::write(
                 &file,
-                format!("HTTP/2.0 {status} OK\r\nDate: {date}\r\n\r\n{body}"),
+                format!("HTTP/2.0 {status} OK\r\nDate: {date}\r\n{next}\r\n{body}"),
             )
             .unwrap();
             let args = [file.to_string_lossy().into_owned()];
@@ -650,6 +693,80 @@ mod recorded {
             row["normal_evidence"]["absent_branch"],
             obsolete_in_progress()["head_branch"]
         );
+    }
+
+    #[tokio::test]
+    async fn recorded_large_queued_page_is_paged_and_only_obsolete_run_is_cancelled() {
+        assert!(LARGE_RUNS.len() > 100_000);
+        let page: Value = serde_json::from_str(LARGE_RUNS).unwrap();
+        let recorded_runs = page["workflow_runs"].as_array().unwrap();
+        assert!(recorded_runs.len() > 7);
+        assert!(recorded_runs.iter().all(|run| {
+            let repository = run["head_repository"].as_object().unwrap();
+            repository.len() == 46 && repository.contains_key("git_commits_url")
+        }));
+        // Also verify the existing bounded native reader keeps a full large body.
+        let mut forge = forge(false);
+        let file = forge.gh.dir.path().join("large");
+        std::fs::write(&file, LARGE_RUNS).unwrap();
+        let reply = execute_raw(
+            Path::new("/bin/cat"),
+            &[file.to_string_lossy().into_owned()],
+            "unused-test-token",
+            Identity::current(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply.stdout, LARGE_RUNS);
+
+        forge.gh.large = true;
+        let journal = History::default();
+        let result = scan(&forge, &journal, false).await.unwrap();
+        let runs = result["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), 11);
+        assert_eq!(runs[0]["run_id"], OBSOLETE);
+        assert_eq!(runs[0]["conclusion"], "cancelled");
+        assert!(runs[1..].iter().all(|run| run["state"] == "advertised_ref"));
+        let calls = forge.gh.calls.lock().unwrap();
+        for page in 1..=3 {
+            assert!(calls.contains(&format!(
+                "GET repos/{REPO}/actions/runs?event=merge_group&status=queued&per_page=5&page={page}"
+            )));
+        }
+        let cancellations: Vec<_> = calls
+            .iter()
+            .filter(|call| call.ends_with("/cancel"))
+            .collect();
+        assert_eq!(
+            cancellations,
+            [&format!("POST repos/{REPO}/actions/runs/{OBSOLETE}/cancel")]
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_later_queued_page_refuses_before_any_cancellation() {
+        let mut forge = forge(false);
+        forge.gh.large = true;
+        forge.gh.malformed_last_page = true;
+        let journal = History::default();
+        let error = scan(&forge, &journal, false).await.unwrap_err().to_string();
+        assert!(
+            error.starts_with(
+                "malformed GitHub queued workflow run inventory page 3: truncated JSON"
+            ),
+            "{error}"
+        );
+        assert!(
+            forge
+                .gh
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|call| !call.ends_with("/cancel"))
+        );
+        assert!(journal.0.lock().unwrap().is_empty());
     }
 
     // The root cause: the generic scrubber turned the recorded comparison into

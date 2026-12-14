@@ -78,6 +78,22 @@ impl AgentCaller {
         params: &mut serde_json::Map<String, Value>,
     ) -> (Decision, Target) {
         use aq_agent_grants::Relation;
+        #[cfg(feature = "scoped_playbooks")]
+        if spec.name.starts_with("playbook.run.")
+            && params
+                .get("project_id")
+                .is_some_and(|p| *p != json!(self.ids.project_id))
+        {
+            return (
+                Decision::Deny(Refusal::error(
+                    RefusalCode::ScopeDenied,
+                    spec.name,
+                    "A task agent can only use its own project",
+                )),
+                Target::Project(self.ids.project_id),
+            );
+        }
+
         let own = self.ids.task_id;
         if aq_command_registry::is_draft_action(spec.name) {
             params

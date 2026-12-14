@@ -1339,7 +1339,7 @@ mod adapters {
         use aq_playbooks_compiler::draft;
         use aq_server::playbooks::driver::Driver;
         let example = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../vendor/aq-playbooks-c21c35fe/crates/aq-playbooks-compiler/authoring-examples/escalate-on-judgment");
+            .join("../../vendor/aq-playbooks-e8b8241f/crates/aq-playbooks-compiler/authoring-examples/escalate-on-judgment");
         let workspace = draft::Workspace::read(&example).unwrap();
         let artifact = draft::seal(&workspace).unwrap();
         let h = host(true, Some(Arc::new(LowRisk))).await;
@@ -2834,6 +2834,63 @@ mod delivery {
             h.stopped(h.other_project, "success");
             let announced = h.asked().await;
             assert_eq!(announced, if installation { 2 } else { 1 });
+        }
+    }
+
+    #[cfg(feature = "scoped_playbooks")]
+    #[tokio::test]
+    async fn scoped_work_read_uses_each_results_project() {
+        let h = delivery(true).await;
+        let pool = h.pool().await;
+        let settings = aq_settings::Service::new(&pool)
+            .with(aq_playbook_authoring::scoped_settings::Settings(&pool));
+        let actor = aq_settings::Actor {
+            caller: aq_settings::Caller::Owner,
+            id: h.f.actor,
+            on_behalf_of: None,
+        };
+        let catalog = aq_playbook_host::project_facts::extend(CatalogProfile::Host10.registry());
+        for (project, names) in [
+            (h.scope.project_id, json!(["correctness"])),
+            (h.other_project, json!(["check", "deployment"])),
+        ] {
+            let key = format!("project.{project}.delivery.required_checks");
+            let current = settings.get(actor.caller, &key, None).await.unwrap();
+            settings
+                .set(
+                    actor,
+                    &aq_settings::Set {
+                        key,
+                        value: names.clone(),
+                        expected_revision: current["revision"].as_str().unwrap().into(),
+                        operation_id: Uuid::new_v4(),
+                        reason: None,
+                    },
+                    h.clock(),
+                )
+                .await
+                .unwrap();
+            let (task, _) = h.stopped(project, "success");
+            let mut intent = h.intent(
+                &format!("scoped-{project}"),
+                "work.read",
+                json!({"subject":{"id":task,"revision":1}}),
+            );
+            intent.command = catalog.commands["work.read"].clone();
+            let result = h.try_run(&intent).await.unwrap();
+            assert_eq!(result.outcome, "observed");
+            intent.command.outcomes["observed"]
+                .validate(&result.output)
+                .unwrap();
+            assert_eq!(result.output["project_facts"]["project_id"], json!(project));
+            assert_eq!(result.output["project_facts"]["required_checks"], names);
+            assert_eq!(
+                result.output["project_facts"]["renumber_migrations"],
+                json!(false)
+            );
+            // The same namespace/grant serves both projects; a historical
+            // read still returns exactly its original output shape.
+            assert!(h.read(task).await.output.get("project_facts").is_none());
         }
     }
 

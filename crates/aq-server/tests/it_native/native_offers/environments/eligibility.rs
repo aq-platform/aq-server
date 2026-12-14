@@ -135,6 +135,7 @@ async fn digest(c: &Case, delivered: usize) -> String {
             offline_after_secs: env.state.config.workers.offline_after_secs,
         },
         false,
+        std::collections::BTreeSet::new(),
         digest_in,
     )
     .await

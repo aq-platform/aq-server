@@ -1,6 +1,6 @@
 //! Generates `DOCKER_LOCAL_PROFILES` from the vendored harness catalog
-//! (spec 0022 §1), so no harness version, adapter, profile or recipe pin is
-//! written in this crate. Every catalog harness is a docker-local executor.
+//! (spec 0022 §1).
+//! Every catalog harness is a docker-local executor.
 use std::fmt::Write;
 
 fn main() {
@@ -17,8 +17,9 @@ fn main() {
     for h in &catalog.harnesses {
         writeln!(
             out,
-            "    DockerLocalProfile {{ harness: {:?}, cli_version: {:?}, adapter: {:?}, profile: {:?}, recipe_id: {:?}, recipe_digest: Some({:?}) }},",
-            h.name, h.cli_version, h.adapter_id, h.result_profile, h.recipe.id, h.recipe.digest
+            "    DockerLocalProfile {{ harness: {:?}, cli_version: {:?}, adapter: {:?}, profile: {:?}, recipe_id: {:?}, recipe_digest: Some({:?}), bundle_recipe: ({:?}, {:?}, {:?}) }},",
+            h.name, h.cli_version, h.adapter_id, h.result_profile, h.recipe.id, h.recipe.digest,
+            h.bundle_recipe.id, h.bundle_recipe.version, h.bundle_recipe.digest
         )
         .unwrap();
     }

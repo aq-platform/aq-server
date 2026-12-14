@@ -1,4 +1,5 @@
 //! Startup-owned configuration. Secret bytes never enter selector snapshots.
+pub mod parser_authorization;
 use aq_selection::{AuthorizedCredential, InstalledHarness, Validate};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, path::PathBuf};
@@ -99,6 +100,7 @@ pub fn owner_attestations(
                 received_at_ms: now_ms,
                 expires_at_ms: now_ms + OWNER_ATTESTATION_TTL_MS,
                 cooldown_until_ms: 0,
+                antigravity_quota: None,
             }
         })
         .collect()

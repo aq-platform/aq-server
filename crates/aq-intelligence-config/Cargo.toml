@@ -20,5 +20,9 @@ zeroize = "1"
 anyhow.workspace = true
 thiserror.workspace = true
 
+tar.workspace = true
+regex.workspace = true
+flate2 = "1"
+
 [dev-dependencies]
 toml.workspace = true

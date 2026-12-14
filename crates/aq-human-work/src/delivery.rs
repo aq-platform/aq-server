@@ -56,7 +56,16 @@ pub async fn waiting(
     }
     if let Ok(Some((result, retained, quiescent))) = store::rework_wait(&mut db, h.attempt_id).await
     {
-        return Some(rework(h.attempt_id, result, retained, quiescent));
+        let mut waiting = rework(h.attempt_id, result, retained, quiescent);
+        if let Ok(Some(evidence)) = sqlx::query_scalar::<_, Value>(
+            "SELECT evidence FROM profiled_auto_settlements WHERE report_id=$1 AND reason='return_harness_ineligible'",
+        ).bind(result).fetch_optional(&mut *db).await {
+            waiting["return_fallback"] = evidence["return_fallback"].clone();
+            if let (Some(message), Some(detail)) = (waiting["message"].as_str(), evidence["detail"].as_str()) {
+                waiting["message"] = json!(format!("{message} {detail}"));
+            }
+        }
+        return Some(waiting);
     }
     let (result, hold) = store::result_wait(&mut db, h.attempt_id).await.ok()??;
     if hold.is_some() && store::hold_overridden(&mut db, h.attempt_id).await.ok()? {

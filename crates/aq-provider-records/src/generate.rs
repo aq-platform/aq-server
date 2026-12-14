@@ -31,7 +31,8 @@ pub struct GeneratedDefinition {
 #[derive(Clone, Debug, Default)]
 pub struct Generated {
     pub credentials: Vec<CredentialConfig>,
-    /// Composite adapter definitions and harness qualifications.
+    /// Composite adapter definitions and harness qualifications, then each
+    /// record's credential profile.
     pub definitions: Vec<GeneratedDefinition>,
     pub harnesses: Vec<InstalledHarness>,
     pub sources: Vec<SourcePolicy>,
@@ -100,6 +101,7 @@ fn composites<'a>(base: &Base<'a>) -> Vec<Composite<'a>> {
 pub fn generate(records: &[Record], base: &Base<'_>) -> Result<Generated> {
     let mut generated = Generated::default();
     let mut names = BTreeSet::new();
+    let mut profiles = Vec::new();
     // Keep the credential order of a registry installed before the cutover.
     for record in records.iter().filter(|r| r.imported_credential.is_some()) {
         generated.credentials.push(record.credential()?);
@@ -109,6 +111,10 @@ pub fn generate(records: &[Record], base: &Base<'_>) -> Result<Generated> {
             continue;
         }
         generated.credentials.push(record.credential()?);
+        profiles.push(GeneratedDefinition {
+            artifact: record.profile()?,
+            body: record.profile_body()?,
+        });
         for h in record.spec.harnesses() {
             names.insert(h.name.as_str());
             sources(&mut generated.sources, base, &record.spec.provider, h)?;
@@ -137,6 +143,8 @@ pub fn generate(records: &[Record], base: &Base<'_>) -> Result<Generated> {
             }
         }
     }
+    // Without its body an offer that uses the record's credential cannot be assembled.
+    generated.definitions.extend(profiles);
     Ok(generated)
 }
 
@@ -145,7 +153,7 @@ pub fn generate(records: &[Record], base: &Base<'_>) -> Result<Generated> {
 fn harness(out: &mut Generated, h: &aq_harness_catalog::Harness, c: &Composite<'_>) -> Result<()> {
     let mut body = c.body.clone();
     body["profile"] = json!(h.result_profile);
-    body["recipe"] = reference(&h.recipe);
+    body["recipe"] = reference(&h.bundle_recipe);
     let body = canonical(body)?;
     let adapter = artifact(&h.adapter_id, &body)?;
     let mut capabilities = c.entry.capabilities.clone();
@@ -163,7 +171,7 @@ fn harness(out: &mut Generated, h: &aq_harness_catalog::Harness, c: &Composite<'
         "schema_version": 1,
         "harness": h.name, "cli_version": h.cli_version,
         "adapter": adapter, "environment": c.entry.environment, "runtime": c.runtime,
-        "recipe": reference(&h.recipe),
+        "recipe": reference(&h.bundle_recipe),
         "bundle": {"archive_sha256": h.bundle.archive_sha256, "binary_sha256": h.bundle.binary_sha256},
         "capabilities": capabilities, "limits": c.entry.limits,
         "catalog_schema_version": aq_harness_catalog::catalog().schema_version,
@@ -173,6 +181,7 @@ fn harness(out: &mut Generated, h: &aq_harness_catalog::Harness, c: &Composite<'
         &qualification,
     )?;
     out.harnesses.push(InstalledHarness {
+        bundle: None,
         template_harness_qualifications: Default::default(),
         ollama_models: Vec::new(),
         harness: h.name.clone(),

@@ -111,17 +111,17 @@ pub fn admit_confinement(
     if harness.harness == "antigravity" {
         crate::harness_catalog::validate_antigravity(harness)
             .map_err(|e| (CandidateState::Unsupported, antigravity_reason(e)))?;
-        let placement = placement.ok_or((
-            CandidateState::Unsupported,
-            "antigravity_placement_not_advertised",
-        ))?;
-        if !container_only(placement.backend) {
-            return Err((
-                CandidateState::Unsupported,
-                "antigravity_confinement_unqualified",
-            ));
+        // A node-owned sandbox registers no placement: like Claude and Codex, its
+        // authenticated snapshot (capability and installed bundle) qualifies the container.
+        if let Some(placement) = placement {
+            if !container_only(placement.backend) {
+                return Err((
+                    CandidateState::Unsupported,
+                    "antigravity_confinement_unqualified",
+                ));
+            }
+            check(placement, harness)?;
         }
-        check(placement, harness)?;
         return require_container(profile, harness);
     }
     if harness.harness == "opencode" {

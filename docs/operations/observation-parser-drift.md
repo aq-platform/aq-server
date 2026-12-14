@@ -12,6 +12,87 @@ records only when its accounting catalog lists that exact reference
 generation's records. The session then has an enrolled source and no accepted
 event. That silence does not show whether the job stopped.
 
+## AQ command path (owner or global supervisor)
+
+Use `observation.parser.check`, `observation.parser.upload`, `observation.parser.release`,
+`observation.parser.authorize`, `observation.parser.rollback`, and
+`observation.parser.verify_fresh` through `aq run <command>`. Their grant is
+`intelligence.admin`. Agents and project supervisors cannot operate them. A
+global supervisor uses its existing owner grant; owner authority and the
+supervisor lease are rechecked inside the mutation transaction.
+
+1. Run `aq run observation.parser.check` with empty params. It reports each
+   unrevoked enrolled node's exact `worker_version`, verified source revision,
+   and the `authorized`, `parser_drift`, `category_claim`, or `no_source`
+   status for Codex and Claude against the effective catalog. `authorized`
+   at the top level is true only when every node's harnesses are authorized.
+   An unknown release has `harnesses: null` and an explicit missing-evidence
+   problem; it is never guessed from the semantic version.
+2. If evidence is missing, call `observation.parser.release` with
+   `worker_version` (exactly as reported by the node, including at least the
+   first eight revision characters), `manifest` containing `source_revision`
+   and `archive_sha256`, `archive_base64` containing the immutable gzip source
+   archive, and `reason`. These are command input bytes, not server-host
+   paths. For the CLI and supervisor tools, first send the archive with
+   `observation.parser.upload`: use one `upload_id` UUID, `kind: "archive"`,
+   `byte_offset: 0` for the first chunk, and `data_base64` containing at most
+   24576 decoded bytes per request. Repeat with the returned `next_offset`;
+   an identical chunk at the same offset is safe to retry. Then pass
+   `upload_id` to `release` instead of `archive_base64`. This keeps every
+   request below the existing CLI/tool limits. The server hashes the archive, recomputes the parser references
+   from its own format and shared source files, and checks capabilities.json
+   and the digest derivation. A version cannot be rebound to different
+   evidence. Repeat this registration for each deployed worker version;
+   it does not itself authorize any parser. Direct REST uploads are bounded
+   to 96 MiB (decoded archive at most 64 MiB); AQ command requests keep their
+   existing 64 KiB bound and use the chunk path. Computed capabilities, actor and reason
+   are retained, not the archive.
+3. Qualify the parser against the selected real CLI as described below.
+   Call `observation.parser.authorize` with `operation_id` (a fresh UUID),
+   `reason`, `qualification` (the schema 1 JSON record below), and
+   `transcript` (the actual CLI JSONL as a string). The transcript digest,
+   CLI metadata, models, usage counters, verified counter and missing-value
+   claims must pass the same rules as the script's `authorize`. The record's
+   `transcript.path` is unused; no host file is read. The transcript body is
+   not retained in the authorization history. For a transcript exceeding
+   the command transport limit, stage chunks with `kind: "transcript"` and
+   pass `transcript_upload_id` instead of `transcript`. Staging is bound to
+   the authenticated actor, capped at 64 MiB per upload and 256 MiB globally,
+   and deleted after successful consumption. Unconsumed chunks older than
+   24 hours are removed by the next upload command. The record and transcript
+   SHA-256 are retained with the
+   authenticated actor, reason, time and returned `change_id`. Retry with
+   the same operation_id and identical bytes. An already authorized parser
+   returns `change_id: null`; a conflicting category claim is refused.
+4. Start a new attempt and run `observation.parser.verify_fresh` with
+   `attempt_id`, `worker_source_revision`, `harness` and `after_ms` (the
+   authorization time or later). It reads and paginates `session.events`
+   itself under the caller's inspection authority, retaining one snapshot
+   cursor. It checks the parser, fresh accepted usage, models, counter basis,
+   unknown reasons, and accounting marks. The response's `verdict` is
+   `verified` or `not verified; roll back the catalog change`; inspect it
+   even when the command transport succeeds. At most 8192 event views are
+   checked, so use a fresh attempt.
+5. To roll back, call `observation.parser.rollback` with a fresh
+   `operation_id`, the authorization's `change_id`, and `reason`. Retry the
+   same operation_id to replay its receipt. The command appends an audited
+   rollback; it never deletes history. Requalification can authorize again
+   under a new change ID. `check` includes the latest 100 changes for audit.
+
+The server merges active DB authorizations with `config.toml` sources on
+each new offer and first source enrollment. It keeps legacy entries and
+priorities, and creates the standard provider/harness source if absent.
+`intelligence.registry.show.observation_catalog` reports this merged catalog.
+Authorization and rollback require neither a config edit nor a restart, and
+survive server restarts. Enrolled generations retain their parser authority,
+including refused generations; authorizing does not repair their history.
+A rollback removes only its DB authorization from future attempts. A parser
+also present in the host config remains authorized by that config.
+
+The sections below retain the archive verification and qualification format
+and the historical host-only procedure. Host config edits still require a
+restart; the AQ command path above does not.
+
 ## The 2026-12-06 Codex drift
 
 | Harness | Catalog (`vault.production.example`) | Worker computes | State |
@@ -30,6 +111,26 @@ The release's `artifacts/capabilities.json` lists the same digest. Its
 `selected_released_cli_qualified` is false. The artifact therefore names the
 parser, but it does not qualify the parser against a real CLI. A digest is
 added to the catalog only after the qualification below.
+
+## The 2026-12-12 Codex drift on worker 05b2ca9a
+
+Worker `05b2ca9af3b95f723471131e47a7b1be6e66d89f` stamps Codex parser
+`codex-rollout-67f0994`, version `0.0.1-engine`, digest
+`a6855e88540d36fff894720f6ee66abd805689fdd7b4823f5ae4d272e343e901`.
+The digest changes because the Codex format now skips auxiliary
+`world_state` and `token_usage_record` rows, and the shared normalizer adds
+the Antigravity format. The worker's test against its recorded Codex 0.166.0
+rollout verifies model attribution and cumulative deltas. Its normalizer tests
+also verify missing counters and suppress repeated totals.
+
+The production example lists this exact reference and category claim beside
+the historical entry with the same priority. For the AQ command workflow
+above, use the release evidence and Codex qualification for this worker
+revision. For the host-only workflow below, pass this revision's manifest
+to `authorize` and apply the printed change to the effective catalog. Run
+`check --harness codex` and the full check for all harnesses deployed from
+that revision. After restart, use a fresh attempt with `verify-fresh`. Roll
+back the host configuration by removing the added entry.
 
 ## 1. Check before deploying a worker or changing the catalog
 
@@ -196,9 +297,9 @@ The supervisor digest reports an attempt whose newest source generation has a
 refusal as an **observation gap**, with the cause
 `observation_refused: <reason>`. The finding names the node sequence and the
 time of the refusal, and says that whether the session still runs is unknown.
-The digest does not list the attempt under "Tasks without progress". A
-`parser` refusal also points to this page. The stall ladder already treats a
-refused source as "observations unavailable" and does not stop the session.
+The digest lists the attempt under "Observation gaps". A `parser` refusal
+also points to this page. The stall ladder treats a refused source as
+"observations unavailable", including when a terminal peer still has contact.
 This finding uses the same no-progress threshold as the stall finding it
 replaces. Check the session's own result or terminal for whether it is still
 working.
@@ -213,7 +314,7 @@ Check the selected offer and the server's effective catalog for each attempt.
 
 | Harness | Offer and enrollment lookup | Repository config evidence |
 | --- | --- | --- |
-| Codex 0.166.0 | `openai` / `codex` | The production example's commented source lists `feadbbde…`. The pinned worker 0.5.1 emits `cc889347…`. The hosted worker reported `a6855e88…` in task a4c7e2b9. |
+| Codex 0.166.0 | `openai` / `codex` | The production example's commented source lists `feadbbde…` and `a6855e88…`. The hosted worker reported `a6855e88…` in task a4c7e2b9. Worker 0.5.1 emits `cc889347…`. |
 | Claude 2.1.318 | `anthropic` / `claude` | The production example's commented source lists `9288a673…`, which matches worker 0.5.1. The historical AQ credential-only example has no accounting source. |
 
 Offer assembly uses `observations::catalog::offer_module`. Enrollment uses

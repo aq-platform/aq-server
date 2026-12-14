@@ -26,7 +26,7 @@ pub trait RoutingPort: Send + Sync {
     async fn environments(&self, project: Uuid) -> Result<host10::Environments>;
 }
 
-pub(super) async fn task_location(
+pub(in crate::playbooks) async fn task_location(
     db: impl PgExecutor<'_>,
     task: Uuid,
 ) -> Result<Option<(Uuid, Uuid)>> {
@@ -182,9 +182,10 @@ impl Service {
         let Ok(task) = Uuid::parse_str(text(subject, "id")?) else {
             return Ok(Err("unknown_task"));
         };
-        let own = (self.namespace.workspace_id, self.namespace.project_id);
+        let own = (self.workspace_id(), self.project_id());
         let (workspace, project) = ports.routing.located(task).await?.unwrap_or(own);
-        let outside = project != own.1 && !self.installation_routing;
+        let outside =
+            project != own.1 && !(self.installation_routing || cfg!(feature = "scoped_playbooks"));
         if outside || !ports.routing.on_router(project).await? {
             return Ok(Err("not_on_router"));
         }
@@ -201,7 +202,7 @@ impl Service {
     ) -> Result<HostResult> {
         let (input, name) = (&intent.input, intent.command.name.as_str());
         if name == "work.read" && self.profile.is_delivery() && intent.command.version != "1.0.0" {
-            return self.read_delivery(tx, input, &intent.command.version).await;
+            return self.read_delivery(tx, intent).await;
         }
         let id = text(&input["subject"], "id")?;
         let asked = input["subject"]["revision"]
@@ -217,10 +218,19 @@ impl Service {
             let (charged, ended) = routing.attempts(task).await?;
             let ours = self.namespace_work(tx, task).await?;
             let facts = WorkFacts::of(&node, ours, charged, ended);
-            return Ok(host_result(
-                "observed",
-                host9::read_output(task, version, &facts),
-            ));
+            let output = host9::read_output(task, version, &facts);
+            #[cfg(feature = "scoped_playbooks")]
+            let output = if aq_playbook_host::project_facts::requested(&intent.command) {
+                let mut output = output;
+                output["project_facts"] =
+                    aq_playbook_authoring::scoped_settings::project_facts(tx, project)
+                        .await
+                        .map_err(|_| Error::Unknown)?;
+                output
+            } else {
+                output
+            };
+            return Ok(host_result("observed", output));
         }
         let stored = host9::route_source(&node["metadata"]);
         let target = RouteTarget {
@@ -334,9 +344,9 @@ impl Service {
     async fn read_delivery(
         &self,
         tx: &mut Transaction<'_, Postgres>,
-        input: &Value,
-        version: &str,
+        intent: &Intent,
     ) -> Result<HostResult> {
+        let (input, version) = (&intent.input, intent.command.version.as_str());
         use aq_playbook_domain::{delivery_store as store, host10};
         let (ports, id) = (self.ports()?, text(&input["subject"], "id")?);
         let asked = input["subject"]["revision"]
@@ -353,7 +363,7 @@ impl Service {
         let Ok(task) = Uuid::parse_str(id) else {
             return refused("unknown_task");
         };
-        let own = (self.namespace.workspace_id, self.namespace.project_id);
+        let own = (self.workspace_id(), self.project_id());
         let fallback = ports.routing.located(task).await?.unwrap_or(own);
         let (latest, at, bound) = store::locate(&*self.delivery, task, fallback).await?;
         let Some(node) = ports.graph.node(at.0, task).await?.filter(|_| bound) else {
@@ -384,6 +394,17 @@ impl Service {
                 (ports.routing.environments(at.1).await?).read_output(output, &node["metadata"])
             }
             _ => output,
+        };
+        #[cfg(feature = "scoped_playbooks")]
+        let output = if aq_playbook_host::project_facts::requested(&intent.command) {
+            let mut output = output;
+            output["project_facts"] =
+                aq_playbook_authoring::scoped_settings::project_facts(tx, at.1)
+                    .await
+                    .map_err(|_| Error::Unknown)?;
+            output
+        } else {
+            output
         };
         Ok(host_result("observed", output))
     }

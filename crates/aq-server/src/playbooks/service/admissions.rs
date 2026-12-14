@@ -3,7 +3,30 @@ use aq_playbook_domain::manual_admission::{EncodedAdmission, replay_admission, v
 
 impl Service {
     pub async fn prepare(&self, actor: Uuid, request: PrepareRequest) -> Result<AdmissionStatus> {
-        if self.profile.is_delivery()
+        self.prepare_for_project(actor, request, self.namespace.project_id)
+            .await
+    }
+    pub async fn prepare_for_project(
+        &self,
+        actor: Uuid,
+        request: PrepareRequest,
+        project: Uuid,
+    ) -> Result<AdmissionStatus> {
+        self.prepare_with_origin(actor, request, project, None)
+            .await
+    }
+    pub(in crate::playbooks) async fn prepare_with_origin(
+        &self,
+        actor: Uuid,
+        request: PrepareRequest,
+        project: Uuid,
+        origin: Option<(Uuid, i64)>,
+    ) -> Result<AdmissionStatus> {
+        if cfg!(feature = "scoped_playbooks") {
+            self.inspection_namespace(Some(project)).await?;
+        }
+        if origin.is_none()
+            && self.profile.is_delivery()
             && request.binding == crate::playbooks::domain::host10::DELIVERY_BINDING
         {
             return Err(Error::Forbidden);
@@ -19,6 +42,11 @@ impl Service {
             &request.request_id.to_string(),
         )?
         .to_string();
+        let key = if cfg!(feature = "scoped_playbooks") {
+            format!("{key}/project/{project}")
+        } else {
+            key
+        };
         let mut tx = self.tx().await?;
         self.namespace_locked(&mut tx).await?;
         let scope = self
@@ -38,8 +66,11 @@ impl Service {
             authority: self.grant_authority(request.grant_id, request.grant_revision, &scope)?,
         };
         let EncodedAdmission { bytes, digest } = EncodedAdmission::new(&engine_request)?;
-        let retained=sqlx::query("SELECT request_digest,status,receipt FROM playbook_admissions WHERE namespace_id=$1 AND generation=$2 AND request_id=$3").bind(self.namespace.namespace_id).bind(self.namespace.generation).bind(request.request_id).fetch_optional(&mut *tx).await?;
+        let retained=sqlx::query("SELECT request_digest,status,receipt,started_by_task,run_depth FROM playbook_admissions WHERE namespace_id=$1 AND generation=$2 AND request_id=$3").bind(self.namespace.namespace_id).bind(self.namespace.generation).bind(request.request_id).fetch_optional(&mut *tx).await?;
         if let Some(row) = retained {
+            if row.get::<Option<Uuid>, _>("started_by_task") != origin.map(|o| o.0) {
+                return Err(Error::Conflict);
+            }
             let status = replay_admission(&row, request.request_id, key, &digest)?;
             tx.commit().await?;
             return Ok(status);
@@ -58,6 +89,11 @@ impl Service {
             )
             .map_err(|_| Error::Unknown)?;
         sqlx::query("INSERT INTO playbook_admissions(namespace_id,generation,request_id,request_digest,engine_key,grant_id,grant_revision,expected_activation_revision,sealed_version,key_id,nonce,ciphertext,created_at_ms,status,binding) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'pending',$14)").bind(self.namespace.namespace_id).bind(self.namespace.generation).bind(request.request_id).bind(digest).bind(&key).bind(request.grant_id).bind(request.grant_revision).bind(request.expected_activation_revision as i64).bind(sealed.version as i32).bind(sealed.key_id).bind(sealed.nonce).bind(sealed.ciphertext).bind(self.now()?).bind(&binding).execute(&mut *tx).await?;
+        if let Some((task, depth)) = origin {
+            sqlx::query("UPDATE playbook_admissions SET started_by_task=$4,run_depth=$5 WHERE namespace_id=$1 AND generation=$2 AND request_id=$3")
+                .bind(self.namespace.namespace_id).bind(self.namespace.generation).bind(request.request_id)
+                .bind(task).bind(depth).execute(&mut *tx).await?;
+        }
         self.check_expiry(&mut tx, request.grant_id).await?;
         tx.commit().await?;
         Ok(AdmissionStatus {

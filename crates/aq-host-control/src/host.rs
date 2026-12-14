@@ -66,6 +66,8 @@ pub struct HostConfig {
     /// Restores `AQ_HOST_PREVIOUS_COMMIT` (or the build before the last
     /// activation) and restarts the service.
     pub rollback: Option<Vec<String>>,
+    /// Optional local socket for the separately isolated host shell.
+    pub exec: Option<crate::exec::Config>,
 }
 fn five() -> u64 {
     5

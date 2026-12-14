@@ -23,7 +23,7 @@ impl NodeEvidence {
     .fetch_all(&state.store.pool)
     .await
     .map_err(db)?;
-        let mut observations = observed(observations, &credentials, node_id)?;
+        let mut observations = observed(observations, &credentials, &loaded, node_id)?;
         let registry_revision = sqlx::query_scalar::<_, i64>(
             "SELECT revision FROM intelligence_registry WHERE singleton=TRUE",
         )
@@ -58,11 +58,25 @@ async fn node_snapshot(state: &AppState, node_id: Uuid) -> Result<CapabilitySnap
             .await
             .map_err(db)?
             .ok_or_else(|| conflict("installed harness/credential evidence unavailable"))?;
-    serde_json::from_value(node).map_err(|_| AppError::Internal)
+    let mut snapshot: CapabilitySnapshot =
+        serde_json::from_value(node).map_err(|_| AppError::Internal)?;
+    if let ExecutionTarget::Worker { node_id, boot_id } = snapshot.target {
+        let mut conn = state.store.pool.acquire().await.map_err(db)?;
+        crate::machine_api::harness_inventory::attach(
+            &mut conn,
+            node_id,
+            boot_id,
+            (state.clock)().timestamp_millis() as u64,
+            &mut snapshot.harnesses,
+        )
+        .await?;
+    }
+    Ok(snapshot)
 }
 pub(super) fn observed(
     observations: Vec<Value>,
     credentials: &[AuthorizedCredential],
+    registry: &config::LoadedRegistry,
     node_id: Uuid,
 ) -> Result<Vec<AvailabilityObservation>> {
     let observations = observations
@@ -70,7 +84,18 @@ pub(super) fn observed(
         .map(serde_json::from_value)
         .collect::<std::result::Result<Vec<AvailabilityObservation>, _>>()
         .map_err(|_| AppError::Internal)?;
-    Ok(relevant(observations, credentials, node_id))
+    let (quota, availability): (Vec<_>, Vec<_>) = observations
+        .into_iter()
+        .partition(|o| o.antigravity_quota.is_some());
+    let mut observations = relevant(availability, credentials, node_id);
+    observations.extend(quota.into_iter().filter(|o| {
+        crate::intelligence::current_antigravity_quota(registry, o)
+            && credentials.iter().any(|credential| {
+                credential.provider == o.scope.provider
+                    && credential.account_reference == o.scope.account_reference
+            })
+    }));
+    Ok(observations)
 }
 async fn eligible_credentials(
     state: &AppState,

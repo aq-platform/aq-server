@@ -1,4 +1,5 @@
 //! Owner-authorized read projection. Graph service credentials never leave AQ.
+mod admission;
 mod commands;
 pub(crate) mod comments;
 pub(crate) mod milestones;
@@ -10,6 +11,7 @@ pub mod offer_waits;
 mod overview;
 mod source_waits;
 pub(crate) mod task_execution;
+pub(crate) mod task_references;
 pub mod task_termination;
 mod work;
 use super::{Runtime, contract};
@@ -122,6 +124,10 @@ pub fn routes(state: &AppState) -> Router<AppState> {
             get(work::work),
         )
         .route(
+            "/api/human/projects/{project}/tasks/{node}/admission",
+            get(admission::read),
+        )
+        .route(
             "/api/human/projects/{project}/tasks/{node}/history",
             get(work::history),
         )
@@ -163,6 +169,24 @@ struct Page {
     limit: Option<u16>,
     cursor: Option<String>,
     q: Option<String>,
+    /// Task pages: one open-task readiness state (`ready`, `running`,
+    /// `waiting`, `held` or `draft`).
+    state: Option<String>,
+    /// Task pages: `updated` (Graph's order, the default) or `readiness`.
+    sort: Option<String>,
+}
+impl Page {
+    fn valid(&self, kind: &str) -> bool {
+        let state = self.state.as_deref();
+        let sort = self.sort.as_deref();
+        let task = kind == "task";
+        state.is_none_or(|s| task && aq_human_work::list_states::ORDER.contains(&s))
+            && sort.is_none_or(|s| task && matches!(s, "updated" | "readiness"))
+    }
+    /// Pages come from the open tasks' readiness instead of Graph's order.
+    fn by_readiness(&self) -> bool {
+        self.state.is_some() || self.sort.as_deref() == Some("readiness")
+    }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -372,6 +396,15 @@ async fn all_tasks(
     let Query(q) = q.map_err(|_| invalid())?;
     let graph = runtime(&s)?;
     let url = graph.url.join("/v1/task-list").map_err(|_| unavailable())?;
+    let mut view = s.clone();
+    view.store.pool = r.pool.clone();
+    let reader = TaskListRead { graph, url };
+    let assess = ListAssess {
+        state: &s,
+        view: &view,
+        pool: &r.pool,
+        requested: stamp(&s),
+    };
     task_list::read(
         task_list::ReadAt {
             pool: &r.pool,
@@ -380,16 +413,67 @@ async fn all_tasks(
         },
         work_owner(&u),
         q,
-        async |body| {
-            graph
-                .human_response(graph.client.post(url).json(&body), 524288)
-                .await
-                .map_err(|_| task_list::Error::Unavailable)
-        },
+        &reader,
+        &assess,
     )
     .await
     .map(Json)
     .map_err(work_error)
+}
+/// Graph's `POST /v1/task-list`, with AQ's service credential.
+struct TaskListRead<'a> {
+    graph: &'a Runtime,
+    url: reqwest::Url,
+}
+impl task_list::GraphRead for TaskListRead<'_> {
+    async fn read(&self, body: Value) -> std::result::Result<Value, task_list::Error> {
+        let request = self.graph.client.post(self.url.clone()).json(&body);
+        self.graph
+            .human_response(request, 524288)
+            .await
+            .map_err(|_| task_list::Error::Unavailable)
+    }
+}
+/// The all-project list's readiness: each project's current record, then the
+/// work read's computation for each open task.
+struct ListAssess<'a> {
+    state: &'a AppState,
+    /// The state with the read pool, for current project records.
+    view: &'a AppState,
+    pool: &'a PgPool,
+    requested: i64,
+}
+impl task_list::Assess for ListAssess<'_> {
+    async fn assess(
+        &self,
+        tasks: Vec<task_list::OpenTask>,
+    ) -> std::result::Result<std::collections::HashMap<Uuid, Value>, task_list::Error> {
+        let mut records = std::collections::HashMap::new();
+        for t in &tasks {
+            if let std::collections::hash_map::Entry::Vacant(entry) = records.entry(t.project) {
+                let record = project_bindings::current(self.view, t.project)
+                    .await
+                    .map_err(|_| task_list::Error::Changed)?;
+                entry.insert(record);
+            }
+        }
+        let mut list = Vec::with_capacity(tasks.len());
+        for t in tasks {
+            let record = &records[&t.project];
+            if record.binding.graph_workspace_id != t.workspace {
+                return Err(task_list::Error::Changed);
+            }
+            list.push(work::ListTask {
+                record,
+                id: t.id,
+                task_state: t.task_state,
+            });
+        }
+        let found = work::list_readiness(self.state, self.pool, self.requested, list)
+            .await
+            .map_err(|_| task_list::Error::Unavailable)?;
+        Ok(found.into_iter().map(|(id, (r, _))| (id, r)).collect())
+    }
 }
 fn runtime(state: &AppState) -> Result<&Runtime> {
     state.agent_access.as_deref().ok_or_else(unavailable)
@@ -411,9 +495,11 @@ async fn list(
     project: Uuid,
     page: Page,
     kind: &str,
+    readiness: bool,
 ) -> Result<Json<Envelope>> {
     let limit = page.limit.unwrap_or(25);
     if !(1..=64).contains(&limit)
+        || !page.valid(kind)
         || page.q.as_ref().is_some_and(|q| {
             q.trim().is_empty() || q.len() > 256 || q.chars().any(char::is_control)
         })
@@ -426,10 +512,21 @@ async fn list(
         project,
         revision: a.record.revision,
         workspace: a.record.binding.graph_workspace_id,
-        kind: kind.into(),
+        // A readiness page's cursor is bound to its state filter and order.
+        kind: match page.by_readiness() {
+            true => format!(
+                "{kind}:{}:{}",
+                page.state.as_deref().unwrap_or("open"),
+                page.sort.as_deref().unwrap_or("updated")
+            ),
+            false => kind.into(),
+        },
         limit,
         q: page.q.clone(),
     };
+    if kind == "task" && page.by_readiness() {
+        return readiness_page(state, r, a, page, binding).await;
+    }
     let mut query = vec![
         ("kind".into(), kind.into()),
         ("limit".into(), limit.to_string()),
@@ -491,7 +588,175 @@ async fn list(
             })
             .collect::<Result<_>>()?;
         data["executions"] = json!(work::executions(&r.pool, project, &ids).await?);
+        if readiness {
+            // Additive on Graph's page: when the open tasks' readiness cannot
+            // be read, the page keeps its rows without the optional fields.
+            let mut rows = data["items"].as_array().ok_or_else(unavailable)?.clone();
+            let shown = async {
+                let open = OpenTasks::read(state, r, &a, binding.q.as_deref()).await?;
+                let counts = open.counts(None);
+                open.show(state, r, &a, &mut rows).await?;
+                Ok::<_, AppError>(counts)
+            };
+            if let Ok(counts) = shown.await {
+                data["items"] = json!(rows);
+                data["state_counts"] = counts;
+            }
+        }
     }
+    finish(state, r, a, data).await
+}
+
+/// The open tasks of one project's filtered task list with the work read's
+/// readiness of each.
+struct OpenTasks {
+    open: task_list::Open,
+    readiness: std::collections::HashMap<Uuid, (Value, Option<Value>)>,
+}
+impl OpenTasks {
+    async fn read(state: &AppState, r: &ReadRuntime, a: &Access, q: Option<&str>) -> Result<Self> {
+        let graph = runtime(state)?;
+        let url = graph.url.join("/v1/task-list").map_err(|_| unavailable())?;
+        let workspaces = std::collections::BTreeSet::from([a.record.binding.graph_workspace_id]);
+        let reader = TaskListRead { graph, url };
+        let open = task_list::open_tasks(&workspaces, q, None, &reader)
+            .await
+            .map_err(work_error)?;
+        if !open.unavailable_workspaces.is_empty() {
+            return Err(unavailable());
+        }
+        let tasks = open.tasks.iter().map(|t| work::ListTask {
+            record: &a.record,
+            id: t.id,
+            task_state: t.task_state.clone(),
+        });
+        let readiness = work::list_readiness(state, &r.pool, a.requested, tasks.collect()).await?;
+        Ok(Self { open, readiness })
+    }
+    fn readiness(&self) -> std::collections::HashMap<Uuid, Value> {
+        let all = self.readiness.iter();
+        all.map(|(id, (r, _))| (*id, r.clone())).collect()
+    }
+    /// Per-state counts as decimal strings.
+    fn counts(&self, filter: Option<&str>) -> Value {
+        task_list::count(
+            &self.open.tasks,
+            &self.readiness(),
+            self.open.complete,
+            filter,
+        )
+        .to_json(|n| json!(n.to_string()))
+    }
+    /// Shows each open task row's state and short reason; a row that opened
+    /// after the enumeration is assessed on its own.
+    async fn show(
+        mut self,
+        state: &AppState,
+        r: &ReadRuntime,
+        a: &Access,
+        rows: &mut [Value],
+    ) -> Result<()> {
+        let open_row = |row: &Value| {
+            matches!(row["task_state"].as_str(), Some("active" | "draft")) && row["retired"] != true
+        };
+        let mut missing = Vec::new();
+        for row in rows.iter().filter(|row| open_row(row)) {
+            let id: Uuid = row["id"]
+                .as_str()
+                .and_then(|v| v.parse().ok())
+                .ok_or_else(unavailable)?;
+            if !self.readiness.contains_key(&id) {
+                let task_state = row["task_state"].as_str().unwrap_or_default().to_owned();
+                missing.push(work::ListTask {
+                    record: &a.record,
+                    id,
+                    task_state,
+                });
+            }
+        }
+        if !missing.is_empty() {
+            let found = work::list_readiness(state, &r.pool, a.requested, missing).await?;
+            self.readiness.extend(found);
+        }
+        for row in rows.iter_mut().filter(|row| open_row(row)) {
+            let id: Option<Uuid> = row["id"].as_str().and_then(|v| v.parse().ok());
+            if let Some((readiness, _)) = id.and_then(|id| self.readiness.get(&id)) {
+                show_state(row, readiness);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A list row's `state` and, when there is one, its short `reason`.
+fn show_state(row: &mut Value, readiness: &Value) {
+    use aq_human_work::list_states;
+    if let Some(state) = list_states::state(readiness) {
+        row["state"] = json!(state);
+        if let Some(reason) = list_states::reason(readiness) {
+            row["reason"] = reason;
+        }
+    }
+}
+
+/// A task page selected and ordered by the open tasks' readiness: `state`
+/// keeps one state, `sort=readiness` orders ready, running, waiting, held,
+/// draft, each most recently updated first.
+async fn readiness_page(
+    state: &AppState,
+    r: &ReadRuntime,
+    a: Access,
+    page: Page,
+    binding: cursor::Binding,
+) -> Result<Json<Envelope>> {
+    use aq_human_work::list_states::{self, Key};
+    let after: Option<Key> = match &page.cursor {
+        Some(token) => {
+            let position = r.cursors.decode(token, &binding, stamp(state))?;
+            Some(serde_json::from_str(&position).map_err(|_| conflict())?)
+        }
+        None => None,
+    };
+    let open = OpenTasks::read(state, r, &a, binding.q.as_deref()).await?;
+    // A state filter or order needs every open task.
+    if !open.open.complete {
+        return Err(unavailable());
+    }
+    let readiness = open.readiness();
+    let entries = task_list::entries(&open.open.tasks, &readiness);
+    let by_state = page.sort.as_deref() == Some("readiness");
+    let filter = page.state.as_deref();
+    let limit = usize::from(binding.limit);
+    let (rows, next) = list_states::page(&entries, filter, by_state, after, limit);
+    let w = binding.workspace;
+    let mut items = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let raw = match &open.readiness[&row.id].1 {
+            Some(node) => node.clone(),
+            None => {
+                let path = format!("/v1/workspaces/{w}/nodes/{}", row.id);
+                runtime(state)?.human_get(&path, &[], 1_000_000).await?
+            }
+        };
+        if raw["id"] != json!(row.id) {
+            return Err(unavailable());
+        }
+        let mut value = node(&raw, w, "task")?;
+        crate::role_settings::show(&mut value, &raw, &a.record.binding.default_role);
+        show_state(&mut value, &readiness[&row.id]);
+        items.push(value);
+    }
+    let next = match next {
+        Some(key) => {
+            let position = serde_json::to_string(&key).map_err(|_| unavailable())?;
+            Some(r.cursors.encode(&binding, &position, stamp(state))?)
+        }
+        None => None,
+    };
+    let ids: Vec<Uuid> = rows.iter().map(|row| row.id).collect();
+    let executions = work::executions(&r.pool, a.record.binding.project_id, &ids).await?;
+    let data = json!({"items":items,"next_cursor":next,"executions":executions,
+        "state_counts":open.counts(filter)});
     finish(state, r, a, data).await
 }
 /// Internal sanitized search adapter; retains the same owner and binding fences.
@@ -515,8 +780,12 @@ pub(crate) async fn search_display(
             limit: Some(32),
             cursor: None,
             q: Some(q.into()),
+            state: None,
+            sort: None,
         },
         kind,
+        // Search hits show no readiness, so they pay none of its reads.
+        false,
     )
     .await?;
     Ok(envelope.data)
@@ -529,7 +798,7 @@ async fn tasks(
     q: std::result::Result<Query<Page>, axum::extract::rejection::QueryRejection>,
 ) -> Result<Json<Envelope>> {
     let Query(q) = q.map_err(|_| invalid())?;
-    list(&s, &r, u, p, q, "task").await
+    list(&s, &r, u, p, q, "task", true).await
 }
 async fn knowledge(
     State(s): State<AppState>,
@@ -539,7 +808,7 @@ async fn knowledge(
     q: std::result::Result<Query<Page>, axum::extract::rejection::QueryRejection>,
 ) -> Result<Json<Envelope>> {
     let Query(q) = q.map_err(|_| invalid())?;
-    list(&s, &r, u, p, q, "knowledge").await
+    list(&s, &r, u, p, q, "knowledge", false).await
 }
 async fn detail(
     s: &AppState,

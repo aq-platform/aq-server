@@ -1819,6 +1819,60 @@
     },
     {
       "cli": [
+        "host",
+        "exec"
+      ],
+      "grant": "host.exec",
+      "kind": "mutation",
+      "name": "host.exec",
+      "owner_only": true,
+      "principals": {
+        "supervisor": {
+          "body": "local",
+          "params_digest": "sha256:488143794dd1646bfe5dc7f744adb369e4ab74c159d10a38ab2dc797c012382c",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "command": {
+                "maxLength": 8192,
+                "minLength": 1,
+                "type": "string"
+              },
+              "cwd": {
+                "description": "Absolute host working directory, or omit for the execution user's home",
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "reason": {
+                "maxLength": 1024,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation_id",
+              "reason",
+              "command"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/v1/commands/host.exec"
+          }
+        }
+      },
+      "summary": "Run a bounded shell command on the AQ host as the dedicated host user. Global supervisor only, off until the owner enables host_exec_enabled in Settings. Supply a reason and operation_id. Repeat the same request to recover its result.",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
         "intelligence",
         "list"
       ],
@@ -3638,6 +3692,588 @@
         }
       },
       "summary": "One notification",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "observation",
+        "parser",
+        "authorize"
+      ],
+      "grant": "intelligence.admin",
+      "kind": "mutation",
+      "name": "observation.parser.authorize",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:b22c2eabe9feda3b09deab9c408e5d984459712f58074da73a88a38bf90b9cc2",
+          "params_schema": {
+            "additionalProperties": false,
+            "oneOf": [
+              {
+                "required": [
+                  "transcript"
+                ]
+              },
+              {
+                "required": [
+                  "transcript_upload_id"
+                ]
+              }
+            ],
+            "properties": {
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "qualification": {
+                "description": "Schema 1 qualification record, as check-observation-parsers.py authorize accepts",
+                "type": "object"
+              },
+              "reason": {
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              },
+              "transcript": {
+                "description": "Actual CLI transcript JSONL bytes; digest and CLI metadata verified; transcript body is not retained in authorization history",
+                "type": "string"
+              },
+              "transcript_upload_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation_id",
+              "qualification",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/intelligence/parsers/authorize"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:b22c2eabe9feda3b09deab9c408e5d984459712f58074da73a88a38bf90b9cc2",
+          "params_schema": {
+            "additionalProperties": false,
+            "oneOf": [
+              {
+                "required": [
+                  "transcript"
+                ]
+              },
+              {
+                "required": [
+                  "transcript_upload_id"
+                ]
+              }
+            ],
+            "properties": {
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "qualification": {
+                "description": "Schema 1 qualification record, as check-observation-parsers.py authorize accepts",
+                "type": "object"
+              },
+              "reason": {
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              },
+              "transcript": {
+                "description": "Actual CLI transcript JSONL bytes; digest and CLI metadata verified; transcript body is not retained in authorization history",
+                "type": "string"
+              },
+              "transcript_upload_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation_id",
+              "qualification",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/intelligence/parsers/authorize"
+          }
+        }
+      },
+      "summary": "Qualify and authorize a release parser for new attempts without restart; owner or global supervisor; retry the same operation_id",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "observation",
+        "parser",
+        "check"
+      ],
+      "grant": "intelligence.admin",
+      "kind": "read",
+      "name": "observation.parser.check",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:d746974fa9afd5e951f76f9af38954b0ad7f436f2120dc974da65e5ee39f856f",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {},
+            "required": [],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/intelligence/parsers/check"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:d746974fa9afd5e951f76f9af38954b0ad7f436f2120dc974da65e5ee39f856f",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {},
+            "required": [],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/intelligence/parsers/check"
+          }
+        }
+      },
+      "summary": "Report parser drift per harness for every enrolled worker revision against the effective catalog; unknown releases require registration",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "observation",
+        "parser",
+        "release"
+      ],
+      "grant": "intelligence.admin",
+      "kind": "mutation",
+      "name": "observation.parser.release",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:e8370d66ecf40c1897abcc8529a85132bfa156388c311483fe2ffa73e009854b",
+          "params_schema": {
+            "additionalProperties": false,
+            "oneOf": [
+              {
+                "required": [
+                  "archive_base64"
+                ]
+              },
+              {
+                "required": [
+                  "upload_id"
+                ]
+              }
+            ],
+            "properties": {
+              "archive_base64": {
+                "description": "Base64 of the immutable gzip source archive; digest checked against manifest",
+                "type": "string"
+              },
+              "manifest": {
+                "properties": {
+                  "archive_sha256": {
+                    "pattern": "^[0-9a-f]{64}$",
+                    "type": "string"
+                  },
+                  "source_revision": {
+                    "pattern": "^[0-9a-f]{40}$",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "source_revision",
+                  "archive_sha256"
+                ],
+                "type": "object"
+              },
+              "reason": {
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              },
+              "upload_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "worker_version": {
+                "maxLength": 64,
+                "type": "string"
+              }
+            },
+            "required": [
+              "worker_version",
+              "manifest",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/intelligence/parsers/release"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:e8370d66ecf40c1897abcc8529a85132bfa156388c311483fe2ffa73e009854b",
+          "params_schema": {
+            "additionalProperties": false,
+            "oneOf": [
+              {
+                "required": [
+                  "archive_base64"
+                ]
+              },
+              {
+                "required": [
+                  "upload_id"
+                ]
+              }
+            ],
+            "properties": {
+              "archive_base64": {
+                "description": "Base64 of the immutable gzip source archive; digest checked against manifest",
+                "type": "string"
+              },
+              "manifest": {
+                "properties": {
+                  "archive_sha256": {
+                    "pattern": "^[0-9a-f]{64}$",
+                    "type": "string"
+                  },
+                  "source_revision": {
+                    "pattern": "^[0-9a-f]{40}$",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "source_revision",
+                  "archive_sha256"
+                ],
+                "type": "object"
+              },
+              "reason": {
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              },
+              "upload_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "worker_version": {
+                "maxLength": 64,
+                "type": "string"
+              }
+            },
+            "required": [
+              "worker_version",
+              "manifest",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/intelligence/parsers/release"
+          }
+        }
+      },
+      "summary": "Register digest-verified worker source archive evidence; computes parsers and checks capability artifact, retaining references only",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "observation",
+        "parser",
+        "rollback"
+      ],
+      "grant": "intelligence.admin",
+      "kind": "mutation",
+      "name": "observation.parser.rollback",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:cf6f4bdbeac642ab0e0e3f9b12068c40d3d11699d24b7cc6635c405701221b21",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "change_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "reason": {
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation_id",
+              "change_id",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/intelligence/parsers/rollback"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:cf6f4bdbeac642ab0e0e3f9b12068c40d3d11699d24b7cc6635c405701221b21",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "change_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "reason": {
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation_id",
+              "change_id",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/intelligence/parsers/rollback"
+          }
+        }
+      },
+      "summary": "Roll back a stored parser authorization for new attempts; existing generations keep their frozen authority; retry the same operation_id",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "observation",
+        "parser",
+        "upload"
+      ],
+      "grant": "intelligence.admin",
+      "kind": "mutation",
+      "name": "observation.parser.upload",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:07b775d60fb082e4aa162d21208e0ad106c77a1d077435fc63bd02386136aa20",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "byte_offset": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "data_base64": {
+                "description": "At most 24576 decoded bytes; retry identical bytes at the same offset",
+                "maxLength": 32768,
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "archive",
+                  "transcript"
+                ]
+              },
+              "upload_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "upload_id",
+              "kind",
+              "byte_offset",
+              "data_base64"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/intelligence/parsers/upload"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:07b775d60fb082e4aa162d21208e0ad106c77a1d077435fc63bd02386136aa20",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "byte_offset": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "data_base64": {
+                "description": "At most 24576 decoded bytes; retry identical bytes at the same offset",
+                "maxLength": 32768,
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "archive",
+                  "transcript"
+                ]
+              },
+              "upload_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "upload_id",
+              "kind",
+              "byte_offset",
+              "data_base64"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/intelligence/parsers/upload"
+          }
+        }
+      },
+      "summary": "Stage bounded archive or transcript chunks for parser qualification; actor-bound and retryable by upload_id and byte_offset; returns next_offset",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "observation",
+        "parser",
+        "verify-fresh"
+      ],
+      "grant": "intelligence.admin",
+      "kind": "read",
+      "name": "observation.parser.verify_fresh",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:0d5aaf83191a887a488a8f8be7733bbc0f5964693face4bed864b3e085814749",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "after_ms": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "attempt_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "harness": {
+                "enum": [
+                  "codex",
+                  "claude"
+                ]
+              },
+              "worker_source_revision": {
+                "pattern": "^[0-9a-f]{40}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "attempt_id",
+              "worker_source_revision",
+              "harness",
+              "after_ms"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/intelligence/parsers/verify-fresh"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:0d5aaf83191a887a488a8f8be7733bbc0f5964693face4bed864b3e085814749",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "after_ms": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "attempt_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "harness": {
+                "enum": [
+                  "codex",
+                  "claude"
+                ]
+              },
+              "worker_source_revision": {
+                "pattern": "^[0-9a-f]{40}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "attempt_id",
+              "worker_source_revision",
+              "harness",
+              "after_ms"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/intelligence/parsers/verify-fresh"
+          }
+        }
+      },
+      "summary": "Verify fresh session.events usage, model attribution, counter basis, unknown reasons and accounting marks under an authorized parser",
       "target": {
         "rule": "own"
       }
@@ -7639,6 +8275,118 @@
         }
       },
       "summary": "Take a pull request of the project's onboarded GitHub repository out of the merge queue with AQ's GitHub App. The pull request stays open. Give a reason to keep in the audit log and the receipt. Running AQ check and merge waits end on the delivery driver's next pass and the playbook holds the result. Retry with the same operation_id (owner or global supervisor)",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "pull-request",
+        "enqueue"
+      ],
+      "grant": "pull_request.admin",
+      "kind": "mutation",
+      "name": "pull_request.enqueue",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:6d54c93f45856cb097e78db83fb4fcc4a753d8b289eef54a6387ed3a9f20ce9f",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "expected_head_sha": {
+                "description": "The full head commit to enqueue",
+                "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$",
+                "type": "string"
+              },
+              "number": {
+                "description": "The pull request number",
+                "maximum": 1000000000,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "operation_id": {
+                "description": "Your ID for this intervention; repeat it to retry safely",
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "description": "The project whose onboarded repository holds the pull request",
+                "format": "uuid",
+                "type": "string"
+              },
+              "reason": {
+                "description": "Why; recorded in the audit log",
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation_id",
+              "project_id",
+              "number",
+              "reason",
+              "expected_head_sha"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/pull-requests/enqueue"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:6d54c93f45856cb097e78db83fb4fcc4a753d8b289eef54a6387ed3a9f20ce9f",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "expected_head_sha": {
+                "description": "The full head commit to enqueue",
+                "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$",
+                "type": "string"
+              },
+              "number": {
+                "description": "The pull request number",
+                "maximum": 1000000000,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "operation_id": {
+                "description": "Your ID for this intervention; repeat it to retry safely",
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "description": "The project whose onboarded repository holds the pull request",
+                "format": "uuid",
+                "type": "string"
+              },
+              "reason": {
+                "description": "Why; recorded in the audit log",
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation_id",
+              "project_id",
+              "number",
+              "reason",
+              "expected_head_sha"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/pull-requests/enqueue"
+          }
+        }
+      },
+      "summary": "Put an open pull request of the project's onboarded GitHub repository into the merge queue with AQ's GitHub App. Give the full expected head SHA and a reason for the audit log. Refuses a changed head. Retry with the same operation_id (owner or global supervisor)",
       "target": {
         "rule": "own"
       }
@@ -14581,7 +15329,7 @@
           }
         }
       },
-      "summary": "List aged pending source reservations without a live owner; defaults to dry run. Set dry_run=false to release the listed reservations. Each call handles at most 64; repeat for further pages",
+      "summary": "Reconcile aged orphaned and settled source exports and delete released aq-git bundles. Defaults to dry run. Set dry_run=false to apply. Each pass handles up to 64 releases and 64 pending deletions",
       "target": {
         "rule": "own"
       }
@@ -16309,6 +17057,82 @@
     {
       "cli": [
         "task",
+        "admission",
+        "inspect"
+      ],
+      "grant": "task.read",
+      "kind": "read",
+      "name": "task.admission.inspect",
+      "owner_only": false,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:6d20f94ae0de624fdac6f3a8ef486cb8a311b55dcd7b0864b654e10ee683279c",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "project_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "task_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "task_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/human/projects/{project}/tasks/{node}/admission"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:6d20f94ae0de624fdac6f3a8ef486cb8a311b55dcd7b0864b654e10ee683279c",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "project_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "task_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "task_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/owner/api/human/projects/{project}/tasks/{node}/admission"
+          }
+        }
+      },
+      "summary": "Inspect one task's worker admission and exclusion evidence",
+      "target": {
+        "param": "task_id",
+        "rule": "task"
+      }
+    },
+    {
+      "cli": [
+        "task",
         "cancel"
       ],
       "grant": "task.cancel",
@@ -16977,6 +17801,328 @@
       "summary": "Delete a task and its relationships; its history is kept",
       "target": {
         "rule": "subject"
+      }
+    },
+    {
+      "cli": [
+        "task",
+        "delivery",
+        "hold"
+      ],
+      "grant": "project.admin",
+      "kind": "mutation",
+      "name": "task.delivery.hold",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:f779fa090aad903dcfd83d47a4fc665fe7941cd418764224cf23e4411a2ee535",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "mode": {
+                "enum": [
+                  "publish",
+                  "queue"
+                ]
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "reason": {
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              },
+              "release_condition": {
+                "maxLength": 512,
+                "minLength": 1,
+                "type": "string"
+              },
+              "task_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "task_id",
+              "operation_id",
+              "mode",
+              "reason",
+              "release_condition"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/projects/{project_id}/tasks/{task_id}/delivery-holds"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:f779fa090aad903dcfd83d47a4fc665fe7941cd418764224cf23e4411a2ee535",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "mode": {
+                "enum": [
+                  "publish",
+                  "queue"
+                ]
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "reason": {
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              },
+              "release_condition": {
+                "maxLength": 512,
+                "minLength": 1,
+                "type": "string"
+              },
+              "task_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "task_id",
+              "operation_id",
+              "mode",
+              "reason",
+              "release_condition"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/projects/{project_id}/tasks/{task_id}/delivery-holds"
+          }
+        }
+      },
+      "summary": "Hold a task before delivery. Publish mode retains the result without publishing it. Queue mode permits a reviewable pull request and requires separate approval before enqueue.",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "task",
+        "delivery",
+        "release"
+      ],
+      "grant": "project.admin",
+      "kind": "mutation",
+      "name": "task.delivery.release",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:da062ed6d9693e4ccfb40557eb2213477c5a980c7aa6681debf4d53f8e8949ae",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "evidence": {
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              },
+              "hold_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "published_head": {
+                "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$",
+                "type": "string"
+              },
+              "pull_request": {
+                "maximum": 1000000000,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "result_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "task_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "task_id",
+              "operation_id",
+              "hold_id",
+              "result_id",
+              "evidence"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/projects/{project_id}/tasks/{task_id}/delivery-holds/release"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:da062ed6d9693e4ccfb40557eb2213477c5a980c7aa6681debf4d53f8e8949ae",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "evidence": {
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              },
+              "hold_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "published_head": {
+                "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$",
+                "type": "string"
+              },
+              "pull_request": {
+                "maximum": 1000000000,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "result_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "task_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "task_id",
+              "operation_id",
+              "hold_id",
+              "result_id",
+              "evidence"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/projects/{project_id}/tasks/{task_id}/delivery-holds/release"
+          }
+        }
+      },
+      "summary": "Attest that a delivery hold's named condition was met for the exact current result and published pull request head. Give evidence and retry with the same operation ID.",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "task",
+        "delivery",
+        "show"
+      ],
+      "grant": "project.admin",
+      "kind": "read",
+      "name": "task.delivery.show",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:6d20f94ae0de624fdac6f3a8ef486cb8a311b55dcd7b0864b654e10ee683279c",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "project_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "task_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "task_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/projects/{project_id}/tasks/{task_id}/delivery-holds"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:6d20f94ae0de624fdac6f3a8ef486cb8a311b55dcd7b0864b654e10ee683279c",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "project_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "task_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "task_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/owner/api/projects/{project_id}/tasks/{task_id}/delivery-holds"
+          }
+        }
+      },
+      "summary": "Inspect a task's delivery holds and exact current approval",
+      "target": {
+        "param": "task_id",
+        "rule": "task"
       }
     },
     {

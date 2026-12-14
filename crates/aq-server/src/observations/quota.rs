@@ -5,11 +5,11 @@ use aq_accounting::wire::ObservationRecord;
 use aq_role_settings::observation::Increase;
 use aq_row_retention::{observation_quota as usage, observation_sources as sources};
 use sqlx::{Postgres, Transaction};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 pub(super) use usage::Held;
 use uuid::Uuid;
 
-/// Admits a batch of `adding` events and bytes on top of the node's retained
+/// Admits a batch of events and bytes on top of the node's retained
 /// totals `used`, under the node ledger lock. When the totals would pass a
 /// limit, the node's ended attempts are released and their share no longer
 /// counts: a node whose attempts finished recovers without operator action.
@@ -17,17 +17,18 @@ pub(super) async fn admit(
     tx: &mut Transaction<'_, Postgres>,
     node: Uuid,
     used: Held,
-    adding: (usize, i64),
+    events: &[&ObservationRecord],
+    bytes: i64,
     now_ms: i64,
 ) -> Result<()> {
     let limits = aq_role_settings::observation_limits(tx).await?.0;
-    let check = |used: Held| {
+    let check = |used: Held, events, bytes| {
         limits.admit_events(
-            Increase::new(used.events, adding.0 as i64),
-            Increase::new(used.bytes, adding.1),
+            Increase::new(used.events, events),
+            Increase::new(used.bytes, bytes),
         )
     };
-    if check(used).is_ok() {
+    if check(used, events.len() as i64, bytes).is_ok() {
         return Ok(());
     }
     let grace = integer(limits.final_drain_grace_ms)?;
@@ -37,7 +38,44 @@ pub(super) async fn admit(
         events: (used.events - released.events).max(0),
         bytes: (used.bytes - released.bytes).max(0),
     };
-    check(live).map_err(Error::Limit)
+    // Charge the incoming records by the same rule as the retained records.
+    // A mixed packet can drain a finished attempt alongside a live one.
+    let attempts: BTreeSet<_> = events
+        .iter()
+        .map(|event| event.body.binding.attempt_id)
+        .collect();
+    let released_attempts: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT attempt_id FROM observation_source_releases WHERE node_id=$1 AND attempt_id=ANY($2)",
+    )
+    .bind(node)
+    .bind(attempts.iter().copied().collect::<Vec<_>>())
+    .fetch_all(&mut **tx)
+    .await?;
+    let live_events = events
+        .iter()
+        .filter(|event| !released_attempts.contains(&event.body.binding.attempt_id))
+        .count();
+    let live_bytes = if attempts.len() == 1 && !released_attempts.is_empty() {
+        0
+    } else {
+        bytes
+    };
+    check(live, live_events as i64, live_bytes).map_err(Error::Limit)
+}
+
+pub(crate) async fn blocked(
+    conn: &mut sqlx::PgConnection,
+    state: &crate::AppState,
+    node: Uuid,
+    grace_ms: u64,
+) -> sqlx::Result<bool> {
+    if state.store.admission.quota_refused_on(node, grace_ms) {
+        return Ok(true);
+    }
+    Ok(usage::pressure(conn, &[node])
+        .await?
+        .get(&node)
+        .is_some_and(|p| p.exhausted()))
 }
 
 /// Adds the batch's events to their attempts' shares, and the packet's byte

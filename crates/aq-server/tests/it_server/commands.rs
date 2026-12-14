@@ -206,7 +206,16 @@ fn mounted() -> BTreeMap<String, BTreeSet<String>> {
             {
                 continue;
             }
+            if !cfg!(feature = "scoped_playbooks") && path.ends_with("playbooks/agent_runs.rs") {
+                continue;
+            }
             if !cfg!(feature = "provider_records") && path.ends_with("src/provider_records.rs") {
+                continue;
+            }
+            // Spec 0023: the playbook library is compiled only with `scoped_playbooks`.
+            if !cfg!(feature = "scoped_playbooks")
+                && path.ends_with("aq-playbook-authoring/src/library.rs")
+            {
                 continue;
             }
             let text = std::fs::read_to_string(&path).unwrap();
@@ -552,7 +561,7 @@ fn milestone_commands_are_published_with_their_scoped_routes() {
     }
     let published: serde_json::Value =
         serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    for name in ["task.milestone.set", "result.present"] {
+    for name in ["task.milestone.set", "result.present", "host.exec"] {
         let expected = document["commands"]
             .as_array()
             .unwrap()

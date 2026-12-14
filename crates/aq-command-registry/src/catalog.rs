@@ -112,6 +112,8 @@ mod collaboration;
 mod dashboard;
 mod identity;
 mod operations;
+#[cfg(feature = "scoped_playbooks")]
+mod playbook_runs;
 #[cfg(feature = "research_loops")]
 mod project_execution;
 mod results;
@@ -129,6 +131,8 @@ pub fn catalog() -> Vec<CommandSpec> {
         automation::COMMANDS,
     ]
     .concat();
+    #[cfg(feature = "scoped_playbooks")]
+    commands.extend_from_slice(playbook_runs::COMMANDS);
     commands.extend(settings::commands());
     commands.extend(operations::held_slot_diagnostics());
     #[cfg(feature = "research_loops")]
@@ -170,6 +174,24 @@ pub fn catalog() -> Vec<CommandSpec> {
         };
         c.supervisor = c.owner.map(|owner| Route { path, ..owner });
     }
+    for c in &mut commands {
+        let path = match c.name {
+            "observation.parser.upload" => "/v1/supervisor/owner/api/intelligence/parsers/upload",
+            "observation.parser.check" => "/v1/supervisor/owner/api/intelligence/parsers/check",
+            "observation.parser.release" => "/v1/supervisor/owner/api/intelligence/parsers/release",
+            "observation.parser.authorize" => {
+                "/v1/supervisor/owner/api/intelligence/parsers/authorize"
+            }
+            "observation.parser.rollback" => {
+                "/v1/supervisor/owner/api/intelligence/parsers/rollback"
+            }
+            "observation.parser.verify_fresh" => {
+                "/v1/supervisor/owner/api/intelligence/parsers/verify-fresh"
+            }
+            _ => continue,
+        };
+        c.supervisor = c.owner.map(|owner| Route { path, ..owner });
+    }
     #[cfg(feature = "project_environments")]
     commands.extend(environments());
     #[cfg(feature = "provider_records")]
@@ -193,6 +215,9 @@ pub fn catalog() -> Vec<CommandSpec> {
                     "/v1/supervisor/read/api/human/projects/{project}/tasks/{node}/graph"
                 }
                 "task.work" => "/v1/supervisor/read/api/human/projects/{project}/tasks/{node}/work",
+                "task.admission.inspect" => {
+                    "/v1/supervisor/read/api/human/projects/{project}/tasks/{node}/admission"
+                }
                 "task.history" => {
                     "/v1/supervisor/read/api/human/projects/{project}/tasks/{node}/history"
                 }

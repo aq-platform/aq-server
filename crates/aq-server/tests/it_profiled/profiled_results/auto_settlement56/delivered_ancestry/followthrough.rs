@@ -293,7 +293,8 @@ async fn supervisor_reuses_exact_attestation_and_recovers_a_lost_graph_answer() 
 pub(super) struct Forge {
     pub(super) head: Arc<Mutex<String>>,
     pub(super) status_head: Arc<Mutex<String>>,
-    check_reads: Arc<AtomicUsize>,
+    pub(super) pause_status: Arc<Mutex<Option<Arc<GitPause>>>>,
+    pub(super) check_reads: Arc<AtomicUsize>,
 }
 
 pub(super) async fn forge(held: &mut Held, pool: &sqlx::PgPool) -> Forge {
@@ -313,6 +314,8 @@ pub(super) async fn forge(held: &mut Held, pool: &sqlx::PgPool) -> Forge {
     let branch = head.clone();
     let status_head = Arc::new(Mutex::new("6".repeat(40)));
     let status_commit = status_head.clone();
+    let pause_status = Arc::new(Mutex::new(None::<Arc<GitPause>>));
+    let status_pause = pause_status.clone();
     let check_reads = Arc::new(AtomicUsize::new(0));
     let reads = check_reads.clone();
     let app = Router::new()
@@ -361,7 +364,14 @@ pub(super) async fn forge(held: &mut Held, pool: &sqlx::PgPool) -> Forge {
             "/repos/aq/fixture/commits/{head}/status",
             get(move || {
                 let sha = status_commit.lock().unwrap().clone();
-                async move { Json(json!({"sha":sha,"statuses":[]})) }
+                let pause = status_pause.lock().unwrap().take();
+                async move {
+                    if let Some(pause) = pause {
+                        pause.entered.notify_one();
+                        pause.resume.notified().await;
+                    }
+                    Json(json!({"sha":sha,"statuses":[]}))
+                }
             }),
         );
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -390,6 +400,7 @@ pub(super) async fn forge(held: &mut Held, pool: &sqlx::PgPool) -> Forge {
     Forge {
         head,
         status_head,
+        pause_status,
         check_reads,
     }
 }
