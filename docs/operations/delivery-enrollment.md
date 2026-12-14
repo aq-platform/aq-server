@@ -8,6 +8,14 @@ One AQ project delivers a code task through one branch, `refs/heads/aq/<task-id>
 2. Inspect a representative pull request's checks on its **head SHA**. Choose jobs that run on every eligible PR, including documentation-only changes. Release jobs triggered only by tags or pushes to the default branch cannot gate that PR. Run the jobs successfully before requiring them.
 3. Require those checks on the default branch, pin the producer of each check, and require the tested branch to be current. Verify the effective rules using `gh api 'repos/{owner}/{repo}/rules/branches/main'` (substitute the default branch). Include classic branch protection in the check when present. Keep AQ subject to the same rules. For `aq-server`, the owner must add GitHub Actions job `deploy tests` to branch protection's required checks; it runs on pull requests and merge groups and checks the combined deployment-name inventory. For `aq-graph`, the pilot requires GitHub Actions jobs `check` and `deployment`. The latter exercises a disposable recovery drill.
 
+### GitHub Free private repositories
+
+When GitHub.com explicitly reports that branch rules require a plan upgrade, AQ independently verifies that the repository is private, the base branch is unprotected and no required checks are configured. An ordinary access denial still stops delivery. Protected-branch operations such as accepting a changed head continue to require actual protection.
+
+Enable GitHub Actions and add a `pull_request` workflow that runs on every PR into the default branch. AQ requires at least one GitHub Actions job on the exact PR head, plus a successful result from every reported job, status and explicitly requested check. Skipped and neutral jobs cannot qualify. AQ rechecks the head before sending the merge. If no eligible CI appears, the checks log explains what to enable and verification fails at the configured deadline.
+
+This gate applies to AQ merges. Other writers can still merge outside AQ on an unprotected branch. Use enforced branch rules where that distinction matters.
+
 ## Prepare central Git and AQ
 
 1. Configure one central aq-git credential profile for the exact repository HTTPS URL. Mint renewable, single-repository App tokens for central Git. Its profile needs contents-write permission. Mount the App key only in the trusted components that mint tokens. The server performs PR operations with the App. Workers access central Git with their own attempt grants. [Central Git credential setup](https://github.com/ElectricJack/aq-git/blob/main/deploy/github-app/README.md)

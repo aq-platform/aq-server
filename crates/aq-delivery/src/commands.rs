@@ -792,6 +792,11 @@ impl Delivery {
                 MergeRefusal::Invalid => Completion::new("not_mergeable", json!({})),
             }),
             Err(GitHubApiError::NotFound) => done(Completion::refused("no_pull_request")),
+            Err(GitHubApiError::ChecksUnavailable(detail)) => done(Completion {
+                diagnostic: Some("github_checks_unavailable"),
+                detail: Some(detail.to_string()),
+                ..Completion::new("not_mergeable", json!({}))
+            }),
             // On replay the adapter reads the PR and checks its head before any PUT.
             // A rate limit is transient: it retries (paced) instead of a final `unreachable`.
             Err(

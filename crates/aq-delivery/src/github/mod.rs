@@ -209,6 +209,11 @@ pub enum GitHubApiError {
     /// 422 with GitHub's message.
     #[error("github_invalid: {message}")]
     Invalid { message: String },
+    /// Only the specific GitHub.com subscription refusal for branch rules.
+    #[error("github_plan: branch rules are unavailable on this plan")]
+    RulesUnavailable,
+    #[error("github_checks_unavailable: {0}")]
+    ChecksUnavailable(&'static str),
     /// Any other non-success status, with GitHub's message.
     #[error("github_status: {status}: {message}")]
     Status { status: u16, message: String },
@@ -231,6 +236,8 @@ impl GitHubApiError {
             Self::AppPermissionMissing => "app_permission_missing",
             Self::PullRequestDraft => "pull_request_draft",
             Self::Invalid { .. } => "invalid",
+            Self::RulesUnavailable => "github_plan",
+            Self::ChecksUnavailable(_) => "github_checks_unavailable",
             Self::Status { .. } => "github_status",
             Self::Transport(_) => "github_transport",
             Self::Protocol(_) => "github_protocol",

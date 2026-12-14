@@ -56,6 +56,7 @@ pub struct CheckRequest<'a> {
     refreshed: Option<Refreshed>,
     owner_id: Option<u64>,
     moved_detail: Option<&'static str>,
+    unavailable: Option<&'static str>,
 }
 impl<'a> CheckRequest<'a> {
     pub fn new(number: u64, required: Option<&'a [String]>, log_bytes: u64) -> Self {
@@ -70,6 +71,7 @@ impl<'a> CheckRequest<'a> {
             refreshed: None,
             owner_id: None,
             moved_detail: None,
+            unavailable: None,
         }
     }
     pub(super) fn for_head(mut self, head: Option<&'a str>, frozen_target: bool) -> Self {
@@ -310,6 +312,21 @@ impl Delivery {
             _ => None,
         };
         let completion = decided.or_else(|| {
+            if now_ms >= deadline_at_ms
+                && let (Some(detail), Some(seen)) = (request.unavailable, seen.as_mut())
+            {
+                // Give Actions the ordinary check window to start. If no
+                // eligible run ever appears, surface a failed verification
+                // instead of an endless sequence of anonymous timeouts.
+                let name: String = detail.chars().take(NAME_BYTES).collect();
+                seen.checks_state = "failed";
+                seen.checks_failed = vec![name.clone()];
+                return Some(Completion {
+                    diagnostic: Some("github_checks_unavailable"),
+                    detail: Some(detail.to_owned()),
+                    ..Completion::new("failed", json!({"names":[name]}))
+                });
+            }
             (now_ms >= deadline_at_ms).then(|| match request.moved_detail {
                 Some(detail) => moved_head("timeout", detail),
                 None => Completion::new("timeout", json!({})),
@@ -473,12 +490,33 @@ impl Delivery {
         if let Break(result) = request.initial(initial, &target.default_branch, seen) {
             return result;
         }
-        let checks = self
+        let checks = match self
             .github
             .checks(&target.github, request.number, request.required)
             .await
-            .inspect_err(|error| unread(request.number, error))
-            .ok()?;
+        {
+            Ok(checks) => checks,
+            Err(error) => {
+                unread(request.number, &error);
+                let detail = match error {
+                    GitHubApiError::ChecksUnavailable(reason) => reason,
+                    GitHubApiError::Status {
+                        status: 401 | 403, ..
+                    } => {
+                        "GitHub denied access. Confirm the App can read branch rules, checks and statuses."
+                    }
+                    _ => return None,
+                };
+                request.unavailable = Some(detail);
+                seen.checks_state = "pending";
+                seen.checks_head = Some(initial.head_sha.clone());
+                seen.checks_log = Some(CheckLog {
+                    head: initial.head_sha.clone(),
+                    tail: detail.to_owned(),
+                });
+                return None;
+            }
+        };
         if let Break(result) = request.checked(&checks, &target.default_branch, (initial, seen)) {
             if checks.pull_request.head_sha != initial.head_sha && request.repair_behind {
                 request.moved_detail =

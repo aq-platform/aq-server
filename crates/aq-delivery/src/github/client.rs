@@ -67,6 +67,7 @@ impl<'a> ApiRequest<'a> {
 pub struct GitHubClient {
     http: reqwest::Client,
     base: Url,
+    pub(super) dotcom: bool,
 }
 
 /// An `http(s)` URL without credentials, query or fragment. A path prefix
@@ -107,7 +108,8 @@ impl GitHubClient {
             .timeout(timeout)
             .build()
             .map_err(|_| GitHubApiError::Transport("cannot build the HTTP client".into()))?;
-        Ok(Self { http, base })
+        let dotcom = base.as_str() == "https://api.github.com/";
+        Ok(Self { http, base, dotcom })
     }
     pub fn base(&self) -> &Url {
         &self.base
@@ -219,6 +221,20 @@ impl GitHubClient {
         let error = map_error(status, &headers, &bytes, Utc::now());
         if let (Some(budget), GitHubApiError::Retryable { reset_at }) = (&mut budget, &error) {
             budget.retry_after(*reset_at, Utc::now());
+        }
+        // A denied request or quota hold must never be read as an empty
+        // ruleset. Only the exact subscription response on the first page
+        // of this GitHub.com endpoint is eligible for further verification.
+        if self.dotcom && get && api.path.contains("/rules/branches/")
+            && api.query.contains(&("page","1"))
+            && matches!(error, GitHubApiError::Status { status: 403, .. })
+            && serde_json::from_slice::<serde_json::Value>(&bytes).is_ok_and(|v| v==serde_json::json!({
+                "message":"Upgrade to GitHub Pro or make this repository public to enable this feature.",
+                "documentation_url":"https://docs.github.com/rest/repos/rules#get-rules-for-a-branch",
+                "status":"403"
+            }))
+        {
+            return Err(GitHubApiError::RulesUnavailable);
         }
         Err(error)
     }
