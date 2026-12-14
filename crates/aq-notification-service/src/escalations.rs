@@ -102,7 +102,7 @@ impl Policy {
         request: OwnerEscalation,
         decision_link: Option<String>,
     ) -> Result<Value> {
-        let request = request.normalized(crate::platform_diagnostics::scrub)?;
+        let request = request.normalized(crate::scrub)?;
         let row = sqlx::query("SELECT binding->>'name' AS name,(binding->>'graph_workspace_id')::uuid AS workspace_id FROM project_execution_bindings WHERE project_id=$1 AND binding->>'enabled'='true'")
             .bind(request.project_id).fetch_optional(&self.service().pool).await?.ok_or(Error::NotFound)?;
         let workspace: Uuid = row.get("workspace_id");

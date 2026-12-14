@@ -9,6 +9,7 @@ publish.workspace = true
 autotests = false
 
 [dependencies]
+aq-notification-service = { path = "../aq-notification-service" }
 aq-settings = { path = "../aq-settings" }
 aq-supervisor-control = { path = "../aq-supervisor-control" }
 aq-host-control = { path = "../aq-host-control" }

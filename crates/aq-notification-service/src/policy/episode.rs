@@ -126,7 +126,7 @@ impl Policy {
     /// due, if any. Replaying a source event returns the same outcome.
     pub async fn observe(&self, event: Event) -> Result<Value> {
         let subject = event.subject_key().ok_or(Error::Invalid)?;
-        let hash = crate::notifications::persistence::digest(&("policy-event/1", &event))?;
+        let hash = crate::persistence::digest(&("policy-event/1", &event))?;
         let mut tx = self.service.pool.begin().await?;
         lock(&mut tx).await?;
         let replay = replay(&mut tx, event.source_event_id).await?;

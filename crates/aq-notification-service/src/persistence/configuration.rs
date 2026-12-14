@@ -1,5 +1,5 @@
 use super::*;
-use crate::notifications::config::Endpoint;
+use crate::config::Endpoint;
 use sqlx::postgres::PgRow;
 
 struct Installation<'a> {
