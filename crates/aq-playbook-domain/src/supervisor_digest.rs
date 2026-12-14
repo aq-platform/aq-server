@@ -482,7 +482,11 @@ fn project_findings(
             ),
         ));
     }
-    for h in sources.holds.iter().filter(|h| mine(h.project)) {
+    for h in sources
+        .holds
+        .iter()
+        .filter(|h| mine(h.project) && crate::hold_notice::actionable(&h.reason))
+    {
         let reason = clean(&h.reason);
         let detail = format!(
             "task {}, attempt {}: held for {}",

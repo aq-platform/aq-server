@@ -238,3 +238,158 @@ fn oversized_body_fits_terminal_with_attachment_and_byte_continuation() {
     assert_eq!(m["attachments"], p.messages[0]["attachments"]);
     assert_eq!(m["complete"], false);
 }
+
+#[test]
+fn events_coalesce_at_the_interval_boundary_into_one_input() {
+    let limits = SupervisorLimits {
+        inputs_per_hour: 0,
+        event_wake_interval_ms: 100,
+        ..Default::default()
+    };
+    let event = mail(false, json!({"kind":"system","component":"digest"}));
+    let mut delivery = Delivery::default();
+    assert!(!delivery.withheld(&limits, 1000, &[&event]));
+    let mut first = page(&["first event"]);
+    first.messages[0]["sender"] = event.sender.clone();
+    delivery.record_events(1000, &first);
+    // More events stay queued; checking the queue never slides the deadline.
+    for now in [1001, 1050, 1099] {
+        assert!(delivery.withheld(&limits, now, &[&event, &event]));
+    }
+    assert!(!delivery.withheld(&limits, 1100, &[&event, &event]));
+    let mut batch = page(&["event two", "event three"]);
+    for message in &mut batch.messages {
+        message["sender"] = event.sender.clone();
+        message["recipient"] = json!({"kind":"supervisor_inbox"});
+    }
+    let line = prepare_input(Uuid::nil(), &mut batch, &delivery).unwrap();
+    let input: Value = serde_json::from_str(line.strip_prefix(INLINE_PREFIX).unwrap()).unwrap();
+    assert_eq!(input["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(input["messages"][0]["body"], "event two");
+    assert_eq!(input["messages"][1]["body"], "event three");
+    delivery.record_events(1100, &batch);
+    assert!(delivery.withheld(&limits, 1101, &[&event]));
+    assert!(!delivery.withheld(&limits, 1200, &[&event]));
+    // An owner may turn batching off without restarting the controller.
+    assert!(!delivery.withheld(
+        &SupervisorLimits {
+            event_wake_interval_ms: 0,
+            ..limits
+        },
+        1101,
+        &[&event]
+    ));
+}
+
+#[test]
+fn immediate_paths_bypass_both_limits_and_do_not_slide_the_event_deadline() {
+    let limits = SupervisorLimits {
+        inputs_per_hour: 1,
+        event_wake_interval_ms: 100,
+        ..Default::default()
+    };
+    let mut delivery = Delivery {
+        inputs: vec![1000],
+        last_input: Some(1000),
+        last_event_input: Some(1000),
+        ..Default::default()
+    };
+    for sender in [
+        json!({"kind":"owner"}),
+        json!({"kind":"central_supervisor"}),
+        json!({"kind":"system","component":"supervisor_question_answer"}),
+    ] {
+        let urgent = mail(sender["kind"] == "owner", sender.clone());
+        assert!(!delivery.withheld(&limits, 1001, &[&urgent]));
+        let event = mail(false, json!({"kind":"system","component":"digest"}));
+        assert!(!delivery.withheld(&limits, 1001, &[&event, &urgent]));
+        let mut p = page(&["immediate reply"]);
+        p.messages[0]["sender"] = sender;
+        delivery.record_events(1001, &p);
+        assert_eq!(delivery.last_event_input, Some(1000));
+    }
+    // The component exemption belongs only to authenticated system senders.
+    let spoof = mail(
+        false,
+        json!({"kind":"agent","component":"supervisor_question_answer"}),
+    );
+    assert!(delivery.withheld(&limits, 1001, &[&spoof]));
+}
+
+#[test]
+fn event_deadline_survives_journal_recovery_and_old_journals_still_read() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let mut delivery = Delivery {
+        last_event_input: Some(1234),
+        ..Default::default()
+    };
+    delivery.save(root.path(), Some(Uuid::new_v4())).unwrap();
+    assert_eq!(
+        Delivery::read(root.path()).unwrap().last_event_input,
+        Some(1234)
+    );
+    let mut old = serde_json::to_value(&delivery).unwrap();
+    old.as_object_mut().unwrap().remove("last_event_input");
+    assert_eq!(
+        serde_json::from_value::<Delivery>(old)
+            .unwrap()
+            .last_event_input,
+        None
+    );
+}
+
+#[test]
+fn aq_managed_waits_do_not_wake_but_stay_in_the_readable_stream() {
+    let mut p = page(&["AQ is watching", "action required"]);
+    p.messages[0]["sender"] = json!({"kind":"system","component":"delivery_wait"});
+    let cursors = (p.owner_cursor, p.inbox_cursor);
+    discard_delivered(&mut p, 0);
+    assert_eq!(p.messages.len(), 1);
+    assert_eq!(p.messages[0]["body"], "action required");
+    assert_eq!((p.owner_cursor, p.inbox_cursor), cursors);
+    p.messages[0]["sender"] = json!({"kind":"system","component":"delivery_wait"});
+    discard_delivered(&mut p, 0);
+    assert!(p.messages.is_empty());
+    assert_eq!((p.owner_cursor, p.inbox_cursor), cursors);
+}
+
+#[test]
+fn immediate_replies_delivered_ahead_of_events_are_not_delivered_twice() {
+    let mut p = page(&["pending event", "reply already delivered", "new reply"]);
+    p.messages[0]["sender"] = json!({"kind":"system","component":"digest"});
+    p.messages[1]["sender"] = json!({"kind":"central_supervisor"});
+    p.messages[2]["sender"] = json!({"kind":"system","component":"supervisor_question_answer"});
+    discard_delivered(&mut p, 2);
+    assert_eq!(p.messages.len(), 2);
+    assert_eq!(p.messages[0]["body"], "pending event");
+    assert_eq!(p.messages[1]["body"], "new reply");
+    // The independent urgent cursor is journaled with its input as well.
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let mut delivery = Delivery {
+        immediate_cursor: 2,
+        inbox_cursor: 0,
+        ..Default::default()
+    };
+    delivery.save(root.path(), Some(Uuid::new_v4())).unwrap();
+    let recovered = Delivery::read(root.path()).unwrap();
+    assert_eq!((recovered.immediate_cursor, recovered.inbox_cursor), (2, 0));
+}
+
+#[test]
+fn replies_beyond_a_full_event_page_bypass_the_backlog_without_skipping_events() {
+    let mut ordinary = page(&["pending event"]);
+    ordinary.messages[0]["sender"] = json!({"kind":"system","component":"digest"});
+    ordinary.has_more = true;
+    let mut urgent = page(&["escalation reply"]);
+    urgent.messages[0]["sender"] = json!({"kind":"central_supervisor"});
+    let (chosen, independent) = prioritize(ordinary, urgent);
+    assert!(independent);
+    assert_eq!(chosen.messages[0]["body"], "escalation reply");
+    // A reply already represented in the ordinary page releases the whole batch.
+    let ordinary = page(&["owner", "event"]);
+    let mut urgent = page(&["owner"]);
+    urgent.messages = vec![ordinary.messages[0].clone()];
+    let (chosen, independent) = prioritize(ordinary, urgent);
+    assert!(!independent);
+    assert_eq!(chosen.messages.len(), 2);
+}

@@ -176,7 +176,7 @@ fn an_operation_stuck_running_is_found_at_the_setting_and_grouped_by_kind() {
 }
 
 #[test]
-fn every_hold_is_found_and_unstarted_holds_are_attempts_that_never_started() {
+fn actionable_holds_are_found_and_aq_managed_waits_are_silent() {
     let hold = |task, reason: &str, cause: Option<&str>| Hold {
         project: P,
         task: id(task),
@@ -192,6 +192,9 @@ fn every_hold_is_found_and_unstarted_holds_are_attempts_that_never_started() {
             hold(3, "returns_exhausted", None),
             hold(4, "launch_closure_pending", None),
             hold(5, "stopped_without_result", None),
+            hold(6, "publish_conflict", None),
+            hold(7, "replacement_effects_unreconciled", None),
+            hold(8, "replacement_source_retention_unknown", None),
         ],
         ..sources()
     };
@@ -212,10 +215,7 @@ fn every_hold_is_found_and_unstarted_holds_are_attempts_that_never_started() {
         .iter()
         .map(|f| f.cause.as_str())
         .collect();
-    assert_eq!(
-        unstarted,
-        ["launch_closure_pending", "stopped_without_result"]
-    );
+    assert_eq!(unstarted, ["stopped_without_result"]);
 }
 
 #[test]

@@ -260,9 +260,14 @@ impl Service {
         if !told {
             let now = self.now()?;
             let at = u64::try_from(now).map_err(|_| Error::Invalid)?;
-            use crate::agent_access::supervisor_conversation::system_message_in;
-            let message = system_message_in(&mut tx, Some(project), &body, at);
-            let message = message.await.map_err(|error| match error {
+            use crate::agent_access::supervisor_conversation::{system_message_in, system_wait_in};
+            let wakes = decisions::notification_wakes(&mut tx, origin).await?;
+            let message = if wakes {
+                system_message_in(&mut tx, Some(project), &body, at).await
+            } else {
+                system_wait_in(&mut tx, Some(project), &body, at).await
+            };
+            let message = message.map_err(|error| match error {
                 crate::error::AppError::BadRequest(_) => Error::Invalid,
                 crate::error::AppError::Maintenance(_) => Error::Overloaded,
                 _ => Error::Unknown,
