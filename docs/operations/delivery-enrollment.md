@@ -2,6 +2,18 @@
 
 One AQ project delivers a code task through one branch, `refs/heads/aq/<task-id>`, and one pull request into the repository's default branch. Start enrollment with a single task. Widen it after AQ has recorded the merge and a dependent task has started from a commit containing that merge. [Delivery specification](../specs/0019-integrated-delivery.md)
 
+## Add a project in the dashboard
+
+On a configured installation, go to **Settings → Projects → Add project** as the owner. Choose an existing repository with a default branch or create a private repository. Choose the installed GitHub owner, repository name, project name, worker environment and execution defaults. For new repositories the GitHub App path requires a free name and creates a README on main. The existing-repository path reads the default branch from GitHub.
+
+AQ provisions a Graph workspace, registers and syncs the central Git repository, installs a project binding, and enables execution and pull request delivery for this binding generation. New tasks are eligible immediately. The installation's optional task allowlist still applies. Use a delivery playbook that accepts enrolled projects. Configuring the installation is a one-time step. The dashboard needs Graph workspace provisioning with the configured bootstrap identity, terminal protection, source retention, profiled execution, GitHub delivery, central Git smart HTTP, and a working GitHub connection. Credentials stay on the host. No project-specific vault edit or restart is needed.
+
+For an interrupted setup, choose **Resume adding project** and **Retry same operation**. AQ reuses the original identifiers and resumes from the saved step. For a refusal, correct the problem before submitting a new request. An existing name requires the existing-repository flow when using the GitHub App.
+
+Use **Configure** to change the display name and defaults. Use **Stop project** to prevent new launches. Before **Delete project**, settle held attempts, pending deliveries and open operations. Confirm the name and provide the removal reason. AQ keeps the history, the Graph workspace and the GitHub repository. Connecting the same repository again creates a fresh project.
+
+The owner API exposes choices at `GET /api/repositories/projects`. To register, send `POST /api/repositories/projects` with a new operation UUID, mode (`existing` or `create`), name, github (owner and name), credential_profile, environment, default_role and default_intelligence. Reuse the identical request on an incomplete receipt. Only a bound receipt with execution enabled confirms setup.
+
 ## Prepare GitHub
 
 1. Give the existing AQ GitHub App installation access to the repository. Verify its canonical owner/name, numeric repository ID, default branch and permitted merge methods with `gh api 'repos/{owner}/{repo}'` from the target checkout. AQ needs to create and update pull requests, read checks and branch rules, and write contents. An installation token scoped to the repository should be able to read its metadata and applicable rules.
@@ -44,7 +56,7 @@ project_allowlist = ["<project UUID>"]
 task_allowlist = ["<first task UUID>"]
 ```
 
-The lists intersect when both are present. An empty project list disables new delivery attempts installation-wide. An empty task list also disables new delivery attempts. Omitting the task list opts listed projects into delivery for all their new tasks. An attempt keeps the route recorded with its grant through worker restart and subsequent enrollment changes.
+The task list applies to both the configured project list and dashboard enrollments. An empty project list leaves only dashboard enrollments. An empty task list disables new delivery attempts. Omitting the task list enables delivery for all new tasks of enrolled projects. An attempt keeps the route recorded with its grant through worker restart and subsequent enrollment changes.
 
 Watch AQ publish the task branch, open or recover the PR, observe all required checks on the candidate SHA and merge under branch protection. Compare GitHub's actual merge commit to AQ's persisted merge evidence. Verify the remote and central task refs are gone, and Graph has acknowledged completion. A manual merge cannot exercise these steps. For the first dependent task, verify that the retained checkout includes the recorded merge. Exercise repair on a failed check and reconciliation after a lost merge reply on an isolated stack.
 

@@ -2,7 +2,7 @@ use super::*;
 use aq_delivery::repository_onboarding::app::{PROFILE, refresh};
 use std::{fs, os::unix::fs::PermissionsExt};
 
-async fn configured() -> Onboarding {
+pub(super) async fn configured() -> Onboarding {
     use rsa::pkcs1::{EncodeRsaPrivateKey, LineEnding};
     let mut o = onboarding().await;
     let dir = o._dir.path();

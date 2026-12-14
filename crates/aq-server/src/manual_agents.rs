@@ -50,7 +50,6 @@ pub(super) fn service(state: &AppState) -> Service {
         config.server.public_origin.clone(),
         matches!(config.auth, crate::config::AuthConfig::Dev { .. }),
     );
-    #[cfg(feature = "research_loops")]
     let service = {
         let state = state.clone();
         service.load_project_sources(Arc::new(move || {

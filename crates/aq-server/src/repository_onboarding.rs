@@ -27,6 +27,7 @@ pub use wire::{
 };
 
 mod advance;
+mod projects;
 use advance::advance;
 
 type Result<T> = std::result::Result<T, AppError>;
@@ -40,6 +41,10 @@ const RESERVED: [&str; 5] = [
 
 pub fn admin_routes() -> Router<AppState> {
     Router::new()
+        .route(
+            "/api/repositories/projects",
+            get(projects::options).post(projects::register),
+        )
         .route("/api/repositories/onboard", post(route))
         .route("/api/repositories/onboard/{operation_id}", get(show))
         .route("/api/repositories/adopt", post(adopt_route))

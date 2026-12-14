@@ -1350,7 +1350,8 @@ async fn offers(
             skipped.insert(task.task_id);
             continue;
         }
-        let enrolled = super::super::delivery_enrolled(state, policy.project_id, task.task_id);
+        let enrolled =
+            super::super::delivery_enrolled(state, policy.project_id, task.task_id).await?;
         let replacement = assessment.replacement().cloned();
         // R6: a successor's hold is recorded against the attempt count read before its refusal.
         let successor = match &replacement {

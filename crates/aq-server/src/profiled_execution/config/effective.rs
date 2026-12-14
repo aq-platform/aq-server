@@ -1,15 +1,12 @@
 //! Project policy reads with stored entries taking precedence over the vault.
 use super::{ProjectPolicy, ProjectPolicyRecord};
-#[cfg(feature = "research_loops")]
 use crate::error::db;
 use crate::{AppState, error::AppError};
 use sqlx::PgExecutor;
 use uuid::Uuid;
 
-#[cfg(feature = "research_loops")]
-use aq_research::project_execution as stored;
+use aq_delivery::project_execution as stored;
 
-#[cfg(feature = "research_loops")]
 pub(crate) fn tables(_state: &AppState) -> bool {
     const PROJECT_EXECUTION_FORMAT: u32 = 271;
     #[cfg(feature = "test-support")]
@@ -27,7 +24,6 @@ pub(crate) async fn projects<'e>(
     let Some(config) = &state.config.profiled_execution else {
         return Ok(Vec::new());
     };
-    #[cfg(feature = "research_loops")]
     if tables(state) {
         return stored::with_overrides(_db, &config.projects, |p| p.project_id).await;
     }
@@ -53,7 +49,6 @@ pub(crate) async fn project<'e>(
     let Some(config) = &state.config.profiled_execution else {
         return Ok(None);
     };
-    #[cfg(feature = "research_loops")]
     if tables(state)
         && let Some(entry) = stored::entry(_db, id).await?
     {
@@ -76,7 +71,6 @@ pub(crate) async fn record<'e>(
         .profiled_execution
         .as_deref()
         .ok_or_else(|| AppError::Conflict("profiled project policy not configured".into()))?;
-    #[cfg(feature = "research_loops")]
     if tables(state)
         && let Some(entry) = stored::entry::<ProjectPolicy>(_db, id).await.map_err(db)?
     {
@@ -90,7 +84,6 @@ pub(crate) async fn record<'e>(
 
 /// Lock the binding even for a vault entry. A concurrent first override needs
 /// the binding's exclusive lock before it can change the project's authority.
-#[cfg(feature = "research_loops")]
 pub(crate) async fn stored_record_locked(
     state: &AppState,
     conn: &mut sqlx::PgConnection,

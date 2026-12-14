@@ -23,6 +23,7 @@ const SECRET: &str = "github_pat_synthetic_never_logged_0000";
 
 #[derive(Default)]
 struct Fake {
+    allow_profiles: bool,
     branch: String,
     tree: Vec<Value>,
     signing: bool,
@@ -284,6 +285,7 @@ async fn onboard(o: &Onboarding, body: Value) -> (StatusCode, Value) {
 mod app;
 mod create;
 mod onboard;
+mod projects;
 
 fn adopt_request(op: Uuid) -> Value {
     json!({"operation_id":op,"project_id":Uuid::from_u128(1),"repository_id":Uuid::from_u128(2),
