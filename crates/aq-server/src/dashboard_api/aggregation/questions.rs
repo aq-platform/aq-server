@@ -5,7 +5,13 @@ use super::*;
 /// Pending questions of the listed projects, oldest asked first, with the
 /// choices and recommendation of a supervisor's escalation of the current
 /// revision, when one was recorded.
-const OPEN: &str = "SELECT q.decision_id,q.decision_revision,q.project_id,q.task_id,q.question,q.created_at_ms,q.options,e.choices AS escalated,e.recommended_choice FROM question_decisions q LEFT JOIN owner_decision_escalations e ON e.decision_id=q.decision_id AND e.revision=q.decision_revision AND e.subject_kind='question' WHERE q.state='pending' AND q.project_id=ANY($1) ORDER BY q.created_at_ms,q.decision_id LIMIT 101";
+// Sample visible questions first so dismissed reminders cannot fill the
+// bounded window. Keep the source total inclusive for the Decisions badge.
+const OPEN: &str = "SELECT q.decision_id,q.decision_revision,q.project_id,q.task_id,q.question,q.created_at_ms,q.options,e.choices AS escalated,e.recommended_choice FROM question_decisions q LEFT JOIN owner_decision_escalations e ON e.decision_id=q.decision_id AND e.revision=q.decision_revision AND e.subject_kind='question' WHERE q.state='pending' AND q.project_id=ANY($1) ORDER BY EXISTS (
+    SELECT 1 FROM dashboard_attention_dismissals d WHERE d.principal_id=$2
+    AND d.attention_id='question:'||q.decision_id::text||':'||q.project_id::text
+    AND d.expected_revision=q.decision_revision::text
+), q.created_at_ms,q.decision_id LIMIT 101";
 
 impl OverviewRead<'_> {
     pub(super) async fn questions(&self, mounted: bool) -> Result<Contribution> {
@@ -16,6 +22,7 @@ impl OverviewRead<'_> {
         let mut transaction = tx(&self.request.runtime).await?;
         let rows = sqlx::query(OPEN)
             .bind(&self.ids)
+            .bind(self.request.user.id)
             .fetch_all(&mut *transaction)
             .await?;
         transaction.commit().await?;
