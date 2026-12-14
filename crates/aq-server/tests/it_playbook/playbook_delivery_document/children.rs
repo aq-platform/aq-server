@@ -399,6 +399,44 @@ async fn a_builtin_source_saves_calls_replaces_and_rolls_back_its_children() {
     assert_eq!(view["children"], initial["children"]);
     assert_bindings(&driver, &initial).await;
 
+    // Restoring uses the exact retained set and submits no authoring work.
+    let name = "playbook.source.restore";
+    let restore = json!({
+        "source_id": ROUTING,
+        "run": next["latest"]["run"].as_str().unwrap().parse::<i64>().unwrap(),
+        "expected_artifact": initial["active"]["artifact"],
+    });
+    for (key, bad) in [
+        ("expected_artifact", next["active"]["artifact"].clone()),
+        ("run", json!(1)),
+    ] {
+        let mut stale = restore.clone();
+        stale[key] = bad;
+        let (status, reason) = command(&app, name, stale).await;
+        assert_eq!(status, 409, "{reason}");
+        assert_bindings(&driver, &initial).await;
+    }
+    let (status, view) = command(&app, name, restore.clone()).await;
+    assert_eq!(status, 200, "{view}");
+    assert_eq!(view["active"]["artifact"], next["active"]["artifact"]);
+    assert_eq!(view["children"], next["children"]);
+    assert_eq!(view["latest"]["run"], next["latest"]["run"]);
+    assert_bindings(&driver, &next).await;
+    assert_eq!(command(&app, name, restore).await.0, 409);
+    assert!(
+        authoring::get(pool, "routing.primary")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_completed(
+        &driver,
+        admit(&driver, &state, actor).await,
+        child_artifact(&next, "backup"),
+        "backup",
+    )
+    .await;
+
     driver.stop().await.unwrap();
     let restarted = start_driver(service, url).await;
     state.internal_work.test_engine(restarted.clone());
@@ -406,7 +444,16 @@ async fn a_builtin_source_saves_calls_replaces_and_rolls_back_its_children() {
     authoring::reinstall_active(&state).await.unwrap();
     let app = aq_server::build_admin_router_with_playbooks(state, Some(restarted.clone()));
     let restored = show(&app).await;
-    assert_eq!(restored["children"], initial["children"]);
+    assert_eq!(restored["children"], next["children"]);
+    assert_bindings(&restarted, &next).await;
+    let (status, view) = command(
+        &app,
+        "playbook.source.rollback",
+        json!({"source_id": ROUTING}),
+    )
+    .await;
+    assert_eq!(status, 200, "{view}");
+    assert_eq!(view["children"], initial["children"]);
     assert_bindings(&restarted, &initial).await;
     restarted.stop().await.unwrap();
 }

@@ -196,6 +196,13 @@ fn sources() -> Vec<Route> {
         )
         .with_path("source_id"),
         Route::new(
+            "playbook.source.restore",
+            "POST",
+            "/api/playbooks/sources/absent/restore".to_string(),
+            json!({"source_id":"absent","run":1,"expected_artifact":"absent"}),
+        )
+        .with_path("source_id"),
+        Route::new(
             "playbook.source.remove",
             "DELETE",
             "/api/playbooks/sources/absent".to_string(),

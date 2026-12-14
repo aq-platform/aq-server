@@ -6475,6 +6475,93 @@
       "cli": [
         "playbook",
         "source",
+        "restore"
+      ],
+      "grant": "playbook.author",
+      "kind": "mutation",
+      "name": "playbook.source.restore",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:69902769e4cd735313ae595deca2f3b643c2080a9c5fec37cea20b4fbde2b058",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "expected_artifact": {
+                "description": "The currently active predecessor's artifact from playbook.source.show",
+                "minLength": 1,
+                "type": "string"
+              },
+              "run": {
+                "description": "The latest authoring run from playbook.source.show",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "source_id": {
+                "description": "The parent source's ID",
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "source_id",
+              "run",
+              "expected_artifact"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/playbooks/sources/{id}/restore"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:69902769e4cd735313ae595deca2f3b643c2080a9c5fec37cea20b4fbde2b058",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "expected_artifact": {
+                "description": "The currently active predecessor's artifact from playbook.source.show",
+                "minLength": 1,
+                "type": "string"
+              },
+              "run": {
+                "description": "The latest authoring run from playbook.source.show",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "source_id": {
+                "description": "The parent source's ID",
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "source_id",
+              "run",
+              "expected_artifact"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/playbooks/sources/{id}/restore"
+          }
+        }
+      },
+      "summary": "Restore the latest rolled-back playbook family from its saved run without authoring again. Refused if already active or the source changed",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "playbook",
+        "source",
         "rollback"
       ],
       "grant": "playbook.author",

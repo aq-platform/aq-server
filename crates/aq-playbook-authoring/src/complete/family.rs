@@ -21,6 +21,40 @@ type ChildRow = (
 
 pub(super) type PreviousChild = (String, crate::request::PreviousPlaybook);
 
+/// Only restore the latest saved family onto its exact predecessor. Never
+/// supersede a newer authoring attempt or resurrect a changed source.
+pub(super) async fn restore_target(
+    db: &mut PgConnection,
+    record: &SourceRecord,
+    run: i64,
+    expected: &str,
+    document: &str,
+    facts: &str,
+) -> Result<Value> {
+    let row: Option<Json<Value>> = sqlx::query_scalar(
+        "SELECT r.artifact FROM playbook_authoring_runs r
+         JOIN playbook_authoring_runs a ON a.id=r.previous_run_id AND a.source_id=r.source_id
+         WHERE r.id=$1 AND r.source_id=$2 AND r.status='saved' AND NOT r.active
+           AND r.parent_run_id IS NULL
+           AND a.active AND a.status='saved' AND a.artifact_digest=$3
+           AND r.source_digest=$4 AND r.facts_digest=$5 AND r.record_digest=$6
+           AND NOT EXISTS (SELECT 1 FROM playbook_authoring_runs n
+                           WHERE n.source_id=r.source_id AND n.id>r.id)
+         FOR UPDATE OF a,r",
+    )
+    .bind(run)
+    .bind(&record.id)
+    .bind(expected)
+    .bind(document)
+    .bind(facts)
+    .bind(crate::record_digest(record))
+    .fetch_optional(db)
+    .await?;
+    row.map(|artifact| artifact.0).ok_or_else(|| Error::Conflict(
+        "Restore requires the latest saved family, its active predecessor and unchanged authoring inputs.".into()
+    ))
+}
+
 pub(super) async fn previous(db: impl PgExecutor<'_>, run: i64) -> Result<Vec<PreviousChild>> {
     let rows: Vec<ChildRow> = sqlx::query_as(
         "SELECT s.child_name,r.artifact,COALESCE(r.description,p.markdown),r.case_files

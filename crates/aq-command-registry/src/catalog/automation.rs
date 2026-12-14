@@ -65,6 +65,16 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             r#"{"type":"object","additionalProperties":false,"required":["source_id"],"properties":{"source_id":{"type":"string","minLength":1,"maxLength":128,"description":"The playbook source's ID"}}}"#,
         ),
     ),
+    owner_write(
+        "playbook.source.restore",
+        "playbook.author",
+        "Restore the latest rolled-back playbook family from its saved run without authoring again. Refused if already active or the source changed",
+        post_route(
+            "/api/playbooks/sources/{id}/restore",
+            &[("id", "source_id")],
+            r#"{"type":"object","additionalProperties":false,"required":["source_id","run","expected_artifact"],"properties":{"source_id":{"type":"string","minLength":1,"maxLength":128,"description":"The parent source's ID"},"run":{"type":"integer","minimum":1,"description":"The latest authoring run from playbook.source.show"},"expected_artifact":{"type":"string","minLength":1,"description":"The currently active predecessor's artifact from playbook.source.show"}}}"#,
+        ),
+    ),
     with_method(
         owner_write(
             "playbook.source.remove",

@@ -46,6 +46,10 @@ where
             "/api/playbooks/sources/{id}/rollback",
             post(rollback::<S, O, E>),
         )
+        .route(
+            "/api/playbooks/sources/{id}/restore",
+            post(restore::<S, O, E>),
+        )
         .layer(DefaultBodyLimit::max(BODY_BYTES))
         .route(
             "/api/playbooks/sources/routing/recompile",
@@ -208,6 +212,23 @@ async fn rollback<S: Server, O, E: From<Error>>(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, E> {
     complete::rollback(&s, &id).await?;
+    Ok(Json(one(&s, &id).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Restore {
+    run: i64,
+    expected_artifact: String,
+}
+
+async fn restore<S: Server, O, E: From<Error>>(
+    State(s): State<S>,
+    _: O,
+    Path(id): Path<String>,
+    Json(body): Json<Restore>,
+) -> Result<Json<Value>, E> {
+    complete::restore(&s, &id, body.run, &body.expected_artifact).await?;
     Ok(Json(one(&s, &id).await?))
 }
 

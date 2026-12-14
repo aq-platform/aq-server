@@ -360,18 +360,83 @@ pub(crate) async fn rollback_target(
 /// waits and cannot have it deleted; nothing is recorded unless exactly the
 /// chosen run became active.
 pub async fn rollback<S: Server>(s: &S, source: &str) -> Result<()> {
+    switch(s, source, Selection::Rollback).await
+}
+
+/// Restore a saved family without submitting new authoring work.
+/// The saved run identifies the exact set, even if two parents have the
+/// same digest and different child implementations.
+pub(crate) async fn restore(
+    s: &impl Server,
+    source: &str,
+    run: i64,
+    expected_artifact: &str,
+) -> Result<()> {
+    switch(
+        s,
+        source,
+        Selection::Latest {
+            run,
+            expected_artifact,
+        },
+    )
+    .await
+}
+
+enum Selection<'a> {
+    Rollback,
+    Latest {
+        run: i64,
+        expected_artifact: &'a str,
+    },
+    #[cfg(feature = "scoped_playbooks")]
+    Compile(i64),
+}
+
+async fn switch(s: &impl Server, source: &str, selection: Selection<'_>) -> Result<()> {
     let pool: &PgPool = s.as_ref();
-    let record = (store::get(pool, source).await?).ok_or_else(|| not_found(source))?;
     let (_gate, mut tx) = crate::calls::lock(pool).await?;
     store::require_parent(&mut *tx, source).await?;
     sqlx::query("SELECT 1 FROM playbook_sources WHERE id=$1 FOR UPDATE")
         .bind(source)
         .execute(&mut *tx)
         .await?;
-    let Some((target, artifact, _)) = rollback_target(&mut *tx, source, true).await? else {
-        return Err(Error::Conflict(
-            "There is no earlier playbook to go back to.".into(),
-        ));
+    let record = (store::get(pool, source).await?).ok_or_else(|| not_found(source))?;
+    let (target, artifact) = match selection {
+        Selection::Latest {
+            run,
+            expected_artifact,
+        } => {
+            let (markdown, _) = crate::source::markdown(s, &record).await?;
+            let facts = s.facts(&record).await?;
+            let artifact = family::restore_target(
+                &mut tx,
+                &record,
+                run,
+                expected_artifact,
+                &source_digest(&markdown),
+                &facts_digest(&facts),
+            )
+            .await?;
+            (run, artifact)
+        }
+        Selection::Rollback => {
+            let Some((target, artifact, _)) = rollback_target(&mut *tx, source, true).await? else {
+                return Err(Error::Conflict(
+                    "There is no earlier playbook to go back to.".into(),
+                ));
+            };
+            (target, artifact)
+        }
+        #[cfg(feature = "scoped_playbooks")]
+        Selection::Compile(selected) => {
+            let row: Option<sqlx::types::Json<Value>> = sqlx::query_scalar(
+                "SELECT artifact FROM playbook_authoring_runs WHERE source_id=$1 AND id=$2 AND status='saved' AND parent_run_id IS NULL FOR UPDATE"
+            ).bind(source).bind(selected).fetch_optional(&mut *tx).await?;
+            let artifact =
+                row.ok_or_else(|| Error::NotFound("There is no saved compile to restore".into()))?;
+            (selected, artifact.0)
+        }
     };
     let artifact: Artifact = serde_json::from_value(artifact).map_err(|_| Error::Corrupt)?;
     {
@@ -659,67 +724,7 @@ pub async fn serve<S: Server>(s: S, mut stop: tokio::sync::watch::Receiver<bool>
 
 #[cfg(feature = "scoped_playbooks")]
 pub async fn restore_compile<S: Server>(s: &S, source: &str, selected: i64) -> Result<()> {
-    let pool: &PgPool = s.as_ref();
-    let record = (store::get(pool, source).await?).ok_or_else(|| not_found(source))?;
-    let (_gate, mut tx) = crate::calls::lock(pool).await?;
-    store::require_parent(&mut *tx, source).await?;
-    sqlx::query("SELECT 1 FROM playbook_sources WHERE id=$1 FOR UPDATE")
-        .bind(source)
-        .execute(&mut *tx)
-        .await?;
-    let row: Option<(i64, sqlx::types::Json<Value>)> = sqlx::query_as(
-        "SELECT id,artifact FROM playbook_authoring_runs WHERE source_id=$1 AND id=$2 AND status='saved' AND parent_run_id IS NULL FOR UPDATE"
-    ).bind(source).bind(selected).fetch_optional(&mut *tx).await?;
-    let (target, artifact) =
-        row.ok_or_else(|| Error::NotFound("There is no saved compile to restore".into()))?;
-    let artifact = artifact.0;
-    let artifact: Artifact = serde_json::from_value(artifact).map_err(|_| Error::Corrupt)?;
-    {
-        let callers = crate::calls::callers(s, &mut *tx, &record.binding).await?;
-        crate::calls::verify_callers(&artifact, &callers)
-            .map_err(|refused| Error::Conflict(refused.owner))?;
-    }
-    s.ensure_grant(source, &record.capabilities).await?;
-    let children = family::bindings(&mut *tx, source).await?;
-    if children.is_empty() {
-        s.install(&artifact).await?;
-        s.activate(source, &record.binding, &artifact.digest)
-            .await?;
-    } else {
-        family::switch_children(&mut tx, source, target).await?;
-    }
-    let now = now_ms();
-    sqlx::query("UPDATE playbook_authoring_runs SET active=FALSE WHERE source_id=$1 AND active")
-        .bind(source)
-        .execute(&mut *tx)
-        .await?;
-    let activated = sqlx::query(
-        "UPDATE playbook_authoring_runs SET active=TRUE,deployed=TRUE,activated_at_ms=$2
-         WHERE id=$1 AND status='saved'",
-    )
-    .bind(target)
-    .bind(now)
-    .execute(&mut *tx)
-    .await?;
-    if activated.rows_affected() != 1 {
-        // Dropping the transaction leaves what was active as it was.
-        return Err(Error::Conflict(
-            "The earlier playbook is no longer kept; nothing was changed.".into(),
-        ));
-    }
-    sqlx::query(
-        "UPDATE playbook_authoring_runs SET status='superseded',finished_at_ms=$2
-         WHERE source_id=$1 AND status='running'",
-    )
-    .bind(source)
-    .bind(now)
-    .execute(&mut *tx)
-    .await?;
-    if !children.is_empty() {
-        family::publish(s, &mut *tx, &record, target, artifact, children).await?;
-    }
-    tx.commit().await?;
-    Ok(())
+    switch(s, source, Selection::Compile(selected)).await
 }
 
 #[cfg(feature = "scoped_playbooks")]
