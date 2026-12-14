@@ -269,6 +269,14 @@ async fn poll(
     } else {
         job
     };
+    let job = if supports_recovery
+        && job.is_none()
+        && let Some(boot) = boot
+    {
+        recovery::restart::replay(&mut tx, node, boot, reads_cache).await?
+    } else {
+        job
+    };
     tx.commit().await?;
     Ok(Json(job.unwrap_or_else(|| json!({"operation_id":null}))))
 }

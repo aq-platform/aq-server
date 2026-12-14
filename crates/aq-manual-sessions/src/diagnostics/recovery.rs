@@ -11,6 +11,7 @@ use super::{
 use aq_machine_control::allocation;
 use sqlx::{PgConnection, types::Json as DbJson};
 mod report;
+pub(super) mod restart;
 use report::Report;
 pub(super) const KIND: &str = "receipt_recovery_v1";
 /// A receiver naming this kind can return its saved report for a job whose hold has cleared.
