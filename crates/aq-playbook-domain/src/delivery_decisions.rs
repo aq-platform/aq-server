@@ -382,10 +382,10 @@ pub async fn expire_hold(
 }
 
 /// The task and result a decision command names.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Named {
     /// The task's latest result.
-    Latest { task: Uuid, result: Uuid },
+    Latest { task: Uuid, latest: Latest },
     /// A task of a served project that has no result: `unknown_result` if
     /// the task exists, `unknown_task` otherwise (the caller reads the
     /// Graph, in the namespace's workspace).
@@ -419,7 +419,7 @@ pub async fn named(
         return Ok(Named::Refused("unknown_result"));
     };
     if latest.result_id == result {
-        return Ok(Named::Latest { task, result });
+        return Ok(Named::Latest { task, latest });
     }
     Ok(Named::Refused(
         match port.has_result(task, result).await? {
@@ -504,7 +504,7 @@ pub async fn decision(db: &mut PgConnection, result: Uuid) -> Result<Option<Stri
     )
 }
 
-/// A decision on one result. `detail` can explain a return.
+/// A decision on one result. `detail` can explain a return or a host refusal.
 #[derive(Clone, Copy, Debug)]
 pub struct Decision<'a> {
     pub task: Uuid,
@@ -583,33 +583,14 @@ pub async fn record_platform_return(
     .await
 }
 
-/// Fence a hold before looking up its named result or writing its receipt.
-pub async fn fence_hold(
-    db: &mut PgConnection,
-    port: &dyn DeliveryPort,
-    origin: Option<ResultReady>,
-    input: &Value,
-) -> Result<()> {
-    if let Some(origin) = origin
-        && (!origin.names_result(input) || !port.lock_current(db, &origin).await?)
-    {
-        return Err(Error::Conflict);
-    }
-    Ok(())
-}
-
-/// Records a hold while keeping a stale run from receiving a held receipt.
+/// Record a hold after locking the named result.
 pub async fn hold(
     db: &mut PgConnection,
-    named: std::result::Result<(Uuid, Uuid), &str>,
+    (task, result): (Uuid, Uuid),
     input: &Value,
+    detail: Option<&str>,
     now: i64,
 ) -> Result<()> {
-    let (task, result) = match named {
-        Ok(named) => named,
-        Err("stale_result") => return Err(Error::Conflict),
-        Err(_) => return Err(Error::Invalid),
-    };
     if matches!(
         decision(db, result).await?.as_deref(),
         Some("completed" | "returned" | "evidence_only")
@@ -623,7 +604,7 @@ pub async fn hold(
             result,
             decision: "held",
             reason: Some(text(input, "reason")?),
-            detail: None,
+            detail,
             update_from_main: None,
         },
         now,

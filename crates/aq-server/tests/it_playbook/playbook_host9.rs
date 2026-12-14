@@ -5242,12 +5242,8 @@ mod delivery {
             assert_ne!(h.supersede_report(task), original.result_id);
             assert_eq!(h.read(task).await.output["facts"]["head"], oid('a'));
 
-            let mut after = h.intent("fenced-after", "branch.publish", input);
-            after.run = run;
-            assert!(matches!(
-                h.try_run(&after).await,
-                Err(aq_server::playbooks::domain::Error::Conflict)
-            ));
+            // Both operations froze the earlier report. A fresh task-only
+            // command from the same run resolves the replacement instead.
             assert_eq!(h.pass().await, 2);
             let completions = h.completions().await;
             assert_eq!(completions.len(), 2);
@@ -5257,6 +5253,13 @@ mod delivery {
                     .all(|(_, answer)| answer["outcome"] == "refused")
             );
             assert!(fake.log.lock().unwrap().is_empty());
+            let mut after = h.intent("fenced-after", "branch.publish", input);
+            after.run = run;
+            assert_eq!(h.try_run(&after).await.unwrap().outcome, "accepted");
+            let frozen: Uuid = sqlx::query_scalar(
+                "SELECT (request#>>'{result_ready,result_id}')::uuid FROM playbook_host_operations WHERE intent_id='fenced-after'",
+            ).fetch_one(&h.pool().await).await.unwrap();
+            assert_eq!(frozen, h.port.latest.lock().unwrap()[&task].result_id);
         }
 
         #[tokio::test]

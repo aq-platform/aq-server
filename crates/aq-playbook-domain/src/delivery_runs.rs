@@ -152,8 +152,9 @@ impl Prepared {
 }
 
 impl DeliveryRuns<'_> {
-    /// Bind the refusal to the sealed result-ready event. The event records
-    /// that this run already caused a hold, even after an operator lifts it.
+    /// A permanent refusal can block automatic reannouncement of the result
+    /// that triggered this run. Never hold an unrelated event's result.
+    /// The receipt survives an operator lifting the hold.
     pub async fn hold_refused_publication(
         &self,
         db: &mut Transaction<'_, Postgres>,
@@ -164,8 +165,9 @@ impl DeliveryRuns<'_> {
         let Some(event) = origin(db, self.namespace, &intent.run).await? else {
             return Ok(());
         };
-        if (event.project_id != self.namespace.project_id
-            && !(self.installation_routing || cfg!(feature = "scoped_playbooks")))
+        if intent.input["task"] != event.task_id.to_string()
+            || (event.project_id != self.namespace.project_id
+                && !(self.installation_routing || cfg!(feature = "scoped_playbooks")))
             || !self.results.lock_current(db, &event).await?
         {
             return Ok(());
@@ -185,6 +187,7 @@ impl DeliveryRuns<'_> {
         if recorded.rows_affected() == 0 {
             return Ok(());
         }
+        let detail = cause.detail(&intent.command.name);
         delivery_decisions::record(
             db,
             &delivery_decisions::Decision {
@@ -192,7 +195,7 @@ impl DeliveryRuns<'_> {
                 result: event.result_id,
                 decision: "held",
                 reason: Some(HOST_REFUSAL_HOLD),
-                detail: None,
+                detail: Some(&detail),
                 update_from_main: None,
             },
             now,
@@ -201,7 +204,7 @@ impl DeliveryRuns<'_> {
         // Keep the reannouncement blocker with the decision after outbox pruning.
         // Upgrade holds that could otherwise re-enter delivery automatically.
         sqlx::query(
-            "UPDATE delivery_decisions SET reason=$2,reannounced_refusal=$3,decided_at_ms=$4
+            "UPDATE delivery_decisions SET reason=$2,reannounced_refusal=$3,decided_at_ms=$4,detail=$6
              WHERE result_id=$1 AND decision='held'
              AND ((reason=$2 AND reannounced_refusal IS NULL)
                OR reason IN ('publish_conflict','returns_exhausted','not_mergeable','checks_timed_out',$5))",
@@ -211,6 +214,7 @@ impl DeliveryRuns<'_> {
         .bind(cause.code)
         .bind(now)
         .bind(delivery::PR_HEAD_HOLD)
+        .bind(detail)
         .execute(&mut **db)
         .await?;
         crate::host_rejection::notify_supervisor(
@@ -223,12 +227,13 @@ impl DeliveryRuns<'_> {
         Ok(())
     }
 
-    /// Resolve the subject, fence it to the initiating event and freeze the operation request.
+    /// Resolve and lock the task's current result before freezing the operation request.
     /// A catalog refusal needs no operation row.
-    pub async fn prepare(
+    pub async fn prepare<F: Future<Output = Result<i64>>>(
         &self,
         db: &mut PgConnection,
         intent: &Intent,
+        task_version: impl FnOnce(Uuid, Uuid) -> F,
         now: impl FnOnce() -> Result<i64>,
     ) -> Result<std::result::Result<Prepared, HostResult>> {
         let (name, input) = (intent.command.name.as_str(), &intent.input);
@@ -241,15 +246,13 @@ impl DeliveryRuns<'_> {
             .as_ref()
             .map(|(task, facts)| (*task, facts))
             .unzip();
-        let origin = match task {
-            Some(task) => {
-                let event = origin(db, self.namespace, &intent.run)
-                    .await?
-                    .ok_or(Error::Forbidden)?;
-                if task != event.task_id
-                    || subject.project != event.project_id
-                    || !self.results.lock_current(db, &event).await?
-                {
+        let current = match &subject.result {
+            Some((task, result)) => {
+                // The branch and PR contracts name a task. Resolve it once, then
+                // retain the exact attempt and report for every operation step.
+                let version = task_version(result.workspace_id, *task).await?;
+                let ready = result.ready(*task, version);
+                if !self.results.lock_current(db, &ready).await? {
                     return Err(Error::Conflict);
                 }
                 if name == "branch.publish"
@@ -257,14 +260,14 @@ impl DeliveryRuns<'_> {
                         "SELECT EXISTS(SELECT 1 FROM delivery_decisions
                          WHERE result_id=$1 AND decision='held' AND reason=$2)",
                     )
-                    .bind(event.result_id)
+                    .bind(ready.result_id)
                     .bind(HOST_REFUSAL_HOLD)
                     .fetch_one(&mut *db)
                     .await?
                 {
                     return Err(Error::PublicationHeld);
                 }
-                Some(event)
+                Some(ready)
             }
             None => None,
         };
@@ -352,7 +355,7 @@ impl DeliveryRuns<'_> {
             longest_merge_queue_wait_ms: waits("pull_request.merge")
                 .map(|l| l.longest_merge_queue_wait_ms),
             target,
-            result_ids: origin.map(|event| (event.attempt_id, event.result_id)),
+            result_ids: current.map(|r| (r.attempt_id, r.result_id)),
             retired,
             overwrite,
         };
@@ -363,8 +366,8 @@ impl DeliveryRuns<'_> {
             Ok(request) => request,
             Err(reason) => return Ok(Err(delivery_decisions::refused(reason))),
         };
-        if let Some(origin) = origin {
-            request["result_ready"] = json!(origin);
+        if let Some(ready) = current {
+            request["result_ready"] = json!(ready);
         }
         Ok(Ok(Prepared {
             subject_id: subject.id,

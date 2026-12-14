@@ -25,12 +25,6 @@ impl Service {
         if cfg!(feature = "scoped_playbooks") {
             self.inspection_namespace(Some(project)).await?;
         }
-        if origin.is_none()
-            && self.profile.is_delivery()
-            && request.binding == crate::playbooks::domain::host10::DELIVERY_BINDING
-        {
-            return Err(Error::Forbidden);
-        }
         if actor != self.namespace.owner_user_id {
             return Err(Error::Invalid);
         }

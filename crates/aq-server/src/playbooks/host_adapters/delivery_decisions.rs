@@ -13,6 +13,7 @@ use super::*;
 use aq_playbook_domain::{
     delivery_decisions::{self as decisions, Named, Settled},
     delivery_runs,
+    delivery_store::Latest,
 };
 pub use decisions::DeliverySettlement;
 
@@ -56,12 +57,12 @@ fn pending(command: &str, result: Uuid, error: crate::error::AppError) -> Error 
 
 impl Service {
     /// What `input` names, with a resultless task told apart by the Graph.
-    async fn named(&self, input: &Value) -> Result<std::result::Result<(Uuid, Uuid), &str>> {
+    async fn named(&self, input: &Value) -> Result<std::result::Result<(Uuid, Latest), &str>> {
         let own = (self.workspace_id(), self.project_id());
         let routing = self.installation_routing || cfg!(feature = "scoped_playbooks");
         Ok(
             match decisions::named(&*self.delivery, input, own, routing).await? {
-                Named::Latest { task, result } => Ok((task, result)),
+                Named::Latest { task, latest } => Ok((task, latest)),
                 Named::Refused(reason) => Err(reason),
                 Named::Resultless(task) => match self.ports()?.graph.node(own.0, task).await? {
                     Some(_) => Err("unknown_result"),
@@ -131,16 +132,31 @@ impl Service {
         intent: &Intent,
     ) -> Result<std::result::Result<(Uuid, Uuid), HostResult>> {
         let input = &intent.input;
-        let origin = delivery_runs::origin(tx, &self.namespace, &intent.run).await?;
-        if origin.is_some_and(|o| !o.names_result(input)) {
-            return Ok(Err(decisions::refused("stale_result")));
-        }
-        let named = match self.named(input).await? {
+        let (task, latest) = match self.named(input).await? {
             Ok(named) => named,
             Err(reason) => return Ok(Err(decisions::refused(reason))),
         };
-        let decided = decisions::decision(tx, named.1).await?;
-        Ok(decisions::already(&intent.command.name, decided.as_deref()).map_or(Ok(named), Err))
+        let decided = decisions::decision(tx, latest.result_id).await?;
+        if let Some(answer) = decisions::already(&intent.command.name, decided.as_deref()) {
+            return Ok(Err(answer));
+        }
+        if !self.lock_named_result(tx, task, &latest).await? {
+            return Ok(Err(decisions::refused("stale_result")));
+        }
+        Ok(Ok((task, latest.result_id)))
+    }
+    async fn lock_named_result(
+        &self,
+        tx: &mut PgConnection,
+        task: Uuid,
+        latest: &Latest,
+    ) -> Result<bool> {
+        let version = self
+            .delivery_task_version(latest.workspace_id, task)
+            .await?;
+        self.delivery
+            .lock_current(tx, &latest.ready(task, version))
+            .await
     }
 
     /// `work.hold`: the hold on the task's latest result, unless a decision
@@ -150,6 +166,7 @@ impl Service {
         &self,
         owner: &RuntimeOwner,
         command: HostIntent<'_>,
+        detail: Option<&str>,
     ) -> Result<HostResult> {
         let intent = command.intent;
         let (mut tx, stage, identity) = self.begin(Some(owner), command).await?;
@@ -157,12 +174,23 @@ impl Service {
             tx.commit().await?;
             return Ok(retained);
         }
-        let origin = delivery_runs::origin(&mut tx, &self.namespace, &intent.run).await?;
-        decisions::fence_hold(&mut tx, self.delivery.as_ref(), origin, &intent.input).await?;
-        let named = self.named(&intent.input).await?;
-        decisions::hold(&mut tx, named, &intent.input, self.now()?).await?;
-        let held = decisions::held();
-        (self.settle_fresh(tx, command.retained(&identity), held)).await
+        let (task, latest) = match self.named(&intent.input).await? {
+            Ok(named) => named,
+            Err("stale_result") => return Err(Error::Conflict),
+            Err(_) => return Err(Error::Invalid),
+        };
+        if !self.lock_named_result(&mut tx, task, &latest).await? {
+            return Err(Error::Conflict);
+        }
+        decisions::hold(
+            &mut tx,
+            (task, latest.result_id),
+            &intent.input,
+            detail,
+            self.now()?,
+        )
+        .await?;
+        (self.settle_fresh(tx, command.retained(&identity), decisions::held())).await
     }
 
     /// `supervisor.notify`: `text` to the project's supervisor conversation

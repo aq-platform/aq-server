@@ -76,6 +76,10 @@ pub trait DomainHost: Host {
     ) -> DispatchResult {
         failure.outcome()
     }
+    /// A hold following a command refusal in the same call tree.
+    fn dispatch_hold(&mut self, intent: &Intent, _refusal: &Intent) -> DispatchResult {
+        self.dispatch(intent)
+    }
     fn set_mode(&mut self, mode: HostMode);
     #[cfg(feature = "scoped_playbooks")]
     fn set_run_root(&mut self, _root: &str) -> bool {
@@ -1159,6 +1163,25 @@ impl<S: Storage, H: DomainHost> Host for PluginCatalogHost<'_, S, H> {
             {
                 return self.host.dispatch_unavailable_plugin(intent);
             }
+        }
+        // The engine keeps the entire call tree until the root settles.
+        // Use its durable rejection, including after a driver restart.
+        if intent.command.name == "work.hold"
+            && let Ok(state) = self.engine.snapshot()
+            && let Some(run) = state.runs.get(&intent.run)
+            && let Some(refusal) = state
+                .intents
+                .values()
+                .filter(|other| {
+                    other.status == IntentStatus::Rejected
+                        && state
+                            .runs
+                            .get(&other.run)
+                            .is_some_and(|r| r.root == run.root)
+                })
+                .max_by_key(|other| other.dispatch_sequence)
+        {
+            return self.host.dispatch_hold(intent, refusal);
         }
         self.host.dispatch(intent)
     }
