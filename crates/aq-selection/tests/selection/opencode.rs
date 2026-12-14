@@ -360,3 +360,22 @@ fn ollama_resolves_historical_picker_names_to_exact_reported_models() {
     input.node.harnesses[0].ollama_models.clear();
     assert!(select(&fx, &input).unwrap().resolved.is_none());
 }
+
+#[test]
+fn local_ollama_uses_the_authenticated_node_sandbox_without_delegated_placement() {
+    let (fx, mut input) = ollama_fixture();
+    input.placement = None;
+    let choice = select(&fx, &input).unwrap().resolved.unwrap().choice;
+    assert!(choice.is_local_ollama());
+    let mut missing = input.clone();
+    missing.node.harnesses[0].bundle = None;
+    assert!(select(&fx, &missing).unwrap().resolved.is_none());
+    let mut missing = input.clone();
+    missing.node.harnesses[0].capabilities.clear();
+    assert!(select(&fx, &missing).unwrap().resolved.is_none());
+    let mut missing = input.clone();
+    missing.node.harnesses[0].ollama_models.clear();
+    assert!(select(&fx, &missing).unwrap().resolved.is_none());
+    let denied = change_confinement(&fx, Confinement::NativeRequired, &mut input);
+    assert!(select(&denied, &input).unwrap().resolved.is_none());
+}

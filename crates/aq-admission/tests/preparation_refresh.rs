@@ -529,3 +529,23 @@ fn credential_free_ollama_accepts_only_the_empty_endpoint_store() {
         );
     }
 }
+
+#[test]
+fn ollama_rejects_an_otherwise_valid_login_backed_manifest() {
+    use aq_session_protocol::{SecretRef, Validate};
+    let c = ollama_case();
+    let mut offer = c.proposal.original.offered.offer;
+    let mut lease = c.accepted.lease.materials[0].clone();
+    offer.manifest.credentials.push(SecretRef {
+        credential_profile: lease.credential_profile.clone(),
+        purpose: Text::new("model-authentication").unwrap(),
+    });
+    offer.binding.launch_manifest_digest =
+        aq_session_protocol::canonical_digest(&offer.manifest).unwrap();
+    lease.binding = offer.binding.clone();
+    lease.purpose = aq_admission::Label::new("model-authentication").unwrap();
+    lease.material_digest = Digest::of(b"xx");
+    offer.validate().unwrap();
+    lease.validate().unwrap();
+    assert!(lease.validate_offer(&offer, 1600).is_err());
+}

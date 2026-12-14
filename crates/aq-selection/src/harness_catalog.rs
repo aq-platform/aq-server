@@ -207,13 +207,17 @@ pub fn resolve_template_qualifications(
     }
 }
 
+pub(crate) fn advertises_ollama(harness: &InstalledHarness) -> bool {
+    harness.template_harness_qualifications.get(OPENCODE_OLLAMA)
+        == Some(&opencode_ollama_qualification())
+}
+
 pub fn check_opencode_provider(
     harness: &InstalledHarness,
     provider: &str,
     model: &str,
 ) -> Result<(), &'static str> {
-    let ollama = harness.template_harness_qualifications.get(OPENCODE_OLLAMA)
-        == Some(&opencode_ollama_qualification());
+    let ollama = advertises_ollama(harness);
     match provider {
         "ollama" if !ollama => Err("node_does_not_advertise_opencode_on_ollama"),
         "ollama" if !harness.ollama_models.iter().any(|m| m == model) => {
