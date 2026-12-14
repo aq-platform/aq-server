@@ -122,7 +122,7 @@ impl CodexSource {
             return false;
         }
         if let Some(path) = &self.snapshot_file {
-            return matches!(self.provider_id.as_str(), "openai" | "anthropic")
+            return matches!(self.provider_id.as_str(), "openai" | "anthropic" | "google")
                 && valid_text(&self.account_ref, 512)
                 && path.is_absolute();
         }
@@ -415,7 +415,9 @@ impl Collector {
 fn add_snapshot_accounts(accounts: &mut Vec<Account>, sources: &[CodexSource]) {
     for source in sources
         .iter()
-        .filter(|s| s.snapshot_file.is_some() && s.validate())
+        // Google pools are scoped to a live registry account and projected
+        // separately from the generic percentage windows.
+        .filter(|s| s.provider_id != "google" && s.snapshot_file.is_some() && s.validate())
         .take(32)
     {
         if !accounts
