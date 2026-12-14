@@ -134,7 +134,7 @@ async fn an_offer_delivers_the_observation_catalog_entry_as_a_module() {
     }
     registry.config.accounting.validate().unwrap();
     let mut config = (*state.config).clone();
-    config.intelligence = Some(std::sync::Arc::new(registry));
+    crate::common::selection::replace_startup_registry(&mut config, registry);
     state.config = std::sync::Arc::new(config);
     // `offered` validates the offer as the worker does: every module retained.
     let native = offered(&c).await;
