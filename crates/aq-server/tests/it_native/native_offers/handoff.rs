@@ -793,6 +793,12 @@ async fn a_postgres_task_waits_for_a_node_listing_the_providing_environment_dige
             if held { "held" } else { "ready" },
             "{work}"
         );
+        let service = if held { "unavailable" } else { "available" };
+        assert_eq!(
+            work["workspace_services"][service],
+            json!(["postgres"]),
+            "{work}"
+        );
         let scope = WorkerScope {
             boot: None,
             projects: &env.state.config.projects,
