@@ -88,6 +88,8 @@ async fn inspect(
     let mut evidence = publication::inspect(&s.store.pool, &id, q.after)
         .await
         .map_err(error)?;
+    evidence["delivery_holds"] =
+        serde_json::json!(crate::delivery_holds::inspect(&s, key.0, id.task_id).await?);
     if let Some(original) = q.publication_operation_id {
         let operations = ServerDelivery::new(s.clone());
         let target = operations

@@ -8281,6 +8281,118 @@
     },
     {
       "cli": [
+        "pull-request",
+        "enqueue"
+      ],
+      "grant": "pull_request.admin",
+      "kind": "mutation",
+      "name": "pull_request.enqueue",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:6d54c93f45856cb097e78db83fb4fcc4a753d8b289eef54a6387ed3a9f20ce9f",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "expected_head_sha": {
+                "description": "The full head commit to enqueue",
+                "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$",
+                "type": "string"
+              },
+              "number": {
+                "description": "The pull request number",
+                "maximum": 1000000000,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "operation_id": {
+                "description": "Your ID for this intervention; repeat it to retry safely",
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "description": "The project whose onboarded repository holds the pull request",
+                "format": "uuid",
+                "type": "string"
+              },
+              "reason": {
+                "description": "Why; recorded in the audit log",
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation_id",
+              "project_id",
+              "number",
+              "reason",
+              "expected_head_sha"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/pull-requests/enqueue"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:6d54c93f45856cb097e78db83fb4fcc4a753d8b289eef54a6387ed3a9f20ce9f",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "expected_head_sha": {
+                "description": "The full head commit to enqueue",
+                "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$",
+                "type": "string"
+              },
+              "number": {
+                "description": "The pull request number",
+                "maximum": 1000000000,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "operation_id": {
+                "description": "Your ID for this intervention; repeat it to retry safely",
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "description": "The project whose onboarded repository holds the pull request",
+                "format": "uuid",
+                "type": "string"
+              },
+              "reason": {
+                "description": "Why; recorded in the audit log",
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation_id",
+              "project_id",
+              "number",
+              "reason",
+              "expected_head_sha"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/pull-requests/enqueue"
+          }
+        }
+      },
+      "summary": "Put an open pull request of the project's onboarded GitHub repository into the merge queue with AQ's GitHub App. Give the full expected head SHA and a reason for the audit log. Refuses a changed head. Retry with the same operation_id (owner or global supervisor)",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
         "question",
         "answer"
       ],
@@ -15217,7 +15329,7 @@
           }
         }
       },
-      "summary": "List aged pending source reservations without a live owner; defaults to dry run. Set dry_run=false to release the listed reservations. Each call handles at most 64; repeat for further pages",
+      "summary": "Reconcile aged orphaned and settled source exports and delete released aq-git bundles. Defaults to dry run. Set dry_run=false to apply. Each pass handles up to 64 releases and 64 pending deletions",
       "target": {
         "rule": "own"
       }
@@ -16945,6 +17057,82 @@
     {
       "cli": [
         "task",
+        "admission",
+        "inspect"
+      ],
+      "grant": "task.read",
+      "kind": "read",
+      "name": "task.admission.inspect",
+      "owner_only": false,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:6d20f94ae0de624fdac6f3a8ef486cb8a311b55dcd7b0864b654e10ee683279c",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "project_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "task_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "task_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/human/projects/{project}/tasks/{node}/admission"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:6d20f94ae0de624fdac6f3a8ef486cb8a311b55dcd7b0864b654e10ee683279c",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "project_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "task_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "task_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/owner/api/human/projects/{project}/tasks/{node}/admission"
+          }
+        }
+      },
+      "summary": "Inspect one task's worker admission and exclusion evidence",
+      "target": {
+        "param": "task_id",
+        "rule": "task"
+      }
+    },
+    {
+      "cli": [
+        "task",
         "cancel"
       ],
       "grant": "task.cancel",
@@ -17613,6 +17801,328 @@
       "summary": "Delete a task and its relationships; its history is kept",
       "target": {
         "rule": "subject"
+      }
+    },
+    {
+      "cli": [
+        "task",
+        "delivery",
+        "hold"
+      ],
+      "grant": "project.admin",
+      "kind": "mutation",
+      "name": "task.delivery.hold",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:f779fa090aad903dcfd83d47a4fc665fe7941cd418764224cf23e4411a2ee535",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "mode": {
+                "enum": [
+                  "publish",
+                  "queue"
+                ]
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "reason": {
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              },
+              "release_condition": {
+                "maxLength": 512,
+                "minLength": 1,
+                "type": "string"
+              },
+              "task_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "task_id",
+              "operation_id",
+              "mode",
+              "reason",
+              "release_condition"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/projects/{project_id}/tasks/{task_id}/delivery-holds"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:f779fa090aad903dcfd83d47a4fc665fe7941cd418764224cf23e4411a2ee535",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "mode": {
+                "enum": [
+                  "publish",
+                  "queue"
+                ]
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "reason": {
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              },
+              "release_condition": {
+                "maxLength": 512,
+                "minLength": 1,
+                "type": "string"
+              },
+              "task_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "task_id",
+              "operation_id",
+              "mode",
+              "reason",
+              "release_condition"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/projects/{project_id}/tasks/{task_id}/delivery-holds"
+          }
+        }
+      },
+      "summary": "Hold a task before delivery. Publish mode retains the result without publishing it. Queue mode permits a reviewable pull request and requires separate approval before enqueue.",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "task",
+        "delivery",
+        "release"
+      ],
+      "grant": "project.admin",
+      "kind": "mutation",
+      "name": "task.delivery.release",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:da062ed6d9693e4ccfb40557eb2213477c5a980c7aa6681debf4d53f8e8949ae",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "evidence": {
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              },
+              "hold_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "published_head": {
+                "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$",
+                "type": "string"
+              },
+              "pull_request": {
+                "maximum": 1000000000,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "result_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "task_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "task_id",
+              "operation_id",
+              "hold_id",
+              "result_id",
+              "evidence"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/projects/{project_id}/tasks/{task_id}/delivery-holds/release"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:da062ed6d9693e4ccfb40557eb2213477c5a980c7aa6681debf4d53f8e8949ae",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "evidence": {
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              },
+              "hold_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "operation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "published_head": {
+                "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$",
+                "type": "string"
+              },
+              "pull_request": {
+                "maximum": 1000000000,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "result_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "task_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "task_id",
+              "operation_id",
+              "hold_id",
+              "result_id",
+              "evidence"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/projects/{project_id}/tasks/{task_id}/delivery-holds/release"
+          }
+        }
+      },
+      "summary": "Attest that a delivery hold's named condition was met for the exact current result and published pull request head. Give evidence and retry with the same operation ID.",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "task",
+        "delivery",
+        "show"
+      ],
+      "grant": "project.admin",
+      "kind": "read",
+      "name": "task.delivery.show",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:6d20f94ae0de624fdac6f3a8ef486cb8a311b55dcd7b0864b654e10ee683279c",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "project_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "task_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "task_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/projects/{project_id}/tasks/{task_id}/delivery-holds"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:6d20f94ae0de624fdac6f3a8ef486cb8a311b55dcd7b0864b654e10ee683279c",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "project_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "task_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "task_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/owner/api/projects/{project_id}/tasks/{task_id}/delivery-holds"
+          }
+        }
+      },
+      "summary": "Inspect a task's delivery holds and exact current approval",
+      "target": {
+        "param": "task_id",
+        "rule": "task"
       }
     },
     {

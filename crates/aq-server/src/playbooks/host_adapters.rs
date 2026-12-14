@@ -9,6 +9,7 @@
 //! key, then the final row and its outbox event commit together. Reconcile
 //! may read a retained answer or close an expired admission without performing the effect.
 use super::{domain::*, service::*};
+use aq_playbook_domain::grants::delivery_resume_current;
 use aq_playbook_domain::work_mutations::{work_change_body, work_ensure_body};
 pub use aq_playbook_domain::{
     host_values::*,
@@ -46,7 +47,7 @@ mod environment_commands;
 mod integration;
 mod messages;
 mod requests;
-mod routing;
+pub(in crate::playbooks) mod routing;
 mod work;
 pub use delivery_commands::{DeliveryOps, ServerDelivery};
 pub use delivery_decisions::{DeliverySettlement, ServerSettlement};
@@ -183,6 +184,18 @@ enum Stage {
     Fresh,
 }
 
+/// The hold evidence in a refused return receipt is private to the host.
+/// Both retained lookup and a concurrent resume must replay the catalog output.
+fn catalog_reply(intent: &Intent, mut result: HostResult) -> HostResult {
+    if intent.command.name == "work.return"
+        && result.outcome == "refused"
+        && let Some(output) = result.output.as_object_mut()
+    {
+        output.remove("return_hold");
+    }
+    result
+}
+
 impl Stage {
     fn restore(row: Retained, intent: &Intent, identity: &str) -> Result<Self> {
         if row.request_digest != identity || row.command_name != intent.command.name {
@@ -191,10 +204,13 @@ impl Stage {
         match row.status.as_str() {
             PENDING => Ok(Self::Pending(row.receipt)),
             PLUGIN_COMPLETED => Ok(Self::Retained(serde_json::from_value(row.receipt)?)),
-            _ => Ok(Self::Retained(HostResult {
-                outcome: row.status,
-                output: row.receipt,
-            })),
+            _ => {
+                let result = HostResult {
+                    outcome: row.status,
+                    output: row.receipt,
+                };
+                Ok(Self::Retained(catalog_reply(intent, result)))
+            }
         }
     }
 }
@@ -215,6 +231,36 @@ impl Service {
         revision: i64,
         intent: &Intent,
     ) -> Result<HostResult> {
+        self.dispatch_with_detail(owner, id, revision, intent, None)
+            .await
+    }
+    pub(super) async fn dispatch_with_detail(
+        &self,
+        owner: &RuntimeOwner,
+        id: Uuid,
+        revision: i64,
+        intent: &Intent,
+        detail: Option<&str>,
+    ) -> Result<HostResult> {
+        let mut contextual = self.clone();
+        if cfg!(feature = "scoped_playbooks") && contextual.execution_project.is_none() {
+            let project = self.run_project(&intent.run).await?;
+            let namespace = self.inspection_namespace(Some(project)).await?;
+            contextual.execution_project = Some(project);
+            contextual.execution_workspace = Some(namespace.workspace_id);
+        }
+        contextual
+            .host_dispatch_context(owner, id, revision, intent, detail)
+            .await
+    }
+    async fn host_dispatch_context(
+        &self,
+        owner: &RuntimeOwner,
+        id: Uuid,
+        revision: i64,
+        intent: &Intent,
+        detail: Option<&str>,
+    ) -> Result<HostResult> {
         let command = HostIntent::new(id, revision, intent);
         match intent.command.name.as_str() {
             name if aq_playbook_host::plugins::command_plugin(name).is_some() => {
@@ -229,7 +275,7 @@ impl Service {
             "work.change" => self.work_change(owner, command).await,
             super::review_domain::WORK_ACTIVATE => self.work_activate(owner, command).await,
             "work.complete" | "work.return" => self.work_decide(owner, command, false).await,
-            "work.hold" => self.work_hold(owner, command).await,
+            "work.hold" => self.work_hold(owner, command, detail).await,
             "supervisor.notify" => self.supervisor_notify(owner, command).await,
             "operation.cancel" => self.operation_cancel(owner, command).await,
             "judgment.request" => self.judgment_request(owner, command).await,
@@ -320,7 +366,7 @@ impl Service {
             Some(task) => routing::task_location(&mut **tx, task).await?,
             None => None,
         };
-        let project = located.map_or(self.namespace.project_id, |(_, project)| project);
+        let project = located.map_or(self.project_id(), |(_, project)| project);
         aq_playbook_domain::host_rejection::notify_supervisor(
             tx,
             self.current_time(),
@@ -349,36 +395,19 @@ impl Service {
         }
         let retained = Effects(&self.namespace).lock(&mut tx, intent).await?;
         let live = owner.is_some() && retained.as_ref().is_none_or(|r| r.status == PENDING);
-        let resumed = match &retained {
-            Some(row)
-                if live
-                    && matches!(
-                        intent.command.name.as_str(),
-                        "work.complete" | "work.return"
-                    ) =>
-            {
-                aq_playbook_domain::grants::delivery_resume_current(
-                    &mut tx,
-                    row.operation_id,
-                    self.now()?,
-                )
-                .await?
-            }
-            _ => false,
+        let name = intent.command.name.as_str();
+        let decision = matches!(name, "work.complete" | "work.return");
+        let resumed = if live
+            && decision
+            && let Some(row) = &retained
+        {
+            delivery_resume_current(&mut tx, row.operation_id, self.now()?).await?
+        } else {
+            false
         };
-        let live = live && !resumed;
-        let scope = self
-            .grant_locked(
-                &mut tx,
-                GrantRevision::new(command.grant, command.revision),
-                live,
-            )
-            .await?;
-        self.intent_authority(
-            intent,
-            GrantRevision::new(command.grant, command.revision),
-            &scope,
-        )?;
+        let grant = GrantRevision::new(command.grant, command.revision);
+        let scope = self.grant_locked(&mut tx, grant, live && !resumed).await?;
+        self.intent_authority(intent, grant, &scope)?;
         let stage = match retained {
             Some(row) => Some(Stage::restore(row, intent, &identity)?),
             None if owner.is_none() => None,
@@ -479,9 +508,16 @@ impl Service {
         let effects = Effects(&self.namespace);
         if let Some(retained) = effects.completed(&mut tx, intent, identity).await? {
             tx.commit().await?;
-            return Ok(retained);
+            return Ok(catalog_reply(intent, retained));
         }
-        effects.complete(&mut tx, intent, result).await?;
+        if intent.command.name == "work.return" && result.outcome == "refused" {
+            let mut receipt = result.clone();
+            self.hold_refused_return(&mut tx, &intent.input, &mut receipt.output)
+                .await?;
+            effects.complete(&mut tx, intent, &receipt).await?;
+        } else {
+            effects.complete(&mut tx, intent, result).await?;
+        }
         self.effect_event(&mut tx, intent, &settled).await?;
         tx.commit().await?;
         Ok(settled.result)

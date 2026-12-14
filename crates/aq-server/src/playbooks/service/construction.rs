@@ -209,6 +209,8 @@ impl Service {
         };
         Ok(Self {
             namespace,
+            execution_project: None,
+            execution_workspace: None,
             pool,
             keys,
             clock: state.clock.clone(),

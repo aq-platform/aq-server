@@ -76,7 +76,15 @@ pub trait DomainHost: Host {
     ) -> DispatchResult {
         failure.outcome()
     }
+    /// A hold following a command refusal in the same call tree.
+    fn dispatch_hold(&mut self, intent: &Intent, _refusal: &Intent) -> DispatchResult {
+        self.dispatch(intent)
+    }
     fn set_mode(&mut self, mode: HostMode);
+    #[cfg(feature = "scoped_playbooks")]
+    fn set_run_root(&mut self, _root: &str) -> bool {
+        true
+    }
     /// Use the caller's logical time unless this host owns a live clock.
     fn transition_time(&self, now_ms: i64) -> i64 {
         now_ms
@@ -757,6 +765,16 @@ fn reconcile_delivery<S: Storage>(
             count += 1;
             continue;
         }
+        #[cfg(feature = "scoped_playbooks")]
+        if !engine
+            .snapshot()
+            .map_err(engine_error)?
+            .runs
+            .get(&intent.run)
+            .is_some_and(|run| host.set_run_root(&run.root))
+        {
+            continue;
+        }
         let Some(answer) = host.reconcile_delivery(&intent) else {
             continue;
         };
@@ -1108,6 +1126,19 @@ impl<S: Storage, H: DomainHost> Host for PluginCatalogHost<'_, S, H> {
     }
 
     fn dispatch(&mut self, intent: &Intent) -> DispatchResult {
+        #[cfg(feature = "scoped_playbooks")]
+        if !self
+            .engine
+            .snapshot()
+            .ok()
+            .and_then(|state| state.runs.get(&intent.run).map(|run| run.root.clone()))
+            .is_some_and(|root| self.host.set_run_root(&root))
+        {
+            return DispatchResult::Unknown {
+                reason: "run project unavailable".into(),
+            };
+        }
+
         if let Some(stale) = self.stale_artifacts
             && plugins::command_plugin(&intent.command.name).is_some()
         {
@@ -1133,14 +1164,57 @@ impl<S: Storage, H: DomainHost> Host for PluginCatalogHost<'_, S, H> {
                 return self.host.dispatch_unavailable_plugin(intent);
             }
         }
+        // The engine keeps the entire call tree until the root settles.
+        // Use its durable rejection, including after a driver restart.
+        if intent.command.name == "work.hold"
+            && let Ok(state) = self.engine.snapshot()
+            && let Some(run) = state.runs.get(&intent.run)
+            && let Some(refusal) = state
+                .intents
+                .values()
+                .filter(|other| {
+                    other.status == IntentStatus::Rejected
+                        && state
+                            .runs
+                            .get(&other.run)
+                            .is_some_and(|r| r.root == run.root)
+                })
+                .max_by_key(|other| other.dispatch_sequence)
+        {
+            return self.host.dispatch_hold(intent, refusal);
+        }
         self.host.dispatch(intent)
     }
 
     fn reconcile(&mut self, intent: &Intent) -> DispatchResult {
+        #[cfg(feature = "scoped_playbooks")]
+        if !self
+            .engine
+            .snapshot()
+            .ok()
+            .and_then(|state| state.runs.get(&intent.run).map(|run| run.root.clone()))
+            .is_some_and(|root| self.host.set_run_root(&root))
+        {
+            return DispatchResult::Unknown {
+                reason: "run project unavailable".into(),
+            };
+        }
+
         self.host.reconcile(intent)
     }
 
     fn cancel(&mut self, intent: &Intent) -> CancellationResult {
+        #[cfg(feature = "scoped_playbooks")]
+        if !self
+            .engine
+            .snapshot()
+            .ok()
+            .and_then(|state| state.runs.get(&intent.run).map(|run| run.root.clone()))
+            .is_some_and(|root| self.host.set_run_root(&root))
+        {
+            return CancellationResult::Unknown;
+        }
+
         self.host.cancel(intent)
     }
 }
@@ -1368,7 +1442,14 @@ fn cancel_effect<S: Storage>(
     // This owner serializes all engine calls. Do not invoke dispatch_next in
     // cancellation mode unless its cancellation queue is known nonempty.
     Ok(engine
-        .dispatch_next(host, now_ms)
+        .dispatch_next(
+            &mut PluginCatalogHost {
+                engine,
+                host,
+                stale_artifacts: None,
+            },
+            now_ms,
+        )
         .map_err(engine_error)?
         .is_some())
 }

@@ -8,7 +8,7 @@ use super::*;
 use crate::policy::{QueueRemoval, RemovalProvenance};
 use chrono::{DateTime, Utc};
 
-const LOOK: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){id state headRefOid baseRefName baseRefOid isMergeQueueEnabled mergeQueueEntry{state position headCommit{oid}} timelineItems(last:3,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename ... on AddedToMergeQueueEvent{id createdAt} ... on RemovedFromMergeQueueEvent{id reason createdAt actor{login ... on Bot{databaseId} ... on User{databaseId}} beforeCommit{oid}}}}}}}";
+const LOOK: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){id state isDraft headRefOid baseRefName baseRefOid isMergeQueueEnabled mergeQueueEntry{state position headCommit{oid}} timelineItems(last:3,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename ... on AddedToMergeQueueEvent{id createdAt} ... on RemovedFromMergeQueueEvent{id reason createdAt actor{login ... on Bot{databaseId} ... on User{databaseId}} beforeCommit{oid}}}}}}}";
 const ENQUEUE: &str = "mutation($id:ID!,$head:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$id,expectedHeadOid:$head}){mergeQueueEntry{state position enqueuedAt headCommit{oid}}}}";
 const ENTRY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){id merged mergeQueueEntry{state}}}}";
 const DEQUEUE: &str =
@@ -70,6 +70,7 @@ struct Repository {
 pub(super) struct QueuedPull {
     id: String,
     is_merge_queue_enabled: bool,
+    is_draft: bool,
     head_ref_oid: Option<String>,
     merge_queue_entry: Option<QueueEntrySnapshot>,
     timeline_items: Timeline,
@@ -144,6 +145,24 @@ enum Since<'a> {
     Removed(&'a QueueEvent),
 }
 impl QueuedPull {
+    fn validate_enqueue(&self, head: &str) -> GitHubResult<()> {
+        if self.is_draft {
+            return Err(GitHubApiError::PullRequestDraft);
+        }
+        if self.head_ref_oid.as_deref() != Some(head) {
+            return Err(GitHubApiError::Invalid {
+                message: "the pull request head changed".into(),
+            });
+        }
+        if self.state.as_deref() != Some("OPEN") || !self.is_merge_queue_enabled {
+            return Err(GitHubApiError::Invalid {
+                message: "the pull request must be open and target a branch with a merge queue"
+                    .into(),
+            });
+        }
+        Ok(())
+    }
+
     /// The last queue event that belongs to this operation. Once the
     /// operation has enqueued, the bound is GitHub's own enqueue time for it
     /// (`enqueued_at_ms`), compared with GitHub's event times: neither a
@@ -237,7 +256,99 @@ fn manual_removal(queue: &QueueWait, actor: Option<&Actor>, at_ms: i64) -> Queue
     }
 }
 
+// Preserve quota holds and head races; permission refusals from either the
+// lookup or mutation have the same operator-facing code.
+fn enqueue_error(error: GitHubApiError) -> GitHubApiError {
+    match error {
+        GitHubApiError::Status { status: 403, .. } => GitHubApiError::AppPermissionMissing,
+        other => other,
+    }
+}
+
 impl Session<'_> {
+    pub(super) async fn enqueue(
+        &self,
+        repo: &GitHubRepository,
+        pr: u64,
+        head: &str,
+    ) -> GitHubResult<bool> {
+        let pull = self.queue_look(repo, pr).await.map_err(enqueue_error)?;
+        pull.validate_enqueue(head)?;
+        if pull.merge_queue_entry.is_some() {
+            self.confirm_enqueue(&pull, pr, head)
+                .await
+                .map_err(enqueue_error)?;
+            return Ok(false);
+        }
+        let answer = self
+            .enqueue_at_head(&pull.id, head)
+            .await
+            .map_err(enqueue_error)?;
+        if answer
+            .enqueue_pull_request
+            .and_then(|entry| entry.merge_queue_entry)
+            .and_then(|entry| entry.at_head(head))
+            .is_none()
+        {
+            // headCommit can be absent while GitHub builds the merge group,
+            // or identify that group rather than the PR's source commit.
+            let fresh = self.queue_look(repo, pr).await.map_err(enqueue_error)?;
+            if fresh.id != pull.id {
+                return Err(GitHubApiError::Protocol(
+                    "GitHub returned a different pull request during enqueue readback".into(),
+                ));
+            }
+            self.confirm_enqueue(&fresh, pr, head)
+                .await
+                .map_err(enqueue_error)?;
+        }
+        Ok(true)
+    }
+
+    /// Explicit operator enqueue only. The entry is associated with this PR
+    /// by the fresh GraphQL lookup; REST independently proves its source head.
+    /// An existing but unproven entry must never cause a second mutation.
+    async fn confirm_enqueue(&self, queued: &QueuedPull, pr: u64, head: &str) -> GitHubResult<()> {
+        queued.validate_enqueue(head)?;
+        if queued.merge_queue_entry.is_none() {
+            return Err(GitHubApiError::Protocol(
+                "GitHub did not confirm a merge queue entry for the pull request".into(),
+            ));
+        }
+        if queued
+            .merge_queue_entry
+            .as_ref()
+            .and_then(|entry| entry.at_head(head))
+            .is_some()
+        {
+            return Ok(());
+        }
+        let pull = self.pull(pr).await?;
+        if pull.draft == Some(true) {
+            return Err(GitHubApiError::PullRequestDraft);
+        }
+        if pull.head.sha != head {
+            return Err(GitHubApiError::Invalid {
+                message: "the pull request head changed".into(),
+            });
+        }
+        if pull.state()? != PullRequestState::Open {
+            return Err(GitHubApiError::Invalid {
+                message: "the pull request must be open".into(),
+            });
+        }
+        if pull.draft.is_none() {
+            return Err(GitHubApiError::Protocol(
+                "GitHub did not independently confirm a non-draft pull request".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn enqueue_at_head(&self, id: &str, head: &str) -> GitHubResult<Enqueued> {
+        self.graphql(ENQUEUE, json!({"id": id, "head": head})).await
+    }
+
     pub(super) async fn queue_look(
         &self,
         repo: &GitHubRepository,
@@ -370,8 +481,10 @@ impl MergeTarget<'_> {
         id: &str,
         observation: &mut MergeObservation,
     ) -> GitHubResult<MergeOutcome> {
-        let enqueue = json!({"id": id, "head": self.head});
-        match s.graphql::<Enqueued>(ENQUEUE, enqueue).await {
+        if !observation.reserve_dispatch().await? {
+            return Ok(MergeOutcome::Queued);
+        }
+        match s.enqueue_at_head(id, self.head).await {
             Ok(answer) => Ok(self.enqueued(answer, observation)),
             Err(GitHubApiError::Invalid { message }) => {
                 Ok(self.refused(s, message, observation).await)

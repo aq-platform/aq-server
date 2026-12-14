@@ -32,6 +32,7 @@ pub enum AppError {
     InputDeadline,
     Conflict(String),
     ExternalSettlementRefused(&'static str, String),
+    PullRequestInterventionRefused(&'static str, String),
     SourceObservation(aq_role_settings::refusals::SourceFailure),
     DefinitionIdentityConflict,
     RepositoryAdoptionUnavailable(&'static str),
@@ -74,6 +75,7 @@ impl AppError {
             AppError::InputDeadline => StatusCode::UNPROCESSABLE_ENTITY,
             AppError::Conflict(_)
             | AppError::ExternalSettlementRefused(..)
+            | AppError::PullRequestInterventionRefused(..)
             | AppError::SourceObservation(_)
             | AppError::ExecutionCancelled
             | AppError::DefinitionIdentityConflict => StatusCode::CONFLICT,
@@ -110,7 +112,8 @@ impl AppError {
                 aq_terminal_relay::Error::InputDeadline.to_string(),
             ),
             AppError::Conflict(m) => (CONFLICT, m.clone()),
-            AppError::ExternalSettlementRefused(code, detail) => (*code, detail.clone()),
+            AppError::ExternalSettlementRefused(code, detail)
+            | AppError::PullRequestInterventionRefused(code, detail) => (*code, detail.clone()),
             AppError::SourceObservation(reason) => (reason.code(), reason.message().into()),
             AppError::DefinitionIdentityConflict => (
                 "admission_definition_identity_conflict",

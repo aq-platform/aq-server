@@ -46,6 +46,85 @@ struct Env {
 async fn setup() -> Env {
     setup_with(false).await
 }
+
+#[cfg(feature = "supervisor_full_access")]
+#[tokio::test]
+async fn supervisors_inspect_only_the_requested_projects_admission_metadata() {
+    use axum::http::StatusCode;
+    use common::supervisor::{supervised, supervisor_token};
+
+    let e = setup().await;
+    let pool = e.f.db.pool().await;
+    let home = e.service.namespace.project_id;
+    let other = Uuid::new_v4();
+    let workspace = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO project_execution_bindings(project_id,revision,binding,validated_at_ms,binding_observation)
+         SELECT $2,revision,jsonb_set(jsonb_set(binding,'{project_id}',to_jsonb($2::uuid)),
+                '{graph_workspace_id}',to_jsonb($3::uuid)),validated_at_ms,binding_observation
+         FROM project_execution_bindings WHERE project_id=$1",
+    )
+    .bind(home).bind(other).bind(workspace).execute(&pool).await.unwrap();
+    let home_request = Uuid::new_v4();
+    let other_request = Uuid::new_v4();
+    for (request, key) in [
+        (home_request, home_request.to_string()),
+        (other_request, format!("{other_request}/project/{other}")),
+    ] {
+        sqlx::query(
+            "INSERT INTO playbook_admissions(namespace_id,generation,request_id,request_digest,engine_key,
+                 grant_id,grant_revision,expected_activation_revision,sealed_version,key_id,nonce,ciphertext,
+                 created_at_ms,status,binding)
+             VALUES($1,1,$2,repeat('a',64),$3,$4,1,1,1,'fixture',
+                 decode(repeat('00',12),'hex'),decode(repeat('00',16),'hex'),$5,'pending','pure')",
+        )
+        .bind(e.service.namespace.namespace_id).bind(request).bind(key).bind(e.grant)
+        .bind(NOW as i64).execute(&pool).await.unwrap();
+    }
+    let driver = Arc::new(
+        aq_server::playbooks::driver::Driver::start(
+            e.service.clone(),
+            aq_playbook_host::Limits::default(),
+            protected_factory(source_url(&e)),
+        )
+        .await
+        .unwrap(),
+    );
+    let admin =
+        aq_server::build_admin_router_with_playbooks(e.f.state.clone(), Some(driver.clone()));
+    let app = aq_server::build_worker_router_with_owner_app(e.f.state.clone(), admin);
+    let scoped = supervisor_token(&e.f.state, &pool, Some(home)).await;
+    let global = supervisor_token(&e.f.state, &pool, None).await;
+    let command = "playbook.inspection.admissions";
+    for (token, params, project, request) in [
+        (
+            &scoped,
+            json!({"project_id":home,"limit":25}),
+            home,
+            home_request,
+        ),
+        (&scoped, json!({}), home, home_request),
+        (&global, json!({"project_id":home}), home, home_request),
+        (&global, json!({"project_id":other}), other, other_request),
+    ] {
+        let (status, body) = supervised(&app, token, command, params).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["namespace"]["project_id"], json!(project));
+        let items = body["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["request_id"], json!(request));
+        assert!(items[0].get("ciphertext").is_none());
+    }
+    let (status, body) = supervised(&app, &scoped, command, json!({"project_id":other})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let pending: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM playbook_admissions WHERE status='pending'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(pending, 2);
+    driver.stop().await.unwrap();
+}
 async fn setup_with(graph_events: bool) -> Env {
     let f = fixture().await;
     let attempt = insert(&f).await;
@@ -2767,3 +2846,7 @@ async fn a_repeat_of_a_deleted_operation_is_not_executed_twice() {
 mod plugins;
 
 mod artifact_routes;
+
+#[cfg(feature = "scoped_playbooks")]
+#[path = "playbook_bridge/scoped_projects.rs"]
+mod scoped_projects;

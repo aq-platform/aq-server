@@ -64,14 +64,26 @@ impl<'a, F: Fn() -> u64> MainFollower<'a, F> {
         let raw = protocol::exchange_within(self.socket, &request, wait).await?;
         let receipt = protocol::decode::<Retained>(raw, &context, "repo.retain_ref", &params)?;
         let retained = receipt.outcome.map_err(|error| {
-            if matches!(
-                receipt.operation_state,
-                None | Some(OperationStatus::Pending)
-            ) && error.retryable_candidate()
-            {
-                DeliveryError::GitReadBusy
+            let operation_state = receipt.operation_state;
+            let retryable = matches!(operation_state, None | Some(OperationStatus::Pending))
+                && error.retryable_candidate();
+            // The envelope accepts arbitrary strings. Keep only short code identifiers.
+            let code = (error.code.len() <= 64
+                && error
+                    .code
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'))
+            .then_some(error.code);
+            if retryable {
+                DeliveryError::GitReadBusy {
+                    code,
+                    operation_state,
+                }
             } else {
-                DeliveryError::GitReadRefused
+                DeliveryError::GitReadRefused {
+                    code,
+                    operation_state,
+                }
             }
         })?;
         let synced = MainSync {
@@ -158,7 +170,7 @@ impl<'a, F: Fn() -> u64> MainFollower<'a, F> {
                     wait = Duration::from_millis(deadline_ms);
                 }
                 // Transient Git refusal permits replaying the exact request only.
-                DeliveryError::GitReadBusy if remaining > Duration::from_millis(50) => {
+                DeliveryError::GitReadBusy { .. } if remaining > Duration::from_millis(50) => {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     wait = budget.saturating_sub(started.elapsed());
                     if wait.is_zero() {
@@ -224,18 +236,39 @@ pub async fn sync_bound(
             .await
         {
             Ok(_) => synced += 1,
-            Err(error) => {
-                tracing::warn!(project = %scope.project_id, %operation,
-                    reason = super::source_failure(&error).code(), "main sync deferred")
-            }
+            Err(error) => warn_deferred(scope.project_id, operation, &error),
         }
     }
     Ok(synced)
 }
 
+fn warn_deferred(project: Uuid, operation: Uuid, error: &DeliveryError) {
+    let (git_error_code, git_operation_state) = match error {
+        DeliveryError::GitReadBusy {
+            code,
+            operation_state,
+        }
+        | DeliveryError::GitReadRefused {
+            code,
+            operation_state,
+        } => (
+            code.as_deref(),
+            operation_state.as_ref().map(|state| match state {
+                OperationStatus::Pending => "pending",
+                OperationStatus::Complete => "complete",
+                OperationStatus::Failed => "failed",
+            }),
+        ),
+        _ => (None, None),
+    };
+    tracing::warn!(%project, %operation, reason = super::source_failure(error).code(),
+        git_error_code, git_operation_state, "main sync deferred");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Seek};
     use tokio::{
         io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
         net::UnixListener,
@@ -254,12 +287,16 @@ mod tests {
                 stream.read_line(&mut request).await.unwrap();
                 let body: serde_json::Value = serde_json::from_str(&request).unwrap();
                 requests.push(request);
-                let reply = json!({
+                let mut reply = json!({
                     "protocol_version": 1, "request_id": body["request_id"],
                     "operation_id": body["operation_id"], "ok": false,
-                    "error": {"code": code, "message": "opaque adapter details",
-                              "details": {}, "retry": "safe_same_operation"}
+                    "error": {"code": code, "message": "private adapter message",
+                              "details": {"private_detail": "private adapter detail"},
+                              "retry": "safe_same_operation"}
                 });
+                if code == "binding_changed" {
+                    reply["operation_state"] = json!("failed");
+                }
                 stream
                     .get_mut()
                     .write_all(format!("{reply}\n").as_bytes())
@@ -279,7 +316,7 @@ mod tests {
             ..Default::default()
         };
         let error = follower.refresh(&scope, &limits).await.unwrap_err();
-        assert!(matches!(error, DeliveryError::GitReadRefused));
+        assert!(matches!(error, DeliveryError::GitReadRefused { .. }));
         let requests = tokio::time::timeout(Duration::from_secs(2), peer)
             .await
             .unwrap()
@@ -287,6 +324,35 @@ mod tests {
         assert_eq!(requests[0], requests[1]);
         let request: serde_json::Value = serde_json::from_str(&requests[0]).unwrap();
         let operation = serde_json::from_value(request["operation_id"].clone()).unwrap();
+
+        let mut log = tempfile::tempfile().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(log.try_clone().unwrap())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            warn_deferred(scope.project_id, operation, &error);
+        });
+        log.rewind().unwrap();
+        let mut warning = String::new();
+        log.read_to_string(&mut warning).unwrap();
+        assert!(warning.contains("main sync deferred"), "{warning}");
+        assert!(
+            warning.contains("reason=\"source_git_operation_failed\""),
+            "{warning}"
+        );
+        assert!(
+            warning.contains("git_error_code=\"binding_changed\""),
+            "{warning}"
+        );
+        assert!(
+            warning.contains("git_operation_state=\"failed\""),
+            "{warning}"
+        );
+        assert!(!warning.contains("private adapter"), "{warning}");
+        assert!(!warning.contains("private_detail"), "{warning}");
+
         assert_eq!(
             *observations.lock().unwrap(),
             [
@@ -318,7 +384,13 @@ mod tests {
                 DeliveryError::ObservationExpired,
                 SourceFailure::ObservationExpired,
             ),
-            (DeliveryError::GitReadBusy, SourceFailure::GitReadBusy),
+            (
+                DeliveryError::GitReadBusy {
+                    code: Some("overloaded".into()),
+                    operation_state: Some(OperationStatus::Pending),
+                },
+                SourceFailure::GitReadBusy,
+            ),
         ] {
             assert_eq!(super::super::source_failure(&error), failure);
         }

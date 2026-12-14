@@ -90,7 +90,16 @@ impl<'a> ActionOwner<'a> {
             return Err(ApiError::invalid());
         }
         self.require_owner().await?;
-        if project_id != self.driver.service.namespace.project_id {
+        if cfg!(feature = "scoped_playbooks") {
+            self.driver
+                .service
+                .inspection_namespace(Some(project_id))
+                .await
+                .map_err(|e| match e {
+                    Error::Forbidden => ApiError::for_status(StatusCode::NOT_FOUND),
+                    _ => ApiError::unavailable(),
+                })?;
+        } else if project_id != self.driver.service.namespace.project_id {
             return Err(ApiError::for_status(StatusCode::NOT_FOUND));
         }
         Ok(Scope::Project { project_id })
@@ -102,7 +111,16 @@ impl<'a> ActionOwner<'a> {
         kind: &str,
     ) -> std::result::Result<(), ApiError> {
         self.require_owner().await?;
-        if !matches!(scope, Scope::Project {project_id} if *project_id == self.driver.service.namespace.project_id)
+        if let Scope::Project { project_id } = scope
+            && cfg!(feature = "scoped_playbooks")
+        {
+            self.driver
+                .service
+                .inspection_namespace(Some(*project_id))
+                .await
+                .map_err(|_| ApiError::for_status(StatusCode::NOT_FOUND))?;
+        }
+        if !matches!(scope, Scope::Project {project_id} if cfg!(feature = "scoped_playbooks") || *project_id == self.driver.service.namespace.project_id)
         {
             return Err(ApiError::invalid());
         }
@@ -248,7 +266,11 @@ impl ActionKind for CancelRun {
 impl ActionKind for StartRun {
     type Payload = RunStart;
     const KIND: &'static str = "playbook.run.start";
-    const GRANT: &'static str = "playbook.run";
+    const GRANT: &'static str = if cfg!(feature = "scoped_playbooks") {
+        "playbook.run.start"
+    } else {
+        "playbook.run"
+    };
     const TARGET: aq_command_registry::TargetRule = aq_command_registry::TargetRule::Subject;
     async fn authorize(
         &self,
@@ -322,7 +344,7 @@ impl ActionKind for StartRun {
         let prepared = self
             .0
             .service
-            .prepare(
+            .prepare_for_project(
                 user.id,
                 PrepareRequest {
                     request_id: p.operation_id,
@@ -333,6 +355,7 @@ impl ActionKind for StartRun {
                     entry: p.entry,
                     input,
                 },
+                p.project_id,
             )
             .await;
         if let Err(e) = prepared {

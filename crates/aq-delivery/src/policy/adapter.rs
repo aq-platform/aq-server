@@ -145,6 +145,19 @@ pub struct MergeObservation {
     pub pull: Option<PullRequest>,
     pub queue_entry: Option<QueueEntry>,
     pub required_progress: Option<CheckProgress>,
+    /// Present only for a revision covered by a recorded queue hold.
+    pub approval: Option<crate::admission_holds::MergeDispatch>,
+}
+
+impl MergeObservation {
+    pub(crate) async fn reserve_dispatch(&self) -> GitHubResult<bool> {
+        match &self.approval {
+            Some(approval) => approval.reserve().await.map_err(|_| {
+                GitHubApiError::Protocol("could not reserve the approved merge dispatch".into())
+            }),
+            None => Ok(true),
+        }
+    }
 }
 
 pub struct QueueEntry {
@@ -460,8 +473,11 @@ pub trait GitHubAdapter: Send + Sync {
         expected_head_sha: &str,
         expected_base: &str,
         queue: QueueWait<'_>,
-        _observation: &mut MergeObservation,
+        observation: &mut MergeObservation,
     ) -> GitHubResult<MergeOutcome> {
+        if !observation.reserve_dispatch().await? {
+            return Ok(MergeOutcome::Queued);
+        }
         self.merge(repo, pr, method, expected_head_sha, expected_base, queue)
             .await
     }
@@ -470,6 +486,16 @@ pub trait GitHubAdapter: Send + Sync {
     /// `dequeuePullRequest`). `false` when it had no queue entry, so nothing
     /// was removed.
     async fn dequeue(&self, _repo: &GitHubRepository, _pr: u64) -> GitHubResult<bool> {
+        Err(GitHubApiError::Unconfigured)
+    }
+    /// Admit the exact head to the merge queue. Returns false if that head is
+    /// already queued.
+    async fn enqueue(
+        &self,
+        _repo: &GitHubRepository,
+        _pr: u64,
+        _expected_head_sha: &str,
+    ) -> GitHubResult<bool> {
         Err(GitHubApiError::Unconfigured)
     }
     async fn branch_head(

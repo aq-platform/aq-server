@@ -174,15 +174,19 @@ impl Composition<'_> {
         }
         let (credential, delivery) = self.delivery(input)?;
         if harness.harness == "antigravity" {
-            use crate::harness_catalog::{AntigravityRoute, validate_antigravity_model};
+            use crate::harness_catalog::validate_antigravity_model_on_route;
             let refuse = |e| {
                 (
                     CandidateState::Unsupported,
                     crate::placement::antigravity_reason(e),
                 )
             };
-            validate_antigravity_model(candidate.model).map_err(refuse)?;
-            AntigravityRoute::resolve(candidate.provider, credential.kind).map_err(refuse)?;
+            validate_antigravity_model_on_route(
+                candidate.provider,
+                credential.kind,
+                candidate.model,
+            )
+            .map_err(refuse)?;
             if delivery.is_none() {
                 return Err((
                     CandidateState::MissingCredentials,
@@ -194,6 +198,20 @@ impl Composition<'_> {
                     },
                 ));
             }
+        }
+        if let Some(exhausted) = crate::antigravity_quota::exhausted(
+            input.observations,
+            &harness.harness,
+            &credential.provider,
+            &credential.account_reference,
+            candidate.model,
+            input.now_ms,
+        ) {
+            row.observation_ids = vec![exhausted.observation.observation_id];
+            return Err((
+                CandidateState::Unavailable,
+                exhausted.reading.window.exhaustion_reason(),
+            ));
         }
         let native_reasoning = self.reasoning(policy)?;
         let resources = self.resources(input, policy)?;

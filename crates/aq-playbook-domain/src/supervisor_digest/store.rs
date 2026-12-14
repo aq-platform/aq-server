@@ -25,7 +25,7 @@ const FAILED: [&str; 6] = [
 /// columns are the newest refusal of the attempt's newest source generation
 /// (a later generation enrolled after a catalog change starts clean).
 const ACTIVE: &str = "
-SELECT (l.execution_spec#>>'{lifecycle,project_id}')::uuid AS project_id,a.task_id,a.attempt_id,
+SELECT (l.execution_spec#>>'{lifecycle,project_id}')::uuid AS project_id,a.task_id,a.attempt_id,a.node_id,
  GREATEST(
   (SELECT max(e.recorded_at_ms) FROM observation_events e WHERE e.attempt_id=a.attempt_id AND {progress}),
   (SELECT max(c.recorded_at_ms) FROM command_audit c WHERE c.attempt_id=a.attempt_id),
@@ -230,6 +230,7 @@ pub async fn gather(
                 project: row.try_get("project_id")?,
                 task: row.try_get("task_id")?,
                 attempt: row.try_get("attempt_id")?,
+                node: row.try_get("node_id")?,
                 active_at_ms: row.try_get::<Option<i64>, _>("active_at_ms")?.unwrap_or(0),
                 stall_rung: row.try_get("rung")?,
                 observation_enrolled: row.try_get("observation_enrolled")?,
@@ -246,6 +247,9 @@ pub async fn gather(
         })
         .fetch_all(&mut *db)
         .await?;
+    let active_nodes: Vec<_> = active.iter().map(|attempt| attempt.node).collect();
+    let observation_quota =
+        aq_row_retention::observation_quota::pressure(db, &active_nodes).await?;
     let failures = sqlx::query(FAILURES)
         .bind(&FAILED[..])
         .bind(bound(limits.digest_repeat_failures))
@@ -457,6 +461,8 @@ pub async fn gather(
         default_branch_checks,
         active,
         telemetry_degraded: false,
+        observation_quota,
+        quota_refused_nodes: BTreeSet::new(),
         failures,
         running,
         holds,
@@ -533,6 +539,7 @@ pub async fn tick<E: Debug>(
     now: i64,
     worker_scope: WorkerScope<'_>,
     telemetry_degraded: bool,
+    quota_refused_nodes: BTreeSet<Uuid>,
     send: impl AsyncFn(&mut Transaction<'_, Postgres>, Uuid, &str, u64) -> std::result::Result<Uuid, E>,
 ) -> Result<Tick> {
     let (limits, _) = aq_role_settings::supervisor_limits(pool)
@@ -557,6 +564,7 @@ pub async fn tick<E: Debug>(
         };
         let mut sources = gather(pool, now, &limits, worker_scope).await?;
         sources.telemetry_degraded = telemetry_degraded;
+        sources.quota_refused_nodes = quota_refused_nodes;
         for (conversation, project) in due {
             let scope = project.map_or(Scope::Global, Scope::Project);
             if let Some(delivered) =
@@ -597,22 +605,29 @@ async fn compose_one<E: Debug>(
     if !free {
         return Ok(None);
     }
-    let (last, delivered, sent_at): (Option<i64>, Option<String>, Option<i64>) = sqlx::query_as(
-        "SELECT (SELECT max(composed_at_ms) FROM supervisor_digests WHERE conversation_id=$1), \
-         (SELECT findings_digest FROM supervisor_digests WHERE conversation_id=$1 AND message_id IS NOT NULL \
-          ORDER BY composed_at_ms DESC LIMIT 1), \
-         (SELECT max(composed_at_ms) FROM supervisor_digests WHERE conversation_id=$1 AND message_id IS NOT NULL)",
-    )
-    .bind(conversation)
-    .fetch_one(&mut *tx)
-    .await?;
+    let global = scope == Scope::Global;
+    // Changed project digests commit with their inbox mail. Later silent
+    // compositions preserve that identity after retention drops the delivery row.
+    let (last, previous_digest, sent_at): (Option<i64>, Option<String>, Option<i64>) =
+        sqlx::query_as(
+            "SELECT (SELECT max(composed_at_ms) FROM supervisor_digests WHERE conversation_id=$1), \
+         (SELECT findings_digest FROM supervisor_digests WHERE conversation_id=$1 \
+          AND (NOT $2 OR message_id IS NOT NULL) ORDER BY composed_at_ms DESC LIMIT 1), \
+         (SELECT max(composed_at_ms) FROM supervisor_digests WHERE conversation_id=$1 \
+          AND $2 AND message_id IS NOT NULL)",
+        )
+        .bind(conversation)
+        .bind(global)
+        .fetch_one(&mut *tx)
+        .await?;
     if last.is_some_and(|last| now.saturating_sub(last) < bound(settings.limits.digest_interval_ms))
     {
         return Ok(None);
     }
     let mut message = None;
-    let changed = should_deliver(&findings, &digest, delivered.as_deref());
-    let follow_up = !changed
+    let changed = should_deliver(&findings, &digest, previous_digest.as_deref());
+    let follow_up = global
+        && !changed
         && sent_at.is_some_and(|sent| reached(now, sent, settings.limits.digest_stale_finding_ms))
         && findings
             .iter()

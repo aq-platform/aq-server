@@ -104,9 +104,14 @@ impl Release {
             .ok_or("parser derivation changed")?;
         let body: String = normalize[start..].chars().take(4096).collect();
         let formats: BTreeMap<_, _> =
-            regex(r#""([a-z0-9.-]+)",\s*include_bytes!\("formats/([a-z0-9_]+)\.rs"\)"#)
+            regex(r#"(?:"([a-z0-9.-]+)"|aq_harness_catalog::ANTIGRAVITY_PARSER_ID),\s*include_bytes!\("formats/([a-z0-9_]+)\.rs"\)"#)
                 .captures_iter(&body)
-                .map(|c| (c[1].to_owned(), c[2].to_owned()))
+                // The worker names the Antigravity parser by its catalog constant; a
+                // worker whose catalog names another id fails the capability lookup below.
+                .map(|c| {
+                    let id = c.get(1).map_or(aq_harness_catalog::ANTIGRAVITY_PARSER_ID, |m| m.as_str());
+                    (id.to_owned(), c[2].to_owned())
+                })
                 .collect();
         let version = regex(r#"version:\s*Text::new\("([^"]+)"\)"#)
             .captures(&body)

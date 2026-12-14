@@ -202,6 +202,9 @@ pub struct AvailabilityObservation {
     pub received_at_ms: u64,
     pub expires_at_ms: u64,
     pub cooldown_until_ms: u64,
+    /// A shared pool balance reported through a model. Independent of availability.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub antigravity_quota: Option<crate::antigravity_quota::Reading>,
 }
 #[derive(JsonSchema, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

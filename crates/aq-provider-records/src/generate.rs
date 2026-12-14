@@ -31,7 +31,8 @@ pub struct GeneratedDefinition {
 #[derive(Clone, Debug, Default)]
 pub struct Generated {
     pub credentials: Vec<CredentialConfig>,
-    /// Composite adapter definitions and harness qualifications.
+    /// Composite adapter definitions and harness qualifications, then each
+    /// record's credential profile.
     pub definitions: Vec<GeneratedDefinition>,
     pub harnesses: Vec<InstalledHarness>,
     pub sources: Vec<SourcePolicy>,
@@ -100,6 +101,7 @@ fn composites<'a>(base: &Base<'a>) -> Vec<Composite<'a>> {
 pub fn generate(records: &[Record], base: &Base<'_>) -> Result<Generated> {
     let mut generated = Generated::default();
     let mut names = BTreeSet::new();
+    let mut profiles = Vec::new();
     // Keep the credential order of a registry installed before the cutover.
     for record in records.iter().filter(|r| r.imported_credential.is_some()) {
         generated.credentials.push(record.credential()?);
@@ -109,6 +111,10 @@ pub fn generate(records: &[Record], base: &Base<'_>) -> Result<Generated> {
             continue;
         }
         generated.credentials.push(record.credential()?);
+        profiles.push(GeneratedDefinition {
+            artifact: record.profile()?,
+            body: record.profile_body()?,
+        });
         for h in record.spec.harnesses() {
             names.insert(h.name.as_str());
             sources(&mut generated.sources, base, &record.spec.provider, h)?;
@@ -137,6 +143,8 @@ pub fn generate(records: &[Record], base: &Base<'_>) -> Result<Generated> {
             }
         }
     }
+    // Without its body an offer that uses the record's credential cannot be assembled.
+    generated.definitions.extend(profiles);
     Ok(generated)
 }
 

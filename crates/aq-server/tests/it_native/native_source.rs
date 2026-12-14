@@ -354,6 +354,26 @@ async fn offer_expiry_during_git_io_refuses_preflight_authority() {
     assert_eq!(response.status(), 409);
 }
 
+#[tokio::test]
+async fn unavailable_chunk_inspection_is_retryable_only_while_the_offer_is_current() {
+    use std::sync::atomic::Ordering;
+
+    for (elapsed, expected) in [(1, 503), (30_000, 409)] {
+        let p = prepared().await;
+        p.pause.store(true, Ordering::SeqCst);
+        let read = get(&p, "/bundle?offset=0&limit=1", &p.f.credential, Some("1"));
+        let lose_reply = async {
+            tokio::time::timeout(std::time::Duration::from_secs(3), p.entered.notified())
+                .await
+                .unwrap();
+            p.f.time.store((NOW + elapsed) as i64, Ordering::SeqCst);
+            p.peer.abort();
+        };
+        let (response, ()) = tokio::join!(read, lose_reply);
+        assert_eq!(response.status(), expected, "elapsed {elapsed} ms");
+    }
+}
+
 async fn original_observation(
     pool: &sqlx::PgPool,
     request: &source_exports::Request,

@@ -1,0 +1,200 @@
+//! Project/task fences for approval of publication and queue admission.
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sqlx::PgConnection;
+use uuid::Uuid;
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    Publish,
+    Queue,
+}
+impl Mode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Publish => "publish",
+            Self::Queue => "queue",
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Revision {
+    pub result_id: Option<Uuid>,
+    pub pull_request: Option<i64>,
+    pub published_head: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Task {
+    pub project: Uuid,
+    pub task: Uuid,
+}
+
+impl Task {
+    /// Also held by the driver until the publication or merge step returns.
+    /// Take before locking an attempt or a pull request.
+    pub async fn lock(self, db: &mut PgConnection) -> sqlx::Result<()> {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
+            .bind(format!(
+                "aq.delivery.admission/{}/{}",
+                self.project, self.task
+            ))
+            .execute(db)
+            .await?;
+        Ok(())
+    }
+
+    /// Read the held attempt under the same lock the result writer uses.
+    pub async fn revision(self, db: &mut PgConnection) -> sqlx::Result<Revision> {
+        let attempt: Option<Uuid> = sqlx::query_scalar(
+            "SELECT a.attempt_id FROM execution_attempts a JOIN profiled_launches l USING(attempt_id)
+             WHERE a.task_id=$1 AND a.holds_task AND l.execution_spec#>>'{lifecycle,project_id}'=$2
+             FOR UPDATE OF a",
+        )
+        .bind(self.task)
+        .bind(self.project.to_string())
+        .fetch_optional(&mut *db)
+        .await?;
+        let result_id: Option<Uuid> =
+            sqlx::query_scalar("SELECT report_id FROM profiled_result_heads WHERE attempt_id=$1")
+                .bind(attempt)
+                .fetch_optional(&mut *db)
+                .await?;
+        let mut revision = Revision {
+            result_id,
+            ..Revision::default()
+        };
+        if let Some(result) = result_id
+            && let Some((number, head)) = self.published_revision(db, result).await?
+        {
+            revision.pull_request = Some(number);
+            revision.published_head = Some(head);
+        }
+        Ok(revision)
+    }
+
+    pub async fn published_revision(
+        self,
+        db: &mut PgConnection,
+        result: Uuid,
+    ) -> sqlx::Result<Option<(i64, String)>> {
+        // Only an observation or an open operation of this report can attach
+        // the task's PR to it. A correction may reuse the same branch/number.
+        sqlx::query_as(
+            "SELECT p.number, COALESCE(p.checks_head, b.head) FROM delivery_pull_requests p
+             LEFT JOIN LATERAL (
+                 SELECT o.output->>'head' AS head FROM playbook_host_operations o
+                 WHERE o.subject_id=$1::uuid::text AND o.command_name='branch.publish' AND o.status='published'
+                   AND o.request->>'project'=$2 AND o.request#>>'{result_ready,result_id}'=$3
+                 ORDER BY o.completed_at_ms DESC LIMIT 1
+             ) b ON TRUE
+             WHERE p.task_id=$1 AND p.state='open' AND COALESCE(p.checks_head,b.head) IS NOT NULL
+               AND EXISTS (
+                   SELECT 1 FROM playbook_host_operations o
+                   WHERE o.subject_id=$1::uuid::text AND o.request->>'project'=$2
+                     AND o.request#>>'{result_ready,result_id}'=$3
+                     AND ((o.command_name='pull_request.open' AND o.status='opened'
+                             AND o.output->>'number'=p.number::text)
+                       OR (o.command_name='pull_request.await_checks'
+                             AND o.request->>'pull_request'=p.number::text
+                             AND o.request#>>'{head_evidence,head}'=p.checks_head))
+               )",
+        )
+        .bind(self.task)
+        .bind(self.project.to_string())
+        .bind(result.to_string())
+        .fetch_optional(db)
+        .await
+    }
+
+    /// (Blocked, has a queue hold). The latter makes an approved merge
+    /// single-dispatch even after all holds match its exact revision.
+    pub async fn gate(
+        self,
+        db: &mut PgConnection,
+        revision: &Revision,
+        include_queue: bool,
+    ) -> sqlx::Result<(bool, bool)> {
+        sqlx::query_as(
+            "SELECT COALESCE(bool_or(NOT EXISTS (
+                SELECT 1 FROM delivery_admission_releases r
+                WHERE r.hold_id=h.hold_id AND r.result_id=$3
+                AND (h.mode='publish' OR (r.pull_request IS NOT DISTINCT FROM $4
+                                         AND r.published_head IS NOT DISTINCT FROM $5))
+             )), false), COALESCE(bool_or(h.mode='queue'), false)
+             FROM delivery_admission_holds h
+             WHERE h.project_id=$1 AND h.task_id=$2 AND ($6 OR h.mode='publish')",
+        )
+        .bind(self.project)
+        .bind(self.task)
+        .bind(revision.result_id)
+        .bind(revision.pull_request)
+        .bind(revision.published_head.as_deref())
+        .bind(include_queue)
+        .fetch_one(db)
+        .await
+    }
+
+    pub async fn inspect(
+        self,
+        db: &mut PgConnection,
+        revision: &Revision,
+    ) -> sqlx::Result<Vec<Value>> {
+        sqlx::query_scalar(
+            "SELECT to_jsonb(h) || jsonb_build_object(
+                'active', approval.operation_id IS NULL,
+                'release', to_jsonb(approval),
+                'current_revision', $6::jsonb
+             )
+             FROM delivery_admission_holds h
+             LEFT JOIN LATERAL (
+                 SELECT r.* FROM delivery_admission_releases r
+                 WHERE r.hold_id=h.hold_id AND r.result_id=$3
+                 AND (h.mode='publish' OR (r.pull_request IS NOT DISTINCT FROM $4
+                                          AND r.published_head IS NOT DISTINCT FROM $5))
+                 ORDER BY r.recorded_at_ms DESC, r.operation_id LIMIT 1
+             ) approval ON TRUE
+             WHERE h.project_id=$1 AND h.task_id=$2
+             ORDER BY h.recorded_at_ms, h.hold_id",
+        )
+        .bind(self.project)
+        .bind(self.task)
+        .bind(revision.result_id)
+        .bind(revision.pull_request)
+        .bind(revision.published_head.as_deref())
+        .bind(sqlx::types::Json(revision))
+        .fetch_all(db)
+        .await
+    }
+}
+
+/// The database receipt is written at the forge mutation boundary, after
+/// read-only preflight. Ambiguous replies can only be observed on replay.
+pub struct MergeDispatch {
+    pub(crate) pool: sqlx::PgPool,
+    pub(crate) task: Task,
+    pub(crate) result: Uuid,
+    pub(crate) pull_request: i64,
+    pub(crate) head: String,
+    pub(crate) operation: Uuid,
+}
+impl MergeDispatch {
+    pub(crate) async fn reserve(&self) -> sqlx::Result<bool> {
+        let inserted = sqlx::query(
+            "INSERT INTO delivery_approved_merge_dispatches
+             (project_id,task_id,result_id,pull_request,published_head,operation_id)
+             VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING",
+        )
+        .bind(self.task.project)
+        .bind(self.task.task)
+        .bind(self.result)
+        .bind(self.pull_request)
+        .bind(&self.head)
+        .bind(self.operation)
+        .execute(&self.pool)
+        .await?;
+        Ok(inserted.rows_affected() == 1)
+    }
+}

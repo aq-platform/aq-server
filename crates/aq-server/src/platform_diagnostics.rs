@@ -384,5 +384,7 @@ async fn read(
         .map_err(crate::error::db)?;
     diagnostics["terminal_upload_refused_total"] =
         json!(state.store.admission.terminal_upload_refusals());
+    diagnostics["aq_git_bundles"] =
+        crate::profiled_execution::source_exports::deletions::diagnostics(&state).await?;
     Ok(Json(diagnostics))
 }

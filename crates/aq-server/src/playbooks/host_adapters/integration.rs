@@ -328,7 +328,7 @@ impl Service {
         if !self.namespace_work(tx, task).await? {
             return Ok(None);
         }
-        let Some(node) = ports.graph.node(self.namespace.workspace_id, task).await? else {
+        let Some(node) = ports.graph.node(self.workspace_id(), task).await? else {
             return Ok(None);
         };
         if node["task_state"] != "completed" {
@@ -539,9 +539,8 @@ impl Service {
                 let Some(port) = &ports.integration else {
                     return refuse(tx, None, "unavailable").await;
                 };
-                let workspace = self.namespace.workspace_id;
-                let Some(binding) = port.binding(workspace, self.namespace.project_id).await?
-                else {
+                let workspace = self.workspace_id();
+                let Some(binding) = port.binding(workspace, self.project_id()).await? else {
                     return refuse(tx, None, "policy_unavailable").await;
                 };
                 let input = &intent.input;
@@ -645,8 +644,8 @@ impl Service {
         let Some(candidate_op) = candidate_op else {
             return refuse(tx, None, "candidate_unknown").await;
         };
-        let workspace = self.namespace.workspace_id;
-        let project = self.namespace.project_id;
+        let workspace = self.workspace_id();
+        let project = self.project_id();
         let binding = match port.binding(workspace, project).await? {
             Some(b) if !b.evidence.names_nothing() => b,
             _ => return refuse(tx, None, "policy_unavailable").await,
@@ -935,11 +934,7 @@ impl Service {
                 }
                 EvidenceRef::Review(decision) => {
                     let row = port
-                        .review(
-                            self.namespace.workspace_id,
-                            self.namespace.project_id,
-                            decision,
-                        )
+                        .review(self.workspace_id(), self.project_id(), decision)
                         .await?;
                     verification.review(row)
                 }

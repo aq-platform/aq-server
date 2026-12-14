@@ -4,18 +4,18 @@ Slice 1 of [spec 0022](../specs/0022-provider-records-and-harness-bundles.md).
 The server reads harness facts from one vendored copy of aq-worker's
 `aq-harness-catalog` crate:
 
-- Crate: `vendor/aq-harness-catalog-0.1.1`. It is pinned `=0.1.1` as the
-  workspace dependency `aq-harness-catalog` and listed in the workspace
-  `exclude` list.
-- Source: aq-worker `3f06b424743bb89838a676092e48511c69634862` (PR #249).
-  The fresh vendor directory is the byte-for-byte output of that revision's
-  `scripts/vendor-harness-catalog.py --output /aq/work/vendor/aq-harness-catalog-0.1.1`.
-  Every file's size and SHA-256 is recorded in
-  `vendor/aq-harness-catalog-0.1.1-source.json`.
-- Admission metadata: `vendor/admission-contract.json` pins the same revision's
-  published aq-admission 0.3.5 archive and records the server's existing
-  shared-build-cache extension. The server and delegated permits consume that
-  contract.
+- The workspace dependency and crates.io patch select
+  `vendor/aq-harness-catalog-0.1.2` at `=0.1.2`. All five files come from
+  aq-worker `a90cc88938cd8f2dc65677c51b5cf34e1d4db9fa`, produced by that
+  revision's `scripts/vendor-harness-catalog.py`. Their sizes and SHA-256
+  digests are in `vendor/aq-harness-catalog-0.1.2-source.json`.
+- `vendor/admission-contract.json` pins the same revision's admission 0.3.6
+  archive. Its extracted source retains the server's opt-in shared-build-cache
+  capability. The manifest names the five files carrying that extension.
+  Both upstream archives and release manifests are retained in `vendor/`.
+- Catalog 0.1.1 remains available to the retained admission 0.3.5 source.
+  Profile validation and selection still refuse the eleven retired Gemini 3
+  Antigravity model IDs.
 - Node protocol: `vendor/aq-protocol-0.1.7-source.json` pins the exact worker
   protocol source and model-capability fixture. The official worker source
   candidate at `21109e21f176d9572238534a095aedee7a842375` contains the same bytes.
@@ -56,10 +56,34 @@ version and digest when the server enables the feature. New launches require
 version-free profile and recipe IDs. Retained Definitions and historical
 admission dialects stay intact.
 
-The compiled image and bundle Definition exports for catalog 0.1.1 are in
-`protocol/harness-catalog-rollout/v2/`. They come from the same worker revision
-as the catalog, with `provider_records` disabled for image recipes and enabled
-for bundle recipes.
+The image and bundle Definition exports in `protocol/harness-catalog-rollout/v2/`
+still match both recipe modes in catalog 0.1.2. The four CLI versions, recipe
+bodies, bundle pins, adapters and profiles are identical to 0.1.1.
+
+Antigravity node reports advertise the union of runnable models. Selection
+checks the model against the chosen Google credential route as well as the
+node's own inventory. API keys use the Gemini API proxy. Subscription logins
+use Google login egress, including for the Claude model IDs on that route.
+The catalog maps each Antigravity model to either `Gemini Models` or
+`Claude and GPT models`. Each pool has a weekly and a five-hour window
+per Google account. The owner can submit a provider-reported balance to
+`POST /api/intelligence/observations` using the model in the exact credential
+scope and an `antigravity_quota` object with `window` (`weekly` or `five_hour`),
+`remaining_percent` (0 to 100), and `resets_at_ms` (Unix milliseconds).
+Use an account-wide scope (`node_id: null`), `state: "available"`, and
+`cooldown_ms: 0` for these readings. The report's `ttl_ms` can extend up to the
+window duration. Each window has its own sequence stream for that model,
+credential scope, and operator. Balance readings and
+availability have independent streams.
+
+The server uses the newest accepted balance across sibling models and current
+credential scopes for each account, pool, and window. A zero balance defers
+Antigravity dispatch while both the observation and its reset time are current.
+A reset or expired observation leaves the balance unknown until another report
+arrives. `GET /api/v1/provider-usage` includes `antigravity_quota_pools` on
+Google accounts with remaining percentages, reset times, and observation
+freshness for both windows. Worker session accounting continues to report
+token usage.
 
 Selection requires catalog sandbox adapters to have a fresh installed bundle
 with the exact catalog archive digest. A present `runnable_models` is exhaustive,
@@ -91,7 +115,8 @@ server follows it:
 2. Run that worker revision's `scripts/vendor-harness-catalog.py --output
    /path/to/aq-server/vendor/aq-harness-catalog-<version>` with a fresh output
    directory. Never hand-edit its output. Update the workspace dependency and
-   exclusion to the exact version; remove the unused previous catalog directory.
+   exclusion to the exact version. Keep an older catalog when a retained
+   admission package still pins it.
 3. Record the worker revision and each output file's bytes and SHA-256 in
    `vendor/aq-harness-catalog-<version>-source.json`. Update the source-pin test's
    directory names when the version changes.
@@ -104,5 +129,5 @@ server follows it:
 
 The [earlier Codex rollout pin record](codex-cli-0.177.3-rollout.md) preserves
 the release hashes and Definition exports for catalog 0.1.0. The current
-preparation families use the CLI pin from catalog 0.1.1. The historical
+preparation families use the CLI pin from catalog 0.1.2. The historical
 one-hour dialect retains its original version rules and receipt digests.

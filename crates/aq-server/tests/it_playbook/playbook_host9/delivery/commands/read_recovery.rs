@@ -28,6 +28,7 @@ use aq_server::playbooks::{
 /// for the publication; a rejected read ends the run as `failed`.
 const DRAFT: &str = include_str!("../../../fixtures/delivery_publishes_the_result.draft.json");
 
+mod calls;
 mod dispatch;
 mod published;
 mod refusal;

@@ -62,6 +62,8 @@ pub struct RuntimeOwner {
 #[derive(Clone)]
 pub struct Service {
     pub namespace: Namespace,
+    pub(super) execution_project: Option<Uuid>,
+    pub(super) execution_workspace: Option<Uuid>,
     pub(super) pool: PgPool,
     pub(super) keys: Arc<Keyring>,
     clock: Clock,
@@ -122,6 +124,7 @@ mod grants;
 mod messages;
 mod namespace;
 mod outbox;
+mod projects;
 mod review_decisions;
 
 #[path = "inspection/admissions.rs"]

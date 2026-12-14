@@ -350,6 +350,7 @@ pub fn declared(path: &str) -> Option<&'static [QueryParam]> {
         .or_else(|| path.strip_prefix(crate::OWNER_PREFIX))
         .unwrap_or(path);
     Some(match path {
+        "/api/projects/{project_id}/tasks/{task_id}/delivery-holds" => NONE,
         "/api/v1/settings/list" | "/v1/supervisor/settings/list" => SETTINGS_LIST,
         "/api/v1/settings/value" | "/v1/supervisor/settings/value" => SETTINGS_GET,
         // agent_access/human.rs::tasks, ::knowledge
@@ -360,6 +361,8 @@ pub fn declared(path: &str) -> Option<&'static [QueryParam]> {
         "/api/human/projects/{project}/tasks/{node}"
         | "/api/human/projects/{project}/tasks/{node}/summary"
         | "/api/human/projects/{project}/tasks/{node}/work" => NONE,
+        // agent_access/human/admission.rs::read
+        "/api/human/projects/{project}/tasks/{node}/admission" => NONE,
         // agent_access/human.rs::graph (`GraphPage`)
         "/api/human/projects/{project}/tasks/{node}/graph" => TASK_GRAPH,
         // agent_access/human/work.rs::history (`HistoryPage`)
