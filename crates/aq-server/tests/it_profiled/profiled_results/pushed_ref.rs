@@ -591,3 +591,125 @@ fn check_review_patch(
     );
     assert_eq!(read["revision"], item.revision);
 }
+
+#[tokio::test]
+async fn fresh_unchanged_work_keeps_only_a_verified_original_base() {
+    use aq_playbook_domain::delivery_store::{DeliveryPort, PgDelivery};
+    let (mut f, _, mut report) = prepare(true, true).await;
+    let auth = context(&f).await;
+    let pool = f.db.pool().await;
+    let served = task_ref(&mut f, &mut report).await;
+    report.conclusion = aq_admission::Label::new(
+        "Outcome: done; Changes: none; Copied: none; Antigravity exit 0; Result: workspace verified",
+    ).unwrap();
+    let base = f.profiled.source.base.hex.clone();
+    let pushed = Pushed::At(PushedRef {
+        reference: served.task_ref.clone(),
+        head: base.clone(),
+    });
+    let send = async || results::record_pushed(&f.state, &auth, &report, &headers(&pushed)).await;
+    assert!(send().await.is_err());
+    *served.at.lock().unwrap() = Some(base.clone());
+    send().await.unwrap();
+    send().await.unwrap();
+    assert_eq!(*served.calls.lock().unwrap(), 2);
+    let latest = PgDelivery(pool)
+        .latest(f.selection.lineage.task_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(latest.head, base);
+    assert!(!latest.changed);
+}
+
+#[tokio::test]
+async fn older_missing_source_requires_an_exact_current_base_and_no_prior_branch() {
+    use aq_delivery::{commands::SocketGit, git_grant::recover_unchanged};
+    let (mut f, _, mut report) = prepare(true, true).await;
+    let auth = context(&f).await;
+    let pool = f.db.pool().await;
+    let served = task_ref(&mut f, &mut report).await;
+    report.conclusion = aq_admission::Label::new(
+        "Outcome: done; Changes: none; Copied: none; Antigravity exit 0; Result: verified",
+    )
+    .unwrap();
+    results::record(&f.state, &auth, &report).await.unwrap();
+    let git = SocketGit::new(served.dir().join("git.sock"));
+    let mut tx = pool.begin().await.unwrap();
+    let base = f.profiled.source.base.hex.clone();
+    *served.at.lock().unwrap() = Some("4".repeat(40));
+    assert!(recover_unchanged(&mut tx, &git, &report).await.is_err());
+    *served.at.lock().unwrap() = Some(base.clone());
+    sqlx::query("UPDATE delivery_git_grants SET lease=base WHERE attempt_id=$1")
+        .bind(report.binding.attempt_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert!(!recover_unchanged(&mut tx, &git, &report).await.unwrap());
+    sqlx::query("UPDATE delivery_git_grants SET lease=NULL WHERE attempt_id=$1")
+        .bind(report.binding.attempt_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert!(recover_unchanged(&mut tx, &git, &report).await.unwrap());
+    assert!(!recover_unchanged(&mut tx, &git, &report).await.unwrap());
+    let bound = aq_delivery::git_grant::pushed_of(&mut *tx, report.report_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(bound.head, base);
+    tx.commit().await.unwrap();
+    check_missing_head_redispatch(&f, &report).await;
+}
+
+async fn check_missing_head_redispatch(f: &Fixture, report: &ResultReport) {
+    use aq_delivery::retained_publication::{authorize_redispatch, identity};
+    let pool = f.db.pool().await;
+    let id = report.report_id;
+    let (revision, repository): (String, Uuid) = sqlx::query_as(
+        "SELECT r.report_digest,g.repository_id FROM profiled_result_reports r
+           JOIN delivery_git_grants g USING(attempt_id) WHERE report_id=$1",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let retained = identity(
+        &pool,
+        f.selection.lineage.project_id,
+        id,
+        &revision,
+        repository,
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms)
+                 VALUES($1,$2,'held','policy',1)",
+    )
+    .bind(id)
+    .bind(retained.task_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let retry = async |actor| authorize_redispatch(&pool, &retained, Uuid::new_v4(), actor).await;
+    // A generic policy decision with no missing-head evidence is protected.
+    assert!(retry(f.actor).await.is_err());
+    let ns = Uuid::new_v4();
+    sqlx::query("INSERT INTO playbook_namespaces(namespace_id,generation,name,workspace_id,project_id,owner_user_id,catalog_digest,source_digest)
+        VALUES($1,1,'delivery-test',$1,$2,$3,repeat('a',64),repeat('b',64))")
+        .bind(ns).bind(retained.project_id).bind(f.actor).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO playbook_grants(grant_id,namespace_id,generation,revision,owner_user_id,scope,expires_at_ms,payload_digest)
+        VALUES($1,$1,1,1,$2,'{}',1,repeat('a',64))")
+        .bind(ns).bind(f.actor).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO playbook_outbox(namespace_id,generation,producer,epoch,event_id,event_digest,sealed_version,key_id,nonce,ciphertext,created_at_ms,status,engine_receipt)
+        VALUES($1,1,'aq.host.bridge@1',0,$1,repeat('a',64),1,'test',repeat('a',12)::bytea,repeat('a',16)::bytea,1,'engine_accepted',$2)")
+        .bind(ns).bind(json!({"result_ready":{"result_id":id},"runs":["first"]})).execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO playbook_effects(namespace_id,generation,intent_id,run_id,command_name,request_digest,command_fingerprint,input_digest,grant_id,grant_revision,operation_id,status,receipt,created_at_ms)
+        VALUES($1,1,'read','first','work.read',repeat('a',64),repeat('b',64),repeat('c',64),$1,1,$1,'observed',$2,1)")
+        .bind(ns).bind(json!({"facts":{"head":"","outcome":"success"}})).execute(&pool).await.unwrap();
+    assert!(retry(Uuid::nil()).await.is_err());
+    let receipt = retry(f.actor).await.unwrap();
+    assert_eq!(receipt["state"], "queued");
+    assert_eq!(receipt["hold_cleared"], true);
+}
