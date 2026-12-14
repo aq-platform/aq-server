@@ -1152,6 +1152,12 @@ async fn offers(
                                 crate::task_workspace_resume::scope_at_poll(state, project, task)
                                     .await?
                                     .blocker(supports_workspace)
+                            && (reason != crate::task_workspace_resume::UNSUPPORTED
+                                || !state
+                                    .config
+                                    .projects
+                                    .hosted_git_postgres_projects
+                                    .contains(&project))
                         {
                             return Ok(Assessment::Blocked(reason));
                         }
@@ -1356,18 +1362,45 @@ async fn offers(
             }),
             None => None,
         };
-        let workspace =
+        let mut workspace =
             crate::task_workspace_resume::scope_at_poll(state, policy.project_id, task.task_id)
                 .await?;
+        let metadata = (ready.items.iter())
+            .find(|r| r.revision == task)
+            .map(|r| r.node["metadata"].clone())
+            .ok_or_else(|| refused("ready task metadata missing"))?;
+        workspace.apply_project_defaults(&state.config.projects, policy.project_id, &metadata);
+        if workspace.read_only_git
+            && (!cfg!(feature = "project_environments")
+                || !supports_workspace
+                || !enrolled
+                || state.source_retention.is_none()
+                || state
+                    .config
+                    .delivery
+                    .as_ref()
+                    .is_none_or(|d| d.git_http_socket.is_none())
+                || runtime.backend_kind != Some(aq_selection::BackendKind::DockerLocal)
+                || !modes.contains(&aq_selection::ConfinementMode::Container.capability())
+                || state
+                    .config
+                    .projects
+                    .hosted_git_postgres_nodes
+                    .get(&auth.id())
+                    != Some(&request.identity.boot_id))
+        {
+            let refusal = OfferRefusal::HostedWorkspaceCapacityUnavailable;
+            crate::role_settings::offer_refused(state, task.task_id, policy.project_id, &refusal)
+                .await;
+            diagnostics.record(Some(task.task_id), refusal.code());
+            skipped.insert(task.task_id);
+            continue;
+        }
         if let Some(reason) = workspace.blocker(supports_workspace) {
             diagnostics.record(Some(task.task_id), reason);
             skipped.insert(task.task_id);
             continue;
         }
-        let metadata = (ready.items.iter())
-            .find(|r| r.revision == task)
-            .map(|r| r.node["metadata"].clone())
-            .ok_or_else(|| refused("ready task metadata missing"))?;
         let context = on_heap(|| graph.scheduling_context_current(&task, 1, 1_048_576, state))
             .await
             .map_err(|_| refused("Graph task context read"))?;
@@ -1814,7 +1847,7 @@ async fn offers(
                     skipped.insert(task.task_id);
                     return Ok(false);
                 }
-                Err(AppError::Conflict(reason)) if reason.starts_with(compose::INELIGIBLE) => {
+                Err(AppError::Conflict(reason)) if not_offered(&reason) => {
                     diagnostics.record(Some(task.task_id), "composition_refused");
                     skipped.insert(task.task_id);
                     return Ok(false);
@@ -2009,6 +2042,20 @@ async fn offers(
                 publication::Outcome::Expired | publication::Outcome::Unavailable => {
                     diagnostics.record(Some(task.task_id), "publication_unavailable");
                     return Ok(true);
+                }
+                #[cfg(feature = "project_environments")]
+                publication::Outcome::HostedWorkspaceUnavailable => {
+                    let refusal = OfferRefusal::HostedWorkspaceCapacityUnavailable;
+                    crate::role_settings::offer_refused(
+                        state,
+                        task.task_id,
+                        policy.project_id,
+                        &refusal,
+                    )
+                    .await;
+                    diagnostics.record(Some(task.task_id), refusal.code());
+                    skipped.insert(task.task_id);
+                    return Ok(false);
                 }
                 publication::Outcome::TaskBlocked(reason) => {
                     diagnostics.record(Some(task.task_id), reason);

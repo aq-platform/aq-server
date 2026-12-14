@@ -209,7 +209,18 @@ impl GraphPayload for TaskNeedsSet {
     fn operations(&self, c: &Current<'_>) -> ApiResult<Vec<Value>> {
         let needs = self.labels();
         let key = aq_project_policy::environments::NEEDS_KEY;
-        metadata_patch(c, key, (!needs.is_empty()).then(|| json!(needs)))
+        let defaults = self.use_workspace_defaults.map(|enabled| {
+            (
+                aq_project_policy::USE_WORKSPACE_DEFAULTS,
+                (!enabled).then_some(Value::Bool(false)),
+            )
+        });
+        metadata_patches(
+            c,
+            [(key, (!needs.is_empty()).then(|| json!(needs)))]
+                .into_iter()
+                .chain(defaults),
+        )
     }
 }
 

@@ -588,7 +588,9 @@ async fn workspace_poll(c: &Case) -> Value {
 }
 
 #[cfg(feature = "project_environments")]
-async fn workspace_successor(c: &mut Case) -> aq_profiled_state::git_author::OfferDelivery {
+pub(super) async fn workspace_successor(
+    c: &mut Case,
+) -> aq_profiled_state::git_author::OfferDelivery {
     c.request.operation_id = Uuid::new_v4();
     let mut reasons = aq_server::test_support::scheduling_reasons(&mut c.env.env.state);
     for _ in 0..5 {

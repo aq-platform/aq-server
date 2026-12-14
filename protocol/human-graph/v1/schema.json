@@ -4015,6 +4015,28 @@
           },
           {
             "type": "object",
+            "description": "The hosted workspace needs Git Home and a qualified worker with the PostgreSQL 17 template ready on its current boot.",
+            "properties": {
+              "code": {
+                "const": "hosted_workspace_capacity_unavailable"
+              },
+              "message": {
+                "type": "string",
+                "maxLength": 512
+              },
+              "recorded_at_ms": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "code",
+              "message",
+              "recorded_at_ms"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
             "properties": {
               "code": {
                 "enum": [
