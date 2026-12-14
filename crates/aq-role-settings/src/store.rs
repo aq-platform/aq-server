@@ -279,7 +279,7 @@ async fn activate(
 mod mutation;
 pub mod settings_backend;
 mod values;
-pub use mutation::{apply, apply_referenced};
+pub use mutation::{apply, apply_referenced, save_delivery_document_in};
 
 /// Create or replace one document. `expected_revision` is the document's
 /// revision as last read, 0 when it does not exist yet.
