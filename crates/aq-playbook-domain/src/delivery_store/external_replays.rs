@@ -1,5 +1,7 @@
 //! The single result-ready announcement owned by a verified external merge.
 use super::*;
+use aq_delivery::retained_publication::Identity;
+use serde_json::json;
 
 const MERGE_RESOLVES: [&str; 3] = ["not_mergeable", "publish_conflict", "checks_timed_out"];
 
@@ -153,4 +155,106 @@ async fn existing_emission(
         return Ok(None);
     }
     Ok(Some(emission(db, namespace, pending, timing, true).await?))
+}
+
+/// Evidence of a merge that the playbook itself has already performed.
+pub struct PlaybookMerge {
+    operation_id: Uuid,
+    pull_request: i64,
+    expected_head_sha: String,
+    merge_sha: String,
+}
+
+pub async fn playbook_merge(pool: &PgPool, id: &Identity) -> sqlx::Result<Option<PlaybookMerge>> {
+    sqlx::query_as::<_, (Uuid, i64, String, String)>(
+        "SELECT operation_id,pull_request,expected_head_sha,merge_sha FROM delivery_merge_evidence
+         WHERE result_id=$1 AND task_id=$2 AND attempt_id=$3
+           AND NOT EXISTS (SELECT 1 FROM delivery_external_merges x
+                           WHERE x.operation_id=delivery_merge_evidence.operation_id)
+         ORDER BY observed_at_ms,operation_id LIMIT 1",
+    )
+    .bind(id.report_id)
+    .bind(id.task_id)
+    .bind(id.attempt_id)
+    .fetch_optional(pool)
+    .await
+    .map(|row| {
+        row.map(
+            |(operation_id, pull_request, expected_head_sha, merge_sha)| PlaybookMerge {
+                operation_id,
+                pull_request,
+                expected_head_sha,
+                merge_sha,
+            },
+        )
+    })
+}
+
+impl PlaybookMerge {
+    pub fn answer(self, operation_id: Uuid, decision: Option<String>) -> Value {
+        let Self {
+            operation_id: operation,
+            pull_request,
+            expected_head_sha: head,
+            merge_sha,
+        } = self;
+        let next = match decision.as_deref() {
+            Some("completed") => "The result is settled from the recorded merge.",
+            Some(_) => "The result already has another delivery decision.",
+            None => "The settlement is pending; send the same report again.",
+        };
+        json!({"operation_id":operation_id,"verdict":"recorded","replayed_from":operation,
+        "receipt":{"kind":"aq.delivery.playbook-merge","operation_id":operation,
+            "pull_request":pull_request,"result_head":head,"merge_sha":merge_sha},
+        "delivery_decision":decision,"next":next})
+    }
+}
+
+/// Check the current authority under the caller's result and settlement locks.
+pub enum Eligibility {
+    Eligible(Option<String>),
+    Refused(String),
+}
+
+pub async fn eligibility(db: &mut PgConnection, id: &Identity) -> sqlx::Result<Eligibility> {
+    let refusal: Option<String> = sqlx::query_scalar(
+        "SELECT CASE
+           WHEN a.holds_task IS NOT TRUE THEN 'the attempt no longer holds its task'
+           WHEN (ah.state#>>'{stop,kind}') IS DISTINCT FROM 'stopped'
+             THEN 'the attempt has no confirmed stop'
+           WHEN ah.state->'revoked'='true'::jsonb THEN 'the attempt authority was revoked'
+           WHEN (ah.state->'revoked') IS DISTINCT FROM 'false'::jsonb
+             THEN 'the authority record has no valid revocation state'
+           WHEN ah.state->>'cancellation_id' IS NOT NULL
+             THEN 'the attempt has a cancellation request'
+         END
+         FROM execution_attempts a JOIN profiled_authority_hot ah USING(attempt_id)
+         WHERE a.attempt_id=$1",
+    )
+    .bind(id.attempt_id)
+    .fetch_optional(&mut *db)
+    .await?
+    .unwrap_or_else(|| Some("the attempt or its authority record is missing".into()));
+    if let Some(reason) = refusal {
+        return Ok(Eligibility::Refused(reason));
+    }
+    let decision: Option<(String, Option<String>)> =
+        sqlx::query_as("SELECT decision,reason FROM delivery_decisions WHERE result_id=$1")
+            .bind(id.report_id)
+            .fetch_optional(&mut *db)
+            .await?;
+    match decision {
+        None => Ok(Eligibility::Eligible(None)),
+        Some((decision, reason)) if decision == "held" => Ok(Eligibility::Eligible(reason)),
+        Some(_) => Ok(Eligibility::Refused(
+            "the result already has a delivery decision".into(),
+        )),
+    }
+}
+
+pub fn answer(operation_id: Uuid, receipt: Value, replay: Value) -> Value {
+    let replayed = receipt["operation_id"] != json!(operation_id);
+    json!({"operation_id":operation_id,"verdict":"recorded","replayed_from":
+        replayed.then(|| receipt["operation_id"].clone()),"receipt":receipt,"replay":replay,
+        "next":"Delivery replays the verified merge and decides work.complete through its normal gates."})
 }

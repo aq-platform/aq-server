@@ -21,7 +21,7 @@ use aq_playbook_domain::delivery_store::external_replays;
 use axum::routing::post;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::{PgConnection, Postgres, Transaction};
+use sqlx::{Postgres, Transaction};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -87,10 +87,14 @@ async fn record(
             crate::profiled_execution::results::load_locked(&s, &mut tx, id.report_id).await?;
         assignment(&result, &q)?;
         actor.fence(&mut tx).await?;
-        let replay =
-            schedule_replay(&mut tx, &id, &receipt, (s.clock)().timestamp_millis()).await?;
-        tx.commit().await.map_err(db)?;
-        return Ok(Json(answer(&q, receipt, replay)));
+        return commit_replay(
+            tx,
+            &id,
+            q.operation_id,
+            receipt,
+            (s.clock)().timestamp_millis(),
+        )
+        .await;
     }
     if let Some(settled) = settle_recorded(&s, &id, &q).await? {
         return Ok(Json(settled));
@@ -144,9 +148,7 @@ async fn record(
         .await
         .map_err(error)?
     {
-        let replay = schedule_replay(&mut tx, &id, &receipt, now).await?;
-        tx.commit().await.map_err(db)?;
-        return Ok(Json(answer(&q, receipt, replay)));
+        return commit_replay(tx, &id, q.operation_id, receipt, now).await;
     }
     let hold = eligible_attempt(&mut tx, &id).await?;
     let receipt = external_merge::record(
@@ -164,9 +166,7 @@ async fn record(
             .bind(id.report_id).bind(id.task_id).bind(PUBLICATION_HOLD)
             .execute(&mut *tx).await.map_err(db)?;
     }
-    let replay = schedule_replay(&mut tx, &id, &receipt, now).await?;
-    tx.commit().await.map_err(db)?;
-    Ok(Json(answer(&q, receipt, replay)))
+    commit_replay(tx, &id, q.operation_id, receipt, now).await
 }
 
 /// For an expired delivery hold: record the merge of the task branch's own
@@ -269,20 +269,10 @@ pub(crate) async fn record_task_branch_merge(
 /// delivery decision instead of a refusal. `None`: no merge is recorded.
 async fn settle_recorded(s: &AppState, id: &Identity, q: &Report) -> Result<Option<Value>> {
     use aq_playbook_domain::delivery_decisions::settle_recorded_merge;
-    let merge: Option<(Uuid, i64, String, String)> = sqlx::query_as(
-        "SELECT operation_id,pull_request,expected_head_sha,merge_sha FROM delivery_merge_evidence
-         WHERE result_id=$1 AND task_id=$2 AND attempt_id=$3
-           AND NOT EXISTS (SELECT 1 FROM delivery_external_merges x
-                           WHERE x.operation_id=delivery_merge_evidence.operation_id)
-         ORDER BY observed_at_ms,operation_id LIMIT 1",
-    )
-    .bind(id.report_id)
-    .bind(id.task_id)
-    .bind(id.attempt_id)
-    .fetch_optional(&s.store.pool)
-    .await
-    .map_err(db)?;
-    let Some((operation, pull_request, head, merge_sha)) = merge else {
+    let Some(merge) = external_replays::playbook_merge(&s.store.pool, id)
+        .await
+        .map_err(db)?
+    else {
         return Ok(None);
     };
     if q.attempt_id != id.attempt_id {
@@ -293,25 +283,16 @@ async fn settle_recorded(s: &AppState, id: &Identity, q: &Report) -> Result<Opti
     let decision = settle_recorded_merge(&port, &s.store.pool, now, (id.task_id, id.report_id))
         .await
         .map_err(|_| AppError::Busy)?;
-    let next = match decision.as_deref() {
-        Some("completed") => "The result is settled from the recorded merge.",
-        Some(_) => "The result already has another delivery decision.",
-        None => "The settlement is pending; send the same report again.",
-    };
-    Ok(Some(
-        json!({"operation_id":q.operation_id,"verdict":"recorded","replayed_from":operation,
-        "receipt":{"kind":"aq.delivery.playbook-merge","operation_id":operation,
-            "pull_request":pull_request,"result_head":head,"merge_sha":merge_sha},
-        "delivery_decision":decision,"next":next}),
-    ))
+    Ok(Some(merge.answer(q.operation_id, decision)))
 }
 
-async fn schedule_replay(
-    tx: &mut PgConnection,
+async fn commit_replay(
+    mut tx: Transaction<'_, Postgres>,
     id: &Identity,
-    receipt: &Value,
+    requested: Uuid,
+    receipt: Value,
     now: i64,
-) -> Result<Value> {
+) -> Result<Json<Value>> {
     if receipt["identity"] != json!(id) {
         return Err(refused(
             "the recorded merge names another retained identity",
@@ -319,16 +300,11 @@ async fn schedule_replay(
     }
     let operation =
         serde_json::from_value(receipt["operation_id"].clone()).map_err(|_| AppError::Internal)?;
-    external_replays::schedule(tx, operation, now)
+    let replay = external_replays::schedule(&mut tx, operation, now)
         .await
-        .map_err(db)
-}
-
-fn answer(q: &Report, receipt: Value, replay: Value) -> Value {
-    let replayed = receipt["operation_id"] != json!(q.operation_id);
-    json!({"operation_id":q.operation_id,"verdict":"recorded","replayed_from":
-        replayed.then(|| receipt["operation_id"].clone()),"receipt":receipt,"replay":replay,
-        "next":"Delivery replays the verified merge and decides work.complete through its normal gates."})
+        .map_err(db)?;
+    tx.commit().await.map_err(db)?;
+    Ok(Json(external_replays::answer(requested, receipt, replay)))
 }
 
 /// The exact current result of a stopped Git-granted attempt that still holds
@@ -366,38 +342,10 @@ pub(super) async fn eligible_attempt(
     tx: &mut Transaction<'_, Postgres>,
     id: &Identity,
 ) -> Result<Option<String>> {
-    let refusal: Option<String> = sqlx::query_scalar(
-        "SELECT CASE
-           WHEN a.holds_task IS NOT TRUE THEN 'the attempt no longer holds its task'
-           WHEN (ah.state#>>'{stop,kind}') IS DISTINCT FROM 'stopped'
-             THEN 'the attempt has no confirmed stop'
-           WHEN ah.state->'revoked'='true'::jsonb THEN 'the attempt authority was revoked'
-           WHEN (ah.state->'revoked') IS DISTINCT FROM 'false'::jsonb
-             THEN 'the authority record has no valid revocation state'
-           WHEN ah.state->>'cancellation_id' IS NOT NULL
-             THEN 'the attempt has a cancellation request'
-         END
-         FROM execution_attempts a JOIN profiled_authority_hot ah USING(attempt_id)
-         WHERE a.attempt_id=$1",
-    )
-    .bind(id.attempt_id)
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(db)?
-    .ok_or_else(|| refused("the attempt or its authority record is missing"))?;
-    if let Some(reason) = refusal {
-        return Err(refused(&reason));
-    }
-    let decision: Option<(String, Option<String>)> =
-        sqlx::query_as("SELECT decision,reason FROM delivery_decisions WHERE result_id=$1")
-            .bind(id.report_id)
-            .fetch_optional(&mut **tx)
-            .await
-            .map_err(db)?;
-    match decision {
-        None => Ok(None),
-        Some((decision, reason)) if decision == "held" => Ok(reason),
-        Some(_) => Err(refused("the result already has a delivery decision")),
+    use external_replays::Eligibility;
+    match external_replays::eligibility(tx, id).await.map_err(db)? {
+        Eligibility::Eligible(hold) => Ok(hold),
+        Eligibility::Refused(reason) => Err(refused(&reason)),
     }
 }
 

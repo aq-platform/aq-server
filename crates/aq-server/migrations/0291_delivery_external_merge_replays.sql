@@ -11,4 +11,4 @@ CREATE INDEX delivery_external_merge_replays_pending
     ON delivery_external_merge_replays(queued_at_ms, operation_id) WHERE event_id IS NULL;
 
 SET LOCAL lock_timeout TO DEFAULT;
-UPDATE meta SET value='289' WHERE key='state_format_version';
+UPDATE meta SET value='291' WHERE key='state_format_version';
