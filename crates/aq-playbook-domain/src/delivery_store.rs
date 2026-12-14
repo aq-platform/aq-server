@@ -24,6 +24,8 @@ use sqlx::{Connection, PgConnection, PgPool, Row};
 use std::time::Duration;
 use uuid::Uuid;
 
+pub mod external_replays;
+
 /// A task whose current attempt has stopped and recorded a result, and whose
 /// claim is still held: the result nothing has settled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,6 +131,8 @@ impl DeliveryPort for PgDelivery {
              AND ah.state->'revoked'='false'::jsonb AND ah.state->>'cancellation_id' IS NULL \
              AND ($1::uuid IS NULL OR (l.execution_spec#>>'{lifecycle,project_id}')::uuid=$1) \
              AND NOT EXISTS(SELECT 1 FROM delivery_decisions d WHERE d.result_id=h.report_id) \
+             AND NOT EXISTS(SELECT 1 FROM delivery_external_merge_replays q \
+                 JOIN delivery_external_merges x USING(operation_id) WHERE x.report_id=h.report_id) \
              AND NOT EXISTS(SELECT 1 FROM profiled_auto_settlements s WHERE s.report_id=h.report_id AND s.reason='workspace_expansion_requested') \
              AND NOT ",
              aq_machine_control::platform_interruption_sql!("r.report_bytes"),
@@ -554,6 +558,18 @@ pub async fn plan(
     if !active(db, namespace).await? {
         return Ok(planned);
     }
+    external_replays::plan(
+        db,
+        namespace,
+        operations,
+        (project, limit),
+        (now_ms, timing.run_bound_ms),
+        &mut planned,
+    )
+    .await?;
+    if planned.due.len() == limit as usize {
+        return Ok(planned);
+    }
     let mut savepoint = db.begin().await?;
     let resumed = recover_held_delivery(&mut savepoint, operations, project, now_ms, limits).await;
     let resumed = match resumed {
@@ -653,6 +669,8 @@ async fn recover_held_delivery(
              ORDER BY o.completed_at_ms DESC,o.operation_id DESC LIMIT 1
          ) check_run ON d.reason IN ('returns_exhausted','not_mergeable','checks_timed_out',$3)
          WHERE d.decision='held' AND a.holds_task AND n.revoked_at IS NULL
+         AND NOT EXISTS(SELECT 1 FROM delivery_external_merge_replays q
+                 JOIN delivery_external_merges x USING(operation_id) WHERE x.report_id=h.report_id)
          AND ah.state->'revoked'='false'::jsonb AND ah.state->>'cancellation_id' IS NULL
          AND (s.reason IS NULL OR d.reannounced_refusal IS DISTINCT FROM s.reason)
          AND (d.reason='publish_conflict' OR (d.reason='not_mergeable' AND check_run.status='passed')
@@ -1325,6 +1343,8 @@ pub struct Due {
     /// The queued first-publication request (`result.publication.redispatch`)
     /// this announcement carries, if any.
     pub redispatch: Option<Uuid>,
+    /// The immutable external merge receipt that owns this replay.
+    pub external_merge: Option<Uuid>,
 }
 impl Due {
     /// The ids the event carries, for the task at `version`.
@@ -1441,6 +1461,7 @@ async fn due(
                     pending: p,
                     facts,
                     redispatch,
+                    external_merge: None,
                 });
             }
             Ok(Looked::Waits(wake)) => {
@@ -1674,8 +1695,12 @@ pub async fn sent(db: &mut PgConnection, due: &Due, now_ms: i64, event: Uuid) ->
         .bind(now_ms)
         .bind(&due.facts)
         .bind(event)
-        .execute(db)
+        .execute(&mut *db)
         .await?;
+    if let Some(operation) = due.external_merge {
+        sqlx::query("UPDATE delivery_external_merge_replays SET event_id=$2 WHERE operation_id=$1 AND event_id IS NULL")
+            .bind(operation).bind(event).execute(db).await?;
+    }
     Ok(())
 }
 

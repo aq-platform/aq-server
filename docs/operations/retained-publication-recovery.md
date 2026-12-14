@@ -528,23 +528,28 @@ number to identify a merge from another branch in the same repository
 A verified merge is recorded once per result: the same
 `delivery_merge_evidence` the playbook's own merge records (with the retained
 head as its expected head), the task's merged pull request for `work.read`,
-and an immutable receipt in `delivery_external_merges`. Repeating the request
-returns that receipt; a fresh operation ID for the same result (for example
-after a supervisor restart) also returns the first receipt and records
-nothing. A `publication_stuck` hold on the result ends, as a redispatch ends
-it. Other holds stay with their owners.
+and an immutable receipt in `delivery_external_merges`. The same transaction
+schedules one replay of the original result. A `publication_stuck` hold on the
+result ends, as a redispatch ends it. Other holds stay with their owners.
 
-The command pushes, merges, settles and approves nothing. The result's new
-pull request facts announce it again to the delivery playbook. Its
-`branch.publish`, `pull_request.open`, `pull_request.await_checks` and
-`pull_request.merge` then answer from the recorded merge (`published` at the
-retained head, `opened` with the merged pull request, `passed`, `merged`)
-without any forge write, at the project's current target only. The playbook
-still makes its own decisions, and `work.complete` settles the task through
-the ordinary settlement, which completes it in Graph and readies its
-dependents. If no run picks the result up, re-send `aq.work.result_ready`
-with `playbook.event.retry`. A squash or rebase merge of an updated branch
-cannot be judged (`delivery_unverifiable`) and needs an owner decision.
+The response includes `replay.state`. A `queued` replay waits for the delivery
+driver. An `announced` replay has a durable `event_id` for
+`aq.work.result_ready`. `held` identifies a separate delivery decision, and
+`completed` or `inactive` identifies a result that no longer needs delivery.
+
+For an older receipt with no replay, repeat the exact
+`result.delivery.merged` command. AQ returns the first receipt and schedules at
+most one replay for the still-current result. A fresh operation ID also returns
+that receipt. If the event exists and the outbox lists it as held, retry that
+event with `playbook.event.retry`.
+
+Delivery uses the recorded merge to answer `branch.publish`,
+`pull_request.open`, `pull_request.await_checks` and `pull_request.merge` at the
+project's current delivery target. The replay issues no forge writes, and an
+audited dequeue still fences any actual enqueue. The playbook makes its own
+decisions and uses `work.complete` to finish the task in Graph, release the
+claim and ready its dependents. A squash or rebase merge of an updated branch
+can still require an owner decision (`delivery_unverifiable`).
 
 ## Review overlapping edits on fast-forward main
 

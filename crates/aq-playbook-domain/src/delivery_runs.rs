@@ -84,6 +84,28 @@ pub async fn origin(
     )?))
 }
 
+/// The sealed event and immutable receipt behind a scheduled external replay.
+async fn external_replay_origin(
+    db: &mut PgConnection,
+    namespace: &Namespace,
+    run: &str,
+) -> Result<Option<(Uuid, ResultReady)>> {
+    let replay = sqlx::query_as::<_, (Uuid, Value)>(
+        "SELECT q.operation_id,o.engine_receipt->'result_ready' FROM playbook_outbox o
+         JOIN delivery_external_merge_replays q USING(event_id)
+         WHERE o.namespace_id=$1 AND o.generation=$2 AND o.producer='aq.host.bridge@1'
+           AND (o.engine_receipt->'runs') ? $3",
+    )
+    .bind(namespace.namespace_id)
+    .bind(namespace.generation)
+    .bind(run)
+    .fetch_optional(db)
+    .await?;
+    replay
+        .map(|(operation, ready)| Ok((operation, serde_json::from_value(ready)?)))
+        .transpose()
+}
+
 pub enum MergeReadiness {
     Proceed,
     PendingEvidence,
@@ -237,6 +259,11 @@ impl DeliveryRuns<'_> {
         now: impl FnOnce() -> Result<i64>,
     ) -> Result<std::result::Result<Prepared, HostResult>> {
         let (name, input) = (intent.command.name.as_str(), &intent.input);
+        let replay = if intent.run.starts_with("event-") && name != "main.sync" {
+            external_replay_origin(db, self.namespace, &intent.run).await?
+        } else {
+            None
+        };
         let subject = match self.resolve(name, input).await? {
             Ok(subject) => subject,
             Err(reason) => return Ok(Err(delivery_decisions::refused(reason))),
@@ -271,6 +298,16 @@ impl DeliveryRuns<'_> {
             }
             None => None,
         };
+        if let Some((_, announced)) = replay
+            && !current.is_some_and(|r| {
+                r.task_id == announced.task_id
+                    && r.project_id == announced.project_id
+                    && r.attempt_id == announced.attempt_id
+                    && r.result_id == announced.result_id
+            })
+        {
+            return Err(Error::Conflict);
+        }
         let text = match (name, task) {
             ("pull_request.open", Some(task)) => Some(
                 self.operations
@@ -309,7 +346,7 @@ impl DeliveryRuns<'_> {
         // Task 5e6ef613: an earlier result's finished pull request is retired
         // when the publication is frozen, read from the forge.
         let retired = match (name, task, &target) {
-            ("branch.publish", Some(task), Some(target)) => {
+            ("branch.publish", Some(task), Some(target)) if replay.is_none() => {
                 match self.operations.commands().await {
                     Some(commands) => {
                         delivery::retirement(self.pool, &commands, target, task, head)
@@ -325,7 +362,7 @@ impl DeliveryRuns<'_> {
         // replaces whatever the pull request branch holds by then.
         let overwrite = match (name, task, &target, &retired) {
             ("branch.publish", Some(task), Some(target), None)
-                if sqlx::query_scalar::<_, bool>(
+                if replay.is_none() && sqlx::query_scalar::<_, bool>(
                     "SELECT COALESCE((SELECT reason=$2 FROM delivery_decisions WHERE task_id=$1 \
                      AND decision='returned' ORDER BY decided_at_ms DESC LIMIT 1),false)",
                 )
@@ -368,6 +405,9 @@ impl DeliveryRuns<'_> {
         };
         if let Some(ready) = current {
             request["result_ready"] = json!(ready);
+        }
+        if let Some((operation, _)) = replay {
+            request["external_merge_replay"] = json!(operation);
         }
         Ok(Ok(Prepared {
             subject_id: subject.id,
@@ -548,6 +588,39 @@ impl DeliveryRuns<'_> {
                 deferred = merging
                     && request["delivery_admission_waited"] == true
                     && request["delivery_admission_started"].is_null();
+            }
+            if let Some(operation) = request["external_merge_replay"].as_str() {
+                if !self.results.lock_current(db, &origin).await? {
+                    return Ok(Some(stale_completion(command)));
+                }
+                let Some(target) = &target else {
+                    return Ok(Some(stale_completion(command)));
+                };
+                let ids = (
+                    origin.project_id,
+                    origin.task_id,
+                    origin.attempt_id,
+                    origin.result_id,
+                );
+                let receipt = aq_delivery::external_merge::replay(db, ids, target)
+                    .await
+                    .map_err(delivery_error)?;
+                // A replay is read-only. The verified merge answers even if
+                // the audit still forbids re-enqueueing this head.
+                return Ok(Some(
+                    receipt
+                        .filter(|r| r.operation_id.to_string() == operation)
+                        .and_then(|r| {
+                            if command == "pull_request.merge" {
+                                (request["expected_head_sha"] == r.result_head
+                                    && request["pull_request"].as_u64() == Some(r.pull_request))
+                                .then(|| Completion::new("merged", json!({})))
+                            } else {
+                                aq_delivery::external_merge::replay_completion(command, &r)
+                            }
+                        })
+                        .unwrap_or_else(|| stale_completion(command)),
+                ));
             }
             // The workspace port loads retained owner facts under the common
             // node→attempt lock order. Fence below before exposing any answer.
