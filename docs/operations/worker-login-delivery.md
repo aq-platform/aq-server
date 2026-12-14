@@ -322,6 +322,23 @@ normal routes when they are missing centrally. The diagnostic digest
 serves as compute stop evidence. The native stopped acknowledgement
 continues to own result and terminal-retention receipt handling.
 
+### Recover after a missing journal
+
+A restarted service can ask for the original guardian of a revoked, cancelling
+assignment through the node-authenticated `GET /v1/worker/lost-attempts` route.
+The `boot_id` parameter identifies the current registration. The returned
+assignment names the original registration. A fresh slot inventory must agree
+with the receiver that reported the missing journal. The server skips attempts
+with stop evidence, reported results, known effects or no linked source export.
+
+The missing journal alone leaves the slot reserved. A compatible service
+checks for retained work and verifies a machine reboot or teardown of the
+prior service invocation. Only then can it submit an external stop proof to
+the existing POST route with the same current registration parameter.
+The server rechecks the reservation before applying the ordinary lost-attempt
+rules. Success frees compute. The task may still be held by its retry policy.
+Workers with a sealed journal continue to use normal receipt recovery.
+
 ### Recover sealed receipts for a held attempt
 
 When a matched worker journal has stopped but the server lost its terminal
