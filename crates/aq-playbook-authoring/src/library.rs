@@ -142,9 +142,10 @@ pub async fn node(pool: &PgPool, id: &str) -> Result<Value> {
         "SELECT s.id,COALESCE(s.name,s.id) AS name,s.project_id,s.purpose,
          s.parent_source_id,s.revision,COALESCE(s.description_markdown,s.markdown) AS markdown,
          (SELECT artifact_digest FROM playbook_authoring_runs WHERE source_id=s.id AND active) AS active_artifact,
-         (SELECT source_digest FROM playbook_authoring_runs WHERE source_id=s.id AND status='saved' ORDER BY id DESC LIMIT 1) AS compiled_digest,
+         (SELECT source_digest FROM playbook_authoring_runs WHERE source_id=s.id AND active) AS compiled_digest,
          (SELECT status FROM playbook_authoring_runs WHERE source_id=s.id ORDER BY id DESC LIMIT 1) AS latest_status,
          (SELECT source_digest FROM playbook_authoring_runs WHERE source_id=s.id ORDER BY id DESC LIMIT 1) AS latest_digest,
+         (SELECT source_revision FROM playbook_authoring_runs WHERE source_id=s.id ORDER BY id DESC LIMIT 1) AS latest_revision,
          (SELECT differences FROM playbook_authoring_runs WHERE source_id=s.id ORDER BY id DESC LIMIT 1) AS differences
          FROM playbook_sources s WHERE s.id=$1 AND s.deleted_at_ms IS NULL",
     ).bind(id).fetch_optional(pool).await?
@@ -156,11 +157,15 @@ pub async fn node(pool: &PgPool, id: &str) -> Result<Value> {
     let latest_digest: Option<String> = row.try_get("latest_digest")?;
     let digest = markdown.as_deref().map(crate::source_digest);
     let revision: i64 = row.try_get("revision")?;
+    let latest_revision: Option<i64> = row.try_get("latest_revision")?;
+    let current_compile = latest_revision == Some(revision);
     let status = match latest.as_deref() {
-        Some("running") if latest_digest == digest => "compiling",
+        Some("running") if current_compile && latest_digest == digest => "compiling",
         Some("running") => "edited",
-        Some("question") if latest_digest == digest => "needs_answer",
-        Some("failed" | "refused" | "unable") if latest_digest == digest => "failed",
+        Some("question") if current_compile && latest_digest == digest => "needs_answer",
+        Some("failed" | "refused" | "unable") if current_compile && latest_digest == digest => {
+            "failed"
+        }
         _ if parent.is_none() && compiled.is_some() && digest != compiled => "edited",
         _ if parent.is_none() && compiled.is_none() && revision > 1 && digest != latest_digest => {
             "edited"
@@ -177,7 +182,7 @@ pub async fn node(pool: &PgPool, id: &str) -> Result<Value> {
         json!({"id": id, "name": row.try_get::<String,_>("name")?, "scope": scope,
         "purpose": row.try_get::<String,_>("purpose")?, "parent_id": parent,
         "revision": row.try_get::<i64,_>("revision")?, "status": status,
-        "differing_cases": differences.as_array().map_or(0, |d| d.iter().filter_map(|v| v["case"].as_str()).collect::<std::collections::BTreeSet<_>>().len()),
+        "differing_cases": if !current_compile { 0 } else { differences.as_array().map_or(0, |d| d.iter().filter_map(|v| v["case"].as_str()).collect::<std::collections::BTreeSet<_>>().len()) },
         "active_artifact": row.try_get::<Option<String>,_>("active_artifact")?}),
     )
 }
@@ -276,9 +281,9 @@ pub(crate) async fn parent(pool: &PgPool, id: &str) -> Result<()> {
     store::require_parent(pool, id).await
 }
 
-async fn compile<S: Server, O, E: From<Error>>(
+async fn compile<S: Server, O: Into<Uuid>, E: From<Error>>(
     State(s): State<S>,
-    _: O,
+    owner: O,
     Path(id): Path<String>,
     Json(body): Json<Revision>,
 ) -> std::result::Result<Json<Value>, E> {
@@ -291,6 +296,16 @@ async fn compile<S: Server, O, E: From<Error>>(
     s.ensure_grant(&id, &record.capabilities).await?;
     let run = crate::runs::requested_at(&s, &id, Some(body.expected_revision)).await?;
     if let Some(run) = run {
+        sqlx::query(
+            "UPDATE playbook_authoring_runs SET started_by=jsonb_build_object('kind','owner',
+             'name',COALESCE((SELECT email FROM users WHERE id=$2),$2::text))
+             WHERE id=$1 AND started_by IS NULL",
+        )
+        .bind(run)
+        .bind(Into::<Uuid>::into(owner))
+        .execute(s.as_ref())
+        .await
+        .map_err(Error::from)?;
         crate::submit_run(&s, run).await?;
     }
     let run = match run {

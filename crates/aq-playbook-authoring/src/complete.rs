@@ -323,6 +323,9 @@ fn refusal(status: Ended, owner: &str) -> Finished {
 }
 
 async fn prune<S: Server>(s: &S, source: &str) -> Result<()> {
+    if cfg!(feature = "scoped_playbooks") {
+        return Ok(());
+    }
     let keep = s.config().await?.keep_finished_runs;
     runs::prune(s.as_ref(), source, keep).await?;
     Ok(())
@@ -718,6 +721,16 @@ pub async fn restore_compile<S: Server>(s: &S, source: &str, selected: i64) -> R
     if !children.is_empty() {
         family::publish(s, &mut *tx, &record, target, artifact, children).await?;
     }
+    sqlx::query(
+        "UPDATE playbook_sources s SET description_markdown=COALESCE(r.markdown,r.description,''),
+         revision=s.revision+1,updated_at_ms=$3 FROM playbook_authoring_runs r
+         WHERE s.id=$1 AND r.id=$2",
+    )
+    .bind(source)
+    .bind(target)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(())
 }

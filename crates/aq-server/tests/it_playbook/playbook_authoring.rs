@@ -590,5 +590,7 @@ mod registration;
 mod requests;
 mod results;
 mod scoped;
+#[cfg(feature = "scoped_playbooks")]
+mod scoped_feedback;
 mod settings_sources;
 mod supersession;
