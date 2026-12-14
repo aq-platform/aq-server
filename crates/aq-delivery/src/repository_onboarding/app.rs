@@ -238,11 +238,10 @@ pub async fn rotate(
     loop {
         tokio::select! {
             _ = stop.wait_for(|s|*s) => return,
-            _ = timer.tick() => {
-                if refresh(&pool,&config,settings.as_ref()).await.is_err() {
-                    tracing::warn!("central Git grant refresh query failed");
-                }
-            }
+            _ = timer.tick() => {}
+        }
+        if refresh(&pool, &config, settings.as_ref()).await.is_err() {
+            tracing::warn!("central Git grant refresh query failed");
         }
     }
 }
