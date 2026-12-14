@@ -186,6 +186,7 @@ impl Ports for DbPorts {
     ) -> Result<Evidence, AppError> {
         let pool = &self.state.store.pool;
         let row = sqlx::query(&format!("SELECT a.node_id, \
+            EXISTS(SELECT 1 FROM observation_active_transports o WHERE o.node_id=a.node_id) AS transport_active, \
             (SELECT max(recorded_at_ms) FROM observation_events WHERE attempt_id=$1 AND {PROGRESS_SQL}) AS progress, \
             (SELECT max(recorded_at_ms) FROM observation_events WHERE attempt_id=$1) AS observed, \
             (SELECT record->'body'->'kind' FROM observation_events WHERE attempt_id=$1 AND record->'body'->'kind'->>'kind'<>'usage' ORDER BY recorded_at_ms DESC,sequence DESC LIMIT 1) AS latest, \
@@ -213,13 +214,15 @@ impl Ports for DbPorts {
         )
         .await
         .map_err(db)?;
-        let silence_since_ms = if input != InputState::HumanControlled && !quota_blocked {
-            super::silence::sample(&mut tx, &self.state, target.attempt_id, policy, now)
-                .await?
-                .map(|sample| sample.since())
-        } else {
-            None
-        };
+        let transport_active: bool = row.get("transport_active");
+        let silence_since_ms =
+            if transport_active && input != InputState::HumanControlled && !quota_blocked {
+                super::silence::sample(&mut tx, &self.state, target.attempt_id, policy, now)
+                    .await?
+                    .map(|sample| sample.since())
+            } else {
+                None
+            };
         tx.rollback().await.map_err(db)?;
         // A gap/incomplete/fence record as the newest one, or a refused source: unknown, not stuck.
         let enrolled: bool = row.get("enrolled");
@@ -243,7 +246,9 @@ impl Ports for DbPorts {
         let degraded = super::freshness::state_with_ingress(&facts, policy, now, recently_refused)
             .0
             == super::freshness::State::Degraded;
-        let explanation = if unobserved
+        let explanation = if !transport_active {
+            Some(Explanation::SignalMissing)
+        } else if unobserved
             && !degraded
             && silence_since_ms.is_some_and(|at| now.saturating_sub(at) >= policy.grace_ms)
         {

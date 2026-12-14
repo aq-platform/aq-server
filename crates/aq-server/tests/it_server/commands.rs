@@ -561,7 +561,12 @@ fn milestone_commands_are_published_with_their_scoped_routes() {
     }
     let published: serde_json::Value =
         serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    for name in ["task.milestone.set", "result.present", "host.exec"] {
+    for name in [
+        "task.milestone.set",
+        "result.present",
+        "host.exec",
+        "observation.transport.recover",
+    ] {
         let expected = document["commands"]
             .as_array()
             .unwrap()

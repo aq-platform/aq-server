@@ -83,7 +83,13 @@ async fn read(
 
     let mut events = sqlx::query_scalar::<_, Value>(
         "SELECT jsonb_build_object('sequence',sequence,'instance_id',instance_id,'at_ms',at_ms,
-                                  'kind',kind,'detail',detail)
+                                  'kind',kind,'detail',detail,'cause_at_ms',
+             CASE WHEN kind='wake_throttled' THEN detail->'cause_at_ms'
+                  WHEN kind='wake_ready' THEN (
+                    SELECT message->'cause_at_ms'
+                    FROM jsonb_array_elements(detail->'messages') AS message
+                    WHERE message->'message_id'=detail->'wake_id' LIMIT 1)
+             END)
          FROM supervisor_telemetry WHERE conversation_id=$1 AND sequence>$2
           AND ($3::bigint IS NULL OR sequence<=$3)
           AND ($4::bigint IS NULL OR at_ms>=$4) AND ($5::bigint IS NULL OR at_ms<$5)

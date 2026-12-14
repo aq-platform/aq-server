@@ -262,6 +262,7 @@ pub fn classify(path: &str) -> Class {
         path,
         "/v1/worker/observations/batch"
             | "/v1/worker/observations/transport"
+            | "/v1/worker/observations/transport/cursor-gap"
             | "/v1/worker/observations/vm-time"
     ) {
         return Class::Observation;

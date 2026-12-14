@@ -290,6 +290,10 @@ pub(crate) fn routes(assets: Arc<DashboardAssets>) -> Router<AppState> {
 }
 
 #[cfg(test)]
+#[path = "../tests/support/dashboard_bundle.rs"]
+mod test_bundle;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
@@ -297,34 +301,11 @@ mod tests {
     pub(super) fn bundle() -> tempfile::TempDir {
         let root = tempfile::tempdir().unwrap();
         std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::create_dir(root.path().join("assets")).unwrap();
-        std::fs::write(
-            root.path().join("index.html"),
+        super::test_bundle::write_bundle(
+            root.path(),
             b"<html>trusted dashboard</html>",
-        )
-        .unwrap();
-        std::fs::write(root.path().join("assets/app.js"), b"console.log('fixture')").unwrap();
-        let entries: [(&str, &[u8]); 2] = [
-            ("index.html", b"<html>trusted dashboard</html>"),
-            ("assets/app.js", b"console.log('fixture')"),
-        ];
-        let files: serde_json::Map<String, serde_json::Value> = entries
-            .into_iter()
-            .map(|(p, b)| {
-                (
-                    p.into(),
-                    json!({"sha256":hex::encode(Sha256::digest(b)),"bytes":b.len()}),
-                )
-            })
-            .collect();
-        std::fs::write(
-            root.path().join("dashboard-manifest.json"),
-            serde_json::to_vec(
-                &json!({"schema_version":1,"api_version":"dashboard-read-1","files":files}),
-            )
-            .unwrap(),
-        )
-        .unwrap();
+            b"console.log('fixture')",
+        );
         root
     }
     #[test]

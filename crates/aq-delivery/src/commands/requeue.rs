@@ -88,7 +88,7 @@ impl QueueRecovery<'_> {
     ) -> MergeAttempt {
         guard.queue.action = action;
         self.observation = MergeObservation {
-            approval: self.observation.approval.take(),
+            dispatch: self.observation.dispatch.take(),
             ..MergeObservation::default()
         };
         self.delivery
@@ -226,9 +226,9 @@ impl QueueRecovery<'_> {
             || pr.head_sha != guard.expected_head
             || pr.base_branch != self.target.default_branch
         {
-            return Break(MergeAttempt::Unconfirmed(Step::Done(Completion::refused(
-                "head_changed",
-            ))));
+            return Break(MergeAttempt::Unconfirmed(Step::Done(
+                Completion::merge_head_changed(),
+            )));
         }
         if pr.state == PullRequestState::Merged {
             return Break(retry("confirm the pull request merge"));

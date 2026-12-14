@@ -20,6 +20,7 @@ use uuid::Uuid;
 
 pub(super) enum Outcome {
     Published(Box<OfferDelivery>),
+    Expired,
     Unavailable,
     NeedsGitAuthor,
     #[cfg(feature = "project_environments")]
@@ -46,7 +47,7 @@ pub(super) async fn publish(
         ));
     }
     if at >= built.deadline {
-        return Ok(Outcome::Unavailable);
+        return Ok(Outcome::Expired);
     }
     let mut digests = built
         .native

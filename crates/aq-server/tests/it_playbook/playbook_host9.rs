@@ -3510,7 +3510,7 @@ mod delivery {
                 _: bool,
             ) -> GitHubResult<aq_delivery::CommitComparison> {
                 use aq_delivery::{
-                    CommitAuthor, CommitComparison, CommitOid, ComparedCommit,
+                    CommitAuthor, CommitComparison, CommitOid, CommitVerification, ComparedCommit,
                     ComparedCommitMetadata,
                 };
                 *self.comparisons.lock().unwrap() += 1;
@@ -3525,7 +3525,10 @@ mod delivery {
                         commits: vec![],
                     });
                 }
-                if head != oid('e') || ![oid('a'), oid('b')].iter().any(|sha| sha == base) {
+                let owner_commit = head == oid('f');
+                if (!owner_commit && head != oid('e'))
+                    || ![oid('a'), oid('b')].iter().any(|sha| sha == base)
+                {
                     return Err(aq_delivery::github::GitHubApiError::Unconfigured);
                 }
                 Ok(CommitComparison {
@@ -3534,10 +3537,19 @@ mod delivery {
                     merge_base_commit: CommitOid { sha: base.into() },
                     commits: vec![ComparedCommit {
                         sha: head.into(),
-                        parents: vec![CommitOid { sha: oid('a') }, CommitOid { sha: oid('b') }],
+                        parents: if owner_commit {
+                            vec![CommitOid { sha: oid('a') }]
+                        } else {
+                            vec![CommitOid { sha: oid('a') }, CommitOid { sha: oid('b') }]
+                        },
                         author: Some(CommitAuthor { id: 42 }),
                         committer: Some(CommitAuthor { id: 42 }),
-                        commit: ComparedCommitMetadata { verification: None },
+                        commit: ComparedCommitMetadata {
+                            verification: owner_commit.then(|| CommitVerification {
+                                verified: true,
+                                reason: "valid".into(),
+                            }),
+                        },
                     }],
                 })
             }
@@ -3952,6 +3964,7 @@ mod delivery {
             assert_eq!(proof["published_head"], oid('a'));
             assert_eq!(proof["head"], oid('e'));
             assert_eq!(proof["base_merges"], 1);
+            assert_eq!(proof["owner_commits"], 0);
             let merge = h
                 .accepted(
                     "pull_request.merge",
@@ -5242,12 +5255,8 @@ mod delivery {
             assert_ne!(h.supersede_report(task), original.result_id);
             assert_eq!(h.read(task).await.output["facts"]["head"], oid('a'));
 
-            let mut after = h.intent("fenced-after", "branch.publish", input);
-            after.run = run;
-            assert!(matches!(
-                h.try_run(&after).await,
-                Err(aq_server::playbooks::domain::Error::Conflict)
-            ));
+            // Both operations froze the earlier report. A fresh task-only
+            // command from the same run resolves the replacement instead.
             assert_eq!(h.pass().await, 2);
             let completions = h.completions().await;
             assert_eq!(completions.len(), 2);
@@ -5257,6 +5266,13 @@ mod delivery {
                     .all(|(_, answer)| answer["outcome"] == "refused")
             );
             assert!(fake.log.lock().unwrap().is_empty());
+            let mut after = h.intent("fenced-after", "branch.publish", input);
+            after.run = run;
+            assert_eq!(h.try_run(&after).await.unwrap().outcome, "accepted");
+            let frozen: Uuid = sqlx::query_scalar(
+                "SELECT (request#>>'{result_ready,result_id}')::uuid FROM playbook_host_operations WHERE intent_id='fenced-after'",
+            ).fetch_one(&h.pool().await).await.unwrap();
+            assert_eq!(frozen, h.port.latest.lock().unwrap()[&task].result_id);
         }
 
         #[tokio::test]

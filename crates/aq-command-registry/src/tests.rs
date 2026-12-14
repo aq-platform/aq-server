@@ -801,6 +801,7 @@ fn owner_mutation_schemas_require_their_path_parameters() {
 #[test]
 fn owner_commands_follow_the_supervisor_route_policy() {
     let unbridged = [
+        "observation.transport.recover",
         "provider.login.import",
         "project.workspace.decide",
         "project.workspace.requests",
@@ -2173,6 +2174,12 @@ fn supervisor_telemetry_is_discoverable_and_forwards_its_window() {
     let name = "session.supervisor.telemetry";
     let spec = registry.get(name).unwrap();
     assert!(spec.agent.is_none());
+    assert!(
+        spec.summary
+            .contains("nullable cause_at_ms in Unix epoch milliseconds")
+    );
+    assert!(spec.summary.contains("missing timestamps are not inferred"));
+    assert!(spec.summary.contains("No message bodies"));
     let conversation = uuid::Uuid::new_v4();
     let request = serde_json::from_value(json!({"params":{
         "conversation_id":conversation,"after_sequence":1,"through_sequence":3,

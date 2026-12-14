@@ -81,6 +81,16 @@ async fn permanent_publication_identity_conflict_holds_until_supervisor_redispat
     assert_eq!(shown["waiting_events"], json!([]));
     assert_eq!(shown["delivery_decision"]["decision"], "held");
     assert_eq!(shown["delivery_decision"]["reason"], HOST_REFUSAL_HOLD);
+    let detail: String =
+        sqlx::query_scalar("SELECT detail FROM delivery_decisions WHERE result_id=$1")
+            .bind(original.result_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        detail,
+        "command=branch.publish class=permanent code=identity_conflict"
+    );
     assert_eq!(shown["host_refusal"]["class"], "permanent");
     assert_eq!(shown["host_refusal"]["code"], "identity_conflict");
     let owner_gate = || {

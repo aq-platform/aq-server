@@ -414,7 +414,7 @@ async fn a_pushed_result_names_its_retained_head_and_refuses_other_revisions_and
 /// A synthetic aq-git that answers `capabilities` and `diff.patch` (aq-git
 /// PR 24, `git_diff_binary_full_index_v1`) for any repository and returns the
 /// operations it saw. `older` lacks the `diff.patch` capability.
-fn diff_patch_peer(
+pub(super) fn diff_patch_peer(
     socket: std::path::PathBuf,
     older: bool,
     patch: &'static [u8],
@@ -470,7 +470,7 @@ fn diff_patch_peer(
     seen
 }
 
-fn runtime_at(
+pub(super) fn runtime_at(
     directory: &std::path::Path,
     socket: std::path::PathBuf,
 ) -> Arc<aq_server::source_retention::Runtime> {

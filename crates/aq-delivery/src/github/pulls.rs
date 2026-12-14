@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 mod checks;
 pub use checks::ProtectedChecks;
 mod merge;
+mod migrations;
 mod queue;
 
 /// GitHub protocol: the largest `per_page` list endpoints accept.

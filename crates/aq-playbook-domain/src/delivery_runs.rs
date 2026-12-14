@@ -152,8 +152,9 @@ impl Prepared {
 }
 
 impl DeliveryRuns<'_> {
-    /// Bind the refusal to the sealed result-ready event. The event records
-    /// that this run already caused a hold, even after an operator lifts it.
+    /// A permanent refusal can block automatic reannouncement of the result
+    /// that triggered this run. Never hold an unrelated event's result.
+    /// The receipt survives an operator lifting the hold.
     pub async fn hold_refused_publication(
         &self,
         db: &mut Transaction<'_, Postgres>,
@@ -164,8 +165,9 @@ impl DeliveryRuns<'_> {
         let Some(event) = origin(db, self.namespace, &intent.run).await? else {
             return Ok(());
         };
-        if (event.project_id != self.namespace.project_id
-            && !(self.installation_routing || cfg!(feature = "scoped_playbooks")))
+        if intent.input["task"] != event.task_id.to_string()
+            || (event.project_id != self.namespace.project_id
+                && !(self.installation_routing || cfg!(feature = "scoped_playbooks")))
             || !self.results.lock_current(db, &event).await?
         {
             return Ok(());
@@ -185,6 +187,7 @@ impl DeliveryRuns<'_> {
         if recorded.rows_affected() == 0 {
             return Ok(());
         }
+        let detail = cause.detail(&intent.command.name);
         delivery_decisions::record(
             db,
             &delivery_decisions::Decision {
@@ -192,7 +195,7 @@ impl DeliveryRuns<'_> {
                 result: event.result_id,
                 decision: "held",
                 reason: Some(HOST_REFUSAL_HOLD),
-                detail: None,
+                detail: Some(&detail),
                 update_from_main: None,
             },
             now,
@@ -201,7 +204,7 @@ impl DeliveryRuns<'_> {
         // Keep the reannouncement blocker with the decision after outbox pruning.
         // Upgrade holds that could otherwise re-enter delivery automatically.
         sqlx::query(
-            "UPDATE delivery_decisions SET reason=$2,reannounced_refusal=$3,decided_at_ms=$4
+            "UPDATE delivery_decisions SET reason=$2,reannounced_refusal=$3,decided_at_ms=$4,detail=$6
              WHERE result_id=$1 AND decision='held'
              AND ((reason=$2 AND reannounced_refusal IS NULL)
                OR reason IN ('publish_conflict','returns_exhausted','not_mergeable','checks_timed_out',$5))",
@@ -211,6 +214,7 @@ impl DeliveryRuns<'_> {
         .bind(cause.code)
         .bind(now)
         .bind(delivery::PR_HEAD_HOLD)
+        .bind(detail)
         .execute(&mut **db)
         .await?;
         crate::host_rejection::notify_supervisor(
@@ -223,12 +227,13 @@ impl DeliveryRuns<'_> {
         Ok(())
     }
 
-    /// Resolve the subject, fence it to the initiating event and freeze the operation request.
+    /// Resolve and lock the task's current result before freezing the operation request.
     /// A catalog refusal needs no operation row.
-    pub async fn prepare(
+    pub async fn prepare<F: Future<Output = Result<i64>>>(
         &self,
         db: &mut PgConnection,
         intent: &Intent,
+        task_version: impl FnOnce(Uuid, Uuid) -> F,
         now: impl FnOnce() -> Result<i64>,
     ) -> Result<std::result::Result<Prepared, HostResult>> {
         let (name, input) = (intent.command.name.as_str(), &intent.input);
@@ -241,15 +246,13 @@ impl DeliveryRuns<'_> {
             .as_ref()
             .map(|(task, facts)| (*task, facts))
             .unzip();
-        let origin = match task {
-            Some(task) => {
-                let event = origin(db, self.namespace, &intent.run)
-                    .await?
-                    .ok_or(Error::Forbidden)?;
-                if task != event.task_id
-                    || subject.project != event.project_id
-                    || !self.results.lock_current(db, &event).await?
-                {
+        let current = match &subject.result {
+            Some((task, result)) => {
+                // The branch and PR contracts name a task. Resolve it once, then
+                // retain the exact attempt and report for every operation step.
+                let version = task_version(result.workspace_id, *task).await?;
+                let ready = result.ready(*task, version);
+                if !self.results.lock_current(db, &ready).await? {
                     return Err(Error::Conflict);
                 }
                 if name == "branch.publish"
@@ -257,14 +260,14 @@ impl DeliveryRuns<'_> {
                         "SELECT EXISTS(SELECT 1 FROM delivery_decisions
                          WHERE result_id=$1 AND decision='held' AND reason=$2)",
                     )
-                    .bind(event.result_id)
+                    .bind(ready.result_id)
                     .bind(HOST_REFUSAL_HOLD)
                     .fetch_one(&mut *db)
                     .await?
                 {
                     return Err(Error::PublicationHeld);
                 }
-                Some(event)
+                Some(ready)
             }
             None => None,
         };
@@ -352,7 +355,7 @@ impl DeliveryRuns<'_> {
             longest_merge_queue_wait_ms: waits("pull_request.merge")
                 .map(|l| l.longest_merge_queue_wait_ms),
             target,
-            result_ids: origin.map(|event| (event.attempt_id, event.result_id)),
+            result_ids: current.map(|r| (r.attempt_id, r.result_id)),
             retired,
             overwrite,
         };
@@ -363,8 +366,8 @@ impl DeliveryRuns<'_> {
             Ok(request) => request,
             Err(reason) => return Ok(Err(delivery_decisions::refused(reason))),
         };
-        if let Some(origin) = origin {
-            request["result_ready"] = json!(origin);
+        if let Some(ready) = current {
+            request["result_ready"] = json!(ready);
         }
         Ok(Ok(Prepared {
             subject_id: subject.id,
@@ -534,7 +537,7 @@ impl DeliveryRuns<'_> {
                     if !self.results.lock_current(db, &origin).await? {
                         return Ok(Some(stale_completion(command)));
                     }
-                    if merging && !request["delivery_admission_waited"].is_boolean() {
+                    if merging && request["delivery_admission_waited"] != true {
                         sqlx::query("UPDATE playbook_host_operations
                                      SET request=request || jsonb_build_object('delivery_admission_waited',true)
                                      WHERE operation_id=$1 AND status='running'")
@@ -558,6 +561,9 @@ impl DeliveryRuns<'_> {
             } else {
                 None
             };
+            let enqueue_head = request["pull_request_head"]
+                .as_str()
+                .or_else(|| request["expected_head_sha"].as_str());
             let merge = if command == "pull_request.merge" {
                 if let Some(number) = request["pull_request"].as_u64()
                     && aq_delivery::pull_request_interventions::enqueue_blocked(
@@ -565,7 +571,7 @@ impl DeliveryRuns<'_> {
                         project,
                         number,
                         origin.task_id,
-                        request["expected_head_sha"].as_str(),
+                        enqueue_head,
                     )
                     .await?
                 {
@@ -605,7 +611,7 @@ impl DeliveryRuns<'_> {
                         format!(
                             "{}; head {} stays out of the merge queue until a confirmed task.retry requests enqueue",
                             aq_delivery::pull_request_interventions::DEQUEUE_DETAIL,
-                            request["expected_head_sha"].as_str().unwrap_or("unknown"),
+                            enqueue_head.unwrap_or("unknown"),
                         )
                     });
                     return Ok(Some(Completion {
@@ -621,33 +627,39 @@ impl DeliveryRuns<'_> {
         }
 
         let mut timing = Value::Null;
+        if deferred
+            && let (Some(since), Some(deadline)) = (
+                request["queued_since_ms"].as_i64(),
+                request["queue_deadline_at_ms"].as_i64(),
+            )
+        {
+            let marker = json!({
+                "delivery_admission_waited": false,
+                "queued_since_ms": now,
+                "queue_deadline_at_ms": now.saturating_add(deadline.saturating_sub(since)),
+            });
+            sqlx::query(
+                "UPDATE playbook_host_operations SET request=request || $2
+                         WHERE operation_id=$1 AND status='running'",
+            )
+            .bind(operation)
+            .bind(&marker)
+            .execute(self.pool)
+            .await?;
+            timing = request.clone();
+            timing["queued_since_ms"] = marker["queued_since_ms"].clone();
+            timing["queue_deadline_at_ms"] = marker["queue_deadline_at_ms"].clone();
+        }
         if matches!(
             command,
-            "branch.publish"
-                | "branch.renumber_migrations"
-                | "pull_request.open"
-                | "pull_request.merge"
+            "branch.publish" | "branch.renumber_migrations" | "pull_request.open"
         ) && request["delivery_admission_started"].is_null()
         {
-            let mut marker = json!({"delivery_admission_started": now});
-            if deferred
-                && let (Some(since), Some(deadline)) = (
-                    request["queued_since_ms"].as_i64(),
-                    request["queue_deadline_at_ms"].as_i64(),
-                )
-            {
-                marker["queued_since_ms"] = json!(now);
-                marker["queue_deadline_at_ms"] =
-                    json!(now.saturating_add(deadline.saturating_sub(since)));
-                timing = request.clone();
-                timing["queued_since_ms"] = marker["queued_since_ms"].clone();
-                timing["queue_deadline_at_ms"] = marker["queue_deadline_at_ms"].clone();
-            }
             // Commit before any mutation. The task lock still excludes a hold
             // writer, including between the forge reply and host completion.
             sqlx::query("UPDATE playbook_host_operations SET request=request || $2
                          WHERE operation_id=$1 AND status='running' AND NOT request?'delivery_admission_started'")
-                .bind(operation).bind(marker).execute(self.pool).await?;
+                .bind(operation).bind(json!({"delivery_admission_started": now})).execute(self.pool).await?;
         }
         let request = if timing.is_null() { request } else { &timing };
         let completion = delivery::run_step(

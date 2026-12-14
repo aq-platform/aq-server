@@ -345,14 +345,6 @@ pub struct ResultReady {
     pub version: i64,
 }
 
-impl ResultReady {
-    /// Whether the command names this event's task and report.
-    pub fn names_result(&self, input: &Value) -> bool {
-        input["task"] == self.task_id.to_string()
-            && input["result_id"] == self.result_id.to_string()
-    }
-}
-
 /// A project's environments as a routing document chooses among them (spec
 /// 0017 §5.4): the binding's default (`""` for none) and each allowed
 /// environment with what it provides.

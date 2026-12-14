@@ -41,8 +41,11 @@ pub async fn tick(
     if let Some((id, intent)) = store::pending(pool, ep.episode_id).await? {
         if intent.is_destructive()
             && !matches!(intent, Intent::SilenceStop { .. })
-            && ports.evidence(target, policy, now).await?.explanation
-                == Some(super::evidence::Explanation::ObservationsUnavailable)
+            && ports
+                .evidence(target, policy, now)
+                .await?
+                .explanation
+                .is_some_and(super::evidence::Explanation::observations_missing)
         {
             return Ok(None);
         }
