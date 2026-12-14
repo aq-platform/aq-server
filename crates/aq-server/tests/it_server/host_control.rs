@@ -105,6 +105,7 @@ enabled=true
 [host_control]
 spool_dir={:?}
 repository={:?}
+fetch=false
 "#,
         spool.path().display().to_string(),
         checkout.path().display().to_string()
@@ -511,6 +512,7 @@ async fn a_failing_health_check_rolls_the_deploy_back_with_a_typed_error() {
     let op = Uuid::new_v4();
     let (status, accepted) = f.deploy(op, &next).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    assert_eq!(git(f.checkout.path(), &["rev-parse", "origin/main"]), next);
     assert_eq!(accepted["previous_commit"], json!(f.main));
     let request = f.request_of(op);
     assert!(f.spool().claim(op).unwrap());
