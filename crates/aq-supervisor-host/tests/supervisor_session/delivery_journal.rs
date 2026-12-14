@@ -393,3 +393,37 @@ fn replies_beyond_a_full_event_page_bypass_the_backlog_without_skipping_events()
     assert!(!independent);
     assert_eq!(chosen.messages.len(), 2);
 }
+
+#[test]
+fn replies_trimmed_from_the_terminal_input_bypass_the_event_backlog() {
+    for sender in [
+        json!({"kind":"central_supervisor"}),
+        json!({"kind":"system","component":"supervisor_question_answer"}),
+    ] {
+        let delivery = Delivery::default();
+        let mut ordinary = page(&["pending event"; 20]);
+        for message in &mut ordinary.messages {
+            message["sender"] = json!({"kind":"system","component":"digest"});
+            message["recipient"] = json!({"kind":"supervisor_inbox"});
+        }
+        let reply = ordinary.messages.last_mut().unwrap();
+        reply["sender"] = sender;
+        reply["body"] = json!("escalation reply");
+        let urgent = mail_inbox::Page {
+            messages: vec![reply.clone()],
+            owner_cursor: 0,
+            inbox_cursor: 20,
+            has_more: false,
+        };
+        assert!(!ordinary.has_more);
+        prepare_input(Uuid::nil(), &mut ordinary, &delivery).unwrap();
+        assert!(ordinary.has_more);
+        assert!(ordinary.inbox_cursor < 20);
+        let (mut chosen, independent) = prioritize(ordinary, urgent);
+        assert!(independent);
+        let line = prepare_input(Uuid::nil(), &mut chosen, &delivery).unwrap();
+        let input: Value = serde_json::from_str(line.strip_prefix(INLINE_PREFIX).unwrap()).unwrap();
+        assert_eq!(input["messages"][0]["body"], "escalation reply");
+        assert_eq!(delivery.inbox_cursor, 0);
+    }
+}

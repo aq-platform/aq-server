@@ -269,7 +269,7 @@ impl Controller {
             return Ok(());
         }
         let mut tx = self.pool.begin().await?;
-        let ordinary = mail_inbox::page(
+        let mut ordinary = mail_inbox::page(
             &mut tx,
             mail_inbox::Query {
                 conversation: state.conversation,
@@ -281,6 +281,10 @@ impl Controller {
             },
         )
         .await?;
+        // A reply may fit the database page but fall beyond the terminal's
+        // smaller input bound. Detect that backlog before choosing a stream.
+        discard_delivered(&mut ordinary, delivery.immediate_cursor);
+        prepare_input(state.conversation, &mut ordinary, &delivery)?;
         let (mut page, immediate) = if ordinary.has_more {
             let urgent = mail_inbox::immediate_page(
                 &mut tx,
