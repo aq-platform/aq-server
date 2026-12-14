@@ -325,14 +325,30 @@ async fn detail(
 async fn admissions(
     RequireOwner(actor): RequireOwner,
     Extension(d): Extension<Arc<Driver>>,
-    Query(q): Query<PageQuery>,
+    supervisor: Option<Extension<aq_supervisor_control::read::DelegatedSupervisor>>,
+    Query(mut q): Query<PageQuery>,
 ) -> Result<Json<Page<AdmissionView>>> {
-    q.validate(&d.service.inspection_namespace(q.project_id).await?)?;
-    let mut service = d.service.clone();
-    service.execution_project = q.project_id;
+    let delegated = supervisor.is_some();
+    if let Some(project) = supervisor.and_then(|Extension(s)| s.project_id) {
+        if q.project_id.is_some_and(|requested| requested != project) {
+            return Err(Error::Forbidden);
+        }
+        q.project_id = Some(project);
+    }
+    let service = &d.service;
+    let scope = service
+        .project_namespace(
+            q.project_id,
+            delegated || cfg!(feature = "scoped_playbooks") || service.installation_routing,
+        )
+        .await?;
+    let limit = q.validate(&scope)?;
+    let project = q
+        .project_id
+        .or_else(|| cfg!(feature = "scoped_playbooks").then_some(scope.project_id));
     bounded(
         service
-            .inspect_admissions(actor.id, q.after, q.limit.unwrap_or(25))
+            .inspect_admissions_in(actor.id, scope, project, q.after, limit)
             .await?,
     )
 }

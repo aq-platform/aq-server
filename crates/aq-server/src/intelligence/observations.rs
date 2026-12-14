@@ -5,7 +5,10 @@ impl ManualObservation {
     fn valid(&self) -> bool {
         let identity =
             !self.operation_id.is_nil() && (1..=i64::MAX as u64).contains(&self.sequence);
-        let timing = (1000..=3_600_000).contains(&self.ttl_ms) && self.cooldown_ms <= self.ttl_ms;
+        let max_ttl = self
+            .antigravity_quota
+            .map_or(3_600_000, |reading| reading.window.duration_ms());
+        let timing = (1000..=max_ttl).contains(&self.ttl_ms) && self.cooldown_ms <= self.ttl_ms;
         identity && timing && self.expected_revision <= i64::MAX as u64
     }
     fn response(self, source: ObservationSource, revision: u64, received: u64) -> Result<Value> {
@@ -23,10 +26,15 @@ impl ManualObservation {
             cooldown_until_ms: received
                 .checked_add(self.cooldown_ms)
                 .ok_or_else(|| bad("cooldown overflow"))?,
+            antigravity_quota: self.antigravity_quota,
         };
-        observation
-            .validate()
-            .map_err(|_| bad("invalid observation scope"))?;
+        observation.validate().map_err(|_| {
+            bad(if observation.antigravity_quota.is_some() {
+                "invalid Antigravity quota observation"
+            } else {
+                "invalid observation scope"
+            })
+        })?;
         serde_json::to_value(&observation).map_err(|_| AppError::Internal)
     }
 }
@@ -143,7 +151,11 @@ pub(super) async fn observe(
     let source = ObservationSource::Operator {
         principal_id: user.id,
     };
-    let key = aq_selection::digest(&(&request.scope, &source)).map_err(|_| bad("scope digest"))?;
+    let key = match request.antigravity_quota {
+        Some(reading) => aq_selection::digest(&(&request.scope, &source, reading.window)),
+        None => aq_selection::digest(&(&request.scope, &source)),
+    }
+    .map_err(|_| bad("scope digest"))?;
     let previous = previous(&mut tx, &key).await?;
     if registered != request.expected_revision {
         return Err(conflict("registry revision changed"));

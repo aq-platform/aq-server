@@ -236,6 +236,7 @@ pub(super) struct Assessed {
     pub execution: Value,
     pub readiness: Value,
     pub open: bool,
+    delivery_holds: Vec<Value>,
     owner_retry_operation: Option<Uuid>,
 }
 
@@ -341,8 +342,25 @@ impl TaskWork<'_> {
         } else {
             None
         };
+        let delivery_holds = crate::delivery_holds::inspect(s, p, id).await?;
+        let admission = delivery_holds
+            .iter()
+            .filter(|hold| {
+                hold["active"] == true && hold["current_revision"]["result_id"].is_string()
+            })
+            .map(|hold| {
+                json!({
+                    "code": "delivery_admission_held",
+                    "hold_id": hold["hold_id"],
+                    "mode": hold["mode"],
+                    "message": hold["reason"],
+                    "blocker_owner": hold["owner"],
+                    "wake_condition": hold["release_condition"],
+                })
+            });
         let held = held
             .into_iter()
+            .chain(admission)
             .chain(owner_question)
             .chain(workspace_wait)
             .chain(merge_wait)
@@ -405,6 +423,7 @@ impl TaskWork<'_> {
             execution,
             readiness,
             open,
+            delivery_holds,
             owner_retry_operation,
         })
     }
@@ -434,6 +453,7 @@ pub(super) async fn work(
         execution,
         readiness,
         open,
+        delivery_holds,
         owner_retry_operation,
     } = task.assess(a.requested).await?;
     let parent = parent(&raw, w, id)?;
@@ -442,6 +462,9 @@ pub(super) async fn work(
     let capture_policy = crate::milestones::policy(&r.pool, p, id).await?;
     data["milestone"] = json!(capture_policy.is_some());
     data["capture_policy"] = json!(capture_policy);
+    if !delivery_holds.is_empty() {
+        data["delivery_holds"] = json!(delivery_holds);
+    }
     data["workspace_services"] = crate::task_workspace_resume::service_status(&s, p, id).await?;
     crate::role_settings::show(&mut data, &raw["node"], &a.record.binding.default_role);
     aq_human_work::show_no_change_settlement(&mut data, &r.pool, id).await;

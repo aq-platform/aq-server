@@ -199,6 +199,20 @@ impl Composition<'_> {
                 ));
             }
         }
+        if let Some(exhausted) = crate::antigravity_quota::exhausted(
+            input.observations,
+            &harness.harness,
+            &credential.provider,
+            &credential.account_reference,
+            candidate.model,
+            input.now_ms,
+        ) {
+            row.observation_ids = vec![exhausted.observation.observation_id];
+            return Err((
+                CandidateState::Unavailable,
+                exhausted.reading.window.exhaustion_reason(),
+            ));
+        }
         let native_reasoning = self.reasoning(policy)?;
         let resources = self.resources(input, policy)?;
         let estimate = input.estimates.iter().find(|e| {

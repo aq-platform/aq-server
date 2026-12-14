@@ -207,6 +207,24 @@ impl Driver {
             _ => "manual",
         }
     }
+    /// Keep the first engine admission and its AQ provenance ahead of the next tick.
+    #[cfg(feature = "scoped_playbooks")]
+    pub(super) async fn admit_from_task(
+        &self,
+        request: PrepareRequest,
+        project: Uuid,
+        task: Uuid,
+        depth: i64,
+    ) -> Result<AdmissionStatus> {
+        let _gate = self.gate.lock().await;
+        let actor = self.service.namespace.owner_user_id;
+        let id = request.request_id;
+        self.service
+            .prepare_with_origin(actor, request, project, Some((task, depth)))
+            .await?;
+        self.admission(actor, id, false).await
+    }
+
     pub async fn admission(
         &self,
         actor: Uuid,

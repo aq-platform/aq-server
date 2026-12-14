@@ -1835,6 +1835,41 @@ fn published_project_admission_capacity_matches_the_registry() {
 }
 
 #[test]
+fn task_admission_inspection_is_a_read_for_owners_and_supervisors() {
+    let registry = Registry::new(&actions()).unwrap();
+    let name = "task.admission.inspect";
+    let command = registry.get(name).unwrap();
+    assert_eq!(command.kind, Kind::Read);
+    assert!(command.agent.is_none());
+    let owner = command.owner.unwrap();
+    let supervisor = command.supervisor.unwrap();
+    assert_eq!((owner.method, supervisor.method), ("GET", "GET"));
+    let prefix = if cfg!(feature = "supervisor_full_access") {
+        OWNER_PREFIX
+    } else {
+        "/v1/supervisor/read"
+    };
+    assert_eq!(supervisor.path, format!("{prefix}{}", owner.path));
+    #[cfg(feature = "supervisor_full_access")]
+    {
+        let generated = document(&registry, &BTreeMap::new());
+        let published: Value =
+            serde_json::from_str(include_str!("../../../protocol/commands/v1/commands.json"))
+                .unwrap();
+        let entry = |doc: &Value| {
+            doc["commands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["name"] == name)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(entry(&generated), entry(&published));
+    }
+}
+
+#[test]
 fn owner_escalation_commands_reach_the_owner_and_the_global_supervisor_bridge() {
     let registry = Registry::new(&actions()).unwrap();
     let escalate = registry.get("supervisor.owner_escalate").unwrap();
@@ -2249,4 +2284,34 @@ fn parser_authorization_commands_are_owner_and_global_supervisor_only() {
         )
         .unwrap();
     }
+}
+
+#[cfg(feature = "scoped_playbooks")]
+#[test]
+fn scoped_playbook_commands_discover_and_forward_task_params() {
+    let r = Registry::new(&actions()).unwrap();
+    let grants = aq_agent_grants::resolve::default_coding();
+    let commands = r.agent_commands(&grants);
+    for name in [
+        "playbook.run.start",
+        "playbook.run.show",
+        "playbook.run.wait",
+    ] {
+        assert!(commands.iter().any(|c| c == name), "{name}");
+        assert!(
+            !r.agent_commands(&aq_agent_grants::GrantSet::new(vec![]).unwrap())
+                .contains(&name.to_owned())
+        );
+    }
+    let start = r.get("playbook.run.start").unwrap();
+    let mut req = request(json!({"playbook_id":"review"}));
+    req.operation_id = Some(Uuid::new_v4());
+    let body = start
+        .forward(start.agent.as_ref().unwrap(), &req, None)
+        .unwrap()
+        .body
+        .unwrap();
+    assert_eq!(body["playbook_id"], "review");
+    assert_eq!(body["operation_id"], json!(req.operation_id));
+    assert!(body.get("project_id").is_none());
 }

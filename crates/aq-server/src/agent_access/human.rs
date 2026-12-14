@@ -1,4 +1,5 @@
 //! Owner-authorized read projection. Graph service credentials never leave AQ.
+mod admission;
 mod commands;
 pub(crate) mod comments;
 pub(crate) mod milestones;
@@ -121,6 +122,10 @@ pub fn routes(state: &AppState) -> Router<AppState> {
         .route(
             "/api/human/projects/{project}/tasks/{node}/work",
             get(work::work),
+        )
+        .route(
+            "/api/human/projects/{project}/tasks/{node}/admission",
+            get(admission::read),
         )
         .route(
             "/api/human/projects/{project}/tasks/{node}/history",

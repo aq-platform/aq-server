@@ -120,8 +120,40 @@ async fn publish(state: &AppState, delivery: &DeliveryService, report_id: Uuid) 
     let Some(publication) = Publication::load(state, report_id).await? else {
         return Ok(Step::Held);
     };
+    // The direct-publish path has no reviewable PR. Either mode blocks
+    // landing here until the exact retained report is released.
+    let mut admission = state.store.pool.begin().await.map_err(db)?;
+    let task = aq_delivery::admission_holds::Task {
+        project: publication.result.spec.lifecycle.project_id,
+        task: publication.result.spec.task.task_id,
+    };
+    task.lock(&mut admission).await.map_err(db)?;
+    let revision = aq_delivery::admission_holds::Revision {
+        result_id: Some(report_id),
+        ..Default::default()
+    };
+    if task
+        .gate(&mut admission, &revision, true)
+        .await
+        .map_err(db)?
+        .0
+    {
+        waiters::wait(
+            state,
+            delivery,
+            (report_id, publication.result.report.binding.attempt_id),
+            (
+                publication.result.spec.source.repository_id,
+                &publication.target.policy.target,
+            ),
+        )
+        .await?;
+        return Ok(Step::Held);
+    }
     let Some(prepared) = publication.prepare(state, delivery).await? else {
         return Ok(Step::Held);
     };
-    prepared.publish(state, delivery).await
+    let step = prepared.publish(state, delivery).await?;
+    admission.commit().await.map_err(db)?;
+    Ok(step)
 }

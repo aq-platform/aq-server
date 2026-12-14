@@ -185,3 +185,44 @@ async fn latest_observation_event_has_an_unfiltered_ordered_index() {
     );
     tx.rollback().await.unwrap();
 }
+
+#[tokio::test]
+async fn delivery_holds_upgrade_from_migration_285() {
+    use aq_server::test_support::{TestDb, migrate_profile};
+    let db = TestDb::create().await;
+    let pool = db.pool().await;
+    migrate_profile(&pool, 285).await.unwrap();
+    async fn version(pool: &sqlx::PgPool) -> String {
+        sqlx::query_scalar("SELECT value FROM meta WHERE key='state_format_version'")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+    assert_eq!(version(&pool).await, "285");
+    assert!(
+        !sqlx::query_scalar::<_, bool>(
+            "SELECT to_regclass('delivery_admission_holds') IS NOT NULL",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    );
+    migrate_profile(&pool, STATE_FORMAT_VERSION).await.unwrap();
+    assert_eq!(version(&pool).await, STATE_FORMAT_VERSION.to_string());
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT tablename FROM pg_tables WHERE schemaname='public'
+         AND tablename IN ('delivery_admission_holds','delivery_admission_releases','delivery_approved_merge_dispatches')
+         ORDER BY tablename",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        tables,
+        [
+            "delivery_admission_holds",
+            "delivery_admission_releases",
+            "delivery_approved_merge_dispatches"
+        ]
+    );
+}

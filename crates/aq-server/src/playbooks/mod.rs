@@ -1,6 +1,8 @@
 //! Optional AQ-owned bridge and explicitly configured protected local owner.
 //! Default construction remains inactive; runtime validates ordered review schema.
 pub mod actions;
+#[cfg(feature = "scoped_playbooks")]
+pub(crate) mod agent_runs;
 pub mod api;
 pub mod artifacts;
 pub use aq_playbook_domain::coding;

@@ -206,6 +206,9 @@ fn mounted() -> BTreeMap<String, BTreeSet<String>> {
             {
                 continue;
             }
+            if !cfg!(feature = "scoped_playbooks") && path.ends_with("playbooks/agent_runs.rs") {
+                continue;
+            }
             if !cfg!(feature = "provider_records") && path.ends_with("src/provider_records.rs") {
                 continue;
             }

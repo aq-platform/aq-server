@@ -64,9 +64,26 @@ Antigravity node reports advertise the union of runnable models. Selection
 checks the model against the chosen Google credential route as well as the
 node's own inventory. API keys use the Gemini API proxy. Subscription logins
 use Google login egress, including for the Claude model IDs on that route.
-The catalog also maps each model to a provider quota pool. The server's
-availability observations are account- or model-scoped. They do not identify
-a Google pool or verify its weekly and five-hour windows.
+The catalog maps each Antigravity model to either `Gemini Models` or
+`Claude and GPT models`. Each pool has a weekly and a five-hour window
+per Google account. The owner can submit a provider-reported balance to
+`POST /api/intelligence/observations` using the model in the exact credential
+scope and an `antigravity_quota` object with `window` (`weekly` or `five_hour`),
+`remaining_percent` (0 to 100), and `resets_at_ms` (Unix milliseconds).
+Use an account-wide scope (`node_id: null`), `state: "available"`, and
+`cooldown_ms: 0` for these readings. The report's `ttl_ms` can extend up to the
+window duration. Each window has its own sequence stream for that model,
+credential scope, and operator. Balance readings and
+availability have independent streams.
+
+The server uses the newest accepted balance across sibling models and current
+credential scopes for each account, pool, and window. A zero balance defers
+Antigravity dispatch while both the observation and its reset time are current.
+A reset or expired observation leaves the balance unknown until another report
+arrives. `GET /api/v1/provider-usage` includes `antigravity_quota_pools` on
+Google accounts with remaining percentages, reset times, and observation
+freshness for both windows. Worker session accounting continues to report
+token usage.
 
 Selection requires catalog sandbox adapters to have a fresh installed bundle
 with the exact catalog archive digest. A present `runnable_models` is exhaustive,
