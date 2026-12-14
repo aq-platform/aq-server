@@ -1,4 +1,4 @@
-//! The `environment_versions` rows the catalog reads (migration 0164).
+//! The `environment_versions` rows the catalog reads.
 use crate::Admitted;
 use aq_admission::Digest;
 use serde_json::{Value, json};
@@ -43,14 +43,22 @@ pub(crate) async fn versions<'e>(db: impl sqlx::PgExecutor<'e>) -> sqlx::Result<
     .await?;
     rows.into_iter().map(version).collect()
 }
-/// The newest AQ base template (a version with no project) as `repo@sha256:…`.
+/// The newest AQ build base as `repo@sha256:…`.
 pub(crate) async fn base<'e>(db: impl sqlx::PgExecutor<'e>) -> sqlx::Result<Option<String>> {
     sqlx::query_scalar(newest!(
         "SELECT split_part(image,'@',1)||'@'||template_digest FROM environment_versions \
-         WHERE project_id IS NULL"
+         WHERE project_id IS NULL AND NOT prebuilt"
     ))
     .fetch_optional(db)
     .await
+}
+/// Serializes boot-base and operator admissions for the same global name.
+pub(crate) async fn lock_global_name(db: &mut sqlx::PgConnection, id: &str) -> sqlx::Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('aq.environment.global'),hashtext($1))")
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(())
 }
 pub(crate) fn version(row: Row) -> sqlx::Result<Version> {
     let (id, version, template, image, provides, platform_text, toolchain, harnesses, warm) = row;

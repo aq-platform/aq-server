@@ -17,6 +17,7 @@ mod harnesses;
 pub use harnesses::{Running, boot_adapter, listed};
 pub mod commands;
 pub mod git;
+pub mod prebuilt;
 mod store;
 pub mod worker;
 
