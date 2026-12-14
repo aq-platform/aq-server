@@ -26,7 +26,12 @@ async fn independent_review_reads_the_assigned_result_revision_and_retained_comm
         .await
         .unwrap()
         .unwrap();
-    assert!(latest.head.is_empty(), "the review produced no commit");
+    // The reviewer pushed its unchanged checkout. Keep that verified base
+    // separate from the retained commit named in the review verdict.
+    assert!(!latest.changed, "the review produced no commit");
+    assert_eq!(latest.head, reviewer.f.profiled.source.base.hex);
+    assert_eq!(latest.base, latest.head);
+    assert_ne!(latest.head, target.checkpoint);
     let version = reviewer.expected_version;
     let graph = json!({"version":version,"labels":["review-only"],"body":format!("Review target: {id}@{pin}")});
     let observed = |node: Value| {

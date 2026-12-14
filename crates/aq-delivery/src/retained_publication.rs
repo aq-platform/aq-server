@@ -1419,10 +1419,14 @@ pub async fn authorize_redispatch_for(
             "permanent host refusal requires operator redispatch",
         ));
     }
+    let repaired = explicit
+        && dispatch.is_none()
+        && crate::git_grant::repaired_base(&mut tx, identity.report_id).await?;
     // Only an explicit publication request can clear a protected result hold.
     let cleared = sqlx::query(
         "DELETE FROM delivery_decisions WHERE result_id=$1 AND task_id=$2 AND decision='held'
-         AND (reason IN ($3,$4) OR ($5 AND reason IN ($6,$7,$8)))",
+         AND (reason IN ($3,$4) OR ($5 AND reason IN ($6,$7,$8))
+             OR ($9 AND reason='policy'))",
     )
     .bind(identity.report_id)
     .bind(identity.task_id)
@@ -1432,6 +1436,7 @@ pub async fn authorize_redispatch_for(
     .bind(crate::result_guard::OWNER_DRAFT)
     .bind(crate::result_guard::ACTORLESS_LINEAGE)
     .bind(HOST_REFUSAL_HOLD)
+    .bind(repaired)
     .execute(&mut *tx)
     .await?
     .rows_affected()
