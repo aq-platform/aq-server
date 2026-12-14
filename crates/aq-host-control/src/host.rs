@@ -149,9 +149,16 @@ impl CommandHost {
             .kill_on_drop(true);
         #[cfg(unix)]
         child.process_group(0);
-        let mut child = child
-            .spawn()
-            .map_err(|e| format!("{name}: cannot start `{}`: {e}", argv[0]))?;
+        let mut child = child.spawn().map_err(|e| {
+            output::failure(
+                name,
+                argv,
+                &format!("cannot start command (exit code unavailable): {e}"),
+                &Tail::default(),
+                &Tail::default(),
+                &self.secrets,
+            )
+        })?;
         #[cfg(unix)]
         let group = child.id().map(|id| nix::unistd::Pid::from_raw(id as i32));
         let stdout = child.stdout.take().expect("piped stdout");
@@ -361,10 +368,39 @@ mod tests {
         let silent = host("build=['sh','-c','exit 1']");
         let receipt = execute(&silent, &request(), &|| 0).await;
         assert_eq!(receipt.error, Some(ErrorCode::BuildFailed));
+        assert!(receipt.well_formed());
+        spool.write_receipt(&receipt).unwrap();
+        let persisted = spool.receipt(req.operation_id).unwrap().unwrap();
+        let settlement = from_receipt(req.kind, req.commit.as_deref(), &persisted);
+        assert_eq!(settlement.state, State::Failed);
+        assert_eq!(settlement.error, Some(ErrorCode::BuildFailed));
         assert_eq!(
-            receipt.detail,
+            settlement.detail,
             "build: `sh -c exit 1` failed: exit code 1; it wrote nothing to stdout or stderr (the build command must print why it failed)"
         );
+    }
+
+    #[tokio::test]
+    async fn a_build_that_cannot_start_records_redacted_argv_and_no_exit_code() {
+        use crate::executor::execute;
+        use crate::protocol::ErrorCode;
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing-build");
+        let secret = ["private", "argument"].concat();
+        let h = host(&format!(
+            "build=['{}','--password={secret}','prepare']",
+            missing.display()
+        ));
+        let receipt = execute(&h, &request(), &|| 0).await;
+        assert_eq!(receipt.error, Some(ErrorCode::BuildFailed));
+        assert!(receipt.well_formed());
+        assert!(receipt.detail.contains("--password=[redacted] prepare"));
+        assert!(
+            receipt
+                .detail
+                .contains("cannot start command (exit code unavailable)")
+        );
+        assert!(!receipt.detail.contains(&secret));
     }
 
     #[tokio::test]
