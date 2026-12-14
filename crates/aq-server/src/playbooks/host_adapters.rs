@@ -218,7 +218,6 @@ impl Service {
         self.dispatch_with_detail(owner, id, revision, intent, None)
             .await
     }
-
     pub(super) async fn dispatch_with_detail(
         &self,
         owner: &RuntimeOwner,

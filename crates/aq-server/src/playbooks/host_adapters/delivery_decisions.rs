@@ -136,17 +136,15 @@ impl Service {
             Ok(named) => named,
             Err(reason) => return Ok(Err(decisions::refused(reason))),
         };
-        let result = latest.result_id;
-        let decided = decisions::decision(tx, result).await?;
+        let decided = decisions::decision(tx, latest.result_id).await?;
         if let Some(answer) = decisions::already(&intent.command.name, decided.as_deref()) {
             return Ok(Err(answer));
         }
         if !self.lock_named_result(tx, task, &latest).await? {
             return Ok(Err(decisions::refused("stale_result")));
         }
-        Ok(Ok((task, result)))
+        Ok(Ok((task, latest.result_id)))
     }
-
     async fn lock_named_result(
         &self,
         tx: &mut PgConnection,
@@ -192,8 +190,7 @@ impl Service {
             self.now()?,
         )
         .await?;
-        let held = decisions::held();
-        (self.settle_fresh(tx, command.retained(&identity), held)).await
+        (self.settle_fresh(tx, command.retained(&identity), decisions::held())).await
     }
 
     /// `supervisor.notify`: `text` to the project's supervisor conversation

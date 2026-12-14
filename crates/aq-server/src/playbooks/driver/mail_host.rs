@@ -123,8 +123,6 @@ impl Host for MailHost {
     /// that is not a completion or an admission gets one diagnostic line
     /// here, whichever branch gave it (task f2779dda).
     fn dispatch(&mut self, intent: &Intent) -> DispatchResult {
-        // The host's own clock when it took the command: the engine stamps
-        // dispatch and answer with the one time it read before dispatch.
         self.dispatch_diagnosed(intent, None)
     }
     fn reconcile(&mut self, intent: &Intent) -> DispatchResult {
@@ -211,6 +209,7 @@ impl Host for MailHost {
 }
 impl MailHost {
     fn dispatch_diagnosed(&mut self, intent: &Intent, detail: Option<&str>) -> DispatchResult {
+        // The engine stamps dispatch and answer with the one time the host read here.
         let received_ms = self.service.current_time();
         let (result, path) = self.answer(intent, received_ms, detail);
         self.diagnose(intent, &result, path, received_ms);
