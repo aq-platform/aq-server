@@ -243,6 +243,7 @@ fn observations(credentials: &[AuthorizedCredential]) -> Vec<AvailabilityObserva
             received_at_ms: 1000,
             expires_at_ms: 10000,
             cooldown_until_ms: 0,
+            antigravity_quota: None,
         })
         .collect()
 }

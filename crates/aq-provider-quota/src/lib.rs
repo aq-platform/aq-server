@@ -1,5 +1,7 @@
 //! Router-owned quota collection. Credentials and upstream errors never leave this module.
+mod antigravity;
 mod auth;
+pub use antigravity::antigravity_usage;
 pub mod inventory;
 mod snapshot;
 mod usage;
@@ -372,6 +374,7 @@ impl Collector {
                 windows,
                 preferred_window_id,
                 availability_ref: None,
+                antigravity_quota_pools: Vec::new(),
                 reset_credits,
                 prepaid_credits,
                 credit_preference: None,
