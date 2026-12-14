@@ -24,6 +24,9 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use uuid::Uuid;
 
+#[path = "environments/hosted_workspace.rs"]
+mod hosted_workspace;
+
 /// The binding allows `confined-worktree`, `web` (node) and `full` (node,
 /// playwright, rust), with `default` as its default environment.
 async fn environments(c: &mut Case, default: &str) {

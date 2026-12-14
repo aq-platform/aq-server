@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
 mod cumulative;
+mod recovery;
 fn text(s: &str) -> Text {
     Text::new(s).unwrap()
 }

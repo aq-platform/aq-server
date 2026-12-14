@@ -91,6 +91,7 @@ fn configure_routes(command: &mut CommandSpec) {
         && !matches!(
             command.name,
             "provider.login.import"
+                | "observation.transport.recover"
                 | "task.workspace.show"
                 | "task.workspace.request"
                 | "project.workspace.requests"
