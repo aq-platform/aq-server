@@ -401,7 +401,8 @@ impl MergeTarget<'_> {
         }
         let outcome = match self.queue.action {
             QueueAction::Observe(anchor) | QueueAction::Enqueue(anchor) => {
-                self.recovery_queue(s, &queued, anchor, observation).await?
+                self.recovery_queue(s, &queued, &pull.base.sha, anchor, observation)
+                    .await?
             }
             QueueAction::Normal => match (
                 queued.merge_queue_entry.is_some(),
@@ -413,7 +414,10 @@ impl MergeTarget<'_> {
                 (false, Since::Nothing) if self.queue.give_up => MergeOutcome::NotMergeable {
                     message: "the merge queue wait ended before it was enqueued".into(),
                 },
-                (false, Since::Nothing) => self.enqueue(s, &queued.id, observation).await?,
+                (false, Since::Nothing) => {
+                    self.enqueue(s, &queued, &pull.base.sha, observation)
+                        .await?
+                }
             },
         };
         if outcome == MergeOutcome::Queued
@@ -445,6 +449,7 @@ impl MergeTarget<'_> {
         &self,
         s: &Session<'_>,
         queued: &QueuedPull,
+        base: &str,
         anchor: &InvalidQueueRemoval,
         observation: &mut MergeObservation,
     ) -> GitHubResult<MergeOutcome> {
@@ -464,7 +469,7 @@ impl MergeTarget<'_> {
         if event.is(anchor) {
             return match self.queue.action {
                 QueueAction::Enqueue(_) if !self.queue.give_up => {
-                    self.enqueue(s, &queued.id, observation).await
+                    self.enqueue(s, queued, base, observation).await
                 }
                 _ => Ok(MergeOutcome::QueueReady),
             };
@@ -478,15 +483,49 @@ impl MergeTarget<'_> {
     async fn enqueue(
         &self,
         s: &Session<'_>,
-        id: &str,
+        queued: &QueuedPull,
+        base: &str,
         observation: &mut MergeObservation,
     ) -> GitHubResult<MergeOutcome> {
+        if let Some(head) = queued.head_ref_oid.as_deref()
+            && head != self.head
+        {
+            return Ok(self.moved(head));
+        }
+        if queued
+            .base_ref_name
+            .as_deref()
+            .is_some_and(|base| base != self.base)
+        {
+            return Ok(MergeOutcome::NotMergeable {
+                message: "the pull request changed base before enqueue".into(),
+            });
+        }
+        if let Some(outcome) = self
+            .migration_order(
+                s,
+                observation,
+                queued.base_ref_oid.as_deref().unwrap_or(base),
+            )
+            .await?
+        {
+            return Ok(outcome);
+        }
         if !observation.reserve_dispatch().await? {
             return Ok(MergeOutcome::Queued);
         }
-        match s.enqueue_at_head(id, self.head).await {
+        match s.enqueue_at_head(&queued.id, self.head).await {
             Ok(answer) => Ok(self.enqueued(answer, observation)),
             Err(GitHubApiError::Invalid { message }) => {
+                // The mutation pins the head. A refusal can mean it moved
+                // after the queue snapshot, while the admission checks ran.
+                if let Some(pull) = &observation.pull
+                    && let Ok(current) = s.pull(pull.number).await
+                    && current.head.sha != self.head
+                {
+                    observation.pull = current.pull().ok();
+                    return Ok(self.moved(&current.head.sha));
+                }
                 Ok(self.refused(s, message, observation).await)
             }
             Err(e) => Err(e),

@@ -135,6 +135,81 @@ fn merges(fake: &Fake) -> usize {
 }
 
 #[tokio::test]
+async fn a_green_descendant_does_not_replace_the_recorded_publication_head() {
+    let (h, fake) = harness().await;
+    let (task, _) = h.stopped(h.scope.project_id, "success");
+    h.pull_request(task, "passed", json!([])).await;
+    *fake.pr_head.lock().unwrap() = oid('e');
+    *fake.checks.lock().unwrap() = (ChecksState::Passed, vec![]);
+    let check = h
+        .accepted(
+            "pull_request.await_checks",
+            json!({"task":task,"deadline_ms":600_000}),
+        )
+        .await;
+    assert_eq!(h.pass().await, 1);
+    assert_eq!(h.completions().await[0].1["outcome"], "passed");
+    let pool = h.pool().await;
+    let checked: String = sqlx::query_scalar(
+        "SELECT request#>>'{head_evidence,head}' FROM playbook_host_operations WHERE operation_id=$1",
+    )
+    .bind(Uuid::parse_str(&check).unwrap())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(checked, oid('e'));
+
+    for legacy in [false, true] {
+        let merge = h
+            .accepted(
+                "pull_request.merge",
+                json!({"task":task,"method":"merge","expected_head_sha":oid('a')}),
+            )
+            .await;
+        if legacy {
+            // An operation frozen before the fix could hold the checked head.
+            sqlx::query(
+                "UPDATE playbook_host_operations SET request=request ||
+                         jsonb_build_object('pull_request_head',$2::text) WHERE operation_id=$1",
+            )
+            .bind(Uuid::parse_str(&merge).unwrap())
+            .bind(&checked)
+            .execute(&pool)
+            .await
+            .unwrap();
+            // A request to refresh that head is not evidence of publication.
+            sqlx::query(
+                "INSERT INTO delivery_branch_refreshes(task_id,project_id,repository_id,result_head,from_head,
+                 base_head,refreshes,queued_at_ms,seen_at_ms,requested_at_ms)
+                 VALUES($1,$2,$3,$4,$5,$6,1,$7,$7,$7)",
+            )
+            .bind(task)
+            .bind(h.scope.project_id)
+            .bind(default_target().git.repository_id)
+            .bind(oid('a'))
+            .bind(&checked)
+            .bind(oid('b'))
+            .bind(h.clock())
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        assert_eq!(h.pass().await, 1);
+        let (_, answer) = h
+            .completions()
+            .await
+            .into_iter()
+            .find(|(id, _)| *id == merge)
+            .unwrap();
+        assert_eq!(
+            answer,
+            json!({"outcome":"refused","output":{"reason":"head_changed"}})
+        );
+    }
+    assert_eq!(merges(&fake), 0);
+}
+
+#[tokio::test]
 async fn a_new_delivery_pending_result_holds_after_supervisor_dequeue() {
     let (h, fake) = harness().await;
     let (task, old) = h.stopped(h.scope.project_id, "success");

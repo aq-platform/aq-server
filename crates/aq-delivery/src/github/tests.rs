@@ -57,6 +57,7 @@ type Reply = (u16, Vec<(&'static str, String)>, Value);
 struct Mock {
     seen: Arc<Mutex<Vec<Seen>>>,
     replies: Arc<Mutex<VecDeque<Reply>>>,
+    scripted_catalog: Arc<std::sync::atomic::AtomicBool>,
 }
 impl Mock {
     fn reply(&self, status: u16, headers: Vec<(&'static str, String)>, body: Value) {
@@ -78,6 +79,18 @@ impl Mock {
 }
 async fn handle(State(mock): State<Mock>, request: Request) -> Response {
     let (parts, body) = request.into_parts();
+    if !mock
+        .scripted_catalog
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        let path = parts.uri.path();
+        if path.ends_with("/contents/crates/aq-server/migrations") {
+            return AxStatus::NOT_FOUND.into_response();
+        }
+        if path.ends_with("/contents") {
+            return (AxStatus::OK, "[]").into_response();
+        }
+    }
     let bytes = axum::body::to_bytes(body, 1 << 20).await.unwrap();
     mock.seen.lock().unwrap().push(Seen {
         method: parts.method.to_string(),
