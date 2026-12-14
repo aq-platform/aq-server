@@ -25,6 +25,8 @@ use std::{
 use tower::ServiceExt;
 use uuid::Uuid;
 
+mod labels;
+
 const OWNER: &str = "owner@localhost";
 /// The service token of the pinned Graph fixture.
 const GRAPH_TOKEN: &str = "human-graph-fixture-private-service-token";

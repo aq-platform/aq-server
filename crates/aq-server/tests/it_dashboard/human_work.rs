@@ -24,6 +24,7 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 mod hold_observation;
+mod labels;
 mod list_states;
 mod offer_waits;
 
@@ -231,6 +232,13 @@ impl Drop for Fixture {
     }
 }
 fn fake_graph(graph: &Graph) -> Router {
+    graph_routes(graph).merge(
+        Router::new()
+            .route("/v1/task-list", axum::routing::post(list_states::task_list))
+            .with_state(graph.clone()),
+    )
+}
+fn graph_routes(graph: &Graph) -> Router {
     Router::new()
         .route("/v1/workspaces/{w}/nodes", get(list_nodes))
         .route("/v1/workspaces/{w}/nodes/{id}", get(read_node))
@@ -240,7 +248,6 @@ fn fake_graph(graph: &Graph) -> Router {
             get(read_readiness),
         )
         .route("/v1/workspaces/{w}/nodes/{id}/tree", get(read_tree))
-        .route("/v1/task-list", axum::routing::post(list_states::task_list))
         .route("/v1/workspaces/{w}/nodes/{id}/history", get(read_history))
         .route(
             "/v1/workspaces/{w}/nodes/{id}/revisions/{n}",

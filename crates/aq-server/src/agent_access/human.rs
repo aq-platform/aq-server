@@ -3,8 +3,8 @@ mod admission;
 mod commands;
 pub(crate) mod comments;
 pub(crate) mod milestones;
+use aq_human_work::graph_page::{self as cursor, Page};
 pub(crate) use commands::action::TaskCreate;
-mod cursor;
 pub(crate) mod enqueue;
 pub(crate) mod graph_actions;
 pub mod offer_waits;
@@ -62,7 +62,7 @@ impl ReadRuntime {
         Self {
             pool,
             gate: crate::read_gate::ReadGate::new(RUNNING, 12),
-            cursors: cursor::Codec::new(),
+            cursors: cursor::Codec::default(),
         }
     }
     pub(crate) fn new(state: &AppState) -> Self {
@@ -81,7 +81,7 @@ impl ReadRuntime {
                         .application_name("aq-human-graph-read"),
                 ),
             gate: crate::read_gate::ReadGate::new(RUNNING, 12),
-            cursors: cursor::Codec::new(),
+            cursors: cursor::Codec::default(),
         }
     }
 }
@@ -96,6 +96,7 @@ pub fn routes(state: &AppState) -> Router<AppState> {
     Router::new()
         .route("/api/human/overview/tasks", get(overview::read))
         .route("/api/human/work/tasks", get(all_tasks))
+        .route("/api/human/work/label-progress", get(label_progress))
         .route(
             "/api/human/projects/{project}/tasks",
             get(tasks).post(commands::create),
@@ -163,31 +164,6 @@ async fn gate(State(r): State<Arc<ReadRuntime>>, request: Request, next: Next) -
     }
 }
 use aq_human_work::projection::{Envelope, Project};
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Page {
-    limit: Option<u16>,
-    cursor: Option<String>,
-    q: Option<String>,
-    /// Task pages: one open-task readiness state (`ready`, `running`,
-    /// `waiting`, `held` or `draft`).
-    state: Option<String>,
-    /// Task pages: `updated` (Graph's order, the default) or `readiness`.
-    sort: Option<String>,
-}
-impl Page {
-    fn valid(&self, kind: &str) -> bool {
-        let state = self.state.as_deref();
-        let sort = self.sort.as_deref();
-        let task = kind == "task";
-        state.is_none_or(|s| task && aq_human_work::list_states::ORDER.contains(&s))
-            && sort.is_none_or(|s| task && matches!(s, "updated" | "readiness"))
-    }
-    /// Pages come from the open tasks' readiness instead of Graph's order.
-    fn by_readiness(&self) -> bool {
-        self.state.is_some() || self.sort.as_deref() == Some("readiness")
-    }
-}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Revision {
@@ -306,7 +282,7 @@ async fn access(state: &AppState, r: &ReadRuntime, actor: User, project: Uuid) -
 async fn fence_records(r: &ReadRuntime, actor: &User, records: &[ProjectRecord]) -> Result<()> {
     task_list::fence_records(&r.pool, &work_owner(actor), records)
         .await
-        .map_err(work_error)
+        .map_err(AppError::from)
 }
 fn work_owner(actor: &User) -> task_list::Owner<'_> {
     task_list::Owner {
@@ -316,11 +292,13 @@ fn work_owner(actor: &User) -> task_list::Owner<'_> {
         subject: actor.subject.as_deref(),
     }
 }
-fn work_error(error: task_list::Error) -> AppError {
-    match error {
-        task_list::Error::Invalid => invalid(),
-        task_list::Error::Changed => conflict(),
-        task_list::Error::Unavailable => unavailable(),
+impl From<task_list::Error> for AppError {
+    fn from(error: task_list::Error) -> AppError {
+        match error {
+            task_list::Error::Invalid => invalid(),
+            task_list::Error::Changed => conflict(),
+            task_list::Error::Unavailable => unavailable(),
+        }
     }
 }
 async fn finish(
@@ -371,6 +349,21 @@ impl Runtime {
             .query(query);
         self.human_response(request, max).await
     }
+    /// Requires an optional Graph read feature (`GET /v1/capabilities`). A
+    /// Graph that predates it answers 404 and may ignore an unknown label, so
+    /// a filtered read is unavailable there rather than silently unfiltered.
+    pub(super) async fn require_capability(&self, name: &str) -> Result<()> {
+        let raw = self
+            .human_get("/v1/capabilities", &[], 4096)
+            .await
+            .map_err(|_| unavailable())?;
+        let listed = raw["capabilities"]
+            .as_array()
+            .is_some_and(|names| names.iter().any(|n| n == name));
+        (raw["api_version"] == "1" && listed)
+            .then_some(())
+            .ok_or_else(unavailable)
+    }
     async fn human_response(&self, request: reqwest::RequestBuilder, max: usize) -> Result<Value> {
         let bytes = aq_human_http::graph::read(request.bearer_auth(&self.token), max)
             .await
@@ -394,7 +387,11 @@ async fn all_tasks(
     >,
 ) -> Result<Json<aq_human_work::task_list::Reply>> {
     let Query(q) = q.map_err(|_| invalid())?;
+    q.check()?;
     let graph = runtime(&s)?;
+    if q.label().is_some() {
+        graph.require_capability("task-list.label").await?;
+    }
     let url = graph.url.join("/v1/task-list").map_err(|_| unavailable())?;
     let mut view = s.clone();
     view.store.pool = r.pool.clone();
@@ -418,7 +415,7 @@ async fn all_tasks(
     )
     .await
     .map(Json)
-    .map_err(work_error)
+    .map_err(AppError::from)
 }
 /// Graph's `POST /v1/task-list`, with AQ's service credential.
 struct TaskListRead<'a> {
@@ -475,6 +472,34 @@ impl task_list::Assess for ListAssess<'_> {
         Ok(found.into_iter().map(|(id, (r, _))| (id, r)).collect())
     }
 }
+/// Task progress by label across the owner's Graph-bound projects.
+async fn label_progress(
+    State(s): State<AppState>,
+    Extension(r): Extension<Arc<ReadRuntime>>,
+    RequireOwner(u): RequireOwner,
+    q: std::result::Result<
+        Query<aq_human_work::label_progress::Query>,
+        axum::extract::rejection::QueryRejection,
+    >,
+) -> Result<Json<aq_human_work::label_progress::Reply>> {
+    let Query(q) = q.map_err(|_| invalid())?;
+    q.check()?;
+    let graph = runtime(&s)?;
+    let url = graph
+        .url
+        .join("/v1/label-progress")
+        .map_err(|_| unavailable())?;
+    aq_human_work::label_progress::read(&r.pool, work_owner(&u), q, async |body| {
+        // A Graph without the read answers 404: unavailable, as any failure.
+        graph
+            .human_response(graph.client.post(url).json(&body), 1_048_576)
+            .await
+            .map_err(|_| task_list::Error::Unavailable)
+    })
+    .await
+    .map(Json)
+    .map_err(AppError::from)
+}
 fn runtime(state: &AppState) -> Result<&Runtime> {
     state.agent_access.as_deref().ok_or_else(unavailable)
 }
@@ -488,6 +513,12 @@ fn node(raw: &Value, workspace: Uuid, kind: &str) -> Result<Value> {
     }
     aq_human_work::projection::node(raw, kind).ok_or_else(unavailable)
 }
+fn carries_label(raw: &Value, label: &str) -> bool {
+    raw["labels"]
+        .as_array()
+        .is_some_and(|labels| labels.iter().any(|v| v == label))
+}
+
 async fn list(
     state: &AppState,
     r: &ReadRuntime,
@@ -498,12 +529,8 @@ async fn list(
     readiness: bool,
 ) -> Result<Json<Envelope>> {
     let limit = page.limit.unwrap_or(25);
-    if !(1..=64).contains(&limit)
-        || !page.valid(kind)
-        || page.q.as_ref().is_some_and(|q| {
-            q.trim().is_empty() || q.len() > 256 || q.chars().any(char::is_control)
-        })
-    {
+    let label = page.label.as_deref();
+    if !page.valid(kind) {
         return Err(invalid());
     }
     let a = access(state, r, actor, project).await?;
@@ -523,6 +550,7 @@ async fn list(
         },
         limit,
         q: page.q.clone(),
+        label: page.label.clone(),
     };
     if kind == "task" && page.by_readiness() {
         return readiness_page(state, r, a, page, binding).await;
@@ -541,8 +569,13 @@ async fn list(
         query.push(("q".into(), q))
     }
     let endpoint = if binding.q.is_some() {
+        // Graph search has no label filter: AQ keeps only labelled results below.
         "search"
     } else {
+        if let Some(label) = label {
+            runtime(state)?.require_capability("nodes.label").await?;
+            query.push(("label".into(), label.into()));
+        }
         "nodes"
     };
     let raw = runtime(state)?
@@ -563,6 +596,12 @@ async fn list(
     let mut items = Vec::new();
     for value in rows {
         let raw = value;
+        match label {
+            Some(l) if !carries_label(raw, l) && binding.q.is_some() => continue,
+            // Graph's /nodes returned a row without the label it was asked for.
+            Some(l) if !carries_label(raw, l) => return Err(unavailable()),
+            _ => {}
+        }
         let mut value = node(raw, binding.workspace, kind)?;
         if !seen.insert(value["id"].as_str().ok_or_else(unavailable)?.to_owned()) {
             return Err(unavailable());
@@ -593,7 +632,7 @@ async fn list(
             // be read, the page keeps its rows without the optional fields.
             let mut rows = data["items"].as_array().ok_or_else(unavailable)?.clone();
             let shown = async {
-                let open = OpenTasks::read(state, r, &a, binding.q.as_deref()).await?;
+                let open = OpenTasks::read(state, r, &a, &binding).await?;
                 let counts = open.counts(None);
                 open.show(state, r, &a, &mut rows).await?;
                 Ok::<_, AppError>(counts)
@@ -614,14 +653,27 @@ struct OpenTasks {
     readiness: std::collections::HashMap<Uuid, (Value, Option<Value>)>,
 }
 impl OpenTasks {
-    async fn read(state: &AppState, r: &ReadRuntime, a: &Access, q: Option<&str>) -> Result<Self> {
+    async fn read(
+        state: &AppState,
+        r: &ReadRuntime,
+        a: &Access,
+        binding: &cursor::Binding,
+    ) -> Result<Self> {
         let graph = runtime(state)?;
         let url = graph.url.join("/v1/task-list").map_err(|_| unavailable())?;
         let workspaces = std::collections::BTreeSet::from([a.record.binding.graph_workspace_id]);
         let reader = TaskListRead { graph, url };
-        let open = task_list::open_tasks(&workspaces, q, None, &reader)
-            .await
-            .map_err(work_error)?;
+        if binding.label.is_some() {
+            graph.require_capability("task-list.label").await?;
+        }
+        let open = task_list::open_tasks(
+            &workspaces,
+            binding.q.as_deref(),
+            binding.label.as_deref(),
+            None,
+            &reader,
+        )
+        .await?;
         if !open.unavailable_workspaces.is_empty() {
             return Err(unavailable());
         }
@@ -717,7 +769,7 @@ async fn readiness_page(
         }
         None => None,
     };
-    let open = OpenTasks::read(state, r, &a, binding.q.as_deref()).await?;
+    let open = OpenTasks::read(state, r, &a, &binding).await?;
     // A state filter or order needs every open task.
     if !open.open.complete {
         return Err(unavailable());
@@ -738,7 +790,12 @@ async fn readiness_page(
                 runtime(state)?.human_get(&path, &[], 1_000_000).await?
             }
         };
-        if raw["id"] != json!(row.id) {
+        if raw["id"] != json!(row.id)
+            || binding
+                .label
+                .as_deref()
+                .is_some_and(|label| !carries_label(&raw, label))
+        {
             return Err(unavailable());
         }
         let mut value = node(&raw, w, "task")?;
@@ -782,6 +839,7 @@ pub(crate) async fn search_display(
             q: Some(q.into()),
             state: None,
             sort: None,
+            label: None,
         },
         kind,
         // Search hits show no readiness, so they pay none of its reads.
