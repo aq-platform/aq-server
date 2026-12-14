@@ -59,37 +59,34 @@ CLI, adapter, environment or confinement. There is no hardcoded node UUID:
 only the desktop worker is configured to advertise this route. No database
 migration is needed; requests and snapshots already use JSON storage.
 
-## Already on main / deliberately reused
+## Selection and grants
 
-The supplied tree already pins OpenCode 1.18.35, validates adapter/confinement
-and advertised template version, maps OpenAI subscription and Responses proxy routes, and
-refuses Ollama for OpenCode ChatGPT login material. Those checks are reused.
-This change adds credentialless selection and empty offer credentials; material
-issuance also explicitly refuses every OpenCode Ollama selection.
-The retry sandbox has neither Git history nor the optional `/aq/main` copy,
-so current-main provenance cannot be independently confirmed here. Retained
-implementation and regression coverage are reused rather than reimplemented.
+Use an enabled Ollama provider record with credential kind `none` and a
+loopback endpoint scoped to the machine running Ollama. Allow OpenCode in
+the execution profile and include a model from that worker's current
+inventory in the intelligence profile. New suggestions use raw Ollama tags.
+An existing `ollama/<tag>` entry resolves to its literal tag when available,
+then to `<tag>` if that exact tag is advertised.
 
-## Validation and release coordination
+The server applies provider switches, availability, placement and credential
+delivery checks to the machine's local endpoint record. It seals that record
+and revision in the selection and rechecks the current route and tag before
+execution. OpenAI and other credentials are never used to launch this route.
 
-Regression tests cover exact catalog resolution, old-shape inventory decoding,
-node route/model selection, OpenAI exclusion, empty manifest credential
-references, settings suggestions and work-view refusal text. Server inventory
-tests cover old-shape recording and unknown-reference rejection.
-Admission tests also verify independently optional extension fields and reject
-nulls, wrong container types, empty/control-containing or oversized model names,
-and excessive model counts.
-Selection also rejects altered route keys, ids, versions and digests directly,
-and keeps Ollama credentials empty with either OpenAI credential kind configured.
-The material regression retains OpenAI API-key write-back rejection and checks
-that switching an otherwise valid OpenAI selection to Ollama refuses lease
-issuance with either an API-key or subscription-login credential configured.
-It no longer tries to create an Ollama lease as a prerequisite for write-back.
+Only phase-based preparation supports this route. Legacy credential-only
+grants keep their published validation rules. The worker obtains a `local-endpoint`
+lease with the two literal bytes `{}`. This is an empty OpenCode store.
+The worker and server verify the profile, purpose, length and digest.
+The lease has no login lineage and cannot write back an account. The
+provider's machine binding authorizes the route. The worker owns the
+loopback address and port.
 
-Relay this exact wire contract to aq-worker task
-385a723e-e279-438d-aef2-278f2cd12f61 before deploying its advertisement change.
-The server ships first; only desktop node
-863c386e-d38b-49a7-88c1-42bee4d9e4dc should configure the Ollama endpoint.
-Worker configuration and deployment are outside this change. The existing
-server preparation/grant protocol still requires material; end-to-end
-credentialless launch is not established by these offer-selection changes.
+## Deployment and rollback
+
+Deploy the server and a worker with matching admission validation before
+enabling OpenCode for the desktop. Verify the worker reports the exact
+OpenCode qualification, route and available model tags. Run a controlled
+task and check its retained output and selected provider, model and node.
+Disable the provider for new placements and let active attempts finish
+before reverting the worker or server. The registry keeps its previous
+digest for unchanged endpoint records.

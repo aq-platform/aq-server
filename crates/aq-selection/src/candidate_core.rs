@@ -24,6 +24,7 @@ pub(crate) struct CoreLaunch<'a> {
     pub startup_bytes: u64,
 }
 /// One candidate of an intelligence profile.
+#[derive(Clone)]
 pub(crate) struct CoreCandidate<'a> {
     /// Its identity in decision records.
     pub id: String,
@@ -194,15 +195,51 @@ impl Evaluation<'_> {
             {
                 continue;
             }
-            let credential =
-                self.input.credentials.iter().find(|c| {
-                    names_profile(reference, &c.profile) && c.provider == candidate.provider
-                });
+            // Ollama endpoints belong to the node and do not use the
+            // execution profile's (possibly OpenAI) subscription. Select an
+            // enabled endpoint with live delivery evidence for this node.
+            let (reference, credential) = if name == "opencode" && candidate.provider == "ollama" {
+                let endpoint = self
+                    .input
+                    .credentials
+                    .iter()
+                    .filter(|c| c.is_ollama_record() && c.enabled && c.provisionable)
+                    .filter(|c| matches!((self.input.delivery)(c), Some(Some(_))))
+                    .min_by_key(|c| &c.profile.id);
+                (
+                    endpoint.map_or("unconfigured", |c| c.profile.id.as_str()),
+                    endpoint,
+                )
+            } else {
+                (
+                    reference,
+                    self.input.credentials.iter().find(|c| {
+                        names_profile(reference, &c.profile) && c.provider == candidate.provider
+                    }),
+                )
+            };
             for (harness, launch) in harnesses
                 .iter()
                 .filter_map(|h| self.prepared_harness(name, h))
             {
                 ensure(rows.len() < 128, "candidate fanout exceeds published bound")?;
+                // Earlier picker entries qualified Ollama tags with "ollama/".
+                // Prefer a literally advertised tag, otherwise remove exactly
+                // that one legacy prefix before checking and sealing the tag.
+                let normalized;
+                let candidate = if name == "opencode"
+                    && candidate.provider == "ollama"
+                    && !harness.ollama_models.iter().any(|m| m == candidate.model)
+                    && let Some(model) = candidate.model.strip_prefix("ollama/")
+                {
+                    normalized = CoreCandidate {
+                        model,
+                        ..candidate.clone()
+                    };
+                    &normalized
+                } else {
+                    candidate
+                };
                 let composition = Composition {
                     candidate,
                     harness,
@@ -287,11 +324,7 @@ impl Composition<'_> {
                 None
             }
         };
-        let revision = if choice.as_ref().is_some_and(ConcreteChoice::is_local_ollama) {
-            0
-        } else {
-            credential.map_or(0, |c| c.revision)
-        };
+        let revision = credential.map_or(0, |c| c.revision);
         Ok(EvaluatedRow {
             trace,
             choice,

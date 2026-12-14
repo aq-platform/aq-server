@@ -166,23 +166,34 @@ fn ollama_fixture() -> (Fx, SelectionInputs) {
     }];
     placement.backend = Some(BackendKind::DockerLocal);
     input.placement = Some(placement);
+    let endpoint = artifact("aq.provider-record/00000000-0000-0000-0000-000000000007");
+    input.credentials[1].profile = endpoint.clone();
+    input.credentials[1].provider = "ollama".into();
+    input.node.credential_bindings[1].credential_profile = endpoint.clone();
+    input.observations[1].scope.credential_profile = endpoint;
+    input.observations[1].scope.provider = "ollama".into();
+    input.observations[1].scope.model = None;
+    credentials::prepared_credentials(&mut input);
     (fx, input)
 }
 
 #[test]
 fn ollama_uses_only_exact_node_route_and_models_without_credentials() {
     let (mut fx, mut input) = ollama_fixture();
-    input.credentials.clear();
-    input.node.credential_bindings.clear();
-    input.observations.clear();
+    input.credentials.remove(0);
+    input.node.credential_bindings.remove(0);
+    input.observations.remove(0);
     for model in ["qwen3.8:27b-96k", "qwen3.5:9b"] {
         fx.intelligence.candidates[0].model = model.into();
         let resolved = select(&fx, &input).unwrap().resolved.unwrap();
         assert_eq!(resolved.choice.model, model);
-        assert!(resolved.choice.credential_delivery.is_none());
+        assert!(resolved.choice.credential_delivery.is_some());
         assert!(resolved.choice.manifest_credentials().is_empty());
-        assert_eq!(resolved.credential_revision, 0);
-        assert!(resolved.traces[0].credential_profile.is_none());
+        assert_eq!(resolved.credential_revision, 1);
+        assert_eq!(
+            resolved.choice.credential_profile,
+            input.credentials.last().unwrap().profile
+        );
     }
     for (provider, model, reason) in [
         (
@@ -218,6 +229,30 @@ fn ollama_uses_only_exact_node_route_and_models_without_credentials() {
     let outcome = select(&fx, &input).unwrap();
     assert!(outcome.resolved.is_none());
     assert_eq!(outcome.traces[0].state, CandidateState::MissingCredentials);
+}
+
+#[test]
+fn ollama_requires_an_authorized_endpoint_and_fresh_delivery() {
+    let (fx, input) = ollama_fixture();
+    for missing in [
+        "owner",
+        "enabled",
+        "provisionable",
+        "binding",
+        "observation",
+        "profile",
+    ] {
+        let mut bad = input.clone();
+        match missing {
+            "owner" => bad.credentials[1].material_owner = None,
+            "enabled" => bad.credentials[1].enabled = false,
+            "provisionable" => bad.credentials[1].provisionable = false,
+            "binding" => bad.node.credential_bindings[1].expires_at_ms = bad.now_ms,
+            "observation" => bad.observations.clear(),
+            _ => bad.credentials[1].profile = artifact("unrelated"),
+        }
+        assert!(select(&fx, &bad).unwrap().resolved.is_none(), "{missing}");
+    }
 }
 
 #[test]
@@ -265,9 +300,12 @@ fn ollama_ignores_configured_openai_credentials() {
         input.credentials[0].kind = kind;
         let resolved = select(&fx, &input).unwrap().resolved.unwrap();
         assert!(resolved.choice.manifest_credentials().is_empty());
-        assert!(resolved.choice.credential_delivery.is_none());
-        assert_eq!(resolved.credential_revision, 0);
-        assert!(resolved.traces[0].credential_profile.is_none());
+        assert!(resolved.choice.credential_delivery.is_some());
+        assert_eq!(resolved.credential_revision, 1);
+        assert_eq!(
+            resolved.choice.credential_profile,
+            input.credentials.last().unwrap().profile
+        );
     }
 }
 
@@ -303,4 +341,41 @@ fn ollama_missing_opencode_harness_has_specific_node_refusal() {
         outcome.traces[0].reason_codes,
         vec!["node_does_not_advertise_opencode_on_ollama"]
     );
+}
+
+#[test]
+fn ollama_resolves_historical_picker_names_to_exact_reported_models() {
+    let (mut fx, mut input) = ollama_fixture();
+    let qualified = "ollama/qwen3.8:27b-96k";
+    fx.intelligence.candidates[0].model = qualified.into();
+    let selected = select(&fx, &input).unwrap().resolved.unwrap();
+    assert_eq!(selected.choice.model, "qwen3.8:27b-96k");
+    assert_eq!(selected.traces[0].model, selected.choice.model);
+    assert!(selected.choice.profile_candidate_id.contains(qualified));
+    input.node.harnesses[0].ollama_models.push(qualified.into());
+    assert_eq!(
+        select(&fx, &input).unwrap().resolved.unwrap().choice.model,
+        qualified
+    );
+    input.node.harnesses[0].ollama_models.clear();
+    assert!(select(&fx, &input).unwrap().resolved.is_none());
+}
+
+#[test]
+fn local_ollama_uses_the_authenticated_node_sandbox_without_delegated_placement() {
+    let (fx, mut input) = ollama_fixture();
+    input.placement = None;
+    let choice = select(&fx, &input).unwrap().resolved.unwrap().choice;
+    assert!(choice.is_local_ollama());
+    let mut missing = input.clone();
+    missing.node.harnesses[0].bundle = None;
+    assert!(select(&fx, &missing).unwrap().resolved.is_none());
+    let mut missing = input.clone();
+    missing.node.harnesses[0].capabilities.clear();
+    assert!(select(&fx, &missing).unwrap().resolved.is_none());
+    let mut missing = input.clone();
+    missing.node.harnesses[0].ollama_models.clear();
+    assert!(select(&fx, &missing).unwrap().resolved.is_none());
+    let denied = change_confinement(&fx, Confinement::NativeRequired, &mut input);
+    assert!(select(&denied, &input).unwrap().resolved.is_none());
 }

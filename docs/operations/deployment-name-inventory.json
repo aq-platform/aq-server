@@ -5,7 +5,7 @@
   {"path": ".trail/learnings/2026-11-23-keep-the-assembled-offer-when-postgresql-jack.md", "lines": [19], "filename": false, "reason": "Dated historical research, plan, retrospective or handoff; preserve the original record."},
   {"path": ".trail/learnings/2026-11-23-use-the-admitted-decision-to-recover-jack.md", "lines": [28, 30], "filename": false, "reason": "Dated historical research, plan, retrospective or handoff; preserve the original record."},
   {"path": ".trail/learnings/2026-11-26-worker-eligibility-lapses-when-inventory-refresh-jack.md", "lines": [16], "filename": false, "reason": "Dated historical research, plan, retrospective or handoff; preserve the original record."},
-  {"path": "crates/aq-intelligence-config/src/lib.rs", "lines": [542], "filename": false, "reason": "Public command name of the separately versioned worker; retain until the worker repository delivers its change."},
+  {"path": "crates/aq-intelligence-config/src/lib.rs", "lines": [554], "filename": false, "reason": "Public command name of the separately versioned worker; retain until the worker repository delivers its change."},
   {"path": "crates/aq-profiles/src/roles/defaults.rs", "lines": [40], "filename": false, "reason": "Compatibility alias and regression coverage for the environment identity already stored on existing hosts."},
   {"path": "crates/aq-profiles/src/roles/tests/launch.rs", "lines": [207, 215], "filename": false, "reason": "Compatibility alias and regression coverage for the environment identity already stored on existing hosts."},
   {"path": "crates/aq-server/migrations/0095_replacement_source_after_never_granted.sql", "lines": [1], "filename": false, "reason": "Historical applied migration; preserve migration bytes and identifiers."},
