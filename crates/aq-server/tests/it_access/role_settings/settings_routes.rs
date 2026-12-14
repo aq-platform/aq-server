@@ -354,6 +354,7 @@ async fn the_supervisor_limits_are_defaulted_validated_and_fenced_over_http() {
         "digest_stale_finding_ms": 3600000, "digest_repeat_overrides": 3,
         "inputs_per_hour": 30, "redeliver_after_idle_count": 2, "crashloop_restarts": 3,
         "context_renew_tokens": 150000, "credential_ttl_ms": 3600000,
+        "wake_task_context_max_bytes": 1536, "document_max_bytes": 16384,
         "heartbeat_stale_ms": 120000, "notes_max_bytes": 65536, "inspect_actions": 50,
         "inspect_terminal_lines": 100, "inspect_terminal_max_bytes": 16384,
         "diagnostics_log_lines": 200, "diagnostics_query_chars": 200,
@@ -370,6 +371,8 @@ async fn the_supervisor_limits_are_defaulted_validated_and_fenced_over_http() {
     let mut changed = defaults.clone();
     changed["inputs_per_hour"] = json!(0);
     changed["digest_interval_ms"] = json!(60000);
+    changed["wake_task_context_max_bytes"] = json!(1024);
+    changed["document_max_bytes"] = json!(32768);
     let put = json!({"limits": changed, "expected_revision": "0",
         "operation_id": Uuid::new_v4()});
     let (status, body) = f.viewer().put(PATH, put.clone()).await;
@@ -392,6 +395,8 @@ async fn the_supervisor_limits_are_defaulted_validated_and_fenced_over_http() {
         (0, 60000)
     );
     assert_eq!(revision.to_string(), saved["revision"].as_str().unwrap());
+    assert_eq!(limits.wake_task_context_max_bytes, 1024);
+    assert_eq!(limits.document_max_bytes, 32768);
     // The other Settings values keep their revisions.
     let (_, own) = f.owner().get("/api/settings/profiles/limits").await;
     assert_eq!(own["revision"], "0");
@@ -447,6 +452,8 @@ async fn the_supervisor_limits_are_defaulted_validated_and_fenced_over_http() {
     assert_eq!(now["limits"]["inspect_actions"], 7);
     assert_eq!(now["limits"]["digest_interval_ms"], 60000);
     assert_eq!(now["limits"]["inputs_per_hour"], 0);
+    assert_eq!(now["limits"]["wake_task_context_max_bytes"], 1024);
+    assert_eq!(now["limits"]["document_max_bytes"], 32768);
 }
 
 #[tokio::test]
