@@ -778,7 +778,8 @@ async fn workspace_service_waits_for_a_provider_then_resumes_under_the_same_pinn
 #[tokio::test]
 async fn a_postgres_task_waits_for_a_node_listing_the_providing_environment_digest() {
     use super::environments::{TEMPLATE, definition_of, on_web, ready, republish};
-    const PROVIDER: &str = "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    const PROVIDER: &str =
+        "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 
     let mut c = native_offer::setup().await;
     let harness = on_web(&mut c).await;
