@@ -5,6 +5,7 @@ use aq_machine_control::{allocation, slot_availability};
 use sqlx::{PgConnection, types::Json as DbJson};
 
 mod report;
+pub(super) mod restart;
 pub(super) use report::Report;
 use report::{Details, ReportStatus};
 
@@ -115,7 +116,10 @@ impl Target {
             }
         }
         let Some(slot) = report.unavailable.into_iter().find(|s| s.slot == self.slot) else {
-            if self.boot_id != boot {
+            // The assignment boot scopes the sealed journal. The receiver boot
+            // above fences dispatch and acknowledgment. A restarted receiver
+            // can inspect historical evidence, never replay from a free slot.
+            if purpose == Purpose::ReceiptRecovery && self.boot_id != boot {
                 return Ok(Hold::Missing("stale_boot"));
             }
             if received_available {
