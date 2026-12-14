@@ -783,6 +783,50 @@ async fn a_postgres_task_waits_for_a_node_listing_the_providing_environment_dige
     const PROVIDER: &str =
         "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 
+    async fn check_wait(c: &Case, held: bool) {
+        use aq_playbook_domain::supervisor_digest::{WorkerScope, store};
+        let env = &c.env.env;
+        let task = c.env.lineage.task_id;
+        let work = super::holds::full_work(c, task).await;
+        assert_eq!(
+            work["readiness"]["state"],
+            if held { "held" } else { "ready" },
+            "{work}"
+        );
+        let service = if held { "unavailable" } else { "available" };
+        assert_eq!(
+            work["workspace_services"][service],
+            json!(["postgres"]),
+            "{work}"
+        );
+        let scope = WorkerScope {
+            boot: None,
+            projects: &env.state.config.projects,
+            offline_after_secs: env.state.config.workers.offline_after_secs,
+        };
+        let (limits, _) = aq_role_settings::supervisor_limits(&env.pool)
+            .await
+            .unwrap();
+        let facts = store::gather(
+            &env.pool,
+            (env.state.clock)().timestamp_millis(),
+            &limits,
+            scope,
+        )
+        .await
+        .unwrap();
+        let wait = facts
+            .environments
+            .iter()
+            .find(|obs| obs.task == task)
+            .unwrap();
+        assert_eq!(
+            wait.capacity.reporting_nodes,
+            usize::from(!held),
+            "{wait:?}"
+        );
+    }
+
     let mut c = native_offer::setup().await;
     let harness = on_web(&mut c).await;
     // The node lists example.web@1, which provides nothing.
@@ -821,13 +865,33 @@ async fn a_postgres_task_waits_for_a_node_listing_the_providing_environment_dige
         .await
         .unwrap();
     assert_eq!(launches, 0, "no offer is sealed without the service");
+    check_wait(&c, true).await;
 
     // The node reports the providing template ready and lists @2.
     ready(&c, json!([PROVIDER])).await;
-    republish(&c).await;
+    let mut listed = republish(&c).await;
     let provider = definition_of(&c).await;
     assert_eq!(provider.version.as_str(), "2");
     assert_ne!(provider.digest, old.digest);
+
+    // The version string alone cannot make a worker eligible.
+    let mut changed = false;
+    for harness in &mut listed {
+        if harness.environment == provider {
+            harness.environment.digest = old.digest.clone();
+            changed = true;
+        }
+    }
+    assert!(changed);
+    sqlx::query("UPDATE intelligence_node_snapshots SET snapshot=jsonb_set(snapshot,'{harnesses}',$1) WHERE node_id=$2")
+        .bind(json!(listed))
+        .bind(c.env.env.node)
+        .execute(&c.env.env.pool)
+        .await
+        .unwrap();
+    check_wait(&c, true).await;
+    republish(&c).await;
+    check_wait(&c, false).await;
     let offer = workspace_successor(&mut c).await;
     assert!(offer.workspace_required);
     let attempt = offer.native.offered.offer.binding.attempt_id;

@@ -488,8 +488,11 @@ async fn environment_observations(
     use aq_project_policy::ProjectBinding;
     use sqlx::types::Json;
 
-    let rows: Vec<(Uuid, Uuid, String, i64, Json<ProjectBinding>)> = sqlx::query_as(
-        "SELECT r.project_id,r.task_id,r.refusal->>'environment',r.recorded_at_ms,p.binding
+    type Wait = (Uuid, Uuid, String, i64, Json<ProjectBinding>, Vec<String>);
+    let rows: Vec<Wait> = sqlx::query_as(
+        "SELECT r.project_id,r.task_id,r.refusal->>'environment',r.recorded_at_ms,p.binding,
+                ARRAY(SELECT service FROM task_workspace_services
+                      WHERE home_project_id=r.project_id AND task_id=r.task_id ORDER BY service)
          FROM task_offer_refusals r JOIN project_execution_bindings p USING (project_id)
          WHERE r.refusal->>'code'='no_node_has_environment'
            AND p.binding->'enabled' = 'true'::jsonb
@@ -502,12 +505,20 @@ async fn environment_observations(
     .await?;
     let mut capacities = BTreeMap::new();
     let mut observations = Vec::with_capacity(rows.len());
-    for (project, task, environment, since_ms, Json(binding)) in rows {
-        let key = (project, environment.clone());
+    for (project, task, environment, since_ms, Json(binding), services) in rows {
+        let key = (project, environment.clone(), services.clone());
         let capacity = match capacities.entry(key) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(entry) => entry.insert(
-                environment_capacity::read(db, &binding, worker_scope, &environment, now).await?,
+                environment_capacity::read(
+                    db,
+                    &binding,
+                    worker_scope,
+                    &environment,
+                    &services,
+                    now,
+                )
+                .await?,
             ),
         };
         observations.push(environment_capacity::Observation {

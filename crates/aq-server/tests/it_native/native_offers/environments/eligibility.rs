@@ -131,6 +131,8 @@ async fn digest(c: &Case, delivered: usize) -> String {
         &env.pool,
         (env.state.clock)().timestamp_millis(),
         WorkerScope {
+            #[cfg(feature = "project_environments")]
+            boot: None,
             projects: &env.state.config.projects,
             offline_after_secs: env.state.config.workers.offline_after_secs,
         },

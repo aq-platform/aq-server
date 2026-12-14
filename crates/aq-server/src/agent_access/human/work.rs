@@ -161,7 +161,9 @@ impl TaskWork<'_> {
             return None;
         }
         let now = (self.state.clock)().timestamp_millis();
+        let boot = crate::profiled_execution::definitions::boot_environments(self.state);
         let scope = WorkerScope {
+            boot: Some(&boot),
             projects: &self.state.config.projects,
             offline_after_secs: self.state.config.workers.offline_after_secs,
         };
@@ -170,23 +172,24 @@ impl TaskWork<'_> {
             .execute(&mut *tx)
             .await
             .ok()?;
-        let capacity = environment_capacity::read(&mut tx, binding, scope, environment, now)
+        let workspace = crate::task_workspace_resume::scope(&mut tx, binding.project_id, self.id)
             .await
-            .inspect_err(|error| tracing::warn!(task = %self.id, ?error, "environment eligibility unavailable"))
             .ok()?;
+        let capacity = environment_capacity::read(
+            &mut tx,
+            binding,
+            scope,
+            environment,
+            workspace.service_needs(),
+            now,
+        )
+        .await
+        .inspect_err(
+            |error| tracing::warn!(task = %self.id, ?error, "environment eligibility unavailable"),
+        )
+        .ok()?;
         tx.commit().await.ok()?;
-        if capacity.reporting_nodes == 0 {
-            return Some(previous);
-        }
-        (capacity.eligible_nodes == 0).then(|| {
-            json!({
-                "code": "environment_workers_ineligible",
-                "environment": environment,
-                "capacity": capacity,
-                "message": format!("Workers report environment `{environment}`. {}.", capacity.message()),
-                "observed_at_ms": now,
-            })
-        })
+        capacity.hold(previous, workspace.service_needs(), now)
     }
     async fn role_hold(&self, node: &Value) -> Result<Option<Value>> {
         // Spec 0014 §5.5: a task whose effective role is disabled or gone is held.

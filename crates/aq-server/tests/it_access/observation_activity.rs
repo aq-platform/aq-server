@@ -428,6 +428,8 @@ async fn digest_reports_silence_from_a_live_worker_without_a_transcript_source()
             now as i64,
             &settings.limits,
             WorkerScope {
+                #[cfg(feature = "project_environments")]
+                boot: None,
                 projects: &c.f.state.config.projects,
                 offline_after_secs: c.f.state.config.workers.offline_after_secs,
             },
@@ -501,6 +503,8 @@ async fn parser_refusal_and_quota_exhaustion_keep_live_peers_out_of_quarantine()
                 .execute(&c.pool).await.unwrap();
         }
         let scope = WorkerScope {
+            #[cfg(feature = "project_environments")]
+            boot: None,
             projects: &c.f.state.config.projects,
             offline_after_secs: c.f.state.config.workers.offline_after_secs,
         };
