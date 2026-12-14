@@ -33,6 +33,51 @@ pub fn valid_id(id: &str) -> bool {
 pub fn dismissible(id: &str) -> bool {
     valid_id(id) && DISMISSIBLE_PREFIXES.iter().any(|p| id.starts_with(p))
 }
+/// A structurally valid dismissal target. Results and questions are project-bound.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DismissalTarget {
+    InternalWork,
+    Question(Uuid),
+    Result(Uuid),
+    Worker,
+    Operation,
+}
+
+pub fn dismissal_target(id: &str) -> Option<(Uuid, DismissalTarget)> {
+    if !valid_id(id) {
+        return None;
+    }
+    let mut parts = id.split(':');
+    let kind = parts.next()?;
+    let subject = Uuid::parse_str(parts.next()?).ok()?;
+    let target = match (kind, parts.next()) {
+        ("internal_work", None) => DismissalTarget::InternalWork,
+        ("question" | "result", Some(project)) => {
+            let project = Uuid::parse_str(project).ok()?;
+            if project.is_nil() {
+                return None;
+            }
+            if kind == "question" {
+                DismissalTarget::Question(project)
+            } else {
+                DismissalTarget::Result(project)
+            }
+        }
+        ("worker" | "operation", Some(project)) => {
+            if !project.is_empty() {
+                Uuid::parse_str(project).ok()?;
+            }
+            if kind == "worker" {
+                DismissalTarget::Worker
+            } else {
+                DismissalTarget::Operation
+            }
+        }
+        _ => return None,
+    };
+    (!subject.is_nil() && parts.next().is_none()).then_some((subject, target))
+}
+
 /// Invalid request revision or a subject that changed since it was read.
 #[derive(Debug, PartialEq, Eq)]
 pub enum RevisionError {
@@ -207,6 +252,25 @@ mod tests {
     }
     fn ids(items: &[AttentionItem]) -> Vec<&str> {
         items.iter().map(|i| i.id.as_str()).collect()
+    }
+
+    #[test]
+    fn question_target_needs_exactly_one_real_project() {
+        let id = Uuid::from_u128(1);
+        let project = Uuid::from_u128(2);
+        assert_eq!(
+            dismissal_target(&format!("question:{id}:{project}")),
+            Some((id, DismissalTarget::Question(project)))
+        );
+        for invalid in [
+            format!("question:{id}"),
+            format!("question:{id}:{}", Uuid::nil()),
+            format!("question:{id}:{project}:"),
+            format!("question:{}:{project}", Uuid::nil()),
+            format!("decision:{id}:{project}"),
+        ] {
+            assert_eq!(dismissal_target(&invalid), None);
+        }
     }
 
     #[test]
