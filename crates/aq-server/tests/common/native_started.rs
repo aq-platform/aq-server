@@ -21,6 +21,36 @@ use std::sync::Arc;
 pub async fn setup(prepared: bool) -> (Fixture, Request) {
     setup_native(prepared, true).await
 }
+
+pub async fn activate_observation_transport(f: &Fixture) {
+    use aq_observation_admission::{Operation, Request, VERSION};
+    use aq_server::observations::transport;
+    use uuid::Uuid;
+
+    let prepare = Request {
+        version: VERSION,
+        operation_id: Uuid::new_v4(),
+        node_id: f.node.node_id,
+        operation: Operation::Prepare {
+            boot_id: f.node.boot_id,
+            store_id: Uuid::new_v4(),
+        },
+    };
+    let prepared = transport::mutate(&f.state, f.node.node_id, &prepare)
+        .await
+        .unwrap();
+    let activate = Request {
+        operation_id: Uuid::new_v4(),
+        operation: Operation::Activate {
+            marker: prepared.current_owner.marker,
+        },
+        ..prepare
+    };
+    transport::mutate(&f.state, f.node.node_id, &activate)
+        .await
+        .unwrap();
+}
+
 pub async fn setup_native(prepared: bool, native_admitted: bool) -> (Fixture, Request) {
     setup_fixture(fixture().await, prepared, native_admitted, None).await
 }

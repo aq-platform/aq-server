@@ -50,6 +50,7 @@ pub(crate) async fn sample(
          FROM execution_attempts a JOIN profiled_authority_hot h USING(attempt_id)
          JOIN profiled_launches l USING(attempt_id) JOIN profiled_started_receipts s USING(attempt_id)
          JOIN nodes n ON n.id=a.node_id JOIN execution_nodes x ON x.node_id=n.id
+         JOIN observation_active_transports transport ON transport.node_id=n.id
          LEFT JOIN terminal_sessions t ON t.attempt_id=a.attempt_id AND t.node_id=n.id
             AND t.session_id=a.session_id AND t.boot_id::text=l.launch_binding#>>'{session,boot_id}'
          LEFT JOIN LATERAL (SELECT node_id,source_id,generation FROM observation_sources
