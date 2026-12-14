@@ -23,11 +23,35 @@ pub async fn apply_referenced(
 ) -> Result<Receipt> {
     let operation = Operation::new(writer, mutation, None)?;
     let mut tx = writer.pool.begin().await?;
-    let state = read_settings(&mut tx, Lock::Update).await?;
-    let applied = apply_locked(&mut tx, state, &operation, references)
-        .await
-        .map_err(|error| error.legacy(mutation.expected_revision))?;
+    let receipt = apply_in(&mut tx, &operation, references).await?;
     tx.commit().await?;
+    Ok(receipt)
+}
+
+/// Save the document and its pre-checked delivery family in one transaction.
+pub async fn save_delivery_document_in(
+    conn: &mut PgConnection,
+    edit: Edit<'_>,
+    markdown: &str,
+) -> Result<Receipt> {
+    let mutation = Mutation {
+        change: Change::DeliveryDocument(markdown.into()),
+        expected_revision: edit.expected_revision,
+        operation_id: edit.operation_id,
+    };
+    let operation = Operation::new(edit.writer, &mutation, None)?;
+    apply_in(conn, &operation, None).await
+}
+
+async fn apply_in(
+    conn: &mut PgConnection,
+    operation: &Operation<'_>,
+    references: Option<References>,
+) -> Result<Receipt> {
+    let state = read_settings(conn, Lock::Update).await?;
+    let applied = apply_locked(conn, state, operation, references)
+        .await
+        .map_err(|error| error.legacy(operation.mutation.expected_revision))?;
     Ok(applied.receipt)
 }
 

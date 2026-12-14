@@ -13,6 +13,8 @@ mod saving;
 use aq_internal_work::{Outcome, Reason, store as internal};
 use aq_playbooks_model::Artifact;
 use aq_playbooks_simulation::cases::{Outcome as Authored, quote};
+#[cfg(feature = "delivery_enrollment")]
+pub use saving::enrollment;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use std::time::Duration;

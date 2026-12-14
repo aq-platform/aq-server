@@ -38,7 +38,10 @@ pub use store::{
     save_routing_document, save_selection_defaults, save_supervisor_document, selection_defaults,
     settings, snapshot, source_retention_limits, startup, supervisor_document, unpin,
 };
-pub use store::{delivery_document, delivery_limits, save_delivery_document, save_delivery_limits};
+pub use store::{
+    delivery_document, delivery_limits, save_delivery_document, save_delivery_document_in,
+    save_delivery_limits,
+};
 #[cfg(feature = "project_environments")]
 pub use store::{environment_limits, save_environment_limits};
 
