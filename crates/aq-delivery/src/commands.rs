@@ -647,6 +647,18 @@ impl Delivery {
         )
     }
 
+    /// Read a numbered PR, excluding forks. This is an observation only,
+    /// never a receipt that a retained result was delivered.
+    pub async fn task_pull_request(
+        &self,
+        target: &DeliveryTarget,
+        number: u64,
+    ) -> crate::github::GitHubResult<Option<crate::TaskPullRequest>> {
+        self.github
+            .delivery_pull_request(&target.github, number)
+            .await
+    }
+
     /// Read external merge evidence without issuing a merge request.
     pub async fn verified_external_merge(
         &self,
