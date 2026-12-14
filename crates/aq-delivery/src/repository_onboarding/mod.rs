@@ -5,7 +5,9 @@ mod create;
 mod metadata;
 mod registration;
 pub use registration::Registration;
+pub mod projects;
 mod transition;
+pub mod verification;
 pub use transition::Transition;
 
 pub use adoption::{AdoptRequest, Adoption, AdoptionError};

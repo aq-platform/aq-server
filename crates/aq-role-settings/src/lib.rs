@@ -18,6 +18,7 @@ pub mod driver;
 pub mod environments;
 pub mod graph;
 pub mod http;
+pub mod project_fields;
 pub use store::settings_backend;
 pub mod node;
 pub mod observation;
@@ -29,7 +30,6 @@ pub mod suggestions;
 
 pub mod supervisor;
 pub mod tasks;
-#[cfg(feature = "research_loops")]
 pub use store::profiled_project_limit;
 pub use store::{
     activate_stored, active_snapshot, apply, apply_referenced, authoring_limits, check_binding,

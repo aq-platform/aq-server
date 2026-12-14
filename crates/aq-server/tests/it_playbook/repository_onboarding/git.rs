@@ -49,6 +49,7 @@ fn answer(fake: &Shared, r: &Value, target: &str) -> Outcome {
             fake.lock().unwrap().registers.push(r["params"].clone());
             if r["params"].get("credential_profile").is_some()
                 && r["params"]["credential_profile"] != "aq-github-app"
+                && !fake.lock().unwrap().allow_profiles
             {
                 Err((
                     "unsupported_feature",

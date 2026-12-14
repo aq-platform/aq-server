@@ -35,7 +35,7 @@ use uuid::Uuid;
 pub struct DeliveryConfig {
     #[serde(default)]
     pub github: Option<GitHubAppConfig>,
-    /// Projects whose new offers carry a Git grant. Empty leaves all projects on D1/D3.
+    /// Vault-enrolled projects. The server also loads explicit dashboard enrollments.
     #[serde(default)]
     pub project_allowlist: BTreeSet<Uuid>,
     /// Optional intersection with Graph task IDs. None allows every task

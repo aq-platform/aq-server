@@ -63,6 +63,7 @@
     {"path": "/api/projects/{id}/eligibility", "class": "owner_admin", "note": "Owner-only (RequireOwner/DashboardUser) administration or REST mutation outside the command surface."},
     {"path": "/api/projects/{target}/workspace-requests/{request}", "class": "owner_admin", "note": "Owner-only (RequireOwner) read of one workspace source request for review at its target project."},
     {"path": "/api/repositories/adopt", "class": "owner_admin", "note": "Owner-only adoption of an existing project binding, also available through aq-server adopt-repository. Checks repository identity, binding generation and retained source."},
+    {"path": "/api/repositories/projects", "class": "owner_admin", "note": "Dashboard owner only. Lists registration choices and creates or connects a project through the existing repository onboarding workflow. Both methods require RequireOwner and reject delegated supervisors. The CSRF guard covers registration."},
     {"path": "/api/reviews/combined", "class": "owner_admin", "note": "Owner-only (RequireOwner/DashboardUser) administration or REST mutation outside the command surface."},
     {"path": "/api/reviews/combined/prepare", "class": "owner_admin", "note": "Owner-only (RequireOwner/DashboardUser) administration or REST mutation outside the command surface."},
     {"path": "/api/reviews/combined/{id}", "class": "owner_admin", "note": "Owner-only (RequireOwner/DashboardUser) administration or REST mutation outside the command surface."},
