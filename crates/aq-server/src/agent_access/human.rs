@@ -2,6 +2,7 @@
 mod admission;
 mod commands;
 pub(crate) mod comments;
+mod cross_project;
 pub(crate) mod milestones;
 use aq_human_work::graph_page::{self as cursor, Page};
 pub(crate) use commands::action::TaskCreate;
@@ -108,6 +109,14 @@ pub fn routes(state: &AppState) -> Router<AppState> {
         .route(
             "/api/human/workers/{node}/launch-projects",
             get(commands::launch::projects),
+        )
+        .route(
+            "/api/human/projects/{project}/cross-project-dependencies",
+            get(cross_project::project),
+        )
+        .route(
+            "/api/human/projects/{project}/tasks/{node}/cross-project-dependencies",
+            get(cross_project::task).post(cross_project::edit),
         )
         .route("/api/human/operations/{operation}", get(commands::lookup))
         .route(
