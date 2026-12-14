@@ -55,6 +55,11 @@ fn pending(command: &str, result: Uuid, error: crate::error::AppError) -> Error 
     Error::Unknown
 }
 
+fn decision_subject(input: &Value) -> Result<(Uuid, Uuid)> {
+    let id = |field| Uuid::parse_str(text(input, field)?).map_err(|_| Error::Invalid);
+    Ok((id("task")?, id("result_id")?))
+}
+
 impl Service {
     /// What `input` names, with a resultless task told apart by the Graph.
     async fn named(&self, input: &Value) -> Result<std::result::Result<(Uuid, Latest), &str>> {
@@ -91,8 +96,7 @@ impl Service {
             // The same input as the pending row's (the identity binds it).
             Stage::Pending(_) => {
                 tx.commit().await?;
-                let id = |field| Uuid::parse_str(text(input, field)?).map_err(|_| Error::Invalid);
-                (id("task")?, id("result_id")?)
+                decision_subject(input)?
             }
             Stage::Fresh if retained_only => return Err(Error::Unknown),
             Stage::Fresh => {
@@ -124,6 +128,42 @@ impl Service {
         )
         .await?;
         self.finish(intent, &identity, answer).await
+    }
+
+    /// A refused settlement cannot release the attempt. Stop automatic reannouncement
+    /// and expiry, preserving final decisions and gates with their own owner action.
+    /// Only returned decisions can carry detail, so record the owner and wake
+    /// condition in the same transaction on the refusing effect.
+    pub(super) async fn hold_refused_return(
+        &self,
+        db: &mut PgConnection,
+        input: &Value,
+        receipt: &mut Value,
+    ) -> Result<()> {
+        let (task, result) = decision_subject(input)?;
+        let held = sqlx::query(
+            "INSERT INTO delivery_decisions AS d (result_id,task_id,decision,reason,decided_at_ms)
+             VALUES ($1,$2,'held','policy',$3)
+             ON CONFLICT (result_id) DO UPDATE SET reason='policy',
+               decided_at_ms=CASE WHEN d.reason='policy' THEN d.decided_at_ms ELSE EXCLUDED.decided_at_ms END
+             WHERE d.task_id=EXCLUDED.task_id AND d.decision='held'
+               AND ((d.reason=ANY($4)) IS NOT TRUE OR d.reason IN ('returns_exhausted','policy'))",
+        )
+        .bind(result)
+        .bind(task)
+        .bind(self.now()?)
+        .bind(&decisions::OWNER_GATED_HOLDS[..])
+        .execute(db)
+        .await?;
+        if held.rows_affected() == 1 {
+            receipt["return_hold"] = json!({
+                "task_id": task,
+                "result_id": result,
+                "owner_user_id": self.namespace.owner_user_id,
+                "wake_condition": "owner task.retry authorized",
+            });
+        }
+        Ok(())
     }
 
     async fn pending_decision(

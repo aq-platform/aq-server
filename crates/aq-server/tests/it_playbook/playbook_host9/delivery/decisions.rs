@@ -79,6 +79,17 @@ impl D {
         let query = sqlx::query_as(sql).bind(result);
         query.fetch_optional(&self.pool().await).await.unwrap()
     }
+    async fn refused_return_receipt(&self, intent: &str) -> Value {
+        sqlx::query_scalar(
+            "SELECT receipt FROM playbook_effects WHERE namespace_id=$1 AND generation=1
+             AND intent_id=$2 AND command_name='work.return' AND status='refused'",
+        )
+        .bind(self.service.namespace.namespace_id)
+        .bind(intent)
+        .fetch_one(&self.pool().await)
+        .await
+        .unwrap()
+    }
     async fn returns(&self, task: Uuid) -> Value {
         self.read(task).await.output["facts"]["returns"].clone()
     }
@@ -811,7 +822,7 @@ async fn work_return_sends_the_task_back_and_counts_each_result_once() {
     assert_eq!(h.returns(task).await, 2);
     let decided = h.decision(next).await.unwrap();
     assert_eq!(decided, returned_for("merge_conflict", None, true));
-    // A fenced or stale return changes nothing and counts nothing.
+    // A refused current return holds for the owner and counts no return.
     let third = h.next_result(task);
     h.answers(Settled::Stale);
     let fenced = h.run("return-4", "work.return", back(task, third, "policy"));
@@ -822,7 +833,16 @@ async fn work_return_sends_the_task_back_and_counts_each_result_once() {
         refused("stale_result")
     );
     assert_eq!(h.returns(task).await, 2);
-    assert_eq!(h.decision(third).await, None);
+    assert_eq!(h.decision(third).await, Some(held_for("policy")));
+    let receipt = h.refused_return_receipt("return-4").await;
+    assert_eq!(
+        receipt["return_hold"]["wake_condition"],
+        "owner task.retry authorized"
+    );
+    assert_eq!(
+        h.refused_return_receipt("return-5").await,
+        json!({"reason":"stale_result"})
+    );
 }
 
 #[tokio::test]
@@ -1212,4 +1232,125 @@ async fn supervisor_notify_is_once_per_identity_in_each_project() {
     let input = notice(Uuid::new_v4(), "x", &text);
     let intent = h.intent("unbound", "supervisor.notify", input);
     assert!(matches!(h.try_run(&intent).await, Err(Error::Forbidden)));
+}
+
+/// A queued run can reach work.return after its newest attempt was cancelled.
+/// The earlier publication remains known, but this run names the failed head.
+#[tokio::test]
+async fn refused_return_records_one_owner_decision_and_stops_result_ready_dispatch() {
+    for prior_hold in [None, Some("not_mergeable")] {
+        let h = delivery(false).await;
+        h.activated().await;
+        let (task, published) = h.stopped(h.scope.project_id, "success");
+        h.pull_request(task, "passed", json!([])).await;
+        let failed = h.next_result(task);
+        let attempt = {
+            let mut latest = h.port.latest.lock().unwrap();
+            let latest = latest.get_mut(&task).unwrap();
+            latest.outcome = "failed".into();
+            latest.attempt_id
+        };
+        {
+            let mut pending = h.port.pending.lock().unwrap();
+            pending[0].result_id = failed;
+            pending[0].attempt_id = attempt;
+        }
+        assert_eq!(h.asked().await, 1, "the failed head was initially eligible");
+        // The settlement port's Stale verdict covers revoked/cancelled attempts.
+        h.answers(Settled::Stale);
+        assert_ne!(failed, published.result_id);
+        if let Some(reason) = prior_hold {
+            sqlx::query("INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms) VALUES($1,$2,'held',$3,$4)")
+            .bind(failed).bind(task).bind(reason).bind(h.clock()).execute(&h.pool().await).await.unwrap();
+        }
+        let input = back(task, failed, "policy");
+        let mut intent = h.intent("cancelled-return", "work.return", input);
+        intent.run = h.event_run(task).await;
+        h.acknowledge_ready(Some(std::slice::from_ref(&intent.run)), true)
+            .await;
+        assert_eq!(h.try_run(&intent).await.unwrap(), refused("stale_result"));
+        let decision = held_for("policy");
+        assert_eq!(h.decision(failed).await, Some(decision.clone()));
+        let receipt = h.refused_return_receipt(&intent.id).await;
+        assert_eq!(
+            receipt,
+            json!({
+                "reason": "stale_result",
+                "return_hold": {
+                    "task_id": task,
+                    "result_id": failed,
+                    "owner_user_id": h.service.namespace.owner_user_id,
+                    "wake_condition": "owner task.retry authorized",
+                }
+            })
+        );
+        assert_eq!(
+            h.service.host_retained(h.grant, 1, &intent).await.unwrap(),
+            Some(refused("stale_result"))
+        );
+        // The engine archived the refused run. It no longer owns the event;
+        // only the recorded decision can stop another two-minute dispatch.
+        sqlx::raw_sql("CREATE SCHEMA IF NOT EXISTS aq_playbooks; CREATE TABLE IF NOT EXISTS aq_playbooks.run_history(namespace text,kind text,item_key text,run_id text,root_id text,sequence bigint,finished_at_ms bigint,public_value jsonb,PRIMARY KEY(namespace,kind,item_key))")
+            .execute(&h.pool().await).await.unwrap();
+        sqlx::query("INSERT INTO aq_playbooks.run_history VALUES($1,'runs',$2,$2,$2,0,$3,$4)")
+            .bind(format!("aq/{}/1", h.service.namespace.namespace_id))
+            .bind(&intent.run)
+            .bind(h.clock())
+            .bind(json!({"status":{"kind":"completed","outcome":"superseded"}}))
+            .execute(&h.pool().await)
+            .await
+            .unwrap();
+        let finished: bool = sqlx::query_scalar("SELECT playbook_run_finished($1,1,$2)")
+            .bind(h.service.namespace.namespace_id)
+            .bind(&intent.run)
+            .fetch_one(&h.pool().await)
+            .await
+            .unwrap();
+        assert!(finished, "an in-flight event must not mask redispatch");
+        for _ in 0..3 {
+            h.later(120_000);
+            assert_eq!(h.asked().await, 0);
+            assert_eq!(h.try_run(&intent).await.unwrap(), refused("stale_result"));
+            assert_eq!(h.decision(failed).await, Some(decision.clone()));
+        }
+        assert!(
+            h.events().await.is_empty(),
+            "no repeated result-ready event"
+        );
+        assert_eq!(h.settled(), [("policy".into(), failed)]);
+        assert_eq!(h.refused_return_receipt(&intent.id).await, receipt);
+        let count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM delivery_decisions WHERE task_id=$1")
+                .bind(task)
+                .fetch_one(&h.pool().await)
+                .await
+                .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(h.returns(task).await, 0);
+    }
+}
+
+#[tokio::test]
+async fn refused_return_preserves_an_existing_owner_gate() {
+    let h = delivery(false).await;
+    let (task, pending) = h.stopped(h.scope.project_id, "failed");
+    let reason = aq_playbook_domain::delivery_decisions::OWNER_DRAFT;
+    sqlx::query("INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms) VALUES($1,$2,'held',$3,$4)")
+        .bind(pending.result_id).bind(task).bind(reason).bind(h.clock()).execute(&h.pool().await).await.unwrap();
+    let before = h.decision(pending.result_id).await;
+    h.answers(Settled::Stale);
+    assert_eq!(
+        h.run(
+            "owner-gated-return",
+            "work.return",
+            back(task, pending.result_id, "policy")
+        )
+        .await,
+        refused("stale_result")
+    );
+    assert_eq!(h.decision(pending.result_id).await, before);
+    assert_eq!(
+        h.refused_return_receipt("owner-gated-return").await,
+        json!({"reason": "stale_result"})
+    );
 }
