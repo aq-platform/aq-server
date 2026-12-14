@@ -7,7 +7,7 @@ use axum::Extension;
 
 static REGISTER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-async fn choices(state: &AppState) -> Result<Options> {
+async fn choices(state: &AppState, submission: Option<&Registration>) -> Result<Options> {
     let config = &state.config;
     let delivery = config.delivery.as_ref();
     let github = delivery.and_then(|d| d.github.as_ref());
@@ -32,10 +32,26 @@ async fn choices(state: &AppState) -> Result<Options> {
     let snapshot = crate::role_settings::active(&state.store.pool)
         .await?
         .ok_or_else(|| bad("Activate roles and intelligence levels before adding a project."))?;
-    let mut environments:Vec<String>=sqlx::query_scalar(
-        "SELECT DISTINCT jsonb_array_elements_text(binding->'allowed_environments') FROM project_execution_bindings b
-         WHERE to_jsonb(b)->>'deleted' IS NULL ORDER BY 1"
-    ).fetch_all(&state.store.pool).await.map_err(db)?;
+    if let Some(request) = submission {
+        let launch = snapshot
+            .resolve(&request.default_role, &request.default_intelligence)
+            .map_err(|_| bad("Choose a role and level with compatible execution settings."))?;
+        if let Some(environment) = launch.execution.pinned_environments().first()
+            && environment != &request.environment
+        {
+            return Err(AppError::BadRequest(format!(
+                "This role requires environment {environment}."
+            )));
+        }
+    }
+    let mut environments: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT jsonb_array_elements_text(binding->'allowed_environments')
+         FROM project_execution_bindings b
+         WHERE to_jsonb(b)->>'deleted' IS NULL ORDER BY 1",
+    )
+    .fetch_all(&state.store.pool)
+    .await
+    .map_err(db)?;
     environments.extend(
         snapshot
             .execution_profiles()
@@ -81,8 +97,19 @@ async fn choices(state: &AppState) -> Result<Options> {
 pub(super) async fn options(
     State(state): State<AppState>,
     RequireOwner(_): RequireOwner,
+    supervisor: Option<Extension<DelegatedSupervisor>>,
 ) -> Result<Json<Options>> {
-    choices(&state).await.map(Json)
+    require_dashboard_owner(supervisor)?;
+    choices(&state, None).await.map(Json)
+}
+
+fn require_dashboard_owner(supervisor: Option<Extension<DelegatedSupervisor>>) -> Result<()> {
+    if supervisor.is_some() || acting_supervisor().is_some() {
+        return Err(AppError::Forbidden(
+            "Only the dashboard owner can register projects.".into(),
+        ));
+    }
+    Ok(())
 }
 
 pub(super) async fn register(
@@ -91,13 +118,9 @@ pub(super) async fn register(
     supervisor: Option<Extension<DelegatedSupervisor>>,
     Json(request): Json<Registration>,
 ) -> Result<Json<Value>> {
-    if supervisor.is_some() || acting_supervisor().is_some() {
-        return Err(AppError::Forbidden(
-            "Only the dashboard owner can register projects.".into(),
-        ));
-    }
+    require_dashboard_owner(supervisor)?;
     let _guard = REGISTER.lock().await;
-    let choices = choices(&state).await?;
+    let choices = choices(&state, Some(&request)).await?;
     request.validate(&choices).map_err(bad)?;
     if request.duplicate(&state.store.pool).await.map_err(db)? {
         return Err(AppError::Conflict(
