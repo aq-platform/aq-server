@@ -11,7 +11,7 @@ use crate::common;
 use aq_server::profiled_execution::{started, stopped};
 use axum::http::StatusCode;
 use common::{
-    native_started::{context, setup, stop_request},
+    native_started::{activate_observation_transport, context, setup, stop_request},
     profiled::{Fixture, NOW},
 };
 use serde_json::{Value, json};
@@ -67,7 +67,7 @@ impl Case {
 /// registered terminal whose peer has just made contact.
 async fn case() -> Case {
     let (f, start) = setup(true).await;
-    activate_transport(&f).await;
+    activate_observation_transport(&f).await;
     let auth = context(&f).await;
     started::record(&f.state, &auth, &start).await.unwrap();
     let pool = f.db.pool().await;
@@ -113,34 +113,6 @@ async fn case() -> Case {
         start,
         f,
     }
-}
-
-async fn activate_transport(f: &Fixture) {
-    use aq_observation_admission::{Operation, Request, VERSION};
-    use aq_server::observations::transport;
-
-    let prepare = Request {
-        version: VERSION,
-        operation_id: Uuid::new_v4(),
-        node_id: f.node.node_id,
-        operation: Operation::Prepare {
-            boot_id: f.node.boot_id,
-            store_id: Uuid::new_v4(),
-        },
-    };
-    let prepared = transport::mutate(&f.state, f.node.node_id, &prepare)
-        .await
-        .unwrap();
-    let activate = Request {
-        operation_id: Uuid::new_v4(),
-        operation: Operation::Activate {
-            marker: prepared.current_owner.marker,
-        },
-        ..prepare
-    };
-    transport::mutate(&f.state, f.node.node_id, &activate)
-        .await
-        .unwrap();
 }
 
 async fn heartbeat(c: &Case, now: u64) {
