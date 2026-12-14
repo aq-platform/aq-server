@@ -12,8 +12,7 @@ use crate::{
     project_bindings::domain::ProjectBinding,
 };
 use aq_delivery::repository_onboarding::{
-    self as wire, Adoption, AdoptionError, Git, Github, Meta, Row, Transition, label, response,
-    slug,
+    self as wire, Adoption, AdoptionError, Git, Row, Transition, response, slug,
 };
 use axum::{
     Json, Router,
@@ -107,7 +106,14 @@ fn validate(state: &AppState, r: &OnboardRequest) -> Result<(ProjectBinding, Str
         .onboarding
         .as_ref()
         .ok_or_else(|| bad("repository onboarding is not configured"))?;
-    validate_credential(config, r)?;
+    if wire::app::selected(r) && aq_supervisor_control::read::acting_supervisor().is_some() {
+        return Err(AppError::Forbidden(
+            "GitHub App onboarding requires the owner".into(),
+        ));
+    }
+    registration(state, config, r)
+        .validate_credential()
+        .map_err(bad)?;
     let remote_url = match r.transport {
         Transport::Ssh => format!(
             "ssh://git@github.com/{}/{}.git",
@@ -143,21 +149,20 @@ fn validate_identity(r: &OnboardRequest) -> Result<()> {
     Ok(())
 }
 
-fn validate_credential(config: &OnboardingConfig, r: &OnboardRequest) -> Result<()> {
-    if let Some(name) = &r.credential_profile {
-        let profile = label(name)
-            .then(|| config.credential_profiles.get(name))
-            .flatten()
-            .ok_or_else(|| bad("unknown credential profile"))?;
-        let expected = match r.transport {
-            Transport::Ssh => CredentialKind::SshDeployKey,
-            Transport::Https => CredentialKind::HttpsFineGrainedToken,
-        };
-        if profile.kind != expected {
-            return Err(bad("credential profile does not match the transport"));
-        }
+fn registration<'a>(
+    state: &'a AppState,
+    config: &'a OnboardingConfig,
+    request: &'a OnboardRequest,
+) -> wire::Registration<'a> {
+    wire::Registration {
+        config,
+        request,
+        app: state
+            .config
+            .delivery
+            .as_ref()
+            .and_then(|d| d.github.as_ref()),
     }
-    Ok(())
 }
 
 fn binding(r: &OnboardRequest, generation: u64, branch: &str) -> Result<ProjectBinding> {
@@ -216,28 +221,14 @@ pub async fn create(state: &AppState, actor: Uuid, request: CreateRequest) -> Re
     let digest = aq_profiles::digest(&json!({"kind":"repository.create","request":request}))
         .map_err(|_| bad("invalid project creation request"))?;
     let onboarding = request.onboarding().map_err(bad)?;
-    let profile = request
-        .creation_credential_profile
-        .as_ref()
-        .or(request.credential_profile.as_ref())
-        .ok_or_else(|| bad("project creation needs a credential profile"))?;
     let config = state
         .config
         .onboarding
         .as_ref()
         .ok_or_else(|| bad("repository onboarding is not configured"))?;
-    match config.credential_profiles.get(profile) {
-        Some(p) if label(profile) && p.kind == CredentialKind::HttpsFineGrainedToken => {}
-        _ => {
-            return Err(bad(
-                "creation credential profile must be a configured token profile",
-            ));
-        }
-    }
-    let plan = wire::CreatePlan {
-        private: request.private,
-        credential_profile: profile.clone(),
-    };
+    let plan = registration(state, config, &onboarding)
+        .creation_plan(&request, state.config.host_control.is_some())
+        .map_err(bad)?;
     run(state, actor, onboarding, digest, Some(plan)).await
 }
 
@@ -269,6 +260,17 @@ async fn run(
     let mut row = match row {
         Some(row) => row,
         None => {
+            if wire::app::selected(&request)
+                && sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS (SELECT 1 FROM repository_onboardings WHERE repository_id=$1 OR project_id=$2)",
+                )
+                .bind(request.repository_id)
+                .bind(request.project_id)
+                .fetch_one(&mut *tx)
+                .await.map_err(db)?
+            {
+                return Err(AppError::Conflict("repository or project already has an onboarding operation".into()));
+            }
             wire::start(
                 &mut tx,
                 wire::RequestOwner {

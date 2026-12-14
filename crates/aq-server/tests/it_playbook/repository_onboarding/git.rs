@@ -47,7 +47,9 @@ fn answer(fake: &Shared, r: &Value, target: &str) -> Outcome {
         "repo.register" => {
             assert_eq!(r["expected_binding_generation"], 0);
             fake.lock().unwrap().registers.push(r["params"].clone());
-            if r["params"].get("credential_profile").is_some() {
+            if r["params"].get("credential_profile").is_some()
+                && r["params"]["credential_profile"] != "aq-github-app"
+            {
                 Err((
                     "unsupported_feature",
                     "Named credential profiles are not enabled",

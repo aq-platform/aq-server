@@ -66,6 +66,9 @@ pub struct HostConfig {
     /// Restores `AQ_HOST_PREVIOUS_COMMIT` (or the build before the last
     /// activation) and restarts the service.
     pub rollback: Option<Vec<String>>,
+    /// Opt in to creating private repositories through the host GitHub CLI,
+    /// exclusively under this organization. Separate from the host shell.
+    pub private_repository_owner: Option<String>,
     /// Optional local socket for the separately isolated host shell.
     pub exec: Option<crate::exec::Config>,
 }

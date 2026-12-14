@@ -70,7 +70,7 @@ async fn repo(
     (
         StatusCode::OK,
         Json(f.metadata_override.clone().unwrap_or_else(
-            || json!({"default_branch":f.branch,"full_name":format!("{owner}/{name}"),"private":f.creation.is_some()}),
+            || json!({"id":741,"default_branch":f.branch,"full_name":format!("{owner}/{name}"),"private":f.creation.is_some()}),
         )),
     )
 }
@@ -156,6 +156,20 @@ async fn app_token(headers: HeaderMap, Json(scope): Json<Value>) -> (StatusCode,
             .unwrap()
             .starts_with("Bearer ey")
     );
+    if scope.get("repository_ids").is_some() {
+        assert_eq!(
+            scope,
+            json!({"repository_ids":[741],"permissions":{"contents":"write","workflows":"write"}})
+        );
+        return (
+            StatusCode::CREATED,
+            Json(json!({
+                "token":"synthetic-git-grant","expires_at":(chrono::Utc::now()+chrono::Duration::hours(1)).to_rfc3339(),
+                "repositories":[{"id":741,"full_name":"acme/widgets"}],
+                "permissions":{"metadata":"read","contents":"write","workflows":"write"}
+            })),
+        );
+    }
     assert_eq!(scope, json!({"repositories":["widgets"]}));
     (
         StatusCode::CREATED,
@@ -168,6 +182,7 @@ async fn app_token(headers: HeaderMap, Json(scope): Json<Value>) -> (StatusCode,
 struct Onboarding {
     env: Env,
     app: Router,
+    state: aq_server::AppState,
     fake: Shared,
     api_base: String,
     _tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -229,8 +244,9 @@ async fn onboarding() -> Onboarding {
         })
         .unwrap(),
     ));
-    let app = aq_server::build_admin_router(state);
+    let app = aq_server::build_admin_router(state.clone());
     Onboarding {
+        state,
         env,
         app,
         fake,
@@ -265,6 +281,7 @@ async fn onboard(o: &Onboarding, body: Value) -> (StatusCode, Value) {
     .await
 }
 
+mod app;
 mod create;
 mod onboard;
 

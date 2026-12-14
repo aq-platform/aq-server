@@ -3,6 +3,7 @@
 //! [`GitHubApiError::Retryable`] with the reset time) and the caller's
 //! playbook decides what to do. No token is ever logged or put in an error.
 mod auth;
+mod central_git;
 mod client;
 mod log_excerpt;
 mod log_tail;
