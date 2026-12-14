@@ -178,6 +178,28 @@ async fn owner_registers_existing_repository_without_restart_then_configures_and
         .0,
         StatusCode::CONFLICT
     );
+    // A delivery grant is valid only for an explicit enrollment on the bound generation.
+    for patch in [
+        json!({"project_delivery":false}),
+        json!({"binding_generation":2}),
+    ] {
+        let mut tx = o.env.pool.begin().await.unwrap();
+        sqlx::query(
+            "UPDATE repository_onboardings SET state=state || $1::jsonb WHERE operation_id=$2",
+        )
+        .bind(patch)
+        .bind(op)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        assert!(
+            project_execution::enrolled(&mut *tx, Some(id))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        tx.rollback().await.unwrap();
+    }
     let (status, agents) = call(&o.app, "/api/manual-agents", None, OWNER).await;
     assert_eq!(status, StatusCode::OK, "{agents}");
     assert!(

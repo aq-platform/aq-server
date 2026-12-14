@@ -42,11 +42,12 @@ pub async fn with_overrides<'e, P: DeserializeOwned + Clone>(
     vault: &[P],
     id: impl Fn(&P) -> Uuid,
 ) -> sqlx::Result<Vec<P>> {
-    let rows: Vec<(Uuid, Value)> =
-        sqlx::query_as("SELECT project_id, entry FROM project_execution_entries
-            JOIN project_execution_bindings b USING(project_id) WHERE to_jsonb(b)->>'deleted' IS NULL")
-            .fetch_all(db)
-            .await?;
+    let rows: Vec<(Uuid, Value)> = sqlx::query_as(
+        "SELECT project_id, entry FROM project_execution_entries
+         JOIN project_execution_bindings b USING(project_id) WHERE to_jsonb(b)->>'deleted' IS NULL",
+    )
+    .fetch_all(db)
+    .await?;
     let mut overrides: BTreeMap<Uuid, P> = rows
         .into_iter()
         .map(|(project, entry)| Ok((project, decode(entry)?)))
@@ -120,7 +121,11 @@ pub async fn enroll(conn: &mut PgConnection, project: Uuid, operation: Uuid) -> 
          FROM project_execution_bindings b WHERE b.project_id=$1 AND o.project_id=b.project_id
          AND o.operation_id=$2 AND o.step='bound' AND b.binding->>'repository_id'=o.repository_id::text
          AND b.binding->>'repository_binding_generation'=o.state->>'binding_generation'",
-    ).bind(project).bind(operation).execute(conn).await?;
+    )
+    .bind(project)
+    .bind(operation)
+    .execute(conn)
+    .await?;
     Ok(changed.rows_affected() == 1)
 }
 
@@ -129,13 +134,16 @@ pub async fn enrolled<'e>(
     db: impl PgExecutor<'e>,
     project: Option<Uuid>,
 ) -> sqlx::Result<BTreeSet<Uuid>> {
-    let projects:Vec<Uuid>=sqlx::query_scalar(
+    let projects: Vec<Uuid> = sqlx::query_scalar(
         "SELECT o.project_id FROM repository_onboardings o JOIN project_execution_bindings b USING(project_id)
          WHERE ($1::uuid IS NULL OR o.project_id=$1) AND o.step='bound'
          AND o.state->'project_delivery'='true'::jsonb AND b.binding->'enabled'='true'::jsonb
          AND b.binding->>'repository_id'=o.repository_id::text
          AND b.binding->>'repository_binding_generation'=o.state->>'binding_generation'
          AND to_jsonb(b)->>'deleted' IS NULL",
-    ).bind(project).fetch_all(db).await?;
+    )
+    .bind(project)
+    .fetch_all(db)
+    .await?;
     Ok(projects.into_iter().collect())
 }
