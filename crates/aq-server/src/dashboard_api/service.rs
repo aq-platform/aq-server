@@ -437,8 +437,13 @@ pub(super) async fn provider_usage(
             .await
             .unwrap_or_default();
         for account in antigravity {
-            let (usage, incomplete) =
-                aq_provider_quota::antigravity_usage(account, &observations, now);
+            let (usage, incomplete) = aq_provider_quota::antigravity_usage(
+                account,
+                &observations,
+                &state.config.provider_quota,
+                now,
+            )
+            .await;
             data.push(usage);
             partial |= incomplete;
         }

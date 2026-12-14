@@ -100,3 +100,38 @@ observation) for each Codex account, apart from `reset_credits` (banked resets).
 For an account with a preference it also reports
 `credit_preference: {ends_at, selection_reason}`, evaluated the way selection
 evaluates it.
+
+### Antigravity usage on the dashboard
+
+The host collector supports [Antigravity CLI 1.5.22 or later](https://antigravity.google/docs/cli/commands/usage/).
+Sign in with the subscription used by the configured Google provider. Gemini API
+keys do not support this quota command. Add these options to the existing
+`scripts/refresh-provider-usage.py` invocation.
+
+```
+--antigravity /absolute/path/to/agy --antigravity-account owner-antigravity
+```
+
+Use the same account reference in the server configuration. The snapshot is
+the existing sanitized usage file, mounted read-only on the server.
+
+```toml
+[[provider_quota]]
+provider_id = "google"
+account_ref = "owner-antigravity"
+snapshot_file = "/var/lib/aq/provider-usage/usage.json"
+```
+
+The CLI response does not identify the account. Verify the mapping before
+enabling collection. On hosts that switch logins, add
+`--antigravity-guard /absolute/path/to/check-account`. This local executable
+takes no arguments and should exit zero only while the account matches.
+The collector checks before and after reading the CLI. A failed check removes
+the Google reading on that refresh.
+
+The dashboard shows five-hour and weekly percentages remaining for the
+Gemini and Claude/GPT pools. An unused pool can have no scheduled reset.
+Run the refresh every minute. A reading expires after two minutes or at the
+reported reset, whichever comes first. Unsupported or missing percentages
+stay unknown. A fresh operator observation takes precedence for its window.
+These display readings leave scheduling and the intelligence registry unchanged.

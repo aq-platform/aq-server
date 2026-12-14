@@ -18,6 +18,53 @@ def settings(output, account, cache=None, account_id=None):
 
 
 class UsageTests(unittest.TestCase):
+    def example(self):
+        return {"status":"SUCCESS", "num_turns":0, "usage":{}, "command":{"name":"usage", "data":{"groups":[
+            {"name":"Gemini Models", "buckets":[{"window":"weekly", "remaining_fraction":0.65, "reset_time":"1970-01-03T00:00:00Z"}]},
+            {"name":"Claude and GPT models", "buckets":[{"window":"5h", "remaining_fraction":1, "reset_time":"1970-01-01T00:00:00Z"}]}]}}}
+
+    def test_antigravity_reads_only_reported_percentages(self):
+        response = self.example()
+        result = usage.antigravity_pools(response, 5000)
+        self.assertEqual(result["pools"], {"gemini":{"weekly":{"remaining_percent":65.0,"resets_at_ms":172800000}},
+                         "claude_and_gpt":{"five_hour":{"remaining_percent":100,"resets_at_ms":None}}})
+        bucket = response["command"]["data"]["groups"][0]["buckets"][0]
+        for value in [-1, True, "1", None, float("nan"), 1.1]:
+            bucket["remaining_fraction"] = value
+            with self.assertRaises(ValueError):
+                usage.antigravity_pools(response, 5000)
+        bucket["remaining_fraction"] = 0
+        self.assertEqual(usage.antigravity_pools(response, 5000)["pools"]["gemini"]["weekly"]["remaining_percent"], 0)
+        response["command"]["data"]["groups"][0]["buckets"].append(bucket)
+        with self.assertRaises(ValueError):
+            usage.antigravity_pools(response, 5000)
+
+    def test_antigravity_refuses_wrong_command_or_turn(self):
+        for update in [{"status":"FAILURE"}, {"num_turns":1}, {"command":{"name":"login"}}]:
+            with self.assertRaises(ValueError):
+                usage.antigravity_pools(dict(self.example(), **update), 5000)
+
+    def test_antigravity_snapshot_is_opt_in_and_drops_on_account_change(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / "usage.json"
+            config = settings(output, "claude")
+            self.assertEqual(len(usage.usage_sources(config)), 2)
+            config.antigravity, config.antigravity_account = "/bin/agy", "test"
+            row = usage.antigravity_pools(self.example(), 5000)
+            with patch.object(usage, "codex", side_effect=ValueError), patch.object(usage, "claude", side_effect=ValueError), patch.object(usage,"antigravity",side_effect=[row, ValueError, usage.WrongAccount]):
+                self.assertEqual(usage.refresh(config)["google"],"refreshed")
+                self.assertEqual(usage.refresh(config)["google"],"retained stale reading")
+                self.assertEqual(json.loads(output.read_text())["accounts"],[dict(row,provider="google",account_ref="test")])
+                self.assertEqual(usage.refresh(config)["google"],"account unverified")
+                self.assertEqual(json.loads(output.read_text())["accounts"],[])
+
+    def test_antigravity_guard_checks_both_sides_of_the_cli_call(self):
+        resp = type("Result", (), {"stdout":json.dumps(self.example()).encode()})
+        with patch.object(usage.subprocess,"run",side_effect=[None,resp,OSError]) as run:
+            with self.assertRaises(usage.WrongAccount):
+                usage.antigravity("/tmp","/bin/agy","/guard")
+            self.assertEqual([c.args[0] for c in run.call_args_list],[["/guard"],["/bin/agy","usage","--json"],["/guard"]])
+
     def test_claude_usage_windows_do_not_claim_a_reset_count(self):
         result = type("Result", (), {"stdout": json.dumps({"rate_limits_available": True, "rate_limits": {
             "seven_day": {"utilization": 70, "resets_at": "2026-12-01T00:00:00Z"},
