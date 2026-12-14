@@ -39,6 +39,7 @@ struct WireRef {
 #[derive(Deserialize)]
 struct PullRepository {
     full_name: String,
+    private: Option<bool>,
 }
 #[derive(Deserialize)]
 struct WireGitRef {
@@ -536,7 +537,12 @@ impl GitHubAdapter for GitHubApp {
         let head_sha = commit_sha(&pull_request.head_sha).map_err(|_| {
             GitHubApiError::Protocol("pull request head is not an object id".into())
         })?;
-        let (mut requirements, merge_queue) = s.base_rules(base).await?;
+        let (mut requirements, merge_queue) = match s.base_rules(base).await {
+            Err(GitHubApiError::RulesUnavailable) => {
+                return s.private_checks(pull_request, required).await;
+            }
+            other => other?,
+        };
         for name in required.into_iter().flatten() {
             requirements.entry(name.clone()).or_default();
         }
