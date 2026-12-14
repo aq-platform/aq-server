@@ -417,7 +417,44 @@ fn every_missing_proof_is_admitted_by_the_human_work_contract() {
 #[tokio::test]
 async fn owner_retry_reconciles_cancelled_failed_head_after_published_report() {
     use aq_server::profiled_execution::{cancellation, replacement};
-    let mut h = RetryHistory::new().await;
+    // A policy retry needs the original task snapshot pinned at launch.
+    let (f, _, report) = Box::pin(prepare_with_policy_checks(
+        true,
+        true,
+        None,
+        true,
+        Some(default_policy("not_required")),
+        false,
+    ))
+    .await;
+    let env = Box::pin(finish_auto_env(
+        f,
+        report,
+        axum::http::StatusCode::OK,
+        ReportSource::Pushed { changed: true },
+    ))
+    .await;
+    let mut h = RetryHistory::of(env).await;
+    // The snapshot fixture leaves the binding observation empty. The owner
+    // API reads a validated binding when approving the retry's task content.
+    use aq_server::project_bindings::domain::{BindingObservation, ExternalStatus};
+    let observation = BindingObservation {
+        repository_id: h.env.f.profiled.source.repository_id,
+        graph_workspace_id: h.env.f.selection.lineage.workspace_id,
+        repository_adapter_reference: "aq.git.configured".into(),
+        graph_adapter_reference: "aq.graph.configured".into(),
+        repository: ExternalStatus::Verified,
+        graph: ExternalStatus::Verified,
+        repository_generation: Some(1),
+        observed_at_ms: NOW,
+        expires_at_ms: NOW + 30_000,
+    };
+    sqlx::query("UPDATE project_execution_bindings SET binding_observation=$1 WHERE project_id=$2")
+        .bind(json!(observation))
+        .bind(h.env.f.selection.lineage.project_id)
+        .execute(&h.pool)
+        .await
+        .unwrap();
     let earlier = h.result;
     h.record("branch.publish", "published", earlier).await;
     sqlx::query("INSERT INTO delivery_pull_requests(task_id,number,url,state,mergeable,checks_state,checks_failed,updated_at_ms) VALUES($1,228,'https://example.test/pr/228','open','mergeable','passed','[]',$2)")
@@ -453,7 +490,7 @@ async fn owner_retry_reconciles_cancelled_failed_head_after_published_report() {
         .await;
     assert_eq!(send_back(&h.env, "policy").await, Settled::Stale);
     // The host adapter records this owner-gated decision on a refused return.
-    sqlx::query("INSERT INTO delivery_decisions(result_id,task_id,decision,reason,detail,decided_at_ms) VALUES($1,$2,'held','policy','work.return refused; owner task.retry authorized',$3)")
+    sqlx::query("INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms) VALUES($1,$2,'held','policy',$3)")
         .bind(h.result).bind(h.task).bind(NOW as i64).execute(&h.pool).await.unwrap();
     assert_eq!(
         aq_delivery::git_grant::cancelled_retry_report(&h.pool, h.task)
@@ -468,9 +505,31 @@ async fn owner_retry_reconciles_cancelled_failed_head_after_published_report() {
             .unwrap(),
         replacement::Assessment::Blocked("replacement_effects_unreconciled")
     );
+    // The failed head has a retained source receipt. Serve its exact patch
+    // through the same Git interface the owner retry uses in production.
+    let directory = h.env._directory.path();
+    let socket = directory.join("diff.sock");
+    let requests = pushed_ref::diff_patch_peer(
+        socket.clone(),
+        false,
+        b"diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-x\n+y\n",
+    );
+    h.env.f.state.source_retention = Some(pushed_ref::runtime_at(directory, socket));
     let operation = Uuid::new_v4();
     let (_, answer) = h.retry(operation).await;
     assert_eq!(answer["data"]["disposition"], "confirmed", "{answer}");
+    {
+        let seen = requests.lock().unwrap();
+        let patch = seen
+            .iter()
+            .find(|r| r["operation"] == "diff.patch")
+            .unwrap();
+        assert_eq!(
+            patch["params"]["base"]["hex"],
+            h.env.f.profiled.source.base.hex
+        );
+        assert_eq!(patch["params"]["target"]["hex"], h.env.checkpoint);
+    }
     assert_eq!(h.hot().await, ("retained".into(), "quiescent".into()));
     assert!(!h.env.holds_task().await);
     assert!(

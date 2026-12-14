@@ -183,6 +183,18 @@ enum Stage {
     Fresh,
 }
 
+/// The hold evidence in a refused return receipt is private to the host.
+/// Both retained lookup and a concurrent resume must replay the catalog output.
+fn catalog_reply(intent: &Intent, mut result: HostResult) -> HostResult {
+    if intent.command.name == "work.return"
+        && result.outcome == "refused"
+        && let Some(output) = result.output.as_object_mut()
+    {
+        output.remove("return_hold");
+    }
+    result
+}
+
 impl Stage {
     fn restore(row: Retained, intent: &Intent, identity: &str) -> Result<Self> {
         if row.request_digest != identity || row.command_name != intent.command.name {
@@ -191,10 +203,13 @@ impl Stage {
         match row.status.as_str() {
             PENDING => Ok(Self::Pending(row.receipt)),
             PLUGIN_COMPLETED => Ok(Self::Retained(serde_json::from_value(row.receipt)?)),
-            _ => Ok(Self::Retained(HostResult {
-                outcome: row.status,
-                output: row.receipt,
-            })),
+            _ => Ok(Self::Retained(catalog_reply(
+                intent,
+                HostResult {
+                    outcome: row.status,
+                    output: row.receipt,
+                },
+            ))),
         }
     }
 }
@@ -497,9 +512,16 @@ impl Service {
         let effects = Effects(&self.namespace);
         if let Some(retained) = effects.completed(&mut tx, intent, identity).await? {
             tx.commit().await?;
-            return Ok(retained);
+            return Ok(catalog_reply(intent, retained));
         }
-        effects.complete(&mut tx, intent, result).await?;
+        if intent.command.name == "work.return" && result.outcome == "refused" {
+            let mut receipt = result.clone();
+            self.hold_refused_return(&mut tx, &intent.input, &mut receipt.output)
+                .await?;
+            effects.complete(&mut tx, intent, &receipt).await?;
+        } else {
+            effects.complete(&mut tx, intent, result).await?;
+        }
         self.effect_event(&mut tx, intent, &settled).await?;
         tx.commit().await?;
         Ok(settled.result)
