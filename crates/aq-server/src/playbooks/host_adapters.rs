@@ -9,6 +9,7 @@
 //! key, then the final row and its outbox event commit together. Reconcile
 //! may read a retained answer or close an expired admission without performing the effect.
 use super::{domain::*, service::*};
+use aq_playbook_domain::grants::delivery_resume_current;
 use aq_playbook_domain::work_mutations::{work_change_body, work_ensure_body};
 pub use aq_playbook_domain::{
     host_values::*,
@@ -203,13 +204,13 @@ impl Stage {
         match row.status.as_str() {
             PENDING => Ok(Self::Pending(row.receipt)),
             PLUGIN_COMPLETED => Ok(Self::Retained(serde_json::from_value(row.receipt)?)),
-            _ => Ok(Self::Retained(catalog_reply(
-                intent,
-                HostResult {
+            _ => {
+                let result = HostResult {
                     outcome: row.status,
                     output: row.receipt,
-                },
-            ))),
+                };
+                Ok(Self::Retained(catalog_reply(intent, result)))
+            }
         }
     }
 }
@@ -382,36 +383,19 @@ impl Service {
         }
         let retained = Effects(&self.namespace).lock(&mut tx, intent).await?;
         let live = owner.is_some() && retained.as_ref().is_none_or(|r| r.status == PENDING);
-        let resumed = match &retained {
-            Some(row)
-                if live
-                    && matches!(
-                        intent.command.name.as_str(),
-                        "work.complete" | "work.return"
-                    ) =>
-            {
-                aq_playbook_domain::grants::delivery_resume_current(
-                    &mut tx,
-                    row.operation_id,
-                    self.now()?,
-                )
-                .await?
-            }
-            _ => false,
+        let name = intent.command.name.as_str();
+        let decision = matches!(name, "work.complete" | "work.return");
+        let resumed = if live
+            && decision
+            && let Some(row) = &retained
+        {
+            delivery_resume_current(&mut tx, row.operation_id, self.now()?).await?
+        } else {
+            false
         };
-        let live = live && !resumed;
-        let scope = self
-            .grant_locked(
-                &mut tx,
-                GrantRevision::new(command.grant, command.revision),
-                live,
-            )
-            .await?;
-        self.intent_authority(
-            intent,
-            GrantRevision::new(command.grant, command.revision),
-            &scope,
-        )?;
+        let grant = GrantRevision::new(command.grant, command.revision);
+        let scope = self.grant_locked(&mut tx, grant, live && !resumed).await?;
+        self.intent_authority(intent, grant, &scope)?;
         let stage = match retained {
             Some(row) => Some(Stage::restore(row, intent, &identity)?),
             None if owner.is_none() => None,

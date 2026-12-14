@@ -9,19 +9,13 @@ pub(super) async fn authorized(
     let Some(operation) = operation else {
         return Ok(false);
     };
+    let task = result.spec.task.task_id;
     let attempt = result.report.binding.attempt_id;
-    if !matches!(
-        result.report.outcome,
-        aq_admission::transport::ProcessOutcome::Failed
-    ) || !result.report.pending_effect_ids.is_empty()
-        || !aq_machine_control::owner_retry::authorized(
-            tx,
-            operation,
-            result.spec.task.task_id,
-            attempt,
-        )
-        .await
-        .map_err(db)?
+    if !matches!(result.report.outcome, ProcessOutcome::Failed)
+        || !result.report.pending_effect_ids.is_empty()
+        || !aq_machine_control::owner_retry::authorized(tx, operation, task, attempt)
+            .await
+            .map_err(db)?
     {
         return Ok(false);
     }
@@ -44,7 +38,7 @@ pub(super) async fn authorized(
     )
     .bind(attempt)
     .bind(result.report.report_id)
-    .bind(result.spec.task.task_id)
+    .bind(task)
     .fetch_one(&mut **tx)
     .await
     .map_err(db)
