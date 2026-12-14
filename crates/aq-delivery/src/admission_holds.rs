@@ -83,14 +83,26 @@ impl Task {
         // Only an observation or an open operation of this report can attach
         // the task's PR to it. A correction may reuse the same branch/number.
         sqlx::query_as(
-            "SELECT p.number, COALESCE(p.checks_head, b.head) FROM delivery_pull_requests p
-             LEFT JOIN LATERAL (
-                 SELECT o.output->>'head' AS head FROM playbook_host_operations o
-                 WHERE o.subject_id=$1::uuid::text AND o.command_name='branch.publish' AND o.status='published'
-                   AND o.request->>'project'=$2 AND o.request#>>'{result_ready,result_id}'=$3
-                 ORDER BY o.completed_at_ms DESC LIMIT 1
+            "SELECT p.number, COALESCE(r.merged_head, b.head) FROM delivery_pull_requests p
+             JOIN LATERAL (
+                 SELECT head FROM (
+                     SELECT o.output->>'head' AS head, to_timestamp(o.completed_at_ms::double precision / 1000) AS at
+                     FROM playbook_host_operations o
+                     WHERE o.subject_id=$1::uuid::text AND o.command_name='branch.publish' AND o.status='published'
+                       AND o.request->>'project'=$2 AND o.request#>>'{result_ready,result_id}'=$3
+                       AND o.output->>'head' IS NOT NULL
+                     UNION ALL
+                     SELECT e.evidence#>>'{observation,head}', e.recorded_at
+                     FROM retained_publication_recoveries e
+                     WHERE e.report_id=$3::text::uuid
+                       AND e.evidence#>>'{identity,task_id}'=$1::uuid::text
+                       AND e.evidence#>>'{identity,project_id}'=$2
+                       AND e.evidence#>>'{observation,state}'='published'
+                 ) publications ORDER BY at DESC LIMIT 1
              ) b ON TRUE
-             WHERE p.task_id=$1 AND p.state='open' AND COALESCE(p.checks_head,b.head) IS NOT NULL
+             LEFT JOIN delivery_branch_refreshes r ON r.task_id=p.task_id AND r.project_id::text=$2
+               AND r.result_head=b.head
+             WHERE p.task_id=$1 AND p.state='open' AND b.head IS NOT NULL
                AND EXISTS (
                    SELECT 1 FROM playbook_host_operations o
                    WHERE o.subject_id=$1::uuid::text AND o.request->>'project'=$2
@@ -170,31 +182,52 @@ impl Task {
     }
 }
 
-/// The database receipt is written at the forge mutation boundary, after
-/// read-only preflight. Ambiguous replies can only be observed on replay.
+/// Records the start of a forge write after read-only preflight. An exact
+/// queue approval can reserve only one dispatch across retries.
 pub struct MergeDispatch {
     pub(crate) pool: sqlx::PgPool,
+    pub(crate) operation: Uuid,
+    pub(crate) now_ms: i64,
+    pub(crate) approval: Option<QueueApproval>,
+}
+
+pub(crate) struct QueueApproval {
     pub(crate) task: Task,
     pub(crate) result: Uuid,
     pub(crate) pull_request: i64,
     pub(crate) head: String,
-    pub(crate) operation: Uuid,
 }
 impl MergeDispatch {
     pub(crate) async fn reserve(&self) -> sqlx::Result<bool> {
-        let inserted = sqlx::query(
-            "INSERT INTO delivery_approved_merge_dispatches
-             (project_id,task_id,result_id,pull_request,published_head,operation_id)
-             VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING",
+        let mut tx = self.pool.begin().await?;
+        if let Some(approval) = &self.approval {
+            let inserted = sqlx::query(
+                "INSERT INTO delivery_approved_merge_dispatches
+                 (project_id,task_id,result_id,pull_request,published_head,operation_id)
+                 VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING",
+            )
+            .bind(approval.task.project)
+            .bind(approval.task.task)
+            .bind(approval.result)
+            .bind(approval.pull_request)
+            .bind(&approval.head)
+            .bind(self.operation)
+            .execute(&mut *tx)
+            .await?;
+            if inserted.rows_affected() == 0 {
+                return Ok(false);
+            }
+        }
+        sqlx::query(
+            "UPDATE playbook_host_operations
+             SET request=request || jsonb_build_object('delivery_admission_started',$2::bigint)
+             WHERE operation_id=$1 AND status='running' AND NOT request?'delivery_admission_started'",
         )
-        .bind(self.task.project)
-        .bind(self.task.task)
-        .bind(self.result)
-        .bind(self.pull_request)
-        .bind(&self.head)
         .bind(self.operation)
-        .execute(&self.pool)
+        .bind(self.now_ms)
+        .execute(&mut *tx)
         .await?;
-        Ok(inserted.rows_affected() == 1)
+        tx.commit().await?;
+        Ok(true)
     }
 }

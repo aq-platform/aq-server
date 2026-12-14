@@ -577,7 +577,7 @@ impl DeliveryRuns<'_> {
                     if !self.results.lock_current(db, &origin).await? {
                         return Ok(Some(stale_completion(command)));
                     }
-                    if merging && !request["delivery_admission_waited"].is_boolean() {
+                    if merging && request["delivery_admission_waited"] != true {
                         sqlx::query("UPDATE playbook_host_operations
                                      SET request=request || jsonb_build_object('delivery_admission_waited',true)
                                      WHERE operation_id=$1 AND status='running'")
@@ -634,6 +634,9 @@ impl DeliveryRuns<'_> {
             } else {
                 None
             };
+            let enqueue_head = request["pull_request_head"]
+                .as_str()
+                .or_else(|| request["expected_head_sha"].as_str());
             let merge = if command == "pull_request.merge" {
                 if let Some(number) = request["pull_request"].as_u64()
                     && aq_delivery::pull_request_interventions::enqueue_blocked(
@@ -641,7 +644,7 @@ impl DeliveryRuns<'_> {
                         project,
                         number,
                         origin.task_id,
-                        request["expected_head_sha"].as_str(),
+                        enqueue_head,
                     )
                     .await?
                 {
@@ -681,7 +684,7 @@ impl DeliveryRuns<'_> {
                         format!(
                             "{}; head {} stays out of the merge queue until a confirmed task.retry requests enqueue",
                             aq_delivery::pull_request_interventions::DEQUEUE_DETAIL,
-                            request["expected_head_sha"].as_str().unwrap_or("unknown"),
+                            enqueue_head.unwrap_or("unknown"),
                         )
                     });
                     return Ok(Some(Completion {
@@ -697,33 +700,39 @@ impl DeliveryRuns<'_> {
         }
 
         let mut timing = Value::Null;
+        if deferred
+            && let (Some(since), Some(deadline)) = (
+                request["queued_since_ms"].as_i64(),
+                request["queue_deadline_at_ms"].as_i64(),
+            )
+        {
+            let marker = json!({
+                "delivery_admission_waited": false,
+                "queued_since_ms": now,
+                "queue_deadline_at_ms": now.saturating_add(deadline.saturating_sub(since)),
+            });
+            sqlx::query(
+                "UPDATE playbook_host_operations SET request=request || $2
+                         WHERE operation_id=$1 AND status='running'",
+            )
+            .bind(operation)
+            .bind(&marker)
+            .execute(self.pool)
+            .await?;
+            timing = request.clone();
+            timing["queued_since_ms"] = marker["queued_since_ms"].clone();
+            timing["queue_deadline_at_ms"] = marker["queue_deadline_at_ms"].clone();
+        }
         if matches!(
             command,
-            "branch.publish"
-                | "branch.renumber_migrations"
-                | "pull_request.open"
-                | "pull_request.merge"
+            "branch.publish" | "branch.renumber_migrations" | "pull_request.open"
         ) && request["delivery_admission_started"].is_null()
         {
-            let mut marker = json!({"delivery_admission_started": now});
-            if deferred
-                && let (Some(since), Some(deadline)) = (
-                    request["queued_since_ms"].as_i64(),
-                    request["queue_deadline_at_ms"].as_i64(),
-                )
-            {
-                marker["queued_since_ms"] = json!(now);
-                marker["queue_deadline_at_ms"] =
-                    json!(now.saturating_add(deadline.saturating_sub(since)));
-                timing = request.clone();
-                timing["queued_since_ms"] = marker["queued_since_ms"].clone();
-                timing["queue_deadline_at_ms"] = marker["queue_deadline_at_ms"].clone();
-            }
             // Commit before any mutation. The task lock still excludes a hold
             // writer, including between the forge reply and host completion.
             sqlx::query("UPDATE playbook_host_operations SET request=request || $2
                          WHERE operation_id=$1 AND status='running' AND NOT request?'delivery_admission_started'")
-                .bind(operation).bind(marker).execute(self.pool).await?;
+                .bind(operation).bind(json!({"delivery_admission_started": now})).execute(self.pool).await?;
         }
         let request = if timing.is_null() { request } else { &timing };
         let completion = delivery::run_step(

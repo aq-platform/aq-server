@@ -611,6 +611,67 @@ async fn a_racing_publish_and_hold_are_ordered_at_dispatch() {
 
 #[cfg(feature = "supervisor_full_access")]
 #[tokio::test]
+async fn a_supervisor_queue_hold_requires_approval_of_the_published_head() {
+    use crate::common::supervisor::{supervised, supervisor_token};
+
+    let c = Box::pin(Case::new()).await;
+    c.journal.push_allowed.store(true, Ordering::SeqCst);
+    c.forge.green_queue.store(true, Ordering::SeqCst);
+    *c.forge.branch.lock().unwrap() = Some(None);
+    let host = Host::new(&c).await;
+    let run = host.announce(c.id.report_id).await;
+    host.publish_and_check(&c, &run, &c.id.head).await;
+    let merge = host.intent(
+        &c,
+        &run,
+        "pull_request.merge",
+        json!({"method":"merge","expected_head_sha":c.id.head}),
+    );
+    host.accept(&merge).await;
+
+    let state = &c.env.f.state;
+    let token = supervisor_token(state, &c.pool, None).await;
+    let machine = aq_server::build_worker_router_with_owner_app(
+        state.clone(),
+        aq_server::build_admin_router(state.clone()),
+    );
+    let request = hold(
+        c.id.project_id,
+        c.id.task_id,
+        "queue",
+        "review the published head",
+    );
+    let (status, saved) = supervised(&machine, &token, "task.delivery.hold", request.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["owner"]["kind"], "supervisor");
+    assert_eq!(host.pass().await, 0);
+    assert_no_enqueue(&c).await;
+
+    let moved = "5".repeat(40);
+    sqlx::query("UPDATE delivery_pull_requests SET checks_head=$2 WHERE task_id=$1")
+        .bind(c.id.task_id)
+        .bind(&moved)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    let approval = release(&c, &request, c.id.report_id, Some(&moved));
+    let (status, refused) = supervised(&machine, &token, "task.delivery.release", approval).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_no_enqueue(&c).await;
+
+    let approval = release(&c, &request, c.id.report_id, Some(&c.id.head));
+    let (status, saved) = supervised(&machine, &token, "task.delivery.release", approval).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    poll_again(&c);
+    assert_eq!(host.pass().await, 0);
+    assert_eq!(
+        c.forge.enqueues.lock().unwrap().as_slice(),
+        std::slice::from_ref(&c.id.head)
+    );
+}
+
+#[cfg(feature = "supervisor_full_access")]
+#[tokio::test]
 async fn a_project_supervisor_releases_only_its_own_task_with_attributed_evidence() {
     use crate::common::supervisor::{supervised, supervisor_token};
 

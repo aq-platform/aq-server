@@ -101,6 +101,34 @@ pub async fn compile(
     let (catalog, environment, workspace_alternative) = {
         let catalog = super::super::definitions::catalog(state, &state.store.pool).await?;
         let (pool, pinned) = (&state.store.pool, execution.environment.as_deref());
+        let hosted = workspace
+            .read_only_git
+            .then_some(crate::task_workspace_resume::HOSTED_ENVIRONMENT);
+        if let Some(environment) = hosted {
+            let ready = execution
+                .confinement
+                .execution_confinement()
+                .require_container
+                && binding
+                    .allowed_environments
+                    .iter()
+                    .any(|e| e == environment)
+                && match snapshot.target {
+                    aq_selection::ExecutionTarget::Worker { boot_id, .. } => {
+                        crate::task_workspace_resume::hosted_template_ready(pool, node, boot_id)
+                            .await?
+                    }
+                    _ => false,
+                };
+            if !ready {
+                return Err(hosted_unavailable(
+                    state,
+                    context.revision.task_id,
+                    binding.project_id,
+                )
+                .await);
+            }
+        }
         let routed = route.and_then(|r| r.e.as_deref());
         let services = workspace.service_needs();
         let mut metadata = if metadata.is_object() {
@@ -115,7 +143,7 @@ pub async fn compile(
             pool,
             &catalog,
             binding,
-            pinned,
+            hosted.or(pinned),
             routed,
             &metadata,
             predecessor,
@@ -123,7 +151,11 @@ pub async fn compile(
             (state.clock)().timestamp_millis(),
         );
         match placed.await {
-            Ok((environment, alternative)) => (catalog, environment, alternative),
+            Ok((environment, alternative)) => {
+                let alternative =
+                    alternative || hosted.is_some() && pinned.is_some_and(|e| e != environment);
+                (catalog, environment, alternative)
+            }
             Err(hold) => {
                 let (task, project) = (context.revision.task_id, binding.project_id);
                 return Err(crate::role_settings::offer_refused(state, task, project, &hold).await);
@@ -239,6 +271,21 @@ pub async fn compile(
     let services = workspace.service_needs();
     #[cfg(feature = "project_environments")]
     harnesses.retain(|h| services.is_empty() || catalog.serves(&h.environment, services));
+    #[cfg(feature = "project_environments")]
+    if workspace.read_only_git {
+        harnesses.retain(|h| {
+            h.capabilities.iter().any(|c| {
+                c.version == 1
+                    && c.id.as_str() == aq_selection::ConfinementMode::Container.capability()
+            }) && catalog.is_admitted(
+                crate::task_workspace_resume::HOSTED_ENVIRONMENT,
+                &h.environment,
+            )
+        });
+        if harnesses.is_empty() {
+            return Err(hosted_unavailable(state, context.revision.task_id, project).await);
+        }
+    }
     harnesses.sort_by(|a, b| {
         a.harness
             .cmp(&b.harness)
@@ -403,6 +450,16 @@ pub async fn compile(
         integration,
         policy_retry,
     })
+}
+#[cfg(feature = "project_environments")]
+async fn hosted_unavailable(state: &AppState, task: Uuid, project: Uuid) -> AppError {
+    crate::role_settings::offer_refused(
+        state,
+        task,
+        project,
+        &refusals::OfferRefusal::HostedWorkspaceCapacityUnavailable,
+    )
+    .await
 }
 /// This node does not list `environment`: another node may take the task, or,
 /// when no node lists it, the task waits with that reason (spec 0017 §5.4).

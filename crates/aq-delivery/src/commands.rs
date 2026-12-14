@@ -46,6 +46,16 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use uuid::Uuid;
 
+impl Completion {
+    fn merge_head_changed() -> Self {
+        Self {
+            diagnostic: Some(PR_HEAD_HOLD),
+            detail: Some("The PR head differs from the recorded publication head.".into()),
+            ..Self::refused("head_changed")
+        }
+    }
+}
+
 /// The most names `failed` carries and the longest one, as the catalog bounds them.
 const FAILED_NAMES: usize = 64;
 const NAME_BYTES: usize = 256;
@@ -705,6 +715,7 @@ impl Delivery {
             ..
         } = guard;
         let done = |completion| MergeAttempt::Unconfirmed(Step::Done(completion));
+        observation.verify_migrations = true;
         let merged = self
             .github
             .merge_observed(
@@ -728,6 +739,11 @@ impl Delivery {
             )),
             Ok(MergeOutcome::Behind) => done(Completion::behind_base()),
             Ok(MergeOutcome::Conflict) => done(Completion::new("conflict", json!({}))),
+            Ok(MergeOutcome::MigrationOrderConflict { message }) => done(Completion {
+                diagnostic: Some("migration_order_conflict"),
+                detail: Some(message),
+                ..Completion::new("conflict", json!({}))
+            }),
             Ok(MergeOutcome::NotMergeable { message })
                 if !matches!(queue.action, crate::policy::QueueAction::Normal) =>
             {
@@ -771,7 +787,7 @@ impl Delivery {
             Ok(MergeOutcome::QueueReady) => MergeAttempt::QueueReady,
             Ok(MergeOutcome::EnqueueDeferred) => MergeAttempt::EnqueueDeferred,
             Ok(MergeOutcome::Refused { reason, .. }) => done(match reason {
-                MergeRefusal::HeadMoved => Completion::refused("head_changed"),
+                MergeRefusal::HeadMoved => Completion::merge_head_changed(),
                 MergeRefusal::Closed => Completion::refused("no_pull_request"),
                 MergeRefusal::Invalid => Completion::new("not_mergeable", json!({})),
             }),

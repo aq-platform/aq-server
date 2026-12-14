@@ -13,6 +13,7 @@ async fn gap_only_uploads_keep_the_stall_sample_fresh_until_output_stops() {
     use std::sync::atomic::Ordering;
 
     let (mut f, start) = native_started::setup(true).await;
+    native_started::activate_observation_transport(&f).await;
     let auth = native_started::context(&f).await;
     let receipt = aq_server::profiled_execution::started::record(&f.state, &auth, &start)
         .await

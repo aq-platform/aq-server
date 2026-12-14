@@ -34,7 +34,13 @@ the latest 10,000 events per conversation.
   controller's idle observation. Join `wake_delivered` and native turn/input
   records by `wake_id`. A throttled message may later share a batch, so match its
   ID against the messages in `wake_ready`. Delivery records a successful
-  terminal paste.
+  terminal paste. Each exported event also has nullable `cause_at_ms` (Unix epoch
+  milliseconds): for `wake_ready`, the recorded enqueue time of the message
+  matching `wake_id`; for `wake_throttled`, its recorded cause time. Other events
+  and older wakes without that timestamp return null; AQ does not infer it.
+  Subtract it from the matching `wake_delivered.at_ms` to measure cause-to-dispatch
+  separately from delivery-to-turn and later intervals. No message bodies are
+  included.
 - Join turn, model and tool events by `cli_session_id` and `turn_id`, and match
   tool boundaries by `tool_call_id`. A model span ends at the transcript's usage
   timestamp. Its optional start is the prior observed turn, model or tool
