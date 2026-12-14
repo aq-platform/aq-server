@@ -118,8 +118,11 @@ impl Target {
         let Some(slot) = report.unavailable.into_iter().find(|s| s.slot == self.slot) else {
             // The assignment boot scopes the sealed journal. The receiver boot
             // above fences dispatch and acknowledgment. A restarted receiver
-            // can inspect historical evidence, never replay from a free slot.
-            if purpose == Purpose::ReceiptRecovery && self.boot_id != boot {
+            // may replay only after this boot proved the original stopped.
+            if purpose == Purpose::ReceiptRecovery
+                && self.boot_id != boot
+                && !recovery::restart::verified(conn, self, boot).await?
+            {
                 return Ok(Hold::Missing("stale_boot"));
             }
             if received_available {
