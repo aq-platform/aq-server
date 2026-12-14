@@ -14,7 +14,6 @@ pub(crate) const REQUESTED: &str = "workspace_expansion_requested";
 pub(crate) const CHECKPOINT: &str = "workspace_expansion_checkpoint_pending";
 #[cfg(feature = "project_environments")]
 pub(crate) const HOSTED_ENVIRONMENT: &str = "postgres17-canary@2";
-
 #[cfg(feature = "project_environments")]
 pub(crate) async fn hosted_template_ready<'e>(
     executor: impl sqlx::PgExecutor<'e>,
@@ -74,7 +73,6 @@ impl Scope {
             }
         }
     }
-
     pub(crate) fn blocker(&self, capable: bool) -> Option<&'static str> {
         self.blocker.or_else(|| {
             if self.requires_workspace() && !capable {
