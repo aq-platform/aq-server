@@ -296,7 +296,7 @@ impl Service {
                     store::sent(&mut tx, &d, now, id).await?;
                     tracing::info!(target: DISPATCH_TARGET, %namespace, task = %p.task_id,
                         result = %p.result_id, attempt = %p.attempt_id, project = %p.project_id,
-                        event = %id, redispatch = ?d.redispatch,
+                        event = %id, redispatch = ?d.redispatch, external_merge = ?d.external_merge,
                         "delivery dispatch claimed a result: aq.work.result_ready queued");
                     count += 1;
                 }
