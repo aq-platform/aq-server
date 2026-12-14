@@ -231,8 +231,13 @@ pub async fn frozen_request(
             }
             if let (Some(task), Some(target)) = (task, &accepting.target) {
                 request["pull_request_head"] = json!(
-                    merge_publication_head(pool, (accepting.project, task, target), accepting.head)
-                        .await?
+                    eligible_merge_head(
+                        pool,
+                        (accepting.project, task, target),
+                        accepting.head,
+                        &request,
+                    )
+                    .await?
                 );
             }
         }
@@ -395,24 +400,47 @@ pub async fn accepted_head<'c>(
         .await
 }
 
-// A successful check can observe a descendant that AQ never published. Only
-// a recorded refresh or renumbering can change the publication lease.
-async fn merge_publication_head<'c>(
+// A recorded AQ refresh or renumbering advances the publication. A passed
+// check can advance the merge pin when it proves the exact PR head added
+// only protected-base merges to that publication.
+async fn eligible_merge_head<'c>(
     db: impl sqlx::PgExecutor<'c>,
     (project, task, target): (Uuid, Uuid, &DeliveryTarget),
     result: &str,
-) -> Result<Option<String>, sqlx::Error> {
+    request: &Value,
+) -> Result<Option<String>, DeliveryError> {
     sqlx::query_scalar(
-        "SELECT merged_head FROM delivery_branch_refreshes
-         WHERE project_id=$1 AND task_id=$2 AND repository_id=$3 AND result_head=$4
-           AND merged_head IS NOT NULL",
+        "WITH publication AS (
+            SELECT (SELECT merged_head FROM delivery_branch_refreshes
+                    WHERE project_id=$1 AND task_id=$2 AND repository_id=$3 AND result_head=$4)
+                   AS refreshed
+         ), checked AS (
+            SELECT request->'head_evidence' AS evidence FROM playbook_host_operations
+            WHERE subject_id=$2::uuid::text AND command_name='pull_request.await_checks'
+              AND status='passed' AND request->>'result_head'=$4 AND request->'check_target'=$5
+              AND request->>'pull_request'=$6 AND request#>>'{result_ready,attempt_id}'=$7
+              AND request#>>'{result_ready,result_id}'=$8
+              AND request#>>'{result_ready,project_id}'=$1::uuid::text
+            ORDER BY completed_at_ms DESC,operation_id DESC LIMIT 1
+         )
+         SELECT COALESCE(
+             (SELECT evidence->>'head' FROM checked WHERE evidence->>'published_head'=$4
+              AND evidence->>'verified_from'=COALESCE(publication.refreshed,$4)
+              AND evidence->'base_merges'>'0'::jsonb AND evidence->'owner_commits'='0'::jsonb),
+             publication.refreshed)
+         FROM publication",
     )
     .bind(project)
     .bind(task)
     .bind(target.git.repository_id)
     .bind(result)
-    .fetch_optional(db)
+    .bind(serde_json::to_value(target)?)
+    .bind(request["pull_request"].as_u64().map(|pr| pr.to_string()))
+    .bind(request["attempt_id"].as_str())
+    .bind(request["result_id"].as_str())
+    .fetch_one(db)
     .await
+    .map_err(Into::into)
 }
 
 /// The request with the refresh recorded for its result head and, for a
@@ -962,15 +990,16 @@ impl MergeStep<'_> {
         };
 
         if retained.is_none() {
-            let published =
-                merge_publication_head(&mut *db, (self.project, self.task, target), result).await?;
+            let eligible =
+                eligible_merge_head(&mut *db, (self.project, self.task, target), result, request)
+                    .await?;
             // Refreshing only observes the reserved update. The updated
             // head must be recorded before recovery may enqueue it.
             let observing_refresh = matches!(
                 &recorded,
                 Some((_, sqlx::types::Json(Recovery::Refreshing { .. })))
             );
-            if !observing_refresh && pin != published.as_deref().unwrap_or(result) {
+            if !observing_refresh && pin != eligible.as_deref().unwrap_or(result) {
                 return Ok(Some(Step::Done(Completion::merge_head_changed())));
             }
             let method = request["method"]

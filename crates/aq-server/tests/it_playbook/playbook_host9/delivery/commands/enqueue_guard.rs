@@ -135,11 +135,16 @@ fn merges(fake: &Fake) -> usize {
 }
 
 #[tokio::test]
-async fn a_green_descendant_does_not_replace_the_recorded_publication_head() {
+async fn a_green_owner_commit_does_not_replace_the_recorded_publication_head() {
     let (h, fake) = harness().await;
+    h.limits(DeliveryLimits {
+        pr_head_owner_id: Some(42),
+        ..DeliveryLimits::default()
+    })
+    .await;
     let (task, _) = h.stopped(h.scope.project_id, "success");
     h.pull_request(task, "passed", json!([])).await;
-    *fake.pr_head.lock().unwrap() = oid('e');
+    *fake.pr_head.lock().unwrap() = oid('f');
     *fake.checks.lock().unwrap() = (ChecksState::Passed, vec![]);
     let check = h
         .accepted(
@@ -150,14 +155,16 @@ async fn a_green_descendant_does_not_replace_the_recorded_publication_head() {
     assert_eq!(h.pass().await, 1);
     assert_eq!(h.completions().await[0].1["outcome"], "passed");
     let pool = h.pool().await;
-    let checked: String = sqlx::query_scalar(
-        "SELECT request#>>'{head_evidence,head}' FROM playbook_host_operations WHERE operation_id=$1",
+    let proof: Value = sqlx::query_scalar(
+        "SELECT request->'head_evidence' FROM playbook_host_operations WHERE operation_id=$1",
     )
     .bind(Uuid::parse_str(&check).unwrap())
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(checked, oid('e'));
+    let checked = oid('f');
+    assert_eq!(proof["head"], checked);
+    assert_eq!(proof["owner_commits"], 1);
 
     for legacy in [false, true] {
         let merge = h
@@ -206,6 +213,47 @@ async fn a_green_descendant_does_not_replace_the_recorded_publication_head() {
             json!({"outcome":"refused","output":{"reason":"head_changed"}})
         );
     }
+    assert_eq!(merges(&fake), 0);
+}
+
+#[tokio::test]
+async fn a_base_merge_proof_does_not_allow_a_different_head_or_result() {
+    let (h, fake) = harness().await;
+    let (task, _) = h.stopped(h.scope.project_id, "success");
+    h.pull_request(task, "passed", json!([])).await;
+    *fake.pr_head.lock().unwrap() = oid('e');
+    *fake.checks.lock().unwrap() = (ChecksState::Passed, vec![]);
+    h.accepted(
+        "pull_request.await_checks",
+        json!({"task":task,"deadline_ms":600_000}),
+    )
+    .await;
+    assert_eq!(h.pass().await, 1);
+    assert_eq!(h.completions().await[0].1["outcome"], "passed");
+
+    let frozen = h
+        .accepted(
+            "pull_request.merge",
+            json!({"task":task,"method":"merge","expected_head_sha":oid('a')}),
+        )
+        .await;
+    let pin: String = sqlx::query_scalar(
+        "SELECT request->>'pull_request_head' FROM playbook_host_operations WHERE operation_id=$1",
+    )
+    .bind(Uuid::parse_str(&frozen).unwrap())
+    .fetch_one(&h.pool().await)
+    .await
+    .unwrap();
+    assert_eq!(pin, oid('e'));
+    *fake.pr_head.lock().unwrap() = oid('f');
+    assert_eq!(h.pass().await, 1);
+    let refused = json!({"outcome":"refused","output":{"reason":"head_changed"}});
+    assert!(h.completions().await.contains(&(frozen, refused.clone())));
+
+    *fake.pr_head.lock().unwrap() = oid('e');
+    new_result(&h, task, &oid('a'));
+    merge(&h, task).await;
+    assert_eq!(h.completions().await[2].1, refused);
     assert_eq!(merges(&fake), 0);
 }
 
