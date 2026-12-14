@@ -360,10 +360,13 @@ async fn submit(state: &AppState, call: Call) -> Result<(StatusCode, Value), Fai
                 "[host_control] names no repository to check the commit against".to_string();
             return Err(refuse(pool, &call, now_ms, ErrorCode::NotConfigured, message, None).await);
         };
-        if let Err(code) =
-            ancestry::is_on_main(repository, &host.main_ref, commit, host.fetch).await
-        {
-            let message = format!("{commit} is not an ancestor of {}", host.main_ref);
+        if let Err(code) = ancestry::is_on_main(repository, &host.main_ref, commit).await {
+            let message = match code {
+                ErrorCode::FetchFailed => {
+                    format!("could not refresh {} from origin", host.main_ref)
+                }
+                _ => format!("{commit} is not an ancestor of {}", host.main_ref),
+            };
             return Err(refuse(pool, &call, now_ms, code, message, None).await);
         }
     }
