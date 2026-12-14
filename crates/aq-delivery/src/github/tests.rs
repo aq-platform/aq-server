@@ -564,3 +564,46 @@ fn delivery_task_allowlist_narrows_enrolled_projects() {
 }
 
 mod rest_quota;
+
+#[tokio::test]
+async fn central_git_grant_rejects_other_repositories_excess_permissions_and_expiry() {
+    let (app, mock) = app().await;
+    let good = json!({
+        "token":"synthetic",
+        "expires_at":(Utc::now()+Span::hours(1)).to_rfc3339(),
+        "repositories":[{"id":45,"full_name":"acme/widgets"}],
+        "permissions":{"contents":"write","workflows":"write","metadata":"read"}
+    });
+    mock.reply(201, vec![], good.clone());
+    assert!(app.central_git_token("acme", "widgets", 45).await.is_ok());
+    assert_eq!(
+        mock.seen()[0].body,
+        json!({"repository_ids":[45],"permissions":{"contents":"write","workflows":"write"}})
+    );
+    for (field, invalid) in [
+        ("token", json!("not\nprintable")),
+        ("expires_at", json!(Utc::now().to_rfc3339())),
+        (
+            "repositories",
+            json!([{"id":46,"full_name":"acme/widgets"}]),
+        ),
+        ("repositories", json!([{"id":45,"full_name":"acme/other"}])),
+        (
+            "repositories",
+            json!([{"id":45,"full_name":"acme/widgets"},{"id":46,"full_name":"acme/other"}]),
+        ),
+        (
+            "permissions",
+            json!({"contents":"write","administration":"read"}),
+        ),
+        ("permissions", json!({"contents":"read"})),
+    ] {
+        let mut invalid_response = good.clone();
+        invalid_response[field] = invalid;
+        mock.reply(201, vec![], invalid_response);
+        assert!(
+            app.central_git_token("acme", "widgets", 45).await.is_err(),
+            "{field}"
+        );
+    }
+}

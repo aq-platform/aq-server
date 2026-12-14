@@ -53,3 +53,52 @@ Expand the project enrollment only after these checks pass. When pausing a rollo
 ## Enable a development environment separately
 
 Opt in each project's named deployment target and its approval policy. Use the recorded merge SHA to select a build, retain its immutable digest, dispatch the existing release mechanism and verify the running environment reports that revision or digest and passes readiness. Reconcile a delayed or repeated dispatch against the latest desired generation. Keep merge completion visible while a deployment waits or fails. Production promotion follows its own approval rule.
+
+## Dynamic GitHub App profiles
+
+For an owner registering repositories through the dashboard, use HTTPS with
+`credential_profile` set to `aq-github-app`. The existing static profile
+workflow above continues to work. Do this setup once for the installation.
+
+1. Upgrade central Git to a build supporting the `github_app` profile. In the
+   operator credential map add `"aq-github-app": {"kind": "github_app", "token_dir": "/run/aq-project-grants"}`.
+   Preserve the other entries. An older binary cannot parse this profile.
+2. Share one dedicated directory between the server and central Git, writable
+   only by the server. Both processes run as the directory owner. Set the
+   directory mode to 0700 and mount it read-only in central Git. Do not put
+   existing credential maps or keys in this directory.
+3. In the server vault set `github_app_token_dir = "/run/aq-project-grants"`
+   under `[onboarding]` (use the server's mount path). The API base must
+   match `[delivery.github]`. Configure one installation per supported
+   owner. The installation needs access to eligible repositories, with
+   contents and workflows write permissions. The latter permits publishing
+   branches that include workflow changes. The existing App key stays in
+   the server vault.
+4. For **private repository creation** only, install the matching
+   `aq-host-control` executable. On the host, opt in with the top-level
+   `private_repository_owner = "your-organization"` in its configuration.
+   Use the existing service account with an authenticated `/usr/bin/gh`
+   authorized to create private repositories for that organization. Keep
+   the host login on the host. The App must already cover newly created
+   repositories. Host shell access is unnecessary.
+5. Confirm existing Git profile labels and operations after deployment.
+   Exercise a new repository with the dashboard and verify sync, a task
+   branch and publication. The host accepts one fixed private-create request
+   through the existing spool. It writes a receipt with the GitHub repository
+   ID. An interrupted seed resumes against that same ID. An existing
+   repository requires the onboarding workflow. Never delete or recreate
+   a repository to recover from a lost receipt.
+
+The server issues separate single-repository grants for Git transport,
+verifies their numeric ID, remote identity, permissions and expiry, then
+installs them atomically with mode 0600. The server checks every minute
+and renews within 15 minutes of expiry. The Git process checks scope and
+expiry on every operation. A stopped project retains its binding until
+deletion. After a deletion or terminal onboarding refusal the next refresh
+retires the local grant, leaving the source repository and AQ history intact.
+
+For rollback, stop new enrollments and settle in-flight work. Keep the
+issuer or arrange an alternative credential before retiring a profile still
+used by an active repository. Remove the host owner opt-in to disable new
+private creation. Restore the matching server configuration and image, and
+restore the previous credential map before downgrading central Git.

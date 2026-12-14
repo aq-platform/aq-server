@@ -620,6 +620,16 @@ async fn run_with_listeners_and_dashboard(
     let expiry_task = tokio::spawn(profiled_execution::expiry::run(state.clone(), rx.clone()));
     let source_gc_task = tokio::spawn(source_retention::gc::run(state.clone(), rx.clone()));
     let login_sync_task = tokio::spawn(credential_reload::run(state.clone(), rx.clone()));
+    tokio::spawn(aq_delivery::repository_onboarding::app::rotate(
+        state.store.pool.clone(),
+        state.config.onboarding.clone(),
+        state
+            .config
+            .delivery
+            .as_ref()
+            .and_then(|d| d.github.clone()),
+        rx.clone(),
+    ));
     tokio::spawn(profiled_execution::source::follow_main(
         state.clone(),
         rx.clone(),
