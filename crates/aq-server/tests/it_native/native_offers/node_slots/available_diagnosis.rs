@@ -208,14 +208,40 @@ async fn available_diagnosis_releases_only_the_exact_stopped_claim_after_both_ga
     assert!(gap["result"]["compute_settlement"].is_null());
     assert_eq!(plan_slot().await, (false, false));
 
-    let stop_id = Uuid::new_v4();
-    dispatch(stop_id).await;
+    // A restarted worker must inspect the original sealed journal, while
+    // the live inventory and receiver still have to match each other.
+    let new_boot = Uuid::new_v4();
+    register(&c, 8, Some(new_boot)).await;
+    let now = chrono::Utc::now().timestamp_millis() as u64;
+    aq_swarm::machine::record(pool, node, &machine_report(node, new_boot, now, []), now)
+        .await
+        .unwrap();
+    let auto = post(json!({})).await.1;
+    let stop_id: Uuid = serde_json::from_value(auto["operation_id"].clone()).unwrap();
+    assert_eq!(auto["boot_id"], json!(boot));
+    assert_eq!(auto["expected_attempt_id"], json!(attempt));
+    assert_eq!(auto["slot"], json!(slot));
+    assert_eq!(post(json!({})).await.1, auto);
+    let mut wrong_target = target.clone();
+    wrong_target["boot_id"] = json!(new_boot);
+    assert_eq!(
+        queue(Uuid::new_v4(), wrong_target).await["reason"],
+        "assignment_mismatch"
+    );
+
+    let mut wrong_journal = diagnosis.clone();
+    wrong_journal["available_slot"]["boot_id"] = json!(new_boot);
+    assert_eq!(
+        post(ack(stop_id, wrong_journal)).await.0,
+        StatusCode::CONFLICT
+    );
     let stopped = ack(stop_id, diagnosis);
     let (status, body) = post(stopped.clone()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let observed = show(stop_id).await;
     let evidence = &observed["result"]["diagnosis"]["available_slot"];
     assert_eq!(evidence["state"], "stopped");
+    assert!(post(json!({})).await.1["operation_id"].is_null());
     assert_eq!(evidence["slot_reused"], true);
     assert!(evidence.get("reused_by_attempt_id").is_none());
     assert_eq!(

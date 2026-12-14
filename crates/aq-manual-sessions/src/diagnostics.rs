@@ -261,6 +261,14 @@ async fn poll(
     .bind(now())
     .fetch_optional(&mut *tx)
     .await?;
+    let job = if supports_hold
+        && job.is_none()
+        && let Some(boot) = boot
+    {
+        held_slot::restart::inspect(&mut tx, node, boot, receiver.id).await?
+    } else {
+        job
+    };
     tx.commit().await?;
     Ok(Json(job.unwrap_or_else(|| json!({"operation_id":null}))))
 }
