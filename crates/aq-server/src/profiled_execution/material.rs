@@ -68,7 +68,9 @@ pub fn read_for_lease_from(
 }
 
 pub(crate) use aq_intelligence_config::material::provisioning_bindings;
+pub(super) use aq_login_store::issuance;
 pub(crate) use aq_login_store::source_or_configured;
+pub use issuance::{issue_for_selection, issue_for_selection_from};
 
 #[cfg(test)]
 mod tests {
@@ -243,6 +245,3 @@ mod tests {
         ));
     }
 }
-
-pub(super) use aq_login_store::issuance;
-pub use issuance::{issue_for_selection, issue_for_selection_from};
