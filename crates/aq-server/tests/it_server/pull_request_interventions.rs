@@ -747,6 +747,55 @@ async fn owner_closes_a_backing_pull_request_and_settles_its_publication() {
 }
 
 #[tokio::test]
+async fn project_supervisor_operation_show_reads_only_its_projects_delivery_merge() {
+    let f = Fixture::new().await;
+    let token = supervisor_token(&f.state, &f.pool, Some(f.project)).await;
+    let show = |id| {
+        f.command(
+            Some(&token),
+            "operation.show",
+            json!({"params":{"operation_id":id}}),
+        )
+    };
+    let merge = f.waits[1];
+    let (status, body) = show(merge).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let pending: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(pending["data"]["operation_id"], json!(merge));
+    assert_eq!(pending["data"]["disposition"], "pending");
+    assert_eq!(pending["scope"]["project_id"], json!(f.project));
+    assert_eq!(pending["data"]["subject_refs"][0]["id"], json!(f.task));
+
+    sqlx::query("UPDATE playbook_host_operations SET status='refused',output=$2,completed_at_ms=$3 WHERE operation_id=$1")
+        .bind(merge).bind(json!({"reason":"head_changed"})).bind(NOW)
+        .execute(&f.pool).await.unwrap();
+    let (status, body) = show(merge).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let refused: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(refused["data"]["disposition"], "rejected");
+    assert_eq!(refused["data"]["reason"], "head_changed");
+    assert_eq!(
+        refused["data"]["request_digest"],
+        pending["data"]["request_digest"]
+    );
+
+    sqlx::query(
+        "UPDATE playbook_host_operations SET request=request ||
+                 jsonb_build_object('project',$2::uuid) WHERE operation_id=$1",
+    )
+    .bind(merge)
+    .bind(Uuid::new_v4())
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    for hidden in [merge, f.waits[0], Uuid::new_v4()] {
+        let (status, body) = show(hidden).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    }
+    assert!(f.calls().is_empty());
+}
+
+#[tokio::test]
 async fn global_supervisor_dequeues_and_a_project_supervisor_or_missing_reason_is_refused() {
     let f = Fixture::new().await;
     // No reason: refused before any forge call.

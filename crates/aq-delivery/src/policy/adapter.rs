@@ -145,15 +145,17 @@ pub struct MergeObservation {
     pub pull: Option<PullRequest>,
     pub queue_entry: Option<QueueEntry>,
     pub required_progress: Option<CheckProgress>,
-    /// Present only for a revision covered by a recorded queue hold.
-    pub approval: Option<crate::admission_holds::MergeDispatch>,
+    /// Delivery checks the migration catalog immediately before a forge write.
+    pub verify_migrations: bool,
+    /// Present when the merge runs under the durable task admission lock.
+    pub dispatch: Option<crate::admission_holds::MergeDispatch>,
 }
 
 impl MergeObservation {
     pub(crate) async fn reserve_dispatch(&self) -> GitHubResult<bool> {
-        match &self.approval {
-            Some(approval) => approval.reserve().await.map_err(|_| {
-                GitHubApiError::Protocol("could not reserve the approved merge dispatch".into())
+        match &self.dispatch {
+            Some(dispatch) => dispatch.reserve().await.map_err(|_| {
+                GitHubApiError::Protocol("could not reserve the merge dispatch".into())
             }),
             None => Ok(true),
         }
@@ -214,6 +216,9 @@ pub enum MergeOutcome {
         sha: String,
     },
     Conflict,
+    MigrationOrderConflict {
+        message: String,
+    },
     /// GitHub positively observed that the tracked head is behind its base.
     Behind,
     /// GitHub 405: not mergeable now (protection, pending checks, ...), or

@@ -18,7 +18,7 @@ pub(super) struct MergeTarget<'a> {
     pub(super) queue: QueueWait<'a>,
 }
 impl MergeTarget<'_> {
-    fn moved(&self, actual: &str) -> MergeOutcome {
+    pub(super) fn moved(&self, actual: &str) -> MergeOutcome {
         MergeOutcome::Refused {
             reason: MergeRefusal::HeadMoved,
             message: format!("head is {actual}, expected {}", self.head),
@@ -107,6 +107,9 @@ impl MergeTarget<'_> {
         if pull.mergeability(PullRequestState::Open) == Mergeability::Behind {
             return Ok(MergeOutcome::Behind);
         }
+        if let Some(outcome) = self.migration_order(s, observation, &pull.base.sha).await? {
+            return Ok(outcome);
+        }
         if !observation.reserve_dispatch().await? {
             return Ok(if self.queue.give_up {
                 MergeOutcome::NotMergeable {
@@ -131,6 +134,18 @@ impl MergeTarget<'_> {
             Some(outcome) => Ok(outcome),
             None => Ok(self.refused(s, message, observation).await),
         }
+    }
+
+    pub(super) async fn migration_order(
+        &self,
+        s: &Session<'_>,
+        observation: &MergeObservation,
+        base: &str,
+    ) -> GitHubResult<Option<MergeOutcome>> {
+        if !observation.verify_migrations {
+            return Ok(None);
+        }
+        s.migration_order(self.head, base).await
     }
 }
 

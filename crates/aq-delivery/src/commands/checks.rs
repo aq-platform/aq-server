@@ -494,6 +494,14 @@ impl Delivery {
             && !checks.merge_queue
         {
             match pr.mergeability {
+                // A check may verify an external descendant for reporting.
+                // It cannot turn that head into an AQ publication by refreshing it.
+                Mergeability::Behind if ancestry.is_some() => {
+                    return Some(moved_head(
+                        "conflict",
+                        "The PR head must be reconciled before AQ can refresh it.",
+                    ));
+                }
                 Mergeability::Behind => return self.refresh(target, request, pr).await,
                 // GitHub recomputes after main moves: a merge now could find it behind.
                 Mergeability::Unknown if request.repair_behind => return None,
