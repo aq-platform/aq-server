@@ -66,7 +66,7 @@ fn write(path: &Path, value: &impl Serialize) -> io::Result<()> {
     fs::rename(temp, path)
 }
 
-fn receipt(path: &Path, req: &Create) -> io::Result<Option<u64>> {
+fn receipt(path: &Path, req: &Create) -> io::Result<Option<Receipt>> {
     let bytes = match read_bounded(path) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -79,21 +79,21 @@ fn receipt(path: &Path, req: &Create) -> io::Result<Option<u64>> {
     {
         return Err(io::Error::other("repository receipt mismatch"));
     }
-    result
-        .repository_id
-        .filter(|id| *id > 0)
-        .map(Some)
-        .ok_or_else(|| io::Error::other("host refused repository creation"))
+    if result.repository_id == Some(0) {
+        return Err(io::Error::other("invalid GitHub repository id"));
+    }
+    Ok(Some(result))
 }
 
 /// Called only for an authenticated owner's persisted project.create operation.
 /// A successful replay returns the original GitHub id, even after a restart.
+/// None means a terminal refusal, while I/O errors can be retried.
 pub async fn create_private(
     spool_dir: &Path,
     operation_id: Uuid,
     owner: &str,
     name: &str,
-) -> io::Result<u64> {
+) -> io::Result<Option<u64>> {
     if operation_id.is_nil() || !valid(owner, name) {
         return Err(io::Error::other("invalid repository name"));
     }
@@ -105,16 +105,16 @@ pub async fn create_private(
     };
     let fname = format!("{operation_id}.private-repo");
     let result = spool_dir.join("receipts").join(&fname);
-    if let Some(id) = receipt(&result, &req)? {
-        return Ok(id);
+    if let Some(saved) = receipt(&result, &req)? {
+        return Ok(saved.repository_id);
     }
     let path = spool_dir.join("requests").join(&fname);
     write(&path, &req)?;
     timeout(Duration::from_secs(25), async {
         loop {
             sleep(Duration::from_millis(200)).await;
-            if let Some(id) = receipt(&result, &req)? {
-                return Ok(id);
+            if let Some(saved) = receipt(&result, &req)? {
+                return Ok(saved.repository_id);
             }
         }
     })
@@ -236,10 +236,11 @@ mod tests {
         write(&dir.path().join("requests").join(&key), &request).unwrap();
         assert!(spool.pending().unwrap().is_empty());
         create_waiting(&spool, "acme").await.unwrap();
-        assert!(
+        assert_eq!(
             create_private(dir.path(), id, "other", "demo")
                 .await
-                .is_err()
+                .unwrap(),
+            None
         );
         write(
             &dir.path().join("receipts").join(key),
@@ -253,7 +254,7 @@ mod tests {
             create_private(dir.path(), id, "other", "demo")
                 .await
                 .unwrap(),
-            123
+            Some(123)
         );
         assert!(
             create_private(dir.path(), id, "other", "else")

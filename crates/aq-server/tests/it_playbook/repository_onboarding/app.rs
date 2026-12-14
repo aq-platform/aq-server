@@ -59,6 +59,14 @@ async fn rotate(o: &Onboarding) {
 async fn private_grant_rotates_on_the_current_binding_and_retires_on_deletion() {
     let o = configured().await;
     let body = with_app(request(&o, Uuid::new_v4()));
+    let delegated = aq_supervisor_control::read::DelegatedSupervisor {
+        actor_id: Uuid::new_v4(),
+        project_id: None,
+    };
+    let supervisor = aq_supervisor_control::read::DELEGATED_SUPERVISOR
+        .scope(delegated, onboard(&o, body.clone()))
+        .await;
+    assert_eq!(supervisor.0, StatusCode::FORBIDDEN);
     let mut other = body.clone();
     other["github"]["owner"] = json!("other");
     assert_eq!(onboard(&o, other).await.0, StatusCode::BAD_REQUEST);

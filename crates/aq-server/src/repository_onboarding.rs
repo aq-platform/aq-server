@@ -12,7 +12,7 @@ use crate::{
     project_bindings::domain::ProjectBinding,
 };
 use aq_delivery::repository_onboarding::{
-    self as wire, Adoption, AdoptionError, Git, Row, Transition, label, response, slug,
+    self as wire, Adoption, AdoptionError, Git, Row, Transition, response, slug,
 };
 use axum::{
     Json, Router,
@@ -221,38 +221,14 @@ pub async fn create(state: &AppState, actor: Uuid, request: CreateRequest) -> Re
     let digest = aq_profiles::digest(&json!({"kind":"repository.create","request":request}))
         .map_err(|_| bad("invalid project creation request"))?;
     let onboarding = request.onboarding().map_err(bad)?;
-    let profile = request
-        .creation_credential_profile
-        .as_ref()
-        .or(request.credential_profile.as_ref())
-        .ok_or_else(|| bad("project creation needs a credential profile"))?;
     let config = state
         .config
         .onboarding
         .as_ref()
         .ok_or_else(|| bad("repository onboarding is not configured"))?;
-    match config.credential_profiles.get(profile) {
-        _ if profile == wire::app::PROFILE => {
-            if !request.private
-                || !wire::app::selected(&onboarding)
-                || state.config.host_control.is_none()
-            {
-                return Err(bad(
-                    "GitHub App creation requires a private repository and host control",
-                ));
-            }
-        }
-        Some(p) if label(profile) && p.kind == CredentialKind::HttpsFineGrainedToken => {}
-        _ => {
-            return Err(bad(
-                "creation credential profile must be a configured token profile",
-            ));
-        }
-    }
-    let plan = wire::CreatePlan {
-        private: request.private,
-        credential_profile: profile.clone(),
-    };
+    let plan = registration(state, config, &onboarding)
+        .creation_plan(&request, state.config.host_control.is_some())
+        .map_err(bad)?;
     run(state, actor, onboarding, digest, Some(plan)).await
 }
 

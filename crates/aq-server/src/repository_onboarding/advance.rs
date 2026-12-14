@@ -72,18 +72,29 @@ impl Run<'_> {
                 .as_ref()
                 .ok_or(AppError::Internal)?;
             let repo = &self.request.github;
-            let Ok(id) = aq_host_control::repositories::create_private(
+            let id = match aq_host_control::repositories::create_private(
                 &host.spool_dir,
                 self.request.operation_id,
                 &repo.owner,
                 &repo.name,
             )
             .await
-            else {
-                return Ok(Some(Transition::retry(
-                    "private_repository_creation_failed",
-                    "Check host repository creation, organization and repository name. Use onboarding for existing repositories.",
-                )));
+            {
+                Ok(Some(id)) => id,
+                Ok(None) => {
+                    return Ok(Some(Transition::Refused(json!({
+                        "code":"private_repository_creation_failed",
+                        "reason":"host_create_failed",
+                        "source":"host",
+                        "message":"Check host access and the repository name before starting a new operation. Use onboarding for an existing repository."
+                    }))));
+                }
+                Err(_) => {
+                    return Ok(Some(Transition::retry(
+                        "private_repository_creation_pending",
+                        "Check the host repository creation service, then retry this operation.",
+                    )));
+                }
             };
             row.state["github_repository_id"] = json!(id);
         }

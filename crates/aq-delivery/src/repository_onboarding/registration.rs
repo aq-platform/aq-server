@@ -30,6 +30,35 @@ impl Registration<'_> {
         Ok(())
     }
 
+    pub fn creation_plan(
+        &self,
+        request: &CreateRequest,
+        host_control: bool,
+    ) -> Result<CreatePlan, &'static str> {
+        let profile = request
+            .creation_credential_profile
+            .as_ref()
+            .or(request.credential_profile.as_ref())
+            .ok_or("project creation needs a credential profile")?;
+        if profile == app::PROFILE {
+            if !request.private || !app::selected(self.request) || !host_control {
+                return Err("GitHub App creation requires a private repository and host control");
+            }
+        } else if !label(profile)
+            || self
+                .config
+                .credential_profiles
+                .get(profile)
+                .is_none_or(|p| p.kind != CredentialKind::HttpsFineGrainedToken)
+        {
+            return Err("creation credential profile must be a configured token profile");
+        }
+        Ok(CreatePlan {
+            private: request.private,
+            credential_profile: profile.clone(),
+        })
+    }
+
     async fn profile_token(
         &self,
         name: Option<&str>,
