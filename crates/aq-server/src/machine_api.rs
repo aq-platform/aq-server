@@ -4,7 +4,7 @@ use aq_protocol::{
     ControlRequest, ControlResponse, HandoffNotice, MAX_MACHINE_SLOTS, SlotEnrollment,
     SlotsRequest, SlotsResponse, valid_machine_key,
 };
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::HeaderMap;
 use axum::routing::post;
 use axum::{Json, Router};
@@ -24,7 +24,10 @@ pub fn machine_routes(state: AppState) -> Router<AppState> {
             Router::new()
                 .route("/v1/worker/control", post(control))
                 .route("/v1/worker/handoffs", post(handoffs))
-                .route("/v1/worker/lost-attempts", post(lost_attempts))
+                .route(
+                    "/v1/worker/lost-attempts",
+                    post(lost_attempts).get(lost_candidate),
+                )
                 .with_state(state.control_view()),
         )
         .layer(DefaultBodyLimit::max(16 * 1024))
@@ -240,14 +243,40 @@ async fn handoffs(
     Ok(Json(req))
 }
 
+async fn lost_candidate(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(receiver): Query<mc::lost::Receiver>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let auth = authenticate_context(&state, &headers).await?;
+    let boot = receiver
+        .boot_id
+        .ok_or_else(|| AppError::BadRequest("boot_id".into()))?;
+    let mut tx = state
+        .store
+        .pool
+        .begin()
+        .await
+        .map_err(|_| AppError::Internal)?;
+    lock_current_node(&mut tx, &auth).await?;
+    let candidate = mc::lost::candidate(&mut tx, auth.id(), boot)
+        .await
+        .map_err(mapped)?;
+    Ok(Json(
+        serde_json::json!({"schema_version":1,"candidate":candidate}),
+    ))
+}
+
 async fn lost_attempts(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(receiver): Query<mc::lost::Receiver>,
     ApiJson(req): ApiJson<aq_protocol::LostAttemptRelease>,
 ) -> Result<Json<aq_protocol::LostAttemptReleased>, AppError> {
     let auth = authenticate_context(&state, &headers).await?;
     Ok(Json(
-        crate::profiled_execution::lost::release(&state, &auth, &req).await?,
+        crate::profiled_execution::lost::release_from(&state, &auth, &req, receiver.boot_id)
+            .await?,
     ))
 }
 
