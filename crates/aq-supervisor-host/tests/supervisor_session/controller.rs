@@ -1216,6 +1216,16 @@ async fn supervisor_telemetry_persists_wake_transcript_and_adoption() {
     }
     let detail = |kind| &events.iter().find(|(name, _)| name == kind).unwrap().1;
     assert_eq!(detail("wake_ready")["messages"][0]["cause"], "owner_mail");
+    assert_eq!(detail("wake_ready")["messages"][0]["cause_at_ms"], 1000);
+    assert_eq!(
+        detail("wake_ready")["messages"][0]["message_id"],
+        json!(wake)
+    );
+    assert!(
+        !serde_json::to_string(&events)
+            .unwrap()
+            .contains("fixture mail")
+    );
     assert_eq!(detail("wake_delivered")["wake_id"], json!(wake));
     assert_eq!(detail("turn_started")["wake_id"], json!(wake));
     assert_eq!(detail("model_span")["turn_id"], json!(turn));
