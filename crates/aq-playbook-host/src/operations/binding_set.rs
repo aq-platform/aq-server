@@ -101,3 +101,81 @@ impl Storage for Staged {
         Err(StorageError::Ownership)
     }
 }
+
+/// All assignment changes share one catalog snapshot. Existing runs and accepted
+/// events retain the engine's frozen artifacts and dependency manifests.
+#[cfg(feature = "scoped_playbooks")]
+pub(crate) fn reconcile_projects(
+    engine: &Engine<impl Storage>,
+    artifacts: &[crate::model::Artifact],
+    desired: &std::collections::BTreeMap<String, crate::ProjectActivation>,
+    legacy: &[String],
+    now_ms: i64,
+) -> runner::Result<()> {
+    let loaded = engine.store.load(&engine.namespace)?;
+    let revision = loaded.revision;
+    let staged = Engine {
+        store: Staged {
+            snapshot: Mutex::new(loaded),
+            protected: engine.store.protection_available(),
+        },
+        namespace: engine.namespace.clone(),
+        owner: engine.owner.clone(),
+        config: engine.config.clone(),
+        metrics: Default::default(),
+    };
+    // Install every selected dependency before changing activations. A callable
+    // that is not assigned to a project gets no event activation of its own.
+    let state = staged.snapshot()?;
+    let policy = state.retention.policy.clone();
+    let mut installed = state.artifacts;
+    let missing = artifacts.iter().any(|a| !installed.contains_key(&a.digest));
+    if missing {
+        let keep = installed.len().saturating_add(artifacts.len()) + 1;
+        staged.set_retention_policy(runner::RetentionPolicy {
+            artifact_keep: policy.artifact_keep.max(keep),
+            ..policy.clone()
+        })?;
+    }
+    for artifact in artifacts {
+        if !installed.contains_key(&artifact.digest) {
+            staged.install(artifact.clone())?;
+            installed.insert(artifact.digest.clone(), artifact.clone());
+        }
+    }
+    for (binding, activation) in desired {
+        if staged.store.binding(binding).is_some_and(|a| {
+            a.artifact == activation.artifact && a.authority == activation.authority
+        }) {
+            continue;
+        }
+        staged.activate_at(
+            binding,
+            &activation.artifact,
+            activation.authority.clone(),
+            now_ms,
+        )?;
+    }
+    let snapshot = staged.snapshot()?;
+    for (binding, activation) in &snapshot.bindings {
+        if (binding.starts_with("project.") || legacy.contains(binding))
+            && !desired.contains_key(binding)
+        {
+            staged.deactivate_binding(binding, activation.revision, now_ms)?;
+        }
+    }
+    if missing {
+        staged.set_retention_policy(policy)?;
+    }
+    let staged = staged
+        .store
+        .snapshot
+        .into_inner()
+        .unwrap_or_else(|e| e.into_inner());
+    if staged.revision != revision {
+        engine
+            .store
+            .compare_and_swap(&engine.namespace, &engine.owner, revision, &staged.state)?;
+    }
+    Ok(())
+}

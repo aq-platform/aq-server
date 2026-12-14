@@ -93,9 +93,10 @@ impl Service {
         let mut tx = self.tx().await?;
         let ns = self.namespace_locked(&mut tx).await?;
         self.runtime(&ns, owner)?;
-        let (Some(artifact), _) = self.routing_artifact(&mut tx).await? else {
+        let (artifact, _) = self.routing_artifact(&mut tx).await?;
+        if !cfg!(feature = "scoped_playbooks") && artifact.is_none() {
             return Ok(0);
-        };
+        }
         let rows = route_store::candidates(
             &mut tx,
             &self.namespace,
@@ -121,6 +122,15 @@ impl Service {
         let contract = self.registry().events["aq.work.route_needed"].clone();
         let mut count = 0;
         for row in rows {
+            let project = row.project.unwrap_or(self.namespace.project_id);
+            let artifact = if cfg!(feature = "scoped_playbooks") {
+                self.routing_artifact_for(&mut tx, project).await?.0
+            } else {
+                artifact.clone()
+            };
+            let Some(artifact) = artifact else {
+                continue;
+            };
             // Raise waiting tasks once per version before deciding whether to ask again.
             if let Some(at) = row.escalation(now) {
                 self.routing_failure(aq_playbook_domain::route_effect::RoutingFailure {

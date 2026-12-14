@@ -183,3 +183,41 @@ async fn a_save_from_a_superseded_run_is_recorded_and_never_activated() {
     let engine = host.engine.lock().unwrap();
     assert!(engine.activations.is_empty() && engine.installed.is_empty());
 }
+
+#[cfg(feature = "scoped_playbooks")]
+#[tokio::test]
+async fn project_activation_catalog_changes_only_after_a_saved_compile() {
+    use authoring::scoped_activations::{Catalog, revision};
+    let (_db, host) = setup().await;
+    notify_source(&host, example("source.md"), 1).await;
+    let (_, task) = authored(&host).await;
+    authoring::completed(&host, task, &answered(saved_outcome()))
+        .await
+        .unwrap();
+    let first = Catalog::read(&host.pool).await.unwrap().active[BINDING].clone();
+    let before = revision(&host.pool).await.unwrap();
+    let reworded = format!("{}\nReworded.\n", example("source.md"));
+    notify_source(&host, &reworded, 2).await;
+    let (question, _) = authored(&host).await;
+    let asked = Finished {
+        status: Ended::Question,
+        question: Some(json!({"question":"Keep the earlier behavior?","sentences":[]})),
+        ..Finished::default()
+    };
+    assert!(finish(&host.pool, question, &asked).await.unwrap());
+    assert_eq!(
+        Catalog::read(&host.pool).await.unwrap().active[BINDING],
+        first
+    );
+    assert_eq!(revision(&host.pool).await.unwrap(), before);
+    notify_source(&host, &format!("{reworded}Reworded again.\n"), 3).await;
+    let (_, task) = authored(&host).await;
+    authoring::completed(&host, task, &answered(saved_outcome()))
+        .await
+        .unwrap();
+    assert_ne!(
+        Catalog::read(&host.pool).await.unwrap().active[BINDING],
+        first
+    );
+    assert_ne!(revision(&host.pool).await.unwrap(), before);
+}

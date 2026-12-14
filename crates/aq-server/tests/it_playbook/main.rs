@@ -39,6 +39,8 @@ mod playbook_integration_startup;
 mod playbook_isolation;
 mod playbook_review_contract;
 #[cfg(feature = "scoped_playbooks")]
+mod playbook_scoped_activations;
+#[cfg(feature = "scoped_playbooks")]
 mod playbook_scoped_settings;
 // Authors the catalog 2.2.0 routing example on Host9/Host10, which the
 // routing record pinned to 2.5.0 (spec 0017) no longer is.

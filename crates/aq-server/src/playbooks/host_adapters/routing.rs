@@ -442,10 +442,29 @@ impl Service {
         &self,
         db: &mut PgConnection,
     ) -> Result<(Option<String>, Option<u64>)> {
+        self.routing_artifact_for(db, self.project_id()).await
+    }
+
+    pub(crate) async fn routing_artifact_for(
+        &self,
+        db: &mut PgConnection,
+        project: Uuid,
+    ) -> Result<(Option<String>, Option<u64>)> {
+        let binding = host9::ROUTING_BINDING.to_string();
+        #[cfg(feature = "scoped_playbooks")]
+        let binding = {
+            let assignment: Option<String> = sqlx::query_scalar("SELECT s.binding FROM playbook_sources s WHERE s.id=COALESCE(NULLIF((SELECT value#>>'{}' FROM scoped_playbook_settings WHERE key=$1),''),(SELECT value#>>'{}' FROM scoped_playbook_settings WHERE key='global.playbooks.routing'),'routing')")
+                .bind(format!("project.{project}.playbooks.routing")).fetch_optional(&mut *db).await?;
+            aq_playbook_authoring::scoped_activations::binding(
+                project,
+                assignment.as_deref().unwrap_or(&binding),
+            )
+        };
+        let _ = project;
         let active: Option<String> = sqlx::query_scalar("SELECT artifact FROM playbook_engine_bindings WHERE namespace_id=$1 AND generation=$2 AND binding=$3")
             .bind(self.namespace.namespace_id)
             .bind(self.namespace.generation)
-            .bind(host9::ROUTING_BINDING)
+            .bind(binding)
             .fetch_optional(&mut *db)
             .await?;
         self.authored(db, active).await
@@ -457,7 +476,11 @@ impl Service {
         db: &mut PgConnection,
         artifact: Option<String>,
     ) -> Result<(Option<String>, Option<u64>)> {
-        let revision: Option<i64> = sqlx::query_scalar("SELECT source_revision FROM playbook_authoring_runs WHERE artifact_digest=$1 AND status='saved' ORDER BY id DESC LIMIT 1")
+        #[cfg(not(feature = "scoped_playbooks"))]
+        let query = "SELECT source_revision FROM playbook_authoring_runs WHERE artifact_digest=$1 AND status='saved' ORDER BY id DESC LIMIT 1";
+        #[cfg(feature = "scoped_playbooks")]
+        let query = "SELECT source_revision FROM playbook_authoring_runs WHERE artifact_digest=COALESCE((SELECT original_digest FROM playbook_scoped_artifacts WHERE digest=$1),$1) AND status='saved' ORDER BY id DESC LIMIT 1";
+        let revision: Option<i64> = sqlx::query_scalar(query)
             .bind(&artifact)
             .fetch_optional(&mut *db)
             .await?;
@@ -479,7 +502,20 @@ impl Service {
             .await?;
         match asked.flatten() {
             Some(asked) => self.authored(db, Some(asked)).await,
-            None => self.routing_artifact(db).await,
+            None => {
+                #[cfg(not(feature = "scoped_playbooks"))]
+                {
+                    self.routing_artifact(db).await
+                }
+                #[cfg(feature = "scoped_playbooks")]
+                {
+                    let project = task_location(&mut *db, task)
+                        .await?
+                        .map(|(_, p)| p)
+                        .unwrap_or(self.project_id());
+                    self.routing_artifact_for(db, project).await
+                }
+            }
         }
     }
 
