@@ -112,7 +112,7 @@ pub async fn merge_settled(db: &mut PgConnection, operation: Uuid, result: Uuid)
     Ok(sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM delivery_merge_evidence m
            JOIN delivery_decisions d ON d.result_id=m.result_id
-         WHERE m.operation_id=$1 AND m.result_id=$2 AND d.decision='completed')",
+         WHERE m.operation_id=$1 AND m.result_id=$2 AND d.decision IN ('completed','evidence_only'))",
     )
     .bind(operation)
     .bind(result)
