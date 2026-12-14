@@ -1,8 +1,6 @@
 //! Private-file observation for a prospective preparation lease. The caller
 //! must fence current registry/assignment/configuration after this external I/O.
-use super::{MaterialError, source_or_configured};
-use crate::intelligence::config::LoadedRegistry;
-use crate::profiled_execution::login_refresh::HeadSource;
+use super::{HeadSource, LoadedRegistry, MaterialError, ProtectedMaterial, source_or_configured};
 use aq_admission::{Digest, Label, LaunchBinding, MaterialLease, SessionIdentity};
 use aq_selection::harness_catalog::OpenCodeRoute;
 use aq_selection::{ExecutionTarget, ResolvedSelection};
@@ -41,9 +39,6 @@ pub fn issue_for_selection_from(
     backend_kind: Option<aq_selection::BackendKind>,
     head: Option<&HeadSource>,
 ) -> Result<MaterialLease, MaterialError> {
-    if selection.choice.is_local_ollama() {
-        return Err(MaterialError::Scope);
-    }
     let ExecutionTarget::Worker { node_id, boot_id } = selection.target else {
         return Err(MaterialError::Scope);
     };
@@ -60,9 +55,9 @@ pub fn issue_for_selection_from(
     } else {
         None
     };
-    let material = source_or_configured(registry, index, head)?;
+    let material = lease_bytes(registry, index, head)?;
     if let Some(route) = opencode_route {
-        super::validate_opencode_material(
+        validate_opencode_material(
             route,
             registry.config.material_store.is_some(),
             material.bytes(),
@@ -71,7 +66,7 @@ pub fn issue_for_selection_from(
     if selection.choice.harness == "antigravity"
         && credential.kind == aq_selection::CredentialKind::SubscriptionLogin
         && (registry.config.material_store.is_none()
-            || !aq_login_store::antigravity::valid(material.bytes()))
+            || !crate::antigravity::valid(material.bytes()))
     {
         return Err(MaterialError::Scope);
     }
@@ -86,7 +81,7 @@ pub fn issue_for_selection_from(
             .map_err(|_| MaterialError::Scope)?,
         endpoint_reference: Label::new(&credential.endpoint_reference)
             .map_err(|_| MaterialError::Scope)?,
-        purpose: Label::new("model-authentication").map_err(|_| MaterialError::Scope)?,
+        purpose: Label::new(purpose(&selection.choice)).map_err(|_| MaterialError::Scope)?,
         material_digest: Digest::of(material.bytes()),
         material_bytes: material.bytes().len() as u64,
         issued_at_ms,
@@ -126,7 +121,8 @@ fn credential_for_selection<'a>(
     if !credential.enabled
         || !credential.provisionable
         || credential.material_owner.is_none()
-        || configured.delivery_mode.is_none()
+        || !configured.prepares_material()
+        || configured.ollama_endpoint() != selection.choice.is_local_ollama()
         || !configured.allows(node_id)
         || aq_selection::credential_backend_policy(&configured.allowed_backends, backend_kind)
             .is_err()
@@ -137,4 +133,50 @@ fn credential_for_selection<'a>(
         return Err(MaterialError::Scope);
     }
     Ok((index, credential))
+}
+
+pub fn purpose(choice: &aq_selection::ConcreteChoice) -> &'static str {
+    if choice.is_local_ollama() {
+        aq_admission::LOCAL_ENDPOINT_PURPOSE
+    } else {
+        "model-authentication"
+    }
+}
+
+/// Only a provider-record endpoint can request the constant empty store.
+/// Never consult files or a login lineage for this route.
+pub fn lease_bytes(
+    registry: &LoadedRegistry,
+    index: usize,
+    head: Option<&HeadSource>,
+) -> Result<ProtectedMaterial, MaterialError> {
+    let config = registry
+        .config
+        .credentials
+        .get(index)
+        .ok_or(MaterialError::Scope)?;
+    if config.ollama_endpoint() {
+        if head.is_some() {
+            return Err(MaterialError::Scope);
+        }
+        return Ok(ProtectedMaterial::owned(zeroize::Zeroizing::new(
+            aq_admission::EMPTY_OPENCODE_STORE.to_vec(),
+        )));
+    }
+    source_or_configured(registry, index, head)
+}
+
+/// OpenCode on Ollama accepts only the empty store, never a login or key.
+pub fn validate_opencode_material(
+    route: OpenCodeRoute,
+    versioned: bool,
+    bytes: &[u8],
+) -> Result<(), MaterialError> {
+    let login = crate::opencode_chatgpt_auth::valid(bytes);
+    let allowed = match route {
+        OpenCodeRoute::Subscription => versioned && login,
+        OpenCodeRoute::ResponsesProxy => !login,
+        OpenCodeRoute::Ollama => bytes == aq_admission::EMPTY_OPENCODE_STORE,
+    };
+    allowed.then_some(()).ok_or(MaterialError::Scope)
 }

@@ -491,3 +491,41 @@ fn long_delivery_is_explicit_and_keeps_original_clock_bounds_and_contract() {
             .unwrap()
     );
 }
+
+#[test]
+fn credential_free_ollama_accepts_only_the_empty_endpoint_store() {
+    let c = ollama_case();
+    c.execution
+        .validate_for(&c.prepare, &c.accepted, &c.accept, &c.proposal)
+        .unwrap();
+    let offered = &c.proposal.original.offered.offer;
+    assert!(offered.manifest.credentials.is_empty());
+    let endpoint = &c.accepted.lease.materials[0];
+    endpoint.validate_offer(offered, 1600).unwrap();
+    endpoint
+        .verify_material(&offered.binding, b"{}", 1600)
+        .unwrap();
+    assert!(
+        endpoint
+            .verify_material(&offered.binding, b"xx", 1600)
+            .is_err()
+    );
+    for wrong in ["purpose", "digest", "bytes", "profile", "provider"] {
+        let mut invalid = c.accepted.clone();
+        let material = &mut invalid.lease.materials[0];
+        match wrong {
+            "purpose" => {
+                material.purpose = aq_admission::Label::new("model-authentication").unwrap()
+            }
+            "digest" => material.material_digest = Digest::of(b"xx"),
+            "bytes" => material.material_bytes = 3,
+            "profile" => material.credential_profile = reference("other"),
+            _ => material.provider = aq_admission::Label::new("openai").unwrap(),
+        }
+        assert!(material.validate_offer(offered, 1600).is_err(), "{wrong}");
+        assert!(
+            invalid.validate_for(&c.accept, &c.proposal).is_err(),
+            "{wrong}"
+        );
+    }
+}

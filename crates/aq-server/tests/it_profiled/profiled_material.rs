@@ -388,6 +388,73 @@ async fn assert_opencode_delivery(c: &Case, version: &str, expected: &[u8]) {
 }
 
 #[tokio::test]
+async fn opencode_ollama_installs_the_empty_endpoint_store_without_login_or_writeback() {
+    let mut f = fixture().await;
+    f.selection.choice.provider = "ollama".into();
+    f.selection.choice.model = "qwen3.5:9b".into();
+    f.selection.choice.harness = "opencode".into();
+    f.selection.choice.cli_version = aq_selection::harness_catalog::OPENCODE_VERSION.into();
+    f.selection.choice.adapter =
+        artifact(aq_selection::harness_catalog::OPENCODE_ADAPTER, b"fixture");
+    f.selection.choice.credential_profile = artifact(
+        "aq.provider-record/00000000-0000-0000-0000-000000000007",
+        b"endpoint",
+    );
+    f.profiled = common::profiled::state_from_selection(&f.selection, &f.node);
+    assert!(f.profiled.offer.manifest.credentials.is_empty());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("no-login");
+    let mut intelligence = material_intelligence(&f, &path);
+    let cfg = &mut intelligence.credentials[0];
+    cfg.local_endpoint = true;
+    cfg.secret_file = None;
+    cfg.delivery_mode = None;
+    configure_material_delivery(&mut f, intelligence).await;
+    let lease = issue_opencode(&f, None);
+    lease.validate_offer(&f.profiled.offer, NOW).unwrap();
+    let request = prepare_with(&f, lease.clone()).await;
+    let c = Case {
+        f,
+        request,
+        path,
+        _dir: dir,
+    };
+    let response = fetch(&c).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response
+            .headers()
+            .get(material_api::VERSION_HEADER)
+            .is_none()
+    );
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body[..], b"{}");
+    let registry = c.f.state.config.intelligence.as_ref().unwrap();
+    let pool = c.f.db.pool().await;
+    let mut tx = pool.begin().await.unwrap();
+    assert!(
+        login_refresh::continuous_locked(&mut tx, registry, 0, &lease)
+            .await
+            .unwrap()
+    );
+    let mut changed = lease;
+    changed.material_digest = Digest::of(b"xx");
+    assert!(
+        !login_refresh::continuous_locked(&mut tx, registry, 0, &changed)
+            .await
+            .unwrap()
+    );
+    tx.rollback().await.unwrap();
+    assert_eq!(
+        write_back_opencode(&c, 0, &opencode_login("fixture", NOW + 20000))
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    assert!(!c.path.exists());
+}
+
+#[tokio::test]
 async fn opencode_chatgpt_auth_fetch_refresh_and_renewal_are_versioned() {
     let base = opencode_login("fixture-account", NOW + 10_000);
     let renewed = opencode_login("fixture-account", NOW + 20_000);

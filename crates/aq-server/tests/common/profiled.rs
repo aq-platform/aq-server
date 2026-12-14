@@ -10,7 +10,7 @@ use aq_server::{
     tokens,
 };
 use aq_session_protocol::{
-    ArtifactRef, Digest, ProfiledOffer, SecretRef, SessionIdentity, Text, canonical_digest,
+    ArtifactRef, Digest, ProfiledOffer, SessionIdentity, Text, canonical_digest,
 };
 use aq_worker_protocol::{
     GraphBinding, NodeIdentity, ObjectAlgorithm, ObjectId, RegisterRequest, SourceBinding,
@@ -312,10 +312,7 @@ pub fn state_from_selection(
     offer.manifest.resources.process_limit = choice.resources.process_limit;
     offer.manifest.resources.wall_time_ms = choice.resources.wall_time_ms;
     offer.manifest.context.reserved_output_tokens = choice.max_output_tokens;
-    offer.manifest.credentials = vec![SecretRef {
-        credential_profile: choice.credential_profile.clone(),
-        purpose: Text::new("model-authentication").unwrap(),
-    }];
+    offer.manifest.credentials = choice.manifest_credentials();
     let graph_artifact = artifact("graph-profile", b"synthetic-frozen-graph-profile");
     offer.manifest.bindings.graph_access_profile = graph_artifact.clone();
     offer.binding.graph_access_profile_digest = graph_artifact.digest.clone();

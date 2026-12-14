@@ -239,6 +239,38 @@ fn a_local_endpoint_needs_no_credential_file_and_is_provisionable() {
     assert!(loaded.credentials[0].provisionable);
     assert!(composed.credentials[0].allows(machine));
     assert!(!composed.credentials[0].allows(Uuid::from_u128(8)));
+    // Adding preparation for an already installed endpoint preserves the
+    // stored registry digest, even through a rollback to pre-endpoint code.
+    let digest = loaded.digest().unwrap();
+    let mut previous = composed.load().unwrap();
+    previous.credentials[0].material_owner = None;
+    assert_eq!(previous.digest().unwrap(), digest);
+    assert!(loaded.fingerprints[0].is_none());
+    let delivery = aq_selection::DeliveryCapability {
+        adapter: serde_json::from_value(reference("worker-delivery")).unwrap(),
+        version: 1,
+    };
+    let bindings = |node_id| {
+        aq_intelligence_config::material::provisioning_bindings(
+            &loaded,
+            aq_intelligence_config::material::ProvisioningSnapshot {
+                node_id,
+                boot_id: Uuid::from_u128(13),
+                delivery: &delivery,
+                observed_at_ms: 1000,
+                expires_at_ms: 3000,
+                backend_kind: Some(aq_selection::BackendKind::DockerLocal),
+            },
+        )
+    };
+    assert!(bindings(Uuid::from_u128(8)).is_empty());
+    let enabled = bindings(machine);
+    assert_eq!(enabled.len(), 1);
+    assert!(!enabled[0].available);
+    assert_eq!(
+        enabled[0].preparation.as_ref().unwrap().owner,
+        *loaded.credentials[0].material_owner.as_ref().unwrap()
+    );
     let mut file = s.clone();
     file.source_file = Some("/vault/ollama".into());
     assert!(file.validate(&Limits::default()).is_err());
