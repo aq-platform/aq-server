@@ -57,6 +57,97 @@ fn graphql_bodies(mock: &Mock) -> Vec<Value> {
 }
 
 #[tokio::test]
+async fn a_head_move_between_the_pull_and_queue_reads_is_a_typed_refusal() {
+    let git = FakeGit::start(healthy);
+    let (delivery, mock) = delivery(&git).await;
+    mock.reply(200, vec![], pull(7, json!({})));
+    let mut look = queue_look(true, None, None);
+    look["data"]["repository"]["pullRequest"]["headRefOid"] = json!(sha('e'));
+    mock.reply(200, vec![], look);
+    let refused = done(merge(&delivery, false, 0).await);
+    assert_eq!(
+        (refused.outcome, refused.output),
+        ("refused", json!({"reason":"head_changed"}))
+    );
+    assert_eq!(graphql_bodies(&mock).len(), 1);
+    assert!(git.operations().is_empty());
+}
+
+#[tokio::test]
+async fn a_head_move_at_enqueue_is_a_typed_refusal_after_the_pinned_write() {
+    let git = FakeGit::start(healthy);
+    let (delivery, mock) = delivery(&git).await;
+    queued(&mock, None, None);
+    mock.reply(
+        200,
+        vec![],
+        json!({"data":null,"errors":[{"type":"UNPROCESSABLE","message":"Head changed"}]}),
+    );
+    let mut moved = pull(7, json!({}));
+    moved["head"]["sha"] = json!(sha('e'));
+    mock.reply(200, vec![], moved);
+    let refused = done(merge(&delivery, false, 0).await);
+    assert_eq!(
+        (refused.outcome, refused.output),
+        ("refused", json!({"reason":"head_changed"}))
+    );
+    assert_eq!(graphql_bodies(&mock)[1]["variables"]["head"], sha('a'));
+    assert!(git.operations().is_empty());
+}
+
+#[tokio::test]
+async fn delivery_refuses_migrations_that_collide_with_main_or_break_catalog_order() {
+    for (names, expected) in [
+        (vec!["0285_task.sql"], Some("expected 0290")),
+        (vec!["0291_task.sql"], Some("expected 0290")),
+        (
+            vec!["0290_first.sql", "0290_second.sql"],
+            Some("expected 0291"),
+        ),
+        (vec!["0290_task.sql"], None),
+    ] {
+        let git = FakeGit::start(healthy);
+        let (delivery, mock) = delivery(&git).await;
+        mock.scripted_catalog
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        queued(&mock, None, None);
+        let catalog = |files: &[&str]| {
+            json!(
+                files
+                    .iter()
+                    .map(|name| json!({
+                        "path": format!("crates/aq-server/migrations/{name}")
+                    }))
+                    .collect::<Vec<_>>()
+            )
+        };
+        mock.reply(200, vec![], catalog(&names));
+        mock.reply(200, vec![], catalog(&["0285_main.sql", "0289_latest.sql"]));
+        mock.reply(200, vec![], json!({"merge_base_commit":{"sha":sha('c')}}));
+        mock.reply(200, vec![], catalog(&["0284_common.sql"]));
+
+        if let Some(expected) = expected {
+            let refused = done(merge(&delivery, false, 0).await);
+            assert_eq!(refused.outcome, "conflict");
+            assert_eq!(refused.diagnostic, Some("migration_order_conflict"));
+            assert!(refused.detail.unwrap().contains(expected));
+            assert_eq!(graphql_bodies(&mock).len(), 1, "queue read only");
+            assert!(!paths(&mock).iter().any(|(method, _)| method == "PUT"));
+        } else {
+            enqueue(&mock);
+            assert!(matches!(merge(&delivery, false, 0).await, Step::Retry(_)));
+            assert!(
+                graphql_bodies(&mock)[1]["query"]
+                    .as_str()
+                    .unwrap()
+                    .contains("enqueuePullRequest")
+            );
+        }
+        assert!(git.operations().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn a_merge_queue_merge_is_enqueued_at_the_head_and_completes_when_github_merges() {
     let git = FakeGit::start(healthy);
     let (delivery, mock) = delivery(&git).await;
@@ -136,6 +227,7 @@ async fn a_removal_maps_onto_conflict_not_mergeable_or_a_new_enqueue() {
         vec![],
         json!({"data": null, "errors": [{"type": "UNPROCESSABLE", "message": "Pull request is not mergeable"}]}),
     );
+    mock.reply(200, vec![], pull(7, json!({})));
     assert_eq!(
         done(merge(&delivery, false, 0).await).outcome,
         "not_mergeable"

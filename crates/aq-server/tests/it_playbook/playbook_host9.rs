@@ -3510,7 +3510,7 @@ mod delivery {
                 _: bool,
             ) -> GitHubResult<aq_delivery::CommitComparison> {
                 use aq_delivery::{
-                    CommitAuthor, CommitComparison, CommitOid, ComparedCommit,
+                    CommitAuthor, CommitComparison, CommitOid, CommitVerification, ComparedCommit,
                     ComparedCommitMetadata,
                 };
                 *self.comparisons.lock().unwrap() += 1;
@@ -3525,7 +3525,10 @@ mod delivery {
                         commits: vec![],
                     });
                 }
-                if head != oid('e') || ![oid('a'), oid('b')].iter().any(|sha| sha == base) {
+                let owner_commit = head == oid('f');
+                if (!owner_commit && head != oid('e'))
+                    || ![oid('a'), oid('b')].iter().any(|sha| sha == base)
+                {
                     return Err(aq_delivery::github::GitHubApiError::Unconfigured);
                 }
                 Ok(CommitComparison {
@@ -3534,10 +3537,19 @@ mod delivery {
                     merge_base_commit: CommitOid { sha: base.into() },
                     commits: vec![ComparedCommit {
                         sha: head.into(),
-                        parents: vec![CommitOid { sha: oid('a') }, CommitOid { sha: oid('b') }],
+                        parents: if owner_commit {
+                            vec![CommitOid { sha: oid('a') }]
+                        } else {
+                            vec![CommitOid { sha: oid('a') }, CommitOid { sha: oid('b') }]
+                        },
                         author: Some(CommitAuthor { id: 42 }),
                         committer: Some(CommitAuthor { id: 42 }),
-                        commit: ComparedCommitMetadata { verification: None },
+                        commit: ComparedCommitMetadata {
+                            verification: owner_commit.then(|| CommitVerification {
+                                verified: true,
+                                reason: "valid".into(),
+                            }),
+                        },
                     }],
                 })
             }
@@ -3952,6 +3964,7 @@ mod delivery {
             assert_eq!(proof["published_head"], oid('a'));
             assert_eq!(proof["head"], oid('e'));
             assert_eq!(proof["base_merges"], 1);
+            assert_eq!(proof["owner_commits"], 0);
             let merge = h
                 .accepted(
                     "pull_request.merge",
