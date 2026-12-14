@@ -133,7 +133,7 @@ async fn label_reads_are_unavailable_on_a_graph_without_label_reads() {
         ),
         (other, labelled(other, w, "Other", "active", &[])),
     ];
-    x.graph.nodes.lock().unwrap().extend(nodes);
+    x.put_mutual(&nodes);
     // Unfiltered reads keep working on the previous Graph.
     let (status, page) = owner(&x, &project_path(&x, "limit=10")).await;
     assert_eq!(status, StatusCode::OK, "{page}");
