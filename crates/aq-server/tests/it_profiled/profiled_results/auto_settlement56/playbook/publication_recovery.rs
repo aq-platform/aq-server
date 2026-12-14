@@ -236,6 +236,8 @@ struct Forge {
     /// The head branch of each pull request the forge created.
     opened: Mutex<Vec<String>>,
     green_queue: AtomicBool,
+    merge_observation: Mutex<Option<aq_delivery::TaskPullRequest>>,
+    merge_reads: AtomicUsize,
     enqueues: Mutex<Vec<String>>,
 }
 impl Forge {
@@ -256,6 +258,15 @@ fn unread<T>() -> GitHubResult<T> {
 }
 #[async_trait::async_trait]
 impl GitHubAdapter for Forge {
+    async fn delivery_pull_request(
+        &self,
+        _: &GitHubRepository,
+        _: u64,
+    ) -> GitHubResult<Option<aq_delivery::TaskPullRequest>> {
+        self.merge_reads.fetch_add(1, Ordering::SeqCst);
+        Ok(self.merge_observation.lock().unwrap().clone())
+    }
+
     async fn branch_has_draft(&self, _: &GitHubRepository, _: &str) -> GitHubResult<bool> {
         Ok(false)
     }

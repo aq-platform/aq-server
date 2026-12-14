@@ -14,6 +14,9 @@ use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+mod held_merge;
+use held_merge::HeldMerge;
+
 const RESULT_READY: &str = "aq.work.result_ready";
 const BRIDGE: &str = "aq.host.bridge@1";
 
@@ -491,6 +494,26 @@ impl DeliveryRuns<'_> {
         Ok(())
     }
 
+    /// Probe an existing queue hold before opening the transaction. Reads
+    /// against GitHub must not block the task, PR or attempt locks.
+    pub async fn dispatch(
+        &self,
+        operation: Uuid,
+        command: &str,
+        request: &Value,
+        now: impl Fn() -> Result<i64>,
+    ) -> Result<Option<Completion>> {
+        let probe = self
+            .observe_held_merge(operation, command, request, now()?)
+            .await?;
+        let mut db = crate::bridge_tx(self.pool).await?;
+        let answer = self
+            .step_probed(&mut db, operation, command, request, probe, now)
+            .await?;
+        db.commit().await?;
+        Ok(answer)
+    }
+
     /// Check the frozen provenance under the attempt lock the result writer uses.
     /// The caller holds the transaction open until this quantum's operation returns.
     pub async fn step(
@@ -499,6 +522,19 @@ impl DeliveryRuns<'_> {
         operation: Uuid,
         command: &str,
         request: &Value,
+        now: impl FnOnce() -> Result<i64>,
+    ) -> Result<Option<Completion>> {
+        self.step_probed(db, operation, command, request, None, now)
+            .await
+    }
+
+    async fn step_probed(
+        &self,
+        db: &mut Transaction<'_, Postgres>,
+        operation: Uuid,
+        command: &str,
+        request: &Value,
+        probe: Option<HeldMerge>,
         now: impl FnOnce() -> Result<i64>,
     ) -> Result<Option<Completion>> {
         let project = request["project"]
@@ -519,6 +555,11 @@ impl DeliveryRuns<'_> {
             .await?
         {
             return Ok(Some(completion));
+        }
+        if command == "pull_request.merge"
+            && let Some(detail) = request["obsolete_merge_wait"].as_str()
+        {
+            return Ok(Some(held_merge::completion(detail.to_owned())));
         }
         let target = self.operations.target(project).await?;
         let commands = self.operations.commands().await;
@@ -576,6 +617,13 @@ impl DeliveryRuns<'_> {
                 if blocked {
                     if !self.results.lock_current(db, &origin).await? {
                         return Ok(Some(stale_completion(command)));
+                    }
+                    if merging
+                        && queue_hold
+                        && let Some(probe) = probe
+                        && probe.matches(&revision, target.as_ref())
+                    {
+                        return probe.retire(db, operation, &origin, now).await;
                     }
                     if merging && request["delivery_admission_waited"] != true {
                         sqlx::query("UPDATE playbook_host_operations

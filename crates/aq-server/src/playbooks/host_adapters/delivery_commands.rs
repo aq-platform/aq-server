@@ -399,14 +399,10 @@ impl Service {
         if !DELIVERY_COMMANDS.contains(&op.command.as_str()) {
             return Err(Error::Invalid);
         }
-        let mut fence = self.tx().await?;
         let completion = self
             .delivery_runs()?
-            .step(&mut fence, operation, &op.command, &op.request, || {
-                self.now()
-            })
+            .dispatch(operation, &op.command, &op.request, || self.now())
             .await?;
-        fence.commit().await?;
         let Some(completion) = completion else {
             return Ok(false);
         };

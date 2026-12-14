@@ -551,6 +551,21 @@ decisions and uses `work.complete` to finish the task in Graph, release the
 claim and ready its dependents. A squash or rebase merge of an updated branch
 can still require an owner decision (`delivery_unverifiable`).
 
+## An amended pull request merged while queue approval was pending
+
+For a queue hold that stopped AQ before dispatch, AQ checks the numbered
+pull request at most once every five minutes. If the same task branch merged
+into the configured default branch at a different head, AQ ends the obsolete
+merge wait with `not_mergeable` and diagnostic `obsolete_merge_wait`.
+The original result stays on an owner-gated `policy` hold. The task claim and
+the queue hold remain in place. No approval or delivery receipt is issued.
+
+Read `task.delivery.show` and the recorded decision before reviewing the
+changed head with `result.delivery.correction.show`. Verify the review
+conditions and CI on the exact amended revision and synced main. Only an
+explicit, authorized review can accept the correction. A merge elsewhere
+does not prove that the conditions on the old revision were satisfied.
+
 ## Review overlapping edits on fast-forward main
 
 Use `result.delivery.overlap.show` for the exact report ID and revision of a
