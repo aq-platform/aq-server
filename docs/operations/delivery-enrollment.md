@@ -50,6 +50,31 @@ Watch AQ publish the task branch, open or recover the PR, observe all required c
 
 Expand the project enrollment only after these checks pass. When pausing a rollout, stop handing new attempts to the delivery path and reconcile the attempts that already hold grants. Preserve their PRs, merge evidence and routing binding during recovery.
 
+## Restore a saved delivery family after rollback
+
+Use `aq playbook source show --source-id delivery` to check the active
+predecessor (`active.artifact`) and the saved family (`latest.run`). Compare
+both to the rollout record. Restore all of the children and the parent from
+that exact authoring run with the owner's command.
+
+```sh
+aq playbook source restore --source-id delivery --run "$saved_run" \
+  --expected-artifact "$active_artifact"
+aq playbook source show --source-id delivery
+aq playbook catalog activations
+```
+
+The source must still have the same document, record and facts as the
+saved family. A newer authoring attempt, a different active predecessor or
+an already active target causes a conflict. After a lost response, read
+the source and bindings before deciding whether to retry. Check each child
+digest as well as the parent. Existing runs keep their pinned artifacts.
+
+If a pilot fails, verify that the target is still active and run
+`aq playbook source rollback --source-id delivery` once. Confirm the prior
+family is active and inspect in-flight work separately. Each rollback steps
+back another version.
+
 ## Enable a development environment separately
 
 Opt in each project's named deployment target and its approval policy. Use the recorded merge SHA to select a build, retain its immutable digest, dispatch the existing release mechanism and verify the running environment reports that revision or digest and passes readiness. Reconcile a delayed or repeated dispatch against the latest desired generation. Keep merge completion visible while a deployment waits or fails. Production promotion follows its own approval rule.

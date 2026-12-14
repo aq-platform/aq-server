@@ -2048,6 +2048,39 @@ fn section_nine_legacy_commands_are_deprecated() {
 }
 
 #[test]
+fn restore_publishes_the_saved_family_and_predecessor_fences() {
+    let registry = Registry::new(&actions()).unwrap();
+    let name = "playbook.source.restore";
+    let spec = registry.get(name).unwrap();
+    assert!(spec.agent.is_none());
+    assert_eq!(spec.grant, Some("playbook.author"));
+    let owner = spec.owner.unwrap();
+    let schema = params_schema(&owner, &BTreeMap::new(), name);
+    let published: Value =
+        serde_json::from_str(include_str!("../../../protocol/commands/v1/commands.json")).unwrap();
+    let command = published["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["name"] == name)
+        .unwrap();
+    assert_eq!(command["principals"]["owner"]["params_schema"], schema);
+    assert_eq!(
+        schema["required"],
+        json!(["source_id", "run", "expected_artifact"])
+    );
+    let body = json!({"run": 17, "expected_artifact": "preceding"});
+    let mut params = body.clone();
+    params["source_id"] = json!("delivery");
+    let forwarded = spec.forward(&owner, &request(params), None).unwrap();
+    assert_eq!(
+        (forwarded.method, forwarded.uri.as_str()),
+        ("POST", "/api/playbooks/sources/delivery/restore")
+    );
+    assert_eq!(forwarded.body, Some(body));
+}
+
+#[test]
 fn playbook_source_register_and_edit_publish_optional_callees_and_forward_them() {
     let registry = Registry::new(&actions()).unwrap();
     for (name, params, method, uri) in [
