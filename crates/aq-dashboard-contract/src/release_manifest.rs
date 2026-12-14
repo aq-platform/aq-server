@@ -57,6 +57,7 @@ const CAPABILITIES: &[&str] = &[
     "tasks.edit",
     "tasks.reprioritize",
     "tasks.route",
+    "tasks.cross_project_dependencies",
     "tasks.dependencies.add",
     "tasks.dependencies.remove",
     "tasks.delete",

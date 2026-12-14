@@ -396,6 +396,11 @@ impl TaskWork<'_> {
             },
         );
         if let Some(summary) = &summary {
+            // A caller with access to only one workspace receives the
+            // blocker counts but no task IDs from other workspaces.
+            if summary.unsatisfied_count() > 0 && readiness["state"] == "ready" {
+                readiness["state"] = json!("waiting");
+            }
             readiness["blocker_counts"] = summary.counts();
         }
         if let Some(supervised) = supervised {

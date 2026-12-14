@@ -4,9 +4,11 @@
 //!
 //! The all-project task list joins Graph's page to AQ's current owner and project bindings.
 pub mod attribution;
+pub mod cross_project;
 pub mod delivery;
 pub mod epic_retirement;
 pub mod history;
+pub mod hold_observation;
 pub mod knowledge_actions;
 pub mod list_states;
 pub mod overview;

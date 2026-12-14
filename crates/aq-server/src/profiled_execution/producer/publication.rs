@@ -119,6 +119,12 @@ pub(super) async fn publish(
     {
         return Ok(Outcome::TaskBlocked(code));
     }
+    if !aq_human_work::cross_project::lock_task(&mut tx, built.spec.task.task_id)
+        .await
+        .map_err(db)?
+    {
+        return Ok(Outcome::Unavailable);
+    }
     // SERIALIZABLE and the common task-claim index arbitrate schedulers.
     let slot_free = super::super::compute::free_locked(&mut tx, node, slot).await?;
     let task_held: bool = sqlx::query_scalar(

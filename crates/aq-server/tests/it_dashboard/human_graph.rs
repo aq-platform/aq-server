@@ -1,4 +1,5 @@
 //! Actual independent pinned Graph service + PostgreSQL, never browser mocks.
+mod cross_project;
 use crate::common;
 use aq_server::{
     agent_access::{AgentAccessConfig, Runtime, human},
