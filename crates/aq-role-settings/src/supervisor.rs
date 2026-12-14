@@ -88,6 +88,10 @@ limits! {
     credential_ttl_ms: HOUR_MS, SECOND_MS, WEEK_MS;
     /// How old a heartbeat may be before the session counts as stale.
     heartbeat_stale_ms: 120_000, SECOND_MS, DAY_MS;
+    /// The most serialized bytes of task facts added to one supervisor wake.
+    wake_task_context_max_bytes: 1536, 256, 2048;
+    /// The most bytes of the supervisor document installed in each turn.
+    document_max_bytes: 16_384, 1, 65_536;
     /// The most bytes of a supervisor's notes.
     notes_max_bytes: 65_536, 1, 16 * 1024 * 1024;
     /// The most actions one inspect read returns.
@@ -117,6 +121,20 @@ limits! {
     /// How long the host has for a whole operation (a deploy builds first)
     /// before the operation ends as `host_timeout`.
     server_control_timeout_ms: 1_800_000, 60 * SECOND_MS, DAY_MS;
+}
+
+impl SupervisorLimits {
+    /// Check the document that is installed in each supervisor turn.
+    pub fn validate_document(&self, markdown: &str) -> Result<(), String> {
+        if markdown.len() as u64 > self.document_max_bytes {
+            return Err(format!(
+                "The supervisor document is {} bytes, over the limit of {} bytes",
+                markdown.len(),
+                self.document_max_bytes
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// A request for the group: the fields it states. A field it leaves out keeps
@@ -168,6 +186,33 @@ impl Serialize for SupervisorLimitsChange {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn document_bytes_follow_the_setting_and_old_values_keep_the_default() {
+        let old: SupervisorLimits = serde_json::from_str(OLD_FORMAT).unwrap();
+        assert_eq!(old.document_max_bytes, 16_384);
+        assert!(old.validate_document(&"a".repeat(16_384)).is_ok());
+        assert!(old.validate_document(&"a".repeat(16_385)).is_err());
+        let custom = SupervisorLimits {
+            document_max_bytes: 4,
+            ..old
+        };
+        assert!(custom.validate_document("éé").is_ok());
+        assert!(
+            custom
+                .validate_document("ééa")
+                .unwrap_err()
+                .contains("limit of 4 bytes")
+        );
+        let change = SupervisorLimitsChange::from_request(serde_json::json!({
+            "document_max_bytes": 32_768, "wake_task_context_max_bytes": 1024
+        }))
+        .unwrap();
+        let resolved = change.resolve(custom).unwrap();
+        assert_eq!(resolved.document_max_bytes, 32_768);
+        assert_eq!(resolved.wake_task_context_max_bytes, 1024);
+        assert!(resolved.validate().is_ok());
+    }
 
     #[test]
     fn github_profile_is_opt_in_validated_and_preserved_by_partial_updates() {
@@ -238,6 +283,8 @@ mod tests {
                 120_000, 1_800_000
             ]
         );
+        assert_eq!(d.document_max_bytes, 16_384);
+        assert_eq!(d.wake_task_context_max_bytes, 1536);
         assert_eq!(d.validate(), Ok(()));
     }
 
