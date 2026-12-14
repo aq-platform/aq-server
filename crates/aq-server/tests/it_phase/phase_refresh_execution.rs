@@ -197,6 +197,12 @@ async fn actual_config_change_and_credential_rotation_deny_original_issue_replay
             }
         }
         config.intelligence = Some(std::sync::Arc::new(intelligence.load().unwrap()));
+        // Simulate a restarted daemon with this startup registry. Cloning Config
+        // alone keeps the previous daemon's live provider snapshot.
+        #[cfg(feature = "provider_records")]
+        {
+            config.provider_records = Default::default();
+        }
         f.c.env.env.state.config = std::sync::Arc::new(config);
         let (status, body) = common::selection::call(
             &aq_server::build_admin_router(f.c.env.env.state.clone()),
