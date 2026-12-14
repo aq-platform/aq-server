@@ -592,6 +592,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "aq-notification-service"
+version = "0.1.0"
+dependencies = [
+ "aq-delivery",
+ "aq-lifecycle-api",
+ "aq-notifications",
+ "aq-role-settings",
+ "aq-settings",
+ "async-trait",
+ "axum",
+ "chrono",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "sqlx-postgres",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
 name = "aq-notifications"
 version = "0.1.0"
 dependencies = [
@@ -1066,6 +1088,7 @@ dependencies = [
  "aq-login-store",
  "aq-machine-control",
  "aq-manual-sessions",
+ "aq-notification-service",
  "aq-notifications",
  "aq-observation-admission",
  "aq-observation-api",

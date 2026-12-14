@@ -5,6 +5,7 @@ use aq_lifecycle_api::Scope;
 use aq_notifications::{Delivery, Message, Payload, Route, Status};
 use serde::Serialize;
 use serde_json::{Value, json};
+use sha2::Digest as _;
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -24,7 +25,9 @@ pub struct Inbox {
 pub(crate) fn digest<T: Serialize>(v: &T) -> Result<String> {
     let mut value = serde_json::to_value(v)?;
     value.sort_all_objects();
-    Ok(crate::tokens::verifier(&serde_json::to_string(&value)?))
+    Ok(hex::encode(sha2::Sha256::digest(
+        serde_json::to_string(&value)?.as_bytes(),
+    )))
 }
 fn revision(v: u64) -> Result<i64> {
     if v == 0 || v > i64::MAX as u64 {
@@ -88,7 +91,7 @@ use operations::{Operation, Reservation};
 mod configuration;
 mod messages;
 impl Service {
-    pub(crate) fn now(&self) -> Result<u64> {
+    pub fn now(&self) -> Result<u64> {
         revision(
             (self.clock)()
                 .timestamp_millis()
