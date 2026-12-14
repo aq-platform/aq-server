@@ -183,6 +183,12 @@ async fn only_qualified_docker_runtime_offers_docker_only_credentials() {
     registry.revision += 1;
     registry.credentials[0].allowed_backends = vec![aq_selection::BackendKind::DockerLocal];
     config.intelligence = Some(std::sync::Arc::new(registry.load().unwrap()));
+    // Simulate a restarted daemon with this startup registry. Cloning Config
+    // alone keeps the previous daemon's live provider snapshot.
+    #[cfg(feature = "provider_records")]
+    {
+        config.provider_records = Default::default();
+    }
     c.c.env.env.state.config = std::sync::Arc::new(config);
     let app = aq_server::build_admin_router(c.c.env.env.state.clone());
     assert_eq!(
