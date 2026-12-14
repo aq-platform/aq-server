@@ -13,6 +13,8 @@ use serde_json::{Value, json};
 use std::path::Path;
 use uuid::Uuid;
 
+mod task_context;
+
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Delivery {
     sequence: u64,
@@ -118,7 +120,7 @@ fn inline_input(conversation: Uuid, page: &mail_inbox::Page, budget: usize) -> S
             end = offset + c.len_utf8();
         }
         let complete = end == body.len();
-        json!({
+        let mut message = json!({
             "message_id": m["message_id"], "cursor": m["cursor"],
             "sender": m["sender"], "body": &body[..end],
             "attachments": m["attachments"].as_array().map(|items| items.iter().map(|a| json!({"id": a["id"]})).collect::<Vec<_>>()).unwrap_or_default(),
@@ -127,7 +129,11 @@ fn inline_input(conversation: Uuid, page: &mail_inbox::Page, budget: usize) -> S
                 json!({"recipient": aq_supervisor_control::wire::recipient(conversation),
                     "message_id": m["message_id"], "offset": end.to_string(), "max_bytes": 16384})
             }
-        })
+        });
+        if let Some(context) = m.get("task_context") {
+            message["task_context"] = context.clone();
+        }
+        message
     }).collect();
     let next = (page.owner_cursor as u128) << 64 | page.inbox_cursor as u128;
     let envelope = json!({"recipient": aq_supervisor_control::wire::recipient(conversation),
@@ -265,6 +271,11 @@ impl Controller {
             delivery.save(&directory, None)?;
             self.delivery = Some(delivery);
             return Ok(());
+        }
+        // First bound the mail page, then spend only the task-context budget on it.
+        prepare_input(state.conversation, &mut page, &delivery)?;
+        if self.add_task_context(&mut page, limits).await.is_err() {
+            eprintln!("supervisor wake task context unavailable");
         }
         let line = prepare_input(state.conversation, &mut page, &delivery)?;
         let messages: Vec<_> = page

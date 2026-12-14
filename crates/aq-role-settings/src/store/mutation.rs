@@ -1,7 +1,4 @@
 use super::*;
-/// The most bytes of the supervisor document. The supervisor host installs
-/// each turn, with this text in it, as a file of at most 64 KiB.
-const SUPERVISOR_DOCUMENT_BYTES: usize = 16_384;
 /// Apply one change (see the crate documentation). `Error::Problems` when the
 /// resulting set is not valid, `Error::Conflict` when `expected_revision` is
 /// stale or the operation id was used for another request.
@@ -351,13 +348,10 @@ impl Candidate {
             }
             Change::SupervisorDocument(markdown) => {
                 self.validate_markdown("supervisor", markdown)?;
-                // It goes into every installed supervisor turn, which is bounded.
-                if markdown.len() > SUPERVISOR_DOCUMENT_BYTES {
-                    return Err(invalid(&format!(
-                        "The supervisor document is {} bytes, over the limit of {SUPERVISOR_DOCUMENT_BYTES} bytes",
-                        markdown.len()
-                    )));
-                }
+                self.state
+                    .supervisor_limits
+                    .validate_document(markdown)
+                    .map_err(|message| invalid(&message))?;
             }
             Change::DeliveryDocument(markdown) => self.validate_markdown("delivery", markdown)?,
             Change::DeliveryLimits(_) => self

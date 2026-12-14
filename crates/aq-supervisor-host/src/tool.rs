@@ -105,7 +105,7 @@ pub(crate) async fn execute(
 }
 
 /// [`execute`] against `url` with the bearer `token`.
-async fn execute_at(
+pub(crate) async fn execute_at(
     url: &reqwest::Url,
     token: &[u8],
     name: &str,
