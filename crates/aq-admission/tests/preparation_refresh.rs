@@ -501,7 +501,8 @@ fn credential_free_ollama_accepts_only_the_empty_endpoint_store() {
     let offered = &c.proposal.original.offered.offer;
     assert!(offered.manifest.credentials.is_empty());
     let endpoint = &c.accepted.lease.materials[0];
-    endpoint.validate_offer(offered, 1600).unwrap();
+    assert!(endpoint.validate_offer(offered, 1600).is_err());
+    endpoint.validate_prepared_offer(offered, 1600).unwrap();
     endpoint
         .verify_material(&offered.binding, b"{}", 1600)
         .unwrap();
@@ -522,7 +523,10 @@ fn credential_free_ollama_accepts_only_the_empty_endpoint_store() {
             "profile" => material.credential_profile = reference("other"),
             _ => material.provider = aq_admission::Label::new("openai").unwrap(),
         }
-        assert!(material.validate_offer(offered, 1600).is_err(), "{wrong}");
+        assert!(
+            material.validate_prepared_offer(offered, 1600).is_err(),
+            "{wrong}"
+        );
         assert!(
             invalid.validate_for(&c.accept, &c.proposal).is_err(),
             "{wrong}"
@@ -547,5 +551,5 @@ fn ollama_rejects_an_otherwise_valid_login_backed_manifest() {
     lease.material_digest = Digest::of(b"xx");
     offer.validate().unwrap();
     lease.validate().unwrap();
-    assert!(lease.validate_offer(&offer, 1600).is_err());
+    assert!(lease.validate_prepared_offer(&offer, 1600).is_err());
 }

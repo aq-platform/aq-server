@@ -73,7 +73,8 @@ delivery checks to the machine's local endpoint record. It seals that record
 and revision in the selection and rechecks the current route and tag before
 execution. OpenAI and other credentials are never used to launch this route.
 
-The existing one-material preparation protocol uses a `local-endpoint`
+Only phase-based preparation supports this route. Legacy credential-only
+grants keep their published validation rules. The worker obtains a `local-endpoint`
 lease with the two literal bytes `{}`. This is an empty OpenCode store.
 The worker and server verify the profile, purpose, length and digest.
 The lease has no login lineage and cannot write back an account. The

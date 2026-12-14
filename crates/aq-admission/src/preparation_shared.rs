@@ -484,7 +484,7 @@ impl AcceptedReceipt {
                 && m.provider.as_str() == p.choice.model.provider.as_str()
                 && m.account_reference.as_str() == p.choice.account_reference.as_str()
                 && m.endpoint_reference.as_str() == p.choice.endpoint_reference.as_str()
-                && m.matches_manifest(&p.original.offered.offer.manifest)
+                && m.validate_prepared_offer(&p.original.offered.offer, l.issued_at_ms).is_ok()
                 && m.issued_at_ms <= l.issued_at_ms
                 && m.expires_at_ms >= l.expires_at_ms,
             "phase original material scope",

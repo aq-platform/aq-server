@@ -411,7 +411,9 @@ async fn opencode_ollama_installs_the_empty_endpoint_store_without_login_or_writ
     cfg.delivery_mode = None;
     configure_material_delivery(&mut f, intelligence).await;
     let lease = issue_opencode(&f, None);
-    lease.validate_offer(&f.profiled.offer, NOW).unwrap();
+    lease
+        .validate_prepared_offer(&f.profiled.offer, NOW)
+        .unwrap();
     let request = prepare_with(&f, lease.clone()).await;
     let c = Case {
         f,

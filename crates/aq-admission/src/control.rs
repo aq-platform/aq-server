@@ -183,22 +183,36 @@ impl InitialGrantDelivery {
                 && same(&g.materials, &plan.materials)?,
             "original grant correlation",
         )?;
-        let manifest = &offer.offered.offer.manifest;
-        let expected = manifest.credentials.len() + usize::from(crate::local_ollama(manifest));
         require(
-            expected == g.materials.len()
-                && manifest.credentials.iter().all(|secret| {
-                    g.materials.iter().any(|lease| {
-                        secret.credential_profile == lease.credential_profile
-                            && secret.purpose.as_str() == lease.purpose.as_str()
-                    })
-                }),
+            offer.offered.offer.manifest.credentials.len() == g.materials.len()
+                && offer
+                    .offered
+                    .offer
+                    .manifest
+                    .credentials
+                    .iter()
+                    .all(|secret| {
+                        g.materials.iter().any(|lease| {
+                            secret.credential_profile == lease.credential_profile
+                                && secret.purpose.as_str() == lease.purpose.as_str()
+                        })
+                    }),
             "complete manifest credential coverage",
         )?;
         require(
-            g.materials
-                .iter()
-                .all(|lease| lease.matches_manifest(manifest)),
+            g.materials.iter().all(|lease| {
+                lease.provider.as_str() == offer.offered.offer.manifest.model.provider.as_str()
+                    && offer
+                        .offered
+                        .offer
+                        .manifest
+                        .credentials
+                        .iter()
+                        .any(|secret| {
+                            secret.credential_profile == lease.credential_profile
+                                && secret.purpose.as_str() == lease.purpose.as_str()
+                        })
+            }),
             "material profile/provider/purpose matches manifest",
         )?;
         require(
