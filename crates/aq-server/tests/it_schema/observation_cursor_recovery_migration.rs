@@ -5,7 +5,7 @@ use aq_server::{
 };
 use uuid::Uuid;
 
-const RECOVERY_FORMAT: u32 = 285;
+const RECOVERY_FORMAT: u32 = 289;
 
 #[tokio::test]
 async fn upgrade_preserves_owner_cursor_and_receipt_without_synthesizing_a_gap() {
