@@ -17,7 +17,13 @@ pub const MAX_LIMIT: usize = 100;
 const OTHER_KIND_RANK: u8 = 7;
 /// Notification families eligible for dismissal. The server must additionally
 /// check current revisions, affected kinds, authorization and unresolved gates.
-const DISMISSIBLE_PREFIXES: [&str; 4] = ["result:", "internal_work:", "operation:", "worker:"];
+const DISMISSIBLE_PREFIXES: [&str; 5] = [
+    "question:",
+    "result:",
+    "internal_work:",
+    "operation:",
+    "worker:",
+];
 
 pub fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= MAX_ID_BYTES && id.bytes().all(|b| b.is_ascii_graphic())
@@ -56,9 +62,14 @@ pub fn filter_dismissed(
 ) {
     let before = data.attention.len();
     for item in &mut data.attention {
-        item.dismissible = dismissible(&item.id)
-            && !matches!(item.kind, AttentionKind::Decision | AttentionKind::Question)
-            && !matches!(item.subject.kind.as_str(), "decision" | "question")
+        let eligible = match (&item.kind, item.subject.kind.as_str()) {
+            (AttentionKind::Question, "question") => item.id.starts_with("question:"),
+            (AttentionKind::Question | AttentionKind::Decision, _)
+            | (_, "decision" | "question") => false,
+            _ => !item.id.starts_with("question:"),
+        };
+        item.dismissible = eligible
+            && dismissible(&item.id)
             && !gates.contains(&item.subject.id)
             && !protected.contains(&item.id);
     }
@@ -199,18 +210,13 @@ mod tests {
     }
 
     #[test]
-    fn only_informational_entries_can_be_cleared() {
+    fn question_reminders_and_informational_entries_can_be_cleared() {
+        assert!(dismissible("question:abc:def"));
         assert!(dismissible("result:abc:def"));
         assert!(dismissible("internal_work:abc"));
         assert!(dismissible("operation:abc:def"));
         assert!(dismissible("worker:abc:def"));
-        for id in [
-            "decision:abc:def",
-            "question:abc",
-            "blocked:abc",
-            "",
-            "result: with space",
-        ] {
+        for id in ["decision:abc:def", "blocked:abc", "", "result: with space"] {
             assert!(!dismissible(id), "{id}");
         }
         assert!(!dismissible(&format!(
@@ -393,7 +399,8 @@ mod tests {
         let overview = sources.overview([], false);
         assert_eq!(ids(&overview.attention), ["decision:1", "question:1"]);
         assert_eq!(overview.counts.needs_you.value, Some(2));
-        assert!(overview.attention.iter().all(|item| !item.dismissible));
+        assert!(!overview.attention[0].dismissible);
+        assert!(overview.attention[1].dismissible);
         for kind in [
             "internal_work",
             "failed",

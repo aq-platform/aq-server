@@ -1,15 +1,13 @@
 # Needs-you attention list and dismissal
 
-Implemented server contract for task 602c3994, based on the proposed dashboard
-contract at aq-dashboard commit 11349ba. Dashboard controls are a separate task.
+Owners can clear an open question's reminder from Overview without answering
+it. The question stays open in Decisions and still counts toward its badge.
+Use the displayed `question:<decision_id>:<project_id>` and revision. A missing,
+answered or changed question returns 409 `attention_revision_changed`.
 
-**Since owner decision 2026-12-09 the list holds what the owner answers:**
-review decisions and open questions, which are never dismissible, plus
-`sandbox_admission_deferred` workers (id `worker:…`, dismissible as before).
-Failed results, failed internal work, blocked tasks, offline workers and
-uncertain operations are no longer attention entries; they stay on their own
-reads. An answered question leaves the list because it is answered. The
-endpoint below keeps working for older clients, and its rules are unchanged.
+Pending review decisions stay visible. Workers with deferred sandbox admission
+can be dismissed when the server offers the control. Clients should require both
+the capability and the individual entry's `dismissible: true` flag.
 
 `GET /api/v1/bootstrap` advertises `attention.dismiss`. It is enabled for owners.
 Owner authorization is checked against current server state on **every** call,
@@ -36,10 +34,10 @@ A successful response is HTTP 200:
 Repeating a dismissal returns the **same record**, including the original
 `dismissed_at_ms`. A current subject with a different revision returns 409
 `attention_revision_changed`, even if the requested revision was previously
-dismissed. An already-gone subject succeeds. Malformed IDs or revision bodies
+dismissed. An already-gone informational subject succeeds. Malformed IDs or revision bodies
 are rejected with 422. Missing `expected_revision` is invalid.
 
-Decisions, questions, and internal work directed at decisions or questions
+Review decisions and internal work directed at decisions or questions
 return 409 `attention_not_dismissible`. So do notifications whose subject is a
 pending review gate (including failed results and tasks with pending reviews).
 Pending requests stay protected until their owner resolves them; passage of

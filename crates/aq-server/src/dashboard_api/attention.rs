@@ -1,10 +1,10 @@
-//! The complete "Needs you" list (View All) and clearing an informational entry.
+//! The complete "Needs you" list (View All) and clearing a reminder.
 //!
 //! The list is the overview's own attention list, read through the same owners and
 //! the same cleared-state filter, so the overview count and this list cannot
 //! disagree. Clearing records a per-user notification state only: it never
-//! resolves, approves or cancels the record behind the entry, and an entry that
-//! needs a decision cannot be cleared at all.
+//! resolves, approves or cancels the record behind the entry, and a pending
+//! review gate cannot be cleared.
 use super::{
     DashboardRequest, MountedOwners, ReadQuery, aggregation, contract::attention as view,
     contract::*, service::auth, *,
@@ -173,7 +173,7 @@ async fn clear(
             }
             row.map(|r| r.get::<String, _>("revision"))
         }
-        "result" => {
+        "result" | "question" => {
             let project: Uuid = parts
                 .next()
                 .ok_or(Error::Invalid)?
@@ -182,15 +182,22 @@ async fn clear(
             if parts.next().is_some() || project.is_nil() {
                 return Err(Error::Invalid);
             }
-            // Read the exact retained subject, not a bounded overview sample.
-            let row = sqlx::query("SELECT r.report_digest,l.execution_spec#>>'{lifecycle,project_id}' AS project FROM profiled_result_reports r JOIN profiled_launches l USING(attempt_id) WHERE r.report_id=$1 FOR SHARE OF r")
+            if kind == "question" {
+                // Only hide a real, currently open question at the displayed revision.
+                let revision: String = sqlx::query_scalar("SELECT decision_revision::text FROM question_decisions WHERE decision_id=$1 AND project_id=$2 AND state='pending' FOR SHARE")
+                    .bind(subject).bind(project).fetch_optional(&mut *tx).await?.ok_or(Error::RevisionChanged)?;
+                Some(revision)
+            } else {
+                // Read the exact retained subject, not a bounded overview sample.
+                let row = sqlx::query("SELECT r.report_digest,l.execution_spec#>>'{lifecycle,project_id}' AS project FROM profiled_result_reports r JOIN profiled_launches l USING(attempt_id) WHERE r.report_id=$1 FOR SHARE OF r")
                 .bind(subject).fetch_optional(&mut *tx).await?;
-            if let Some(row) = &row
-                && row.get::<String, _>("project") != project.to_string()
-            {
-                return Err(Error::Invalid);
+                if let Some(row) = &row
+                    && row.get::<String, _>("project") != project.to_string()
+                {
+                    return Err(Error::Invalid);
+                }
+                row.map(|r| format!("sha256:{}", r.get::<String, _>("report_digest")))
             }
-            row.map(|r| format!("sha256:{}", r.get::<String, _>("report_digest")))
         }
         "worker" | "operation" => {
             let project = parts.next().ok_or(Error::Invalid)?;
