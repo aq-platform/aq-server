@@ -125,28 +125,34 @@ pub async fn compile(
         (execution.environment.clone(), false)
     };
     #[cfg(feature = "project_environments")]
+    let postgres = crate::task_workspace_resume::hosted_environment(&binding.allowed_environments);
+    #[cfg(feature = "project_environments")]
     let (catalog, environment, workspace_alternative) = {
         let catalog = super::super::definitions::catalog(state, &state.store.pool).await?;
         let (pool, pinned) = (&state.store.pool, execution.environment.as_deref());
-        let hosted = workspace
-            .read_only_git
-            .then_some(crate::task_workspace_resume::HOSTED_ENVIRONMENT);
+        let hosted = workspace.read_only_git.then_some(postgres);
         let needs_pg17 = requirements.iter().any(|c| c == "postgres_17")
             && workspace.service_needs().iter().any(|s| s == "postgres");
         if hosted.is_some() || needs_pg17 {
-            let environment = crate::task_workspace_resume::HOSTED_ENVIRONMENT;
+            let listed = snapshot
+                .harnesses
+                .iter()
+                .find(|h| catalog.is_admitted(postgres, &h.environment));
             let ready = execution
                 .confinement
                 .execution_confinement()
                 .require_container
-                && binding
-                    .allowed_environments
-                    .iter()
-                    .any(|e| e == environment)
-                && match snapshot.target {
-                    aq_selection::ExecutionTarget::Worker { boot_id, .. } => {
-                        crate::task_workspace_resume::hosted_template_ready(pool, node, boot_id)
-                            .await?
+                && binding.allowed_environments.iter().any(|e| e == postgres)
+                && match (&snapshot.target, listed) {
+                    (aq_selection::ExecutionTarget::Worker { boot_id, .. }, Some(h)) => {
+                        crate::task_workspace_resume::hosted_template_ready(
+                            pool,
+                            node,
+                            *boot_id,
+                            binding.project_id,
+                            &h.environment,
+                        )
+                        .await?
                     }
                     _ => false,
                 };
@@ -277,7 +283,7 @@ pub async fn compile(
             // The admitted hosted template is the one qualified for v17.
             // A generic postgres service alone proves no specific version.
             pg17: workspace.service_needs().iter().any(|s| s == "postgres")
-                && environment == crate::task_workspace_resume::HOSTED_ENVIRONMENT,
+                && environment == postgres,
             // Placement checked the label. The digest check below filters
             // the selected worker's actual inventory, including on retries.
             browser: services.iter().any(|s| s == "browser"),
@@ -336,10 +342,7 @@ pub async fn compile(
             h.capabilities.iter().any(|c| {
                 c.version == 1
                     && c.id.as_str() == aq_selection::ConfinementMode::Container.capability()
-            }) && catalog.is_admitted(
-                crate::task_workspace_resume::HOSTED_ENVIRONMENT,
-                &h.environment,
-            )
+            }) && catalog.is_admitted(postgres, &h.environment)
         });
         if harnesses.is_empty() {
             return Err(hosted_unavailable(state, context.revision.task_id, project).await);

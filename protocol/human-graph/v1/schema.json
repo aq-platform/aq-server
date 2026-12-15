@@ -3926,7 +3926,8 @@
             "properties": {
               "code": {
                 "enum": [
-                  "platform_text_missing"
+                  "platform_text_missing",
+                  "hosted_environment_identity_conflict"
                 ]
               },
               "environment": {

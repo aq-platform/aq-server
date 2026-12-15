@@ -18,6 +18,7 @@ pub use harnesses::{Running, boot_adapter, listed};
 pub mod commands;
 pub mod git;
 mod store;
+pub use store::admitted_definition;
 pub mod worker;
 
 /// What the boot config holds: each definition's exact reference and body,
