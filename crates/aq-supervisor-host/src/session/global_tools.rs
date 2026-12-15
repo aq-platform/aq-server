@@ -21,11 +21,7 @@ impl Controller {
             // Adoption checks the recorded instance before terminating it.
             self.adopt(&state).await?.stop().await?;
         }
-        self.kill_native()?;
-        ensure!(
-            self.stop_proven().await?,
-            "requested restart stop proof pending"
-        );
+        // restart proves the native stop before recording the request or launching.
         // An explicit restart supersedes any idle-only renewal request.
         // Fresh restarts enter the shared archive/startup path in restart().
         state.renewal = None;
