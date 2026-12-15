@@ -5,6 +5,44 @@ use super::*;
 use aq_admission::{ArtifactRef, transport::StopReason};
 use aq_delivery::commands::{GitTarget, SocketGit, task_branch};
 
+// The docker-local driver emits this exact claim while staging the private
+// Git pack, before it connects to the daemon or creates a sandbox. A generic
+// runner failure, especially a copy-back refusal, cannot establish this.
+const GIT_COPY_BOUND: &str =
+    "Changes: none; Runner failure: Git source exceeds the sandbox copy bound";
+
+/// Corroborate the specific launch failure with the server's frozen scope
+/// and the worker's reports. These checks only narrow eligibility. Custody
+/// still requires the verified export and both live Git checks below.
+async fn failed_git_staging(
+    tx: &mut Transaction<'_, Postgres>,
+    attempt: Uuid,
+    node: Uuid,
+) -> Result<bool> {
+    sqlx::query_scalar(
+        r#"SELECT EXISTS(
+            SELECT FROM profiled_launches l
+            JOIN task_workspace_offer_fences f USING(attempt_id)
+            JOIN profiled_started_receipts started USING(attempt_id)
+            JOIN profiled_stopped_receipts stopped USING(attempt_id)
+            JOIN attempt_service_provisioning s USING(attempt_id)
+            WHERE l.attempt_id=$1 AND started.node_id=$2 AND stopped.node_id=$2
+              AND l.graph_task_observation#>'{native_offer,workspace_required}'='true'::jsonb
+              AND f.scope='{"read_only_git":true,"sources":[],"services":[],
+                "task_needs":[{"service":"postgres"}],"available_services":["postgres"]}'::jsonb
+              AND s.report='started' AND (s.evidence #- '{services,0,detail}')=
+                '{"workspace_required":true,"backend":"docker_local","services":[
+                  {"service":"postgres","status":"unavailable","reason":"required_service_unavailable"}]}'::jsonb
+              AND NOT EXISTS(SELECT FROM attempt_service_provisioning
+                             WHERE attempt_id=$1 AND report='launch_closure'))"#,
+    )
+    .bind(attempt)
+    .bind(node)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(db)
+}
+
 /// Called under the current report, settlement, attempt and authority locks.
 pub(super) async fn receipt(
     state: &AppState,
@@ -18,12 +56,11 @@ pub(super) async fn receipt(
     let Some(runtime) = &state.source_retention else {
         return Ok(None);
     };
+    let conclusion = report.conclusion.as_str();
     if !matches!(report.outcome, ProcessOutcome::Failed)
         || !matches!(report.stop.reason, StopReason::Reconciliation)
-        || !report
-            .conclusion
-            .as_str()
-            .starts_with("Outcome: blocked; Changes: none; Copied: none; ")
+        || !(conclusion.starts_with("Outcome: blocked; Changes: none; Copied: none; ")
+            || conclusion == GIT_COPY_BOUND)
         || !report.source_receipt_ids.is_empty()
         || !report.pending_effect_ids.is_empty()
         || report.supersedes.is_some()
@@ -33,6 +70,11 @@ pub(super) async fn receipt(
             .await
             .map_err(db)?
             != Some("delivery_policy_held")
+    {
+        return Ok(None);
+    }
+    if conclusion == GIT_COPY_BOUND
+        && !failed_git_staging(tx, attempt, view.identity.node_id).await?
     {
         return Ok(None);
     }
