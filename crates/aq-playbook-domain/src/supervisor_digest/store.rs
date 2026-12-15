@@ -150,6 +150,7 @@ const SUPERVISORS: &str = "
 SELECT i.conversation_id,i.project_id,COALESCE(p.label,'global') AS label,c.session_id,
  s.phase,s.heartbeat_at_ms,COALESCE(s.restarts,0) AS restarts,s.last_error,
  (SELECT min(m.created_at_ms) FROM mailbox_messages m WHERE m.thread_id=i.inbox_id AND m.cursor<=s.inbox_cursor
+  AND (m.sender->>'kind' IS DISTINCT FROM 'system' OR m.sender->>'component' IS DISTINCT FROM 'delivery_wait')
   AND NOT EXISTS(SELECT 1 FROM supervisor_inbox_receipts r WHERE r.message_id=m.message_id)) AS unread_since_ms,
  (SELECT max(a.recorded_at_ms) FROM command_audit a WHERE a.caller_kind='supervisor' AND a.caller_id=c.session_id) AS last_command_ms,
  d.unchanged_since_ms

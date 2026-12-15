@@ -348,7 +348,8 @@ async fn the_supervisor_limits_are_defaulted_validated_and_fenced_over_http() {
     const PATH: &str = "/api/settings/supervisor-limits";
     let f = started().await;
     let defaults = json!({
-        "digest_interval_ms": 600000, "digest_no_progress_ms": 1800000,
+        "digest_interval_ms": 600000, "event_wake_interval_ms": 600000,
+        "digest_no_progress_ms": 1800000,
         "digest_repeat_failures": 5, "digest_operation_running_ms": 900000,
         "digest_throughput_window_ms": 21600000, "digest_throughput_drop_pct": 50,
         "digest_stale_finding_ms": 3600000, "digest_repeat_overrides": 3,
@@ -371,6 +372,7 @@ async fn the_supervisor_limits_are_defaulted_validated_and_fenced_over_http() {
     let mut changed = defaults.clone();
     changed["inputs_per_hour"] = json!(0);
     changed["digest_interval_ms"] = json!(60000);
+    changed["event_wake_interval_ms"] = json!(0);
     changed["wake_task_context_max_bytes"] = json!(1024);
     changed["document_max_bytes"] = json!(32768);
     let put = json!({"limits": changed, "expected_revision": "0",
@@ -394,6 +396,7 @@ async fn the_supervisor_limits_are_defaulted_validated_and_fenced_over_http() {
         (limits.inputs_per_hour, limits.digest_interval_ms),
         (0, 60000)
     );
+    assert_eq!(limits.event_wake_interval_ms, 0);
     assert_eq!(revision.to_string(), saved["revision"].as_str().unwrap());
     assert_eq!(limits.wake_task_context_max_bytes, 1024);
     assert_eq!(limits.document_max_bytes, 32768);
@@ -452,6 +455,7 @@ async fn the_supervisor_limits_are_defaulted_validated_and_fenced_over_http() {
     assert_eq!(now["limits"]["inspect_actions"], 7);
     assert_eq!(now["limits"]["digest_interval_ms"], 60000);
     assert_eq!(now["limits"]["inputs_per_hour"], 0);
+    assert_eq!(now["limits"]["event_wake_interval_ms"], 0);
     assert_eq!(now["limits"]["wake_task_context_max_bytes"], 1024);
     assert_eq!(now["limits"]["document_max_bytes"], 32768);
 }

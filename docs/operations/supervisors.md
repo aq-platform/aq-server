@@ -8,6 +8,21 @@ periodic digests stay separate. The terminal is read-only.
 The controller adopts a live tmux instance after restart, resumes a crashed CLI,
 and renews context at idle points. Settings control digest and delivery limits,
 crash-loop handling, context renewal, credential leases, and rolling retention.
+
+The supervisor limit `event_wake_interval_ms` sets the minimum interval between
+ordinary event inputs (default 600000 ms, maximum one week; 0 disables batching).
+The first event can wake immediately. Later pending events share the next bounded
+inline input, with continuation reads when the terminal or page limit is reached.
+Owner messages, central-supervisor replies and owner answers to supervisor
+questions bypass both this interval and the hourly input throttle at the next idle
+point. They can release pending events along with their input. Owner-only inputs
+do not move the event deadline. Escalation replies bypass even a full event
+page; a separate delivery cursor preserves the queued events. The deadline
+survives controller adoption.
+AQ-managed publication conflicts, launch closure and replacement evidence waits
+do not trigger inputs or hold findings in digests; their notices remain readable
+in the inbox. Holds needing a retry or publication decision still wake normally.
+
 Stop revokes credentials after proving tmux and the native UID's processes gone.
 
 Wake mail includes a bounded `task_context` snapshot for named tasks: current

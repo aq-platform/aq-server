@@ -61,6 +61,8 @@ macro_rules! limits {
 limits! {
     /// How often the digest is typed into a supervisor session; 0 is off.
     digest_interval_ms: 600_000, 0, WEEK_MS;
+    /// Minimum interval between event inputs; 0 delivers events without batching.
+    event_wake_interval_ms: 600_000, 0, WEEK_MS;
     /// How long a project may show no progress before the digest says so.
     digest_no_progress_ms: 1_800_000, SECOND_MS, WEEK_MS;
     /// How many repeated failures of one kind the digest reports.
@@ -250,6 +252,7 @@ mod tests {
         assert_eq!(
             [
                 d.digest_interval_ms,
+                d.event_wake_interval_ms,
                 d.digest_no_progress_ms,
                 d.digest_repeat_failures,
                 d.digest_operation_running_ms,
@@ -278,9 +281,9 @@ mod tests {
                 d.server_control_timeout_ms,
             ],
             [
-                600_000, 1_800_000, 5, 900_000, 21_600_000, 50, 3_600_000, 3, 30, 2, 3, 150_000,
-                3_600_000, 120_000, 65_536, 50, 100, 16_384, 200, 200, 5000, 0, 0, 0, 300_000,
-                120_000, 1_800_000
+                600_000, 600_000, 1_800_000, 5, 900_000, 21_600_000, 50, 3_600_000, 3, 30, 2, 3,
+                150_000, 3_600_000, 120_000, 65_536, 50, 100, 16_384, 200, 200, 5000, 0, 0, 0,
+                300_000, 120_000, 1_800_000
             ]
         );
         assert_eq!(d.document_max_bytes, 16_384);
@@ -292,6 +295,7 @@ mod tests {
     fn the_off_limits_accept_zero_and_the_others_do_not() {
         let off = [
             "digest_interval_ms",
+            "event_wake_interval_ms",
             "inputs_per_hour",
             "crashloop_restarts",
             "context_renew_tokens",

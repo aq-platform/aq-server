@@ -30,7 +30,9 @@ impl Owner {
         sqlx::query_scalar(
             "SELECT count(*) FROM mailbox_messages m
              JOIN supervisor_conversation_ids c ON c.inbox_id=m.thread_id
-             WHERE c.conversation_id=$1 AND starts_with(m.body,$2)",
+             WHERE c.conversation_id=$1 AND starts_with(m.body,$2)
+               AND m.sender->>'kind'='system'
+               AND m.sender->>'component'='supervisor_question_answer'",
         )
         .bind(conversation)
         .bind(format!(
