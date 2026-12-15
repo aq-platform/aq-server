@@ -283,7 +283,11 @@ impl Service {
             Stage::Pending(_) => return Err(Error::Unknown),
             Stage::Fresh => {}
         }
-        let runs = self.delivery_runs()?;
+        let namespace = self.execution_namespace();
+        let runs = DeliveryRuns {
+            namespace: &namespace,
+            ..self.delivery_runs()?
+        };
         let prepared = match runs
             .prepare(
                 &mut tx,

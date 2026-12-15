@@ -271,6 +271,12 @@ impl DeliveryRuns<'_> {
             Ok(subject) => subject,
             Err(reason) => return Ok(Err(delivery_decisions::refused(reason))),
         };
+        if intent.authority.scope != "project"
+            && (subject.project != self.namespace.project_id
+                || subject.workspace != self.namespace.workspace_id)
+        {
+            return Err(Error::Forbidden);
+        }
         let (task, latest) = subject
             .result
             .as_ref()

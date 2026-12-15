@@ -62,12 +62,15 @@ fn decision_subject(input: &Value) -> Result<(Uuid, Uuid)> {
 
 impl Service {
     /// What `input` names, with a resultless task told apart by the Graph.
-    async fn named(&self, input: &Value) -> Result<std::result::Result<(Uuid, Latest), &str>> {
+    async fn named(&self, intent: &Intent) -> Result<std::result::Result<(Uuid, Latest), &str>> {
         let own = (self.workspace_id(), self.project_id());
         let routing = self.installation_routing || cfg!(feature = "scoped_playbooks");
         Ok(
-            match decisions::named(&*self.delivery, input, own, routing).await? {
-                Named::Latest { task, latest } => Ok((task, latest)),
+            match decisions::named(&*self.delivery, &intent.input, own, routing).await? {
+                Named::Latest { task, latest } => {
+                    self.check_target(intent, (latest.workspace_id, latest.project_id))?;
+                    Ok((task, latest))
+                }
                 Named::Refused(reason) => Err(reason),
                 Named::Resultless(task) => match self.ports()?.graph.node(own.0, task).await? {
                     Some(_) => Err("unknown_result"),
@@ -171,8 +174,7 @@ impl Service {
         tx: &mut Transaction<'_, Postgres>,
         intent: &Intent,
     ) -> Result<std::result::Result<(Uuid, Uuid), HostResult>> {
-        let input = &intent.input;
-        let (task, latest) = match self.named(input).await? {
+        let (task, latest) = match self.named(intent).await? {
             Ok(named) => named,
             Err(reason) => return Ok(Err(decisions::refused(reason))),
         };
@@ -214,7 +216,7 @@ impl Service {
             tx.commit().await?;
             return Ok(retained);
         }
-        let (task, latest) = match self.named(&intent.input).await? {
+        let (task, latest) = match self.named(intent).await? {
             Ok(named) => named,
             Err("stale_result") => return Err(Error::Conflict),
             Err(_) => return Err(Error::Invalid),
@@ -253,6 +255,7 @@ impl Service {
         }
         let input = &intent.input;
         let project = Uuid::parse_str(text(input, "project")?).map_err(|_| Error::Invalid)?;
+        self.check_target(intent, (self.workspace_id(), project))?;
         self.authorize_notification_project(project).await?;
         let origin = delivery_runs::origin(&mut tx, &self.namespace, &intent.run).await?;
         let (key, body) =
