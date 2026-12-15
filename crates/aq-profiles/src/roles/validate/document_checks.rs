@@ -161,6 +161,11 @@ fn check_candidate(r: &mut Report<'_>, c: &super::super::Candidate, field: &str)
         }
     }
     r.harnesses(field, &c.harnesses);
+    if let Some(approval) = &c.routing
+        && let Err(problem) = approval.check(&c.harnesses)
+    {
+        r.add(field, problem);
+    }
     check_candidate_harnesses(r, c, field);
 }
 fn check_candidate_harnesses(r: &mut Report<'_>, c: &super::super::Candidate, field: &str) {

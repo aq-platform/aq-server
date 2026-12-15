@@ -129,18 +129,21 @@ fn intelligence_document_parses() {
         profile.candidates,
         vec![
             Candidate {
+                routing: None,
                 provider: "anthropic".into(),
                 model: "claude-sonnet-5-5".into(),
                 reasoning: "high".into(),
                 harnesses: vec!["claude".into()],
             },
             Candidate {
+                routing: None,
                 provider: "openai".into(),
                 model: "gpt-6".into(),
                 reasoning: "medium".into(),
                 harnesses: vec!["codex".into()],
             },
             Candidate {
+                routing: None,
                 provider: "openai".into(),
                 model: "gpt-6".into(),
                 reasoning: "default".into(),
@@ -545,5 +548,68 @@ fn source_export_orphan_age_defaults_without_digest_changes_and_is_bounded() {
                 .unwrap_err()
                 .contains("source export orphan age")
         );
+    }
+}
+
+const QUALIFIED: &str = "---
+id: standard-high
+name: Standard high
+description: Profile with routing approvals.
+---
+## Candidates
+| provider | model | reasoning | harnesses | max_risk | capabilities |
+|---|---|---|---|---|---|
+| anthropic | claude-sonnet-5-5 | high | claude | very_high | checkout_write, git_history |
+| openai | gpt-6 | medium | codex |  |  |
+| ollama | ollama/qwen3.8:27b-96k | default | opencode | low |  |
+";
+
+#[test]
+fn approval_is_bound_to_the_exact_candidate_and_round_trips() {
+    let profile = parse_intelligence(QUALIFIED).unwrap();
+    assert_eq!(profile.to_markdown(), QUALIFIED);
+    let mut rows = profile.candidates.clone();
+    rows.reverse();
+    let approval = rows[2].routing.as_ref().unwrap();
+    assert_eq!(approval.max_risk, "very_high");
+    assert_eq!(approval.capabilities, ["checkout_write", "git_history"]);
+    assert_eq!(rows[2].harnesses, ["claude"]);
+    assert!(rows[1].routing.is_none());
+    assert!(rows[0].routing.as_ref().unwrap().capabilities.is_empty());
+    let json = serde_json::to_value(&profile).unwrap();
+    assert_eq!(json["candidates"][0]["routing"]["max_risk"], "very_high");
+    assert!(json["candidates"][1].get("routing").is_none());
+    assert_eq!(
+        serde_json::from_value::<Intelligence>(json).unwrap(),
+        profile
+    );
+}
+
+#[test]
+fn legacy_candidates_have_no_implicit_approval_or_new_fields() {
+    let p = parse_intelligence(INTELLIGENCE).unwrap();
+    assert!(p.candidates.iter().all(|c| c.routing.is_none()));
+    assert!(!serde_json::to_string(&p).unwrap().contains("routing"));
+    assert!(!p.to_markdown().contains("max_risk"));
+    assert_eq!(parse_intelligence(&p.to_markdown()).unwrap(), p);
+}
+
+#[test]
+fn partial_or_ambiguous_approvals_are_rejected() {
+    for (old, bad) in [
+        ("| capabilities |", "|"),
+        ("| very_high |", "| |"),
+        ("| very_high |", "| extremely_high |"),
+        ("| claude |", "| claude, codex |"),
+        ("| claude |", "| |"),
+        ("checkout_write", "git_history"),
+        ("checkout_write", "checkout-write"),
+        ("checkout_write", "Browser"),
+        ("checkout_write", "x01234567890123456789012345678901"),
+        ("checkout_write", "a,b,c,d,e,f,g,h,i,j,k,l"),
+        ("| low |  |", "|"),
+    ] {
+        let input = QUALIFIED.replace(old, bad);
+        assert!(parse_intelligence(&input).is_err(), "accepted {bad}");
     }
 }
