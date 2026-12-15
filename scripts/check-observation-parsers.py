@@ -260,24 +260,78 @@ def check(args):
 # ------------------------------------------------------------ qualification
 
 
-def transcript_facts(harness, data):
+def codex_sample(row):
+    if not isinstance(row, dict):
+        raise Refused("missing Codex call counters")
+    fields = ("input_tokens", "output_tokens", "cached_input_tokens", "cache_write_input_tokens",
+              "reasoning_output_tokens", "total_tokens")
+    sample = tuple(row.get(key) for key in fields)
+    if any(type(v) is not int or not 0 <= v < 2**64 for v in sample):
+        raise Refused("invalid Codex call counters")
+    inputs, outputs, cached, _, reasoning, total = sample
+    if not total or inputs + outputs != total or cached > inputs or reasoning > outputs:
+        raise Refused("inconsistent Codex call categories")
+    return sample
+
+
+def codex_call(info, previous):
+    """Match the native-message-call parser, including quota-only repeats."""
+    if not isinstance(info, dict):
+        raise Refused("invalid Codex token count")
+    total = codex_sample(info.get("total_token_usage"))
+    if total == previous:
+        return previous
+    last = codex_sample(info.get("last_token_usage"))
+    expected = last if previous is None else tuple(a + b for a, b in zip(previous, last))
+    if info.get("last_usage_includes_reasoning") is not True or expected != total:
+        raise Refused("Codex last call does not prove the cumulative change")
+    return total
+
+
+def transcript_facts(harness, data, counter_basis=None):
     """CLI versions, models and counter evidence the selected CLI itself wrote."""
     versions, models, cumulative, usage = set(), set(), 0, 0
+    per_call = harness == "codex" and counter_basis == "native_message_call"
+    previous = None
     for line in data.decode().splitlines():
         if not line.strip():
             continue
         row = json.loads(line)
         if not isinstance(row, dict):
+            if per_call:
+                raise Refused("invalid Codex row")
             continue
         payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
         if harness == "codex":
+            if per_call:
+                if row.get("type") == "session_meta":
+                    key = payload.get("id")
+                    if versions or not isinstance(key, str) or not key.strip() \
+                            or not isinstance(payload.get("cli_version"), str) or not payload["cli_version"] \
+                            or any(payload.get(k) is not None for k in ("forked_from_id", "forked_from")):
+                        raise Refused("a single non-forked Codex session is required")
+                elif not versions:
+                    raise Refused("missing Codex session metadata")
             if row.get("type") == "session_meta" and payload.get("cli_version"):
                 versions.add(payload["cli_version"])
-            if row.get("type") == "turn_context" and payload.get("model"):
-                models.add(payload["model"])
-            info = payload.get("info") if isinstance(payload.get("info"), dict) else {}
-            if row.get("type") == "event_msg" and payload.get("type") == "token_count" and info.get("total_token_usage"):
-                cumulative += 1
+            if row.get("type") == "turn_context" and payload.get("model") is not None:
+                model = payload["model"]
+                if per_call and (not isinstance(model, str) or not model.strip() or models and model not in models):
+                    raise Refused("a single Codex model is required")
+                if model:
+                    models.add(model)
+            if row.get("type") == "event_msg" and payload.get("type") == "token_count":
+                info = payload.get("info")
+                if info is None:
+                    continue
+                if per_call:
+                    if not models:
+                        raise Refused("unattributed Codex call")
+                    current = codex_call(info, previous)
+                    usage += current != previous
+                    previous = current
+                if isinstance(info, dict) and isinstance(info.get("total_token_usage"), dict) and info["total_token_usage"]:
+                    cumulative += 1
         else:
             if row.get("version"):
                 versions.add(row["version"])
@@ -314,7 +368,9 @@ def qualify(record, rel, selected, record_dir):
     data = bounded_read(path, MAX_TRANSCRIPT, "CLI transcript")
     if sha256(data) != transcript.get("sha256"):
         raise Refused("the CLI transcript does not match the record's digest")
-    facts = transcript_facts(harness, data)
+    if cap["counter_basis"] not in WIRE_BASIS:
+        raise Refused("unsupported parser counter basis")
+    facts = transcript_facts(harness, data, cap["counter_basis"])
     if facts["cli_versions"] != {cli["version"]}:
         raise Refused(f"the transcript was written by CLI {sorted(facts['cli_versions'])}, not the selected "
                       f"{cli['version']}: a synthetic or other-version fixture does not qualify")
