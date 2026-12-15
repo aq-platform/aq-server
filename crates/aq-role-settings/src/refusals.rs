@@ -53,6 +53,9 @@ pub enum OfferRefusal {
         reason: SourceFailure,
     },
     HostedWorkspaceCapacityUnavailable,
+    HostedEnvironmentIdentityConflict {
+        environment: String,
+    },
     RouteApprovalMissing,
     /// The selected profile cannot expand the actual grant or provision tools.
     RouteToolUnavailable {
@@ -302,6 +305,9 @@ impl OfferRefusal {
             Self::RouteApprovalMissing => "route_approval_missing",
             Self::RouteToolUnavailable { .. } => "route_tool_unavailable",
             Self::HostedWorkspaceCapacityUnavailable => "hosted_workspace_capacity_unavailable",
+            Self::HostedEnvironmentIdentityConflict { .. } => {
+                "hosted_environment_identity_conflict"
+            }
             #[cfg(feature = "project_environments")]
             Self::EnvironmentMissingCapability { .. } => "environment_missing_capability",
             #[cfg(feature = "project_environments")]
@@ -368,6 +374,7 @@ impl OfferRefusal {
             Self::RouteToolUnavailable { tool } => format!(
                 "This route requires {tool}. Check the task's workspace, execution environment and role permissions."
             ),
+            Self::HostedEnvironmentIdentityConflict { environment } => format!("AQ has already used {environment} for a different environment definition. An owner must approve a new, unused version of the admitted PostgreSQL 17 image in the project settings."),
             Self::HostedWorkspaceCapacityUnavailable => "AQ is waiting for a Git Home worktree and a qualified multi-UID rootless DockerLocal worker with workspace bind paths and the admitted PostgreSQL 17 template ready on its current boot.".into(),
             #[cfg(feature = "project_environments")]
             Self::EnvironmentMissingCapability {

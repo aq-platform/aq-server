@@ -1389,6 +1389,34 @@ async fn offers(
             .map(|r| r.node["metadata"].clone())
             .ok_or_else(|| refused("ready task metadata missing"))?;
         workspace.apply_project_defaults(&state.config.projects, policy.project_id, &metadata);
+        #[cfg(feature = "project_environments")]
+        if workspace.read_only_git {
+            let environment = crate::task_workspace_resume::hosted_environment(
+                &record.binding.allowed_environments,
+            );
+            if record
+                .binding
+                .allowed_environments
+                .iter()
+                .any(|e| e == environment)
+                && crate::task_workspace_resume::hosted_definition_conflict(state, environment)
+                    .await?
+            {
+                let refusal = OfferRefusal::HostedEnvironmentIdentityConflict {
+                    environment: environment.into(),
+                };
+                crate::role_settings::offer_refused(
+                    state,
+                    task.task_id,
+                    policy.project_id,
+                    &refusal,
+                )
+                .await;
+                diagnostics.record(Some(task.task_id), refusal.code());
+                skipped.insert(task.task_id);
+                continue;
+            }
+        }
         if workspace.read_only_git
             && (!cfg!(feature = "project_environments")
                 || !supports_workspace

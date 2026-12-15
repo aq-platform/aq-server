@@ -256,7 +256,14 @@ pub(super) async fn publish(
     }
     #[cfg(feature = "project_environments")]
     if built.workspace.read_only_git
-        && !crate::task_workspace_resume::hosted_template_ready(&mut *tx, node, boot).await?
+        && !crate::task_workspace_resume::hosted_template_ready(
+            &mut *tx,
+            node,
+            boot,
+            project,
+            &m.harness.environment,
+        )
+        .await?
     {
         return Ok(Outcome::HostedWorkspaceUnavailable);
     }
