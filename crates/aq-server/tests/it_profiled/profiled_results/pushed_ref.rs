@@ -14,6 +14,7 @@ fn ref_show_peer(
     socket: std::path::PathBuf,
     task_ref: String,
     head: Arc<Mutex<Option<String>>>,
+    retention: Arc<Mutex<Option<Value>>>,
 ) -> Arc<Mutex<usize>> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
     let calls = Arc::new(Mutex::new(0));
@@ -28,15 +29,30 @@ fn ref_show_peer(
             let mut line = String::new();
             reader.read_line(&mut line).await.unwrap();
             let request: Value = serde_json::from_str(&line).unwrap();
-            assert_eq!(request["operation"], "ref.show");
-            *counted.lock().unwrap() += 1;
-            let at = head
-                .lock()
-                .unwrap()
-                .clone()
-                .filter(|_| request["params"]["ref"] == task_ref);
-            let oid = at.map(|hex| json!({"algorithm": "sha1", "hex": hex}));
-            let result = json!({"ref": request["params"]["ref"], "oid": oid});
+            let result = if request["operation"] == "retention.inspect" {
+                let result = retention
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .expect("expected retention inspection");
+                assert_eq!(request["params"]["handle_id"], result["id"]);
+                assert_eq!(request["repository_id"], result["repository_id"]);
+                assert_eq!(
+                    request["expected_binding_generation"],
+                    result["binding_generation"]
+                );
+                result
+            } else {
+                assert_eq!(request["operation"], "ref.show");
+                *counted.lock().unwrap() += 1;
+                let at = head
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .filter(|_| request["params"]["ref"] == task_ref);
+                let oid = at.map(|hex| json!({"algorithm": "sha1", "hex": hex}));
+                json!({"ref": request["params"]["ref"], "oid": oid})
+            };
             let reply = json!({"protocol_version": 1, "request_id": request["request_id"], "ok": true, "result": result});
             let mut bytes = serde_json::to_vec(&reply).unwrap();
             bytes.push(b'\n');
@@ -68,6 +84,7 @@ pub(crate) struct TaskRef {
     /// Where aq-git has the task ref (`None`: absent).
     pub at: Arc<Mutex<Option<String>>>,
     pub calls: Arc<Mutex<usize>>,
+    pub retention: Arc<Mutex<Option<Value>>>,
     _directory: tempfile::TempDir,
 }
 impl TaskRef {
@@ -97,7 +114,13 @@ pub(crate) async fn task_ref(f: &mut Fixture, report: &mut ResultReport) -> Task
     let directory = tempfile::tempdir().unwrap();
     let socket = directory.path().join("git.sock");
     let at = Arc::new(Mutex::new(None));
-    let calls = ref_show_peer(socket.clone(), task_ref.clone(), at.clone());
+    let retention = Arc::new(Mutex::new(None));
+    let calls = ref_show_peer(
+        socket.clone(),
+        task_ref.clone(),
+        at.clone(),
+        retention.clone(),
+    );
     crate::common::set_source_limits(&f.db.pool().await, 1048576, 1048576).await;
     f.state.source_retention = Some(Arc::new(
         aq_server::source_retention::Runtime::new(
@@ -118,6 +141,7 @@ pub(crate) async fn task_ref(f: &mut Fixture, report: &mut ResultReport) -> Task
         task_ref,
         at,
         calls,
+        retention,
         _directory: directory,
     }
 }
