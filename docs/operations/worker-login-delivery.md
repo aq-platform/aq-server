@@ -246,6 +246,8 @@ receipt replay.
 
 Hosted receivers may advertise all four owner job kinds,
 `held_slot_diagnosis_v1`, `receipt_recovery_v1` and `receipt_recovery_cached_v1`.
+A receiver that compares new terminal acknowledgments to the exact sealed
+request also advertises `receipt_recovery_ack_v1` as a capability.
 The server accepts only `held_slot_diagnosis_v1` for `local_diagnosis`.
 Each scoped job requires the matching feature. An ineligible poll returns HTTP 200 with
 `{"operation_id":null}` and the job stays queued until an eligible receiver
@@ -360,6 +362,22 @@ or the reason. The worker checks its sealed outbox and identity and queries the
 receipt-inventory-v2 endpoint. It replays only the missing items through the
 unchanged `profiled-v2/stopped` and `profiled/results` routes, using the
 original bytes and push headers. This operation writes no execution state.
+
+A matching inventory item can include `stopped` alongside `started`. Both carry
+`request_digest`, `ack_digest` and `ack_body_b64` over the original protocol
+wire encoding. The server validates the stored acknowledgment against the
+paired request before returning it. A refusal discloses neither acknowledgment.
+
+A stopped claim can still occupy compute when its original result is missing.
+One automatic continuation is possible after an earlier automatic recovery
+recorded the exact stop during its dispatch window and returned a conflict
+with no inventory refusal or reported replay. The server requires the verified
+diagnosis, matching cancellation and phase stop, original assignment, fresh
+available slot, a new receiver boot and `receipt_recovery_ack_v1`. It reuses the
+normal recovery job and the original assignment boot. Redelivery preserves
+the new operation ID. A further refusal ends automatic recovery. A recorded
+result, stale report or changed scope prevents this continuation. Neither the
+diagnosis nor the continuation releases compute or declares success.
 
 The acknowledgment uses the existing `{operation_id, report}` envelope with
 phase `receipt_recovery`. Its `details` are `status`, `refusal` (an inventory
