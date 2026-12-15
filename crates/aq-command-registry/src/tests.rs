@@ -772,16 +772,6 @@ fn route_backed_owner_mutations_fill_the_path_and_send_the_rest() {
     let f = owner_mutation("operation.recover", json!({"operation":"o-1"}), Some("why"));
     assert_eq!(f.uri, "/api/human/operations/o-1/recover");
     assert_eq!(f.body.unwrap(), json!({}));
-    let f = owner_mutation(
-        "session.manual.slots.set",
-        json!({"node_id":"n","project_id":"p","expected_revision":2,"slots":1}),
-        None,
-    );
-    assert_eq!(f.uri, "/api/manual-agents/workers/n/projects/p/slots");
-    assert_eq!(
-        f.body.unwrap(),
-        json!({"operation_id":op,"expected_revision":2,"slots":1})
-    );
 }
 
 #[test]
@@ -1734,76 +1724,6 @@ fn pull_request_interventions_reach_owner_and_global_supervisor_with_a_reason() 
 }
 
 #[test]
-fn every_role_settings_value_route_has_show_and_set_commands() {
-    let registry = Registry::new(&actions()).unwrap();
-    // Read the actual route assembly, not a second manually maintained list.
-    let http = include_str!("../../aq-role-settings/src/http.rs");
-    let paths: Vec<_> = http
-        .split(".route(")
-        .skip(1)
-        .filter_map(|route| {
-            let (path, args) = route.trim_start().strip_prefix('"')?.split_once('"')?;
-            let handler = args.trim_start().strip_prefix(',')?.trim_start();
-            handler.starts_with("value").then_some(path)
-        })
-        .collect();
-    assert!(!paths.is_empty(), "no Settings value routes found");
-    for path in paths {
-        for (suffix, method) in [("show", "GET"), ("set", "PUT")] {
-            let command = registry
-                .commands()
-                .iter()
-                .find(|command| {
-                    command.name.starts_with("settings.")
-                        && command.name.ends_with(suffix)
-                        && command
-                            .owner
-                            .is_some_and(|r| r.path == path && r.method == method)
-                })
-                .unwrap_or_else(|| panic!("{method} {path} needs a Settings {suffix} command"));
-            let owner = command.owner.unwrap();
-            assert!(command.agent.is_none());
-            #[cfg(feature = "supervisor_full_access")]
-            {
-                let supervisor = command.supervisor.unwrap();
-                assert_eq!(supervisor.path, format!("{OWNER_PREFIX}{path}"));
-                assert_eq!(supervisor.method, method);
-            }
-            let mut params = json!({});
-            if suffix == "set" {
-                let schema = params_schema(&owner, &BTreeMap::new(), command.name);
-                let required = schema["required"].as_array().unwrap();
-                for key in ["expected_revision", "operation_id"] {
-                    assert!(required.contains(&json!(key)), "{}: {key}", command.name);
-                }
-                params = json!({"expected_revision":"7"});
-                let field = schema["properties"]
-                    .as_object()
-                    .unwrap()
-                    .keys()
-                    .find(|key| !matches!(key.as_str(), "expected_revision" | "operation_id"))
-                    .unwrap();
-                params[field] = if field == "markdown" {
-                    json!("text")
-                } else {
-                    json!({})
-                };
-            }
-            let mut request = request(params.clone());
-            request.operation_id = Some(Uuid::new_v4());
-            let forwarded = command.forward(&owner, &request, None).unwrap();
-            assert_eq!(forwarded.uri, path);
-            if suffix == "set" {
-                params["operation_id"] = json!(request.operation_id.unwrap());
-                assert_eq!(forwarded.body, Some(params));
-            } else {
-                assert_eq!(forwarded.body, None);
-            }
-        }
-    }
-}
-
-#[test]
 fn settings_commands_use_native_routes_and_publish_their_request_schemas() {
     let registry = Registry::new(&actions()).unwrap();
     for (name, method, tail, grant) in [
@@ -2015,100 +1935,6 @@ fn published_project_execution_command_matches_the_registry() {
 /// entry names the `settings.*` command and key that replace it. That the
 /// key resolves is checked against the role store's settings catalog
 /// (aq-role-settings `legacy_settings_commands_name_keys_the_catalog_resolves`).
-#[test]
-fn every_legacy_settings_command_names_its_replacement() {
-    let registry = Registry::new(&actions()).unwrap();
-    let legacy: Vec<_> = registry
-        .commands()
-        .iter()
-        .filter(|c| {
-            c.name.starts_with("settings.")
-                && !matches!(c.name, "settings.list" | "settings.get" | "settings.set")
-        })
-        .collect();
-    assert_eq!(legacy.len(), 24);
-    let published = document(&registry, &BTreeMap::new());
-    for command in legacy {
-        let replaced = command
-            .replaced_by
-            .unwrap_or_else(|| panic!("{} has no replaced_by", command.name));
-        let expected = match command.kind {
-            Kind::Read => "settings.get",
-            Kind::Mutation => "settings.set",
-        };
-        assert_eq!(replaced.command, expected, "{}", command.name);
-        assert!(replaced.key.starts_with("global."), "{}", command.name);
-        let entry = published["commands"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|c| c["name"] == command.name)
-            .unwrap();
-        assert_eq!(
-            entry["replaced_by"],
-            json!({"command": expected, "key": replaced.key})
-        );
-    }
-    for name in ["settings.list", "settings.get", "settings.set"] {
-        assert!(registry.get(name).unwrap().replaced_by.is_none());
-    }
-}
-
-#[test]
-fn section_nine_legacy_commands_are_deprecated() {
-    let registry = Registry::new(&actions()).unwrap();
-    let mut names: Vec<_> = registry
-        .commands()
-        .iter()
-        .filter(|c| {
-            c.name.starts_with("settings.")
-                && !matches!(c.name, "settings.list" | "settings.get" | "settings.set")
-        })
-        .map(|c| c.name)
-        .collect();
-    names.extend([
-        "intelligence.list",
-        "internal.settings.show",
-        "internal.settings.set",
-        "internal.settings.operation.show",
-        "routing.show",
-        "routing.set",
-        "routing.document.show",
-        "performance.delivery.show",
-        "performance.delivery.set",
-        "supervisor.set",
-        "session.manual.slots.set",
-        "project.set",
-    ]);
-    assert_eq!(names.len(), 36);
-    let published: Value =
-        serde_json::from_str(include_str!("../../../protocol/commands/v1/commands.json")).unwrap();
-    for name in names {
-        let spec = registry.get(name).unwrap();
-        let replacement = spec.replaced_by.unwrap_or_else(|| panic!("{name}"));
-        assert!(registry.get(replacement.command).is_some(), "{name}");
-        assert!(
-            spec.summary.starts_with(&format!(
-                "Deprecated: use {} {}",
-                replacement.command, replacement.key
-            )),
-            "{name}"
-        );
-        let entry = published["commands"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|c| c["name"] == name)
-            .unwrap();
-        assert_eq!(
-            entry["replaced_by"],
-            json!({"command":replacement.command,"key":replacement.key}),
-            "{name}"
-        );
-        assert_eq!(entry["summary"], spec.summary, "{name}");
-    }
-}
-
 #[test]
 fn restore_publishes_the_saved_family_and_predecessor_fences() {
     let registry = Registry::new(&actions()).unwrap();

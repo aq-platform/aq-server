@@ -664,3 +664,36 @@ fn task_parent_set_is_discovered_and_described_for_the_supervisor() {
         "task.parent.set is missing from commands.json or has drifted"
     );
 }
+
+#[test]
+fn retired_settings_commands_keep_the_dashboard_routes() {
+    let mounted = mounted();
+    for path in [
+        "/api/manual-agents/workers/{node}/projects/{project}/slots",
+        "/api/settings/authoring-limits",
+        "/api/settings/delivery-document",
+        "/api/settings/delivery-limits",
+        "/api/settings/global-supervisor-document",
+        "/api/settings/intelligence-profiles",
+        "/api/settings/internal-work",
+        "/api/settings/internal-work/operations/{id}",
+        "/api/settings/node-limits",
+        "/api/settings/observation-limits",
+        "/api/settings/performance/delivery/{id}",
+        "/api/settings/profiles/limits",
+        "/api/settings/routing",
+        "/api/settings/routing-document",
+        "/api/settings/selection-defaults",
+        "/api/settings/source-retention-limits",
+        "/api/settings/supervisor-document",
+        "/api/settings/supervisor-limits",
+        "/api/supervisors/{id}/control",
+    ] {
+        assert!(mounted.contains_key(path), "{path}");
+        assert_eq!(
+            routes::classify(aq_server::commands::registry(), path),
+            Some(Class::OwnerAdmin),
+            "{path}"
+        );
+    }
+}

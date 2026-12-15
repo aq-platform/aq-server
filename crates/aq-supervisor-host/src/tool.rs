@@ -370,32 +370,22 @@ fn describe(command: &Value) -> Result<Value> {
                 help["instructions"].as_str().unwrap_or_default()
             ));
         }
-        if name == "internal.settings.operation.show" {
-            help["instructions"] = serde_json::json!(format!(
-                "{} Recover a settings.set receipt by replaying its identical request and operation_id.",
-                help["instructions"].as_str().unwrap_or_default()
-            ));
-        }
     }
     Ok(help)
 }
 
-/// A Settings value command: `operation_id` and `reason` belong at the top of
-/// the request, not in `params`, and `expected_revision` is the revision that
-/// `show` reports for the same setting.
+/// Describe the uniform settings commands and their request envelopes.
 fn describe_settings(help: &mut Value, name: &str) {
     use serde_json::json;
 
     match name {
         "settings.list" => {
             help["example_request"] = json!({"params": {"prefix": "global"}});
-            return;
         }
         "settings.get" => {
             help["request_schema"]["required"] = json!(["params"]);
             help["example_request"] =
                 json!({"params": {"key": "global.intelligence.profiles.standard-high"}});
-            return;
         }
         "settings.set" => {
             let request = &mut help["request_schema"];
@@ -443,53 +433,9 @@ fn describe_settings(help: &mut Value, name: &str) {
                 "catalog lists it. Put operation_id and the optional reason at the top level. ",
                 "Reuse the operation ID and identical request to recover the original receipt."
             ));
-            return;
         }
         _ => {}
     }
-
-    let show = name.replace(".set", ".show");
-    let request = &mut help["request_schema"];
-    if name.ends_with(".show") {
-        help["example_request"] = json!({"params": {}});
-        help["instructions"] = json!(format!(
-            "Submit one CommandRequest JSON object on stdin; params is empty. The answer's `revision` is the revision that {} must send as params.expected_revision; it is 0 until the setting is first set.",
-            name.replace(".show", ".set")
-        ));
-        return;
-    }
-    // The command surface copies the top-level operation_id into params.
-    if let Some(required) = request["properties"]["params"]["required"].as_array_mut() {
-        required.retain(|field| field != "operation_id");
-    }
-    request["required"] = json!(["operation_id", "params"]);
-    let field = request["properties"]["params"]["required"]
-        .as_array()
-        .and_then(|fields| fields.iter().find(|f| *f != "expected_revision"))
-        .and_then(Value::as_str)
-        .unwrap_or("limits")
-        .to_owned();
-    let placeholder = if field == "markdown" {
-        json!("<the new text>")
-    } else {
-        json!(format!(
-            "<the {field} object from {show}, with your changes>"
-        ))
-    };
-    let mut params = serde_json::Map::new();
-    params.insert(
-        "expected_revision".into(),
-        json!(format!("<revision from {show}>")),
-    );
-    params.insert(field.clone(), placeholder);
-    help["example_request"] = json!({
-        "operation_id": "<a fresh UUID>",
-        "reason": "<why the setting changes>",
-        "params": params,
-    });
-    help["instructions"] = json!(format!(
-        "Submit one CommandRequest JSON object on stdin. operation_id and reason go at the top of the request, not in params; params holds only {field} and expected_revision. Read {show} first and send its `revision` as the string expected_revision; a stale revision is refused with a conflict that names the current one. The answer's revision is the store-wide revision of this change (every Settings change advances one shared counter, so it can be far above the revision show reported before the first set), and its digest identifies the stored value of this setting."
-    ));
 }
 
 fn describe_action(request: &mut Value, name: &str) -> Result<String> {
@@ -922,59 +868,8 @@ mod tests {
 
     #[cfg(feature = "supervisor_full_access")]
     #[test]
-    fn legacy_describe_names_the_replacement_and_its_request() {
-        use serde_json::json;
-        for spec in aq_server::commands::registry().commands() {
-            let Some(replacement) = spec.replaced_by else {
-                continue;
-            };
-            let help = describe(&json!({"name":spec.name})).unwrap();
-            let instruction = format!("{} {}", replacement.command, replacement.key);
-            assert!(
-                help["instructions"]
-                    .as_str()
-                    .unwrap()
-                    .contains(&instruction),
-                "{}",
-                spec.name
-            );
-            assert_eq!(
-                help["replaced_by"],
-                json!({"command":replacement.command,"key":replacement.key})
-            );
-            let field = if replacement.command == "settings.list" {
-                "prefix"
-            } else {
-                "key"
-            };
-            assert_eq!(
-                help["replacement_request"]["params"][field],
-                replacement.key
-            );
-            let current = describe(&json!({"name":replacement.command})).unwrap();
-            let schema = &current["request_schema"];
-            assert!(
-                aq_agent_api::check(schema, schema, &help["replacement_request"]),
-                "{}",
-                spec.name
-            );
-            if replacement.command == "settings.set" {
-                assert!(help["replacement_request"]["params"]["expected_revision"].is_string());
-                assert!(help["replacement_request"]["params"].get("value").is_some());
-                assert!(help["replacement_request"]["operation_id"].is_string());
-            }
-        }
-        let help = describe(&json!({"name":"settings.node_limits.show"})).unwrap();
-        assert!(
-            help["instructions"]
-                .as_str()
-                .unwrap()
-                .starts_with("Deprecated: use settings.get global.node_limits.")
-        );
-        assert_eq!(
-            help["replacement_request"],
-            json!({"params":{"key":"global.node_limits"}})
-        );
+    fn removed_settings_name_has_no_description() {
+        assert!(describe(&serde_json::json!({"name":"settings.node_limits.show"})).is_err());
     }
 
     #[cfg(feature = "supervisor_full_access")]
@@ -988,43 +883,20 @@ mod tests {
             .map(|command| command.name)
             .filter(|name| name.starts_with("settings."))
             .collect();
-        assert!(names.len() >= 27, "{names:?}");
+        assert_eq!(names.len(), 3, "{names:?}");
         for name in names {
             let help = describe(&json!({"name":name})).unwrap();
             let params = &help["request_schema"]["properties"]["params"];
             assert_eq!(params["type"], "object", "{name}");
             assert!(help["example_request"]["params"].is_object(), "{name}");
-            if matches!(name, "settings.list" | "settings.get" | "settings.set") {
-                let schema = &help["request_schema"];
-                assert!(
-                    aq_agent_api::check(schema, schema, &help["example_request"]),
-                    "{name}"
-                );
-                if name == "settings.set" {
-                    for example in help["examples"].as_object().unwrap().values() {
-                        assert!(aq_agent_api::check(schema, schema, example), "{example}");
-                    }
-                }
-            } else if name.ends_with(".set") {
-                let required = params["required"].as_array().unwrap();
-                assert!(required.contains(&json!("expected_revision")), "{name}");
-                assert!(!required.contains(&json!("operation_id")), "{name}");
-                assert_eq!(
-                    help["request_schema"]["required"],
-                    json!(["operation_id", "params"]),
-                    "{name}"
-                );
-                let example = &help["example_request"];
-                assert!(example["operation_id"].is_string(), "{name}");
-                assert!(example["reason"].is_string(), "{name}");
-                for field in example["params"].as_object().unwrap().keys() {
-                    assert!(params["properties"].get(field).is_some(), "{name}: {field}");
-                }
-                for field in required {
-                    assert!(
-                        example["params"].get(field.as_str().unwrap()).is_some(),
-                        "{name}"
-                    );
+            let schema = &help["request_schema"];
+            assert!(
+                aq_agent_api::check(schema, schema, &help["example_request"]),
+                "{name}"
+            );
+            if name == "settings.set" {
+                for example in help["examples"].as_object().unwrap().values() {
+                    assert!(aq_agent_api::check(schema, schema, example), "{example}");
                 }
             }
         }
