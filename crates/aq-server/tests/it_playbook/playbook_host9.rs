@@ -2005,9 +2005,9 @@ mod delivery {
     }
     #[async_trait::async_trait]
     impl DeliveryPort for Port {
-        async fn pending(&self, project: Option<Uuid>, limit: u32) -> Result<Vec<Pending>> {
+        async fn pending(&self, projects: Option<&[Uuid]>, limit: u32) -> Result<Vec<Pending>> {
             let all = self.pending.lock().unwrap();
-            let of = |p: &&Pending| project.is_none_or(|id| id == p.project_id);
+            let of = |p: &&Pending| projects.is_none_or(|ids| ids.contains(&p.project_id));
             Ok(all
                 .iter()
                 .filter(of)
@@ -4502,6 +4502,11 @@ mod delivery {
             h.service.installation_routing = true;
             h.activated().await;
             let pool = h.pool().await;
+            #[cfg(feature = "scoped_playbooks")]
+            sqlx::query("INSERT INTO project_execution_bindings(project_id,revision,binding,validated_at_ms,binding_observation)
+                SELECT $2,revision,jsonb_set(binding,'{project_id}',to_jsonb($2::uuid)),validated_at_ms,binding_observation
+                FROM project_execution_bindings WHERE project_id=$1")
+                .bind(h.scope.project_id).bind(h.other_project).execute(&pool).await.unwrap();
             sqlx::query("UPDATE project_execution_bindings SET binding = binding || '{\"enabled\":false}' WHERE project_id=$1")
                 .bind(h.scope.project_id)
                 .execute(&pool)
@@ -5658,7 +5663,7 @@ mod environments {
     struct Bound;
     #[async_trait::async_trait]
     impl DeliveryPort for Bound {
-        async fn pending(&self, _: Option<Uuid>, _: u32) -> Result<Vec<Pending>> {
+        async fn pending(&self, _: Option<&[Uuid]>, _: u32) -> Result<Vec<Pending>> {
             Ok(vec![])
         }
         async fn latest(&self, _: Uuid) -> Result<Option<Latest>> {

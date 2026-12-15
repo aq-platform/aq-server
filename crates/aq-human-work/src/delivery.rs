@@ -93,7 +93,9 @@ pub async fn waiting(
         return Some(shown);
     }
     let active = match namespace {
-        Some(namespace) => store::active(&mut db, namespace).await.ok()?,
+        Some(namespace) => store::active_for_attempt(&mut db, namespace, h.attempt_id)
+            .await
+            .ok()?,
         None => false,
     };
     let mut waiting = crate::result_waiting(h.attempt_id, result, active);
