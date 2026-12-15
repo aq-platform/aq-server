@@ -566,3 +566,46 @@ async fn manual_admission_of_unassigned_triggered_book_never_publishes_a_binding
     );
     call(&owner, Request::Stop).await;
 }
+
+#[tokio::test]
+async fn catalog_pages_cover_all_project_definitions_and_activations() {
+    use aq_playbook_host::runner::{CatalogKind, CatalogQuery, catalog_inspection::CatalogRecord};
+    let (owner, _) = owner().await;
+    let policy = artifact("delivery", "ok");
+    let catalog = catalog(std::slice::from_ref(&policy));
+    let projects: Vec<_> = (1..=80).map(|n| (Uuid::from_u128(n), &policy)).collect();
+    reconcile(&owner, &catalog, &projects).await;
+    let expected: BTreeSet<_> = projects
+        .iter()
+        .map(|(p, _)| binding(*p, "delivery"))
+        .collect();
+    for kind in [CatalogKind::Definitions, CatalogKind::Activations] {
+        let mut query = CatalogQuery::first(kind, 25);
+        let mut found = BTreeSet::new();
+        loop {
+            let page = owner
+                .inspect_catalog(query.clone(), Duration::from_secs(10))
+                .await
+                .unwrap();
+            for item in page.items {
+                let binding = match item.record {
+                    CatalogRecord::Definition(definition) => {
+                        assert_eq!(kind, CatalogKind::Definitions);
+                        assert!(definition.scope.starts_with("project:"));
+                        definition.name
+                    }
+                    CatalogRecord::Activation(activation) => {
+                        assert_eq!(kind, CatalogKind::Activations);
+                        activation.binding
+                    }
+                };
+                assert!(found.insert(binding));
+            }
+            let Some(next) = page.next_cursor else { break };
+            query.after = Some(next);
+            query.expected = Some(page.stamp);
+        }
+        assert_eq!(found, expected);
+    }
+    call(&owner, Request::Stop).await;
+}
