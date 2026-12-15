@@ -112,6 +112,14 @@ pub struct BindingSet {
     pub now_ms: i64,
 }
 
+#[cfg(feature = "scoped_playbooks")]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectActivation {
+    pub artifact: String,
+    pub authority: Authority,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("invalid embedding request or limits")]
@@ -203,6 +211,14 @@ pub enum Request {
     /// Install and switch a whole authored set at one engine revision.
     PublishBindings {
         set: Box<BindingSet>,
+    },
+    /// Replace the server's project assignments at one engine revision.
+    #[cfg(feature = "scoped_playbooks")]
+    ReconcileProjects {
+        artifacts: Vec<Artifact>,
+        activations: std::collections::BTreeMap<String, ProjectActivation>,
+        legacy: Vec<String>,
+        now_ms: i64,
     },
     Activate {
         binding: String,
@@ -568,6 +584,19 @@ impl Owner {
         }
         let request_bytes = self.shared.limits.request_bytes;
         let bounded = match &request {
+            #[cfg(feature = "scoped_playbooks")]
+            Request::ReconcileProjects {
+                artifacts,
+                activations,
+                legacy,
+                now_ms,
+            } => {
+                bounded_json(&(activations, legacy, now_ms), request_bytes)
+                    && artifacts.iter().all(|a| {
+                        accepts(&self.shared.registry, &a.content.registry)
+                            && bounded_json(a, request_bytes)
+                    })
+            }
             Request::PublishBindings { set } => {
                 bounded_json(&(&set.removed, &set.authority, set.now_ms), request_bytes)
                     && set.artifacts.iter().all(|artifact| {
@@ -1277,13 +1306,23 @@ fn accepts_base(registry: &Registry, artifact: &Registry) -> bool {
 /// `research_loops`) on a namespace pinned to an older catalog, catalog
 /// 2.11.0's `aq.research.round_started` and `aq.research.batch_completed`.
 pub fn accepts_event(registry: &Registry, contract: &model::EventContract) -> bool {
+    let same = |current: &model::EventContract| {
+        #[cfg(feature = "scoped_playbooks")]
+        {
+            project_scopes::event(current.clone()) == project_scopes::event(contract.clone())
+        }
+        #[cfg(not(feature = "scoped_playbooks"))]
+        {
+            current == contract
+        }
+    };
     let current = registry.events.get(&contract.name);
-    if current == Some(contract) {
+    if current.is_some_and(same) {
         return true;
     }
     #[cfg(feature = "research_loops")]
     if current.is_none() {
-        return research_event(registry, &contract.name) == Some(contract);
+        return research_event(registry, &contract.name).is_some_and(same);
     }
     false
 }
@@ -1322,6 +1361,8 @@ pub fn served_command<'a>(registry: &'a Registry, name: &str) -> Option<&'a Comm
 
 #[cfg(feature = "scoped_playbooks")]
 pub mod project_facts;
+#[cfg(feature = "scoped_playbooks")]
+pub mod project_scopes;
 
 /// Exact host contracts, including the pinned Host9 work.read on Host10 so
 /// the existing routing artifact can be installed in the new namespace, and
@@ -1332,6 +1373,16 @@ pub mod project_facts;
 /// the feature `research_loops`, a namespace that has `operation.get` takes
 /// catalog 2.11.0's research commands ([`research_command`]).
 pub fn accepts_command(registry: &Registry, contract: &CommandContract) -> bool {
+    #[cfg(feature = "scoped_playbooks")]
+    if let Some(legacy) = project_scopes::legacy_command(contract) {
+        let mut registry = registry.clone();
+        for current in registry.commands.values_mut() {
+            if let Some(legacy) = project_scopes::legacy_command(current) {
+                *current = legacy;
+            }
+        }
+        return accepts_command(&registry, &legacy);
+    }
     let current = registry.commands.get(&contract.name);
     if current == Some(contract) {
         return true;
@@ -1417,6 +1468,14 @@ fn milestone_work_read() -> &'static CommandContract {
 }
 
 pub fn plugins_match(registry: &Registry, artifact: &Registry) -> bool {
+    #[cfg(feature = "scoped_playbooks")]
+    let (registry, artifact) = {
+        let mut registry = registry.clone();
+        let mut artifact = artifact.clone();
+        project_scopes::registry(&mut registry);
+        project_scopes::registry(&mut artifact);
+        (registry, artifact)
+    };
     artifact.commands.iter().all(|(name, contract)| {
         plugins::command_plugin(name).is_none() || registry.commands.get(name) == Some(contract)
     }) && artifact.events.iter().all(|(name, contract)| {

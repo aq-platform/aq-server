@@ -1,0 +1,123 @@
+//! Reconcile derived project artifacts before collecting or accepting new events.
+use super::*;
+use aq_playbook_authoring::scoped_activations::{self as scoped, Catalog};
+use std::collections::BTreeMap;
+
+impl Driver {
+    pub(crate) async fn reconcile_projects(
+        &self,
+        overrides: &[aq_playbook_host::model::Artifact],
+        removed: &[String],
+    ) -> Result<()> {
+        let _guard = self.binding_gate.lock().await;
+        let pool = &self.service.pool;
+        let revision = scoped::revision(pool).await.map_err(|_| Error::Unknown)?;
+        let ordinary = overrides.is_empty() && removed.is_empty();
+        if ordinary
+            && self
+                .scoped_revision
+                .lock()
+                .map_err(|_| Error::Unknown)?
+                .as_ref()
+                == Some(&revision)
+        {
+            return Ok(());
+        }
+        let mut catalog = Catalog::read(pool).await.map_err(|_| Error::Unknown)?;
+        for binding in removed {
+            catalog.active.remove(binding);
+        }
+        for artifact in overrides {
+            catalog.active.insert(
+                artifact.content.playbook.id.clone(),
+                artifact.digest.clone(),
+            );
+            catalog
+                .artifacts
+                .insert(artifact.digest.clone(), artifact.clone());
+        }
+        let assignments = scoped::assignments(pool)
+            .await
+            .map_err(|_| Error::Unknown)?;
+        let mut artifacts = BTreeMap::new();
+        let mut origins = BTreeMap::new();
+        let mut activations = BTreeMap::new();
+        let mut bindings = BTreeMap::new();
+        for assignment in assignments {
+            let Some(root) = catalog.active.get(&assignment.binding) else {
+                continue;
+            };
+            let mut authority = self
+                .service
+                .active_authority(&self.runtime, assignment.grant, assignment.revision)
+                .await?;
+            authority.scope = scoped::scope(assignment.project);
+            let mut active = vec![root.clone()];
+            let mut derived = catalog
+                .specialize(assignment.project, root)
+                .map_err(|_| Error::Invalid)?;
+            // Children are activated along with their parent, even if not called.
+            let children: Vec<String> = sqlx::query_scalar("SELECT binding FROM playbook_sources WHERE parent_source_id=$1 AND deleted_at_ms IS NULL")
+                .bind(&assignment.source).fetch_all(pool).await?;
+            for child in children {
+                if let Some(digest) = catalog.active.get(&child) {
+                    active.push(digest.clone());
+                    derived.extend(
+                        catalog
+                            .specialize(assignment.project, digest)
+                            .map_err(|_| Error::Invalid)?,
+                    );
+                }
+            }
+            for original in active {
+                let artifact = &derived[&original];
+                let binding = artifact.content.playbook.id.clone();
+                bindings.insert(binding.clone(), artifact.digest.clone());
+                activations.insert(
+                    binding,
+                    aq_playbook_host::ProjectActivation {
+                        artifact: artifact.digest.clone(),
+                        authority: authority.clone(),
+                    },
+                );
+            }
+            for (original, artifact) in derived {
+                origins.insert(artifact.digest.clone(), original);
+                artifacts.insert(artifact.digest.clone(), artifact);
+            }
+        }
+        let legacy: Vec<String> = sqlx::query_scalar("SELECT binding FROM playbook_sources")
+            .fetch_all(pool)
+            .await?;
+        // Preserve provenance before engine publication, including a lost reply.
+        for (derived, original) in origins {
+            sqlx::query("INSERT INTO playbook_scoped_artifacts(digest,original_digest) VALUES($1,$2) ON CONFLICT(digest) DO NOTHING")
+                .bind(derived).bind(original).execute(pool).await?;
+        }
+        self.owner
+            .call(
+                Request::ReconcileProjects {
+                    artifacts: artifacts.values().cloned().collect(),
+                    activations,
+                    legacy: legacy.clone(),
+                    now_ms: self.service.current_time(),
+                },
+                self.deadline,
+            )
+            .await
+            .map_err(host_error)?;
+        let mut projection = pool.begin().await?;
+        sqlx::query("DELETE FROM playbook_engine_bindings WHERE namespace_id=$1 AND generation=$2 AND (binding LIKE 'project.%' OR binding=ANY($3))")
+            .bind(self.service.namespace.namespace_id).bind(self.service.namespace.generation).bind(legacy).execute(&mut *projection).await?;
+        for (binding, digest) in bindings {
+            sqlx::query("INSERT INTO playbook_engine_bindings(namespace_id,generation,binding,artifact,at_ms) VALUES($1,$2,$3,$4,$5)")
+                .bind(self.service.namespace.namespace_id).bind(self.service.namespace.generation).bind(binding).bind(digest).bind(self.service.current_time()).execute(&mut *projection).await?;
+        }
+        projection.commit().await?;
+        for artifact in artifacts.values() {
+            self.installed(artifact).await;
+        }
+        *self.scoped_revision.lock().map_err(|_| Error::Unknown)? = ordinary.then_some(revision);
+        Ok(())
+    }
+}

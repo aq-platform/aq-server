@@ -98,8 +98,21 @@ impl authoring::Deployer for AppState {
         &self,
         bindings: &[String],
     ) -> Result<BTreeMap<String, authoring::model::Artifact>> {
-        let driver = self.internal_work.authoring().driver()?;
-        driver.active_artifacts(bindings).await.map_err(engine)
+        #[cfg(feature = "scoped_playbooks")]
+        {
+            let rows: Vec<(String, Json<authoring::model::Artifact>)> = sqlx::query_as(
+                "SELECT s.binding,r.artifact FROM playbook_sources s JOIN playbook_authoring_runs r ON r.source_id=s.id AND r.active WHERE s.binding=ANY($1) AND s.deleted_at_ms IS NULL"
+            ).bind(bindings).fetch_all(&self.store.pool).await?;
+            Ok(rows
+                .into_iter()
+                .map(|(binding, artifact)| (binding, artifact.0))
+                .collect())
+        }
+        #[cfg(not(feature = "scoped_playbooks"))]
+        {
+            let driver = self.internal_work.authoring().driver()?;
+            driver.active_artifacts(bindings).await.map_err(engine)
+        }
     }
     async fn install(&self, artifact: &authoring::model::Artifact) -> Result<()> {
         let driver = self.internal_work.authoring().driver()?;
@@ -160,26 +173,42 @@ impl authoring::Deployer for AppState {
     }
     async fn activate(&self, source: &str, binding: &str, digest: &str) -> Result<()> {
         let driver = self.internal_work.authoring().driver()?;
+        #[cfg(feature = "scoped_playbooks")]
+        let _ = (source, binding);
+        #[cfg(not(feature = "scoped_playbooks"))]
         let Some((grant, revision, held, None)) = grant_row(self, source).await? else {
             return Err(Error::Conflict(format!("{source} has no grant")));
         };
+        #[cfg(feature = "scoped_playbooks")]
+        {
+            let artifact: Json<authoring::model::Artifact> = sqlx::query_scalar("SELECT artifact FROM playbook_authoring_runs WHERE artifact_digest=$1 AND status='saved' ORDER BY id DESC LIMIT 1")
+                .bind(digest).fetch_one(&self.store.pool).await?;
+            driver
+                .reconcile_projects(&[artifact.0], &[])
+                .await
+                .map_err(engine)
+        }
+        #[cfg(not(feature = "scoped_playbooks"))]
         let authority =
             (driver.service.profile).authority(grant, revision, &scope(&driver, &held.0));
-        let current = driver
-            .binding_activation(binding.into())
-            .await
-            .map_err(engine)?;
-        if current
-            .is_some_and(|a| a.artifact == digest && Some(&a.authority) == authority.as_ref().ok())
+        #[cfg(not(feature = "scoped_playbooks"))]
         {
-            // Already there: make sure the server's own record of it exists.
-            let recorded = driver.service.binding_activated(binding, digest).await;
-            return recorded.map_err(engine);
+            let current = driver
+                .binding_activation(binding.into())
+                .await
+                .map_err(engine)?;
+            if current.is_some_and(|a| {
+                a.artifact == digest && Some(&a.authority) == authority.as_ref().ok()
+            }) {
+                // Already there: make sure the server's own record of it exists.
+                let recorded = driver.service.binding_activated(binding, digest).await;
+                return recorded.map_err(engine);
+            }
+            let activated = driver
+                .activate(binding.into(), digest.into(), grant, revision)
+                .await;
+            activated.map(drop).map_err(engine)
         }
-        let activated = driver
-            .activate(binding.into(), digest.into(), grant, revision)
-            .await;
-        activated.map(drop).map_err(engine)
     }
 
     async fn publish_family(
@@ -189,13 +218,24 @@ impl authoring::Deployer for AppState {
         removed: &[String],
     ) -> Result<()> {
         let driver = self.internal_work.authoring().driver()?;
-        let Some((grant, revision, _, None)) = grant_row(self, source).await? else {
-            return Err(Error::Conflict(format!("{source} has no grant")));
-        };
-        driver
-            .publish_family(artifacts, removed, grant, revision)
-            .await
-            .map_err(engine)
+        #[cfg(feature = "scoped_playbooks")]
+        {
+            let _ = source;
+            driver
+                .reconcile_projects(artifacts, removed)
+                .await
+                .map_err(engine)
+        }
+        #[cfg(not(feature = "scoped_playbooks"))]
+        {
+            let Some((grant, revision, _, None)) = grant_row(self, source).await? else {
+                return Err(Error::Conflict(format!("{source} has no grant")));
+            };
+            driver
+                .publish_family(artifacts, removed, grant, revision)
+                .await
+                .map_err(engine)
+        }
     }
 }
 

@@ -1,6 +1,25 @@
 use super::*;
 
 impl Service {
+    fn authority_matches(
+        &self,
+        expected: &aq_playbook_host::runner::Authority,
+        actual: &aq_playbook_host::runner::Authority,
+    ) -> bool {
+        #[cfg(feature = "scoped_playbooks")]
+        {
+            aq_playbook_authoring::scoped_activations::authority_matches(
+                expected,
+                actual,
+                self.project_id(),
+            )
+        }
+        #[cfg(not(feature = "scoped_playbooks"))]
+        {
+            expected == actual
+        }
+    }
+
     fn validate_new_scope(&self, scope: &GrantScope) -> Result<()> {
         self.profile
             .validate_scope_with_extensions(scope, |name| self.plugins.get(name).is_some())
@@ -151,7 +170,10 @@ impl Service {
         grant: GrantRevision,
         scope: &GrantScope,
     ) -> Result<()> {
-        if intent.authority != self.grant_authority(grant.id, grant.revision, scope)? {
+        if !self.authority_matches(
+            &self.grant_authority(grant.id, grant.revision, scope)?,
+            &intent.authority,
+        ) {
             return Err(Error::Forbidden);
         }
         let contract = &intent.command;
@@ -181,7 +203,7 @@ impl Service {
         let scope = self
             .grant_locked(&mut tx, GrantRevision::new(id, revision), live)
             .await?;
-        if self.grant_authority(id, revision, &scope)? != *authority
+        if !self.authority_matches(&self.grant_authority(id, revision, &scope)?, authority)
             || !contract.capabilities.is_subset(&scope.capabilities)
         {
             return Err(Error::Forbidden);

@@ -23,6 +23,8 @@ use uuid::Uuid;
 mod bindings;
 mod mail_host;
 mod quantum;
+#[cfg(feature = "scoped_playbooks")]
+mod scoped;
 use aq_playbook_domain::driver_outcomes::retained_dispatch;
 use mail_host::MailHost;
 pub struct Driver {
@@ -35,6 +37,8 @@ pub struct Driver {
     delivery_recovery: aq_playbook_domain::delivery_decisions::Recovery,
     /// Order binding mutations with their bridge projections.
     binding_gate: tokio::sync::Mutex<()>,
+    #[cfg(feature = "scoped_playbooks")]
+    scoped_revision: Mutex<Option<String>>,
     /// Owner-call deadlines, from the engine timeouts: one commit, and a tick.
     pub(super) deadline: Duration,
     tick_deadline: Duration,
@@ -169,6 +173,8 @@ impl Driver {
             gate: tokio::sync::Mutex::new(0),
             delivery_recovery: Default::default(),
             binding_gate: tokio::sync::Mutex::new(()),
+            #[cfg(feature = "scoped_playbooks")]
+            scoped_revision: Mutex::default(),
             deadline: settings.deadline,
             tick_deadline: settings.tick_deadline,
             retention: settings.retention,

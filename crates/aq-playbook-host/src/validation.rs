@@ -40,6 +40,20 @@ impl Request {
             Self::Admission { key } => valid_bounded(key, 256),
             Self::Binding { binding } => valid(binding),
             Self::InstalledArtifact { digest } => valid(digest),
+            #[cfg(feature = "scoped_playbooks")]
+            Self::ReconcileProjects {
+                artifacts,
+                activations,
+                legacy,
+                ..
+            } => {
+                legacy.iter().all(|b| valid(b))
+                    && artifacts.iter().all(|a| valid(&a.digest))
+                    && activations.iter().all(|(binding, a)| {
+                        authorized(binding, &a.artifact, &a.authority)
+                            && a.authority.scope.starts_with("project:")
+                    })
+            }
             Self::PublishBindings { set } => {
                 valid_authority(&set.authority)
                     && set.removed.iter().all(|binding| valid(binding))

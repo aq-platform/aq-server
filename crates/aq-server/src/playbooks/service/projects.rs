@@ -72,6 +72,24 @@ impl Service {
             .and_then(|(_, project)| project.parse().ok())
             .unwrap_or(self.namespace.project_id))
     }
+    #[cfg(feature = "scoped_playbooks")]
+    pub(in crate::playbooks) async fn scoped_event(
+        &self,
+        owner: &RuntimeOwner,
+        id: Uuid,
+        event: &EventEnvelope,
+    ) -> Result<EventEnvelope> {
+        // Resolve and persist project provenance before the engine can start a run.
+        self.record_event_projects(owner, id, event, &json!([]))
+            .await?;
+        let project: String = sqlx::query_scalar("SELECT engine_receipt->>'project_id' FROM playbook_outbox WHERE namespace_id=$1 AND generation=$2 AND event_id=$3")
+            .bind(self.namespace.namespace_id).bind(self.namespace.generation).bind(id).fetch_one(&self.pool).await?;
+        let project = project.parse().map_err(|_| Error::Invalid)?;
+        let mut event = event.clone();
+        event.scope = aq_playbook_authoring::scoped_activations::scope(project);
+        Ok(event)
+    }
+
     /// Retain project provenance next to the engine's fanout receipt before ticking runs.
     pub(in crate::playbooks) async fn record_event_projects(
         &self,
@@ -120,7 +138,7 @@ impl Service {
                 .bind(self.namespace.namespace_id).bind(self.namespace.generation).bind(causation).fetch_optional(&mut *tx).await?.and_then(|p| p.parse().ok());
         }
         let project = project.unwrap_or(self.project_id());
-        sqlx::query("UPDATE playbook_outbox SET engine_receipt=engine_receipt || $4::jsonb WHERE namespace_id=$1 AND generation=$2 AND event_id=$3")
+        sqlx::query("UPDATE playbook_outbox SET engine_receipt=COALESCE(engine_receipt,'{}'::jsonb) || $4::jsonb WHERE namespace_id=$1 AND generation=$2 AND event_id=$3")
             .bind(self.namespace.namespace_id).bind(self.namespace.generation).bind(id).bind(json!({"project_id":project,"runs":runs})).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(())
