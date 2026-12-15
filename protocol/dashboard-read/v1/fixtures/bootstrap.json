@@ -194,6 +194,11 @@
       },
       {
         "enabled": true,
+        "name": "questions.dismiss",
+        "version": "1"
+      },
+      {
+        "enabled": true,
         "name": "questions.result_link",
         "version": "1"
       },
