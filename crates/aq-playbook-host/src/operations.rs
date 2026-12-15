@@ -430,14 +430,20 @@ impl<S: Storage, H: DomainHost> Runtime<'_, S, H> {
             let mut event = event;
             if event.scope.starts_with("project:") {
                 let state = self.engine.snapshot().map_err(engine_error)?;
-                crate::project_scopes::envelope(
-                    &mut event,
-                    state
-                        .artifacts
-                        .values()
-                        .flat_map(|a| a.content.registry.events.values()),
-                )
-                .map_err(engine_error)?;
+                if crate::project_scopes::legacy_delivery(&state, producer, epoch, &event)
+                    .map_err(engine_error)?
+                {
+                    event.scope = "project".into();
+                } else {
+                    crate::project_scopes::envelope(
+                        &mut event,
+                        state
+                            .artifacts
+                            .values()
+                            .flat_map(|a| a.content.registry.events.values()),
+                    )
+                    .map_err(engine_error)?;
+                }
             }
             event
         };

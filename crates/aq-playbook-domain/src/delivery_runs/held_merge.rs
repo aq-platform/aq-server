@@ -1,4 +1,4 @@
-//! Retire a queue wait whose PR merged at a different head during a hold.
+//! Retire a queue wait whose PR merged outside AQ during a hold.
 //! Nothing here approves the held revision or certifies the changed one.
 use super::*;
 use aq_delivery::{PullRequestState, TaskPullRequest};
@@ -41,6 +41,33 @@ fn changed_merge(
     ))
 }
 
+fn waiting(request: &Value) -> Option<(ResultReady, u64, &str)> {
+    if request["delivery_admission_waited"] != true
+        || !request["pull_request_head"].is_null()
+        || [
+            "delivery_admission_started",
+            "queue_enqueue",
+            "pull_request_intervention",
+            "external_merge_replay",
+            "obsolete_merge_wait",
+        ]
+        .iter()
+        .any(|k| request.get(k).is_some())
+    {
+        return None;
+    }
+    let origin: ResultReady = serde_json::from_value(request["result_ready"].clone()).ok()?;
+    let number = request["pull_request"].as_u64().filter(|n| *n > 0)?;
+    let head = request["expected_head_sha"]
+        .as_str()
+        .filter(|h| valid_sha(h))?;
+    (request["project"] == json!(origin.project_id)
+        && request["task"] == json!(origin.task_id)
+        && request["result_id"] == json!(origin.result_id)
+        && request["attempt_id"] == json!(origin.attempt_id))
+    .then_some((origin, number, head))
+}
+
 impl DeliveryRuns<'_> {
     /// Called before the driver opens its task, PR and attempt transaction.
     /// Claim one infrequent read even if the forge is unavailable. A restart
@@ -53,39 +80,15 @@ impl DeliveryRuns<'_> {
         now: i64,
     ) -> Result<Option<HeldMerge>> {
         if command != "pull_request.merge"
-            || request["delivery_admission_waited"] != true
-            || !request["pull_request_head"].is_null()
-            || [
-                "delivery_admission_started",
-                "queue_enqueue",
-                "pull_request_intervention",
-                "external_merge_replay",
-                "obsolete_merge_wait",
-            ]
-            .iter()
-            .any(|k| request.get(k).is_some())
             || request["next_held_merge_probe_ms"]
                 .as_i64()
                 .is_some_and(|time| time > now)
         {
             return Ok(None);
         }
-        let (Ok(origin), Some(number), Some(head)) = (
-            serde_json::from_value::<ResultReady>(request["result_ready"].clone()),
-            request["pull_request"].as_u64().filter(|n| *n > 0),
-            request["expected_head_sha"]
-                .as_str()
-                .filter(|h| valid_sha(h)),
-        ) else {
+        let Some((origin, number, head)) = waiting(request) else {
             return Ok(None);
         };
-        if request["project"] != json!(origin.project_id)
-            || request["task"] != json!(origin.task_id)
-            || request["result_id"] != json!(origin.result_id)
-            || request["attempt_id"] != json!(origin.attempt_id)
-        {
-            return Ok(None);
-        }
         let Some(target) = self.operations.target(origin.project_id).await? else {
             return Ok(None);
         };
@@ -125,6 +128,73 @@ impl DeliveryRuns<'_> {
         };
         Ok(changed_merge(&pr, &target, origin.task_id, number, head)
             .map(|detail| HeldMerge { request, detail }))
+    }
+
+    /// The task gate and current held result are locked. An immutable, exact
+    /// external receipt can make this wait obsolete, but cannot approve it.
+    /// Only retire a finishing root: a live handler could still consume the
+    /// outcome to return or complete the work, bypassing owner review.
+    pub(super) async fn retire_external_wait(
+        &self,
+        db: &mut PgConnection,
+        operation: Uuid,
+        request: &Value,
+        target: &DeliveryTarget,
+    ) -> Result<Option<Completion>> {
+        let Some((origin, number, head)) = waiting(request) else {
+            return Ok(None);
+        };
+        let task = Task {
+            project: origin.project_id,
+            task: origin.task_id,
+        };
+        let Some(proof) = task
+            .external_revision(db, origin.result_id, Some(operation))
+            .await?
+        else {
+            return Ok(None);
+        };
+        if proof.identity.attempt_id != origin.attempt_id
+            || proof.identity.head != head
+            || proof.receipt.pull_request as u64 != number
+            || proof.receipt.merge_operation_id == operation
+            || &proof.target != target
+            || request["merge_target"] != json!(target)
+        {
+            return Ok(None);
+        }
+        // A separate engine database, an inaccessible schema or a missing
+        // inspection projection is inconclusive. Never guess a run's state.
+        if !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_class c
+                JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+                WHERE n.nspname='aq_playbooks' AND c.relname='inspection_rows'
+                  AND has_schema_privilege(n.oid,'USAGE') AND has_table_privilege(c.oid,'SELECT'))",
+        )
+        .fetch_one(&mut *db)
+        .await?
+        {
+            return Ok(None);
+        }
+        let detail = format!(
+            "PR #{number} at {head} merged externally as {}. AQ ended the wait without dispatch. Review the queue hold with task.delivery.show before release.",
+            proof.receipt.merge_sha
+        );
+        // Persist only the operation answer. Admission releases, the original
+        // result and replay still belong to their respective owners.
+        let changed = sqlx::query(include_str!("retire_external_wait.sql"))
+            .bind(operation)
+            .bind(request)
+            .bind(&detail)
+            .bind(self.namespace.namespace_id)
+            .bind(self.namespace.generation)
+            .bind(origin.project_id)
+            .bind(origin.task_id)
+            .bind(origin.result_id)
+            .bind(proof.receipt.merge_operation_id)
+            .execute(db)
+            .await?;
+        Ok((changed.rows_affected() == 1).then(|| completion(detail)))
     }
 }
 

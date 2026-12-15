@@ -555,7 +555,7 @@ result ends, as a redispatch ends it. Other holds stay with their owners.
 
 The response includes `replay.state`. A `queued` replay waits for the delivery
 driver. An `announced` replay has a durable `event_id` for
-`aq.work.result_ready`. `held` identifies a separate delivery decision, and
+`aq.work.result_ready`. `held` identifies a pending review or admission hold.
 `completed` or `inactive` identifies a result that no longer needs delivery.
 
 For an older receipt with no replay, repeat the exact
@@ -571,6 +571,25 @@ audited dequeue still fences any actual enqueue. The playbook makes its own
 decisions and uses `work.complete` to finish the task in Graph, release the
 claim and ready its dependents. A squash or rebase merge of an updated branch
 can still require an owner decision (`delivery_unverifiable`).
+
+## The exact held head merged outside AQ
+
+A verified external receipt for the same PR, retained head and delivery
+target can end an obsolete queue wait. AQ must have stopped before dispatch
+and the original root run must already be finishing with only its merge
+answer outstanding. AQ records `not_mergeable` with diagnostic
+`obsolete_merge_wait` for that operation. The result, claim, external
+receipt and admission hold remain intact. The replay waits for review.
+
+Use `task.delivery.show` with the project and task IDs. Check the hold's
+release condition against the actual merged revision and the external
+receipt. If the condition is satisfied, an owner or authorized supervisor
+can call `task.delivery.release` with the project and task IDs, `hold_id`,
+a fresh `operation_id`, supporting `evidence` and the exact `result_id`,
+`pull_request` and `published_head` from `current_revision`. A missing or
+different head requires investigation. After all required approvals and
+the original run's completion, the replay uses the receipt without another
+forge write. If the evidence does not satisfy the condition, keep the hold.
 
 ## An amended pull request merged while queue approval was pending
 
