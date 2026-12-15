@@ -28,7 +28,14 @@ async fn blocked(conclusion: &str) -> (Fixture, ResultReport, TaskRef) {
         reference: served.task_ref.clone(),
         head: f.profiled.source.base.hex.clone(),
     });
-    results::record_pushed(&f.state, &auth, &report, &headers(&pushed))
+    // Only an unchanged checkout claims the base as its push. The negative
+    // cases with unknown or changed output have no push confirmation.
+    let request_headers = if aq_delivery::git_grant::reports_no_changes(&report) {
+        headers(&pushed)
+    } else {
+        Default::default()
+    };
+    results::record_pushed(&f.state, &auth, &report, &request_headers)
         .await
         .unwrap();
     sqlx::query(
@@ -108,6 +115,60 @@ async fn link_base(f: &Fixture, report: &ResultReport, served: &TaskRef) -> Uuid
 #[tokio::test]
 async fn blocked_fresh_checkout_can_prove_custody_without_publication_or_retry() {
     let (f, report, served) = Box::pin(blocked(BLOCKED)).await;
+    Box::pin(check_custody(f, report, served)).await;
+}
+
+const COPY_BOUND: &str = "Changes: none; Runner failure: Git source exceeds the sandbox copy bound";
+
+// Like seed_native_offer_clock, complete the synthetic native offer in
+// this test database before exercising the real settlement path.
+async fn seed_workspace(pool: &sqlx::PgPool, attempt: Uuid, required: bool) {
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("ALTER TABLE profiled_launches DISABLE TRIGGER profiled_launch_guard")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE profiled_launches SET graph_task_observation=jsonb_set(
+        graph_task_observation,'{native_offer,workspace_required}',to_jsonb($2::bool)) WHERE attempt_id=$1")
+        .bind(attempt).bind(required).execute(&mut *tx).await.unwrap();
+    sqlx::query("ALTER TABLE profiled_launches ENABLE TRIGGER profiled_launch_guard")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+}
+
+async fn hosted(f: &Fixture, report: &ResultReport) {
+    let pool = f.db.pool().await;
+    let attempt = report.binding.attempt_id;
+    let scope = json!({"read_only_git":true,"sources":[],"services":[],
+        "task_needs":[{"service":"postgres"}],"available_services":["postgres"]});
+    let evidence = json!({"workspace_required":true,"backend":"docker_local",
+        "services":[{"service":"postgres","status":"unavailable",
+            "reason":"required_service_unavailable","detail":"required PostgreSQL service was unavailable"}]});
+    seed_workspace(&pool, attempt, true).await;
+    sqlx::query(
+        "INSERT INTO task_workspace_offer_fences(attempt_id,scope) VALUES($1,$2)
+        ON CONFLICT (attempt_id) DO UPDATE SET scope=excluded.scope",
+    )
+    .bind(attempt)
+    .bind(scope)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO attempt_service_provisioning(attempt_id,report,evidence,recorded_at_ms)
+        VALUES($1,'started',$2,$3) ON CONFLICT (attempt_id,report) DO UPDATE SET evidence=excluded.evidence")
+        .bind(attempt).bind(evidence).bind(NOW as i64).execute(&pool).await.unwrap();
+}
+
+#[tokio::test]
+async fn git_pack_refusal_obeys_the_same_fresh_checkout_and_custody_checks() {
+    let (f, report, served) = Box::pin(blocked(COPY_BOUND)).await;
+    hosted(&f, &report).await;
+    Box::pin(check_custody(f, report, served)).await;
+}
+
+async fn check_custody(f: Fixture, report: ResultReport, served: TaskRef) {
     let id = report.report_id;
     let task = f.selection.lineage.task_id;
     let pool = f.db.pool().await;
@@ -179,6 +240,60 @@ async fn blocked_fresh_checkout_can_prove_custody_without_publication_or_retry()
     );
     after["retention"] = before["retention"].clone();
     assert_eq!(before, after);
+}
+
+#[tokio::test]
+async fn git_pack_refusal_requires_the_original_launch_scope_and_started_evidence() {
+    let (f, report, served) = Box::pin(blocked(COPY_BOUND)).await;
+    let pool = f.db.pool().await;
+    let attempt = report.binding.attempt_id;
+    link_base(&f, &report, &served).await;
+    *served.at.lock().unwrap() = Some(f.profiled.source.base.hex.clone());
+    let check = async || {
+        settlement::record_replacement_facts(&f.state, report.report_id)
+            .await
+            .unwrap()
+    };
+    assert!(!check().await.source_retained);
+    hosted(&f, &report).await;
+    seed_workspace(&pool, attempt, false).await;
+    assert!(!check().await.source_retained);
+    for change in [
+        "UPDATE task_workspace_offer_fences SET scope=jsonb_set(scope,'{read_only_git}','false')
+          WHERE attempt_id=$1",
+        "UPDATE attempt_service_provisioning SET evidence=jsonb_set(evidence,'{services,0,status}',
+          '\"provided\"') WHERE attempt_id=$1",
+        "DELETE FROM attempt_service_provisioning WHERE attempt_id=$1",
+    ] {
+        hosted(&f, &report).await;
+        sqlx::query(change)
+            .bind(attempt)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(!check().await.source_retained);
+    }
+    assert_eq!(*served.calls.lock().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn other_runner_errors_and_changed_results_cannot_use_the_git_pack_proof() {
+    for message in [
+        "Changes: none; Runner failure: could not copy back",
+        "Changes: unknown; Runner failure: Git source exceeds the sandbox copy bound",
+        "Changes: none; Runner failure: Git source exceeds the sandbox copy bound; changed",
+        "Changes: src/lib.rs; Runner failure: Git source exceeds the sandbox copy bound",
+    ] {
+        let (f, report, served) = Box::pin(blocked(message)).await;
+        hosted(&f, &report).await;
+        link_base(&f, &report, &served).await;
+        *served.at.lock().unwrap() = Some(f.profiled.source.base.hex.clone());
+        let facts = settlement::record_replacement_facts(&f.state, report.report_id)
+            .await
+            .unwrap();
+        assert!(!facts.source_retained);
+        assert_eq!(*served.calls.lock().unwrap(), 0);
+    }
 }
 
 #[tokio::test]
