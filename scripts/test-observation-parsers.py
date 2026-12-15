@@ -74,6 +74,31 @@ class ParserDriftTests(unittest.TestCase):
 
     # ------------------------------------------------------------ check
 
+    def test_runtime_catalog_checks_all_four_engine_versions_without_granting_authority(self):
+        release = CHECK.release(CHECK.DEFAULT_MANIFEST)
+        sources = []
+        for harness, provider in CHECK.CHECK_PROVIDERS.items():
+            parser = CHECK.as_ref(release["parsers"][harness]["parser"])
+            if harness in ("antigravity", "opencode"):
+                parser["version"] = "0.1.0"
+            sources.append(dict(harness=harness, provider=provider,
+                                parsers=[dict(parser=parser, category_claim=parser)]))
+        path = self.dir / "observation_catalog.json"
+        path.write_text(json.dumps(dict(sources=sources, warnings=[])))
+        code, data, err = self.run_check("check", "--catalog", str(path))
+        self.assertEqual(code, 1, err)
+        for h in ("antigravity", "opencode"):
+            row = data["harnesses"][h]
+            self.assertEqual(row["status"], "parser_drift")
+            self.assertIn("worker version 0.0.1-engine, catalog versions 0.1.0", row["drift"])
+            with self.assertRaises(CHECK.Refused):
+                CHECK.qualify(dict(harness=h), release, {}, self.dir)
+        self.assertEqual(data["harnesses"]["opencode"]["provider"], "ollama")
+        self.assertEqual(data["harnesses"]["antigravity"]["provider"], "google")
+        self.assertEqual(self.run_check("check", "--catalog", str(path), "--harness", "codex")[0], 0)
+        path.write_text(json.dumps(dict(observation_catalog=dict(sources=sources))))
+        self.assertEqual(self.run_check("check", "--catalog", str(path))[0], 2)
+
     def test_laptop_worker_parser_must_be_in_the_catalog(self):
         # Use the exact reference from the historical worker without fetching its archive.
         release = CHECK.release(CHECK.DEFAULT_MANIFEST)

@@ -9,19 +9,22 @@ enrolled source's records only when its accounting catalog
 otherwise it records a terminal `parser` refusal and drops the source's
 records, and the session looks silent.
 
-  check-observation-parsers.py check --config VAULT/config.toml
+  check-observation-parsers.py --config VAULT/config.toml check
       Compare the immutable worker release selected for deployment (the
       digest-pinned source archive named by vendor/worker-candidate.json, or
-      --manifest) with the effective server catalog, for the claude and codex
-      harnesses. Exit 0 only when every harness's parser is authorized.
+      --manifest) with the configured Codex and Claude sources and any
+      Google/Antigravity or Ollama/OpenCode sources. For the effective runtime
+      catalog, use check --catalog FILE with only the observation_catalog
+      object from GET /api/intelligence/registry. This checks parser authority
+      only. Collection and accepted usage require separate verification.
 
-  check-observation-parsers.py authorize --config ... --qualification FILE
+  check-observation-parsers.py --config ... authorize --qualification FILE
       Given an owner's qualification record of the release's parser against
       the selected real CLI (its own transcript, model attribution, counter
       semantics, missing values), print the versioned catalog change and its
       rollback. Existing parser entries are kept; nothing is written.
 
-  check-observation-parsers.py verify-fresh --config ... --harness codex \
+  check-observation-parsers.py --config ... verify-fresh --harness codex \
       --after-ms MS --events PAGE.json [--events ...]
       After the change and a restart, check `session.events` pages of a fresh
       end-to-end attempt: accepted events under the release's parser, with
@@ -48,6 +51,9 @@ ENGINE = "crates/aq-observation-engine/"
 HARNESS_CATALOG = "crates/aq-harness-catalog/harness-catalog.json"
 PROVIDERS = {"claude": "anthropic", "codex": "openai"}
 HARNESSES = tuple(PROVIDERS)
+# Only the original two formats have qualification checks for real CLI
+# transcripts. Never route the new diagnostic pairs through those checks.
+CHECK_PROVIDERS = {**PROVIDERS, "antigravity": "google", "opencode": "ollama"}
 # Bounds: these are deploy inputs, not data to stream.
 MAX_ARCHIVE = 128 << 20
 MAX_MEMBER = 1 << 20
@@ -187,7 +193,7 @@ def catalog(config_path):
 
 
 def source_for(sources, harness):
-    provider = PROVIDERS[harness]
+    provider = CHECK_PROVIDERS[harness]
     found = [s for s in sources if (s.get("provider"), s.get("harness")) == (provider, harness)]
     if len(found) > 1:
         raise ValueError(f"the catalog has {len(found)} sources for {provider}/{harness}")
@@ -208,11 +214,20 @@ def compare(worker, source):
 
 def check(args):
     rel = release(args.manifest)
-    sources, selected = catalog(args.config)
+    if args.catalog:
+        obj = json.loads(bounded_read(args.catalog, MAX_CONFIG, "runtime observation catalog"))
+        if not isinstance(obj, dict) or not isinstance(obj.get("sources"), list) \
+                or obj.keys() - {"sources", "warnings"}:
+            raise ValueError("provide the observation_catalog object alone")
+        sources, selected = obj["sources"], {}
+    else:
+        sources, selected = catalog(args.config)
     report = {"worker_release": {k: rel[k] for k in ("source_revision", "version", "archive_sha256")},
               "fixture_provenance": rel["fixture_provenance"], "harnesses": {}}
     ok = True
-    for harness in args.harness or HARNESSES:
+    defaults = [h for h in CHECK_PROVIDERS
+                if h in PROVIDERS or h in selected or source_for(sources, h) is not None]
+    for harness in args.harness or defaults:
         if harness not in rel["parsers"]:
             raise ValueError(f"the worker release has no parser for harness {harness}")
         worker = rel["parsers"][harness]["parser"]
@@ -224,14 +239,16 @@ def check(args):
             "status": status,
             "worker_parser": as_ref(worker),
             "catalog_parsers": [as_ref(p) for p, _ in listed],
-            "provider": PROVIDERS[harness],
+            "provider": CHECK_PROVIDERS[harness],
             "selected_cli_versions": sorted(selected.get(harness, ())),
         }
         if status == "parser_drift":
-            entry["consequence"] = (f"the server refuses every {harness} source with reason parser: no accepted "
-                                    "events, no usage, stall detection blind")
+            entry["consequence"] = (f"the server refuses {harness} events under this reference "
+                                    "with reason parser, including usage and progress")
             if same_name:
                 entry["drift"] = f"same parser id and version, different digest ({worker[2][:16]} vs {same_name[0][2][:16]})"
+            elif versions := sorted({p[1] for p, _ in listed if p[0] == worker[0]}):
+                entry["drift"] = f"same parser id, worker version {worker[1]}, catalog versions {', '.join(versions)}"
         if status == "no_source":
             entry["consequence"] = "the offer carries no observation source for this provider and harness"
         report["harnesses"][harness] = entry
@@ -275,6 +292,8 @@ def qualify(record, rel, selected, record_dir):
     """Refuse unless the record qualifies exactly this release's parser
     against the selected real CLI. Returns the record's harness."""
     harness = record.get("harness")
+    if harness not in HARNESSES:
+        raise Refused("only Claude and Codex have supported CLI qualification checks")
     if record.get("schema_version") != 1 or harness not in rel["parsers"]:
         raise Refused("qualification record must be schema_version 1 for a harness of the release")
     cap = rel["parsers"][harness]
@@ -446,10 +465,11 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST,
                         help="worker release manifest; its archive sits next to it (default: the pinned candidate)")
-    parser.add_argument("--config", type=Path, required=True, help="the server's effective config.toml")
+    parser.add_argument("--config", type=Path, help="the server's config.toml")
     sub = parser.add_subparsers(dest="command", required=True)
     c = sub.add_parser("check")
-    c.add_argument("--harness", action="append", choices=HARNESSES)
+    c.add_argument("--harness", action="append", choices=tuple(CHECK_PROVIDERS))
+    c.add_argument("--catalog", type=Path, help="effective observation_catalog JSON instead of --config")
     a = sub.add_parser("authorize")
     a.add_argument("--qualification", type=Path, required=True)
     v = sub.add_parser("verify-fresh")
@@ -457,6 +477,8 @@ def main(argv=None):
     v.add_argument("--after-ms", type=int, required=True, help="when the changed catalog took effect")
     v.add_argument("--events", type=Path, action="append", required=True, help="a session.events page (JSON)")
     args = parser.parse_args(argv)
+    if bool(args.config) == bool(getattr(args, "catalog", None)):
+        parser.error("supply --config or use check --catalog")
     run = {"check": check, "authorize": authorize, "verify-fresh": verify_fresh}[args.command]
     try:
         return run(args)

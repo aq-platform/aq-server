@@ -12,6 +12,24 @@ records only when its accounting catalog lists that exact reference
 generation's records. The session then has an enrolled source and no accepted
 event. That silence does not show whether the job stopped.
 
+## Compare the effective catalog to a deployed worker
+
+Save only the `observation_catalog` object from the owner read
+`GET /api/intelligence/registry`. The full registry contains unrelated
+private data. Use the manifest of the exact deployed source revision.
+
+```sh
+python3 scripts/check-observation-parsers.py --manifest worker.json check --catalog observation_catalog.json
+```
+
+The check compares parser ID, version, digest and category claim. It also
+checks Google/Antigravity and Ollama/OpenCode when present. To diagnose a
+missing local OpenCode source explicitly, add `--harness opencode`.
+A match establishes parser authority only. Verify collection separately
+with a fresh source and accepted events. The qualification and fresh-usage
+commands still require Codex or Claude evidence. An OpenCode public session
+record and an Antigravity stream each require their own counter validation.
+
 ## AQ command path (owner or global supervisor)
 
 Use `observation.parser.check`, `observation.parser.upload`, `observation.parser.release`,
