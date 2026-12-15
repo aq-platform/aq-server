@@ -60,6 +60,21 @@ fn exclusion(trace: &Value) -> &'static str {
             "Outside the required harness or provider list."
         }
         Some("swarm_concurrency_limit_reached") => "All matching slots were busy.",
+        Some("antigravity_weekly_quota_exhausted") => "Weekly quota exhausted.",
+        Some("antigravity_five_hour_quota_exhausted") => "Five-hour quota exhausted.",
+        Some("provider_cooldown_or_unavailable") => "Provider cooling down or unavailable.",
+        Some("provider_authentication_failed") => "Provider authentication failed.",
+        Some("node_does_not_advertise_opencode_on_ollama") => {
+            "This worker did not offer OpenCode with Ollama."
+        }
+        Some("node_does_not_advertise_opencode_on_openai") => {
+            "This worker did not offer OpenCode with OpenAI."
+        }
+        Some(
+            "node_does_not_advertise_ollama_model" | "node_does_not_advertise_magnitude_model",
+        ) => "This worker did not offer this local model.",
+        Some("compatible_installed_composition_unavailable") => "No compatible harness installed.",
+        Some("harness_model_unsupported" | "provider_model_unsupported") => "Model unsupported.",
         Some("provider_removed") => "Provider disabled.",
         Some("model_or_reasoning_unsupported") => "Model or reasoning level unsupported.",
         _ => match trace["state"].as_str() {
@@ -162,18 +177,21 @@ mod tests {
             "reason_codes":["route_requires_local_inference"], "credential_profile":"SECRET"});
         let unknown = json!({"provider":"third","harness":"another","model":"restricted","state":"unsupported",
             "reason_codes":["SECRET"]});
-        let sealed = json!({"choice":choice,"traces":[denied,preferred,sibling,denied,unknown],"selected_at_ms":999});
+        let exhausted = json!({"provider":"google","harness":"antigravity","model":"example","state":"unavailable",
+            "reason_codes":["antigravity_weekly_quota_exhausted"]});
+        let sealed = json!({"choice":choice,"traces":[denied,preferred,sibling,denied,unknown,exhausted],"selected_at_ms":999});
         let view = selection(4, "attempt", &sealed).unwrap();
         assert_eq!(
             view["reason"],
             "Eligible local inference was preferred for this route."
         );
         assert!(!view.to_string().contains("SECRET"));
-        assert_eq!(view["excluded"].as_array().unwrap().len(), 2);
+        assert_eq!(view["excluded"].as_array().unwrap().len(), 3);
         assert_eq!(
             view["excluded"][0]["reason"],
             "Local inference is required."
         );
         assert_eq!(view["excluded"][1]["reason"], "Unsupported on this worker.");
+        assert_eq!(view["excluded"][2]["reason"], "Weekly quota exhausted.");
     }
 }

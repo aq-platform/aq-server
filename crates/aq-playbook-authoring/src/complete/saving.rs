@@ -3,7 +3,7 @@ use crate::{
     ActiveRun, Config, Ended, Error, Finished, Result, Run, Server, active, finish, runs, save,
 };
 use aq_playbooks_compiler::draft;
-use aq_playbooks_model::Artifact;
+use aq_playbooks_model::{Artifact, Registry};
 use aq_playbooks_simulation::{SavedChild, cases::Case};
 use serde_json::{Value, json};
 use sqlx::{PgPool, Postgres, Transaction};
@@ -39,6 +39,28 @@ async fn facts_restarts(pool: &PgPool, source: &str) -> Result<usize> {
     .await?;
     let changed = |r: &&Option<String>| r.as_deref() == Some(FACTS_CHANGED);
     Ok(refusals.iter().take_while(changed).count())
+}
+
+/// Automatic authoring can still use the original Host10 catalog. Never let
+/// that remove the qualified route contract from an active built-in router.
+/// Explicit owner restore and rollback select retained artifacts separately.
+fn preserve_route_contract(
+    record: &crate::SourceRecord,
+    active: Option<&Registry>,
+    proposed: &Registry,
+) -> std::result::Result<(), save::Refusal> {
+    if record.kind == crate::SourceKind::Builtin
+        && record.id == crate::builtin::ROUTING
+        && let Some(pin) = active.and_then(|r| r.commands.get("work.route"))
+        && pin.version == "1.2.0"
+        && proposed.commands.get("work.route") != Some(pin)
+    {
+        return Err(save::Refusal::new(
+            "The active router requires qualified routes. Keep work.route 1.2.0 when compiling its replacement. The active router is unchanged.",
+            "authored router would drop the qualified work.route contract",
+        ));
+    }
+    Ok(())
 }
 
 /// A save: checked by the server, installed, recorded as active, activated.
@@ -85,7 +107,15 @@ pub(super) async fn saved<S: Server>(s: &S, run: &Run, now: Now, claim: Claim) -
     #[cfg(feature = "scoped_playbooks")]
     let pending_claim = serde_json::to_value(&claim).map_err(|_| Error::Corrupt)?;
     let checked = bounded(deadline, move || {
-        check_set(&config, claim, &inputs, &calls, previous_children)
+        let active = inputs.previous.as_ref().map(|a| &a.content.registry);
+        preserve_route_contract(&inputs.record, active, &inputs.catalog)?;
+        let checked = check_set(&config, claim, &inputs, &calls, previous_children)?;
+        preserve_route_contract(
+            &inputs.record,
+            active,
+            &checked.parent.artifact.content.registry,
+        )?;
+        Ok(checked)
     })
     .await;
     let checked = match checked {
@@ -432,6 +462,30 @@ mod split_deadline;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qualified_router_rejects_automatic_contract_loss_only() {
+        let routing = crate::builtin::routing();
+        let legacy = crate::request::catalog_2_3().unwrap();
+        let mut qualified = legacy.clone();
+        qualified.commands.get_mut("work.route").unwrap().version = "1.2.0".into();
+        let prior = Some(&qualified);
+        let refused = preserve_route_contract(&routing, prior, &legacy).unwrap_err();
+        assert!(refused.owner.contains("work.route 1.2.0"));
+        let mut altered = qualified.clone();
+        altered.commands.get_mut("work.route").unwrap().deadline_ms += 1;
+        assert!(preserve_route_contract(&routing, prior, &altered).is_err());
+        let mut missing = qualified.clone();
+        missing.commands.remove("work.route");
+        assert!(preserve_route_contract(&routing, prior, &missing).is_err());
+        assert!(preserve_route_contract(&routing, prior, &qualified).is_ok());
+        assert!(preserve_route_contract(&routing, None, &legacy).is_ok());
+        assert!(preserve_route_contract(&routing, Some(&legacy), &legacy).is_ok());
+        assert!(preserve_route_contract(&routing, Some(&legacy), &qualified).is_ok());
+        assert!(preserve_route_contract(&crate::builtin::delivery(false), prior, &legacy).is_ok());
+        let registered = crate::save::tests::inputs().record;
+        assert!(preserve_route_contract(&registered, prior, &legacy).is_ok());
+    }
 
     fn block_on<T>(future: impl Future<Output = T>) -> T {
         let runtime = tokio::runtime::Builder::new_current_thread()
