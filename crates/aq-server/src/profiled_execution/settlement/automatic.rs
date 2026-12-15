@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 use sqlx::{PgConnection, Postgres, Row, Transaction};
 use uuid::Uuid;
 
-mod blocked_unchanged;
+pub(super) mod blocked_unchanged;
 pub(super) mod cancelled_retry;
 pub(super) mod checkpoint;
 pub(super) mod deliverable;

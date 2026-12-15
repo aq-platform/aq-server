@@ -15,6 +15,7 @@ fn ref_show_peer(
     task_ref: String,
     head: Arc<Mutex<Option<String>>>,
     retention: Arc<Mutex<Option<Value>>>,
+    drop_after_inspect: Arc<std::sync::atomic::AtomicBool>,
 ) -> Arc<Mutex<usize>> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
     let calls = Arc::new(Mutex::new(0));
@@ -41,6 +42,9 @@ fn ref_show_peer(
                     request["expected_binding_generation"],
                     result["binding_generation"]
                 );
+                if drop_after_inspect.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    *head.lock().unwrap() = None;
+                }
                 result
             } else {
                 assert_eq!(request["operation"], "ref.show");
@@ -85,6 +89,7 @@ pub(crate) struct TaskRef {
     pub at: Arc<Mutex<Option<String>>>,
     pub calls: Arc<Mutex<usize>>,
     pub retention: Arc<Mutex<Option<Value>>>,
+    pub drop_after_inspect: Arc<std::sync::atomic::AtomicBool>,
     _directory: tempfile::TempDir,
 }
 impl TaskRef {
@@ -115,11 +120,13 @@ pub(crate) async fn task_ref(f: &mut Fixture, report: &mut ResultReport) -> Task
     let socket = directory.path().join("git.sock");
     let at = Arc::new(Mutex::new(None));
     let retention = Arc::new(Mutex::new(None));
+    let drop_after_inspect = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let calls = ref_show_peer(
         socket.clone(),
         task_ref.clone(),
         at.clone(),
         retention.clone(),
+        drop_after_inspect.clone(),
     );
     crate::common::set_source_limits(&f.db.pool().await, 1048576, 1048576).await;
     f.state.source_retention = Some(Arc::new(
@@ -142,6 +149,7 @@ pub(crate) async fn task_ref(f: &mut Fixture, report: &mut ResultReport) -> Task
         at,
         calls,
         retention,
+        drop_after_inspect,
         _directory: directory,
     }
 }

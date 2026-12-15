@@ -504,7 +504,7 @@ pub(super) async fn resume_held(
     let why = why.unwrap_or_else(|| format!("waits on task {blocker}"));
     let o = (request.operation_id, Uuid::nil(), why.as_str(), now(state)?);
     let at = (project, workspace, task, record.revision);
-    let again = override_limit(state, user, o, at, code).await?;
+    let again = override_limit(state, user, o, at, code, None).await?;
     Ok(again.blocked().map_or(outcome, Outcome::refused))
 }
 /// Records the override of the limit hold `code` ([`replacement::override_budget`]) and assesses
@@ -515,6 +515,7 @@ pub(super) async fn override_limit(
     (operation, attempt, reason, now): (Uuid, Uuid, &str, u64),
     (project, workspace, task, revision): (Uuid, Uuid, Uuid, u64),
     code: &'static str,
+    export: Option<&policy_retry::Input>,
 ) -> Result<replacement::Assessment> {
     let lineage = aq_admission::transport::task_lineage_id(project, workspace, task);
     let spent = match lineage {
@@ -534,7 +535,7 @@ pub(super) async fn override_limit(
         recorded_at_ms: i64::try_from(now).map_err(|_| AppError::Internal)?,
         spent_microunits: spent.and_then(|s| i64::try_from(s).ok()),
     };
-    replacement::override_budget(state, (project, task), code, o, revision).await
+    replacement::override_with_retry(state, (project, task), code, o, revision, export).await
 }
 
 /// Records the owner's override of a `startup_over_limit` refusal of `task`.
@@ -681,7 +682,15 @@ async fn execute(
             let predecessor = anchor.as_ref().and_then(|a| a.predecessor);
             let o = (p.operation_id, predecessor.unwrap_or_default(), reason, now);
             let at = (p.project_id, workspace, task, revision);
-            assessment = override_limit(state, user, o, at, code).await?;
+            let export = policy_input
+                .as_ref()
+                .filter(|input| input.unchanged_export());
+            assessment = Box::pin(override_limit(state, user, o, at, code, export)).await?;
+            if export.is_some()
+                && let Some(r) = assessment.replacement()
+            {
+                return Ok(released(r.predecessor, true));
+            }
         }
         // Startup text can exceed its limit before the first attempt or after
         // a delivery return adds comments. Override it whenever retry is allowed.
