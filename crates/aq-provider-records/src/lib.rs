@@ -15,7 +15,7 @@ pub mod store;
 
 pub use generate::{
     Base, Generated, GeneratedDefinition, HARNESS_QUALIFICATION_PREFIX, compose, generate,
-    generated_version,
+    generate_with_native_terminal, generated_version,
 };
 pub use record::{AllMachines, LocalEndpoint, Machines, NONE_KIND, Record, Spec};
 pub use store::Limits;
