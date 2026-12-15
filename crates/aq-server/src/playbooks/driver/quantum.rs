@@ -33,7 +33,7 @@ impl Driver {
         let mut cursor = self.gate.try_lock().map_err(|_| Error::Overloaded)?;
         let limits = self.limits(partial).await;
         #[cfg(feature = "scoped_playbooks")]
-        self.reconcile_projects(&[], &[]).await?;
+        self.reconcile_projects(None, &[], &[]).await?;
         let admissions = self.deliver_admissions(partial, limits.admissions).await?;
         self.collect_events(partial, &limits).await;
         let page = self.deliver_page(&mut cursor, partial, limits.outbox_events);
@@ -315,7 +315,7 @@ impl Driver {
     async fn deliver(&self, id: Uuid, event: &EventEnvelope, accepted: bool) -> Result<()> {
         if !accepted {
             #[cfg(feature = "scoped_playbooks")]
-            self.reconcile_projects(&[], &[]).await?;
+            self.reconcile_projects(None, &[], &[]).await?;
             #[cfg(feature = "scoped_playbooks")]
             let scoped_event = self.service.scoped_event(&self.runtime, id, event).await?;
             let request = Request::Event {

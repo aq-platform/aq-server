@@ -507,3 +507,62 @@ mod enabled {
 
 #[cfg(feature = "scoped_playbooks")]
 mod reads;
+
+#[tokio::test(start_paused = true)]
+async fn only_scoped_switch_deadlines_warn_against_blind_retries() {
+    use aq_server::admission::{Admission, gate};
+    use axum::{Router, body::Body, http::Request, middleware::from_fn_with_state};
+    use tower::ServiceExt;
+    let app = Router::new()
+        .fallback(std::future::pending::<()>)
+        .layer(from_fn_with_state(
+            Arc::new(Admission::new(&Default::default())),
+            gate,
+        ));
+    for (path, switch, seconds) in [
+        ("/api/playbooks/sources/routing/restore", true, 15),
+        ("/api/playbooks/sources/routing/rollback", true, 15),
+        (
+            "/api/playbooks/library/routing/compiles/71/restore",
+            true,
+            15,
+        ),
+        (
+            "/v1/supervisor/owner/api/playbooks/routing/compiles/71/restore",
+            true,
+            20,
+        ),
+        (
+            "/v1/supervisor/admin/api/playbooks/library/routing/compiles/71/restore",
+            true,
+            15,
+        ),
+        ("/api/v1/commands/playbook.source.rollback", true, 20),
+        ("/api/v1/commands/playbook.library.restore", true, 20),
+        ("/api/playbooks/sources/routing/runs", false, 15),
+        ("/api/playbooks/bindings/routing/rollback", false, 15),
+    ] {
+        let start = tokio::time::Instant::now();
+        let response = app
+            .clone()
+            .oneshot(Request::post(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 503);
+        assert_eq!(start.elapsed().as_secs(), seconds);
+        let uncertain = cfg!(feature = "scoped_playbooks") && switch;
+        assert_eq!(response.headers().contains_key("retry-after"), !uncertain);
+        let bytes = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        let error: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("Check the active run"),
+            uncertain,
+            "{path}"
+        );
+    }
+}

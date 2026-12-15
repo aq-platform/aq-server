@@ -209,9 +209,12 @@ async fn inspect(app: &axum::Router, digest: &Value) -> Value {
     graph
 }
 
-#[tokio::test]
-async fn a_builtin_source_saves_calls_replaces_and_rolls_back_its_children() {
-    let c = setup().await;
+#[cfg(feature = "scoped_playbooks")]
+mod scoped_restore;
+
+async fn fixture(
+    c: &crate::common::native_offer::Case,
+) -> (aq_server::AppState, Arc<Driver>, axum::Router, reqwest::Url) {
     let mut state = c.env.env.state.clone();
     let (pool, actor, lineage) = (&c.env.env.pool, c.env.actor, &c.env.lineage);
     state.internal_work =
@@ -247,6 +250,16 @@ async fn a_builtin_source_saves_calls_replaces_and_rolls_back_its_children() {
     let routing = authoring::builtin::routing();
     authoring::ensure_builtin(pool, &routing).await.unwrap();
 
+    (state, driver, app, url)
+}
+
+#[tokio::test]
+async fn a_builtin_source_saves_calls_replaces_and_rolls_back_its_children() {
+    let c = setup().await;
+    let (state, driver, app, url) = fixture(&c).await;
+    let (pool, actor) = (&c.env.env.pool, c.env.actor);
+    let service = driver.service.clone();
+    let routing = authoring::builtin::routing();
     let run = authored(&state, actor, FIRST).await;
     authoring::completed(&state, run, &answered(outcome(true, false)))
         .await

@@ -46,6 +46,19 @@ An in-flight run should retain its original artifact and grant.
 
 ## Recovery
 
+If a restore or rollback disconnects or reaches the 15-second HTTP deadline,
+check the active run before retrying. An authorized switch that reached
+publication may continue for up to 75 seconds from that point. The engine
+can also finish a queued operation after losing its reply. Allow the next
+driver pass to reconcile the committed family, then compare the parent run,
+all children and the affected project bindings. Check the switch warning
+and driver health if they still disagree.
+
+The source restore endpoint checks the selected run, its active predecessor
+and the unchanged authoring inputs. Repeating a successful restore returns
+409. A rollback selects the previous run each time, so a blind retry can
+step back twice. A library restore also records a description revision.
+
 Restore the previous assignment or saved version for a policy regression.
 Verify that a new event uses the restored policy and older runs keep their
 pins. If the problem is confined to the dashboard, restore the compatible

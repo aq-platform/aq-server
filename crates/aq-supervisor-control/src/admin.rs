@@ -92,9 +92,13 @@ pub async fn gate(State(auth): State<Auth>, mut request: Request, next: Next) ->
     }
     request.extensions_mut().insert(permit.owner);
     request.extensions_mut().insert(permit.supervisor);
+    let guard = std::sync::Arc::new(permit.guard);
+    if cfg!(feature = "scoped_playbooks") && library(request.uri().path()) {
+        request.extensions_mut().insert(guard.clone());
+    }
     let response = next.run(request).await;
     // Held through the handler, as for reads: the credential stays live for the write.
-    drop(permit.guard);
+    drop(guard);
     response
 }
 

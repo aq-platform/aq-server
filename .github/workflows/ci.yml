@@ -452,6 +452,7 @@ jobs:
           | test(/^settings_commands::scoped_playbook_/)
           | test(/^playbook_authoring::scoped/) | test(=playbook_authoring::activation::project_activation_catalog_changes_only_after_a_saved_compile)
           | test(/^playbook_(bridge|host_integration)::scoped_projects::/) | test(/^playbook_scoped_/)
+          | test(/^playbook_delivery_document::children::scoped_restore::/)
           | test(=playbook_host9::delivery::scoped_work_read_uses_each_results_project)
           | test(=playbook_host9::delivery::commands::read_recovery::a_rejected_delivery_read_keeps_a_classified_host_receipt)
           | test(=playbook_contract::vendored_explain_is_callable_from_server)

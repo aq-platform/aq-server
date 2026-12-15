@@ -43,13 +43,19 @@ impl Driver {
 
     pub(crate) async fn reconcile_projects(
         &self,
+        family: Option<&str>,
         overrides: &[aq_playbook_host::model::Artifact],
         removed: &[String],
     ) -> Result<()> {
+        let ordinary = family.is_none() && overrides.is_empty() && removed.is_empty();
+        let _save = if ordinary {
+            Some(scoped::reconciliation_guard().await)
+        } else {
+            None
+        };
         let _guard = self.binding_gate.lock().await;
         let pool = &self.service.pool;
         let revision = scoped::revision(pool).await.map_err(|_| Error::Unknown)?;
-        let ordinary = overrides.is_empty() && removed.is_empty();
         if ordinary
             && self
                 .scoped_revision
@@ -89,8 +95,19 @@ impl Driver {
                 .specialize(assignment.project, root)
                 .map_err(|_| Error::Invalid)?;
             // Children are activated along with their parent, even if not called.
-            let children: Vec<String> = sqlx::query_scalar("SELECT binding FROM playbook_sources WHERE parent_source_id=$1 AND deleted_at_ms IS NULL")
-                .bind(&assignment.source).fetch_all(pool).await?;
+            // The writer's transaction has not committed yet. The old child
+            // rows omit newly created or restored members of this family.
+            let children: Vec<String> = if family == Some(&assignment.source) {
+                overrides
+                    .iter()
+                    .map(|a| &a.content.playbook.id)
+                    .filter(|id| **id != assignment.binding)
+                    .cloned()
+                    .collect()
+            } else {
+                sqlx::query_scalar("SELECT binding FROM playbook_sources WHERE parent_source_id=$1 AND deleted_at_ms IS NULL")
+                    .bind(&assignment.source).fetch_all(pool).await?
+            };
             for child in children {
                 if let Some(digest) = catalog.active.get(&child) {
                     active.push(digest.clone());
@@ -125,10 +142,18 @@ impl Driver {
             .fetch_all(pool)
             .await?;
         // Preserve provenance before engine publication, including a lost reply.
-        for (derived, original) in origins {
-            sqlx::query("INSERT INTO playbook_scoped_artifacts(digest,original_digest) VALUES($1,$2) ON CONFLICT(digest) DO NOTHING")
-                .bind(derived).bind(original).execute(pool).await?;
-        }
+        let (derived, originals): (Vec<_>, Vec<_>) = origins.into_iter().unzip();
+        sqlx::query(
+            "INSERT INTO playbook_scoped_artifacts(digest,original_digest)
+                     SELECT * FROM unnest($1::text[], $2::text[]) ON CONFLICT(digest) DO NOTHING",
+        )
+        .bind(derived)
+        .bind(originals)
+        .execute(pool)
+        .await?;
+        // A dropped reply cannot cancel an accepted operation. Never skip
+        // the next ordinary repair until every projection is acknowledged.
+        *self.scoped_revision.lock().map_err(|_| Error::Unknown)? = None;
         self.owner
             .call(
                 Request::ReconcileProjects {
@@ -144,10 +169,11 @@ impl Driver {
         let mut projection = pool.begin().await?;
         sqlx::query("DELETE FROM playbook_engine_bindings WHERE namespace_id=$1 AND generation=$2 AND (binding LIKE 'project.%' OR binding=ANY($3))")
             .bind(self.service.namespace.namespace_id).bind(self.service.namespace.generation).bind(legacy).execute(&mut *projection).await?;
-        for (binding, digest) in bindings {
-            sqlx::query("INSERT INTO playbook_engine_bindings(namespace_id,generation,binding,artifact,at_ms) VALUES($1,$2,$3,$4,$5)")
-                .bind(self.service.namespace.namespace_id).bind(self.service.namespace.generation).bind(binding).bind(digest).bind(self.service.current_time()).execute(&mut *projection).await?;
-        }
+        let (names, digests): (Vec<_>, Vec<_>) = bindings.into_iter().unzip();
+        sqlx::query("INSERT INTO playbook_engine_bindings(namespace_id,generation,binding,artifact,at_ms)
+                     SELECT $1,$2,name,digest,$5 FROM unnest($3::text[], $4::text[]) AS b(name,digest)")
+            .bind(self.service.namespace.namespace_id).bind(self.service.namespace.generation)
+            .bind(names).bind(digests).bind(self.service.current_time()).execute(&mut *projection).await?;
         projection.commit().await?;
         for artifact in artifacts.values() {
             self.installed(artifact).await;
