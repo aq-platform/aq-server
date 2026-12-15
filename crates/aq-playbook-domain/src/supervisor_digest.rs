@@ -18,6 +18,8 @@ pub mod store;
 pub struct WorkerScope<'a> {
     pub projects: &'a aq_project_policy::ProjectConfig,
     pub offline_after_secs: u64,
+    #[cfg(feature = "project_environments")]
+    pub boot: Option<&'a aq_environments::BootEnvironments<'a>>,
 }
 
 const MINUTE_MS: i64 = 60_000;

@@ -637,7 +637,6 @@ pub(super) async fn fence_policy(
     project: Uuid,
     policy: &ArtifactRef,
 ) -> Result<(), AppError> {
-    #[cfg(feature = "research_loops")]
     if let Some(stored) =
         super::config::effective::stored_record_locked(_state, conn, project).await?
     {

@@ -25,6 +25,19 @@ in the inbox. Holds needing a retry or publication decision still wake normally.
 
 Stop revokes credentials after proving tmux and the native UID's processes gone.
 
+Wake mail includes a bounded `task_context` snapshot for named tasks: current
+state and version, readiness holds and wake conditions, and the latest attempt,
+result and delivery states. The controller reads these through the session's
+`task.work` authority; unavailable or oversized snapshots are omitted. Task IDs
+are deduplicated across the page, with up to 32 UUIDs considered per message.
+`global.supervisor_limits.wake_task_context_max_bytes` bounds the serialized task facts
+across one wake (default 1,536 bytes, range 256–2,048); the terminal's input bound
+still applies. Tasks without an attempt can be resolved in project supervisor
+mail; global mail resolves the project from a recorded attempt.
+
+`global.supervisor_limits.document_max_bytes` bounds the supervisor document (default
+16,384 bytes). The general document size limit also applies.
+
 The global supervisor can also restart the AQ server itself (`server.restart`,
 to reload credentials read at startup) and deploy a merged commit
 (`server.deploy`). Both are off until the owner enables them in Settings and

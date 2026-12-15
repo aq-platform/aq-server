@@ -1,7 +1,4 @@
 use super::*;
-/// The most bytes of the supervisor document. The supervisor host installs
-/// each turn, with this text in it, as a file of at most 64 KiB.
-const SUPERVISOR_DOCUMENT_BYTES: usize = 16_384;
 /// Apply one change (see the crate documentation). `Error::Problems` when the
 /// resulting set is not valid, `Error::Conflict` when `expected_revision` is
 /// stale or the operation id was used for another request.
@@ -23,11 +20,35 @@ pub async fn apply_referenced(
 ) -> Result<Receipt> {
     let operation = Operation::new(writer, mutation, None)?;
     let mut tx = writer.pool.begin().await?;
-    let state = read_settings(&mut tx, Lock::Update).await?;
-    let applied = apply_locked(&mut tx, state, &operation, references)
-        .await
-        .map_err(|error| error.legacy(mutation.expected_revision))?;
+    let receipt = apply_in(&mut tx, &operation, references).await?;
     tx.commit().await?;
+    Ok(receipt)
+}
+
+/// Save the document and its pre-checked delivery family in one transaction.
+pub async fn save_delivery_document_in(
+    conn: &mut PgConnection,
+    edit: Edit<'_>,
+    markdown: &str,
+) -> Result<Receipt> {
+    let mutation = Mutation {
+        change: Change::DeliveryDocument(markdown.into()),
+        expected_revision: edit.expected_revision,
+        operation_id: edit.operation_id,
+    };
+    let operation = Operation::new(edit.writer, &mutation, None)?;
+    apply_in(conn, &operation, None).await
+}
+
+async fn apply_in(
+    conn: &mut PgConnection,
+    operation: &Operation<'_>,
+    references: Option<References>,
+) -> Result<Receipt> {
+    let state = read_settings(conn, Lock::Update).await?;
+    let applied = apply_locked(conn, state, operation, references)
+        .await
+        .map_err(|error| error.legacy(operation.mutation.expected_revision))?;
     Ok(applied.receipt)
 }
 
@@ -351,13 +372,10 @@ impl Candidate {
             }
             Change::SupervisorDocument(markdown) => {
                 self.validate_markdown("supervisor", markdown)?;
-                // It goes into every installed supervisor turn, which is bounded.
-                if markdown.len() > SUPERVISOR_DOCUMENT_BYTES {
-                    return Err(invalid(&format!(
-                        "The supervisor document is {} bytes, over the limit of {SUPERVISOR_DOCUMENT_BYTES} bytes",
-                        markdown.len()
-                    )));
-                }
+                self.state
+                    .supervisor_limits
+                    .validate_document(markdown)
+                    .map_err(|message| invalid(&message))?;
             }
             Change::DeliveryDocument(markdown) => self.validate_markdown("delivery", markdown)?,
             Change::DeliveryLimits(_) => self

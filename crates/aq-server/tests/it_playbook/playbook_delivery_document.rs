@@ -47,7 +47,7 @@ const READS_THE_TASK: &str = include_str!("fixtures/delivery_reads_the_task.draf
 struct Port(Pending, Latest);
 #[async_trait::async_trait]
 impl DeliveryPort for Port {
-    async fn pending(&self, _: Option<Uuid>, _: u32) -> DomainResult<Vec<Pending>> {
+    async fn pending(&self, _: Option<&[Uuid]>, _: u32) -> DomainResult<Vec<Pending>> {
         Ok(vec![self.0])
     }
     async fn latest(&self, _: Uuid) -> DomainResult<Option<Latest>> {

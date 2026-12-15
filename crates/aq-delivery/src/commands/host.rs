@@ -596,6 +596,14 @@ pub async fn run_step(
             .run(pool, db, runtime)
             .await?
         }
+        // A disabled project has no target. Losing access to a previously
+        // pinned PR cannot tell us it closed. Like a changed binding, wait
+        // for the original target to return or the frozen deadline to pass.
+        ("pull_request.await_checks", None, _)
+            if request["pull_request"].is_u64() && request["check_target"].is_object() =>
+        {
+            None
+        }
         (_, None, _) => Some(without_target(command)),
         (_, Some(_), None) => without_delivery(command),
         (_, Some(target), Some(delivery)) => {

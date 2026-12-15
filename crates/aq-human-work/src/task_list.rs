@@ -40,11 +40,13 @@ pub struct Query {
     /// `updated` (default: most recent update first) or `readiness` (open
     /// tasks ready, running, waiting, held, draft).
     sort: Option<String>,
+    /// An exact label: only tasks carrying it.
+    label: Option<String>,
 }
 
 #[derive(PartialEq, Eq, Serialize, Deserialize)]
-struct ProjectBinding {
-    id: Uuid,
+pub(crate) struct ProjectBinding {
+    pub(crate) id: Uuid,
     workspace_id: Uuid,
     name: String,
     revision: i64,
@@ -54,6 +56,21 @@ struct ProjectBinding {
 impl ProjectBinding {
     fn graph_configured(&self) -> bool {
         !self.workspace_id.is_nil() && self.graph_adapter.as_deref() == Some("aq.graph.configured")
+    }
+    /// The Graph workspaces of the configured projects: the only ones AQ asks Graph to read.
+    pub(crate) fn workspaces(scope: &[Self]) -> BTreeSet<Uuid> {
+        scope
+            .iter()
+            .filter(|p| p.graph_configured())
+            .map(|p| p.workspace_id)
+            .collect()
+    }
+    /// Projects without a configured Graph or whose workspace Graph did not authorize.
+    pub(crate) fn unavailable(scope: &[Self], unavailable: &BTreeSet<Uuid>) -> usize {
+        scope
+            .iter()
+            .filter(|p| !p.graph_configured() || unavailable.contains(&p.workspace_id))
+            .count()
     }
 }
 
@@ -127,7 +144,10 @@ pub struct Reply {
     state_counts: Value,
 }
 
-async fn projects(pool: &PgPool, owner: &Owner<'_>) -> Result<Vec<ProjectBinding>, Error> {
+pub(crate) async fn projects(
+    pool: &PgPool,
+    owner: &Owner<'_>,
+) -> Result<Vec<ProjectBinding>, Error> {
     // A single statement checks the current owner and reads only the metadata needed for Work.
     let raw: Option<Value> = sqlx::query_scalar(
         "SELECT COALESCE((SELECT jsonb_agg(p ORDER BY p.id) FROM (
@@ -174,6 +194,14 @@ struct PageWindow {
 }
 
 impl Query {
+    /// Validates the parameters without reading anything.
+    pub fn check(&self) -> Result<(), Error> {
+        self.limit().map(|_| ())
+    }
+    /// The exact label filter, if any.
+    pub fn label(&self) -> Option<&str> {
+        self.label.as_deref()
+    }
     fn limit(&self) -> Result<u16, Error> {
         let limit = self.limit.unwrap_or(50);
         let valid_state = self
@@ -188,7 +216,8 @@ impl Query {
         let valid_query = self.q.as_deref().is_none_or(|q| {
             !q.trim().is_empty() && q.chars().count() <= 256 && !q.chars().any(char::is_control)
         });
-        ((1..=64).contains(&limit) && valid_state && valid_sort && valid_query)
+        let valid_label = self.label.as_deref().is_none_or(super::valid_label);
+        ((1..=64).contains(&limit) && valid_state && valid_sort && valid_query && valid_label)
             .then_some(limit)
             .ok_or(Error::Invalid)
     }
@@ -219,9 +248,14 @@ impl Query {
                 has_more: false,
             });
         }
-        let raw = graph_read.read(json!({
+        let mut body = json!({
             "workspace_ids":workspaces,"limit":window.limit,"q":self.q,"state":self.state,"before":window.before,
-        })).await?;
+        });
+        // Sent only when set: an unfiltered read keeps working on a Graph without label filters.
+        if let Some(label) = &self.label {
+            body["label"] = json!(label);
+        }
+        let raw = graph_read.read(body).await?;
         serde_json::from_value(raw).map_err(|_| Error::Unavailable)
     }
 }
@@ -233,11 +267,16 @@ impl Owner<'_> {
         query: &Query,
         limit: u16,
     ) -> Result<Binding, Error> {
+        let mut filters = json!({"q":query.q,"state":query.state});
+        // A cursor binds its label; unlabelled cursors keep their earlier binding.
+        if let Some(label) = &query.label {
+            filters["label"] = json!(label);
+        }
         Ok(Binding {
             principal: self.id,
             authorization_partition: digest(&(&self.email, &self.issuer, &self.subject, scope))?,
             scope: json!({"kind":"all_authorized"}),
-            filters: json!({"q":query.q,"state":query.state}),
+            filters,
             sort: if query.by_state() {
                 "readiness,updated_at desc,id desc".into()
             } else {
@@ -267,12 +306,13 @@ pub struct Open {
     pub complete: bool,
 }
 
-/// Reads the open (active and draft) tasks matching `q` and `state` in
+/// Reads the open (active and draft) tasks matching `q`, `label` and `state` in
 /// `workspaces` from Graph's task list, 64 a request, for a list's counts,
 /// state filter and state order.
 pub async fn open_tasks(
     workspaces: &BTreeSet<Uuid>,
     q: Option<&str>,
+    label: Option<&str>,
     state: Option<&str>,
     graph_read: &impl GraphRead,
 ) -> Result<Open, Error> {
@@ -289,10 +329,13 @@ pub async fn open_tasks(
         let mut before = None;
         loop {
             let window = PageWindow { limit: 64, before };
-            let raw = graph_read.read(json!({
+            let mut body = json!({
                 "workspace_ids":workspaces,"limit":window.limit,"q":q,"state":task_state,"before":before,
-            }))
-            .await?;
+            });
+            if let Some(label) = label {
+                body["label"] = json!(label);
+            }
+            let raw = graph_read.read(body).await?;
             let page: GraphPage = serde_json::from_value(raw).map_err(|_| Error::Unavailable)?;
             page.validate(workspaces, window, Some(task_state))?;
             if first {
@@ -375,14 +418,11 @@ pub async fn read(
                 .map_err(|_| Error::Changed)
         })
         .transpose()?;
-    let workspaces: BTreeSet<_> = scope
-        .iter()
-        .filter(|p| p.graph_configured())
-        .map(|p| p.workspace_id)
-        .collect();
+    let workspaces = ProjectBinding::workspaces(&scope);
     let open = open_tasks(
         &workspaces,
         query.q.as_deref(),
+        query.label(),
         query.state.as_deref(),
         graph_read,
     )
@@ -498,10 +538,7 @@ impl Reply {
         next_cursor: Option<String>,
         state_counts: Value,
     ) -> Reply {
-        let unavailable_projects = scope
-            .iter()
-            .filter(|p| !p.graph_configured() || unavailable_workspaces.contains(&p.workspace_id))
-            .count();
+        let unavailable_projects = ProjectBinding::unavailable(&scope, &unavailable_workspaces);
         let projects = scope
             .into_iter()
             .filter(|p| p.graph_configured() && visible.contains(&p.workspace_id))
@@ -675,7 +712,7 @@ mod tests {
         let graph = Graph {
             workspace: Uuid::from_u128(1000),
         };
-        let open = open_tasks(&BTreeSet::from([graph.workspace]), None, None, &graph)
+        let open = open_tasks(&BTreeSet::from([graph.workspace]), None, None, None, &graph)
             .await
             .unwrap();
         assert!(open.complete);
@@ -717,6 +754,7 @@ mod tests {
             &BTreeSet::from([graph.workspace]),
             Some("Task 1"),
             None,
+            None,
             &graph,
         )
         .await
@@ -728,5 +766,61 @@ mod tests {
         for (state, expected) in list_states::ORDER.into_iter().zip([23, 22, 22, 22, 22]) {
             assert_eq!(counts[state], expected, "{state}");
         }
+    }
+}
+
+#[cfg(test)]
+mod label_tests {
+    use super::*;
+
+    fn query(value: Value) -> Query {
+        serde_json::from_value(value).unwrap()
+    }
+    async fn sent(query: &Query) -> Value {
+        let workspaces = BTreeSet::from([Uuid::from_u128(2)]);
+        let window = PageWindow {
+            limit: 1,
+            before: None,
+        };
+        struct Capture(std::sync::Mutex<Value>);
+        impl GraphRead for Capture {
+            async fn read(&self, body: Value) -> Result<Value, Error> {
+                *self.0.lock().unwrap() = body;
+                Err(Error::Unavailable)
+            }
+        }
+        let graph = Capture(std::sync::Mutex::new(Value::Null));
+        let _ = query.fetch(&workspaces, window, &graph).await;
+        graph.0.into_inner().unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_label_is_sent_and_bound_only_when_given() {
+        let owner = Owner {
+            id: Uuid::from_u128(1),
+            email: "owner@localhost",
+            issuer: None,
+            subject: None,
+        };
+        let plain = query(json!({"state":"draft"}));
+        let labelled = query(json!({"state":"draft","label":"group:alpha"}));
+        assert!(sent(&plain).await.get("label").is_none());
+        assert_eq!(sent(&labelled).await["label"], "group:alpha");
+        let filters = |q: &Query| owner.binding(&[], q, 1).unwrap().filters;
+        assert_eq!(filters(&plain), json!({"q":null,"state":"draft"}));
+        assert_eq!(
+            filters(&labelled),
+            json!({"q":null,"state":"draft","label":"group:alpha"})
+        );
+        assert_eq!(labelled.label(), Some("group:alpha"));
+    }
+
+    #[test]
+    fn an_invalid_label_is_refused_before_any_read() {
+        for label in ["", "a\tb", "\u{7f}", &"x".repeat(129)] {
+            let q = query(json!({ "label": label }));
+            assert!(matches!(q.check(), Err(Error::Invalid)), "{label:?}");
+        }
+        assert!(query(json!({"label":"é".repeat(64)})).check().is_ok());
     }
 }

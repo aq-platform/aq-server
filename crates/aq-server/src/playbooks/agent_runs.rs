@@ -1,5 +1,5 @@
 //! Task callers select a source; execution retains the live playbook authority.
-use super::{domain::grant_actor, driver::Driver, service::PrepareRequest};
+use super::driver::Driver;
 use crate::{AppState, agent_access::grant_check, error::AppError};
 use aq_agent_grants::{Decision, Refusal};
 use axum::{
@@ -107,31 +107,19 @@ async fn start(
 }
 
 async fn start_run(driver: &Driver, project: Uuid, task: Uuid, body: Start) -> Result<Value> {
-    let service = &driver.service;
-    // Library ownership follows the root source, including for child playbooks.
-    let source: Option<(String, Option<Uuid>)> = sqlx::query_as(
-        "WITH RECURSIVE ancestry AS (
-         SELECT id,binding,parent_source_id,project_id,deleted_at_ms,0 AS depth FROM playbook_sources WHERE id=$1 AND deleted_at_ms IS NULL
-         UNION ALL SELECT p.id,p.binding,p.parent_source_id,p.project_id,p.deleted_at_ms,a.depth+1 FROM playbook_sources p JOIN ancestry a ON p.id=a.parent_source_id)
-         SELECT (SELECT binding FROM ancestry WHERE depth=0),project_id FROM ancestry WHERE parent_source_id IS NULL AND deleted_at_ms IS NULL")
-        .bind(&body.playbook_id).fetch_optional(&service.pool).await.map_err(unavailable)?;
-    let (binding, owner) = source.ok_or_else(missing)?;
-    if owner.is_some_and(|owner| owner != project) {
-        return Err(missing());
-    }
-    let live = driver
-        .binding_activation(binding.clone())
+    let source = driver
+        .manual_source(project, &body.playbook_id)
         .await
-        .map_err(unavailable)?
+        .map_err(|error| match error {
+            super::domain::Error::Forbidden => missing(),
+            other => unavailable(other),
+        })?
         .ok_or_else(missing)?;
-    let artifact = driver
-        .installed_artifact(live.artifact)
-        .await
-        .map_err(unavailable)?
-        .ok_or_else(missing)?;
-    let entry = manual_entry(&artifact.content.playbook.entries, body.entry.as_deref())?;
+    let entry = manual_entry(
+        &source.artifact.content.playbook.entries,
+        body.entry.as_deref(),
+    )?;
     let depth = next_depth(driver, task).await?;
-    let (grant_id, grant_revision) = grant_actor(&live.authority).map_err(unavailable)?;
     let operation = body.operation_id.unwrap_or_else(Uuid::new_v4);
     // Task-bound request IDs cannot replay another task's admission.
     let request_id = super::domain::stable_id(
@@ -142,22 +130,21 @@ async fn start_run(driver: &Driver, project: Uuid, task: Uuid, body: Start) -> R
     )
     .map_err(unavailable)?;
     let admitted = driver
-        .admit_from_task(
-            PrepareRequest {
-                request_id,
-                grant_id,
-                grant_revision,
-                binding,
-                expected_activation_revision: live.revision,
-                entry,
-                input: body.input,
-            },
+        .admit_manual(
             project,
-            task,
-            depth,
+            source,
+            request_id,
+            entry,
+            body.input,
+            Some((task, depth)),
         )
         .await
-        .map_err(unavailable)?;
+        .map_err(|error| match error {
+            super::domain::Error::Invalid => {
+                invalid("The input does not match this playbook entry")
+            }
+            other => unavailable(other),
+        })?;
     let receipt = admitted.receipt.ok_or(AppError::Busy)?;
     Ok(json!({"run_id":receipt.run_id,"started_by_task":task}))
 }

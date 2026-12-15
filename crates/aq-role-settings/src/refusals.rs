@@ -53,6 +53,14 @@ pub enum OfferRefusal {
         reason: SourceFailure,
     },
     HostedWorkspaceCapacityUnavailable,
+    HostedEnvironmentIdentityConflict {
+        environment: String,
+    },
+    RouteApprovalMissing,
+    /// The selected profile cannot expand the actual grant or provision tools.
+    RouteToolUnavailable {
+        tool: String,
+    },
     /// Spec 0017 §5.4: `environment` lacks the `missing` labels of the
     /// task's `aq:needs`.
     #[cfg(feature = "project_environments")]
@@ -294,7 +302,12 @@ impl OfferRefusal {
             Self::PlatformTextMissing { .. } => "platform_text_missing",
             Self::DeliveryAncestry { .. } => "delivery_ancestry_wait",
             Self::SourceObservation { .. } => "source_observation",
+            Self::RouteApprovalMissing => "route_approval_missing",
+            Self::RouteToolUnavailable { .. } => "route_tool_unavailable",
             Self::HostedWorkspaceCapacityUnavailable => "hosted_workspace_capacity_unavailable",
+            Self::HostedEnvironmentIdentityConflict { .. } => {
+                "hosted_environment_identity_conflict"
+            }
             #[cfg(feature = "project_environments")]
             Self::EnvironmentMissingCapability { .. } => "environment_missing_capability",
             #[cfg(feature = "project_environments")]
@@ -324,9 +337,10 @@ impl OfferRefusal {
                 node_id,
                 provider,
                 model,
-            } => format!(
-                "AQ does not offer this task on node {node_id}: node does not advertise OpenCode on {provider} for model `{model}`."
-            ),
+            } => {
+                let source = if aq_profiles::roles::magnitude::reserved(model) { "Magnitude" } else { provider };
+                format!("AQ skipped node {node_id} because the node does not advertise OpenCode on {source} for model `{model}`.")
+            }
             Self::ContextTruncated => "Graph Context is truncated; readiness is unknown.".into(),
             Self::StartupOverLimit {
                 bytes,
@@ -356,6 +370,11 @@ impl OfferRefusal {
                 wait.message()
             ),
             Self::SourceObservation { reason } => reason.message().into(),
+            Self::RouteApprovalMissing => "Check that the level allows automatic routing and a candidate is approved for this route's risk and capabilities in Settings.".into(),
+            Self::RouteToolUnavailable { tool } => format!(
+                "This route requires {tool}. Check the task's workspace, execution environment and role permissions."
+            ),
+            Self::HostedEnvironmentIdentityConflict { environment } => format!("AQ has already used {environment} for a different environment definition. An owner must approve a new, unused version of the admitted PostgreSQL 17 image in the project settings."),
             Self::HostedWorkspaceCapacityUnavailable => "AQ is waiting for a Git Home worktree and a qualified multi-UID rootless DockerLocal worker with workspace bind paths and the admitted PostgreSQL 17 template ready on its current boot.".into(),
             #[cfg(feature = "project_environments")]
             Self::EnvironmentMissingCapability {

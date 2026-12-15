@@ -10,6 +10,7 @@ async-trait.workspace = true
 aq-agent-api = { path = "../aq-agent-api" }
 aq-admission = { path = "../aq-admission", version = "=0.1.13" }
 aq-dashboard-contract = { path = "../aq-dashboard-contract", version = "=0.1.1" }
+aq-machine-control = { path = "../aq-machine-control" }
 aq-role-settings = { path = "../aq-role-settings" }
 aq-worker-protocol.workspace = true
 base64.workspace = true

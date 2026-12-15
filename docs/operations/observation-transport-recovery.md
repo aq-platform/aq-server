@@ -7,6 +7,27 @@ acknowledged cursor, inclusive. The local retained range must start immediately
 after the worker’s acknowledgment. A last-event timestamp alone cannot identify
 a cursor gap.
 
+## A restart while an earlier boot is pending
+
+A server can commit an `AdvanceBoot` before the worker discovers that its
+acknowledged records are missing centrally. If the worker then restarts,
+the admitted boot differs from both the local and central transport boots.
+Keep the pending request, owner and observation store intact. The worker
+must replay the exact request and receive its matching receipt before it
+can report this gap on the new registration. The server checks the retained
+receipt, active owner, expected revision and next sequence against the
+reported end of the outbox. A report from an earlier registration cannot
+authorize recovery on the new one.
+
+Wait for the worker to log `operation=cursor_gap` with `report accepted`.
+Verify the current registration, immutable receipt, marker, acknowledged
+cursor and retained range. Use the worker's actual owner revision, even
+when it is one behind. If any field has changed, collect fresh evidence.
+The worker keeps trying while waiting for a separate owner decision. After
+that decision, the worker adopts the committed boot, advances to the current
+boot and resumes delivery. Check that an original retained batch advances
+the cursor beyond the authorized baseline before verifying a fresh attempt.
+
 ## Worker contract
 
 The server exposes `POST /v1/worker/observations/transport/cursor-gap` for the

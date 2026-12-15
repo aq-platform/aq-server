@@ -1,4 +1,5 @@
 //! Actual independent pinned Graph service + PostgreSQL, never browser mocks.
+mod cross_project;
 use crate::common;
 use aq_server::{
     agent_access::{AgentAccessConfig, Runtime, human},
@@ -24,6 +25,8 @@ use std::{
 };
 use tower::ServiceExt;
 use uuid::Uuid;
+
+mod labels;
 
 const OWNER: &str = "owner@localhost";
 /// The service token of the pinned Graph fixture.

@@ -249,9 +249,11 @@ impl Service {
             self.runtime(&self.namespace_locked(&mut tx).await?, owner)?;
             let grant = GrantRevision::new(command.grant, command.revision);
             let scope = self.grant_locked(&mut tx, grant, false).await?;
-            if command.intent.authority
-                != self.grant_authority(command.grant, command.revision, &scope)?
-                || !scope.capabilities.contains("branch.publish")
+            if !self.authority_matches(
+                &scope,
+                &self.grant_authority(command.grant, command.revision, &scope)?,
+                &command.intent.authority,
+            ) || !scope.capabilities.contains("branch.publish")
             {
                 return Err(Error::Forbidden);
             }
@@ -281,7 +283,11 @@ impl Service {
             Stage::Pending(_) => return Err(Error::Unknown),
             Stage::Fresh => {}
         }
-        let runs = self.delivery_runs()?;
+        let namespace = self.execution_namespace();
+        let runs = DeliveryRuns {
+            namespace: &namespace,
+            ..self.delivery_runs()?
+        };
         let prepared = match runs
             .prepare(
                 &mut tx,
@@ -307,7 +313,14 @@ impl Service {
             EffectReceipt::new(outcome, output),
         )
         .await?;
-        runs.enqueue(&mut tx, operation, intent, prepared, self.now()?)
+        prepared
+            .enqueue(
+                &mut tx,
+                &self.execution_namespace(),
+                operation,
+                intent,
+                self.now()?,
+            )
             .await?;
         self.commit_fresh(tx, id, intent).await?;
         Ok(accepted)
@@ -399,14 +412,10 @@ impl Service {
         if !DELIVERY_COMMANDS.contains(&op.command.as_str()) {
             return Err(Error::Invalid);
         }
-        let mut fence = self.tx().await?;
         let completion = self
             .delivery_runs()?
-            .step(&mut fence, operation, &op.command, &op.request, || {
-                self.now()
-            })
+            .dispatch(operation, &op.command, &op.request, || self.now())
             .await?;
-        fence.commit().await?;
         let Some(completion) = completion else {
             return Ok(false);
         };

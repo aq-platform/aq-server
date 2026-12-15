@@ -209,6 +209,38 @@ pub enum WorkspaceVerificationError {
     Unavailable,
 }
 impl Runtime {
+    pub(crate) async fn provision_workspace(
+        &self,
+        workspace: Uuid,
+    ) -> std::result::Result<(), crate::error::AppError> {
+        let unavailable = || {
+            crate::error::AppError::Conflict("Graph could not create the project workspace. Verify Graph supports project provisioning and the configured bootstrap account is active.".into())
+        };
+        let url = self
+            .url
+            .join(&format!("/v1/workspaces/{workspace}/provision"))
+            .map_err(|_| unavailable())?;
+        let response = self
+            .client
+            .post(url)
+            .bearer_auth(&self.token)
+            .header("X-AQ-Graph-API-Version", "1")
+            .send()
+            .await
+            .map_err(|_| unavailable())?;
+        if response.status() != StatusCode::OK
+            || response
+                .headers()
+                .get("X-AQ-Graph-API-Version")
+                .is_none_or(|v| v != "1")
+        {
+            return Err(unavailable());
+        }
+        self.verify_workspace(workspace)
+            .await
+            .map_err(|_| unavailable())
+    }
+
     pub async fn verify_workspace(
         &self,
         workspace: Uuid,

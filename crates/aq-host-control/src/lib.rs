@@ -25,6 +25,7 @@ pub mod guard;
 pub mod host;
 pub mod output;
 pub mod protocol;
+pub mod repositories;
 pub mod settle;
 pub mod spool;
 

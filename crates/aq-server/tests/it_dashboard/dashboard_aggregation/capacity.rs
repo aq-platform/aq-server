@@ -355,6 +355,8 @@ async fn recovery_journal_capacity_is_node_boot_scoped_and_refreshes_automatical
         (now + 1_000) as i64,
         &limits,
         supervisor_digest::WorkerScope {
+            #[cfg(feature = "project_environments")]
+            boot: None,
             projects: &Default::default(),
             offline_after_secs: 60,
         },

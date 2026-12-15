@@ -587,6 +587,7 @@ async fn refused_successor(
                     "node_does_not_advertise_opencode_on_ollama"
                         | "node_does_not_advertise_opencode_on_openai"
                         | "node_does_not_advertise_ollama_model"
+                        | "node_does_not_advertise_magnitude_model"
                 )
             })
         })
@@ -638,6 +639,19 @@ async fn refused_successor(
             };
             diagnostics.record(Some(task), reason);
         }
+        skipped.insert(task);
+        return true;
+    }
+    // A sibling can finish publishing and release its task claim between
+    // our fresh assessment and claim_task. Selection re-reads the attempt
+    // count. Skip this stale first attempt and let the next poll assess
+    // the predecessor. Never infer replacement authority from a count.
+    if successor.is_none()
+        && decision.outcome.resolved.is_none()
+        && decision.inputs.budget.attempts_started > 0
+    {
+        let task = decision.inputs.project.lineage.task_id;
+        diagnostics.record(Some(task), "task_assembly_contention");
         skipped.insert(task);
         return true;
     }
@@ -1274,6 +1288,10 @@ async fn offers(
             task: task.task_id,
             project: policy.project_id,
         };
+        #[cfg(feature = "test-support")]
+        if let Some(pause) = &state.store.pause_before_claim {
+            pause.once().await;
+        }
         let claim = match aq_machine_control::offer_assembly::claim_task(
             policy.project_id,
             task.task_id,
@@ -1350,7 +1368,8 @@ async fn offers(
             skipped.insert(task.task_id);
             continue;
         }
-        let enrolled = super::super::delivery_enrolled(state, policy.project_id, task.task_id);
+        let enrolled =
+            super::super::delivery_enrolled(state, policy.project_id, task.task_id).await?;
         let replacement = assessment.replacement().cloned();
         // R6: a successor's hold is recorded against the attempt count read before its refusal.
         let successor = match &replacement {
@@ -1370,6 +1389,34 @@ async fn offers(
             .map(|r| r.node["metadata"].clone())
             .ok_or_else(|| refused("ready task metadata missing"))?;
         workspace.apply_project_defaults(&state.config.projects, policy.project_id, &metadata);
+        #[cfg(feature = "project_environments")]
+        if workspace.read_only_git {
+            let environment = crate::task_workspace_resume::hosted_environment(
+                &record.binding.allowed_environments,
+            );
+            if record
+                .binding
+                .allowed_environments
+                .iter()
+                .any(|e| e == environment)
+                && crate::task_workspace_resume::hosted_definition_conflict(state, environment)
+                    .await?
+            {
+                let refusal = OfferRefusal::HostedEnvironmentIdentityConflict {
+                    environment: environment.into(),
+                };
+                crate::role_settings::offer_refused(
+                    state,
+                    task.task_id,
+                    policy.project_id,
+                    &refusal,
+                )
+                .await;
+                diagnostics.record(Some(task.task_id), refusal.code());
+                skipped.insert(task.task_id);
+                continue;
+            }
+        }
         if workspace.read_only_git
             && (!cfg!(feature = "project_environments")
                 || !supports_workspace

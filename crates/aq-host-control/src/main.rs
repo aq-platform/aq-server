@@ -96,6 +96,7 @@ async fn main() -> std::process::ExitCode {
         return serve_exec(config.exec).await;
     }
     let (spool, poll) = (Spool::new(&config.spool_dir), config.poll_secs);
+    let owner = config.private_repository_owner.clone();
     let host = match CommandHost::new(config) {
         Ok(host) => host,
         Err(error) => {
@@ -106,6 +107,11 @@ async fn main() -> std::process::ExitCode {
     settle_abandoned(&spool);
     loop {
         handle_waiting(&spool, &host).await;
+        if let Some(owner) = &owner
+            && let Err(error) = aq_host_control::repositories::create_waiting(&spool, owner).await
+        {
+            tracing::error!(%error, "private repository request failed");
+        }
         if args.once {
             return std::process::ExitCode::SUCCESS;
         }

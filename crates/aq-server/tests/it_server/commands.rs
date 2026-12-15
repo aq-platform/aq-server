@@ -288,16 +288,53 @@ fn parse_source_routes(
         };
         out.push(route);
     }
-    // A nest mounts its prefix; the nested routes are scanned where declared.
+    // The scoped library mounts one relative router at two prefixes in this
+    // file. Review each expanded path, including both collection aliases.
+    let mut library = Vec::new();
+    if path.ends_with("aq-playbook-authoring/src/library.rs") {
+        out.retain(|route| {
+            if route == "/" || route.starts_with("/{id}") {
+                library.push(route.clone());
+                return false;
+            }
+            true
+        });
+        assert!(library.iter().any(|route| route == "/"));
+    }
+    // Other nested routers have their routes scanned where declared.
     let mut rest = text;
     while let Some(i) = rest.find(".nest(") {
         rest = &rest[i + 6..];
         if let Some(lit) = rest.trim_start().strip_prefix('"') {
             let prefix = lit[..lit.find('"').unwrap()].to_string();
+            for suffix in &library {
+                if suffix != "/" {
+                    out.push(format!("{prefix}{suffix}"));
+                }
+            }
             out.push(prefix);
         }
     }
     out
+}
+
+#[test]
+fn scoped_library_and_deferred_owner_routes_have_their_expected_authority() {
+    let registry = aq_server::commands::registry();
+    for prefix in ["/api/playbooks", "/api/playbooks/library"] {
+        for suffix in ["", "/", "/{id}/compiles/{cid}/restore"] {
+            let path = format!("{prefix}{suffix}");
+            let class = if prefix.ends_with("/library") && suffix != "/" {
+                Class::Command
+            } else {
+                Class::OwnerAdmin
+            };
+            // The unavailable owner reserves the two namespace roots in both builds.
+            let deferred_root = prefix == "/api/playbooks" && matches!(suffix, "" | "/");
+            let expected = (deferred_root || cfg!(feature = "scoped_playbooks")).then_some(class);
+            assert_eq!(routes::classify(registry, &path), expected, "{path}");
+        }
+    }
 }
 
 #[test]

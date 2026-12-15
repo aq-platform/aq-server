@@ -95,6 +95,26 @@ impl MergeTarget<'_> {
         if let Some(outcome) = self.inspect(&pull)? {
             return Ok(outcome);
         }
+        // GitHub Free private repositories cannot enforce required checks
+        // at merge time. Revalidate the exact head before dispatch.
+        if s.app.client().dotcom {
+            let private = pull
+                .base
+                .repo
+                .as_ref()
+                .and_then(|r| r.private)
+                .ok_or_else(|| {
+                    GitHubApiError::Protocol("missing base repository visibility".into())
+                })?;
+            if private && let Some(outcome) = s.private_merge_guard(&pull).await? {
+                return Ok(match outcome {
+                    MergeOutcome::ChecksPending { message } if self.queue.give_up => {
+                        MergeOutcome::NotMergeable { message }
+                    }
+                    other => other,
+                });
+            }
+        }
         // Behind is no obstacle to a merge queue: it merges onto the base it builds.
         if let Some(outcome) = self.through_queue(s, &pull, observation).await? {
             return Ok(outcome);

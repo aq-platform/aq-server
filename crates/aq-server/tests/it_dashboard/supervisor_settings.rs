@@ -26,6 +26,10 @@ impl Fixture {
         selection::bind(&env).await;
         let scoped = supervisor_token(&env.state, &env.pool, Some(PROJECT)).await;
         let global = supervisor_token(&env.state, &env.pool, None).await;
+        #[cfg(all(feature = "scoped_playbooks", feature = "supervisor_full_access"))]
+        let machine =
+            aq_server::build_worker_router_with_owner_app(env.state.clone(), env.app.clone());
+        #[cfg(not(all(feature = "scoped_playbooks", feature = "supervisor_full_access")))]
         let machine = aq_server::build_worker_router(env.state.clone());
         Self {
             env,
@@ -539,4 +543,178 @@ fn manual_slots_maximum_matches_the_published_catalog() {
         1024
     );
     assert_eq!(owner(&published), slots);
+}
+
+#[cfg(feature = "scoped_playbooks")]
+#[tokio::test]
+async fn authenticated_library_actions_are_scoped_and_cannot_use_legacy_authoring_writes() {
+    let f = Fixture::new().await;
+    let prefix = if cfg!(feature = "supervisor_full_access") {
+        "/v1/supervisor/owner/api/playbooks"
+    } else {
+        "/v1/supervisor/admin/api/playbooks"
+    };
+    let path = format!("{prefix}/library");
+    let scoped = json!({"name":"Team checks","purpose":"Check a change","scope":{"kind":"project","project_id":PROJECT}});
+    let server =
+        json!({"name":"Default checks","purpose":"Check a change","scope":{"kind":"server"}});
+    for (token, own, other, foreign) in [
+        (&f.scoped, &scoped, &f.global, &server),
+        (&f.global, &server, &f.scoped, &scoped),
+    ] {
+        let (status, item) = f.request(Some(token), "POST", &path, own.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{item}");
+        let id = item["id"].as_str().unwrap();
+        assert_eq!(
+            f.request(Some(token), "POST", &path, foreign.clone())
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        let description = format!("{path}/{id}/description");
+        let edit = json!({"markdown":"Updated checks","expected_revision":1});
+        assert_eq!(
+            f.request(Some(other), "PUT", &description, edit.clone())
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            f.request(Some(token), "PUT", &description, edit).await.0,
+            StatusCode::OK
+        );
+        let actor: Value = sqlx::query_scalar(
+            "SELECT edited_by FROM playbook_library_edits WHERE source_id=$1 AND revision=2",
+        )
+        .bind(id)
+        .fetch_one(&f.env.pool)
+        .await
+        .unwrap();
+        let key = format!("global.playbooks.sources.{id}.markdown");
+        assert_eq!(
+            f.command(
+                Some(&f.global),
+                "set",
+                set(&key, json!("Scope bypass"), "2")
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        let receipt = f.apply(None, &key, json!("Owner edit"), "2").await;
+        assert_eq!(receipt["revision"], "3");
+        let (status, description) = f
+            .request(Some(token), "GET", &description, Value::Null)
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(description["markdown"], "Owner edit");
+        let owner:String=sqlx::query_scalar("SELECT edited_by->>'kind' FROM playbook_library_edits WHERE source_id=$1 AND revision=3")
+            .bind(id).fetch_one(&f.env.pool).await.unwrap();
+        assert_eq!(owner, "owner");
+        let starts: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM playbook_authoring_runs WHERE source_id=$1")
+                .bind(id)
+                .fetch_one(&f.env.pool)
+                .await
+                .unwrap();
+        assert_eq!(starts, 0);
+        // A terminal compile with pending feedback survives interruption.
+        // Repeated recovery ticks must append to exactly one owning inbox.
+        sqlx::query("INSERT INTO playbook_authoring_runs(source_id,source_revision,source_digest,facts_digest,record_digest,status,created_at_ms,finished_at_ms,compile_notice_pending,refusal,differences,started_by)
+            VALUES($1,2,'source','facts','record','refused',1,2,true,'New mismatch',$2,$3)")
+            .bind(id).bind(json!([{"case":"Before publish"}])).bind(&actor)
+            .execute(&f.env.pool).await.unwrap();
+        for _ in 0..2 {
+            aq_playbook_authoring::tick(&f.env.state).await.unwrap();
+        }
+        let recipients:Vec<Option<Uuid>>=sqlx::query_scalar("SELECT i.project_id FROM mailbox_messages m JOIN supervisor_conversation_ids i ON m.thread_id=i.inbox_id
+            WHERE position($1 in m.body)>0 AND m.body LIKE '%New mismatch%' AND m.body LIKE '%Before publish%'")
+            .bind(id).fetch_all(&f.env.pool).await.unwrap();
+        assert_eq!(recipients, vec![(token == &f.scoped).then_some(PROJECT)]);
+        assert_eq!(actor["kind"], "supervisor");
+        assert_eq!(
+            f.request(
+                Some(token),
+                "POST",
+                &format!("{prefix}/sources/{id}/runs"),
+                Value::Null
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+    }
+}
+
+#[cfg(feature = "scoped_playbooks")]
+#[tokio::test]
+async fn authenticated_library_actions_reach_the_supervisor_command_surface() {
+    let f = Fixture::new().await;
+    let scoped = Some(f.scoped.as_str());
+    let (status, discovery) = f
+        .request(scoped, "GET", "/api/v1/commands", Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let commands = discovery["commands"].as_array().unwrap();
+    for action in [
+        "list",
+        "show",
+        "create",
+        "delete",
+        "description",
+        "edit",
+        "compiles",
+        "compile",
+        "answer",
+        "restore",
+        "compile_description",
+        "graph",
+    ] {
+        let name = format!("playbook.library.{action}");
+        assert!(
+            commands.iter().any(|command| command["name"] == name),
+            "{name}"
+        );
+    }
+    let command = |name: &str| format!("/api/v1/commands/playbook.library.{name}");
+    let (status,item)=f.request(scoped,"POST",&command("create"),
+        json!({"params":{"name":"Scoped command","scope":{"kind":"project","project_id":PROJECT},"purpose":"Check a change"}})).await;
+    assert_eq!(status, StatusCode::OK, "{item}");
+    let id = item["id"].as_str().unwrap();
+    let edit = json!({"params":{"id":id,"expected_revision":1,"markdown":"Supervisor edit"}});
+    let (status, rejected) = f
+        .request(Some(&f.global), "POST", &command("edit"), edit.clone())
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{rejected}");
+    assert_eq!(rejected["code"], "scope_denied");
+    let (status, saved) = f.request(scoped, "POST", &command("edit"), edit).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["revision"], 2);
+    let (status, description) = f
+        .request(
+            scoped,
+            "POST",
+            &command("description"),
+            json!({"params":{"id":id}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{description}");
+    assert_eq!(description["markdown"], "Supervisor edit");
+    let (status, deletion) = f
+        .request(
+            scoped,
+            "POST",
+            &command("delete"),
+            json!({"params":{"id":id,"expected_revision":2}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{deletion}");
+    assert_eq!(deletion, json!({"ok":true}));
+    let deleted: bool =
+        sqlx::query_scalar("SELECT deleted_at_ms IS NOT NULL FROM playbook_sources WHERE id=$1")
+            .bind(id)
+            .fetch_one(&f.env.pool)
+            .await
+            .unwrap();
+    assert!(deleted);
 }

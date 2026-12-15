@@ -232,7 +232,16 @@ pub(super) async fn fence_locked(
         || revision == 0
         || inventory.harnesses.len() > 16
         || inventory.credential_bindings.len() > 32
-        || !inventory.harnesses.iter().any(supports)
+        // A worker can change its local inventory while preparing a grant.
+        // Only the fresh inventory attests to the OpenCode provider and tag.
+        || !inventory.harnesses.iter().any(|h| {
+            supports(h)
+                && (c.harness != "opencode"
+                    || aq_selection::harness_catalog::check_opencode_provider(
+                        h, &c.provider, &c.model,
+                    )
+                    .is_ok())
+        })
         || !qualified.iter().any(supports)
     {
         return Err(refused());

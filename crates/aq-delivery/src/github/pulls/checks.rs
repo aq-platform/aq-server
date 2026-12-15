@@ -1,7 +1,15 @@
 use super::*;
+mod private;
 // An empty set allows any producer. A nonempty set requires each listed App.
 type RequiredChecks = BTreeMap<String, BTreeSet<u64>>;
 type ReportedChecks = BTreeMap<String, BTreeMap<Option<u64>, ChecksState>>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Evidence {
+    PullRequest,
+    ProtectedCommit,
+    PrivateCommit,
+}
 
 struct BasePolicy {
     required: RequiredChecks,
@@ -44,7 +52,7 @@ impl GitHubApp {
         }
         // A PR fast gate may count skipped jobs as passing. This read needs
         // successful required runs on the published commit itself.
-        let reports = session.read_checks(head, false).await?;
+        let reports = session.read_checks(head, Evidence::ProtectedCommit).await?;
         let (state, failed, _) = evaluate(&policy.required, &reports);
         Ok(match state {
             ChecksState::Passed => ProtectedChecks::Passed(policy.required.into_keys().collect()),
@@ -159,10 +167,11 @@ impl Session<'_> {
 
     /// Check runs and commit statuses on `sha`, grouped by name and App.
     pub(super) async fn reported_checks(&self, sha: &str) -> GitHubResult<ReportedChecks> {
-        self.read_checks(sha, true).await
+        self.read_checks(sha, Evidence::PullRequest).await
     }
 
-    async fn read_checks(&self, sha: &str, allow_skipped: bool) -> GitHubResult<ReportedChecks> {
+    async fn read_checks(&self, sha: &str, evidence: Evidence) -> GitHubResult<ReportedChecks> {
+        let allow_skipped = evidence == Evidence::PullRequest;
         let mut reported = ReportedChecks::new();
         let runs = self
             .pages(&format!("/commits/{sha}/check-runs"), |v| {
@@ -171,6 +180,14 @@ impl Session<'_> {
             .await?;
         for run in runs {
             record_run(&mut reported, &run, sha, allow_skipped)?;
+            if evidence == Evidence::PrivateCommit
+                && run["status"] == "completed"
+                && run["conclusion"] == "skipped"
+            {
+                return Err(GitHubApiError::ChecksUnavailable(
+                    "A GitHub Actions check was skipped. Run all CI jobs on the PR head.",
+                ));
+            }
         }
         let statuses = self
             .pages(&format!("/commits/{sha}/status"), |v| {

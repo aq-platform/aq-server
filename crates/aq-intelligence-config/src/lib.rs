@@ -229,6 +229,18 @@ impl SourcePolicy {
     }
 }
 impl CredentialConfig {
+    /// Local OpenCode delivery carries the endpoint binding and an empty
+    /// credential store. There is no configured login or key to read.
+    pub fn ollama_endpoint(&self) -> bool {
+        self.local_endpoint
+            && self.kind.is_api_key()
+            && self.credential.is_ollama_record()
+            && self.secret_file.is_none()
+            && self.delivery_mode.is_none()
+    }
+    pub fn prepares_material(&self) -> bool {
+        self.delivery_mode.is_some() || self.ollama_endpoint()
+    }
     /// Provider-record subscription logins may be imported without a host file.
     pub fn stored_login(&self) -> bool {
         self.secret_file.is_none()
@@ -318,7 +330,7 @@ impl CredentialConfig {
         };
         credential.provisionable =
             credential.enabled && (fingerprint.is_some() || self.local_endpoint);
-        if self.delivery_mode.is_some() && credential.provisionable {
+        if self.prepares_material() && credential.provisionable {
             credential.material_owner = Some(material_owner(&credential)?);
         }
 

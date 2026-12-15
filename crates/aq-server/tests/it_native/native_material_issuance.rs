@@ -299,3 +299,59 @@ async fn antigravity_login_issuance_requires_google_refreshable_login_and_versio
         Err(MaterialError::Scope)
     ));
 }
+
+#[tokio::test]
+async fn opencode_ollama_installs_only_a_bound_empty_local_store() {
+    let mut f = fixture().await;
+    f.selection.choice.harness = "opencode".into();
+    f.selection.choice.provider = "ollama".into();
+    f.selection.choice.credential_profile = aq_admission::ArtifactRef {
+        id: aq_admission::Text::new("aq.provider-record/00000000-0000-0000-0000-000000000007")
+            .unwrap(),
+        version: aq_admission::Text::new("1").unwrap(),
+        digest: aq_admission::Digest::of(b"endpoint"),
+    };
+    let mut cfg = material_config(
+        &f,
+        std::path::Path::new("/unused"),
+        Default::default(),
+        aq_selection::default_allowed_backends(),
+    );
+    let endpoint = &mut cfg.credentials[0];
+    endpoint.local_endpoint = true;
+    endpoint.secret_file = None;
+    endpoint.delivery_mode = None;
+    let registry = cfg.load().unwrap();
+    let issue = |registry: &aq_intelligence_config::LoadedRegistry| {
+        material::issue_for_selection(
+            registry,
+            &f.selection,
+            &f.profiled.offer.binding,
+            Uuid::new_v4(),
+            NOW,
+            NOW + 1000,
+            None,
+        )
+    };
+    let lease = issue(&registry).unwrap();
+    assert_eq!(lease.purpose.as_str(), "local-endpoint");
+    let read = |lease: &aq_admission::MaterialLease| {
+        material::read_for_lease(&registry, lease, f.node.node_id)
+    };
+    assert_eq!(read(&lease).unwrap().bytes(), b"{}");
+    let mut invalid = lease.clone();
+    invalid.purpose = aq_admission::Label::new("model-authentication").unwrap();
+    assert!(matches!(read(&invalid), Err(MaterialError::Scope)));
+    let mut absent = cfg.clone();
+    absent.credentials[0].allowed_node_ids.clear();
+    assert!(matches!(
+        issue(&absent.load().unwrap()),
+        Err(MaterialError::Scope)
+    ));
+    let mut disabled = cfg;
+    disabled.credentials[0].credential.enabled = false;
+    assert!(matches!(
+        issue(&disabled.load().unwrap()),
+        Err(MaterialError::Scope)
+    ));
+}

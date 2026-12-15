@@ -17,10 +17,14 @@ pub async fn run(state: crate::AppState, mut stop: tokio::sync::watch::Receiver<
             _ = notices.tick() => {
                 let start = std::time::Instant::now();
                 let degraded = state.store.admission.telemetry_degraded(telemetry_grace_ms);
+                #[cfg(feature = "project_environments")]
+                let boot = crate::profiled_execution::definitions::boot_environments(&state);
                 let digest = aq_playbook_domain::supervisor_digest::store::tick(
                     &state.store.report_pool,
                     (state.clock)().timestamp_millis(),
                     aq_playbook_domain::supervisor_digest::WorkerScope {
+                        #[cfg(feature = "project_environments")]
+                        boot: Some(&boot),
                         projects: &state.config.projects,
                         offline_after_secs: state.config.workers.offline_after_secs,
                     },

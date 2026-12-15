@@ -240,6 +240,7 @@ fn oversized_body_fits_terminal_with_attachment_and_byte_continuation() {
 }
 
 #[test]
+<<<<<<< HEAD
 fn events_coalesce_at_the_interval_boundary_into_one_input() {
     let limits = SupervisorLimits {
         inputs_per_hour: 0,
@@ -426,4 +427,70 @@ fn replies_trimmed_from_the_terminal_input_bypass_the_event_backlog() {
         assert_eq!(input["messages"][0]["body"], "escalation reply");
         assert_eq!(delivery.inbox_cursor, 0);
     }
+=======
+fn held_task_wake_carries_current_facts_and_respects_the_context_setting() {
+    let task = Uuid::from_u128(1);
+    let work = json!({"task_id":task,"task_state":"active","version":"9",
+        "readiness":{"state":"held","reasons":[{"code":"task_held",
+            "hold_reason":"harness_silence","wake_condition":"owner_retry_authorized"}]}});
+    let latest = json!({"attempt_id":Uuid::from_u128(2),"attempt_state":"finished",
+        "result_id":Uuid::from_u128(3),"result_state":"held","delivery_state":"held"});
+    let context = task_context::project_work(Uuid::from_u128(4), &work, latest.clone());
+    let mut p = page(&[&format!("Held task {task}")]);
+    let mut remaining = SupervisorLimits::default().wake_task_context_max_bytes as usize;
+    task_context::add_context(&mut p, 0, context.clone(), &mut remaining);
+    let line = prepare_input(Uuid::nil(), &mut p, &Delivery::default()).unwrap();
+    assert!(line.len() <= INLINE_BODY_BYTES);
+    let out: Value = serde_json::from_str(line.strip_prefix(INLINE_PREFIX).unwrap()).unwrap();
+    let shown = &out["messages"][0]["task_context"][0];
+    assert_eq!(shown["task_state"], "active");
+    assert_eq!(shown["version"], "9");
+    assert_eq!(shown["holds"][0]["hold_reason"], "harness_silence");
+    assert_eq!(
+        shown["holds"][0]["wake_condition"],
+        "owner_retry_authorized"
+    );
+    assert_eq!(shown["latest"], latest);
+    assert_eq!(out["messages"][0]["complete"], true);
+    assert!(
+        terminal_json(&out["messages"][0]["task_context"]).len()
+            <= SupervisorLimits::default().wake_task_context_max_bytes as usize
+    );
+    let configured = SupervisorLimits {
+        wake_task_context_max_bytes: 256,
+        ..Default::default()
+    };
+    let mut small = page(&["held"]);
+    let mut remaining = configured.wake_task_context_max_bytes as usize;
+    task_context::add_context(&mut small, 0, context, &mut remaining);
+    assert!(small.messages[0].get("task_context").is_none());
+}
+
+#[test]
+fn task_context_shares_one_escaped_byte_budget_across_messages() {
+    let mut p = page(&["owner", &"digest".repeat(1000), "later"]);
+    let mut remaining = 1024;
+    let context = json!({"task_id":Uuid::from_u128(1),"hold_reason":"é\u{202e}".repeat(20),
+        "latest":{"attempt_state":"finished","result_id":null,"result_state":null}});
+    for index in 0..3 {
+        task_context::add_context(&mut p, index, context.clone(), &mut remaining);
+    }
+    let used: usize = p
+        .messages
+        .iter()
+        .filter_map(|m| m.get("task_context"))
+        .map(|context| terminal_json(context).len())
+        .sum();
+    assert_eq!(used, 1024 - remaining);
+    assert!(used <= 1024);
+    let line = prepare_input(Uuid::nil(), &mut p, &Delivery::default()).unwrap();
+    assert!(line.len() <= INLINE_BODY_BYTES);
+    assert!(line.chars().all(|c| !terminal_control(c)));
+    let out: Value = serde_json::from_str(line.strip_prefix(INLINE_PREFIX).unwrap()).unwrap();
+    assert_eq!(out["messages"][0]["body"], "owner");
+    assert_eq!(
+        out["messages"][0]["task_context"][0]["latest"]["result_id"],
+        Value::Null
+    );
+>>>>>>> refs/remotes/central/main
 }

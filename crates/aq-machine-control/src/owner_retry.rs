@@ -22,6 +22,40 @@ pub async fn available(conn: &mut PgConnection) -> Result<bool, sqlx::Error> {
         .await
 }
 
+/// Bind retries to the last assignment in the current lineage, skipping only
+/// proven never-granted closures. Generation is independent of B4's publication
+/// clock. The two must agree before a release, even if clocks tie or regress.
+/// An active claim always wins. Choose an offer-only budget anchor inside
+/// the current lineage before falling back to ended history.
+pub async fn predecessor(
+    conn: &mut PgConnection,
+    task: Uuid,
+) -> Result<Option<Uuid>, super::Error> {
+    if !available(conn).await? {
+        return super::holds::latest_attempt(conn, task).await;
+    }
+    Ok(sqlx::query_scalar(concat!(
+        "WITH history AS MATERIALIZED (
+           SELECT a.attempt_id,a.holds_task,",
+        crate::current_lineage_sql!(generation "a"),
+        " AS generation,a.kind='profiled_v1'",
+        crate::current_lineage_sql!(),
+        " AS in_lineage,profiled_never_granted_valid(a.attempt_id) AS closed,
+             (l.graph_task_observation#>>'{native_offer,offered,clock,server_time_ms}')::BIGINT AS offered
+           FROM execution_attempts a LEFT JOIN profiled_launches l USING(attempt_id)
+           WHERE a.task_id=$1
+         )
+         SELECT attempt_id FROM history
+         ORDER BY holds_task DESC,in_lineage DESC,
+           CASE WHEN in_lineage THEN closed END,
+           CASE WHEN in_lineage AND NOT closed THEN generation END DESC NULLS FIRST,
+           offered DESC NULLS LAST,attempt_id DESC LIMIT 1",
+    ))
+    .bind(task)
+    .fetch_optional(conn)
+    .await?)
+}
+
 pub async fn admit(
     conn: &mut PgConnection,
     operation: Uuid,
@@ -34,7 +68,7 @@ pub async fn admit(
         return Ok(());
     }
     let task = Uuid::parse_str(task).map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
-    let predecessor = super::holds::latest_attempt(conn, task)
+    let predecessor = predecessor(conn, task)
         .await
         .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
     sqlx::query(
@@ -241,8 +275,7 @@ impl Anchor {
         revision: u64,
     ) -> Result<bool, super::Error> {
         Ok(self.project_revision as u64 == revision
-            && self.predecessor
-                == super::holds::latest_attempt(&mut *pool.acquire().await?, task).await?)
+            && self.predecessor == predecessor(&mut *pool.acquire().await?, task).await?)
     }
 }
 

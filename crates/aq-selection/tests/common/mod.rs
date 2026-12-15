@@ -135,14 +135,17 @@ fn profiles() -> Fx {
             id: "standard-high".into(),
             name: "Standard, high".into(),
             description: "Ordinary work.".into(),
+            automatic_routing: true,
             candidates: vec![
                 Candidate {
+                    routing: None,
                     provider: "fixture-a".into(),
                     model: "model-a".into(),
                     reasoning: "high".into(),
                     harnesses: vec!["codex".into()],
                 },
                 Candidate {
+                    routing: None,
                     provider: "fixture-b".into(),
                     model: "model-b".into(),
                     reasoning: "default".into(),

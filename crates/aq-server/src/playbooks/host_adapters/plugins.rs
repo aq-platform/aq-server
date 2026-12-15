@@ -24,7 +24,21 @@ impl Service {
         }
         let plugin = self.plugins.get(name).filter(|plugin| {
             plugin_available
-                && plugin.registry().commands.get(&intent.command.name) == Some(&intent.command)
+                && plugin
+                    .registry()
+                    .commands
+                    .get(&intent.command.name)
+                    .is_some_and(|contract| {
+                        #[cfg(feature = "scoped_playbooks")]
+                        {
+                            aq_playbook_host::project_scopes::command(contract.clone())
+                                == aq_playbook_host::project_scopes::command(intent.command.clone())
+                        }
+                        #[cfg(not(feature = "scoped_playbooks"))]
+                        {
+                            contract == &intent.command
+                        }
+                    })
         });
         let PluginEffect {
             result,

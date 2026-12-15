@@ -501,6 +501,7 @@ async fn retired_antigravity_models_are_refused_and_reported_at_startup() {
         .unwrap();
     let mut profile = roles::parse_intelligence(&original.markdown).unwrap();
     profile.candidates = vec![roles::Candidate {
+        routing: None,
         provider: "google".into(),
         model: "gemini-4-carbon-medium".into(),
         reasoning: "default".into(),

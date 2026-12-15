@@ -2916,6 +2916,20 @@
                       "maxLength": 128
                     }
                   },
+                  "sequence": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "required_harnesses": {
+                    "type": "array",
+                    "maxItems": 16,
+                    "items": { "type": "string", "maxLength": 128 }
+                  },
+                  "required_providers": {
+                    "type": "array",
+                    "maxItems": 16,
+                    "items": { "type": "string", "maxLength": 128 }
+                  },
                   "prefer_harnesses": {
                     "type": "array",
                     "maxItems": 64,
@@ -2945,6 +2959,21 @@
                       "stale_after_ms": {
                         "type": "integer",
                         "minimum": 1
+                      },
+                      "qualification": {
+                        "type": "object",
+                        "properties": {
+                          "risk": { "enum": ["low", "medium", "high", "very_high"] },
+                          "locality": { "enum": ["balanced", "prefer_local", "local_only"] },
+                          "capabilities": {
+                            "type": "array",
+                            "maxItems": 12,
+                            "uniqueItems": true,
+                            "items": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$" }
+                          }
+                        },
+                        "required": ["risk", "locality", "capabilities"],
+                        "additionalProperties": false
                       },
                       "required_harnesses": {
                         "type": "array",
@@ -3897,7 +3926,8 @@
             "properties": {
               "code": {
                 "enum": [
-                  "platform_text_missing"
+                  "platform_text_missing",
+                  "hosted_environment_identity_conflict"
                 ]
               },
               "environment": {
@@ -4011,6 +4041,27 @@
               "message",
               "recorded_at_ms"
             ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "code": { "const": "route_approval_missing" },
+              "message": { "type": "string", "maxLength": 512 },
+              "recorded_at_ms": { "type": "integer" }
+            },
+            "required": ["code", "message", "recorded_at_ms"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "code": { "const": "route_tool_unavailable" },
+              "tool": { "enum": ["checkout_write", "git_history", "postgres_17", "browser"] },
+              "message": { "type": "string", "maxLength": 512 },
+              "recorded_at_ms": { "type": "integer" }
+            },
+            "required": ["code", "tool", "message", "recorded_at_ms"],
             "additionalProperties": false
           },
           {

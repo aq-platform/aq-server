@@ -330,6 +330,12 @@ fn check_swarm(before: &Settings, after: &Settings, levels: &[LevelCell], out: &
             ));
         }
     }
+    if new.balancing.qualification.is_some() {
+        out.push(problem(
+            &format!("{limits}.balancing.qualification"),
+            "Set the qualification on a task route only.",
+        ));
+    }
     if new.balancing != old.balancing && !new.balancing.valid() {
         out.push(problem(
             &format!("{limits}.balancing"),
@@ -759,6 +765,20 @@ mod tests {
             None
         );
         assert_eq!(swarm_value(&parsed), after);
+    }
+
+    #[test]
+    fn a_task_qualification_cannot_be_installed_as_global_policy() {
+        let before = settings();
+        let mut after = swarm_value(&before);
+        after["limits"]["balancing"]["qualification"] = json!({
+            "risk":"low", "capabilities":[], "locality":"local_only"
+        });
+        let problems = parse_swarm(&before, &after, &levels()).unwrap_err();
+        assert_eq!(
+            problems[0].key,
+            "global.swarm.limits.balancing.qualification"
+        );
     }
 
     #[test]

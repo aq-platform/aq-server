@@ -246,6 +246,8 @@ receipt replay.
 
 Hosted receivers may advertise all four owner job kinds,
 `held_slot_diagnosis_v1`, `receipt_recovery_v1` and `receipt_recovery_cached_v1`.
+A receiver that compares new terminal acknowledgments to the exact sealed
+request also advertises `receipt_recovery_ack_v1` as a capability.
 The server accepts only `held_slot_diagnosis_v1` for `local_diagnosis`.
 Each scoped job requires the matching feature. An ineligible poll returns HTTP 200 with
 `{"operation_id":null}` and the job stays queued until an eligible receiver
@@ -322,6 +324,23 @@ normal routes when they are missing centrally. The diagnostic digest
 serves as compute stop evidence. The native stopped acknowledgement
 continues to own result and terminal-retention receipt handling.
 
+### Recover after a missing journal
+
+A restarted service can ask for the original guardian of a revoked, cancelling
+assignment through the node-authenticated `GET /v1/worker/lost-attempts` route.
+The `boot_id` parameter identifies the current registration. The returned
+assignment names the original registration. A fresh slot inventory must agree
+with the receiver that reported the missing journal. The server skips attempts
+with stop evidence, reported results, known effects or no linked source export.
+
+The missing journal alone leaves the slot reserved. A compatible service
+checks for retained work and verifies a machine reboot or teardown of the
+prior service invocation. Only then can it submit an external stop proof to
+the existing POST route with the same current registration parameter.
+The server rechecks the reservation before applying the ordinary lost-attempt
+rules. Success frees compute. The task may still be held by its retry policy.
+Workers with a sealed journal continue to use normal receipt recovery.
+
 ### Recover sealed receipts for a held attempt
 
 When a matched worker journal has stopped but the server lost its terminal
@@ -343,6 +362,22 @@ or the reason. The worker checks its sealed outbox and identity and queries the
 receipt-inventory-v2 endpoint. It replays only the missing items through the
 unchanged `profiled-v2/stopped` and `profiled/results` routes, using the
 original bytes and push headers. This operation writes no execution state.
+
+A matching inventory item can include `stopped` alongside `started`. Both carry
+`request_digest`, `ack_digest` and `ack_body_b64` over the original protocol
+wire encoding. The server validates the stored acknowledgment against the
+paired request before returning it. A refusal discloses neither acknowledgment.
+
+A stopped claim can still occupy compute when its original result is missing.
+One automatic continuation is possible after an earlier automatic recovery
+recorded the exact stop during its dispatch window and returned a conflict
+with no inventory refusal or reported replay. The server requires the verified
+diagnosis, matching cancellation and phase stop, original assignment, fresh
+available slot, a new receiver boot and `receipt_recovery_ack_v1`. It reuses the
+normal recovery job and the original assignment boot. Redelivery preserves
+the new operation ID. A further refusal ends automatic recovery. A recorded
+result, stale report or changed scope prevents this continuation. Neither the
+diagnosis nor the continuation releases compute or declares success.
 
 The acknowledgment uses the existing `{operation_id, report}` envelope with
 phase `receipt_recovery`. Its `details` are `status`, `refusal` (an inventory

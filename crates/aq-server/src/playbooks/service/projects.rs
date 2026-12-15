@@ -72,6 +72,65 @@ impl Service {
             .and_then(|(_, project)| project.parse().ok())
             .unwrap_or(self.namespace.project_id))
     }
+    #[cfg(feature = "scoped_playbooks")]
+    pub(in crate::playbooks) async fn scoped_event(
+        &self,
+        owner: &RuntimeOwner,
+        id: Uuid,
+        event: &EventEnvelope,
+    ) -> Result<EventEnvelope> {
+        // Resolve and persist project provenance before the engine can start a run.
+        self.record_event_projects(owner, id, event, &json!([]))
+            .await?;
+        let project: String = sqlx::query_scalar("SELECT engine_receipt->>'project_id' FROM playbook_outbox WHERE namespace_id=$1 AND generation=$2 AND event_id=$3")
+            .bind(self.namespace.namespace_id).bind(self.namespace.generation).bind(id).fetch_one(&self.pool).await?;
+        let project = project.parse().map_err(|_| Error::Invalid)?;
+        let mut event = event.clone();
+        event.scope = aq_playbook_authoring::scoped_activations::scope(project);
+        Ok(event)
+    }
+
+    /// Resolve a host event's originating project even if a background collector
+    /// finishes the operation. For older, unmarked requests the accepted
+    /// effect's exact project grant still identifies the caller. Its current
+    /// liveness and the command's target are irrelevant to that provenance.
+    pub(in crate::playbooks) async fn operation_project(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        event: &EventEnvelope,
+    ) -> Result<Option<Uuid>> {
+        let (Some(intent), Some(handle)) = (&event.causation, event.correlation.get("operation"))
+        else {
+            return Ok(None);
+        };
+        if event.producer != "aq.host.bridge@1" {
+            return Ok(None);
+        }
+        let operation: Uuid = handle.parse().map_err(|_| Error::Invalid)?;
+        let project: Option<String> = sqlx::query_scalar(
+            "SELECT COALESCE(o.request->>'_aq_project_id', (
+                 SELECT g.scope->>'project_id' FROM playbook_effects e
+                 JOIN playbook_project_grants p ON p.grant_id=e.grant_id
+                 JOIN playbook_grants g ON g.grant_id=e.grant_id AND g.revision=e.grant_revision
+                     AND g.namespace_id=e.namespace_id AND g.generation=e.generation
+                 WHERE e.namespace_id=o.namespace_id AND e.generation=o.generation
+                     AND e.intent_id=o.intent_id AND e.operation_id=o.operation_id
+                     AND e.command_name=o.command_name))
+             FROM playbook_host_operations o
+             WHERE o.namespace_id=$1 AND o.generation=$2 AND o.intent_id=$3 AND o.operation_id=$4",
+        )
+        .bind(self.namespace.namespace_id)
+        .bind(self.namespace.generation)
+        .bind(intent)
+        .bind(operation)
+        .fetch_optional(&mut **tx)
+        .await?
+        .flatten();
+        project
+            .map(|p| p.parse().map_err(|_| Error::Invalid))
+            .transpose()
+    }
+
     /// Retain project provenance next to the engine's fanout receipt before ticking runs.
     pub(in crate::playbooks) async fn record_event_projects(
         &self,
@@ -88,7 +147,11 @@ impl Service {
         self.runtime(&ns, owner)?;
         let retained: Option<String> = sqlx::query_scalar::<_, Option<String>>("SELECT engine_receipt->>'project_id' FROM playbook_outbox WHERE namespace_id=$1 AND generation=$2 AND event_id=$3")
             .bind(self.namespace.namespace_id).bind(self.namespace.generation).bind(id).fetch_optional(&mut *tx).await?.flatten();
-        let mut project = retained.and_then(|p| p.parse().ok()).or_else(|| {
+        let project = match retained {
+            Some(p) => Some(p.parse().map_err(|_| Error::Invalid)?),
+            None => self.operation_project(&mut tx, event).await?,
+        };
+        let mut project = project.or_else(|| {
             event
                 .payload
                 .get("project_id")
@@ -113,14 +176,8 @@ impl Service {
                 }
             }
         }
-        if project.is_none()
-            && let Some(causation) = &event.causation
-        {
-            project = sqlx::query_scalar::<_, String>("SELECT request->>'_aq_project_id' FROM playbook_host_operations WHERE namespace_id=$1 AND generation=$2 AND intent_id=$3 AND request ? '_aq_project_id'")
-                .bind(self.namespace.namespace_id).bind(self.namespace.generation).bind(causation).fetch_optional(&mut *tx).await?.and_then(|p| p.parse().ok());
-        }
         let project = project.unwrap_or(self.project_id());
-        sqlx::query("UPDATE playbook_outbox SET engine_receipt=engine_receipt || $4::jsonb WHERE namespace_id=$1 AND generation=$2 AND event_id=$3")
+        sqlx::query("UPDATE playbook_outbox SET engine_receipt=COALESCE(engine_receipt,'{}'::jsonb) || $4::jsonb WHERE namespace_id=$1 AND generation=$2 AND event_id=$3")
             .bind(self.namespace.namespace_id).bind(self.namespace.generation).bind(id).bind(json!({"project_id":project,"runs":runs})).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(())

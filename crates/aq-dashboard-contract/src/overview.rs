@@ -102,6 +102,12 @@ impl Contribution {
             .collect()
     }
 }
+// The older ID-only helpers cannot check question revisions. Only the
+// revision-aware filter can suppress a question reminder.
+fn clearable_by_id(item: &AttentionItem) -> bool {
+    item.kind != AttentionKind::Question && crate::attention::dismissible(&item.id)
+}
+
 impl OverviewSources {
     /// Ids of the collected entries that may be cleared, to look up what the user cleared.
     pub fn clearable_ids(&self) -> Vec<String> {
@@ -116,7 +122,7 @@ impl OverviewSources {
         ]
         .into_iter()
         .flat_map(|c| &c.attention)
-        .filter(|a| crate::attention::dismissible(&a.id))
+        .filter(|a| clearable_by_id(a))
         .map(|a| a.id.clone())
         .collect()
     }
@@ -133,7 +139,7 @@ impl OverviewSources {
             &mut self.operations,
         ] {
             c.attention
-                .retain(|a| !(cleared.contains(&a.id) && crate::attention::dismissible(&a.id)));
+                .retain(|a| !(cleared.contains(&a.id) && clearable_by_id(a)));
         }
     }
     pub fn overview(

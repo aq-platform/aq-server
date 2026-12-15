@@ -32,6 +32,8 @@ impl Driver {
     async fn quantum_with(&self, partial: &mut Partial) -> Result<serde_json::Value> {
         let mut cursor = self.gate.try_lock().map_err(|_| Error::Overloaded)?;
         let limits = self.limits(partial).await;
+        #[cfg(feature = "scoped_playbooks")]
+        self.reconcile_projects(None, &[], &[]).await?;
         let admissions = self.deliver_admissions(partial, limits.admissions).await?;
         self.collect_events(partial, &limits).await;
         let page = self.deliver_page(&mut cursor, partial, limits.outbox_events);
@@ -312,10 +314,23 @@ impl Driver {
     /// left is blocked by its input), so its row is complete.
     async fn deliver(&self, id: Uuid, event: &EventEnvelope, accepted: bool) -> Result<()> {
         if !accepted {
+            #[cfg(feature = "scoped_playbooks")]
+            self.reconcile_projects(None, &[], &[]).await?;
+            #[cfg(feature = "scoped_playbooks")]
+            let scoped_event = self.service.scoped_event(&self.runtime, id, event).await?;
             let request = Request::Event {
                 authenticated_producer: event.producer.clone(),
                 epoch: 0,
-                event: Box::new(event.clone()),
+                event: Box::new({
+                    #[cfg(feature = "scoped_playbooks")]
+                    {
+                        scoped_event
+                    }
+                    #[cfg(not(feature = "scoped_playbooks"))]
+                    {
+                        event.clone()
+                    }
+                }),
                 requested_at_ms: None,
                 now_ms: self.service.current_time(),
             };

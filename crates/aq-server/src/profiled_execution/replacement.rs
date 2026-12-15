@@ -239,13 +239,17 @@ pub async fn override_budget(
     let mut tx = state.store.pool.begin().await.map_err(internal)?;
     let known = (holds::is_budget_hold(code) || code == "stall_quarantined")
         && holds::has_overrides(&mut tx).await.map_err(internal)?;
-    let latest = holds::latest_attempt(&mut tx, task)
-        .await
-        .map_err(internal)?;
+    let anchored = !o.attempt_id.is_nil();
+    let latest = if anchored {
+        aq_machine_control::owner_retry::predecessor(&mut tx, task).await
+    } else {
+        holds::latest_attempt(&mut tx, task).await
+    }
+    .map_err(internal)?;
     let Some(attempt) = latest.filter(|_| known) else {
         return Ok(Assessment::Blocked(code));
     };
-    if !o.attempt_id.is_nil() && o.attempt_id != attempt {
+    if anchored && o.attempt_id != attempt {
         return Err(AppError::Conflict("retry predecessor changed".into()));
     }
     (o.attempt_id, o.hold_code) = (attempt, code.into());
@@ -254,6 +258,13 @@ pub async fn override_budget(
     let again = sql::fence_revision(&mut *tx, again, project_revision)
         .await
         .map_err(internal)?;
+    if anchored
+        && again
+            .replacement()
+            .is_some_and(|r| r.predecessor != attempt)
+    {
+        return Err(AppError::Conflict("retry predecessor changed".into()));
+    }
     if !matches!(again, Assessment::Blocked(_)) {
         tx.commit().await.map_err(internal)?;
         tracing::info!(%task, hold = code, actor = o.actor, "owner overrode a retry hold; the task's budgets start again");
@@ -408,7 +419,13 @@ pub(crate) async fn release_with_policy_input(
             "unpublished delivery hold changed".into(),
         ));
     }
-    if locked.predecessor != replacement.predecessor {
+    if locked.predecessor != replacement.predecessor
+        || (owner_operation.is_some()
+            && aq_machine_control::owner_retry::predecessor(&mut tx, task)
+                .await
+                .map_err(internal)?
+                != Some(locked.predecessor))
+    {
         return Err(AppError::Conflict("replacement predecessor changed".into()));
     }
     if fresh.is_none() && owner_operation.is_none() {
