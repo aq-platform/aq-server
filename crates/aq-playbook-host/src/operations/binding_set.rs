@@ -112,6 +112,36 @@ pub(crate) fn reconcile_projects(
     legacy: &[String],
     now_ms: i64,
 ) -> runner::Result<()> {
+    let (staged, revision, policy) = stage_artifacts(engine, artifacts)?;
+    for (binding, activation) in desired {
+        if staged.store.binding(binding).is_some_and(|a| {
+            a.artifact == activation.artifact && a.authority == activation.authority
+        }) {
+            continue;
+        }
+        staged.activate_at(
+            binding,
+            &activation.artifact,
+            activation.authority.clone(),
+            now_ms,
+        )?;
+    }
+    let snapshot = staged.snapshot()?;
+    for (binding, activation) in &snapshot.bindings {
+        if (binding.starts_with("project.") || legacy.contains(binding))
+            && !desired.contains_key(binding)
+        {
+            staged.deactivate_binding(binding, activation.revision, now_ms)?;
+        }
+    }
+    commit_staged(engine, staged, revision, policy)
+}
+
+#[cfg(feature = "scoped_playbooks")]
+fn stage_artifacts(
+    engine: &Engine<impl Storage>,
+    artifacts: &[crate::model::Artifact],
+) -> runner::Result<(Engine<Staged>, u64, Option<runner::RetentionPolicy>)> {
     let loaded = engine.store.load(&engine.namespace)?;
     let revision = loaded.revision;
     let staged = Engine {
@@ -143,28 +173,17 @@ pub(crate) fn reconcile_projects(
             installed.insert(artifact.digest.clone(), artifact.clone());
         }
     }
-    for (binding, activation) in desired {
-        if staged.store.binding(binding).is_some_and(|a| {
-            a.artifact == activation.artifact && a.authority == activation.authority
-        }) {
-            continue;
-        }
-        staged.activate_at(
-            binding,
-            &activation.artifact,
-            activation.authority.clone(),
-            now_ms,
-        )?;
-    }
-    let snapshot = staged.snapshot()?;
-    for (binding, activation) in &snapshot.bindings {
-        if (binding.starts_with("project.") || legacy.contains(binding))
-            && !desired.contains_key(binding)
-        {
-            staged.deactivate_binding(binding, activation.revision, now_ms)?;
-        }
-    }
-    if missing {
+    Ok((staged, revision, missing.then_some(policy)))
+}
+
+#[cfg(feature = "scoped_playbooks")]
+fn commit_staged(
+    engine: &Engine<impl Storage>,
+    staged: Engine<Staged>,
+    revision: u64,
+    policy: Option<runner::RetentionPolicy>,
+) -> runner::Result<()> {
+    if let Some(policy) = policy {
         staged.set_retention_policy(policy)?;
     }
     let staged = staged
@@ -178,4 +197,68 @@ pub(crate) fn reconcile_projects(
             .compare_and_swap(&engine.namespace, &engine.owner, revision, &staged.state)?;
     }
     Ok(())
+}
+
+/// Give the engine's normal keyed admission a private view of the selected
+/// artifact. Only the run and its receipt are published, together. No event,
+/// schedule collection, catalog read or lost reply can observe this binding.
+#[cfg(feature = "scoped_playbooks")]
+pub(crate) fn admit_scoped(
+    engine: &Engine<impl Storage>,
+    artifacts: &[crate::model::Artifact],
+    request: runner::KeyedAdmissionRequest,
+    now_ms: i64,
+) -> runner::Result<runner::KeyedAdmissionDisposition> {
+    let refused = || runner::Error::Refused("invalid scoped manual admission".into());
+    let project = request
+        .authority
+        .scope
+        .strip_prefix("project:")
+        .ok_or_else(refused)?;
+    let root = artifacts
+        .iter()
+        .find(|a| {
+            a.content.playbook.id == request.binding
+                && request
+                    .key
+                    .ends_with(&format!("/manual/{}/project/{project}", a.digest))
+        })
+        .ok_or_else(refused)?;
+    let (staged, revision, policy) = stage_artifacts(engine, artifacts)?;
+    let binding = request.binding.clone();
+    let previous = staged.store.binding(&binding);
+    if previous.as_ref().is_some_and(|live| {
+        !live.controls.calls_enabled
+            || !live.controls.execution_enabled
+            || live.authority.scope != request.authority.scope
+    }) {
+        return Err(refused());
+    }
+    let overlay = runner::Activation {
+        artifact: root.digest.clone(),
+        revision: request.expected_activation_revision,
+        authority: request.authority.clone(),
+        controls: runner::ActivationControls {
+            event_starts_enabled: false,
+            ..Default::default()
+        },
+    };
+    let replace = |activation: Option<runner::Activation>| {
+        let mut snapshot = staged
+            .store
+            .snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let bindings = &mut snapshot.state.bindings;
+        if let Some(value) = activation {
+            bindings.insert(binding.clone(), value);
+        } else {
+            bindings.remove(&binding);
+        }
+    };
+    replace(Some(overlay));
+    let result = staged.admit_once(request, now_ms)?;
+    replace(previous);
+    commit_staged(engine, staged, revision, policy)?;
+    Ok(result)
 }

@@ -12,6 +12,10 @@ supervisor or the owner may run, and how a refusal says why. The design is
 - `routes.json`: the reviewed routes outside the registry (deny by default,
   §6.5). `commands::every_mounted_route_is_a_command_or_reviewed` fails on
   any mounted route that is neither a command route nor listed here.
+  The registry adds the separate `scoped_playbooks` list only in builds
+  with that feature. These owner administration paths include both library
+  prefixes. Task agents discover `playbook.run.start`, `playbook.run.wait`
+  and `playbook.run.show` through the command registry when granted access.
 - `schema.json`: the grant vocabulary (`Operation`, `Scope`, `Grant`,
   `GrantSet`), the structured refusal (`Refusal`, §6.8), `CommandRequest`,
   `Whoami` and `Discovery`.

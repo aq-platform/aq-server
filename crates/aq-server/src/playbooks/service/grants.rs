@@ -1,13 +1,20 @@
 use super::*;
 
 impl Service {
-    fn authority_matches(
+    pub(in crate::playbooks) fn authority_matches(
         &self,
+        scope: &GrantScope,
         expected: &aq_playbook_host::runner::Authority,
         actual: &aq_playbook_host::runner::Authority,
     ) -> bool {
         #[cfg(feature = "scoped_playbooks")]
         {
+            if actual.scope != "project"
+                && (scope.project_id != self.project_id()
+                    || scope.workspace_id != self.workspace_id())
+            {
+                return false;
+            }
             aq_playbook_authoring::scoped_activations::authority_matches(
                 expected,
                 actual,
@@ -16,6 +23,7 @@ impl Service {
         }
         #[cfg(not(feature = "scoped_playbooks"))]
         {
+            let _ = scope;
             expected == actual
         }
     }
@@ -60,6 +68,9 @@ impl Service {
         expires: i64,
         resume: Option<Uuid>,
     ) -> Result<()> {
+        if scope.capabilities.is_empty() {
+            return Err(Error::Invalid);
+        }
         self.validate_new_scope(&scope)?;
         if cfg!(feature = "scoped_playbooks") {
             let namespace = self.inspection_namespace(Some(scope.project_id)).await?;
@@ -109,7 +120,16 @@ impl Service {
         let mut tx = self.tx().await?;
         self.namespace_locked(&mut tx).await?;
         Self::owner(&mut tx, actor).await?;
-        sqlx::query("INSERT INTO playbook_grants(grant_id,namespace_id,generation,revision,owner_user_id,scope,expires_at_ms,payload_digest) VALUES($1,$2,$3,1,$4,$5,$6,$7) ON CONFLICT(grant_id) DO NOTHING").bind(id).bind(ns.namespace_id).bind(ns.generation).bind(actor).bind(json!(scope)).bind(expires).bind(payload).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO playbook_grants(grant_id,namespace_id,generation,revision,owner_user_id,scope,expires_at_ms,payload_digest) VALUES($1,$2,$3,1,$4,$5,$6,$7) ON CONFLICT(grant_id) DO NOTHING").bind(id).bind(ns.namespace_id).bind(ns.generation).bind(actor).bind(json!(scope)).bind(expires).bind(&payload).execute(&mut *tx).await?;
+        #[cfg(feature = "scoped_playbooks")]
+        {
+            // A deterministic project grant must never adopt a colliding ID.
+            let matches: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM playbook_grants WHERE grant_id=$1 AND payload_digest=$2 AND revoked_at_ms IS NULL)")
+                .bind(id).bind(&payload).fetch_one(&mut *tx).await?;
+            if !matches {
+                return Err(Error::Forbidden);
+            }
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -171,6 +191,7 @@ impl Service {
         scope: &GrantScope,
     ) -> Result<()> {
         if !self.authority_matches(
+            scope,
             &self.grant_authority(grant.id, grant.revision, scope)?,
             &intent.authority,
         ) {
@@ -203,8 +224,11 @@ impl Service {
         let scope = self
             .grant_locked(&mut tx, GrantRevision::new(id, revision), live)
             .await?;
-        if !self.authority_matches(&self.grant_authority(id, revision, &scope)?, authority)
-            || !contract.capabilities.is_subset(&scope.capabilities)
+        if !self.authority_matches(
+            &scope,
+            &self.grant_authority(id, revision, &scope)?,
+            authority,
+        ) || !contract.capabilities.is_subset(&scope.capabilities)
         {
             return Err(Error::Forbidden);
         }

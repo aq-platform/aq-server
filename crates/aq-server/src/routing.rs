@@ -263,7 +263,8 @@ async fn no_document(pool: &PgPool) -> bool {
 /// for an empty document or when nothing the agent would see changed. A server without an
 /// open playbook engine, or without the source, only logs: the save has succeeded.
 pub async fn author(state: &AppState) {
-    if no_document(&state.store.pool).await {
+    // Scoped descriptions are compiled only by an explicit library request.
+    if cfg!(feature = "scoped_playbooks") || no_document(&state.store.pool).await {
         return;
     }
     if let Err(error) = aq_playbook_authoring::author(state, ROUTING_SOURCE).await {

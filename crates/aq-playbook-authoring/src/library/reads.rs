@@ -1,4 +1,5 @@
-//! Artifact-only projections. No source Markdown or catalog version is needed.
+//! Scoped playbook reads from persisted artifacts and their recorded source lines.
+mod graph;
 use super::*;
 use crate::model::{Artifact, Operation};
 use axum::body::Bytes;
@@ -47,12 +48,22 @@ pub(super) fn contract(value: &mut Value, artifact: Option<&Artifact>) {
     );
 }
 
+// Owner graphs can resolve all project names and library links. Supervisors
+// can only resolve records from their own scope, even after an owner cache hit.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Visibility {
+    Owner,
+    Supervisor(Option<Uuid>),
+}
+
+type Graphs = BTreeMap<(String, Visibility), Bytes>;
+
 /// Serialized graphs shared by requests to one library/database. Synchronizing
 /// misses makes concurrent reads build once too. Retention is reconciled with
 /// the stored artifacts before every lookup, so pruned digests leave the cache.
 #[derive(Clone, Default)]
 pub struct GraphCache {
-    graphs: Arc<Mutex<BTreeMap<String, Bytes>>>,
+    graphs: Arc<Mutex<Graphs>>,
     builds: Arc<AtomicU64>,
 }
 
@@ -67,6 +78,7 @@ impl GraphCache {
         pool: &PgPool,
         id: &str,
         compile: Option<i64>,
+        access: Access,
     ) -> Result<Bytes> {
         let mut graphs = self.graphs.lock().await;
         // Select by ID on each request: activation and restore never pin a read
@@ -85,24 +97,21 @@ impl GraphCache {
             "SELECT DISTINCT artifact_digest FROM playbook_authoring_runs WHERE artifact IS NOT NULL AND artifact_digest IS NOT NULL",
         ).fetch_all(pool).await?;
         let retained: BTreeSet<_> = retained.into_iter().collect();
-        graphs.retain(|digest, _| retained.contains(digest));
+        graphs.retain(|(digest, _), _| retained.contains(digest));
         let digest = digest.ok_or_else(|| Error::NotFound("There is no compiled graph".into()))?;
-        if let Some(graph) = graphs.get(&digest) {
+        let visibility = match access.0 {
+            Some((_, project)) => Visibility::Supervisor(project),
+            None => Visibility::Owner,
+        };
+        let key = (digest, visibility);
+        if let Some(graph) = graphs.get(&key) {
             return Ok(graph.clone());
         }
         // Fetch by the selected digest, not by active again: publication may
         // have happened between queries.
-        let value: Option<Value> = sqlx::query_scalar(
-            "SELECT artifact FROM playbook_authoring_runs WHERE artifact_digest=$1 AND artifact IS NOT NULL LIMIT 1",
-        ).bind(&digest).fetch_optional(pool).await?;
-        let artifact: Artifact = serde_json::from_value(
-            value.ok_or_else(|| Error::NotFound("There is no compiled graph".into()))?,
-        )
-        .map_err(|_| Error::Corrupt)?;
-        let graph = json!({"entries": artifact.content.playbook.entries, "steps": artifact.content.playbook.steps});
-        let bytes = Bytes::from(serde_json::to_vec(&graph).map_err(|_| Error::Corrupt)?);
+        let bytes = graph::build(pool, &key.0, access).await?;
         self.builds.fetch_add(1, Ordering::Relaxed);
-        graphs.insert(digest, bytes.clone());
+        graphs.insert(key, bytes.clone());
         Ok(bytes)
     }
 }

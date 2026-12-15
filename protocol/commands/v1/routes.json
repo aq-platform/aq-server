@@ -9,6 +9,26 @@
       "owner_admin": "Owner administration and REST mutations outside the command surface.",
       "infra": "Health and readiness probes."
   },
+  "scoped_playbooks": [
+    {"path": "/api/playbooks/library", "class": "owner_admin", "note": "List and create scoped library entries through the owner router."},
+    {"path": "/api/playbooks/library/", "class": "owner_admin", "note": "Trailing-slash alias for the library collection."},
+    {"path": "/api/playbooks/library/{id}", "class": "owner_admin", "note": "Read or remove a scoped library entry through the owner router."},
+    {"path": "/api/playbooks/library/{id}/description", "class": "owner_admin", "note": "Read or edit the description through the owner router."},
+    {"path": "/api/playbooks/library/{id}/compiles", "class": "owner_admin", "note": "Inspect compile history or request compilation through the owner router."},
+    {"path": "/api/playbooks/library/{id}/compiles/{cid}/description", "class": "owner_admin", "note": "Inspect a compile's retained description through the owner router."},
+    {"path": "/api/playbooks/library/{id}/compiles/{cid}/answer", "class": "owner_admin", "note": "Answer a compile question through the owner router."},
+    {"path": "/api/playbooks/library/{id}/compiles/{cid}/restore", "class": "owner_admin", "note": "Restore a prior description through the owner router."},
+    {"path": "/api/playbooks/library/{id}/graph", "class": "owner_admin", "note": "Inspect a scoped library entry's graph through the owner router."},
+    {"path": "/api/playbooks", "class": "owner_admin", "note": "List and create scoped library entries through the owner router."},
+    {"path": "/api/playbooks/", "class": "owner_admin", "note": "Trailing-slash alias for the shorter library collection URL."},
+    {"path": "/api/playbooks/{id}", "class": "owner_admin", "note": "Read or remove a scoped library entry through the owner router."},
+    {"path": "/api/playbooks/{id}/description", "class": "owner_admin", "note": "Read or edit the description through the owner router."},
+    {"path": "/api/playbooks/{id}/compiles", "class": "owner_admin", "note": "Inspect compile history or request compilation through the owner router."},
+    {"path": "/api/playbooks/{id}/compiles/{cid}/description", "class": "owner_admin", "note": "Inspect a compile's retained description through the owner router."},
+    {"path": "/api/playbooks/{id}/compiles/{cid}/answer", "class": "owner_admin", "note": "Answer a compile question through the owner router."},
+    {"path": "/api/playbooks/{id}/compiles/{cid}/restore", "class": "owner_admin", "note": "Restore a prior description through the owner router."},
+    {"path": "/api/playbooks/{id}/graph", "class": "owner_admin", "note": "Inspect a scoped library entry's graph through the owner router."}
+  ],
   "routes": [
     {"path": "/api/v1/attention", "class": "owner_admin", "note": "Dashboard attention list scoped to the current owner through DashboardRequest and the overview authorization fence."},
     {"path": "/api/v1/attention/{attention_id}/dismiss", "class": "owner_admin", "note": "Owner-only per-principal attention dismissal; rechecks current owner authorization on every call, including replay, and uses the existing CSRF guard. Never changes the underlying subject."},

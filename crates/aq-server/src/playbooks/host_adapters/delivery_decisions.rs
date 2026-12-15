@@ -222,6 +222,8 @@ impl Service {
         if !self.lock_named_result(&mut tx, task, &latest).await? {
             return Err(Error::Conflict);
         }
+        #[cfg(feature = "scoped_playbooks")]
+        let detail = detail.or_else(|| intent.input["detail"].as_str());
         decisions::hold(
             &mut tx,
             (task, latest.result_id),

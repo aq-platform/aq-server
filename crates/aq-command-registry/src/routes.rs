@@ -37,13 +37,17 @@ struct File {
     #[allow(dead_code)]
     classes: serde_json::Map<String, serde_json::Value>,
     routes: Vec<Reviewed>,
+    scoped_playbooks: Vec<Reviewed>,
 }
 pub const ROUTES_JSON: &str = include_str!("../../../protocol/commands/v1/routes.json");
 /// The reviewed list. Panics only if the checked-in file is malformed,
 /// which the crate's tests catch.
 pub fn reviewed() -> Vec<Reviewed> {
-    let file: File = serde_json::from_str(ROUTES_JSON).expect("routes.json");
+    let mut file: File = serde_json::from_str(ROUTES_JSON).expect("routes.json");
     assert_eq!(file.version, 1);
+    if cfg!(feature = "scoped_playbooks") {
+        file.routes.extend(file.scoped_playbooks);
+    }
     file.routes
 }
 /// How a mounted path is classified, if at all.

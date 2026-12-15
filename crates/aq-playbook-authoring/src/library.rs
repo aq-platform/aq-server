@@ -2,6 +2,8 @@
 //! compilation; the existing authoring engine owns compilation and publication.
 pub(crate) mod differences;
 mod history;
+pub(crate) mod supervision;
+use supervision::Access;
 mod reads;
 pub use reads::GraphCache;
 pub mod settings;
@@ -43,36 +45,38 @@ where
     O: FromRequestParts<S> + Into<Uuid> + Send + 'static,
     E: From<Error> + IntoResponse + 'static,
 {
-    Router::new()
+    let collection = get(list::<S, O, E>).post(create::<S, O, E>);
+    let library = Router::new()
+        .route("/", collection.clone())
+        .route("/{id}", get(read::<S, O, E>).delete(remove::<S, O, E>))
         .route(
-            "/api/playbooks",
-            get(list::<S, O, E>).post(create::<S, O, E>),
-        )
-        .route(
-            "/api/playbooks/{id}",
-            get(read::<S, O, E>).delete(remove::<S, O, E>),
-        )
-        .route(
-            "/api/playbooks/{id}/description",
+            "/{id}/description",
             get(description::<S, O, E>).put(edit::<S, O, E>),
         )
         .route(
-            "/api/playbooks/{id}/compiles",
+            "/{id}/compiles",
             get(history::list::<S, O, E>).post(compile::<S, O, E>),
         )
         .route(
-            "/api/playbooks/{id}/compiles/{cid}/description",
+            "/{id}/compiles/{cid}/description",
             get(history::description::<S, O, E>),
         )
         .route(
-            "/api/playbooks/{id}/compiles/{cid}/answer",
+            "/{id}/compiles/{cid}/answer",
             post(history::answer::<S, O, E>),
         )
         .route(
-            "/api/playbooks/{id}/compiles/{cid}/restore",
+            "/{id}/compiles/{cid}/restore",
             post(history::restore::<S, O, E>),
         )
-        .route("/api/playbooks/{id}/graph", get(history::graph::<S, O, E>))
+        .route("/{id}/graph", get(history::graph::<S, O, E>));
+    // The first scoped clients used the shorter prefix. Keep both paths on
+    // identical handlers and guards, including their trailing-slash list URLs.
+    Router::new()
+        .nest("/api/playbooks/library", library.clone())
+        .route("/api/playbooks/library/", collection.clone())
+        .nest("/api/playbooks", library)
+        .route("/api/playbooks/", collection)
         .layer(axum::Extension(cache))
         .layer(DefaultBodyLimit::max(6 * 1024 * 1024))
 }
@@ -85,14 +89,18 @@ struct Filter {
 async fn list<S: Server, O, E: From<Error>>(
     State(s): State<S>,
     _: O,
+    access: Access,
     Query(filter): Query<Filter>,
 ) -> std::result::Result<Json<Value>, E> {
     let ids: Vec<String> = sqlx::query_scalar(
         "SELECT id FROM playbook_sources WHERE deleted_at_ms IS NULL
          AND ($1::uuid IS NULL OR project_id IS NULL OR project_id=$1)
+         AND (NOT $2 OR project_id IS NOT DISTINCT FROM $3::uuid)
          ORDER BY COALESCE(name,id),id",
     )
     .bind(filter.project_id)
+    .bind(access.0.is_some())
+    .bind(access.project())
     .fetch_all(s.as_ref())
     .await
     .map_err(Error::from)?;
@@ -111,11 +119,12 @@ struct Create {
     purpose: String,
 }
 
-async fn create<S: Server, O, E: From<Error>>(
+async fn create<S: Server, O: Into<Uuid>, E: From<Error>>(
     State(s): State<S>,
-    _: O,
+    owner: O,
+    access: Access,
     Json(body): Json<Create>,
-) -> std::result::Result<Json<Value>, E> {
+) -> std::result::Result<Response, E> {
     crate::http::source_name("name", &body.name)?;
     if body.purpose.trim().is_empty() || body.purpose.len() > 1024 {
         return Err(Error::Invalid("purpose must be 1 to 1024 bytes".into()).into());
@@ -125,6 +134,11 @@ async fn create<S: Server, O, E: From<Error>>(
         Scope::Server => None,
         Scope::Project { project_id } => Some(project_id),
     };
+    if access.0.is_some() && project != access.project() {
+        return Ok(StatusCode::FORBIDDEN.into_response());
+    }
+    let by = access.by(s.as_ref(), owner.into()).await?;
+    let mut tx = s.as_ref().begin().await.map_err(Error::from)?;
     let written = sqlx::query(
         "INSERT INTO playbook_sources(id,name,project_id,kind,binding,scope,purpose,
           judgment_purpose,commands,events,capabilities,facts,markdown,revision,updated_at_ms)
@@ -135,7 +149,7 @@ async fn create<S: Server, O, E: From<Error>>(
     .bind(project)
     .bind(body.purpose)
     .bind(s.now_ms())
-    .execute(s.as_ref())
+    .execute(&mut *tx)
     .await;
     match written {
         Err(sqlx::Error::Database(e)) if e.constraint() == Some("playbook_sources_scope_name") => {
@@ -148,7 +162,9 @@ async fn create<S: Server, O, E: From<Error>>(
             other.map_err(Error::from)?;
         }
     }
-    Ok(Json(node(s.as_ref(), &id).await?))
+    supervision::edited(&mut tx, &id, &by, s.now_ms()).await?;
+    tx.commit().await.map_err(Error::from)?;
+    Ok(Json(node(s.as_ref(), &id).await?).into_response())
 }
 
 pub async fn node(pool: &PgPool, id: &str) -> Result<Value> {
@@ -204,18 +220,20 @@ pub async fn node(pool: &PgPool, id: &str) -> Result<Value> {
 async fn read<S: Server, O, E: From<Error>>(
     State(s): State<S>,
     _: O,
+    access: Access,
     Path(id): Path<String>,
 ) -> std::result::Result<Json<Value>, E> {
     let mut value = node(s.as_ref(), &id).await?;
     let artifact = history::artifact(s.as_ref(), &id, None).await?;
     reads::contract(&mut value, artifact.as_ref());
-    value["called_by"] = history::called_by(s.as_ref(), &id).await?;
+    value["called_by"] = history::called_by(s.as_ref(), &id, access).await?;
     Ok(Json(value))
 }
 
 async fn description<S: Server, O, E: From<Error>>(
     State(s): State<S>,
     _: O,
+    _: Access,
     Path(id): Path<String>,
 ) -> std::result::Result<Json<Value>, E> {
     parent(s.as_ref(), &id).await?;
@@ -237,25 +255,50 @@ struct Revision {
     expected_revision: u64,
 }
 
-async fn edit<S: Server, O, E: From<Error>>(
+async fn edit<S: Server, O: Into<Uuid>, E: From<Error>>(
     State(s): State<S>,
-    _: O,
+    owner: O,
+    access: Access,
     Path(id): Path<String>,
     Json(body): Json<Edit>,
 ) -> std::result::Result<Json<Value>, E> {
     parent(s.as_ref(), &id).await?;
+    let by = access.by(s.as_ref(), owner.into()).await?;
     let mut tx = s.as_ref().begin().await.map_err(Error::from)?;
+    let revision = save_description(
+        &mut tx,
+        &id,
+        &body.markdown,
+        body.expected_revision,
+        &by,
+        s.now_ms(),
+    )
+    .await?;
+    tx.commit().await.map_err(Error::from)?;
+    Ok(Json(json!({"revision": revision})))
+}
+
+/// All owner and delegated edits use the same revision fence and audit record.
+/// A successful save never starts a compile by itself.
+pub(crate) async fn save_description(
+    conn: &mut sqlx::PgConnection,
+    id: &str,
+    markdown: &str,
+    expected: u64,
+    by: &Value,
+    now: i64,
+) -> Result<i64> {
     let revision: Option<i64> = sqlx::query_scalar(
         "UPDATE playbook_sources SET description_markdown=$2,revision=revision+1,updated_at_ms=$4
          WHERE id=$1 AND revision=$3 AND deleted_at_ms IS NULL AND parent_source_id IS NULL RETURNING revision",
-    ).bind(&id).bind(body.markdown).bind(i64::try_from(body.expected_revision).map_err(|_| Error::Invalid("expected_revision".into()))?)
-        .bind(s.now_ms()).fetch_optional(&mut *tx).await.map_err(Error::from)?;
+    ).bind(id).bind(markdown).bind(i64::try_from(expected).map_err(|_| Error::Invalid("expected_revision".into()))?)
+        .bind(now).fetch_optional(&mut *conn).await?;
     let revision =
         revision.ok_or_else(|| Error::Conflict("The playbook revision changed".into()))?;
     sqlx::query("UPDATE playbook_authoring_runs SET status='superseded',finished_at_ms=$2 WHERE source_id=$1 AND status='running'")
-        .bind(&id).bind(s.now_ms()).execute(&mut *tx).await.map_err(Error::from)?;
-    tx.commit().await.map_err(Error::from)?;
-    Ok(Json(json!({"revision": revision})))
+        .bind(id).bind(now).execute(&mut *conn).await?;
+    supervision::edited(conn, id, by, now).await?;
+    Ok(revision)
 }
 
 pub(crate) async fn parent(pool: &PgPool, id: &str) -> Result<()> {
@@ -266,6 +309,7 @@ pub(crate) async fn parent(pool: &PgPool, id: &str) -> Result<()> {
 async fn compile<S: Server, O: Into<Uuid>, E: From<Error>>(
     State(s): State<S>,
     owner: O,
+    access: Access,
     Path(id): Path<String>,
     Json(body): Json<Revision>,
 ) -> std::result::Result<Json<Value>, E> {
@@ -274,20 +318,9 @@ async fn compile<S: Server, O: Into<Uuid>, E: From<Error>>(
     if revision != Some(body.expected_revision) {
         return Err(Error::Conflict("The playbook revision changed".into()).into());
     }
-    let record = store::get(s.as_ref(), &id).await?.ok_or(Error::Corrupt)?;
-    s.ensure_grant(&id, &record.capabilities).await?;
-    let run = crate::runs::requested_at(&s, &id, Some(body.expected_revision)).await?;
+    let by = access.by(s.as_ref(), owner.into()).await?;
+    let run = crate::runs::requested_by(&s, &id, Some(body.expected_revision), Some(&by)).await?;
     if let Some(run) = run {
-        sqlx::query(
-            "UPDATE playbook_authoring_runs SET started_by=jsonb_build_object('kind','owner',
-             'name',COALESCE((SELECT email FROM users WHERE id=$2),$2::text))
-             WHERE id=$1 AND started_by IS NULL",
-        )
-        .bind(run)
-        .bind(Into::<Uuid>::into(owner))
-        .execute(s.as_ref())
-        .await
-        .map_err(Error::from)?;
         crate::submit_run(&s, run).await?;
     }
     let run = match run {
@@ -306,6 +339,7 @@ async fn compile<S: Server, O: Into<Uuid>, E: From<Error>>(
 async fn remove<S: Server, O, E: From<Error>>(
     State(s): State<S>,
     _: O,
+    _: Access,
     Path(id): Path<String>,
     Query(body): Query<Revision>,
 ) -> std::result::Result<Response, E> {

@@ -257,3 +257,35 @@ async fn stall_settings_292_upgrade_leaves_the_toml_seed_to_the_application() {
             .unwrap();
     assert_eq!(version, "292");
 }
+
+#[tokio::test]
+async fn scoped_upgrade_keeps_all_changes_in_the_store_transaction() {
+    use aq_server::test_support::{TestDb, migrate_profile};
+    let db = TestDb::create().await;
+    let pool = db.pool().await;
+    migrate_profile(&pool, 291).await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    for (version, sql) in MIGRATIONS {
+        if *version > 291 {
+            sqlx::raw_sql(sql).execute(&mut *tx).await.unwrap();
+        }
+    }
+    tx.rollback().await.unwrap();
+    let state: (String, bool, bool, bool) = sqlx::query_as(
+        "SELECT value, to_regclass('stall_settings') IS NULL,
+          to_regclass('playbook_scoped_artifacts') IS NULL AND to_regclass('playbook_project_grants') IS NULL,
+          NOT EXISTS (SELECT FROM information_schema.columns WHERE table_schema = 'public'
+            AND table_name='playbook_authoring_runs' AND column_name='started_by')
+         FROM meta WHERE key='state_format_version'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(state, ("291".into(), true, true, true));
+    migrate_profile(&pool, STATE_FORMAT_VERSION).await.unwrap();
+    let last: i32 = sqlx::query_scalar("SELECT max(version) FROM schema_migrations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(last as u32, STATE_FORMAT_VERSION);
+}

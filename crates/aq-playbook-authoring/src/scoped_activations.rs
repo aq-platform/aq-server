@@ -138,34 +138,50 @@ impl Catalog {
     }
 }
 
+/// The compiler is offered every contract. Its sealed output alone determines
+/// which abilities travel with a project event or a manual admission.
+pub fn required(project: Uuid, derived: &BTreeMap<String, Artifact>) -> Result<BTreeSet<String>> {
+    let scope = scope(project);
+    if derived.is_empty() || derived.values().any(|a| a.content.playbook.scope != scope) {
+        return Err(Error::Invalid(
+            "Expected a sealed project playbook family".into(),
+        ));
+    }
+    Ok(derived
+        .values()
+        .flat_map(|a| a.content.playbook.required_capabilities.iter().cloned())
+        .collect())
+}
+
 pub struct Assignment {
     pub project: Uuid,
     pub source: String,
     pub binding: String,
-    pub grant: Uuid,
-    pub revision: i64,
+    pub parent: String,
 }
 
 /// Both explicit assignments and inheritance are resolved from one SQL snapshot.
 /// New projects need no Settings rows. A source assigned to neither role is absent.
 pub async fn assignments(pool: &PgPool) -> Result<Vec<Assignment>> {
-    let rows: Vec<(Uuid, String, String, Uuid, i64)> = sqlx::query_as(
-        "SELECT DISTINCT p.project_id,s.id,s.binding,g.grant_id,g.revision
+    let rows: Vec<(Uuid, String, String, String)> = sqlx::query_as(
+        "SELECT DISTINCT p.project_id,s.id,s.binding,COALESCE(s.parent_source_id,s.id)
          FROM project_execution_bindings p CROSS JOIN (VALUES ('delivery'),('routing')) role(name)
          LEFT JOIN scoped_playbook_settings local ON local.key='project.'||p.project_id::text||'.playbooks.'||role.name
          LEFT JOIN scoped_playbook_settings defaults ON defaults.key='global.playbooks.'||role.name
          JOIN playbook_sources s ON s.id=COALESCE(NULLIF(local.value#>>'{}',''),defaults.value#>>'{}',role.name)
-         JOIN playbook_source_grants g ON g.source_id=COALESCE(s.parent_source_id,s.id) AND g.revoked_at_ms IS NULL
-         WHERE s.deleted_at_ms IS NULL ORDER BY p.project_id,s.id"
+         JOIN playbook_sources root ON root.id=COALESCE(s.parent_source_id,s.id) AND root.deleted_at_ms IS NULL
+         LEFT JOIN playbook_source_grants g ON g.source_id=root.id
+         WHERE s.deleted_at_ms IS NULL AND g.revoked_at_ms IS NULL
+             AND p.deleted IS NULL AND (root.project_id IS NULL OR root.project_id=p.project_id)
+           ORDER BY p.project_id,s.id"
     ).fetch_all(pool).await?;
     Ok(rows
         .into_iter()
-        .map(|(project, source, binding, grant, revision)| Assignment {
+        .map(|(project, source, binding, parent)| Assignment {
             project,
             source,
             binding,
-            grant,
-            revision,
+            parent,
         })
         .collect())
 }
@@ -189,9 +205,9 @@ mod tests;
 pub async fn revision(pool: &PgPool) -> Result<String> {
     let value: serde_json::Value = sqlx::query_scalar(
         "SELECT jsonb_build_array(
-          (SELECT jsonb_agg(project_id ORDER BY project_id) FROM project_execution_bindings),
+          (SELECT jsonb_agg(jsonb_build_array(project_id,binding->>'graph_workspace_id') ORDER BY project_id) FROM project_execution_bindings p WHERE p.deleted IS NULL),
           (SELECT jsonb_agg(jsonb_build_array(key,value,revision) ORDER BY key) FROM scoped_playbook_settings WHERE key LIKE '%playbooks.%'),
-          (SELECT jsonb_agg(jsonb_build_array(id,binding,parent_source_id,deleted_at_ms) ORDER BY id) FROM playbook_sources),
+          (SELECT jsonb_agg(jsonb_build_array(id,binding,parent_source_id,deleted_at_ms,project_id) ORDER BY id) FROM playbook_sources),
           (SELECT jsonb_agg(jsonb_build_array(source_id,artifact_digest) ORDER BY source_id) FROM playbook_authoring_runs WHERE active AND status='saved'),
           (SELECT jsonb_agg(jsonb_build_array(source_id,grant_id,revision,revoked_at_ms) ORDER BY source_id) FROM playbook_source_grants))"
     ).fetch_one(pool).await?;

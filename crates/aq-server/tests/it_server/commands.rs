@@ -288,16 +288,46 @@ fn parse_source_routes(
         };
         out.push(route);
     }
-    // A nest mounts its prefix; the nested routes are scanned where declared.
+    // The scoped library mounts one relative router at two prefixes in this
+    // file. Review each expanded path, including both collection aliases.
+    let mut library = Vec::new();
+    if path.ends_with("aq-playbook-authoring/src/library.rs") {
+        out.retain(|route| {
+            if route == "/" || route.starts_with("/{id}") {
+                library.push(route.clone());
+                return false;
+            }
+            true
+        });
+        assert!(library.iter().any(|route| route == "/"));
+    }
+    // Other nested routers have their routes scanned where declared.
     let mut rest = text;
     while let Some(i) = rest.find(".nest(") {
         rest = &rest[i + 6..];
         if let Some(lit) = rest.trim_start().strip_prefix('"') {
             let prefix = lit[..lit.find('"').unwrap()].to_string();
+            for suffix in &library {
+                if suffix != "/" {
+                    out.push(format!("{prefix}{suffix}"));
+                }
+            }
             out.push(prefix);
         }
     }
     out
+}
+
+#[test]
+fn scoped_library_routes_are_reviewed_only_with_the_feature() {
+    let registry = aq_server::commands::registry();
+    let expected = cfg!(feature = "scoped_playbooks").then_some(Class::OwnerAdmin);
+    for prefix in ["/api/playbooks", "/api/playbooks/library"] {
+        for suffix in ["", "/", "/{id}/compiles/{cid}/restore"] {
+            let path = format!("{prefix}{suffix}");
+            assert_eq!(routes::classify(registry, &path), expected, "{path}");
+        }
+    }
 }
 
 #[test]

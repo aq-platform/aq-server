@@ -1,9 +1,7 @@
 //! Real task credentials, durable admissions and a protected engine; no wall-clock waits.
 use super::*;
 use aq_server::playbooks::{
-    domain::{GrantScope, Namespace, Recipient},
-    driver::Driver,
-    service::Service,
+    domain::Namespace, driver::Driver, host_adapters::GatewayGraph, service::Service,
 };
 use std::{collections::BTreeSet, time::Duration};
 
@@ -85,9 +83,49 @@ fn pure_artifact() -> aq_playbook_host::model::Artifact {
     .unwrap()
 }
 
+const RUN_COMMANDS: [&str; 3] = [
+    "playbook.run.start",
+    "playbook.run.wait",
+    "playbook.run.show",
+];
+
+#[tokio::test]
+async fn unprovisioned_grants_never_publish_or_authorize_run_commands() {
+    let e = setup().await;
+    let (status, listing) = send(&e.app, "/api/v1/commands?all=true", Some(&e.token), None).await;
+    assert_eq!(status, StatusCode::OK);
+    for name in RUN_COMMANDS {
+        assert!(
+            listing["commands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|c| c["name"] != name)
+        );
+        assert!(
+            listing["unavailable"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["name"] == name && c["reason"] == "grant_missing")
+        );
+        let (status, error) = send(
+            &e.app,
+            &format!("/api/v1/commands/{name}"),
+            Some(&e.token),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{name}: {error}");
+        assert_eq!(error["code"], "grant_missing");
+    }
+}
+
 #[tokio::test]
 async fn task_starts_waits_and_observes_only_own_project_runs() {
-    let e = setup().await;
+    // The legacy provision fixture seals only explicit grants. Match the
+    // coding grants that native offers resolve for a project without overrides.
+    let e = setup_with(Some(json!(aq_agent_grants::resolve::default_coding()))).await;
     let project: Uuid = serde_json::from_value(e.binding["project_id"].clone()).unwrap();
     let task: Uuid = serde_json::from_value(e.binding["task_id"].clone()).unwrap();
     let workspace: Uuid = serde_json::from_value(e.binding["workspace_id"].clone()).unwrap();
@@ -112,7 +150,7 @@ async fn task_starts_waits_and_observes_only_own_project_runs() {
         },
     )
     .unwrap();
-    let service = Service::new(
+    let service = Service::new_host5(
         &e.state,
         Namespace {
             namespace_id: Uuid::new_v4(),
@@ -123,29 +161,11 @@ async fn task_starts_waits_and_observes_only_own_project_runs() {
             owner_user_id: owner,
         },
         Arc::new(keys),
+        Arc::new(GatewayGraph(e.state.agent_access.clone().unwrap())),
     )
     .await
     .unwrap();
     service.initialize(owner).await.unwrap();
-    let grant = Uuid::new_v4();
-    service
-        .grant(
-            owner,
-            grant,
-            GrantScope {
-                workspace_id: workspace,
-                project_id: project,
-                recipients: vec![Recipient::Task {
-                    workspace_id: workspace,
-                    project_id: project,
-                    task_id: task,
-                }],
-                capabilities: BTreeSet::from(["message.send".into()]),
-            },
-            e.time.load(std::sync::atomic::Ordering::SeqCst) + 100_000,
-        )
-        .await
-        .unwrap();
     let mut url = reqwest::Url::parse(&std::env::var("DATABASE_URL").unwrap()).unwrap();
     assert!(matches!(url.host_str(), Some("127.0.0.1" | "localhost")));
     url.set_path(e.db.options().get_database().unwrap());
@@ -158,28 +178,25 @@ async fn task_starts_waits_and_observes_only_own_project_runs() {
         .await
         .unwrap(),
     );
-    driver.install(pure_artifact()).await.unwrap();
-    driver
-        .activate("pure".into(), pure_artifact().digest, grant, 1)
-        .await
-        .unwrap();
     sqlx::query("INSERT INTO playbook_sources(id,kind,binding,scope,purpose,judgment_purpose,commands,events,capabilities,facts,markdown,revision,updated_at_ms,project_id) VALUES('test-pure','registered','pure','installation','test','coding','[]','[]','[]','[]','test',1,1,$1)")
         .bind(project).execute(&e.pool).await.unwrap();
+    let artifact = pure_artifact();
+    let digest = artifact.digest.clone();
+    sqlx::query("INSERT INTO playbook_authoring_runs(source_id,source_revision,source_digest,facts_digest,record_digest,status,active,artifact_digest,artifact,created_at_ms,finished_at_ms) VALUES('test-pure',1,$1,$1,$1,'saved',true,$2,$3,1,2)")
+        .bind(aq_playbook_authoring::source_digest("test")).bind(&digest).bind(json!(artifact)).execute(&e.pool).await.unwrap();
+    let scoped = aq_playbook_authoring::scoped_activations::binding(project, "pure");
+    assert!(driver.inspect_binding(scoped.clone()).await.is_err());
     e.state.internal_work.test_engine(driver.clone());
     let command = |name: &str| format!("/api/v1/commands/{name}");
-    let (status, listing) = send(&e.app, "/api/v1/commands?all=true", Some(&e.token), None).await;
+    let (status, listing) = send(&e.app, "/api/v1/commands", Some(&e.token), None).await;
     assert_eq!(status, StatusCode::OK, "{listing}");
-    for name in [
-        "playbook.run.start",
-        "playbook.run.wait",
-        "playbook.run.show",
-    ] {
+    for name in RUN_COMMANDS {
         assert!(
             listing["commands"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|c| c["name"] == name),
+                .any(|c| c["name"] == name && c["scope"] == "project:self"),
             "{listing}"
         );
     }
@@ -212,6 +229,16 @@ async fn task_starts_waits_and_observes_only_own_project_runs() {
     .await
     .unwrap();
     assert_eq!(retained, (task, 1));
+    let (grant, key): (Uuid, String) = sqlx::query_as(
+        "SELECT grant_id, engine_key FROM playbook_admissions WHERE receipt->>'run_id'=$1",
+    )
+    .bind(run)
+    .fetch_one(&e.pool)
+    .await
+    .unwrap();
+    assert!(key.contains("/manual/") && key.ends_with(&format!("/project/{project}")));
+    assert!(driver.inspect_binding(scoped.clone()).await.is_err());
+    assert!(driver.inspect_binding("pure".into()).await.is_err());
     let wait = json!({"params":{"run_id":run,"timeout_ms":0}});
     let (status, waiting) = send(
         &e.app,
@@ -237,6 +264,43 @@ async fn task_starts_waits_and_observes_only_own_project_runs() {
     assert_eq!(ended["status"], "completed");
     assert_eq!(ended["outcome"], "ok");
     assert_eq!(ended["output"], "finished");
+
+    // An unassigned server book is also callable by the owner using library
+    // metadata. Neither a stale version nor a stale digest may admit a run.
+    sqlx::query("UPDATE playbook_sources SET project_id=NULL WHERE id='test-pure'")
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    let admin = aq_server::build_admin_router_with_playbooks(e.state.clone(), Some(driver.clone()));
+    let owner_request = |revision: &str, artifact: &str| {
+        let op = Uuid::new_v4();
+        json!({"operation_id":op, "kind":"playbook.run.start",
+            "subject":{"type":"playbook_binding","id":"test-pure","revision":revision},
+            "expected_versions":{"playbook_binding":revision},
+            "payload":{"operation_id":op,"project_id":project,"binding":"test-pure",
+                "expected_version":revision,"artifact":artifact,"entry":"main","inputs":{}}})
+    };
+    for stale in [owner_request("2", &digest), owner_request("1", "outdated")] {
+        let (_, response) = send(&admin, "/api/v1/actions", None, Some(stale)).await;
+        assert_eq!(response["data"]["disposition"], "conflict", "{response}");
+    }
+    let owner_start = owner_request("1", &digest);
+    let (status, response) = send(&admin, "/api/v1/actions", None, Some(owner_start.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["data"]["disposition"], "confirmed", "{response}");
+    let owner_run = &response["data"]["affected_entities"][0]["id"];
+    assert_ne!(owner_run, &started["run_id"]);
+    let (_, replay) = send(&admin, "/api/v1/actions", None, Some(owner_start)).await;
+    assert_eq!(&replay["data"]["affected_entities"][0]["id"], owner_run);
+    let owner_task: Option<Uuid> = sqlx::query_scalar(
+        "SELECT started_by_task FROM playbook_admissions WHERE receipt->>'run_id'=$1",
+    )
+    .bind(owner_run.as_str().unwrap())
+    .fetch_one(&e.pool)
+    .await
+    .unwrap();
+    assert_eq!(owner_task, None);
+    assert!(driver.inspect_binding(scoped.clone()).await.is_err());
 
     // A retained work.ensure receipt ties this task to its creating run.
     sqlx::query("INSERT INTO playbook_effects(namespace_id,generation,intent_id,run_id,command_name,request_digest,command_fingerprint,input_digest,grant_id,grant_revision,operation_id,status,receipt,created_at_ms) VALUES($1,1,'created-task',$2,'work.ensure',$3,$3,$3,$4,1,$5,'ensured',$6,1)")
@@ -337,5 +401,47 @@ async fn task_starts_waits_and_observes_only_own_project_runs() {
             .to_string()
             .contains("global.playbooks.max_run_depth")
     );
+    // A server-scope playbook gets one activation per assigned project.
+    // Pure artifacts must never acquire the compiler's host catalog.
+    let foreign_workspace = Uuid::new_v4();
+    sqlx::query("INSERT INTO project_execution_bindings(project_id,revision,binding,validated_at_ms,binding_observation) VALUES($1,1,$2,1,'{}')")
+        .bind(foreign).bind(json!({"graph_workspace_id":foreign_workspace})).execute(&e.pool).await.unwrap();
+    let foreign_binding = aq_playbook_authoring::scoped_activations::binding(foreign, "pure");
+    sqlx::query("INSERT INTO scoped_playbook_settings(key,value) VALUES('global.playbooks.delivery',to_jsonb('test-pure'::text)) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value")
+        .execute(&e.pool).await.unwrap();
+    driver.quantum().await.unwrap();
+    driver.inspect_binding(scoped.clone()).await.unwrap();
+    driver
+        .inspect_binding(foreign_binding.clone())
+        .await
+        .unwrap();
+    let grants: Vec<(Uuid, serde_json::Value)> = sqlx::query_as("SELECT grant_id,scope FROM playbook_project_grants JOIN playbook_grants USING(grant_id) WHERE source_id='test-pure' AND namespace_id=$1 AND revoked_at_ms IS NULL")
+        .bind(service.namespace.namespace_id).fetch_all(&e.pool).await.unwrap();
+    assert_eq!(grants.len(), 2);
+    for (id, scope) in &grants {
+        let (p, w) = if *id == grant {
+            (project, workspace)
+        } else {
+            (foreign, foreign_workspace)
+        };
+        assert_eq!(scope["project_id"], json!(p));
+        assert_eq!(scope["workspace_id"], json!(w));
+        assert_eq!(scope["capabilities"], json!([]));
+    }
+    assert!(grants.iter().any(|(id, _)| *id == grant));
+    sqlx::query("DELETE FROM scoped_playbook_settings WHERE key='global.playbooks.delivery'")
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    driver.quantum().await.unwrap();
+    assert!(driver.inspect_binding(scoped).await.is_err());
+    assert!(driver.inspect_binding(foreign_binding).await.is_err());
+    let retained: bool =
+        sqlx::query_scalar("SELECT revoked_at_ms IS NULL FROM playbook_grants WHERE grant_id=$1")
+            .bind(grant)
+            .fetch_one(&e.pool)
+            .await
+            .unwrap();
+    assert!(retained, "an assignment change must preserve admitted runs");
     driver.stop().await.unwrap();
 }

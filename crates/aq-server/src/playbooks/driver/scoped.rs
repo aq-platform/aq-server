@@ -1,9 +1,46 @@
 //! Reconcile derived project artifacts before collecting or accepting new events.
+mod manual;
 use super::*;
 use aq_playbook_authoring::scoped_activations::{self as scoped, Catalog};
 use std::collections::BTreeMap;
 
 impl Driver {
+    /// Scope authority to this project and the exact capabilities required by
+    /// the sealed closure. A compile request alone cannot affect an active run.
+    pub(crate) async fn project_authority(
+        &self,
+        project: Uuid,
+        source: &str,
+        derived: &BTreeMap<String, aq_playbook_host::model::Artifact>,
+    ) -> Result<Authority> {
+        let ns = self.service.inspection_namespace(Some(project)).await?;
+        let capabilities = scoped::required(project, derived).map_err(|_| Error::Invalid)?;
+        let scope = GrantScope {
+            workspace_id: ns.workspace_id,
+            project_id: project,
+            recipients: vec![],
+            capabilities,
+        };
+        let grant = stable_id(
+            "aq.playbook.project.source",
+            ns.namespace_id,
+            ns.generation,
+            &digest(&(source, &scope))?,
+        )?;
+        self.service.source_grant(grant, scope.clone()).await?;
+        let mut authority = self
+            .service
+            .active_authority(&self.runtime, grant, 1)
+            .await?;
+        if authority.capabilities != scope.capabilities {
+            return Err(Error::Forbidden);
+        }
+        sqlx::query("INSERT INTO playbook_project_grants(grant_id,source_id) VALUES($1,$2) ON CONFLICT(grant_id) DO NOTHING")
+            .bind(grant).bind(source).execute(&self.service.pool).await?;
+        authority.scope = scoped::scope(project);
+        Ok(authority)
+    }
+
     pub(crate) async fn reconcile_projects(
         &self,
         overrides: &[aq_playbook_host::model::Artifact],
@@ -47,11 +84,6 @@ impl Driver {
             let Some(root) = catalog.active.get(&assignment.binding) else {
                 continue;
             };
-            let mut authority = self
-                .service
-                .active_authority(&self.runtime, assignment.grant, assignment.revision)
-                .await?;
-            authority.scope = scoped::scope(assignment.project);
             let mut active = vec![root.clone()];
             let mut derived = catalog
                 .specialize(assignment.project, root)
@@ -69,6 +101,9 @@ impl Driver {
                     );
                 }
             }
+            let authority = self
+                .project_authority(assignment.project, &assignment.parent, &derived)
+                .await?;
             for original in active {
                 let artifact = &derived[&original];
                 let binding = artifact.content.playbook.id.clone();

@@ -164,10 +164,7 @@ async fn graphs_are_built_once_per_digest_and_evicted_after_artifact_retention()
     assert_eq!(a.0, 200);
     assert_eq!(a, b);
     assert_eq!(cache.builds(), 1);
-    assert_eq!(
-        a.1,
-        json!({"entries":original.content.playbook.entries,"steps":original.content.playbook.steps})
-    );
+    assert_graph(&a.1, &original);
     let mut revised = original.clone();
     revised.content.playbook.entries.clear();
     revised.digest = authoring::source_digest("revised artifact");
@@ -201,4 +198,161 @@ async fn graphs_are_built_once_per_digest_and_evicted_after_artifact_retention()
     save_artifact(&host, "cached", &original, None).await;
     assert_eq!(api.call("GET", &path, None).await, a);
     assert_eq!(cache.builds(), 3);
+}
+
+fn assert_graph(graph: &Value, artifact: &Artifact) {
+    assert_eq!(graph["artifact"], artifact.digest);
+    assert_eq!(graph["entries"], json!(artifact.content.playbook.entries));
+    assert!(graph["values"].is_array() && graph["chains"].is_array());
+    assert!(graph.get("description").is_none() && graph.get("markdown").is_none());
+    let steps = graph["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), artifact.content.playbook.steps.len());
+    for step in steps {
+        let raw = &artifact.content.playbook.steps[step["id"].as_str().unwrap()];
+        assert_eq!(step["raw"], json!(raw));
+        assert_eq!(step["kind"], step["raw"]["op"]["kind"]);
+        assert!(step.get("facts").is_none() && step.get("phrases").is_none());
+        assert!(step["exits"].is_array() && step["detail"].is_object());
+        let reference = &step["reference"];
+        let opening = reference["summary_markdown"].as_str().unwrap();
+        assert!(!opening.is_empty());
+        assert!(authoring::model::explain::step_reference(&raw.op).starts_with(opening));
+        assert!(reference["url"].as_str().unwrap().ends_with(&format!(
+            "/docs/steps/{}.md",
+            step["kind"].as_str().unwrap()
+        )));
+        if let Operation::Invoke { command, .. } = &raw.op {
+            assert_eq!(step["detail"]["command"], command.name);
+        }
+    }
+}
+
+#[tokio::test]
+async fn inspector_shows_matching_source_lines_project_literals_and_library_links() {
+    let (_db, host, api) = api().await;
+    let project = Uuid::new_v4();
+    sqlx::query("INSERT INTO project_execution_bindings(project_id,revision,binding,validated_at_ms,binding_observation) VALUES($1,1,$2,1,'{}')")
+        .bind(project).bind(json!({"name":"Inspector project"})).execute(&host.pool).await.unwrap();
+    let mut child = artifact();
+    child.content.playbook.id = "aq.delivery.hold".into();
+    child.digest = authoring::source_digest("Inspector child");
+    let mut parent = caller(artifact(), &child, "launch");
+    parent.content.playbook.id = "aq.delivery".into();
+    parent.content.playbook.steps.insert(
+        "project-check".into(),
+        Step {
+            op: Operation::Decide {
+                predicate: Expr::literal(json!(project)),
+            },
+            edges: BTreeMap::new(),
+            on_error: None,
+        },
+    );
+    parent.content.source_map.insert(
+        "steps.project-check".into(),
+        authoring::model::SourceLocation { line: 4, column: 1 },
+    );
+    parent.digest = authoring::source_digest("Inspector parent");
+    let run = persist(&host, "delivery", &parent, None).await;
+    sqlx::query("UPDATE playbook_authoring_runs SET markdown=$1 WHERE id=$2")
+        .bind(example("source.md"))
+        .bind(run)
+        .execute(&host.pool)
+        .await
+        .unwrap();
+    persist(&host, "delivery-hold", &child, Some(run)).await;
+    let result = api
+        .call("GET", "/api/playbooks/library/delivery/graph", None)
+        .await;
+    assert_eq!(result.0, 200, "{}", result.1);
+    assert_graph(&result.1, &parent);
+    let steps = result.1["steps"].as_array().unwrap();
+    let check = steps.iter().find(|s| s["id"] == "project-check").unwrap();
+    assert_eq!(check["source"]["line"], 1);
+    assert_eq!(
+        check["source"]["text"],
+        example("source.md").lines().next().unwrap()
+    );
+    assert_eq!(
+        check["detail"]["condition"]["names"],
+        json!([{"id":project,"name":"Inspector project"}])
+    );
+    // A supervisor cache hit must not inherit the owner's project directory.
+    let supervisor = super::super::scoped_supervision::delegated(&api, None);
+    let (status, graph) = supervisor
+        .call("GET", "/api/playbooks/library/delivery/graph", None)
+        .await;
+    assert_eq!(status, 200, "{graph}");
+    let check = graph["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "project-check")
+        .unwrap();
+    assert_eq!(check["detail"]["condition"]["names"], json!([]));
+    let launch = steps.iter().find(|s| s["id"] == "launch").unwrap();
+    assert_eq!(launch["detail"]["playbook_id"], "delivery-hold");
+    assert_eq!(launch["detail"]["playbook_name"], "delivery-hold");
+    assert_eq!(
+        api.call("GET", "/api/playbooks/delivery/graph", None).await,
+        result
+    );
+    for path in ["/api/playbooks/", "/api/playbooks/library/", LIBRARY] {
+        assert_eq!(api.call("GET", path, None).await.0, 200, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn inspector_roundtrips_every_shipped_delivery_step_and_child_link() {
+    let (_db, host, api) = api().await;
+    let family: Vec<Value> = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../aq-playbook-authoring/defaults/delivery/family.json"
+    )))
+    .unwrap();
+    let mut books = BTreeMap::new();
+    for item in family {
+        let artifact: Artifact = serde_json::from_value(item["artifact"].clone()).unwrap();
+        let name = item["name"].as_str().unwrap().to_owned();
+        books.insert(name, artifact);
+    }
+    let parent = books.remove("parent").unwrap();
+    let parent_run = persist(&host, "delivery", &parent, None).await;
+    assert_eq!(books.len(), 6);
+    for (name, child) in &books {
+        let id = format!("delivery-{name}");
+        persist(&host, &id, child, Some(parent_run)).await;
+        let (status, graph) = api
+            .call("GET", &format!("{LIBRARY}/{id}/graph"), None)
+            .await;
+        assert_eq!(status, 200, "{graph}");
+        assert_graph(&graph, child);
+    }
+    let (status, graph) = api
+        .call("GET", &format!("{LIBRARY}/delivery/graph"), None)
+        .await;
+    assert_eq!(status, 200, "{graph}");
+    assert_graph(&graph, &parent);
+    let mut seen = BTreeSet::new();
+    for step in graph["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["kind"] == "call")
+    {
+        let detail = &step["detail"];
+        let dependency = step["raw"]["op"]["dependency"].as_str().unwrap();
+        assert_eq!(detail["playbook_id"], format!("delivery-{dependency}"));
+        let entry = &books[dependency].content.playbook.entries[detail["entry"].as_str().unwrap()];
+        let outcomes = detail["outcomes"].as_array().unwrap();
+        assert_eq!(outcomes.len(), entry.outcomes.len());
+        for outcome in outcomes {
+            assert_eq!(
+                outcome["returns"],
+                json!(entry.outcomes[outcome["name"].as_str().unwrap()])
+            );
+        }
+        seen.insert(dependency.to_owned());
+    }
+    assert_eq!(seen, books.into_keys().collect::<BTreeSet<_>>());
 }

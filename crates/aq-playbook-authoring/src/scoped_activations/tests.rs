@@ -476,6 +476,12 @@ fn specialization_preserves_installed_host_contracts() {
     let derived = catalog
         .specialize(Uuid::from_u128(1), &original.digest)
         .unwrap();
+    assert_eq!(
+        required(Uuid::from_u128(1), &derived).unwrap(),
+        read.capabilities
+    );
+    assert!(required(Uuid::from_u128(2), &derived).is_err());
+    assert!(required(Uuid::from_u128(1), &BTreeMap::new()).is_err());
     let scoped = &derived[&original.digest];
     for command in scoped.content.registry.commands.values() {
         assert!(
@@ -493,4 +499,70 @@ fn specialization_preserves_installed_host_contracts() {
     }
     assert_eq!(scoped.content.playbook.scope, scope(Uuid::from_u128(1)));
     assert_eq!(scoped.content.source.digest, original.content.source.digest);
+}
+
+#[tokio::test]
+async fn manual_admission_of_unassigned_triggered_book_never_publishes_a_binding() {
+    let (owner, store) = owner().await;
+    let project = Uuid::from_u128(42);
+    let assigned = artifact("event-target", "automatic");
+    let manual = artifact("by-hand", "manual");
+    let catalog = catalog(&[assigned.clone(), manual.clone()]);
+    reconcile(&owner, &catalog, &[(project, &assigned)]).await;
+    let before = store.load(NS).unwrap().state;
+    let derived = catalog.specialize(project, &manual.digest).unwrap();
+    let selected = &derived[&manual.digest];
+    let request = |entry: &str| Request::AdmitScoped {
+        request: Box::new(aq_playbook_host::runner::KeyedAdmissionRequest {
+            key: format!("operation/manual/{}/project/{project}", selected.digest),
+            binding: selected.content.playbook.id.clone(),
+            expected_activation_revision: 91,
+            entry: entry.into(),
+            input: Value::Null,
+            authority: Authority {
+                actor: "manual".into(),
+                scope: scope(project),
+                capabilities: BTreeSet::new(),
+            },
+        }),
+        artifacts: derived.values().cloned().collect(),
+        now_ms: 1,
+    };
+    assert!(
+        owner
+            .call(request("missing"), Duration::from_secs(30))
+            .await
+            .is_err()
+    );
+    assert!(
+        !store
+            .load(NS)
+            .unwrap()
+            .state
+            .artifacts
+            .contains_key(&selected.digest)
+    );
+    let admitted = call(&owner, request("main")).await;
+    let replay = call(&owner, request("main")).await;
+    assert_eq!(admitted["receipt"], replay["receipt"]);
+    assert_eq!(replay["duplicate"], true);
+    let id = admitted["receipt"]["run_id"].as_str().unwrap();
+    let state = store.load(NS).unwrap().state;
+    assert_eq!(state.runs.len(), 1);
+    assert_eq!(state.runs[id].artifact, selected.digest);
+    assert_eq!(state.catalog_revision, before.catalog_revision);
+    assert_eq!(state.bindings.len(), 1);
+    assert!(!state.bindings.contains_key(&selected.content.playbook.id));
+    // Both books declare this event. Only the assigned book can start.
+    let event = result(&owner, project, "after-manual-start").await;
+    assert_eq!(
+        store.load(NS).unwrap().state.runs[&event].authority.actor,
+        "event-target"
+    );
+    call(&owner, Request::Tick { now_ms: 2 }).await;
+    assert_eq!(
+        store.settled_run(NS, id).unwrap().outcome.as_deref(),
+        Some("manual")
+    );
+    call(&owner, Request::Stop).await;
 }

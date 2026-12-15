@@ -92,6 +92,7 @@ async fn feedback_keep_intended_captured_request_history_and_restore() {
     register(&host.pool, &notify(), example("source.md"))
         .await
         .unwrap();
+    let supervisor = super::scoped_supervision::delegated(&api, None);
     let first = compile(&api, 1).await;
     authoring::completed(&host, latest_task(&host).await, &answered(saved_outcome()))
         .await
@@ -153,13 +154,14 @@ async fn feedback_keep_intended_captured_request_history_and_restore() {
         original.id
     );
     assert_eq!(
-        api.call(
-            "POST",
-            &format!("{path}/compiles/{second}/answer"),
-            Some(json!({"answer":"keep"}))
-        )
-        .await
-        .0,
+        supervisor
+            .call(
+                "POST",
+                &format!("{path}/compiles/{second}/answer"),
+                Some(json!({"answer":"keep"}))
+            )
+            .await
+            .0,
         204
     );
     assert_eq!(history(&api).await[0]["status"], "refused");
@@ -187,13 +189,14 @@ async fn feedback_keep_intended_captured_request_history_and_restore() {
         original.id
     );
     assert_eq!(
-        api.call(
-            "POST",
-            &format!("{path}/compiles/{third}/answer"),
-            Some(json!({"answer":"intended"}))
-        )
-        .await
-        .0,
+        supervisor
+            .call(
+                "POST",
+                &format!("{path}/compiles/{third}/answer"),
+                Some(json!({"answer":"intended"}))
+            )
+            .await
+            .0,
         204
     );
     assert_eq!(history(&api).await[0]["status"], "saved");
@@ -263,7 +266,8 @@ async fn feedback_keep_intended_captured_request_history_and_restore() {
         reworded(2)
     );
     assert_eq!(
-        api.call("POST", &format!("{path}/compiles/{first}/restore"), None)
+        supervisor
+            .call("POST", &format!("{path}/compiles/{first}/restore"), None)
             .await
             .0,
         204

@@ -33,6 +33,18 @@ fn valid_authority(authority: &Authority) -> bool {
 impl Request {
     pub(super) fn validate(&self) -> Result<(), Error> {
         let ok = match self {
+            #[cfg(feature = "scoped_playbooks")]
+            Self::AdmitScoped {
+                request, artifacts, ..
+            } => {
+                valid_bounded(&request.key, 256)
+                    && authorized(&request.binding, &request.entry, &request.authority)
+                    && request.authority.scope.starts_with("project:")
+                    && !artifacts.is_empty()
+                    && artifacts.iter().all(|a| {
+                        valid(&a.digest) && a.content.playbook.scope == request.authority.scope
+                    })
+            }
             Self::AdmitOnce { request, .. } => {
                 valid(&request.key)
                     && authorized(&request.binding, &request.entry, &request.authority)

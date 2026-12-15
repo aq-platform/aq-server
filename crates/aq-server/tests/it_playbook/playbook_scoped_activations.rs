@@ -12,11 +12,11 @@ async fn new_projects_inherit_and_clearing_restores_the_default() {
         .unwrap();
     let mut conn = pool.acquire().await.unwrap();
     sqlx::raw_sql("SET search_path TO pg_temp;
-        CREATE TEMP TABLE project_execution_bindings(project_id UUID PRIMARY KEY);
+        CREATE TEMP TABLE project_execution_bindings(project_id UUID PRIMARY KEY,deleted JSONB);
         CREATE TEMP TABLE scoped_playbook_settings(key TEXT PRIMARY KEY,value JSONB);
-        CREATE TEMP TABLE playbook_sources(id TEXT PRIMARY KEY,binding TEXT,parent_source_id TEXT,deleted_at_ms BIGINT);
+        CREATE TEMP TABLE playbook_sources(id TEXT PRIMARY KEY,binding TEXT,parent_source_id TEXT,deleted_at_ms BIGINT,project_id UUID);
         CREATE TEMP TABLE playbook_source_grants(source_id TEXT,grant_id UUID,revision BIGINT,revoked_at_ms BIGINT);
-        INSERT INTO playbook_sources VALUES ('first','first',NULL,NULL),('second','second',NULL,NULL);
+        INSERT INTO playbook_sources(id,binding,parent_source_id,deleted_at_ms) VALUES ('first','first',NULL,NULL),('second','second',NULL,NULL);
         INSERT INTO scoped_playbook_settings VALUES ('global.playbooks.delivery','\"first\"');")
         .execute(&mut *conn).await.unwrap();
     for source in ["first", "second"] {
@@ -28,7 +28,7 @@ async fn new_projects_inherit_and_clearing_restores_the_default() {
             .unwrap();
     }
     let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
-    sqlx::query("INSERT INTO project_execution_bindings VALUES($1)")
+    sqlx::query("INSERT INTO project_execution_bindings(project_id) VALUES($1)")
         .bind(a)
         .execute(&mut *conn)
         .await
@@ -38,7 +38,7 @@ async fn new_projects_inherit_and_clearing_restores_the_default() {
     assert_eq!(resolved.len(), 1);
     assert_eq!(resolved[0].source, "first");
     // The default predates this project. No new Settings row is written.
-    sqlx::query("INSERT INTO project_execution_bindings VALUES($1)")
+    sqlx::query("INSERT INTO project_execution_bindings(project_id) VALUES($1)")
         .bind(b)
         .execute(&pool)
         .await
@@ -81,5 +81,19 @@ async fn new_projects_inherit_and_clearing_restores_the_default() {
             .iter()
             .all(|row| row.source == "second")
     );
+    sqlx::query("UPDATE playbook_sources SET project_id=$1 WHERE id='second'")
+        .bind(a)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let scoped = assignments(&pool).await.unwrap();
+    assert_eq!(scoped.len(), 1);
+    assert_eq!(scoped[0].project, a);
+    sqlx::query("UPDATE project_execution_bindings SET deleted='{}' WHERE project_id=$1")
+        .bind(a)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(assignments(&pool).await.unwrap().is_empty());
     pool.close().await;
 }

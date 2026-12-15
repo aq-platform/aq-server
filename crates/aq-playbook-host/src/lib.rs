@@ -255,6 +255,13 @@ pub enum Request {
         authority: Authority,
         now_ms: i64,
     },
+    /// A keyed run of a scoped artifact, without publishing a binding or schedules.
+    #[cfg(feature = "scoped_playbooks")]
+    AdmitScoped {
+        request: Box<KeyedAdmissionRequest>,
+        artifacts: Vec<Artifact>,
+        now_ms: i64,
+    },
     AdmitOnce {
         request: Box<KeyedAdmissionRequest>,
         /// When the host first created this admission (its own clock).
@@ -584,6 +591,16 @@ impl Owner {
         }
         let request_bytes = self.shared.limits.request_bytes;
         let bounded = match &request {
+            #[cfg(feature = "scoped_playbooks")]
+            Request::AdmitScoped {
+                request, artifacts, ..
+            } => {
+                bounded_json(&request, request_bytes)
+                    && artifacts.iter().all(|a| {
+                        accepts(&self.shared.registry, &a.content.registry)
+                            && bounded_json(a, request_bytes)
+                    })
+            }
             #[cfg(feature = "scoped_playbooks")]
             Request::ReconcileProjects {
                 artifacts,
@@ -1389,6 +1406,11 @@ pub fn accepts_command(registry: &Registry, contract: &CommandContract) -> bool 
     }
     #[cfg(feature = "scoped_playbooks")]
     {
+        if contract.name == "work.hold"
+            && let Some(current) = current
+        {
+            return project_facts::hold_compatible(current, contract);
+        }
         if current.and_then(project_facts::without_facts).as_ref() == Some(contract) {
             return true;
         }

@@ -136,6 +136,7 @@ jobs:
   #                --partition hash:i/N), each with its own PostgreSQL
   #   tests-extra  focused feature-on runs, which need their own builds
   #   tests-release-features  the published server configuration, built in parallel
+  #   tests-scoped-playbooks  the same configuration with spec 0023 enabled
   #   tests-doc    doctests (nextest does not run them)
   #   tests        the single aggregate check: fails unless every job above
   #                succeeded. This is the name to read (and to require).
@@ -417,6 +418,50 @@ jobs:
           | test(/^intelligence::provider_records::/) | test(/^worker_api::control_.*(bundle_report|machine_scope)/)
           | test(/^native_placement::(bundle|desired_scope)/)'
 
+  # Spec 0023 is an opt-in build. Exercise it against the image features in
+  # parallel with the published combination, without changing release defaults.
+  tests-scoped-playbooks:
+    needs: postgres-only
+    name: tests (scoped playbooks)
+    if: github.event_name != 'pull_request' && needs.postgres-only.outputs.scope != 'docs'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services: *shard-services
+    env: *feature-test-env
+    steps:
+      - *feature-checkout
+      - *feature-toolchain
+      - *feature-cache
+      - *feature-nextest
+      - *feature-unstamped
+      # Keep this filter separate so a missing feature-gated module fails
+      # with "no tests" instead of passing on unrelated command tests.
+      - name: Project-scoped task command discovery and authorization
+        run: >-
+          python3 scripts/ci-feature-run.py cargo nextest run --locked --profile ci -p aq-server
+          --features project_environments,supervisor_full_access,provider_records,scoped_playbooks
+          --test it_access -E 'test(/^messaging::playbook_runs::/)'
+      - name: Scoped routing, library, activation, execution and receipt replay
+        run: >-
+          python3 scripts/ci-feature-run.py cargo nextest run --locked --profile ci -p aq-server
+          --features project_environments,supervisor_full_access,provider_records,scoped_playbooks
+          --lib --test it_server --test it_playbook --test it_profiled --test it_schema --test it_dashboard
+          -E 'test(/^playbooks::agent_runs::tests::/) | test(/^commands::/)
+          | test(/^migration_catalog::scoped_/) | test(/^supervisor_settings::authenticated_library_actions_/)
+          | test(/^settings_commands::scoped_playbook_/)
+          | test(/^playbook_authoring::scoped/) | test(=playbook_authoring::activation::project_activation_catalog_changes_only_after_a_saved_compile)
+          | test(/^playbook_(bridge|host_integration)::scoped_projects::/) | test(/^playbook_scoped_/)
+          | test(=playbook_host9::delivery::scoped_work_read_uses_each_results_project)
+          | test(=playbook_contract::vendored_explain_is_callable_from_server)
+          | test(/^profiled_results::auto_settlement56::playbook::external_merge::receipt_replay::/)'
+      - name: Scoped grants, authoring, host and supervisor libraries
+        run: >-
+          python3 scripts/ci-feature-run.py cargo nextest run --locked --profile ci
+          -p aq-agent-grants -p aq-command-registry -p aq-playbook-domain -p aq-playbook-authoring
+          -p aq-playbook-host -p aq-supervisor-control -p aq-supervisor-host
+          --lib --test owner --test registered
+          --features project_environments,supervisor_full_access,provider_records,scoped_playbooks
+
   # nextest does not run doctests.
   tests-doc:
     needs: postgres-only
@@ -455,7 +500,7 @@ jobs:
   # run (and fail) when a shard fails or is skipped, instead of being skipped.
   tests:
     name: tests
-    needs: [postgres-only, tests-build, tests-shard-1, tests-shard-2, tests-shard-3, tests-shard-4, tests-shard-5, tests-shard-6, tests-extra, tests-release-features, tests-doc, smoke, execution-smoke, recovery-smoke, update-lifecycle, musl]
+    needs: [postgres-only, tests-build, tests-shard-1, tests-shard-2, tests-shard-3, tests-shard-4, tests-shard-5, tests-shard-6, tests-extra, tests-release-features, tests-scoped-playbooks, tests-doc, smoke, execution-smoke, recovery-smoke, update-lifecycle, musl]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -479,7 +524,7 @@ jobs:
               expected.add("tests-release-features")
           if os.environ["EVENT"] != "pull_request":
               if scope != "docs":
-                  expected.update(["tests-build", "tests-extra"])
+                  expected.update(["tests-build", "tests-extra", "tests-scoped-playbooks"])
                   expected.update(shards)
               if scope in {"full", "rust"}:
                   expected.add("tests-doc")

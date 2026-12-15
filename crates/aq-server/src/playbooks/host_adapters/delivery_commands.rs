@@ -249,9 +249,11 @@ impl Service {
             self.runtime(&self.namespace_locked(&mut tx).await?, owner)?;
             let grant = GrantRevision::new(command.grant, command.revision);
             let scope = self.grant_locked(&mut tx, grant, false).await?;
-            if command.intent.authority
-                != self.grant_authority(command.grant, command.revision, &scope)?
-                || !scope.capabilities.contains("branch.publish")
+            if !self.authority_matches(
+                &scope,
+                &self.grant_authority(command.grant, command.revision, &scope)?,
+                &command.intent.authority,
+            ) || !scope.capabilities.contains("branch.publish")
             {
                 return Err(Error::Forbidden);
             }

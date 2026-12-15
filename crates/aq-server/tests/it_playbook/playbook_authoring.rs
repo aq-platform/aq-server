@@ -183,6 +183,30 @@ fn clock_ms() -> i64 {
 }
 
 impl authoring::Server for Host {
+    #[cfg(feature = "scoped_playbooks")]
+    fn supervisor(&self, extensions: &axum::http::Extensions) -> Option<(Uuid, Option<Uuid>)> {
+        aq_supervisor_control::read::delegated_supervisor(extensions)
+            .map(|s| (s.actor_id, s.project_id))
+    }
+
+    #[cfg(feature = "scoped_playbooks")]
+    async fn compile_notice(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        project: Option<Uuid>,
+        body: &str,
+    ) -> authoring::Result<()> {
+        sqlx::query("CREATE TABLE IF NOT EXISTS test_compile_notices (project_id UUID, body TEXT)")
+            .execute(&mut **tx)
+            .await?;
+        sqlx::query("INSERT INTO test_compile_notices(project_id,body) VALUES($1,$2)")
+            .bind(project)
+            .bind(body)
+            .execute(&mut **tx)
+            .await?;
+        Ok(())
+    }
+
     async fn config(&self) -> authoring::Result<authoring::Config> {
         Ok(authoring::Config {
             keep_finished_runs: 3,
@@ -592,5 +616,7 @@ mod results;
 mod scoped;
 #[cfg(feature = "scoped_playbooks")]
 mod scoped_feedback;
+#[cfg(feature = "scoped_playbooks")]
+mod scoped_supervision;
 mod settings_sources;
 mod supersession;

@@ -120,11 +120,22 @@ pub(crate) fn source_name(what: &str, value: &str) -> Result<(), Error> {
     }
 }
 
+// The compatibility commands combine save and author in one operation.
+// Delegated writers use the scope-checked library through the machine bridge.
+async fn legacy_owner(_pool: &PgPool, _owner: Uuid) -> Result<Option<Value>, Error> {
+    #[cfg(feature = "scoped_playbooks")]
+    return crate::library::supervision::owner_by(_pool, _owner)
+        .await
+        .map(Some);
+    #[cfg(not(feature = "scoped_playbooks"))]
+    Ok(None)
+}
+
 /// Registers a new source and starts authoring it. What its playbook may do follows from the commands
 /// it names: the abilities those commands need, and no more.
-async fn register<S: Server, O, E: From<Error>>(
+async fn register<S: Server, O: Into<Uuid>, E: From<Error>>(
     State(s): State<S>,
-    _: O,
+    owner: O,
     Json(body): Json<Register>,
 ) -> Result<Json<Value>, E> {
     source_name("id", &body.id)?;
@@ -160,8 +171,9 @@ async fn register<S: Server, O, E: From<Error>>(
         ))
         .into());
     }
-    store::register(s.as_ref(), &record, &body.markdown).await?;
-    complete::author(&s, &record.id).await?;
+    let by = legacy_owner(s.as_ref(), owner.into()).await?;
+    store::register_by(s.as_ref(), &record, &body.markdown, by.as_ref()).await?;
+    complete::author_by(&s, &record.id, by.as_ref()).await?;
     Ok(Json(one(&s, &record.id).await?))
 }
 
@@ -177,32 +189,35 @@ struct Markdown {
     operation_id: Option<Uuid>,
 }
 
-async fn markdown<S: Server, O, E: From<Error>>(
+async fn markdown<S: Server, O: Into<Uuid>, E: From<Error>>(
     State(s): State<S>,
-    _: O,
+    owner: O,
     Path(id): Path<String>,
     Json(body): Json<Markdown>,
 ) -> Result<Json<Value>, E> {
     let operation = body.operation_id.filter(|id| !id.is_nil());
-    store::set_markdown(
+    let by = legacy_owner(s.as_ref(), owner.into()).await?;
+    store::set_markdown_by(
         s.as_ref(),
         &id,
         &body.markdown,
         body.expected_revision,
         operation,
         body.callees.as_deref(),
+        by.as_ref(),
     )
     .await?;
-    complete::author(&s, &id).await?;
+    complete::author_by(&s, &id, by.as_ref()).await?;
     Ok(Json(one(&s, &id).await?))
 }
 
-async fn again<S: Server, O, E: From<Error>>(
+async fn again<S: Server, O: Into<Uuid>, E: From<Error>>(
     State(s): State<S>,
-    _: O,
+    owner: O,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, E> {
-    complete::author(&s, &id).await?;
+    let by = legacy_owner(s.as_ref(), owner.into()).await?;
+    complete::author_by(&s, &id, by.as_ref()).await?;
     Ok(Json(one(&s, &id).await?))
 }
 

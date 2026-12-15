@@ -213,24 +213,6 @@ impl Driver {
             _ => "manual",
         }
     }
-    /// Keep the first engine admission and its AQ provenance ahead of the next tick.
-    #[cfg(feature = "scoped_playbooks")]
-    pub(super) async fn admit_from_task(
-        &self,
-        request: PrepareRequest,
-        project: Uuid,
-        task: Uuid,
-        depth: i64,
-    ) -> Result<AdmissionStatus> {
-        let _gate = self.gate.lock().await;
-        let actor = self.service.namespace.owner_user_id;
-        let id = request.request_id;
-        self.service
-            .prepare_with_origin(actor, request, project, Some((task, depth)))
-            .await?;
-        self.admission(actor, id, false).await
-    }
-
     pub async fn admission(
         &self,
         actor: Uuid,
@@ -261,18 +243,15 @@ impl Driver {
             self.service
                 .authorize(&self.runtime, retained.grant_id, retained.grant_revision)
                 .await?;
-            let value = match self
-                .owner
-                .call(
-                    Request::AdmitOnce {
-                        request: Box::new(retained.request),
-                        requested_at_ms: None,
-                        now_ms: self.service.current_time(),
-                    },
-                    self.deadline,
-                )
-                .await
-            {
+            #[cfg(feature = "scoped_playbooks")]
+            let request = self.manual_request(retained.request).await?;
+            #[cfg(not(feature = "scoped_playbooks"))]
+            let request = Request::AdmitOnce {
+                request: Box::new(retained.request),
+                requested_at_ms: None,
+                now_ms: self.service.current_time(),
+            };
+            let value = match self.owner.call(request, self.deadline).await {
                 Ok(value) => value,
                 Err(aq_playbook_host::Error::Stale(_)) => {
                     let _ = self

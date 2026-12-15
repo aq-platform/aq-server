@@ -222,10 +222,13 @@ impl Service {
             #[cfg(feature = "scoped_playbooks")]
             let output = if aq_playbook_host::project_facts::requested(&intent.command) {
                 let mut output = output;
-                output["project_facts"] =
-                    aq_playbook_authoring::scoped_settings::project_facts(tx, project)
-                        .await
-                        .map_err(|_| Error::Unknown)?;
+                output["project_facts"] = aq_playbook_authoring::scoped_settings::read_facts(
+                    tx,
+                    project,
+                    &intent.command,
+                )
+                .await
+                .map_err(|_| Error::Unknown)?;
                 output
             } else {
                 output
@@ -399,7 +402,7 @@ impl Service {
         let output = if aq_playbook_host::project_facts::requested(&intent.command) {
             let mut output = output;
             output["project_facts"] =
-                aq_playbook_authoring::scoped_settings::project_facts(tx, at.1)
+                aq_playbook_authoring::scoped_settings::read_facts(tx, at.1, &intent.command)
                     .await
                     .map_err(|_| Error::Unknown)?;
             output

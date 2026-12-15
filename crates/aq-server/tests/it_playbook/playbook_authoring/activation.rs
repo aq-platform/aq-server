@@ -25,8 +25,11 @@ async fn submitting_records_the_internal_task_on_the_run() {
         assert!(agent.files.contains_key(path), "{path}");
     }
     assert!(!agent.files.contains_key("previous.artifact.json"));
-    // The grant exists before the run starts (ruling R2).
-    assert_eq!(host.engine.lock().unwrap().granted, 1);
+    // Only legacy sources have a grant before the compiler has saved.
+    assert_eq!(
+        host.engine.lock().unwrap().granted,
+        usize::from(!cfg!(feature = "scoped_playbooks"))
+    );
     // Asking again while it runs starts nothing new.
     assert_eq!(authored(&host).await, (run, task));
     assert_eq!(runs(&host.pool).await, 1);

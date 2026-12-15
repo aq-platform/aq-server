@@ -9,7 +9,7 @@ use aq_playbooks_simulation::cases::{Case, CaseReport, MAX_CASES, MIN_CASES, run
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
-mod family;
+pub(crate) mod family;
 
 /// Why a save was refused: `owner` is a sentence for the owner, without
 /// identifiers; `detail` is for the log and for whoever debugs the agent.
@@ -520,7 +520,7 @@ pub fn result_sentence(report: &CaseReport) -> String {
     }
 }
 
-fn case_view(report: &CaseReport) -> Value {
+pub(crate) fn case_view(report: &CaseReport) -> Value {
     json!({
         "name": report.name,
         "situation": report.situation,

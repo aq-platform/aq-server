@@ -37,11 +37,19 @@ const SOURCES: &[Pattern] = &[Pattern {
     key: SOURCES_KEY,
     shape: Shape::Collection,
     fields: true,
-    class: Class::Global,
+    class: if cfg!(feature = "scoped_playbooks") {
+        Class::OwnerWrite
+    } else {
+        Class::Global
+    },
     value_type: "object",
     summary: "Playbook source: its document, its record and the playbook in effect",
-    grammar: "Object; only markdown is writable, and a set starts authoring. The record changes \
-              through playbook.source.register; a built-in source's document is a global.documents key",
+    grammar: if cfg!(feature = "scoped_playbooks") {
+        "Only the owner can save a registered description here. Use the playbook library to edit or compile."
+    } else {
+        "Object; only markdown is writable, and a set starts authoring. The record changes \
+              through playbook.source.register; a built-in source's document is a global.documents key"
+    },
     replaces: None,
 }];
 
@@ -356,12 +364,22 @@ impl<S: Server> Backend for Sources<'_, S> {
         let operation_id = request.set.operation_id;
         let request_digest = journal::request_digest(&request);
         let id = decode_segment(request.member.id).ok_or_else(|| Error::Unknown(key.into()))?;
+        #[cfg(feature = "scoped_playbooks")]
+        let by = {
+            if request.actor.caller != aq_settings::Caller::Owner {
+                return Err(Error::forbidden(key, Class::OwnerWrite));
+            }
+            crate::library::supervision::owner_by(self.pool(), request.actor.id)
+                .await
+                .map_err(|e| store_error(unit, e))?
+        };
         let mut tx = self.pool().begin().await?;
         let row: Option<(String, Option<String>, i64)> = sqlx::query_as(
-            "SELECT kind,markdown,revision FROM playbook_sources
+            "SELECT kind,CASE WHEN $2 THEN COALESCE(description_markdown,markdown) ELSE markdown END,revision FROM playbook_sources
              WHERE id=$1 AND deleted_at_ms IS NULL FOR UPDATE",
         )
         .bind(&id)
+        .bind(cfg!(feature = "scoped_playbooks"))
         .fetch_optional(&mut *tx)
         .await?;
         let Some((kind, markdown, current)) = row else {
@@ -416,10 +434,23 @@ impl<S: Server> Backend for Sources<'_, S> {
         let revision = if changed.is_empty() {
             current as u64
         } else {
-            store::update_markdown(&mut tx, &id, text, expected as u64)
+            #[cfg(feature = "scoped_playbooks")]
+            let revision = crate::library::save_description(
+                &mut tx,
+                &id,
+                text,
+                expected as u64,
+                &by,
+                request.now_ms,
+            )
+            .await
+            .map_err(|e| store_error(unit, e))? as u64;
+            #[cfg(not(feature = "scoped_playbooks"))]
+            let revision = store::update_markdown(&mut tx, &id, text, expected as u64)
                 .await
                 .map_err(|e| store_error(unit, e))?
-                .ok_or(Error::Internal)?
+                .ok_or(Error::Internal)?;
+            revision
         };
         store::record_edit(&mut tx, operation_id, &id, &request_digest, revision)
             .await
@@ -449,7 +480,10 @@ pub async fn after_set<S: Server>(server: &S, receipt: &Receipt) {
     else {
         return;
     };
-    if receipt.replayed || receipt.revision == receipt.previous_revision {
+    if cfg!(feature = "scoped_playbooks")
+        || receipt.replayed
+        || receipt.revision == receipt.previous_revision
+    {
         return;
     }
     if let Err(error) = complete::author(server, &id).await {

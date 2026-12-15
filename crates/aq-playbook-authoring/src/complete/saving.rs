@@ -159,7 +159,11 @@ pub(super) async fn saved<S: Server>(s: &S, run: &Run, now: Now, claim: Claim) -
             "the agent's artifact digest differs from the server's"
         );
     }
-    if let Err(e) = s.ensure_grant(source, &record.capabilities).await {
+    // In the scoped library the record describes the compiler catalog. Only
+    // a published closure can determine a project's execution grant.
+    if !cfg!(feature = "scoped_playbooks")
+        && let Err(e) = s.ensure_grant(source, &record.capabilities).await
+    {
         tracing::warn!(source, error = %e, "no grant for an authored playbook");
         fail(pool, run.id, Ended::Refused, cannot_deploy).await?;
         return Ok(());

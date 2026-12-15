@@ -158,6 +158,20 @@ impl authoring::Deployer for AppState {
         Ok((id, 1))
     }
     async fn revoke_grant(&self, source: &str) -> Result<()> {
+        #[cfg(feature = "scoped_playbooks")]
+        {
+            let driver = self.internal_work.authoring().driver()?;
+            let ns = &driver.service.namespace;
+            let ids: Vec<Uuid> = sqlx::query_scalar("SELECT grant_id FROM playbook_project_grants JOIN playbook_grants USING(grant_id) WHERE source_id=$1 AND namespace_id=$2 AND generation=$3 AND revoked_at_ms IS NULL")
+                .bind(source).bind(ns.namespace_id).bind(ns.generation).fetch_all(&self.store.pool).await?;
+            for id in ids {
+                driver
+                    .service
+                    .revoke(ns.owner_user_id, id)
+                    .await
+                    .map_err(engine)?;
+            }
+        }
         let Some((id, _, _, None)) = grant_row(self, source).await? else {
             return Ok(());
         };
@@ -240,6 +254,34 @@ impl authoring::Deployer for AppState {
 }
 
 impl authoring::Server for AppState {
+    #[cfg(feature = "scoped_playbooks")]
+    fn supervisor(&self, extensions: &axum::http::Extensions) -> Option<(Uuid, Option<Uuid>)> {
+        aq_supervisor_control::read::delegated_supervisor(extensions)
+            .map(|s| (s.actor_id, s.project_id))
+    }
+    #[cfg(feature = "scoped_playbooks")]
+    async fn compile_notice(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        project: Option<Uuid>,
+        body: &str,
+    ) -> Result<()> {
+        // Compile feedback belongs to this project's inbox. Keep it pending
+        // while the inbox is unavailable instead of taking the generic fallback.
+        if let Some(id) = project {
+            sqlx::query("SELECT conversation_id FROM supervisor_conversation_ids WHERE project_id=$1 FOR SHARE")
+                .bind(id).fetch_one(&mut **tx).await?;
+        }
+        crate::agent_access::supervisor_conversation::system_message_in(
+            tx,
+            project,
+            body,
+            self.now_ms() as u64,
+        )
+        .await
+        .map(drop)
+        .map_err(|_| Error::Host("Supervisor inbox unavailable".into()))
+    }
     async fn config(&self) -> Result<authoring::Config> {
         let mut conn = self.store.pool.acquire().await?;
         let limits = aq_role_settings::authoring_limits(&mut conn).await?;
