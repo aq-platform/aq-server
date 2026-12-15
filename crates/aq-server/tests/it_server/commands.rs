@@ -319,7 +319,7 @@ fn parse_source_routes(
 }
 
 #[test]
-fn scoped_library_routes_are_reviewed_only_with_the_feature() {
+fn scoped_library_and_deferred_owner_routes_have_their_expected_authority() {
     let registry = aq_server::commands::registry();
     for prefix in ["/api/playbooks", "/api/playbooks/library"] {
         for suffix in ["", "/", "/{id}/compiles/{cid}/restore"] {
@@ -329,7 +329,9 @@ fn scoped_library_routes_are_reviewed_only_with_the_feature() {
             } else {
                 Class::OwnerAdmin
             };
-            let expected = cfg!(feature = "scoped_playbooks").then_some(class);
+            // The unavailable owner reserves the two namespace roots in both builds.
+            let deferred_root = prefix == "/api/playbooks" && matches!(suffix, "" | "/");
+            let expected = (deferred_root || cfg!(feature = "scoped_playbooks")).then_some(class);
             assert_eq!(routes::classify(registry, &path), expected, "{path}");
         }
     }

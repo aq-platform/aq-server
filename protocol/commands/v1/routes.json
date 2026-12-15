@@ -11,8 +11,6 @@
   },
   "scoped_playbooks": [
     {"path": "/api/playbooks/library/", "class": "owner_admin", "note": "Trailing-slash alias for the library collection."},
-    {"path": "/api/playbooks", "class": "owner_admin", "note": "List and create scoped library entries through the owner router."},
-    {"path": "/api/playbooks/", "class": "owner_admin", "note": "Trailing-slash alias for the shorter library collection URL."},
     {"path": "/api/playbooks/{id}", "class": "owner_admin", "note": "Read or remove a scoped library entry through the owner router."},
     {"path": "/api/playbooks/{id}/description", "class": "owner_admin", "note": "Read or edit the description through the owner router."},
     {"path": "/api/playbooks/{id}/compiles", "class": "owner_admin", "note": "Inspect compile history or request compilation through the owner router."},
@@ -69,6 +67,8 @@
     {"path": "/api/playbooks/runs/{id}", "class": "owner_admin", "note": "Owner-only (RequireOwner/DashboardUser) administration or REST mutation outside the command surface."},
     {"path": "/api/playbooks/runs/{id}/cancel", "class": "owner_admin", "note": "Owner-only (RequireOwner/DashboardUser) administration or REST mutation outside the command surface."},
     {"path": "/api/playbooks/sources/routing/recompile", "class": "owner_admin", "note": "Owner-only Host10 upgrade of the approved routing source. Requires the previous and replacement artifact digests."},
+    {"path": "/api/playbooks", "class": "owner_admin", "note": "Owner-only 503 during runtime startup failure. In scoped builds this also lists and creates library entries."},
+    {"path": "/api/playbooks/", "class": "owner_admin", "note": "Owner-only 503 during runtime startup failure. In scoped builds this also lists and creates library entries."},
     {"path": "/api/playbooks/{*rest}", "class": "owner_admin", "note": "Owner-only (RequireOwner/DashboardUser) answer while the playbook owner is not open: 503 \"playbooks unavailable: <reason>\"; the owner routes replace it once the engine opens."},
     {"path": "/api/projects", "class": "owner_admin", "note": "Owner-only (RequireOwner/DashboardUser) administration or REST mutation outside the command surface."},
     {"path": "/api/projects/{project}/tasks/{task}/results/{report}/workspace-delivery", "class": "owner_admin", "note": "Human installation owner only. Scope is the exact retained Home task result and the approved target repository; delegated supervisors cannot attest or publish."},

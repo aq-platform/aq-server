@@ -26,6 +26,10 @@ impl Fixture {
         selection::bind(&env).await;
         let scoped = supervisor_token(&env.state, &env.pool, Some(PROJECT)).await;
         let global = supervisor_token(&env.state, &env.pool, None).await;
+        #[cfg(all(feature = "scoped_playbooks", feature = "supervisor_full_access"))]
+        let machine =
+            aq_server::build_worker_router_with_owner_app(env.state.clone(), env.app.clone());
+        #[cfg(not(all(feature = "scoped_playbooks", feature = "supervisor_full_access")))]
         let machine = aq_server::build_worker_router(env.state.clone());
         Self {
             env,

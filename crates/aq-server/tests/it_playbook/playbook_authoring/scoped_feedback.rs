@@ -364,8 +364,13 @@ fn family_outcome() -> Value {
     let mut result = saved_outcome();
     result["draft"] = parent;
     result["cases"] = json!(parent_cases);
-    result["children"] =
-        json!([{"name":"notify", "draft":child, "cases":child_cases, "artifact":"unsealed"}]);
+    // As for the parent, provide a well-formed claim. The server re-seals the
+    // drafts itself before comparing the observed calls with previous cases.
+    result["children"] = json!([{"name":"notify", "draft":child, "cases":child_cases, "artifact":result["artifact"]}]);
+    serde_json::from_value::<authoring::simulation::cases::Outcome>(result.clone())
+        .unwrap()
+        .check()
+        .unwrap();
     result
 }
 
