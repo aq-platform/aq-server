@@ -1013,3 +1013,50 @@ async fn provider_capacity_lost_at_publication_leaves_the_rest_of_the_poll_eligi
     assert_eq!(holds(&c).await, 0);
     assert_eq!(skips(&c).await, 0);
 }
+
+/// The saved automatic route predates the opt-out. An owner can explicitly
+/// choose the same class while the automatic router remains enabled.
+#[tokio::test]
+async fn automatic_opt_out_rejects_an_old_router_route_and_allows_an_owner_route() {
+    let mut c = setup().await;
+    let level = roles::open_level("standard-high", &[("fixture-a", CLASS_MODEL, "high")]).replace(
+        "---\n## Candidates",
+        "automatic_routing: false\n---\n## Candidates",
+    );
+    let pool = &c.env.env.pool;
+    roles::save(
+        pool,
+        c.env.actor,
+        Kind::Intelligence,
+        "standard-high",
+        &level,
+    )
+    .await;
+    c.env.snapshot = roles::active(pool).await;
+    routing(&c, true).await;
+    let state = &c.env.env.state;
+    let class = "standard-high".parse().unwrap();
+    assert!(
+        aq_server::routing::class_assigned(state, class)
+            .await
+            .unwrap()
+    );
+    let options = aq_server::routing::options(state).await.unwrap();
+    assert!(!options.classes.contains_key(&class));
+    assert!(!options.described.contains_key(&class));
+    route(&c, "standard-high", &[]);
+    not_offered(&c).await;
+    let refusal: String =
+        sqlx::query_scalar("SELECT refusal->>'code' FROM task_offer_refusals WHERE task_id=$1")
+            .bind(c.env.lineage.task_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(refusal, "route_approval_missing");
+    c.metadata.lock().unwrap()["aq:route"]["s"] = json!("owner");
+    c.request.operation_id = Uuid::new_v4();
+    let offered = tokio::time::timeout(std::time::Duration::from_secs(30), offered_on(&c))
+        .await
+        .expect("the explicit owner route must be admitted");
+    assert_eq!(offered, LEVEL);
+}

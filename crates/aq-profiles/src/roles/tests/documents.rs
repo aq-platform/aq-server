@@ -382,8 +382,8 @@ fn intelligence_document_refusals_name_the_fault() {
         ),
         (
             "name: Standard, high",
-            "automatic_routing: true",
-            "line 3: unknown frontmatter key `automatic_routing`",
+            "unknown_setting: true",
+            "line 3: unknown frontmatter key `unknown_setting`",
         ),
     ] {
         assert_eq!(edit(original, replacement), expected);
@@ -612,4 +612,29 @@ fn partial_or_ambiguous_approvals_are_rejected() {
         let input = QUALIFIED.replace(old, bad);
         assert!(parse_intelligence(&input).is_err(), "accepted {bad}");
     }
+}
+
+#[test]
+fn automatic_routing_is_opt_out_and_does_not_change_legacy_snapshots() {
+    let legacy = parse_intelligence(QUALIFIED).unwrap();
+    assert!(legacy.automatic_routing);
+    let old = serde_json::to_value(&legacy).unwrap();
+    assert!(old.get("automatic_routing").is_none());
+    assert_eq!(serde_json::from_value::<Intelligence>(old).unwrap(), legacy);
+    let stated = QUALIFIED.replace(
+        "---\n## Candidates",
+        "automatic_routing: false\n---\n## Candidates",
+    );
+    let explicit = parse_intelligence(&stated).unwrap();
+    assert!(!explicit.automatic_routing);
+    assert_eq!(explicit.to_markdown(), stated);
+    assert_eq!(
+        serde_json::to_value(&explicit).unwrap()["automatic_routing"],
+        false
+    );
+    assert_eq!(
+        parse_intelligence(&stated.replace(": false", ": true")).unwrap(),
+        legacy
+    );
+    assert!(parse_intelligence(&stated.replace(": false", ": yes")).is_err());
 }

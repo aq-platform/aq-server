@@ -94,8 +94,11 @@ pub async fn compile(
     let qualification = route
         .and_then(|r| r.balancing.as_ref())
         .and_then(|p| p.qualification.as_ref());
-    if let Some(required) = qualification
-        && !aq_selection::has_approved_candidate(&launch, required)
+    // A stored automatic route can predate a change to the level.
+    if (!launch.intelligence.automatic_routing
+        && route.is_some_and(|r| r.s == aq_routing::Source::Router))
+        || qualification
+            .is_some_and(|required| !aq_selection::has_approved_candidate(&launch, required))
     {
         let reason = refusals::OfferRefusal::RouteApprovalMissing;
         return Err(crate::role_settings::offer_refused(

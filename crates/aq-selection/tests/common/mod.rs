@@ -135,6 +135,7 @@ fn profiles() -> Fx {
             id: "standard-high".into(),
             name: "Standard, high".into(),
             description: "Ordinary work.".into(),
+            automatic_routing: true,
             candidates: vec![
                 Candidate {
                     routing: None,
