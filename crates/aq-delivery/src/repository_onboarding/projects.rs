@@ -108,16 +108,7 @@ impl Registration {
         let op = self.operation_id;
         let project = derived(op, "project");
         let repository = derived(op, "repository");
-        let ceilings = json!({
-            "permissions":[
-                {"operation":"task.read","scope_reference":format!("project:{project}")},
-                {"operation":"knowledge.read","scope_reference":format!("project:{project}")},
-                {"operation":"source.write","scope_reference":format!("repository:{repository}")}
-            ],
-            "context_bytes":65536,"wall_time_ms":14400000,"memory_bytes":6442450944_u64,
-            "cpu_millis":2000,"process_limit":512,"cost_limit_microunits":null,"currency":null,
-            "require_hard_cost_enforcement":false
-        });
+        let ceilings = ceilings_v1(project, repository);
         let digest = digest(&ceilings);
         let template = json!({
             "schema_version":1,"enabled":true,"graph_adapter_reference":"aq.graph.configured",
@@ -148,4 +139,45 @@ impl Registration {
 fn digest(value: &serde_json::Value) -> String {
     use sha2::{Digest, Sha256};
     hex::encode(Sha256::digest(value.to_string()))
+}
+
+/// The public policy definition for dashboard registration v1. Its compact
+/// sorted JSON was already pinned by the first version of the dashboard.
+/// Preserve these bytes for existing bindings even when new defaults evolve.
+pub fn ceilings_v1(project: Uuid, repository: Uuid) -> serde_json::Value {
+    let mut ceilings = json!({
+        "permissions":[
+            {"operation":"task.read","scope_reference":format!("project:{project}")},
+            {"operation":"knowledge.read","scope_reference":format!("project:{project}")},
+            {"operation":"source.write","scope_reference":format!("repository:{repository}")}
+        ],
+        "context_bytes":65536,"wall_time_ms":14400000,"memory_bytes":6442450944_u64,
+        "cpu_millis":2000,"process_limit":512,"cost_limit_microunits":null,"currency":null,
+        "require_hard_cost_enforcement":false
+    });
+
+    ceilings.sort_all_objects();
+    ceilings
+}
+
+/// Resolve only the validation policy pinned by this dashboard binding.
+/// A user-provided reference or even a matching digest for other ceilings
+/// cannot turn arbitrary project data into a public definition.
+pub fn validation_body(
+    project: Uuid,
+    repository: Uuid,
+    reference: &aq_admission::ArtifactRef,
+    ceilings: &impl Serialize,
+) -> Option<String> {
+    if reference.id.as_str() != format!("aq.project:{project}") || reference.version.as_str() != "1"
+    {
+        return None;
+    }
+    let expected = ceilings_v1(project, repository);
+    if serde_json::to_value(ceilings).ok()? != expected
+        || reference.digest.as_str() != digest(&expected)
+    {
+        return None;
+    }
+    Some(expected.to_string())
 }
