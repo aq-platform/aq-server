@@ -186,8 +186,7 @@ impl Service {
         let own = (self.workspace_id(), self.project_id());
         let (workspace, project) = ports.routing.located(task).await?.unwrap_or(own);
         self.check_target(intent, (workspace, project))?;
-        let outside =
-            project != own.1 && !(self.installation_routing || cfg!(feature = "scoped_playbooks"));
+        let outside = project != own.1 && !self.installation_routing;
         if outside || !ports.routing.on_router(project).await? {
             return Ok(Err("not_on_router"));
         }

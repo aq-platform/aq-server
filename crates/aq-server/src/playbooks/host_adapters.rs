@@ -376,7 +376,12 @@ impl Service {
             Some(task) => routing::task_location(&mut **tx, task).await?,
             None => None,
         };
-        let project = located.map_or(self.project_id(), |(_, project)| project);
+        // A foreign subject cannot redirect even the refusal notice.
+        let (task, project) = match located {
+            Some(at) if self.check_target(intent, at).is_err() => (None, self.project_id()),
+            Some((_, project)) => (task, project),
+            None => (task, self.project_id()),
+        };
         aq_playbook_domain::host_rejection::notify_supervisor(
             tx,
             self.current_time(),
