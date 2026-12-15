@@ -107,6 +107,21 @@ description: Ordinary work that touches several parts or needs careful checking.
 | openai | gpt-6 | high | codex |
 ```
 
+Set `automatic_routing: false` in a level's frontmatter to exclude it from
+automatic routing. Owners can still use **Set route**. An unrouted task
+still uses the project's configured default when routing is off. Worker,
+role and project checks still apply.
+
+New routing playbooks omit excluded levels. Saved playbooks keep their
+original definitions. AQ refuses new automatic assignments to an excluded
+level and blocks stale automatic routes to it before issuing an offer.
+An owner can set a new route or clear the stale one for reassessment.
+
+To undo the exclusion, remove the key or set it to `true` (the default).
+Refresh the playbook through normal review if its saved levels need to
+change. Before downgrading to a server without this field, remove the key
+from each document or remove the unused level after checking for references.
+
 To approve a model for automatic routes with explicit requirements, add
 both optional columns to the same table.
 

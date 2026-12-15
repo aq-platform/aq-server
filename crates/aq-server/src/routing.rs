@@ -7,10 +7,7 @@ use crate::{
     error::{AppError, db},
 };
 mod http;
-use aq_routing::{
-    Class, CompactRoute, Placement, Route, Source,
-    classify::{self, Options},
-};
+use aq_routing::{Class, CompactRoute, Placement, Route, Source, classify::Options};
 pub use aq_routing::{StoredRoute, Written};
 pub(crate) use http::{admin_routes, settings_routes, view};
 use serde_json::json;
@@ -288,28 +285,13 @@ pub(crate) async fn reconcile(state: AppState) {
     }
 }
 
-/// What Settings offers: each class that has a level document in the active role
-/// snapshot (a level's id is the router's class, spec 0014 §5.2) with that document's
-/// name and description, and every (provider, harness) pair of that level's candidates. Worker inventory is not read: a
-/// route may name what no worker can run now, and placement makes such a route wait.
+/// What an automatic playbook may route to, both when authored and at dispatch.
+/// Owner routes instead check the requested profile with [`class_assigned`].
 pub async fn options(state: &AppState) -> Result<Options, AppError> {
-    let mut options = Options::default();
-    let Some(snapshot) = crate::role_settings::active(&state.store.pool).await? else {
-        return Ok(options);
-    };
-    for profile in snapshot.intelligence_profiles() {
-        if let Ok(class) = profile.id.parse::<Class>() {
-            let candidates =
-                (profile.candidates.iter()).map(|c| (c.provider.as_str(), c.harnesses.as_slice()));
-            options.classes.insert(class, classify::offers(candidates));
-            let described = classify::Described {
-                name: profile.name.clone(),
-                description: profile.description.clone(),
-            };
-            options.described.insert(class, described);
-        }
-    }
-    Ok(options)
+    let snapshot = crate::role_settings::active(&state.store.pool).await?;
+    Ok(snapshot.map_or_else(Options::default, |s| {
+        aq_selection::automatic_routing_options(s.intelligence_profiles())
+    }))
 }
 
 /// Whether the active role snapshot has the level document of the class.

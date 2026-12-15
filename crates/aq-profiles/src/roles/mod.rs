@@ -202,11 +202,25 @@ pub struct Intelligence {
     pub id: String,
     pub name: String,
     pub description: String,
+    /// False reserves this level for explicit assignment. Omit the default
+    /// from serialized snapshots to preserve existing role digests.
+    #[serde(
+        default = "automatic_by_default",
+        skip_serializing_if = "automatic_enabled"
+    )]
+    pub automatic_routing: bool,
     /// In preference order.
     pub candidates: Vec<Candidate>,
     /// The keys stated under `## Selection`; the rest are the defaults.
     #[serde(default, skip_serializing_if = "SelectionOverrides::is_empty")]
     pub selection: SelectionOverrides,
+}
+
+fn automatic_by_default() -> bool {
+    true
+}
+fn automatic_enabled(enabled: &bool) -> bool {
+    *enabled
 }
 
 /// The four consistent settings of [`crate::ExecutionConfinement`].

@@ -370,7 +370,7 @@ impl OfferRefusal {
                 wait.message()
             ),
             Self::SourceObservation { reason } => reason.message().into(),
-            Self::RouteApprovalMissing => "No candidate allowed by this role is approved for the route's risk and capabilities. Review the level's routing approvals in Settings.".into(),
+            Self::RouteApprovalMissing => "Check that the level allows automatic routing and a candidate is approved for this route's risk and capabilities in Settings.".into(),
             Self::RouteToolUnavailable { tool } => format!(
                 "This route requires {tool}. Check the task's workspace, execution environment and role permissions."
             ),

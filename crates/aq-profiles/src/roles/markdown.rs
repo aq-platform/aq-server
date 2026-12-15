@@ -490,7 +490,7 @@ fn selection(section: &Section<'_>) -> Parsed<SelectionOverrides> {
 pub fn parse_intelligence(source: &str) -> Parsed<Intelligence> {
     let document = split(
         source,
-        &["id", "name", "description"],
+        &["id", "name", "description", "automatic_routing"],
         &["Candidates", "Selection"],
     )?;
     let (id, name, description) = identity(&document.front)?;
@@ -498,6 +498,10 @@ pub fn parse_intelligence(source: &str) -> Parsed<Intelligence> {
         id,
         name,
         description,
+        automatic_routing: document
+            .front
+            .optional("automatic_routing", flag)?
+            .unwrap_or(true),
         candidates: candidates(document.section("Candidates")?)?,
         selection: match document.sections.get("Selection") {
             Some(section) => selection(section)?,
@@ -603,6 +607,9 @@ impl Intelligence {
     /// The document [`parse_intelligence`] reads back as this profile.
     pub fn to_markdown(&self) -> String {
         let mut out = front(&self.id, &self.name, &self.description);
+        if !self.automatic_routing {
+            out.push_str("automatic_routing: false\n");
+        }
         let extended = self.candidates.iter().any(|c| c.routing.is_some());
         let mut columns = CANDIDATE_COLUMNS.to_vec();
         if extended {
