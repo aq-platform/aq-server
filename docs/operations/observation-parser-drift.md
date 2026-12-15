@@ -186,7 +186,9 @@ out steps 2 to 4 first.
 
 ## 2. Qualify the new parser against the selected real CLI
 
-Record a qualification as a JSON file on the operator host:
+Record the qualification on the operator host. Copy the parser digest and
+counter basis from the exact worker release. This example uses a legacy
+cumulative parser.
 
 ```json
 {
@@ -207,13 +209,21 @@ Record a qualification as a JSON file on the operator host:
 
 The transcript is a rollout file that the selected Codex CLI wrote. Run that
 CLI with a disposable prompt and keep the file only on the host. Before
-recording `verified: true`, run the release's engine over the transcript and
-compare its events with the transcript:
+recording `verified: true`, run the release's engine over the transcript.
+Check each event's model and verify that unchanged totals are suppressed.
+Use the counter basis advertised for Codex by that release.
 
-- Model attribution: each usage event names the model of its turn.
-- Counter semantics: the totals are cumulative, unchanged totals are
-  suppressed, and the deltas match `token_count`.
-- Missing values: absent fields are `unknown`, never `0`.
+- For `native_cumulative`, compare cumulative snapshots with the native
+  totals. Actual accounting still requires an independently verified baseline.
+- For `native_message_call`, start a fresh session with one model. Each
+  distinct `token_count` must supply complete `last_token_usage` and
+  `total_token_usage` values with `last_usage_includes_reasoning` set to true.
+  The first pair must agree. Each subsequent call must account for the entire
+  increase in every category and the aggregate. A reset, forked history or
+  incomplete chain fails qualification.
+
+Missing values must remain unknown or produce a gap. Never replace them with
+zero. A fresh run with any source gap under the selected parser fails verification.
 
 Then run:
 

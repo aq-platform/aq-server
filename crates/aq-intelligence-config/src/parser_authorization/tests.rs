@@ -183,3 +183,86 @@ fn fresh_per_call_usage_cannot_hide_an_interrupted_counter_chain() {
     assert_ne!(report["verdict"], "verified");
     assert_eq!(verify_events(&mixed[..1], &cap, 100)["verdict"], "verified");
 }
+
+#[test]
+fn codex_per_call_requires_the_entire_native_chain() {
+    let mut release = release();
+    release.parsers.get_mut("codex").unwrap().counter_basis = "native_message_call".into();
+    let (mut record, _) = qualification(&release, "codex");
+    let selected = BTreeSet::from(["selected-codex".to_owned()]);
+    let mut verify = |rows: &[Value]| {
+        let data = rows
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        record["transcript"]["sha256"] = json!(sha256(data.as_bytes()));
+        qualify(&record, data.as_bytes(), &release, &selected)
+    };
+    let sample = |n| {
+        json!({"input_tokens":10*n,"output_tokens":3*n,"cached_input_tokens":2*n,
+        "cache_write_input_tokens":0,"reasoning_output_tokens":n,"total_tokens":13*n})
+    };
+    let usage = |total| {
+        json!({"type":"event_msg","payload":{"type":"token_count","info":{
+        "total_token_usage":sample(total),"last_token_usage":sample(1),"last_usage_includes_reasoning":true}}})
+    };
+    let mut duplicate = usage(1);
+    duplicate["payload"]["info"]["last_token_usage"] = Value::Null;
+    let rows = json!([
+        {"type":"session_meta","payload":{"id":"fixture","cli_version":"selected-codex"}},
+        {"type":"turn_context","payload":{"model":"model-a"}},
+        {"type":"event_msg","payload":{"type":"token_count","info":null}},
+        usage(1), duplicate, usage(2)
+    ]);
+    let valid = rows.as_array().unwrap();
+    assert_eq!(verify(valid).unwrap(), "codex");
+    assert!(verify(&valid[..3]).is_err());
+    assert!(verify(&[valid[0].clone(), valid[1].clone(), usage(2)]).is_err());
+    let mut reset = valid.clone();
+    reset.push(usage(1));
+    assert!(verify(&reset).is_err());
+    for (path, value) in [
+        ("/3/payload/info/total_token_usage", Value::Null),
+        ("/3/payload/info/last_token_usage", Value::Null),
+        ("/5/payload/info/last_token_usage", Value::Null),
+        (
+            "/5/payload/info/last_usage_includes_reasoning",
+            json!(false),
+        ),
+        (
+            "/5/payload/info/last_token_usage/cache_write_input_tokens",
+            Value::Null,
+        ),
+        (
+            "/5/payload/info/last_token_usage/reasoning_output_tokens",
+            json!(0),
+        ),
+        (
+            "/5/payload/info/total_token_usage/cached_input_tokens",
+            json!(5),
+        ),
+        (
+            "/5/payload/info/total_token_usage/input_tokens",
+            json!(u64::MAX),
+        ),
+        ("/5/payload/info/total_token_usage/total_tokens", json!(25)),
+        (
+            "/5/payload/info/total_token_usage/cache_write_input_tokens",
+            json!(false),
+        ),
+        (
+            "/0/payload",
+            json!({"id":"fork","cli_version":"selected-codex","forked_from_id":"parent"}),
+        ),
+        ("/2", valid[0].clone()),
+        (
+            "/4",
+            json!({"type":"turn_context","payload":{"model":"model-b"}}),
+        ),
+    ] {
+        let mut invalid = rows.clone();
+        *invalid.pointer_mut(path).unwrap() = value;
+        assert!(verify(invalid.as_array().unwrap()).is_err(), "{path}");
+    }
+}
