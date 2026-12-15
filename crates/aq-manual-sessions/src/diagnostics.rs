@@ -190,6 +190,7 @@ async fn poll(
     let supports_hold = receiver.supports(held_slot::KIND);
     let supports_recovery = receiver.supports(recovery::KIND);
     let reads_cache = supports_recovery && receiver.supports(recovery::CACHED);
+    let compares_ack = receiver.supports(recovery::ACK);
     let hold_receipt = req
         .report
         .as_ref()
@@ -242,7 +243,9 @@ async fn poll(
         tx.commit().await?;
         return Ok(Json(job));
     }
-    if supports_recovery && let Some(job) = recovery::dispatch(&mut tx, node, reads_cache).await? {
+    if supports_recovery
+        && let Some(job) = recovery::dispatch(&mut tx, node, reads_cache, compares_ack).await?
+    {
         tx.commit().await?;
         return Ok(Json(job));
     }
@@ -273,7 +276,7 @@ async fn poll(
         && job.is_none()
         && let Some(boot) = boot
     {
-        recovery::restart::replay(&mut tx, node, boot, reads_cache).await?
+        recovery::restart::replay(&mut tx, node, boot, reads_cache, compares_ack).await?
     } else {
         job
     };
