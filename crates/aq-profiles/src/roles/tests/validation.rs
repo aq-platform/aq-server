@@ -591,3 +591,56 @@ fn stored_retired_models_are_readable_and_reported_on_recompile() {
         })
     );
 }
+
+#[test]
+fn local_opencode_keeps_the_full_magnitude_model_through_profile_roundtrip() {
+    let model = "magnitude/hf:magnitudedev/Qwen4-35B-A3B-GGUF/NVFP4/Qwen4-35B-A3B-NVFP4-00001-of-00002.gguf";
+    let source = INTELLIGENCE.replace(
+        "openai | gpt-6 | default | codex, opencode",
+        &format!("ollama | {model} | default | opencode"),
+    );
+    let profile = parse_intelligence(&source).unwrap();
+    assert_eq!(profile.candidates[2].model, model);
+    assert_eq!(parse_intelligence(&profile.to_markdown()).unwrap(), profile);
+    let mut documents = set();
+    documents.execution[0].harnesses.push("opencode".into());
+    let index = documents
+        .intelligence
+        .iter()
+        .position(|p| p.id == profile.id)
+        .unwrap();
+    documents.intelligence[index] = profile;
+    validate(documents, &defaults(), &limits()).unwrap();
+}
+
+#[test]
+fn magnitude_profiles_reject_aliases_and_unroutable_names() {
+    for (provider, model) in [
+        ("openai", "magnitude/hf:magnitudedev/model.gguf"),
+        ("ollama", "hf:magnitudedev/model.gguf"),
+        ("ollama", "ollama/magnitude/hf:magnitudedev/model.gguf"),
+        ("ollama", "magnitude/hf:magnitudedev/../file"),
+        ("ollama", "magnitude/hf:magnitudedev/a//file"),
+        ("ollama", "magnitude/hf:magnitudedev/"),
+        ("ollama", "magnitude/hf:magnitudedev/."),
+        ("ollama", "magnitude/hf:magnitudedev/a:b"),
+        (
+            "ollama",
+            &format!("magnitude/hf:magnitudedev/{}", "a".repeat(256)),
+        ),
+    ] {
+        let mut documents = set();
+        documents.execution[0].harnesses.push("opencode".into());
+        let c = &mut documents.intelligence[0].candidates[0];
+        c.provider = provider.into();
+        c.model = model.into();
+        c.reasoning = "default".into();
+        c.harnesses = vec!["opencode".into()];
+        assert!(
+            problems(documents)
+                .iter()
+                .any(|p| p.contains("not allowed for harness `opencode`")),
+            "{provider}/{model}"
+        );
+    }
+}

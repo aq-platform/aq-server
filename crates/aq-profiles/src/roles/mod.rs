@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 mod defaults;
+pub mod magnitude;
 mod markdown;
 mod permissions;
 mod selection;

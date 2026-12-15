@@ -231,6 +231,7 @@ impl Evaluation<'_> {
                     && candidate.provider == "ollama"
                     && !harness.ollama_models.iter().any(|m| m == candidate.model)
                     && let Some(model) = candidate.model.strip_prefix("ollama/")
+                    && !aq_profiles::roles::magnitude::reserved(model)
                 {
                     normalized = CoreCandidate {
                         model,

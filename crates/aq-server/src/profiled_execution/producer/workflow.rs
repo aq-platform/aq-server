@@ -587,6 +587,7 @@ async fn refused_successor(
                     "node_does_not_advertise_opencode_on_ollama"
                         | "node_does_not_advertise_opencode_on_openai"
                         | "node_does_not_advertise_ollama_model"
+                        | "node_does_not_advertise_magnitude_model"
                 )
             })
         })

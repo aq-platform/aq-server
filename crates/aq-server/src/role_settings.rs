@@ -51,13 +51,7 @@ async fn model_suggestions(
         .filter_map(|value| serde_json::from_value::<aq_selection::CapabilitySnapshot>(value).ok())
         .filter(|snapshot| snapshot.observed_at_ms <= now && now < snapshot.expires_at_ms)
         .flat_map(|snapshot| snapshot.harnesses)
-        .filter(|h| {
-            h.harness == "opencode"
-                && h.template_harness_qualifications
-                    .get(aq_selection::harness_catalog::OPENCODE_OLLAMA)
-                    == Some(&aq_selection::harness_catalog::opencode_ollama_qualification())
-        })
-        .flat_map(|h| h.ollama_models);
+        .flat_map(aq_selection::harness_catalog::opencode_local_models);
     let harnesses = aq_role_settings::suggestions::with_ollama(harnesses, models);
     Ok(Json(serde_json::json!({ "harnesses": harnesses })))
 }

@@ -1,7 +1,7 @@
 # PR description: select OpenCode on node Ollama inventory
 
 OpenCode Ollama offers require a node-reported, exact catalog route reference
-and a model in that node's Ollama inventory. The manifest uses `opencode`
+and a model in that node's local OpenCode inventory. The manifest uses `opencode`
 `1.18.35`, `model.provider = "ollama"`, the selected reported model name and
 `credentials: []`. OpenCode execution profiles may omit a credential entry;
 OpenAI still requires one at selection. The recipe Definition and adapter
@@ -24,7 +24,7 @@ at the inventory object's top level (both may be omitted; omission means empty;
   reject the inventory. This map does not replace harness qualifications.
 * `ollama_models`: array of distinct nonempty model-name strings, maximum
   128 entries, 256 bytes per entry, no control characters. These are the models
-  reported by the node's configured Ollama service. No endpoint or login
+  reported by the node's configured local inference services. No endpoint or login
   material travels in this extension.
 
 For the typed inventory request digest and replay identity, empty extension
@@ -58,6 +58,35 @@ harness entries, including derived environments. It does not itself qualify a
 CLI, adapter, environment or confinement. There is no hardcoded node UUID:
 only the desktop worker is configured to advertise this route. No database
 migration is needed; requests and snapshots already use JSON storage.
+
+## Magnitude alongside Ollama
+
+Deploy the server before a worker advertises the additional qualification.
+Older servers reject unknown qualification keys. The existing local provider
+record, account, adapter, execution profile and capacity limits stay in use.
+
+An opted-in worker reports both `opencode-ollama` and `opencode-magnitude` in
+the same authenticated inventory. The latter has id `opencode-magnitude`,
+version `1` and digest
+`d87784a375bcfa1b250dd508ef2ea994e7c0d5330e684de8ebeee75693cabc48`.
+Its exact body, without a trailing newline, is
+
+```json
+{"harness":"opencode","provider":"magnitude","cli_version":"1.18.35","credentials":[]}
+```
+
+Select a model from **Node Magnitude inventory** under OpenCode. The
+profile and sealed manifest keep provider `ollama` and the full model name,
+for example `magnitude/hf:magnitudedev/Qwen4-35B-A3B-GGUF/NVFP4/Qwen4-35B-A3B-NVFP4-00001-of-00002.gguf`.
+Only the worker removes the `magnitude/` prefix when addressing its separate
+Magnitude service. Bare `hf:magnitudedev/` names and nested Ollama aliases
+are invalid. An Ollama tag cannot authorize this route. If the model or
+qualification disappears, the server stops suggesting and admitting it.
+Ordinary Ollama model tags continue to work independently.
+
+To roll back, remove Magnitude candidates from active profiles, allow
+in-flight work to finish, and restore the worker's Ollama-only configuration
+before reverting the server.
 
 ## Selection and grants
 
