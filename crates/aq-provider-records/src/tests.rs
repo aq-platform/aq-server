@@ -163,6 +163,11 @@ fn every_catalog_harness_is_generated_and_a_configured_one_is_not_repeated() {
         .collect();
     assert_eq!(names, ["claude", "opencode", "antigravity"]);
     aq_selection::harness_catalog::validate_opencode(&generated.harnesses[1]).unwrap();
+    for source in &generated.sources {
+        if source.harness != "antigravity" {
+            assert_eq!(source.parsers.len(), 1);
+        }
+    }
     let pairs: Vec<_> = (generated.sources.iter())
         .map(|s| (s.provider.as_str(), s.harness.as_str()))
         .collect();
@@ -431,4 +436,80 @@ fn codex_rollout_definitions_pin_the_updated_recipe_and_content_revision() {
     });
     let previous = Digest::of(body.to_string().as_bytes());
     assert_ne!(definition.artifact.version, generated_version(&previous));
+}
+
+#[test]
+fn generated_antigravity_source_preserves_identity_and_accepts_reviewed_stream_usage() {
+    use aq_accounting::wire::{Counter, Counters, UnknownReason};
+    let config = configured(&["claude"]);
+    let records = [record(1, spec("google", "antigravity_oauth_token"))];
+    let generated = generate(&records, &config.base()).unwrap();
+    let composed = compose(None, &records, &generated).unwrap().unwrap();
+    let source = composed.accounting.source("google", "antigravity").unwrap();
+    assert_eq!(
+        json!(source.reference),
+        json!({"id":"aq.accounting.source/google-antigravity","version":"1",
+            "digest":"f89e4a0b032b861e0086118c7675affd4d7da0df1282e6d581947a994793bd20"})
+    );
+    let catalog = aq_harness_catalog::catalog()
+        .harness("antigravity")
+        .unwrap()
+        .observation("google")
+        .unwrap();
+    assert_eq!(source.parsers.len(), 3);
+    assert_eq!(json!(source.parsers[0].parser), json!(catalog.parser));
+    assert_eq!(
+        json!(source.parsers[1].parser),
+        json!({
+            "id":"antigravity-stream-json-1.5.25","version":"0.0.1-engine",
+            "digest":"cbd26f21fec43be8c7c7c2f3035de9638507157f8150d8249c4556d0837d8121"
+        })
+    );
+    assert_eq!(
+        json!(source.parsers[2].parser),
+        json!({
+            "id":"antigravity-stream-json-1.5.25","version":"0.0.1-engine",
+            "digest":"f4464b283dd789de787d8daea2dac782512f04295e318d680130c492516d8bef"
+        })
+    );
+    for authority in &source.parsers {
+        assert_eq!(authority.category_claim, authority.parser);
+        assert_eq!(authority.priority, 1);
+        assert!(authority.complete_accounting_evidence.is_none());
+    }
+    assert_eq!(
+        json!(source.layout.policy),
+        json!({"id":"aq.accounting.layout/google-antigravity","version":"1",
+            "digest":"089ca5cd165e16de3959a3dd0417a99eb27a888adfb41fac6980b7b0f1f7bed6"})
+    );
+    // Pinned CLI fixture F23. Reads are separate from input. Thinking is
+    // already included in output and cannot exceed it.
+    let mut usage = Counters {
+        input: Counter::Known { value: 276 },
+        output: Counter::Known { value: 56 },
+        cache_read: Counter::Known { value: 1024 },
+        cache_write: Counter::Unknown {
+            reason: UnknownReason::Unsupported,
+        },
+        reasoning: Counter::Known { value: 50 },
+    };
+    source.layout.check_counters(&usage).unwrap();
+    usage.reasoning = Counter::Known { value: 57 };
+    assert_eq!(
+        source.layout.check_counters(&usage),
+        Err(aq_accounting::Error::Conflict)
+    );
+
+    // A configured owner policy must remain authoritative even if it omits the engine.
+    let mut owner = composed.accounting.sources.clone();
+    owner[0].parsers.truncate(1);
+    let generated = generate(
+        &records,
+        &Base {
+            sources: &owner,
+            ..config.base()
+        },
+    )
+    .unwrap();
+    assert!(generated.sources.is_empty());
 }

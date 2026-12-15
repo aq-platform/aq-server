@@ -204,21 +204,49 @@ fn harness(out: &mut Generated, h: &aq_harness_catalog::Harness, c: &Composite<'
     Ok(())
 }
 
-/// How a parser's token counts nest, by catalog observation source. Claude
-/// and Codex are the values the owner's configured sources used; OpenCode's
-/// session DTO and Antigravity's stream (Gemini usage metadata) report cache
-/// reads and reasoning as separate counts, except that Gemini's prompt count
-/// includes cached tokens.
+/// How a parser's token counts nest, by catalog observation source.
 fn layout_flags(source: &str) -> Option<(bool, bool, bool)> {
+    // Antigravity 1.5.25 F23 reports input net of cache reads and output
+    // including thinking. The upstream Gemini counters have different semantics.
+    if source == "antigravity_stream_json1525" {
+        return Some((false, false, true));
+    }
     let flags = [
         ("claude_", (false, false, true)),
         ("codex_", (true, false, true)),
         ("open_code_", (false, false, false)),
-        ("antigravity_", (true, false, false)),
     ];
     (flags.iter())
         .find(|(prefix, _)| source.starts_with(prefix))
         .map(|(_, f)| *f)
+}
+
+/// Additional engine builds reviewed against the released CLI streams.
+/// Keep the catalog's original parser as the source descriptor. Neither an
+/// enrolled worker nor its release manifest can grant parser authority here.
+fn antigravity_engines(
+    h: &aq_harness_catalog::Harness,
+    observation: &aq_harness_catalog::Observation,
+) -> &'static [&'static str] {
+    let parser = &observation.parser;
+    if h.name != "antigravity"
+        || h.cli_version != "1.5.25"
+        || h.bundle.binary_sha256
+            != "f3eb9b40b736feb411c086e41f2bb314af91470c60d4fe1973125482f983e449"
+        || observation.provider != "google"
+        || observation.source != "antigravity_stream_json1525"
+        || parser.id != "antigravity-stream-json-1.5.25"
+        || parser.version != "0.1.0"
+        || parser.digest != "c4d6318ab08b98703edcd464a7fb571e93a1644c3bed192e51da3ba0b7a9266e"
+    {
+        return &[];
+    }
+    &[
+        // aq-worker 61d4371b and 16ac98e9
+        "cbd26f21fec43be8c7c7c2f3035de9638507157f8150d8249c4556d0837d8121",
+        // aq-worker 2c8b835b
+        "f4464b283dd789de787d8daea2dac782512f04295e318d680130c492516d8bef",
+    ]
 }
 
 /// The accounting source of (`provider`, `h`) from the catalog's observation,
@@ -253,11 +281,23 @@ fn sources(
     };
     let flags = json!([cache_read, cache_write, reasoning]);
     let parser = reference(&observation.parser);
+    let authority = |parser: &Value| {
+        json!({
+            "parser": parser, "category_claim": parser, "priority": 1,
+            "complete_accounting_evidence": null
+        })
+    };
+    let mut parsers = vec![authority(&parser)];
+    for digest in antigravity_engines(h, observation) {
+        parsers.push(authority(&json!({
+            "id": observation.parser.id, "version": "0.0.1-engine", "digest": digest
+        })));
+    }
     let value = json!({
         "provider": provider,
         "harness": h.name,
         "reference": {"id": format!("aq.accounting.source/{name}"), "version": "1",
-            "digest": descriptor("source", parser.clone())?},
+            "digest": descriptor("source", parser)?},
         "layout": {
             "policy": {"id": format!("aq.accounting.layout/{name}"), "version": "1",
                 "digest": descriptor("layout", flags)?},
@@ -265,8 +305,7 @@ fn sources(
             "input_includes_cache_write": cache_write,
             "output_includes_reasoning": reasoning,
         },
-        "parsers": [{"parser": parser, "category_claim": parser, "priority": 1,
-            "complete_accounting_evidence": null}],
+        "parsers": parsers,
     });
     out.push(
         serde_json::from_value(value).map_err(|e| invalid(format!("accounting source: {e}")))?,
@@ -310,4 +349,34 @@ pub fn compose(
         ))
     })?;
     Ok(Some(config))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changed_catalog_entries_do_not_inherit_engine_authority() {
+        let h = aq_harness_catalog::catalog()
+            .harness("antigravity")
+            .unwrap();
+        for field in [
+            "/name",
+            "/cli_version",
+            "/bundle/binary_sha256",
+            "/observations/0/provider",
+            "/observations/0/source",
+            "/observations/0/parser/id",
+            "/observations/0/parser/version",
+            "/observations/0/parser/digest",
+        ] {
+            let mut changed = json!(h);
+            *changed.pointer_mut(field).unwrap() = json!("other");
+            let changed: aq_harness_catalog::Harness = serde_json::from_value(changed).unwrap();
+            assert!(
+                antigravity_engines(&changed, &changed.observations[0]).is_empty(),
+                "{field}"
+            );
+        }
+    }
 }
