@@ -683,10 +683,10 @@ async fn older_missing_source_requires_an_exact_current_base_and_no_prior_branch
         .unwrap();
     assert_eq!(bound.head, base);
     tx.commit().await.unwrap();
-    check_missing_head_redispatch(&f, &report).await;
+    check_missing_head_redispatch(&f, &report, None).await;
 }
 
-async fn check_missing_head_redispatch(f: &Fixture, report: &ResultReport) {
+async fn check_missing_head_redispatch(f: &Fixture, report: &ResultReport, prior: Option<Uuid>) {
     use aq_delivery::retained_publication::{authorize_redispatch, identity};
     let pool = f.db.pool().await;
     let id = report.report_id;
@@ -719,10 +719,34 @@ async fn check_missing_head_redispatch(f: &Fixture, report: &ResultReport) {
     let retry = async |actor| authorize_redispatch(&pool, &retained, Uuid::new_v4(), actor).await;
     // A generic policy decision with no missing-head evidence is protected.
     assert!(retry(f.actor).await.is_err());
+    observe_missing_head(f, id).await;
+    assert!(retry(Uuid::nil()).await.is_err());
+    if let Some(prior) = prior {
+        // Recording an exact base must not become a permanent bypass. The
+        // explicit redispatch checks prior grants again before clearing a hold.
+        for lease in [Some(&f.profiled.source.base.hex), None] {
+            sqlx::query("UPDATE delivery_git_grants SET lease=$2 WHERE attempt_id=$1")
+                .bind(prior)
+                .bind(lease)
+                .execute(&pool)
+                .await
+                .unwrap();
+            if lease.is_some() {
+                assert!(retry(f.actor).await.is_err());
+            }
+        }
+    }
+    let receipt = retry(f.actor).await.unwrap();
+    assert_eq!(receipt["state"], "queued");
+    assert_eq!(receipt["hold_cleared"], true);
+}
+
+async fn observe_missing_head(f: &Fixture, id: Uuid) {
+    let pool = f.db.pool().await;
     let ns = Uuid::new_v4();
     sqlx::query("INSERT INTO playbook_namespaces(namespace_id,generation,name,workspace_id,project_id,owner_user_id,catalog_digest,source_digest)
         VALUES($1,1,'delivery-test',$1,$2,$3,repeat('a',64),repeat('b',64))")
-        .bind(ns).bind(retained.project_id).bind(f.actor).execute(&pool).await.unwrap();
+        .bind(ns).bind(f.selection.lineage.project_id).bind(f.actor).execute(&pool).await.unwrap();
     sqlx::query("INSERT INTO playbook_grants(grant_id,namespace_id,generation,revision,owner_user_id,scope,expires_at_ms,payload_digest)
         VALUES($1,$1,1,1,$2,'{}',1,repeat('a',64))")
         .bind(ns).bind(f.actor).execute(&pool).await.unwrap();
@@ -732,8 +756,7 @@ async fn check_missing_head_redispatch(f: &Fixture, report: &ResultReport) {
     sqlx::query("INSERT INTO playbook_effects(namespace_id,generation,intent_id,run_id,command_name,request_digest,command_fingerprint,input_digest,grant_id,grant_revision,operation_id,status,receipt,created_at_ms)
         VALUES($1,1,'read','first','work.read',repeat('a',64),repeat('b',64),repeat('c',64),$1,1,$1,'observed',$2,1)")
         .bind(ns).bind(json!({"facts":{"head":"","outcome":"success"}})).execute(&pool).await.unwrap();
-    assert!(retry(Uuid::nil()).await.is_err());
-    let receipt = retry(f.actor).await.unwrap();
-    assert_eq!(receipt["state"], "queued");
-    assert_eq!(receipt["hold_cleared"], true);
 }
+
+#[path = "pushed_ref/lapsed.rs"]
+mod lapsed;

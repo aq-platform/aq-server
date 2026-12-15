@@ -5,7 +5,7 @@ use aq_admission::{
     SessionIdentity,
     transport::{ProcessOutcome, ResultReport},
 };
-use sqlx::PgConnection;
+use sqlx::{Connection, PgConnection};
 
 /// The sandbox driver can push its prepared HEAD even if the harness changed
 /// nothing. Its bounded summary puts the copy-back evidence before free text.
@@ -61,23 +61,38 @@ pub(super) async fn confirm(
         .then(|| serde_json::to_vec(&crate::canonical(&serde_json::to_value(report)?)))
         .transpose()
         .map_err(|_| PushedRefusal::Unavailable)?;
+    // The live header path uses a pooled connection. A redispatch already
+    // owns a transaction, so this becomes a savepoint under the same locks.
+    let mut tx = db.begin().await.map_err(|_| PushedRefusal::Unavailable)?;
+    let db = &mut *tx;
     let row = sqlx::query(
         "SELECT g.repository_id,g.task_ref,g.base,g.lease,
                 (l.execution_spec#>>'{source,repository_binding_generation}')::bigint AS generation
          FROM delivery_git_grants g JOIN execution_attempts a USING(attempt_id)
          JOIN profiled_launches l USING(attempt_id)
+         JOIN profiled_authority_hot h USING(attempt_id)
          WHERE g.attempt_id=$1 AND a.node_id=$2 AND g.lease IS NULL AND NOT g.update_from_main
+           AND a.holds_task AND h.state->'revoked'='false'::jsonb
+           AND h.state->>'cancellation_id' IS NULL AND h.state#>>'{stop,kind}'='stopped'
+           AND h.state#>'{grant,binding}'=l.launch_binding AND l.launch_binding=$6
            AND g.task_ref='refs/heads/aq/'||a.task_id::text
            AND g.base=l.execution_spec#>>'{source,resolved_object,hex}'
            AND g.repository_id::text=l.execution_spec#>>'{source,repository_id}'
-           AND NOT EXISTS(SELECT FROM execution_attempts prior WHERE prior.task_id=a.task_id AND prior.attempt_id<>a.attempt_id)
            AND NOT EXISTS(SELECT FROM delivery_pushed_results WHERE report_id=$3)
            AND CASE WHEN $4 THEN EXISTS(SELECT FROM profiled_result_reports
                   WHERE report_id=$3 AND attempt_id=$1 AND report_bytes=$5)
-                ELSE NOT EXISTS(SELECT FROM profiled_result_reports WHERE report_id=$3) END"
-    ).bind(attempt).bind(node).bind(report.report_id).bind(header.is_none())
-      .bind(stored)
-      .fetch_optional(&mut *db).await.map_err(|_| PushedRefusal::Unavailable)?;
+                ELSE NOT EXISTS(SELECT FROM profiled_result_reports WHERE report_id=$3) END
+         FOR SHARE OF a,h,g,l",
+    )
+    .bind(attempt)
+    .bind(node)
+    .bind(report.report_id)
+    .bind(header.is_none())
+    .bind(stored)
+    .bind(serde_json::json!(report.binding))
+    .fetch_optional(&mut *db)
+    .await
+    .map_err(|_| PushedRefusal::Unavailable)?;
     let Some(row) = row else {
         return Ok(false);
     };
@@ -87,6 +102,9 @@ pub(super) async fn confirm(
     };
     if !expected.valid()
         || header.is_some_and(|h| h.reference != expected.reference || h.head != expected.head)
+        || !clean_history(db, attempt)
+            .await
+            .map_err(|_| PushedRefusal::Unavailable)?
     {
         return Ok(false);
     }
@@ -102,7 +120,90 @@ pub(super) async fn confirm(
     .execute(db)
     .await
     .map_err(|_| PushedRefusal::Unavailable)?;
+    tx.commit().await.map_err(|_| PushedRefusal::Unavailable)?;
     Ok(inserted.rows_affected() == 1)
+}
+
+/// A previous launch may share this original base only if the server fenced
+/// it before Started and released its claim against the exact stop, source
+/// and effect receipts. Any other attempt, including incomplete history or
+/// an unrelated source lineage, keeps the original conservative refusal.
+async fn clean_history(db: &mut PgConnection, attempt: Uuid) -> sqlx::Result<bool> {
+    let priors: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT p.attempt_id FROM execution_attempts a
+         JOIN execution_attempts p USING(task_id)
+         WHERE a.attempt_id=$1 AND p.attempt_id<>a.attempt_id
+         ORDER BY p.attempt_id FOR SHARE OF p",
+    )
+    .bind(attempt)
+    .fetch_all(&mut *db)
+    .await?;
+    for prior in priors {
+        let proven: Option<bool> = sqlx::query_scalar(
+            "SELECT true FROM execution_attempts p JOIN profiled_launches pl USING(attempt_id)
+             JOIN profiled_authority_hot h USING(attempt_id)
+             JOIN profiled_replacement_releases r USING(attempt_id,task_id)
+             JOIN delivery_git_grants pg USING(attempt_id)
+             JOIN profiled_launch_source_exports px USING(attempt_id)
+             JOIN profiled_source_exports e USING(operation_id)
+             JOIN profiled_launch_source_exports x ON x.operation_id=px.operation_id AND x.attempt_id=$1
+             JOIN profiled_launches l ON l.attempt_id=x.attempt_id
+             JOIN delivery_git_grants g ON g.attempt_id=x.attempt_id
+             WHERE p.attempt_id=$2 AND p.kind='profiled_v1' AND NOT p.holds_task
+               AND h.state->>'status'='finished' AND h.state->'revoked'='true'::jsonb
+               AND h.state->>'cancellation_id' IS NULL
+               AND h.state#>'{grant,binding}'=pl.launch_binding
+               AND pl.launch_binding->>'attempt_id'=p.attempt_id::text
+               AND (pl.launch_binding->>'assignment_generation')::bigint
+                   < (l.launch_binding->>'assignment_generation')::bigint
+               AND r.reason='failed_attempt_replacement'
+               AND h.state#>>'{stop,kind}'='not_started'
+               AND h.state#>>'{stop,receipt,id}'=$3||p.attempt_id::text
+               AND h.state#>>'{stop,receipt,digest}'=r.stop_receipt_digest
+               AND h.state#>>'{retention,kind}'='retained'
+               AND h.state#>>'{retention,receipt,id}'='aq.source-export/'||e.operation_id::text
+               AND h.state#>>'{retention,receipt,digest}'=r.retained_source_receipt_digest
+               AND h.state#>>'{effects,kind}'='quiescent'
+               AND h.state#>>'{effects,receipt,id}'='aq.closure-effects/'||p.attempt_id::text
+               AND h.state#>>'{effects,receipt,digest}'=r.effect_reconciliation_receipt_digest
+               AND h.state#>>'{stop,receipt,version}'='1'
+               AND h.state#>>'{effects,receipt,version}'='1'
+               AND h.state#>>'{retention,receipt,version}'='1'
+               AND e.state='verified' AND e.released_at_ms IS NULL AND pl.source_binding=l.source_binding
+               AND pl.execution_spec#>>'{source,project_id}'=e.project_id::text
+               AND l.execution_spec#>>'{source,project_id}'=e.project_id::text
+               AND pl.execution_spec#>>'{source,repository_id}'=pg.repository_id::text
+               AND pl.execution_spec#>>'{source,resolved_object,hex}'=pg.base
+               AND pl.execution_spec#>'{source,policy}'=l.execution_spec#>'{source,policy}'
+               AND pl.execution_spec#>'{source,resolved_object}'=l.execution_spec#>'{source,resolved_object}'
+               AND l.execution_spec#>>'{source,selection,kind}'='immutable'
+               AND l.execution_spec#>'{source,selection,object}'=l.execution_spec#>'{source,resolved_object}'
+               AND convert_from(e.request_bytes,'UTF8')::jsonb#>>'{base,hex}'=pg.base
+               AND convert_from(e.request_bytes,'UTF8')::jsonb->>'repository_id'=pg.repository_id::text
+               AND pl.execution_spec#>'{source,project_revision}'=l.execution_spec#>'{source,project_revision}'
+               AND pl.execution_spec#>'{source,repository_binding_generation}'=l.execution_spec#>'{source,repository_binding_generation}'
+               AND pg.repository_id=g.repository_id AND pg.task_ref=g.task_ref AND pg.base=g.base
+               AND pg.lease IS NULL AND NOT pg.update_from_main
+               AND NOT EXISTS(SELECT FROM delivery_pushed_results WHERE attempt_id=p.attempt_id)
+               AND NOT EXISTS(SELECT FROM profiled_launch_closures WHERE attempt_id=p.attempt_id)
+               AND NOT EXISTS(SELECT FROM task_fresh_starts WHERE attempt_id=p.attempt_id)
+               AND NOT EXISTS(SELECT FROM profiled_stopped_dispositions WHERE attempt_id=p.attempt_id)
+             FOR SHARE OF h,r,pg,pl,px,e,x,l,g"
+        ).bind(attempt).bind(prior).bind(aq_machine_control::lapse::RECEIPT)
+         .fetch_optional(&mut *db).await?;
+        if proven != Some(true)
+            || aq_machine_control::closed_launch::used(db, prior)
+                .await
+                .map_err(|e| match e {
+                    aq_machine_control::Error::Db(db) => db,
+                    other => sqlx::Error::Protocol(other.to_string()),
+                })?
+                .is_some()
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Only an old missing-head hold with new, exact source evidence is eligible.
@@ -123,12 +224,16 @@ pub(crate) async fn repaired_base(db: &mut PgConnection, id: Uuid) -> sqlx::Resu
              WHERE o.engine_receipt#>>'{result_ready,result_id}'=r.report_id::text
                AND o.status='engine_accepted' AND e.status='observed'
                AND e.command_name='work.read' AND e.receipt#>>'{facts,head}'=''
-               AND e.receipt#>>'{facts,outcome}'='success')",
+               AND e.receipt#>>'{facts,outcome}'='success') FOR SHARE OF g,p",
     )
     .bind(id)
-    .fetch_optional(db)
+    .fetch_optional(&mut *db)
     .await?;
-    Ok(bytes
+    let Some(report) = bytes
         .and_then(|b| serde_json::from_slice::<ResultReport>(&b).ok())
-        .is_some_and(|r| eligible(&r)))
+        .filter(eligible)
+    else {
+        return Ok(false);
+    };
+    clean_history(db, report.binding.attempt_id).await
 }
