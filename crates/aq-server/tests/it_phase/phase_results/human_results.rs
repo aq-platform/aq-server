@@ -624,7 +624,7 @@ async fn opt_in_phase_metadata_refuses_changed_nominal_terminal_origin() {
 }
 #[tokio::test]
 async fn phase_result_without_uploads_lists_an_empty_media_page() {
-    // QA RA-03: media association was 404 for every phase-origin (MS1) result.
+    // QA RA-03: media association was 404 for every phase-origin (AQ) result.
     use aq_server::result_media::{config::MediaConfig, runtime::Runtime};
     use std::os::unix::fs::PermissionsExt;
     let (f, report) = Box::pin(ready()).await;

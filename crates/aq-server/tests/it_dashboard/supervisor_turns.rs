@@ -25,6 +25,7 @@ mod inbox;
 mod login;
 mod owner;
 mod owner_gates;
+mod panes;
 mod stream;
 struct Fixture {
     db: Arc<TestDb>,

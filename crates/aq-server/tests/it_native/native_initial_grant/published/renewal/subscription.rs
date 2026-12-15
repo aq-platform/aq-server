@@ -135,7 +135,10 @@ async fn configured_file_rotation_refuses_renewal() {
         .unwrap();
     std::fs::write(&path, b"operator rotated login").unwrap();
     let mut config = (*c.case.env.env.state.config).clone();
-    config.intelligence = Some(Arc::new(registry.config.clone().load().unwrap()));
+    crate::common::selection::replace_startup_registry(
+        &mut config,
+        registry.config.clone().load().unwrap(),
+    );
     c.case.env.env.state.config = Arc::new(config);
     let (status, reply) = send(&c, &next(&c, &r)).await;
     assert_eq!(status, StatusCode::CONFLICT, "{reply:?}");

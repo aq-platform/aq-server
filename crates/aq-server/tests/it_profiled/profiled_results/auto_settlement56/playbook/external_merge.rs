@@ -111,7 +111,7 @@ impl GitHubAdapter for Forge {
         _: MergeMethod,
         _: &str,
         _: &str,
-        _: QueueWait,
+        _: QueueWait<'_>,
     ) -> GitHubResult<MergeOutcome> {
         no_write()
     }
@@ -225,6 +225,10 @@ struct Case {
 impl Case {
     async fn new() -> Self {
         let env = Box::pin(auto_env("not_required", axum::http::StatusCode::OK)).await;
+        Self::from_env(env).await
+    }
+
+    async fn from_env(env: AutoEnv) -> Self {
         let pool = env.f.db.pool().await;
         let report = env.report.report_id;
         let project = env.f.selection.lineage.project_id;
@@ -640,3 +644,6 @@ async fn external_merge_supersedes_an_unissued_first_publication() {
 mod renumbered;
 #[path = "external_merge/stuck_merge.rs"]
 mod stuck_merge;
+
+#[path = "external_merge/receipt_replay.rs"]
+mod receipt_replay;

@@ -31,7 +31,7 @@ fn reporting() -> ArtifactRef {
 }
 async fn enable(case: &mut common::native_offer::Case, include_startup: bool) {
     let recipe = reference("aq.codex-result-local-recipe", b"fixture recipe");
-    let profile = "codex-0.166-trusted-node-named-readonly-result-local-v1";
+    let profile = "codex-trusted-node-named-readonly-result-local-v1";
     enable_as(
         case,
         include_startup,
@@ -68,7 +68,7 @@ async fn enable_as(
     let mut registry = config.intelligence.as_ref().unwrap().config.clone();
     registry.revision += 1;
     registry.qualified_harnesses[0].adapter = adapter.clone();
-    config.intelligence = Some(Arc::new(registry.load().unwrap()));
+    common::selection::replace_startup_registry(&mut config, registry.load().unwrap());
     config.profiled_execution = Some(Arc::new(profiled));
     case.env.env.state.config = Arc::new(config);
     let app = aq_server::build_admin_router(case.env.env.state.clone());
@@ -239,7 +239,7 @@ async fn docker_local_codex_adapter_publishes_the_reporting_instruction_once() {
     let mut case = common::native_offer::setup().await;
     let recipe = pinned_codex_recipe();
     let selected = (
-        "codex-0.166-docker-local-result-local-v1",
+        "codex-docker-local-result-local-v1",
         "aq.codex-docker-result-local-adapter",
         recipe,
     );
@@ -262,7 +262,7 @@ async fn docker_local_codex_profile_under_another_adapter_publishes_no_offer() {
         b"fixture recipe",
     );
     let selected = (
-        "codex-0.166-docker-local-result-local-v1",
+        "codex-docker-local-result-local-v1",
         "aq.codex-result-local-adapter",
         recipe,
     );

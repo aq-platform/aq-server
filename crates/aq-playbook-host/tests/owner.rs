@@ -64,6 +64,13 @@ async fn actual_engine_install_admit_tick_inspect_and_explicit_stop() {
         .unwrap();
     assert_eq!(page["items"][0]["id"], run.as_str());
     assert_eq!(page["items"][0]["status"], "completed");
+    #[cfg(feature = "scoped_playbooks")]
+    assert_eq!(
+        page["items"][0].get("output"),
+        Some(&serde_json::Value::Null)
+    );
+    #[cfg(not(feature = "scoped_playbooks"))]
+    assert!(page["items"][0].get("output").is_none());
     owner.call(Request::Stop, DEADLINE).await.unwrap();
     assert!(matches!(
         owner.call(Request::Tick { now_ms: 3 }, DEADLINE).await,
@@ -482,4 +489,85 @@ async fn wait_until_retired(owner: &Owner) {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
     panic!("queued stop did not retire owner");
+}
+
+#[cfg(feature = "scoped_playbooks")]
+#[tokio::test]
+async fn scoped_run_output_survives_engine_settlement_in_history() {
+    use aq_playbooks_runner::{InspectionKind, InspectionQuery};
+    let owner = Owner::start("output".into(), HostLimits::default(), || {
+        Ok(MemoryStorage::default())
+    })
+    .await
+    .unwrap();
+    let mut content = artifact().content;
+    content
+        .playbook
+        .entries
+        .get_mut("main")
+        .unwrap()
+        .outcomes
+        .insert("ok".into(), Schema::string(32));
+    content.playbook.steps.get_mut("done").unwrap().op = Operation::Return {
+        outcome: "ok".into(),
+        output: Expr::literal(serde_json::json!("finished")),
+    };
+    let a = Artifact::seal(content).unwrap();
+    let digest = a.digest.clone();
+    owner
+        .call(
+            Request::Install {
+                artifact: Box::new(a),
+            },
+            DEADLINE,
+        )
+        .await
+        .unwrap();
+    owner
+        .call(
+            Request::Activate {
+                binding: "test".into(),
+                artifact: digest,
+                authority: common::authority(),
+            },
+            DEADLINE,
+        )
+        .await
+        .unwrap();
+    let admitted = owner
+        .call(
+            Request::Admit {
+                binding: "test".into(),
+                entry: "main".into(),
+                input: serde_json::Value::Null,
+                authority: common::authority(),
+                now_ms: 1,
+            },
+            DEADLINE,
+        )
+        .await
+        .unwrap();
+    let run = admitted.as_str().unwrap().to_owned();
+    owner
+        .call(Request::Tick { now_ms: 2 }, DEADLINE)
+        .await
+        .unwrap();
+    let page = owner
+        .call(
+            Request::Inspect {
+                query: InspectionQuery {
+                    kind: InspectionKind::Runs,
+                    run: Some(run),
+                    after: None,
+                    limit: 1,
+                },
+            },
+            DEADLINE,
+        )
+        .await
+        .unwrap();
+    assert_eq!(page["items"][0]["status"], "completed");
+    assert_eq!(page["items"][0]["outcome"], "ok");
+    assert_eq!(page["items"][0]["output"], "finished");
+    owner.call(Request::Stop, DEADLINE).await.unwrap();
 }

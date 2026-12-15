@@ -10,6 +10,8 @@ import tomllib
 from pathlib import Path
 
 PACKAGES = ("aq-manual-session", "aq-agent-channel", "aq-handoff-note")
+AQ_PROTOCOL = tomllib.loads((Path(__file__).resolve().parents[1] / 'Cargo.toml').read_text())[
+    'workspace']['dependencies']['aq-protocol']
 
 
 def manifest(source, workspace):
@@ -23,8 +25,11 @@ def manifest(source, workspace):
             if 'path' in dependency:
                 if key not in ('aq-session-host', 'aq-protocol'):
                     continue
-                dependency['path'] = '../' + {
-                    'aq-session-host': 'aq-session-host-0.1.7', 'aq-protocol': 'aq-protocol-0.1.5'}[key]
+                dependency['path'] = '../aq-session-host-0.1.7'
+                if key == 'aq-protocol':
+                    # aq-server's own pin, which may be newer than the archive's.
+                    dependency['path'] = '../' + Path(AQ_PROTOCOL['path']).name
+                    dependency['version'] = AQ_PROTOCOL['version']
             rendered = '{ ' + ', '.join(k + ' = ' + json.dumps(v) for k, v in dependency.items()) + ' }'
         else:
             continue

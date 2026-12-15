@@ -3,7 +3,66 @@ use super::*;
 fn valid_binding(value: &str) -> bool {
     (1..=128).contains(&value.len()) && !value.contains('\0')
 }
+fn declares_event(
+    artifact: &aq_playbook_host::model::Artifact,
+    event: &aq_playbook_host::model::EventContract,
+) -> bool {
+    artifact
+        .content
+        .registry
+        .events
+        .get(&event.name)
+        .is_some_and(|candidate| {
+            #[cfg(feature = "scoped_playbooks")]
+            {
+                aq_playbook_host::project_scopes::event(candidate.clone())
+                    == aq_playbook_host::project_scopes::event(event.clone())
+            }
+            #[cfg(not(feature = "scoped_playbooks"))]
+            {
+                candidate == event
+            }
+        })
+}
 impl Driver {
+    #[cfg(not(feature = "scoped_playbooks"))]
+    pub(crate) async fn publish_family(
+        &self,
+        artifacts: &[aq_playbook_host::model::Artifact],
+        removed: &[String],
+        grant: Uuid,
+        revision: i64,
+    ) -> Result<()> {
+        let _guard = self.binding_gate.lock().await;
+        let authority = self
+            .service
+            .active_authority(&self.runtime, grant, revision)
+            .await?;
+        let set = aq_playbook_host::BindingSet {
+            artifacts: artifacts.to_vec(),
+            removed: removed.to_vec(),
+            authority,
+            now_ms: self.service.current_time(),
+        };
+        self.owner
+            .call(
+                Request::PublishBindings { set: Box::new(set) },
+                self.deadline,
+            )
+            .await
+            .map_err(host_error)?;
+        for artifact in artifacts {
+            self.installed(artifact).await;
+            self.service
+                .binding_activated(&artifact.content.playbook.id, &artifact.digest)
+                .await?;
+        }
+        for binding in removed {
+            self.service.binding_deactivated(binding).await?;
+        }
+        Ok(())
+    }
+
     pub async fn install(&self, artifact: aq_playbook_host::model::Artifact) -> Result<()> {
         let registered = artifact.clone();
         self.owner
@@ -20,16 +79,19 @@ impl Driver {
     }
     /// What an install the engine committed means for the server: its
     /// definition view and the event consumers it declares.
-    async fn installed(&self, artifact: &aq_playbook_host::model::Artifact) {
+    pub(super) async fn installed(&self, artifact: &aq_playbook_host::model::Artifact) {
         let event = crate::playbooks::review_domain::graph_operation_event();
-        let consumer = artifact.content.registry.events.get(&event.name) == Some(&event);
+        let consumer = declares_event(artifact, &event);
         let completed = crate::playbooks::review_domain::task_completed_event();
-        let settlement_consumer =
-            artifact.content.registry.events.get(&completed.name) == Some(&completed);
+        let settlement_consumer = declares_event(artifact, &completed);
         let schedule_consumer = self.service.profile
             == crate::playbooks::review_domain::CatalogProfile::Monitoring6
-            && artifact.content.registry.events.get("aq.signal.reported")
-                == self.service.registry().events.get("aq.signal.reported");
+            && self
+                .service
+                .registry()
+                .events
+                .get("aq.signal.reported")
+                .is_some_and(|event| declares_event(artifact, event));
         // G11 X30/X32 read model only: a registry failure leaves the run's
         // definition view null and never refuses an owner-committed install.
         if self.service.register_definition(artifact).await.is_err() {
@@ -246,7 +308,7 @@ impl Driver {
         }
     }
 
-    #[cfg(feature = "playbook_calls")]
+    #[cfg(not(feature = "scoped_playbooks"))]
     pub(crate) async fn active_artifacts(
         &self,
         bindings: &[String],

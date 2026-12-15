@@ -58,6 +58,8 @@ struct Message {
     cursor: String,
     author: Human,
     body: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    task_references: Vec<aq_human_work::task_references::Reference>,
     body_digest: String,
     created_at_ms: u64,
     /// X5: pinned context refs; omitted when the message has none.
@@ -89,6 +91,8 @@ struct Post {
     cursor: String,
     author: SupervisorAuthor,
     body: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    task_references: Vec<aq_human_work::task_references::Reference>,
     body_digest: String,
     created_at_ms: u64,
     attachments: Vec<Value>,
@@ -158,6 +162,7 @@ fn message(row: sqlx::postgres::PgRow, id: Uuid) -> Result<Message> {
         },
         body_digest: hash(body.as_bytes()),
         body,
+        task_references: vec![],
         created_at_ms: at as u64,
         context,
         attachments,
@@ -356,6 +361,7 @@ fn post(row: sqlx::postgres::PgRow, id: Uuid) -> Result<(Position, Post)> {
             },
             body_digest: hash(body.as_bytes()),
             body,
+            task_references: vec![],
             created_at_ms: at as u64,
             attachments,
             logical_admission: "queued",
@@ -373,12 +379,21 @@ impl History {
     ) -> Result<Vec<(Position, Item)>> {
         let mut bytes = serde_json::to_vec(self).map_err(|_| unavailable())?.len() + 256;
         let mut page = Vec::new();
-        for (at, item) in merged {
+        for (at, mut item) in merged {
             if page.len() >= usize::from(limit) {
                 self.has_more = true;
                 break;
             }
-            let size = serde_json::to_vec(&item).map_err(|_| unavailable())?.len() + 1;
+            let mut size = serde_json::to_vec(&item).map_err(|_| unavailable())?.len() + 1;
+            if page.is_empty() && bytes.checked_add(size).is_none_or(|n| n > PAGE_BYTES) {
+                // Optional links must not make an otherwise readable message
+                // too large for even a one-item page.
+                match &mut item {
+                    Item::Human(m) => m.task_references.clear(),
+                    Item::Posted(m) => m.task_references.clear(),
+                }
+                size = serde_json::to_vec(&item).map_err(|_| unavailable())?.len() + 1;
+            }
             if bytes.checked_add(size).is_none_or(|n| n > PAGE_BYTES) {
                 self.has_more = true;
                 break;
@@ -396,6 +411,7 @@ impl History {
     }
 }
 pub(super) async fn history(
+    State(state): State<AppState>,
     Extension(service): Extension<Arc<Service>>,
     RequireOwner(user): RequireOwner,
     Path(id): Path<Uuid>,
@@ -429,7 +445,42 @@ pub(super) async fn history(
                 .map_err(db)?;
         through.max(anchored.unwrap_or(0))
     };
-    let merged = history_items(&mut tx, id, bound, through, limit, forward).await?;
+    let mut merged = history_items(&mut tx, id, bound, through, limit, forward).await?;
+    tx.commit().await.map_err(db)?;
+    // Enrichment is optional. Never make durable history depend on Graph,
+    // and never resolve against a partial catalog after a failed read.
+    let has_candidates = merged.iter().any(|(_, item)| {
+        let body = match item {
+            Item::Human(m) => &m.body,
+            Item::Posted(m) => &m.body,
+        };
+        // The resolver accepts only IDs/prefixes with at least eight hex digits.
+        body.as_bytes()
+            .windows(8)
+            .any(|w| w.iter().all(u8::is_ascii_hexdigit))
+    });
+    if has_candidates
+        && let Ok(Ok(tasks)) = tokio::time::timeout(
+            Duration::from_millis(1500),
+            crate::agent_access::human::task_references::catalog(
+                &state,
+                &user,
+                service.pool.clone(),
+            ),
+        )
+        .await
+    {
+        for (_, item) in &mut merged {
+            match item {
+                Item::Human(m) => {
+                    m.task_references = aq_human_work::task_references::resolve(&m.body, &tasks)
+                }
+                Item::Posted(m) => {
+                    m.task_references = aq_human_work::task_references::resolve(&m.body, &tasks)
+                }
+            }
+        }
+    }
     let mut result = History {
         contract: CONTRACT,
         conversation,
@@ -441,7 +492,6 @@ pub(super) async fn history(
         has_more: false,
     };
     let page = result.page(merged, limit, forward)?;
-    tx.commit().await.map_err(db)?;
     result.items = page.into_iter().map(|(_, item)| item).collect();
     if serde_json::to_vec(&result)
         .map_err(|_| unavailable())?

@@ -76,7 +76,8 @@ fn matching_scope(
     model: &str,
 ) -> Option<String> {
     let scope = &o.scope;
-    let matches = matches!(o.source, ObservationSource::Operator { .. })
+    let matches = o.antigravity_quota.is_none()
+        && matches!(o.source, ObservationSource::Operator { .. })
         && scope.node_id.is_none()
         && scope.provider == credential.provider
         && scope.credential_profile == credential.profile

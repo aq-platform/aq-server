@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 [features]
+scoped_playbooks = []
 default = ["supervisor_full_access"]
 # Supervisors get full access (owner scope and registry), including read-only
 # code access through aq-git (`/v1/supervisor/git`); off by default.
@@ -17,6 +18,7 @@ serde_json.workspace = true
 sqlx.workspace = true
 sqlx-postgres.workspace = true
 tokio.workspace = true
+tracing.workspace = true
 tower = { workspace = true, optional = true }
 uuid.workspace = true
 aq-role-settings = { path = "../aq-role-settings" }

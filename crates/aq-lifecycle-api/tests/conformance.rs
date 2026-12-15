@@ -2,6 +2,28 @@
 mod support;
 use aq_lifecycle_api::*;
 use support::*;
+
+#[test]
+fn continuation_lookup_requires_an_explicit_identity() {
+    use aq_lifecycle_api::server::{ContinuationIdentity, ContinuationLookup, ContinuationRequest};
+
+    let fixtures = support::server::fixtures();
+    let lookup: ContinuationLookup =
+        serde_json::from_value(fixtures["continuation_lookup"].clone()).unwrap();
+    let found: ContinuationIdentity =
+        serde_json::from_value(fixtures["continuation_identity"].clone()).unwrap();
+    let attach: ContinuationRequest =
+        serde_json::from_value(fixtures["continuation_request"].clone()).unwrap();
+    assert_eq!(found.continuation_id, Some(attach.continuation_id));
+    assert_eq!(lookup.successor, attach.successor);
+    assert_eq!(lookup.fresh_offer_digest, attach.fresh_offer_digest);
+
+    let ordinary: ContinuationIdentity =
+        serde_json::from_value(fixtures["continuation_identity_without_handoff"].clone()).unwrap();
+    assert_eq!(ordinary.continuation_id, None);
+    assert!(serde_json::from_str::<ContinuationIdentity>("{}").is_err());
+}
+
 #[test]
 fn server_input_fence_and_fixture_conformance() {
     use aq_lifecycle_api::{

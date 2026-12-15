@@ -15,6 +15,18 @@ use uuid::Uuid;
 pub enum OfferRefusal {
     /// A bounded Graph Context omitted relationships; no offer can be composed.
     ContextTruncated,
+    /// A schema-3 node cannot serve the selected CLI from a verified bundle.
+    NodeHarnessBundleUnavailable {
+        machine: String,
+        cli: String,
+        reason: String,
+    },
+    #[serde(rename = "node_opencode_route_unavailable")]
+    NodeOpenCodeRouteUnavailable {
+        node_id: Uuid,
+        provider: String,
+        model: String,
+    },
     /// The assembled startup text is `bytes` long; `limit` is the smaller of
     /// the execution profile's `startup_context_bytes` (`profile_limit`) and
     /// the startup ceiling Setting (`project_ceiling`, so named since before
@@ -39,6 +51,15 @@ pub enum OfferRefusal {
     },
     SourceObservation {
         reason: SourceFailure,
+    },
+    HostedWorkspaceCapacityUnavailable,
+    HostedEnvironmentIdentityConflict {
+        environment: String,
+    },
+    RouteApprovalMissing,
+    /// The selected profile cannot expand the actual grant or provision tools.
+    RouteToolUnavailable {
+        tool: String,
     },
     /// Spec 0017 §5.4: `environment` lacks the `missing` labels of the
     /// task's `aq:needs`.
@@ -275,10 +296,18 @@ impl OfferRefusal {
     pub fn code(&self) -> &'static str {
         match self {
             Self::ContextTruncated => "context_truncated",
+            Self::NodeHarnessBundleUnavailable { .. } => "node_harness_bundle_unavailable",
+            Self::NodeOpenCodeRouteUnavailable { .. } => "node_opencode_route_unavailable",
             Self::StartupOverLimit { .. } => "startup_over_limit",
             Self::PlatformTextMissing { .. } => "platform_text_missing",
             Self::DeliveryAncestry { .. } => "delivery_ancestry_wait",
             Self::SourceObservation { .. } => "source_observation",
+            Self::RouteApprovalMissing => "route_approval_missing",
+            Self::RouteToolUnavailable { .. } => "route_tool_unavailable",
+            Self::HostedWorkspaceCapacityUnavailable => "hosted_workspace_capacity_unavailable",
+            Self::HostedEnvironmentIdentityConflict { .. } => {
+                "hosted_environment_identity_conflict"
+            }
             #[cfg(feature = "project_environments")]
             Self::EnvironmentMissingCapability { .. } => "environment_missing_capability",
             #[cfg(feature = "project_environments")]
@@ -299,6 +328,19 @@ impl OfferRefusal {
     }
     pub fn message(&self) -> String {
         match self {
+            Self::NodeHarnessBundleUnavailable {
+                machine,
+                cli,
+                reason,
+            } => format!("Waiting for {cli} on machine {machine}: {reason}."),
+            Self::NodeOpenCodeRouteUnavailable {
+                node_id,
+                provider,
+                model,
+            } => {
+                let source = if aq_profiles::roles::magnitude::reserved(model) { "Magnitude" } else { provider };
+                format!("AQ skipped node {node_id} because the node does not advertise OpenCode on {source} for model `{model}`.")
+            }
             Self::ContextTruncated => "Graph Context is truncated; readiness is unknown.".into(),
             Self::StartupOverLimit {
                 bytes,
@@ -328,6 +370,12 @@ impl OfferRefusal {
                 wait.message()
             ),
             Self::SourceObservation { reason } => reason.message().into(),
+            Self::RouteApprovalMissing => "Check that the level allows automatic routing and a candidate is approved for this route's risk and capabilities in Settings.".into(),
+            Self::RouteToolUnavailable { tool } => format!(
+                "This route requires {tool}. Check the task's workspace, execution environment and role permissions."
+            ),
+            Self::HostedEnvironmentIdentityConflict { environment } => format!("AQ has already used {environment} for a different environment definition. An owner must approve a new, unused version of the admitted PostgreSQL 17 image in the project settings."),
+            Self::HostedWorkspaceCapacityUnavailable => "AQ is waiting for a Git Home worktree and a qualified multi-UID rootless DockerLocal worker with workspace bind paths and the admitted PostgreSQL 17 template ready on its current boot.".into(),
             #[cfg(feature = "project_environments")]
             Self::EnvironmentMissingCapability {
                 environment,
@@ -475,13 +523,13 @@ pub async fn clear(pool: &PgPool, task: Uuid) {
 
 /// Composition resolves startup refusals. Keep an ancestry wait until the
 /// current Graph prerequisites and the exact export pass the publication fence,
-/// and keep source and slot refusals until an offer is published.
+/// and keep source, slot and hosted workspace refusals until publication.
 pub async fn clear_after_compose(pool: &PgPool, task: Uuid) {
     clear_matching(pool, task, false).await;
 }
 
 async fn clear_matching(pool: &PgPool, task: Uuid, include_ancestry: bool) {
-    let cleared = sqlx::query("DELETE FROM task_offer_refusals WHERE task_id=$1 AND ($2 OR refusal->>'code' NOT IN ('delivery_ancestry_wait','slot_resources_short','source_observation'))")
+    let cleared = sqlx::query("DELETE FROM task_offer_refusals WHERE task_id=$1 AND ($2 OR refusal->>'code' NOT IN ('delivery_ancestry_wait','slot_resources_short','source_observation','hosted_workspace_capacity_unavailable'))")
         .bind(task)
         .bind(include_ancestry)
         .execute(pool)

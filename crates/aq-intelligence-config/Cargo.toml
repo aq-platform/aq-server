@@ -8,6 +8,7 @@ description = "Startup-owned intelligence configuration (moved out of the aq-ser
 [dependencies]
 aq-accounting = { path = "../aq-accounting", version = "=0.1.0" }
 aq-selection = { path = "../aq-selection", version = "=0.1.5" }
+aq-harness-catalog.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
@@ -18,6 +19,10 @@ nix.workspace = true
 zeroize = "1"
 anyhow.workspace = true
 thiserror.workspace = true
+
+tar.workspace = true
+regex.workspace = true
+flate2 = "1"
 
 [dev-dependencies]
 toml.workspace = true

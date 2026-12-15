@@ -227,3 +227,58 @@ async fn attach_graph(f: &mut common::profiled::Fixture, origin: String, dir: &s
         .unwrap(),
     ));
 }
+
+/// A pending question about no task (a supervisor's question about a worker,
+/// 2026-12-10) is listed like any other instead of panicking the read.
+#[tokio::test]
+async fn overview_lists_a_pending_question_without_a_task() {
+    use serde_json::json;
+    use uuid::Uuid;
+    let f = common::profiled::fixture().await;
+    common::profiled::insert(&f).await;
+    let pool = f.db.pool().await;
+    let decision = Uuid::new_v4();
+    let now = (f.state.clock)().timestamp_millis();
+    let options =
+        json!([{"option_id":"c1","label":"Restart it"},{"option_id":"c2","label":"Leave it"}]);
+    sqlx::query(
+        "INSERT INTO question_decisions(decision_id,operation_id,project_id,workspace_id,task_id,
+            question,question_digest,subject_revision,decision_revision,state,expires_at_ms,
+            created_at_ms,options,asked_by,recommended_option_id)
+         VALUES($1,$2,$3,$4,NULL,'Restart the stuck worker?','digest','1',1,'pending',$5,$6,$7,
+            'global_supervisor','c1')",
+    )
+    .bind(decision)
+    .bind(Uuid::new_v4())
+    .bind(f.selection.lineage.project_id)
+    .bind(Uuid::new_v4())
+    .bind(now + 3_600_000)
+    .bind(now)
+    .bind(options)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let app = aq_server::build_admin_router(f.state.clone());
+    let (status, overview) = read(&app, "/api/v1/overview").await;
+    assert_eq!(status, StatusCode::OK, "{overview}");
+    let item = overview["data"]["attention"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["subject"]["id"] == json!(decision))
+        .unwrap_or_else(|| panic!("question not listed: {overview}"));
+    assert_eq!(item["kind"], "question", "{item}");
+    assert!(item["question"].get("task_id").is_none(), "{item}");
+    assert_eq!(item["question"]["text"], "Restart the stuck worker?");
+    assert_eq!(
+        item["question"]["choices"],
+        json!(["Restart it", "Leave it"])
+    );
+    let questions = overview["data"]["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["source"] == "questions")
+        .unwrap();
+    assert_eq!(questions["coverage"]["state"], "complete", "{questions}");
+}

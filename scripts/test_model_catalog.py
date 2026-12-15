@@ -23,6 +23,12 @@ class CatalogTests(unittest.TestCase):
   self.assertEqual(catalog.suggestions([first,again,other]),[
    {'provider':'openai','model':'gpt-x','harness':'codex','source':'Codex CLI','observed_at':'2026-11-16T00:00:00Z'},
    {'provider':'openai','model':'gpt-x','harness':'opencode','source':'OpenCode public metadata'}])
+ def test_local_ollama_keeps_the_worker_tag_and_needs_tool_support(self):
+  choices=[]
+  data=[{'name':'qwen3.5:9b','details':{'capabilities':['completion','tools']}},
+        {'name':'plain','details':{'capabilities':['completion']}}]
+  catalog.append_ollama(choices,{'ollama':{'data':data,'observed_at':None}})
+  self.assertEqual([(c['provider'],c['model']) for c in choices],[('ollama','qwen3.5:9b')])
  def test_non_tool_and_embedding_only_models_are_excluded(self):
   data={'google':{'models':{'embedding':{'tool_call':False},'image-only':{'tool_call':True,'modalities':{'input':['image']}}}}}
   self.assertEqual(catalog.public_choices(data,None),[])

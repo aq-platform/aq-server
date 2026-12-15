@@ -15,10 +15,10 @@ pub(super) struct MergeTarget<'a> {
     pub(super) repo: &'a GitHubRepository,
     pub(super) head: &'a str,
     pub(super) base: &'a str,
-    pub(super) queue: QueueWait,
+    pub(super) queue: QueueWait<'a>,
 }
 impl MergeTarget<'_> {
-    fn moved(&self, actual: &str) -> MergeOutcome {
+    pub(super) fn moved(&self, actual: &str) -> MergeOutcome {
         MergeOutcome::Refused {
             reason: MergeRefusal::HeadMoved,
             message: format!("head is {actual}, expected {}", self.head),
@@ -95,12 +95,49 @@ impl MergeTarget<'_> {
         if let Some(outcome) = self.inspect(&pull)? {
             return Ok(outcome);
         }
+        // GitHub Free private repositories cannot enforce required checks
+        // at merge time. Revalidate the exact head before dispatch.
+        if s.app.client().dotcom {
+            let private = pull
+                .base
+                .repo
+                .as_ref()
+                .and_then(|r| r.private)
+                .ok_or_else(|| {
+                    GitHubApiError::Protocol("missing base repository visibility".into())
+                })?;
+            if private && let Some(outcome) = s.private_merge_guard(&pull).await? {
+                return Ok(match outcome {
+                    MergeOutcome::ChecksPending { message } if self.queue.give_up => {
+                        MergeOutcome::NotMergeable { message }
+                    }
+                    other => other,
+                });
+            }
+        }
         // Behind is no obstacle to a merge queue: it merges onto the base it builds.
         if let Some(outcome) = self.through_queue(s, &pull, observation).await? {
             return Ok(outcome);
         }
+        if !matches!(self.queue.action, QueueAction::Normal) {
+            return Ok(MergeOutcome::NotMergeable {
+                message: "the base no longer requires the merge queue".into(),
+            });
+        }
         if pull.mergeability(PullRequestState::Open) == Mergeability::Behind {
             return Ok(MergeOutcome::Behind);
+        }
+        if let Some(outcome) = self.migration_order(s, observation, &pull.base.sha).await? {
+            return Ok(outcome);
+        }
+        if !observation.reserve_dispatch().await? {
+            return Ok(if self.queue.give_up {
+                MergeOutcome::NotMergeable {
+                    message: "the approved merge was already dispatched".into(),
+                }
+            } else {
+                MergeOutcome::Queued
+            });
         }
         let body = json!({"merge_method": method.as_str(), "sha": self.head});
         let merged: GitHubResult<MergeResponse> = s
@@ -117,6 +154,18 @@ impl MergeTarget<'_> {
             Some(outcome) => Ok(outcome),
             None => Ok(self.refused(s, message, observation).await),
         }
+    }
+
+    pub(super) async fn migration_order(
+        &self,
+        s: &Session<'_>,
+        observation: &MergeObservation,
+        base: &str,
+    ) -> GitHubResult<Option<MergeOutcome>> {
+        if !observation.verify_migrations {
+            return Ok(None);
+        }
+        s.migration_order(self.head, base).await
     }
 }
 

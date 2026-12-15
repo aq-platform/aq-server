@@ -1,6 +1,6 @@
 {
   "git": {
-    "sha1": "e0ef3e2bfc7746ee88760f3652ad9d5a3ca9ea14"
+    "sha1": "0342db018a654e005098aaa7bbf5714f969b56f8"
   },
   "path_in_vcs": "crates/aq-worker-protocol"
 }

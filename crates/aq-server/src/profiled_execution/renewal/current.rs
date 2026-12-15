@@ -64,13 +64,18 @@ pub async fn fence_locked(
     )?;
     crate::project_bindings::fence_for_offer(state, tx, fresh).await?;
     let registry_revision = crate::intelligence::fence_current_registry(state, tx).await?;
-    let loaded = state.config.intelligence.as_ref().ok_or_else(invalid)?;
-    let index = authorized_credential_index(loaded, p, request)?;
+    let loaded = state.intelligence().ok_or_else(invalid)?;
+    let index = authorized_credential_index(&loaded, p, request)?;
     // C5b: a refreshed version of the same login is continuity; an operator
     // replace or a rotated configured file is not (credential identity).
     ensure(
-        crate::profiled_execution::login_refresh::continuous_locked(tx, loaded, index, &p.material)
-            .await?,
+        crate::profiled_execution::login_refresh::continuous_locked(
+            tx,
+            &loaded,
+            index,
+            &p.material,
+        )
+        .await?,
     )?;
     let (snapshot, revision, time) =
         load_inventory_locked(state, tx, request, p, &loaded.config.qualified_harnesses).await?;

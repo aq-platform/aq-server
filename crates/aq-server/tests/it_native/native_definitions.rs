@@ -214,3 +214,51 @@ async fn concurrent_changed_definitions_cannot_claim_same_identity_version() {
     );
     assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM admission_artifacts WHERE descriptor#>>'{artifact,id}'='synthetic-concurrent-definition'").fetch_one(&pool).await.unwrap(),1);
 }
+
+#[test]
+fn dashboard_policy_matches_legacy_registration_and_refuses_substitutions() {
+    use aq_delivery::repository_onboarding::{
+        derived,
+        projects::{Registration, validation_body},
+    };
+    use serde_json::json;
+    let op = Uuid::from_u128(11);
+    let project = derived(op, "project");
+    let repo = derived(op, "repository");
+    let request: Registration = serde_json::from_value(json!({
+        "operation_id":op,"mode":"existing","name":"Project",
+        "github":{"owner":"owner","name":"project"},"credential_profile":"aq-github-app",
+        "default_role":"developer","default_intelligence":"standard-high","environment":"sandbox"
+    }))
+    .unwrap();
+    let fields = request.request().template;
+    let policy = &fields["policy"];
+    // Fixed SHA-256 of the compact, sorted public ceilings in the original
+    // dashboard v1 registration. Existing projects keep their stored pins.
+    assert_eq!(
+        policy["digest"],
+        "8791f31f0f0e9faaaa20d967c880ed7d59465a2792d2a8d0b485a83b03edacef"
+    );
+    let pin = ArtifactRef {
+        id: Text::new(policy["identity"].as_str().unwrap()).unwrap(),
+        version: Text::new(policy["revision"].as_str().unwrap()).unwrap(),
+        digest: serde_json::from_value(policy["digest"].clone()).unwrap(),
+    };
+    let ceilings = &fields["ceilings"];
+    let body = validation_body(project, repo, &pin, ceilings).unwrap();
+    Definition::new(pin.clone(), ArtifactKind::Definition, body).unwrap();
+    assert!(validation_body(Uuid::new_v4(), repo, &pin, ceilings).is_none());
+    assert!(validation_body(project, Uuid::new_v4(), &pin, ceilings).is_none());
+    let mut other = pin.clone();
+    other.id = Text::new("unknown-role-policy").unwrap();
+    assert!(validation_body(project, repo, &other, ceilings).is_none());
+    other = pin.clone();
+    other.version = Text::new("2").unwrap();
+    assert!(validation_body(project, repo, &other, ceilings).is_none());
+    let mut forged = ceilings.clone();
+    forged["memory_bytes"] = json!(1);
+    other = pin;
+    other.digest = Digest::of(&serde_json::to_vec(&forged).unwrap());
+    assert!(validation_body(project, repo, &other, ceilings).is_none());
+    assert!(validation_body(project, repo, &other, &forged).is_none());
+}

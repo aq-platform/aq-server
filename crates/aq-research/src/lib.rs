@@ -14,4 +14,6 @@
 pub mod base;
 pub mod output;
 pub mod plan;
+#[cfg(feature = "research_loops")]
+pub use aq_delivery::project_execution;
 pub mod summary;

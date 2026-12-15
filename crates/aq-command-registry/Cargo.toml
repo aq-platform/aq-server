@@ -6,11 +6,15 @@ publish = false
 description = "The AQ command registry (spec 0006 §4): command specs, per-principal dispatch, discovery, commands.json and the route classification"
 
 [features]
+scoped_playbooks = ["aq-agent-grants/scoped_playbooks"]
 default = ["supervisor_full_access"]
 # Supervisors use the owner bridge and command registry by default.
 supervisor_full_access = []
 # Spec 0017: the agent's `environment.try` commands. Off by default.
 project_environments = ["aq-agent-grants/project_environments"]
+# Spec 0022 §2: the owner's provider.add/remove/list/show. Off by default.
+provider_records = []
+research_loops = []
 
 [dependencies]
 aq-agent-grants = { path = "../aq-agent-grants", version = "=0.1.0" }

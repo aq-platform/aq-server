@@ -117,6 +117,8 @@ pub enum Error {
     DeadlineElapsed,
     #[error("playbook_identity_conflict")]
     Conflict,
+    #[error("playbook_publication_held")]
+    PublicationHeld,
     #[error("playbook_capacity_exhausted")]
     Overloaded,
     #[error("playbook_runtime_fenced")]
@@ -163,9 +165,10 @@ impl Error {
             Error::DeadlineExpired | Error::DeadlineElapsed => FailureClass::Timeout,
             Error::Forbidden | Error::Fenced => FailureClass::StaleAuthority,
             Error::Overloaded | Error::Unknown => FailureClass::Unavailable,
-            Error::Invalid | Error::Conflict | Error::RollbackUnavailable(_) => {
-                FailureClass::Permanent
-            }
+            Error::Invalid
+            | Error::Conflict
+            | Error::PublicationHeld
+            | Error::RollbackUnavailable(_) => FailureClass::Permanent,
         }
     }
 }
@@ -546,7 +549,12 @@ pub fn grant_actor(value: &Authority) -> Result<(Uuid, i64)> {
     if id.is_nil() || revision <= 0 {
         return Err(Error::Forbidden);
     }
-    if value.actor != authority(id, revision).actor || value.scope != "project" {
+    let project = cfg!(feature = "scoped_playbooks")
+        && value.scope.strip_prefix("project:").is_some_and(|raw| {
+            raw.parse::<Uuid>()
+                .is_ok_and(|id| !id.is_nil() && id.to_string() == raw)
+        });
+    if value.actor != authority(id, revision).actor || (value.scope != "project" && !project) {
         return Err(Error::Forbidden);
     }
     Ok((id, revision))
@@ -570,7 +578,7 @@ impl IntoResponse for Error {
             Error::Forbidden | Error::DeadlineExpired | Error::DeadlineElapsed => {
                 StatusCode::NOT_FOUND
             }
-            Error::Conflict | Error::Fenced => StatusCode::CONFLICT,
+            Error::Conflict | Error::PublicationHeld | Error::Fenced => StatusCode::CONFLICT,
             Error::RollbackUnavailable(ref artifact) => {
                 return (
                     StatusCode::CONFLICT,
@@ -624,5 +632,26 @@ mod failure_class_tests {
             aq_playbook_host::HOST_DEADLINE_EXPIRED
         );
         assert_eq!(FailureClass::StaleAuthority.as_str(), "stale_authority");
+    }
+}
+
+#[test]
+fn grant_actor_recognizes_only_canonical_enabled_project_scopes() {
+    let id = Uuid::from_u128(23);
+    let mut grant = authority(id, 1);
+    assert_eq!(grant_actor(&grant).unwrap(), (id, 1));
+    grant.scope = format!("project:{id}");
+    assert_eq!(
+        grant_actor(&grant).is_ok(),
+        cfg!(feature = "scoped_playbooks")
+    );
+    for bad in [
+        "project:",
+        "project:untrusted",
+        "project:00000000-0000-0000-0000-000000000000",
+        "project:00000000000000000000000000000001",
+    ] {
+        grant.scope = bad.into();
+        assert!(grant_actor(&grant).is_err());
     }
 }

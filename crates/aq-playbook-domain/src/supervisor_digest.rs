@@ -5,8 +5,9 @@
 //! means. [`store`] gathers the rows and runs the tick that delivers digests.
 use crate::{Result, delivery_store::SUPERVISOR_MESSAGE_BYTES};
 use aq_role_settings::supervisor::SupervisorLimits;
+use aq_row_retention::observation_quota::Pressure;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use uuid::Uuid;
 
 #[cfg(feature = "project_environments")]
@@ -17,6 +18,8 @@ pub mod store;
 pub struct WorkerScope<'a> {
     pub projects: &'a aq_project_policy::ProjectConfig,
     pub offline_after_secs: u64,
+    #[cfg(feature = "project_environments")]
+    pub boot: Option<&'a aq_environments::BootEnvironments<'a>>,
 }
 
 const MINUTE_MS: i64 = 60_000;
@@ -51,12 +54,15 @@ pub struct ActiveAttempt {
     pub project: Uuid,
     pub task: Uuid,
     pub attempt: Uuid,
+    pub node: Uuid,
     /// The newest session progress event, command or commit, else the start.
     pub active_at_ms: i64,
     /// The stall ladder's rung for the attempt, when it has an episode.
     pub stall_rung: Option<String>,
     /// Whether telemetry was enrolled, rather than merely configured.
     pub observation_enrolled: bool,
+    /// The worker last contacted AQ on the launch boot within the offline window.
+    pub worker_heartbeating: bool,
     /// The server's terminal refusal of the attempt's current observation
     /// source, when it has one: its records are dropped from then on.
     pub observation_refusal: Option<ObservationRefusal>,
@@ -198,6 +204,8 @@ pub struct Sources {
     pub active: Vec<ActiveAttempt>,
     /// Recent worker ingress refusals make a lack of progress inconclusive.
     pub telemetry_degraded: bool,
+    pub observation_quota: HashMap<Uuid, Pressure>,
+    pub quota_refused_nodes: BTreeSet<Uuid>,
     pub failures: Vec<StepFailures>,
     pub running: Vec<RunningOperation>,
     pub holds: Vec<Hold>,
@@ -231,6 +239,7 @@ pub enum Signal {
     NeverStarted,
     NoProgress,
     ObservationGap,
+    ObservationQuota,
     MergeQueue,
     WorkerAvailability,
     IdleSlots,
@@ -251,6 +260,7 @@ impl Signal {
             Self::NeverStarted => "Attempts that never started",
             Self::NoProgress => "Tasks without progress",
             Self::ObservationGap => "Observation gaps",
+            Self::ObservationQuota => "Observation quota",
             Self::MergeQueue => "Merge queue and CI",
             Self::WorkerAvailability => "Worker slot availability",
             Self::IdleSlots => "Idle slots while work is ready",
@@ -278,6 +288,8 @@ impl Signal {
             Self::NeverStarted => "attempts never started",
             Self::ObservationGap if one => "observation gap",
             Self::ObservationGap => "observation gaps",
+            Self::ObservationQuota if one => "observation quota finding",
+            Self::ObservationQuota => "observation quota findings",
             Self::NoProgress if one => "task without progress",
             Self::NoProgress => "tasks without progress",
             Self::MergeQueue if one => "result waiting to merge",
@@ -515,7 +527,15 @@ fn project_findings(
         }
     }
     for a in sources.active.iter().filter(|a| mine(a.project)) {
+        let quota_blocked = observation_quota_finding(out, a, sources);
         if reached(now, a.active_at_ms, limits.digest_no_progress_ms) {
+            if let Some(r) = &a.observation_refusal {
+                out.push(refused_observations(a, r, now));
+                continue;
+            }
+            if quota_blocked {
+                continue;
+            }
             if sources.telemetry_degraded {
                 out.push(finding(
                     Signal::ObservationGap,
@@ -530,7 +550,7 @@ fn project_findings(
                 ));
                 continue;
             }
-            if !a.observation_enrolled {
+            if !a.observation_enrolled && !a.worker_heartbeating {
                 out.push(finding(
                     Signal::ObservationGap,
                     "no_observation_source",
@@ -541,8 +561,20 @@ fn project_findings(
                 ));
                 continue;
             }
-            if let Some(r) = &a.observation_refusal {
-                out.push(refused_observations(a, r, now));
+            if !a.observation_enrolled {
+                out.push(finding(
+                    Signal::NoProgress,
+                    "no harness activity observed on a heartbeating worker",
+                    Some(a.project),
+                    a.task.to_string(),
+                    (1, a.active_at_ms),
+                    format!(
+                        "Task {} attempt {} has had no observed harness activity for {} while the worker continues to heartbeat.",
+                        a.task,
+                        a.attempt,
+                        age(now - a.active_at_ms)
+                    ),
+                ));
                 continue;
             }
             let cause = match &a.stall_rung {
@@ -567,6 +599,45 @@ fn project_findings(
     for c in sources.completions.iter().filter(|c| mine(c.project)) {
         throughput(out, Some(c.project), (c.recent, c.baseline), limits);
     }
+}
+
+fn observation_quota_finding(out: &mut Vec<Finding>, a: &ActiveAttempt, sources: &Sources) -> bool {
+    let pressure = sources.observation_quota.get(&a.node).copied();
+    let refused = sources.quota_refused_nodes.contains(&a.node);
+    let exhausted = refused || pressure.is_some_and(Pressure::exhausted);
+    if exhausted || pressure.is_some() {
+        let detail = if let Some(p) = pressure {
+            format!(
+                "{} {} in use, {} retained, limit {}",
+                p.used, p.resource, p.retained, p.limit
+            )
+        } else {
+            "a recent observation upload exceeded the available quota".to_owned()
+        };
+        let (cause, effect) = if exhausted {
+            (
+                "observation_quota_exhausted",
+                "Observation delivery may be delayed",
+            )
+        } else {
+            (
+                "observation_quota_released",
+                "Finished attempts released quota for live observations",
+            )
+        };
+        out.push(finding(
+            Signal::ObservationQuota,
+            cause,
+            Some(a.project),
+            a.task.to_string(),
+            (1, a.active_at_ms),
+            format!(
+                "task {}, attempt {}, node {}: {detail}. {effect}.",
+                a.task, a.attempt, a.node
+            ),
+        ));
+    }
+    exhausted
 }
 
 /// An attempt whose observation source the server refused: an observation

@@ -57,16 +57,7 @@ impl FreshReservation {
         // Exactly this source is already being exported or reconciled by a live
         // owner: one more full bundle reservation would only add pressure.
         let request = &encoded.request;
-        let source = storage::pressure::Source {
-            project: request.project_id,
-            repository: request.repository_id,
-            binding_generation: request.binding_generation,
-            base: &request.base.hex,
-        };
-        let busy = storage::pressure::in_flight(tx, &source, request.operation_id);
-        if let Some(other) = busy.await.map_err(database)? {
-            return Err(super::in_flight(other));
-        }
+        check_flight(tx, request).await?;
         self.admission.check_fresh(now)?;
         let staging = &self.staging;
         let project = encoded.request.project_id;
@@ -84,11 +75,47 @@ impl FreshReservation {
         Ok(staging.reserved)
     }
 }
+
+async fn check_flight(conn: &mut sqlx::PgConnection, request: &Request) -> Result<(), AppError> {
+    let source = storage::pressure::Source {
+        project: request.project_id,
+        repository: request.repository_id,
+        binding_generation: request.binding_generation,
+        base: &request.base.hex,
+    };
+    if let Some(other) = storage::pressure::in_flight(conn, &source, request.operation_id)
+        .await
+        .map_err(database)?
+    {
+        return Err(super::in_flight(other));
+    }
+    Ok(())
+}
+
+/// Another poll may have started exporting while the original intent had no
+/// owner. The caller now owns the original operation before resuming its I/O.
+pub(in crate::profiled_execution) async fn check_replay_flight(
+    state: &AppState,
+    token: &ReservedExport,
+) -> Result<(), AppError> {
+    let mut conn = state.store.pool.acquire().await.map_err(database)?;
+    check_flight(&mut conn, token.request()).await
+}
+
 pub async fn reserve(state: &AppState, request: Request) -> Result<Reservation, AppError> {
-    reserve_with_observation(state, request, None).await
+    reserve_inner(state, request, None).await
 }
 
 pub(in crate::profiled_execution) async fn reserve_with_observation(
+    state: &AppState,
+    request: Request,
+    observation: crate::profiled_execution::artifacts::Retain<'_>,
+    _slot: &tokio::sync::SemaphorePermit<'_>,
+) -> Result<Reservation, AppError> {
+    reserve_inner(state, request, Some(observation)).await
+}
+
+async fn reserve_inner(
     state: &AppState,
     request: Request,
     observation: Option<crate::profiled_execution::artifacts::Retain<'_>>,
@@ -117,7 +144,7 @@ pub(in crate::profiled_execution) async fn reserve_with_observation(
     // A fresh reservation is only useful when its export can start now: one
     // made while every bulk slot is busy stays pending, charged, until it is
     // reconciled (2026-12-07: 15 such reservations held a project).
-    if runtime.bulk().available_permits() == 0 {
+    if observation.is_none() && runtime.bulk().available_permits() == 0 {
         return Err(AppError::SourceObservation(
             aq_role_settings::refusals::SourceFailure::ExportCapacityBusy,
         ));
@@ -141,7 +168,7 @@ pub(in crate::profiled_execution) async fn reserve_with_observation(
         .profiled_execution
         .as_deref()
         .ok_or_else(unavailable)?;
-    let admission = Admission::load(&mut tx, config, &encoded.request).await?;
+    let admission = Admission::load(&mut tx, state, config, &encoded.request).await?;
     let charged = FreshReservation { admission, staging }
         .charge(&mut tx, state, &encoded)
         .await?;

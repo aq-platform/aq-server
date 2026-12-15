@@ -242,7 +242,10 @@ async fn after_a_restart_the_active_playbooks_are_installed_and_activated_again(
     let engine = host.engine.lock().unwrap();
     assert!(engine.installed.contains(&digest));
     assert_eq!(engine.activations, [(BINDING.to_string(), digest)]);
-    assert_eq!(engine.granted, 1);
+    assert_eq!(
+        engine.granted,
+        usize::from(!cfg!(feature = "scoped_playbooks"))
+    );
 }
 
 #[test]

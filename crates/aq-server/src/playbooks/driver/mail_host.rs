@@ -18,6 +18,25 @@ pub(super) struct MailHost {
     pub(super) lose_host_reply: Arc<Mutex<Option<String>>>,
 }
 impl DomainHost for MailHost {
+    #[cfg(feature = "scoped_playbooks")]
+    fn set_run_root(&mut self, root: &str) -> bool {
+        let context = self.handle.block_on(async {
+            let project = self.service.run_project(root).await?;
+            self.service.inspection_namespace(Some(project)).await
+        });
+        match context {
+            Ok(namespace) => {
+                self.service.execution_project = Some(namespace.project_id);
+                self.service.execution_workspace = Some(namespace.workspace_id);
+                true
+            }
+            Err(_) => {
+                self.service.execution_project = None;
+                self.service.execution_workspace = None;
+                false
+            }
+        }
+    }
     fn plugin_lookup_failed(
         &self,
         intent: &Intent,
@@ -36,8 +55,32 @@ impl DomainHost for MailHost {
     fn transition_time(&self, _: i64) -> i64 {
         self.service.current_time()
     }
+    fn dispatch_hold(&mut self, intent: &Intent, refusal: &Intent) -> DispatchResult {
+        let cause = aq_playbook_domain::host_rejection::classify(refusal.reason.as_deref());
+        self.dispatch_diagnosed(intent, Some(&cause.detail(&refusal.command.name)))
+    }
     fn set_mode(&mut self, mode: HostMode) {
         self.mode = mode
+    }
+    #[cfg(feature = "scoped_playbooks")]
+    fn retained_delivery_completion(
+        &mut self,
+        root: &str,
+        intent: &Intent,
+        completion: &aq_playbook_host::model::EventContract,
+    ) -> Option<(String, serde_json::Value)> {
+        let (id, revision) = grant_actor(&intent.authority).ok()?;
+        let command = super::super::host_adapters::HostIntent::new(id, revision, intent);
+        let answer = self
+            .handle
+            .block_on(self.service.retained_delivery_completion(
+                &self.runtime,
+                root,
+                command,
+                completion,
+            ))
+            .ok()?;
+        Some((answer.outcome, answer.output))
     }
     fn reconcile_delivery(&mut self, intent: &Intent) -> Option<DispatchResult> {
         let command = intent.command.name.as_str();
@@ -67,7 +110,7 @@ impl DomainHost for MailHost {
         let received_ms = self.service.current_time();
         let (result, path) = match grant_actor(&intent.authority) {
             Ok(grant) => (
-                self.dispatch_adapter(intent, grant, false, received_ms),
+                self.dispatch_adapter(intent, grant, false, received_ms, None),
                 DispatchPath::UnavailablePlugin,
             ),
             Err(_) => (grant_refused(), DispatchPath::GrantBinding),
@@ -100,12 +143,7 @@ impl Host for MailHost {
     /// that is not a completion or an admission gets one diagnostic line
     /// here, whichever branch gave it (task f2779dda).
     fn dispatch(&mut self, intent: &Intent) -> DispatchResult {
-        // The host's own clock when it took the command: the engine stamps
-        // dispatch and answer with the one time it read before dispatch.
-        let received_ms = self.service.current_time();
-        let (result, path) = self.answer(intent, received_ms);
-        self.diagnose(intent, &result, path, received_ms);
-        result
+        self.dispatch_diagnosed(intent, None)
     }
     fn reconcile(&mut self, intent: &Intent) -> DispatchResult {
         if self.mode != HostMode::Reconcile {
@@ -190,15 +228,27 @@ impl Host for MailHost {
     }
 }
 impl MailHost {
+    fn dispatch_diagnosed(&mut self, intent: &Intent, detail: Option<&str>) -> DispatchResult {
+        // The engine stamps dispatch and answer with the one time the host read here.
+        let received_ms = self.service.current_time();
+        let (result, path) = self.answer(intent, received_ms, detail);
+        self.diagnose(intent, &result, path, received_ms);
+        result
+    }
     /// Which branch answers `intent`, and its answer. A refused grant
     /// binding answers before any branch is called, with the answer each
     /// branch gave for it before.
-    fn answer(&mut self, intent: &Intent, received_ms: i64) -> (DispatchResult, DispatchPath) {
+    fn answer(
+        &mut self,
+        intent: &Intent,
+        received_ms: i64,
+        detail: Option<&str>,
+    ) -> (DispatchResult, DispatchPath) {
         let Ok((id, revision)) = grant_actor(&intent.authority) else {
             return (grant_refused(), DispatchPath::GrantBinding);
         };
         if self.host_command(intent) {
-            let result = self.dispatch_adapter(intent, (id, revision), true, received_ms);
+            let result = self.dispatch_adapter(intent, (id, revision), true, received_ms, detail);
             return (result, DispatchPath::HostAdapter);
         }
         if intent.command.name == "decision.request" {
@@ -241,11 +291,12 @@ impl MailHost {
         (id, revision): (Uuid, i64),
         plugin_available: bool,
         received_ms: i64,
+        detail: Option<&str>,
     ) -> DispatchResult {
         let mut result = self.handle.block_on(async {
             if plugin_available {
                 self.service
-                    .host_dispatch(&self.runtime, id, revision, intent)
+                    .dispatch_with_detail(&self.runtime, id, revision, intent, detail)
                     .await
             } else {
                 self.service

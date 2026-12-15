@@ -340,7 +340,7 @@ async fn a_held_behind_green_pr_rejoins_only_under_a_merge_queue() {
                 &target(),
                 &json!({"pull_request":7,"required":required}),
                 &sha('b'),
-                false,
+                crate::commands::HeldHead::CurrentOrDescendant,
             )
             .await;
         assert_eq!(passed, rejoins);

@@ -2,7 +2,11 @@
 //! Worker bearer credentials only. The batch route enrolls only catalog-derived
 //! sources for the caller's own attempts; workers never supply source policy.
 use super::*;
-use crate::{admin_api::ApiJson, authz::CurrentUser, error::AppError};
+use crate::{
+    admission::telemetry::TelemetryJson as ApiJson,
+    authz::{CurrentUser, RequireOwner},
+    error::AppError,
+};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, Query, State},
@@ -41,8 +45,21 @@ pub fn transport_routes(mut state: AppState) -> Router<AppState> {
             "/v1/worker/observations/transport",
             post(transport_mutation).get(transport_status),
         )
+        .route(
+            "/v1/worker/observations/transport/cursor-gap",
+            post(cursor_gap),
+        )
         .layer(DefaultBodyLimit::max(aq_observation_admission::MAX_BYTES))
         .with_state(state)
+}
+async fn cursor_gap(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ApiJson(gap): ApiJson<aq_observation_admission::CursorGap>,
+) -> std::result::Result<axum::http::StatusCode, AppError> {
+    let node = crate::worker_api::authenticate_context(&state, &headers).await?;
+    transport::recovery::report(&state, &node, &gap).await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
 }
 async fn transport_mutation(
     State(state): State<AppState>,
@@ -64,8 +81,12 @@ async fn transport_status(
     ))
 }
 pub fn admin_routes(mut state: AppState) -> Router<AppState> {
+    let recovery = Router::new()
+        .route("/api/observations/transport/recover", post(recover_cursor))
+        .with_state(state.clone());
     state.store = state.store.observation_read_view();
     Router::new()
+        .merge(recovery)
         .route("/api/observations/sessions/{attempt}/events", get(events))
         .route("/api/observations/sessions/{attempt}/usage", get(usage))
         .route(
@@ -73,6 +94,22 @@ pub fn admin_routes(mut state: AppState) -> Router<AppState> {
             get(super::activity::read),
         )
         .with_state(state)
+}
+async fn recover_cursor(
+    State(state): State<AppState>,
+    RequireOwner(owner): RequireOwner,
+    crate::admin_api::ApiJson(request): crate::admin_api::ApiJson<
+        transport::recovery::RecoveryRequest,
+    >,
+) -> std::result::Result<PrivateJson<transport::recovery::RecoveryReceipt>, AppError> {
+    if aq_supervisor_control::read::acting_supervisor().is_some() {
+        return Err(AppError::Forbidden(
+            "observation cursor recovery requires the owner".into(),
+        ));
+    }
+    Ok(no_store(
+        transport::recovery::recover(&state, owner.id, request).await?,
+    ))
 }
 async fn events(
     State(state): State<AppState>,
@@ -102,7 +139,8 @@ impl From<Error> for AppError {
             Error::Limit(message) => Self::ObservationQuota(message),
             Error::Invalid => Self::BadRequest("invalid observation document".into()),
             Error::Authority(v) => v.into(),
-            Error::Database(_) => Self::Internal,
+            Error::Database(error) => crate::error::db(error),
+            Error::Authentication(error) => error,
         }
     }
 }
@@ -143,17 +181,34 @@ async fn batch(
     for attempt in attempts {
         // A limit refusal is reported as itself, not as "source not admitted".
         let enrolled = catalog::register_attempt(&state, attempt, Some(node.id())).await;
-        if let Err(limit @ Error::Limit(_)) = enrolled {
+        if let Err(error) = enrolled {
+            // Scope refusals stay per-source; unavailable infrastructure must
+            // leave this batch pending rather than acknowledging lost events.
+            if !matches!(
+                error,
+                Error::Limit(_)
+                    | Error::Capacity
+                    | Error::Database(_)
+                    | Error::Authority(authority::AuthorityError::Database(_))
+                    | Error::Authentication(_)
+            ) {
+                continue;
+            }
             return Err(batch_refusal(
                 Some(node.id()),
                 "source_enrollment",
-                limit.into(),
+                error.into(),
             ));
         }
     }
     let receipt = ingest_authenticated(&state, &node, &packet)
         .await
         .map_err(|error| batch_refusal(Some(node.id()), "batch_ingest", error.into()))?;
+    for source in &receipt.refused_sources {
+        tracing::warn!(node_id = %batch.node_id, boot_id = %batch.boot_id,
+            reason = ?source.reason, source_id = %source.source_id,
+            "telemetry source refused");
+    }
     Ok(no_store(receipt))
 }
 

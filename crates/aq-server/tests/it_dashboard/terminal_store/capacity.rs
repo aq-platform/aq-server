@@ -1,6 +1,123 @@
 use super::*;
 
 #[tokio::test]
+async fn gap_only_uploads_keep_the_stall_sample_fresh_until_output_stops() {
+    use aq_server::stall::{
+        engine::{Ports, Target},
+        ladder::{self, Episode, Intent},
+        policy::ExecutionPolicy,
+        ports::DbPorts,
+    };
+    use aq_session_protocol::{OutputGap, SessionIdentity};
+    use common::native_started;
+    use std::sync::atomic::Ordering;
+
+    let (mut f, start) = native_started::setup(true).await;
+    native_started::activate_observation_transport(&f).await;
+    let auth = native_started::context(&f).await;
+    let receipt = aq_server::profiled_execution::started::record(&f.state, &auth, &start)
+        .await
+        .unwrap();
+    let (_dir, r) = relay_fixture(&mut f, receipt.authority_revision_at_record).await;
+    register(&f, &r).await;
+    let node = authenticated(&f).await;
+    let pool = f.db.pool().await;
+    let SessionIdentity::Remote {
+        session_id,
+        assignment_generation,
+        ..
+    } = r.terminal.session
+    else {
+        unreachable!()
+    };
+    let target = Target {
+        attempt_id: start.binding.attempt_id,
+        session_id,
+        task_id: f.selection.lineage.task_id,
+        project_id: f.selection.lineage.project_id,
+        workspace_id: f.selection.lineage.workspace_id,
+        generation: assignment_generation,
+    };
+    let ports = DbPorts {
+        state: f.state.clone(),
+    };
+    let policy = ExecutionPolicy::v1();
+    let heartbeat = async |now: u64| {
+        f.time.store(now as i64, Ordering::SeqCst);
+        f.state
+            .store
+            .record_heartbeat(f.node.node_id, "fixture-worker", 2, (f.state.clock)())
+            .await
+            .unwrap();
+    };
+    let read_output = async || {
+        sqlx::query_as::<_, (i64, i64)>("SELECT last_output_at_ms,last_output_sequence FROM terminal_sessions WHERE terminal_id=$1")
+            .bind(r.terminal.terminal_id).fetch_one(&pool).await.unwrap()
+    };
+
+    let mut startup = empty_upload(&r, 0);
+    startup.frames = vec![output_frame(&r, b"startup")];
+    aq_server::terminal::peer::upload(&f.state, &node, &startup)
+        .await
+        .unwrap();
+    assert_eq!(read_output().await, (NOW as i64, 1));
+
+    // The worker still reads bytes after renderer inconsistency, but ships
+    // advancing gap ranges with no replayable frames or snapshots.
+    let mut last_upload = NOW;
+    let mut through = 1;
+    for _ in 0..128 {
+        last_upload += 60_000;
+        heartbeat(last_upload).await;
+        let mut upload = empty_upload(&r, 0);
+        upload.gaps = vec![OutputGap {
+            terminal: r.terminal.clone(),
+            first_missing: through + 1,
+            last_missing: through + 3,
+        }];
+        through += 3;
+        let ack = aq_server::terminal::peer::upload(&f.state, &node, &upload)
+            .await
+            .unwrap();
+        assert_eq!(ack.exchange_id, upload.exchange_id);
+        assert_eq!(read_output().await, (last_upload as i64, through as i64));
+        let evidence = ports.evidence(&target, &policy, last_upload).await.unwrap();
+        assert_eq!(evidence.silence_since_ms, Some(last_upload));
+    }
+    assert!(last_upload - NOW > policy.silence_bound_ms);
+
+    // A newer watermark can arrive after a backwards clock adjustment.
+    f.time.store(last_upload as i64 - 1, Ordering::SeqCst);
+    let mut upload = empty_upload(&r, 0);
+    through += 1;
+    upload.gaps = vec![OutputGap {
+        terminal: r.terminal.clone(),
+        first_missing: through,
+        last_missing: through,
+    }];
+    aq_server::terminal::peer::upload(&f.state, &node, &upload)
+        .await
+        .unwrap();
+    assert_eq!(read_output().await, (last_upload as i64, through as i64));
+
+    let silent = last_upload + policy.silence_bound_ms;
+    heartbeat(silent).await;
+    // A retry and a metadata-only acknowledgment carry no new output.
+    aq_server::terminal::peer::upload(&f.state, &node, &upload)
+        .await
+        .unwrap();
+    aq_server::terminal::peer::control_upload(&f.state, &node, &empty_upload(&r, 0))
+        .await
+        .unwrap();
+    assert_eq!(read_output().await, (last_upload as i64, through as i64));
+    let evidence = ports.evidence(&target, &policy, silent).await.unwrap();
+    assert_eq!(evidence.silence_since_ms, Some(last_upload));
+    let episode = Episode::open(target.attempt_id, target.task_id, &policy, NOW);
+    let (_, intent) = ladder::step(&episode, &evidence, &policy, silent);
+    assert!(matches!(intent, Some(Intent::SilenceStop { .. })));
+}
+
+#[tokio::test]
 async fn exhausted_general_pool_does_not_consume_terminal_authorization_connections() {
     let (mut f, _dir, r) = running().await;
     register(&f, &r).await;
@@ -468,4 +585,163 @@ async fn node_signed_uploads_and_registration_skip_the_node_row_and_append_each_
         aq_server::terminal::peer::upload(&f.state, &node, &upload).await,
         Err(aq_server::error::AppError::CredentialRevoked)
     ));
+}
+
+/// Fleet load (task e7a3c915): eight running attempts on one node. A node's
+/// observation batch row-locks every attempt it carries (as
+/// `observations::unbound_attempts` does), then waits for the node's
+/// `observation_nodes` row behind another batch or retention. Each relay
+/// uploads output meanwhile, and again once the batch has committed. Before
+/// the fix the upload pool's 100 ms lock timeout turned that ordinary wait
+/// into HTTP 503 (`AppError::Busy`), and the telemetry was refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn eight_attempts_upload_while_an_observation_batch_holds_their_rows() {
+    use aq_server::execution::authority::{self, Policy};
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+    const ATTEMPTS: usize = 8;
+    let (mut f, _dir, r) = running().await;
+    register(&f, &r).await;
+    let mut terminals = vec![r.clone()];
+    while terminals.len() < ATTEMPTS {
+        terminals.push(super::dispatch::sibling_terminal(&mut f, &r).await);
+    }
+    let pool = f.db.pool().await;
+    sqlx::query("INSERT INTO observation_nodes(node_id) VALUES($1) ON CONFLICT DO NOTHING")
+        .bind(f.node.node_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    // Another batch (or retention) of the node holds its observation row.
+    let mut node_holder = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM observation_nodes WHERE node_id=$1 FOR UPDATE")
+        .bind(f.node.node_id)
+        .execute(&mut *node_holder)
+        .await
+        .unwrap();
+    let (locked, attempts_locked) = tokio::sync::oneshot::channel();
+    let batch = {
+        let state = f.state.clone();
+        let pool = pool.clone();
+        let node = f.node.node_id;
+        let mut sessions: Vec<_> = terminals
+            .iter()
+            .map(|t| t.terminal.session.clone())
+            .collect();
+        sessions.sort_by_key(|s| match s {
+            aq_session_protocol::SessionIdentity::Remote { attempt_id, .. } => *attempt_id,
+            _ => unreachable!(),
+        });
+        tokio::spawn(async move {
+            let mut tx = pool.begin().await.unwrap();
+            sqlx::query("SET LOCAL lock_timeout='2s'")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            for session in &sessions {
+                authority::load_locked(&state, &mut tx, session, Policy::TerminalHistorical)
+                    .await
+                    .unwrap();
+            }
+            locked.send(()).unwrap();
+            sqlx::query("SELECT 1 FROM observation_nodes WHERE node_id=$1 FOR UPDATE")
+                .bind(node)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        })
+    };
+    attempts_locked.await.unwrap();
+    let app = aq_server::build_worker_router(f.state.clone());
+    let relays = terminals.into_iter().map(|terminal| {
+        let app = app.clone();
+        let credential = f.credential.clone();
+        tokio::spawn(async move {
+            let mut refused = Vec::new();
+            for sequence in 1..=2u64 {
+                let mut upload = empty_upload(&terminal, 0);
+                upload.snapshots = vec![retained_snapshot(&terminal)];
+                upload.frames = vec![aq_session_protocol::OutputFrame {
+                    sequence,
+                    ..output_frame(&terminal, &[sequence as u8; 64])
+                }];
+                let request = Request::post("/v1/terminal-relay/upload")
+                    .header("authorization", format!("Bearer {credential}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&upload).unwrap()))
+                    .unwrap();
+                let response = app.clone().oneshot(request).await.unwrap();
+                if response.status() != StatusCode::OK {
+                    let status = response.status();
+                    let body = http_body_util::BodyExt::collect(response.into_body());
+                    let body = body.await.unwrap().to_bytes();
+                    let body = String::from_utf8_lossy(&body).into_owned();
+                    refused.push((sequence, status, body));
+                }
+            }
+            refused
+        })
+    });
+    let relays = tokio::spawn(futures_util::future::join_all(relays));
+    // The other holder commits after an ordinary half second; the batch follows.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    node_holder.commit().await.unwrap();
+    batch.await.unwrap();
+    let mut refused = Vec::new();
+    for relay in relays.await.unwrap() {
+        refused.extend(relay.unwrap());
+    }
+    let admission = f.state.store.admission_for_testing();
+    assert!(
+        refused.is_empty(),
+        "uploads refused: {refused:?}; reasons {:?}",
+        admission.terminal_upload_refusals()
+    );
+    assert!(admission.terminal_upload_refusals().is_empty());
+
+    // A row held past the upload's lock budget still sheds the upload: typed
+    // reason, Retry-After, and the same upload is delivered when retried.
+    let aq_session_protocol::SessionIdentity::Remote { attempt_id, .. } = &r.terminal.session
+    else {
+        unreachable!()
+    };
+    let mut holder = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM execution_attempts WHERE attempt_id=$1 FOR UPDATE")
+        .bind(*attempt_id)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let mut upload = empty_upload(&r, 0);
+    upload.frames = vec![aq_session_protocol::OutputFrame {
+        sequence: 3,
+        ..output_frame(&r, &[3; 64])
+    }];
+    let send = || {
+        Request::post("/v1/terminal-relay/upload")
+            .header("authorization", format!("Bearer {}", f.credential))
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&upload).unwrap()))
+            .unwrap()
+    };
+    let shed = app.clone().oneshot(send()).await.unwrap();
+    assert_eq!(shed.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(shed.headers()["retry-after"], "5");
+    assert_eq!(
+        admission.terminal_upload_refusals(),
+        [("database_busy", 1)].into()
+    );
+    holder.rollback().await.unwrap();
+    assert_eq!(app.oneshot(send()).await.unwrap().status(), StatusCode::OK);
+    let last: i64 = sqlx::query_scalar(
+        "SELECT last_output_sequence FROM terminal_sessions WHERE terminal_id=$1",
+    )
+    .bind(r.terminal.terminal_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(last, 3);
 }

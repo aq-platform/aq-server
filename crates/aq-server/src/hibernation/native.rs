@@ -1,4 +1,4 @@
-//! Attach only to a successor that already passed native admission.
+//! Discover and attach continuations for a successor with a live native grant.
 use super::*;
 use aq_admission_sandbox::sandbox::RunnerOperation;
 use aq_lifecycle_api::server::{ContinuationIdentity, ContinuationLookup, ContinuationRequest};
@@ -57,6 +57,8 @@ pub(super) async fn lookup(
         &request.fresh_offer_digest,
     )
     .await?;
+    // Publication writes the handoff in the same transaction as the offer.
+    // Its immutable, unique successor key is available before any attachment.
     let continuation_id = sqlx::query_scalar(
         "SELECT continuation_id FROM hibernation_suspensions WHERE handoff_attempt_id=$1",
     )

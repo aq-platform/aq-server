@@ -1,6 +1,9 @@
 # Antigravity server catalog and routing
 
-The qualified CLI is 1.5.25, adapter `aq.antigravity-result-local-adapter`.
+The qualified CLI is 1.5.25, adapter `aq.antigravity-docker-result-local-adapter`.
+This is the worker's `ms1-definitions` adapter id; retain its artifact reference
+when constructing `intelligence.qualified_harnesses` in step 6 of the companion
+worker's `docs/operations/template-rollout.md` runbook.
 The server catalog in `aq-selection::harness_catalog` records the authoritative
 archive URL, both SHA256 pins, archive member and installed path. Template
 builders must verify the archive and extracted binary and check that

@@ -33,7 +33,6 @@ pub(super) struct Host {
     engine: Arc<Mutex<Engine>>,
     /// A registered source's document is the stored one, as on the server.
     stored: bool,
-    #[cfg(feature = "playbook_calls")]
     pub(super) runner:
         Option<Arc<aq_playbook_host::runner::Engine<aq_playbook_host::runner::MemoryStorage>>>,
 }
@@ -57,11 +56,26 @@ struct Engine {
 }
 
 impl authoring::Deployer for Host {
-    #[cfg(feature = "playbook_calls")]
     async fn active_artifacts(
         &self,
         bindings: &[String],
     ) -> authoring::Result<BTreeMap<String, authoring::model::Artifact>> {
+        #[cfg(feature = "scoped_playbooks")]
+        if self.runner.is_none() {
+            let rows: Vec<(String, sqlx::types::Json<authoring::model::Artifact>)> =
+                sqlx::query_as(
+                    "SELECT s.binding,r.artifact FROM playbook_sources s
+                 JOIN playbook_authoring_runs r ON r.source_id=s.id AND r.active
+                 WHERE s.binding=ANY($1) AND s.deleted_at_ms IS NULL",
+                )
+                .bind(bindings)
+                .fetch_all(&self.pool)
+                .await?;
+            return Ok(rows
+                .into_iter()
+                .map(|(binding, artifact)| (binding, artifact.0))
+                .collect());
+        }
         let state = self.runner.as_ref().unwrap().snapshot().unwrap();
         Ok(bindings
             .iter()
@@ -77,7 +91,6 @@ impl authoring::Deployer for Host {
     async fn install(&self, artifact: &authoring::model::Artifact) -> authoring::Result<()> {
         let mut engine = self.engine.lock().unwrap();
         engine.installed.insert(artifact.digest.clone());
-        #[cfg(feature = "playbook_calls")]
         if let Some(runner) = &self.runner {
             runner.install(artifact.clone()).unwrap();
         }
@@ -126,7 +139,6 @@ impl authoring::Deployer for Host {
             engine.installed.contains(digest),
             "activated before install"
         );
-        #[cfg(feature = "playbook_calls")]
         if let Some(runner) = &self.runner {
             let (actor, capabilities) = &engine.grants[_source];
             runner
@@ -143,6 +155,14 @@ impl authoring::Deployer for Host {
         }
         engine.activations.push((binding.into(), digest.into()));
         Ok(())
+    }
+    async fn publish_family(
+        &self,
+        _: &str,
+        _: &[authoring::model::Artifact],
+        _: &[String],
+    ) -> authoring::Result<()> {
+        panic!("family publication is tested against the server's real driver")
     }
 }
 
@@ -163,6 +183,30 @@ fn clock_ms() -> i64 {
 }
 
 impl authoring::Server for Host {
+    #[cfg(feature = "scoped_playbooks")]
+    fn supervisor(&self, extensions: &axum::http::Extensions) -> Option<(Uuid, Option<Uuid>)> {
+        aq_supervisor_control::read::delegated_supervisor(extensions)
+            .map(|s| (s.actor_id, s.project_id))
+    }
+
+    #[cfg(feature = "scoped_playbooks")]
+    async fn compile_notice(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        project: Option<Uuid>,
+        body: &str,
+    ) -> authoring::Result<()> {
+        sqlx::query("CREATE TABLE IF NOT EXISTS test_compile_notices (project_id UUID, body TEXT)")
+            .execute(&mut **tx)
+            .await?;
+        sqlx::query("INSERT INTO test_compile_notices(project_id,body) VALUES($1,$2)")
+            .bind(project)
+            .bind(body)
+            .execute(&mut **tx)
+            .await?;
+        Ok(())
+    }
+
     async fn config(&self) -> authoring::Result<authoring::Config> {
         Ok(authoring::Config {
             keep_finished_runs: 3,
@@ -244,7 +288,6 @@ async fn setup() -> (TestDb, Host) {
         reads_pool: false,
         engine: Arc::default(),
         stored: false,
-        #[cfg(feature = "playbook_calls")]
         runner: None,
     };
     (db, host)
@@ -266,7 +309,6 @@ fn routing() -> SourceRecord {
         events: names(&["aq.work.route_needed", "aq.judgment.assessed"]),
         capabilities: names(&["work.read", "work.route", "judgment.assess"]),
         facts: vec!["routing_options".into(), "structure".into()],
-        #[cfg(feature = "playbook_calls")]
         callees: vec![],
         revision: 0,
     }
@@ -284,7 +326,6 @@ fn triage(binding: &str) -> SourceRecord {
         events: names(&["aq.judgment.assessed"]),
         capabilities: names(&["work.read", "judgment.assess"]),
         facts: vec![],
-        #[cfg(feature = "playbook_calls")]
         callees: vec![],
         revision: 0,
     }
@@ -385,7 +426,6 @@ fn notify() -> SourceRecord {
         events: names(&["aq.work.changed"]),
         capabilities: names(&["message.send", "work.read"]),
         facts: vec![],
-        #[cfg(feature = "playbook_calls")]
         callees: vec![],
         revision: 0,
     }
@@ -573,5 +613,10 @@ mod recovery;
 mod registration;
 mod requests;
 mod results;
+mod scoped;
+#[cfg(feature = "scoped_playbooks")]
+mod scoped_feedback;
+#[cfg(feature = "scoped_playbooks")]
+mod scoped_supervision;
 mod settings_sources;
 mod supersession;

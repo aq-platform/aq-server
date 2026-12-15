@@ -1,0 +1,331 @@
+use super::{
+    super::handoff::{workspace_plan, workspace_refused, workspace_successor},
+    TEMPLATE, definition_of, on_web, ready, republish,
+};
+use crate::common::{
+    native_offer::{self, Case},
+    roles, selection,
+};
+use aq_project_policy::USE_WORKSPACE_DEFAULTS;
+use serde_json::{Value, json};
+use std::sync::Arc;
+use uuid::Uuid;
+
+const ENVIRONMENT: &str = "postgres17-canary@2";
+const HOLD: &str = "hosted_workspace_capacity_unavailable";
+
+#[test]
+fn aq_server_is_opted_in_by_default() {
+    let config: aq_project_policy::ProjectConfig =
+        serde_json::from_value(json!({"worker_groups":{}})).unwrap();
+    assert_eq!(
+        config.hosted_git_postgres_projects,
+        [uuid::uuid!("a22afccc-d61a-5f77-aef8-9fd73311c68a")]
+    );
+}
+
+fn opt_in(c: &mut Case) {
+    Arc::make_mut(&mut c.env.env.state.config)
+        .projects
+        .hosted_git_postgres_projects
+        .push(c.env.lineage.project_id);
+}
+
+async fn setup() -> Case {
+    let mut c = native_offer::setup_hosted_workspace().await;
+    on_web(&mut c).await;
+    let (node, boot, project) = (
+        c.request.identity.node_id,
+        c.request.identity.boot_id,
+        c.env.lineage.project_id,
+    );
+    opt_in(&mut c);
+    let config = Arc::make_mut(&mut c.env.env.state.config);
+    config.projects.hosted_git_postgres_nodes.insert(node, boot);
+    config.delivery = Some(aq_delivery::github::DeliveryConfig {
+        project_allowlist: [project].into(),
+        git_http_socket: Some(c.env.env._dir.path().join("git-http.sock")),
+        ..Default::default()
+    });
+    let env = &mut c.env.env;
+    env.body["allowed_environments"] = json!([roles::ENVIRONMENT, ENVIRONMENT]);
+    env.body["default_environment"] = json!(roles::ENVIRONMENT);
+    let (status, body) = selection::call(
+        &env.app,
+        &selection::path(),
+        Some(json!({"operation_id":Uuid::new_v4(),"expected_revision":4,"binding":env.body})),
+        "owner@localhost",
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    roles::save(
+        &env.pool,
+        c.env.actor,
+        aq_profiles::roles::Kind::Execution,
+        "sandbox",
+        &roles::execution(8192).replace("confinement: native", "confinement: container"),
+    )
+    .await;
+    sqlx::query(
+        "UPDATE environment_versions SET environment_id='postgres17-canary',version='2',
+         provides='[\"postgres\"]',platform_text='PostgreSQL 17 sandbox'
+         WHERE environment_id='example.web'",
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    c
+}
+
+#[tokio::test]
+async fn a_project_default_seals_git_and_postgres_before_admission() {
+    let mut c = setup().await;
+    ready(&c, json!([TEMPLATE])).await;
+    republish(&c).await;
+    let offer = workspace_successor(&mut c).await;
+    assert!(offer.workspace_required);
+    assert_eq!(
+        offer.native.offered.offer.manifest.harness.environment,
+        definition_of(&c).await
+    );
+    let attempt = offer.native.offered.offer.binding.attempt_id;
+    let plan = json!({"workspaces":[],"read_only_git":true,"services":[{"service":"postgres"}]});
+    assert_eq!(workspace_plan(&c, attempt).await, plan);
+    let needs: Value = sqlx::query_scalar(
+        "SELECT scope->'task_needs' FROM task_workspace_offer_fences WHERE attempt_id=$1",
+    )
+    .bind(attempt)
+    .fetch_one(&c.env.env.pool)
+    .await
+    .unwrap();
+    assert_eq!(needs, json!([{"service":"postgres"}]));
+    let has_git: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM delivery_git_grants WHERE attempt_id=$1)")
+            .bind(attempt)
+            .fetch_one(&c.env.env.pool)
+            .await
+            .unwrap();
+    assert!(has_git);
+    let replay = workspace_successor(&mut c).await;
+    assert_eq!(replay.native.offered.offer.binding.attempt_id, attempt);
+    assert_eq!(workspace_plan(&c, attempt).await, plan);
+}
+
+#[tokio::test]
+async fn a_task_can_opt_out_of_the_project_workspace_default() {
+    let mut c = native_offer::setup().await;
+    opt_in(&mut c);
+    *c.metadata.lock().unwrap() = json!({USE_WORKSPACE_DEFAULTS: false});
+    let offer = workspace_successor(&mut c).await;
+    assert!(!offer.workspace_required);
+    assert_eq!(
+        offer
+            .native
+            .offered
+            .offer
+            .manifest
+            .harness
+            .environment
+            .id
+            .as_str(),
+        roles::ENVIRONMENT
+    );
+}
+
+#[tokio::test]
+async fn a_project_default_holds_without_same_boot_postgres_capacity() {
+    let mut c = setup().await;
+    ready(&c, json!([TEMPLATE])).await;
+    republish(&c).await;
+    // The exact definition is in the inventory, but the ready report is stale.
+    sqlx::query("UPDATE environment_ready SET boot_id=$1")
+        .bind(Uuid::new_v4())
+        .execute(&c.env.env.pool)
+        .await
+        .unwrap();
+    let reason = workspace_refused(&mut c, HOLD).await;
+    assert!(
+        reason["message"]
+            .as_str()
+            .unwrap()
+            .contains("PostgreSQL 17")
+    );
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM profiled_launches")
+        .fetch_one(&c.env.env.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+const REPAIR: &str = include_str!("../../../../migrations/0296_hosted_postgres_identity.sql");
+const IMAGE: &str = "sha256:c98986ae16192f8e74589c8e65b45542dc99c028cb5c0d346ab83377ac1d6629";
+const REPAIRED: &str = "postgres17-canary@3";
+
+async fn legacy_image(c: &Case) -> Uuid {
+    use aq_admission::{ArtifactKind, Digest};
+    use aq_server::profiled_execution::artifacts::{self, OwnerKind, Retain};
+
+    let state = &c.env.env.state;
+    let mut artifact = definition_of(c).await;
+    let bytes = b"old PostgreSQL boot image";
+    artifact.digest = Digest::of(bytes);
+    let id = Uuid::new_v4();
+    artifacts::retain(
+        state,
+        Retain {
+            artifact_id: id,
+            project_id: c.env.lineage.project_id,
+            owner: OwnerKind::Catalog,
+            artifact,
+            kind: ArtifactKind::Definition,
+            bytes,
+            retain_until_ms: (state.clock)().timestamp_millis() as u64 + 60_000,
+        },
+    )
+    .await
+    .unwrap();
+    id
+}
+
+async fn reviewed_template(c: &Case) {
+    sqlx::query(
+        "UPDATE environment_versions SET template_digest=$1,image='registry.example/pg@'||$1
+         WHERE environment_id='postgres17-canary' AND version='2'",
+    )
+    .bind(IMAGE)
+    .execute(&c.env.env.pool)
+    .await
+    .unwrap();
+}
+
+async fn approve_repaired(c: &mut Case) {
+    let env = &mut c.env.env;
+    env.body["allowed_environments"] = json!([roles::ENVIRONMENT, REPAIRED]);
+    let (status, body) = selection::call(
+        &env.app,
+        &selection::path(),
+        Some(json!({"operation_id":Uuid::new_v4(),"expected_revision":5,"binding":env.body})),
+        "owner@localhost",
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+}
+
+#[tokio::test]
+async fn approved_version_three_cannot_substitute_a_different_definition() {
+    let mut c = setup().await;
+    let _ = legacy_image(&c).await;
+    reviewed_template(&c).await;
+    let pool = &c.env.env.pool;
+    sqlx::raw_sql(REPAIR).execute(pool).await.unwrap();
+    // The image digest, owning project, harness and boot still match. An
+    // unrelated definition with different instructions must not be accepted.
+    sqlx::query(
+        "UPDATE environment_versions SET platform_text='different environment'
+        WHERE environment_id='postgres17-canary' AND version='3'",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    ready(&c, json!([IMAGE])).await;
+    let listed = republish(&c).await;
+    let v3 = definition_of(&c).await;
+    assert_eq!(v3.version.as_str(), "3");
+    assert!(listed.iter().any(|entry| entry.environment == v3));
+    approve_repaired(&mut c).await;
+    workspace_refused(&mut c, HOLD).await;
+    assert_eq!(c.export_journal.counts(), (0, 0, 0));
+}
+
+#[tokio::test]
+async fn another_projects_environment_is_not_a_hosted_workspace() {
+    let mut c = setup().await;
+    sqlx::query(
+        "UPDATE environment_versions SET project_id=$1
+        WHERE environment_id='postgres17-canary' AND version='2'",
+    )
+    .bind(Uuid::new_v4())
+    .execute(&c.env.env.pool)
+    .await
+    .unwrap();
+    ready(&c, json!([TEMPLATE])).await;
+    republish(&c).await;
+    workspace_refused(&mut c, HOLD).await;
+    assert_eq!(c.export_journal.counts(), (0, 0, 0));
+}
+
+#[tokio::test]
+async fn conflicting_definition_needs_owner_approval_of_the_repaired_version() {
+    let mut c = setup().await;
+    let retained = legacy_image(&c).await;
+    reviewed_template(&c).await;
+    let v2 = definition_of(&c).await;
+    ready(&c, json!([IMAGE])).await;
+    republish(&c).await;
+    let mut reasons = aq_server::test_support::scheduling_decisions(&mut c.env.env.state);
+    let conflict = "hosted_environment_identity_conflict";
+    let reason = workspace_refused(&mut c, conflict).await;
+    assert_eq!(reason["environment"], ENVIRONMENT);
+    assert!(
+        reason["message"]
+            .as_str()
+            .unwrap()
+            .contains("different environment definition")
+    );
+    assert!(reasons().contains(&(Some(c.env.lineage.task_id), conflict.to_string())));
+
+    let pool = c.env.env.pool.clone();
+    sqlx::raw_sql(REPAIR).execute(&pool).await.unwrap();
+    let v3 = definition_of(&c).await;
+    assert_eq!(v3.version.as_str(), "3");
+    assert_eq!(v3.digest, v2.digest);
+    assert_eq!(v3.id, v2.id);
+    republish(&c).await;
+    // Migration does not approve another environment on the owner's behalf.
+    workspace_refused(&mut c, conflict).await;
+    assert_eq!(c.export_journal.counts(), (0, 0, 0));
+    approve_repaired(&mut c).await;
+    let offer = workspace_successor(&mut c).await;
+    let manifest = &offer.native.offered.offer.manifest;
+    assert_eq!(manifest.harness.environment, v3);
+    assert!(
+        manifest
+            .harness
+            .adapter
+            .version
+            .as_str()
+            .ends_with("+postgres17-canary@3")
+    );
+    assert_eq!(
+        workspace_plan(&c, offer.native.offered.offer.binding.attempt_id).await,
+        json!({"workspaces":[],"read_only_git":true,"services":[{"service":"postgres"}]})
+    );
+    let mut tx = pool.begin().await.unwrap();
+    let original = aq_server::profiled_execution::artifacts::load_locked(&mut tx, retained)
+        .await
+        .unwrap();
+    assert_eq!(original.bytes, b"old PostgreSQL boot image");
+    assert_eq!(original.descriptor.artifact.version.as_str(), "2");
+}
+
+#[tokio::test]
+async fn repair_skips_unaffected_and_preexisting_versions() {
+    let c = setup().await;
+    let pool = &c.env.env.pool;
+    let _ = legacy_image(&c).await;
+    sqlx::raw_sql(REPAIR).execute(pool).await.unwrap();
+    assert_eq!(definition_of(&c).await.version.as_str(), "2");
+    reviewed_template(&c).await;
+    sqlx::query(
+        "INSERT INTO environment_versions(environment_id,version,template_digest,image)
+        VALUES('postgres17-canary','3',$1,'registry.example/other@'||$1)",
+    )
+    .bind(TEMPLATE)
+    .execute(pool)
+    .await
+    .unwrap();
+    let prior = definition_of(&c).await;
+    assert_eq!(prior.version.as_str(), "3");
+    sqlx::raw_sql(REPAIR).execute(pool).await.unwrap();
+    assert_eq!(definition_of(&c).await, prior);
+}

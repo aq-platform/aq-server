@@ -133,6 +133,109 @@ impl RetryHistory {
 }
 
 #[tokio::test]
+async fn revoked_or_cancelled_results_are_not_reannounced_at_later_delivery_ticks() {
+    use aq_playbook_domain::{
+        delivery_store::{self, DeliveryPort},
+        host10::DELIVERY_BINDING,
+    };
+    use aq_server::{playbooks::host_adapters::ServerDelivery, profiled_execution::cancellation};
+
+    for cancelled in [false, true] {
+        let h = RetryHistory::of(
+            Box::pin(held_retry_env(
+                aq_admission::transport::ProcessOutcome::Failed,
+            ))
+            .await,
+        )
+        .await;
+        let (port, _, _) = h.notification();
+        assert_eq!(port.pending(None, 10).await.unwrap().len(), 1);
+        sqlx::query("INSERT INTO playbook_engine_bindings VALUES($1,1,$2,'fixture',$3)")
+            .bind(h.namespace)
+            .bind(DELIVERY_BINDING)
+            .bind(NOW as i64)
+            .execute(&h.pool)
+            .await
+            .unwrap();
+        let operations = ServerDelivery::new(h.env.f.state.clone());
+        let limits = aq_role_settings::delivery::DeliveryLimits::default();
+        let mut conn = h.pool.acquire().await.unwrap();
+        let planned = delivery_store::plan(
+            &mut conn,
+            (h.namespace, 1),
+            (&port, &operations),
+            Some(h.env.f.selection.lineage.project_id),
+            10,
+            NOW as i64,
+            &limits,
+        )
+        .await
+        .unwrap();
+        assert!(planned.failed.is_empty());
+        assert_eq!(planned.due.len(), 1);
+        assert!(
+            port.lock_announcement(&mut conn, &planned.due[0].pending)
+                .await
+                .unwrap()
+        );
+        delivery_store::sent(&mut conn, &planned.due[0], NOW as i64, Uuid::new_v4())
+            .await
+            .unwrap();
+        drop(conn);
+        if cancelled {
+            cancellation::cancel(&h.env.f.state, h.attempt, Uuid::new_v4(), "harness_silence")
+                .await
+                .unwrap();
+        } else {
+            sqlx::query("UPDATE profiled_authority_hot SET state=jsonb_set(state,'{revoked}','true') WHERE attempt_id=$1")
+                .bind(h.attempt).execute(&h.pool).await.unwrap();
+        }
+        let mut conn = h.pool.acquire().await.unwrap();
+        // A result planned before authority ended must also be refused at enqueue.
+        assert!(
+            !port
+                .lock_announcement(&mut conn, &planned.due[0].pending)
+                .await
+                .unwrap()
+        );
+        for elapsed in [0, 120_000, 240_000, 3_600_000] {
+            let planned = delivery_store::plan(
+                &mut conn,
+                (h.namespace, 1),
+                (&port, &operations),
+                Some(h.env.f.selection.lineage.project_id),
+                10,
+                NOW as i64 + elapsed,
+                &limits,
+            )
+            .await
+            .unwrap();
+            assert!(
+                planned.due.is_empty(),
+                "cancelled={cancelled}, elapsed={elapsed}"
+            );
+            assert!(planned.failed.is_empty());
+        }
+        // Held-result recovery is another entry into the announcement planner.
+        sqlx::query("INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms) VALUES($1,$2,'held','publish_conflict',$3)")
+            .bind(h.result).bind(h.task).bind(NOW as i64).execute(&mut *conn).await.unwrap();
+        let planned = delivery_store::plan(
+            &mut conn,
+            (h.namespace, 1),
+            (&port, &operations),
+            Some(h.env.f.selection.lineage.project_id),
+            10,
+            NOW as i64 + 3_600_000,
+            &limits,
+        )
+        .await
+        .unwrap();
+        assert!(planned.due.is_empty());
+        assert!(planned.failed.is_empty());
+    }
+}
+
+#[tokio::test]
 async fn approved_retry_hands_a_failed_partial_checkpoint_to_one_successor_after_restart() {
     use aq_playbook_domain::delivery_store::DeliveryPort;
     use aq_server::profiled_execution::replacement;
@@ -307,4 +410,141 @@ fn every_missing_proof_is_admitted_by_the_human_work_contract() {
             "blocker_owner":owner,"wake_condition":wake,"next_check_at_ms":1});
         assert!(aq_agent_api::check(&root, schema, &reason), "{gap:?}");
     }
+}
+
+/// A published report followed by a cancelled failed correction has no pushed
+/// row for its current head. The owner must still be able to finish the retry.
+#[tokio::test]
+async fn owner_retry_reconciles_cancelled_failed_head_after_published_report() {
+    use aq_server::profiled_execution::{cancellation, replacement};
+    // A policy retry needs the original task snapshot pinned at launch.
+    let (f, _, report) = Box::pin(prepare_with_policy_checks(
+        true,
+        true,
+        None,
+        true,
+        Some(default_policy("not_required")),
+        false,
+    ))
+    .await;
+    let env = Box::pin(finish_auto_env(
+        f,
+        report,
+        axum::http::StatusCode::OK,
+        ReportSource::Pushed { changed: true },
+    ))
+    .await;
+    let mut h = RetryHistory::of(env).await;
+    // The snapshot fixture leaves the binding observation empty. The owner
+    // API reads a validated binding when approving the retry's task content.
+    use aq_server::project_bindings::domain::{BindingObservation, ExternalStatus};
+    let observation = BindingObservation {
+        repository_id: h.env.f.profiled.source.repository_id,
+        graph_workspace_id: h.env.f.selection.lineage.workspace_id,
+        repository_adapter_reference: "aq.git.configured".into(),
+        graph_adapter_reference: "aq.graph.configured".into(),
+        repository: ExternalStatus::Verified,
+        graph: ExternalStatus::Verified,
+        repository_generation: Some(1),
+        observed_at_ms: NOW,
+        expires_at_ms: NOW + 30_000,
+    };
+    sqlx::query("UPDATE project_execution_bindings SET binding_observation=$1 WHERE project_id=$2")
+        .bind(json!(observation))
+        .bind(h.env.f.selection.lineage.project_id)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let earlier = h.result;
+    h.record("branch.publish", "published", earlier).await;
+    sqlx::query("INSERT INTO delivery_pull_requests(task_id,number,url,state,mergeable,checks_state,checks_failed,updated_at_ms) VALUES($1,228,'https://example.test/pr/228','open','mergeable','passed','[]',$2)")
+        .bind(h.task).bind(NOW as i64).execute(&h.pool).await.unwrap();
+    cancellation::cancel(
+        &h.env.f.state,
+        h.attempt,
+        Uuid::new_v4(),
+        "owner stopped attempt",
+    )
+    .await
+    .unwrap();
+    let mut failed = h.env.report.clone();
+    failed.report_id = Uuid::new_v4();
+    failed.operation_id = Uuid::new_v4();
+    failed.supersedes = Some(earlier);
+    failed.outcome = aq_admission::transport::ProcessOutcome::Failed;
+    // Source was retained centrally, but this failed report never published.
+    failed.source_receipt_ids = vec![h.env.source];
+    let auth = context(&h.env.f).await;
+    results::record_pushed(
+        &h.env.f.state,
+        &auth,
+        &failed,
+        &axum::http::HeaderMap::new(),
+    )
+    .await
+    .unwrap();
+    h.result = failed.report_id;
+    h.env.report = failed;
+    super::super::super::replacement::seed_native_offer_clock(&h.pool, h.attempt).await;
+    h.seed_pinned_export(h.env.f.selection.lineage.project_id)
+        .await;
+    assert_eq!(send_back(&h.env, "policy").await, Settled::Stale);
+    // The host adapter records this owner-gated decision on a refused return.
+    sqlx::query("INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms) VALUES($1,$2,'held','policy',$3)")
+        .bind(h.result).bind(h.task).bind(NOW as i64).execute(&h.pool).await.unwrap();
+    assert_eq!(
+        aq_delivery::git_grant::cancelled_retry_report(&h.pool, h.task)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(h.hot().await, ("pending".into(), "unknown".into()));
+    assert_eq!(
+        replacement::assess_task(&h.env.f.state, h.task, NOW + 1)
+            .await
+            .unwrap(),
+        replacement::Assessment::Blocked("replacement_effects_unreconciled")
+    );
+    // The failed head has a retained source receipt. Serve its exact patch
+    // through the same Git interface the owner retry uses in production.
+    let directory = h.env._directory.path();
+    let socket = directory.join("diff.sock");
+    let requests = pushed_ref::diff_patch_peer(
+        socket.clone(),
+        false,
+        b"diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-x\n+y\n",
+    );
+    h.env.f.state.source_retention = Some(pushed_ref::runtime_at(directory, socket));
+    let operation = Uuid::new_v4();
+    let (_, answer) = h.retry(operation).await;
+    assert_eq!(answer["data"]["disposition"], "confirmed", "{answer}");
+    {
+        let seen = requests.lock().unwrap();
+        let patch = seen
+            .iter()
+            .find(|r| r["operation"] == "diff.patch")
+            .unwrap();
+        assert_eq!(
+            patch["params"]["base"]["hex"],
+            h.env.f.profiled.source.base.hex
+        );
+        assert_eq!(patch["params"]["target"]["hex"], h.env.checkpoint);
+    }
+    assert_eq!(h.hot().await, ("retained".into(), "quiescent".into()));
+    assert!(!h.env.holds_task().await);
+    assert!(
+        replacement::assess_task(&h.env.f.state, h.task, NOW + 1)
+            .await
+            .unwrap()
+            .replacement()
+            .is_some(),
+        "the task is runnable"
+    );
+    let (_, replay) = h.retry(operation).await;
+    assert_eq!(replay["data"]["disposition"], "confirmed", "{replay}");
+    assert_eq!(
+        h.env.writes.load(Ordering::SeqCst),
+        0,
+        "retry never completes the task"
+    );
 }

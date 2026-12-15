@@ -1,0 +1,47 @@
+{
+  "name": "checks-conflict",
+  "situation": "checks conflict",
+  "start": {
+    "kind": "entry",
+    "entry": "main",
+    "input": {
+      "task": "task-24",
+      "expected_head_sha": "head-1"
+    }
+  },
+  "returns": {
+    "pull_request.open": [
+      {
+        "outcome": "opened",
+        "output": {
+          "number": 1,
+          "url": "https://example.test/pull/1"
+        }
+      }
+    ],
+    "pull_request.await_checks": [
+      {
+        "outcome": "conflict",
+        "output": {}
+      }
+    ]
+  },
+  "expect": {
+    "outcome": "held",
+    "calls": [
+      {
+        "command": "pull_request.open",
+        "input": {
+          "task": "task-24"
+        }
+      },
+      {
+        "command": "pull_request.await_checks",
+        "input": {
+          "task": "task-24",
+          "deadline_ms": 1800000
+        }
+      }
+    ]
+  }
+}

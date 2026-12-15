@@ -156,7 +156,7 @@ impl CapabilitySources<'_> {
         caps.extend(self.decisions());
         caps.extend(aq_dashboard_contract::capabilities::providers(
             a.owner,
-            a.owner && state.config.intelligence.is_some(),
+            a.owner && state.intelligence().is_some(),
         ));
         caps.extend(self.collaboration());
         caps.extend(
@@ -232,6 +232,11 @@ impl CapabilitySources<'_> {
                 "projects.read",
                 a.owner,
                 "Project inspection requires an owner account",
+            ),
+            capability(
+                "projects.register",
+                a.owner,
+                "Adding projects requires an owner account",
             ),
             // `project.delete` through the command surface (Settings).
             capability(

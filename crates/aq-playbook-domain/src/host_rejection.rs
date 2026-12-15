@@ -66,6 +66,15 @@ impl Rejection {
         })
     }
 
+    /// Only the catalog command and classified fields belong on a decision.
+    pub fn detail(&self, command: &str) -> String {
+        format!(
+            "command={command} class={} code={}",
+            self.class.as_str(),
+            self.code
+        )
+    }
+
     /// The internal-work failure cause: one per command and code for an item.
     pub fn supervisor_cause(&self, command: &str) -> String {
         format!("playbook_command_refused:{command}:{}", self.code)
@@ -108,6 +117,13 @@ pub fn classify(reason: Option<&str>) -> Rejection {
         HOST_OUTCOME_UNKNOWN => (Unavailable, "outcome_unknown"),
         "playbook_invalid_request" => (Permanent, "invalid_request"),
         "playbook_identity_conflict" => (Permanent, "identity_conflict"),
+        "playbook_publication_held" => {
+            return Rejection {
+                class: Permanent,
+                code: "publication_held",
+                required_action: "inspect result.publication.show and authorize redispatch after resolving the original refusal",
+            };
+        }
         "command returned invalid outcome/output; external effect requires reconciliation" => {
             (Permanent, "invalid_output")
         }
@@ -354,6 +370,7 @@ mod tests {
             Error::DeadlineExpired,
             Error::DeadlineElapsed,
             Error::Conflict,
+            Error::PublicationHeld,
             Error::Overloaded,
             Error::Fenced,
             Error::Unknown,
@@ -405,6 +422,10 @@ mod tests {
         let receipt = json!({"reason": "x", "cause": rejection.receipt()}).to_string();
         assert!(!receipt.contains("canary"));
         assert!(!rejection.supervisor_words("work.read").contains("canary"));
+        assert_eq!(
+            rejection.detail("work.read"),
+            "command=work.read class=permanent code=unclassified"
+        );
         assert!(!rejection.recoverable());
     }
 
@@ -416,6 +437,10 @@ mod tests {
         assert!(wait.recoverable() && wait.required_action.starts_with("none:"));
         let stale = classify(Some("playbook_scope_refused"));
         assert!(!stale.recoverable() && stale.required_action.contains("grant"));
+        assert_eq!(
+            stale.detail("branch.publish"),
+            "command=branch.publish class=stale_authority code=scope_refused"
+        );
         assert_eq!(
             stale.supervisor_cause("work.read"),
             "playbook_command_refused:work.read:scope_refused"

@@ -106,7 +106,7 @@ pub fn is_claude_setup_token(c: &crate::CredentialConfig) -> bool {
 /// A Claude login is the long-lived `claude setup-token` value, delivered
 /// env-only. `claude setup-token > file` leaves a trailing newline that the
 /// runner's install (ASCII-graphic only) would refuse later, so trailing CR/LF
-/// is trimmed here and any other shape is refused before storage (C5b/MS1).
+/// is trimmed here and any other shape is refused before storage (C5b/AQ).
 pub fn normalize_claude_token(bytes: Zeroizing<Vec<u8>>) -> anyhow::Result<Zeroizing<Vec<u8>>> {
     let mut end = bytes.len();
     while end > 0 && matches!(bytes[end - 1], b'\n' | b'\r') {
@@ -189,7 +189,7 @@ fn valid_delivery_window(observed: u64, expires: u64) -> bool {
 }
 impl crate::CredentialConfig {
     fn permits_delivery(&self, node: Uuid, backend: Option<aq_selection::BackendKind>) -> bool {
-        self.delivery_mode.is_some()
+        self.prepares_material()
             && self.allows(node)
             && aq_selection::credential_backend_policy(&self.allowed_backends, backend).is_ok()
     }
@@ -211,7 +211,9 @@ impl LoadedRegistry {
         if !cfg.permits_delivery(node, backend_kind) {
             return None;
         }
-        read_configured(self, index).ok()?;
+        if !cfg.stored_login() && !cfg.ollama_endpoint() {
+            read_configured(self, index).ok()?;
+        }
         Some(owner.clone())
     }
     /// Deterministic eligible server login for owner-requested docker-local delivery.

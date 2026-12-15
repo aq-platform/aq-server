@@ -1,8 +1,8 @@
 //! The `supervisor` Settings group (long-running supervisors, design §7 and
 //! P1): every limit of the supervisor controller, digest, mail and bridge. A
 //! Settings value stored beside the delivery limits; an owner edit takes effect
-//! on the next read, without a deploy. A value of 0 turns the four limits that
-//! name it off; no Setting stops a command that is already running.
+//! on the next read, without a deploy. Turning off host execution also
+//! cancels in-flight host commands.
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -88,6 +88,10 @@ limits! {
     credential_ttl_ms: HOUR_MS, SECOND_MS, WEEK_MS;
     /// How old a heartbeat may be before the session counts as stale.
     heartbeat_stale_ms: 120_000, SECOND_MS, DAY_MS;
+    /// The most serialized bytes of task facts added to one supervisor wake.
+    wake_task_context_max_bytes: 1536, 256, 2048;
+    /// The most bytes of the supervisor document installed in each turn.
+    document_max_bytes: 16_384, 1, 65_536;
     /// The most bytes of a supervisor's notes.
     notes_max_bytes: 65_536, 1, 16 * 1024 * 1024;
     /// The most actions one inspect read returns.
@@ -106,6 +110,8 @@ limits! {
     server_restart_enabled: 0, 0, 1;
     /// 1 lets `server.deploy` run. Off (0) by default: the owner opts in.
     server_deploy_enabled: 0, 0, 1;
+    /// 1 lets the global supervisor run `host.exec`. Turning it off cancels active calls.
+    host_exec_enabled: 0, 0, 1;
     /// The least time from one `server.restart` or `server.deploy` request to
     /// the next, whatever the first one's outcome; 0 is no cool-down.
     server_control_cooldown_ms: 300_000, 0, DAY_MS;
@@ -115,6 +121,20 @@ limits! {
     /// How long the host has for a whole operation (a deploy builds first)
     /// before the operation ends as `host_timeout`.
     server_control_timeout_ms: 1_800_000, 60 * SECOND_MS, DAY_MS;
+}
+
+impl SupervisorLimits {
+    /// Check the document that is installed in each supervisor turn.
+    pub fn validate_document(&self, markdown: &str) -> Result<(), String> {
+        if markdown.len() as u64 > self.document_max_bytes {
+            return Err(format!(
+                "The supervisor document is {} bytes, over the limit of {} bytes",
+                markdown.len(),
+                self.document_max_bytes
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// A request for the group: the fields it states. A field it leaves out keeps
@@ -166,6 +186,33 @@ impl Serialize for SupervisorLimitsChange {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn document_bytes_follow_the_setting_and_old_values_keep_the_default() {
+        let old: SupervisorLimits = serde_json::from_str(OLD_FORMAT).unwrap();
+        assert_eq!(old.document_max_bytes, 16_384);
+        assert!(old.validate_document(&"a".repeat(16_384)).is_ok());
+        assert!(old.validate_document(&"a".repeat(16_385)).is_err());
+        let custom = SupervisorLimits {
+            document_max_bytes: 4,
+            ..old
+        };
+        assert!(custom.validate_document("éé").is_ok());
+        assert!(
+            custom
+                .validate_document("ééa")
+                .unwrap_err()
+                .contains("limit of 4 bytes")
+        );
+        let change = SupervisorLimitsChange::from_request(serde_json::json!({
+            "document_max_bytes": 32_768, "wake_task_context_max_bytes": 1024
+        }))
+        .unwrap();
+        let resolved = change.resolve(custom).unwrap();
+        assert_eq!(resolved.document_max_bytes, 32_768);
+        assert_eq!(resolved.wake_task_context_max_bytes, 1024);
+        assert!(resolved.validate().is_ok());
+    }
 
     #[test]
     fn github_profile_is_opt_in_validated_and_preserved_by_partial_updates() {
@@ -225,16 +272,19 @@ mod tests {
                 d.mail_retained_messages,
                 d.server_restart_enabled,
                 d.server_deploy_enabled,
+                d.host_exec_enabled,
                 d.server_control_cooldown_ms,
                 d.server_control_health_timeout_ms,
                 d.server_control_timeout_ms,
             ],
             [
                 600_000, 1_800_000, 5, 900_000, 21_600_000, 50, 3_600_000, 3, 30, 2, 3, 150_000,
-                3_600_000, 120_000, 65_536, 50, 100, 16_384, 200, 200, 5000, 0, 0, 300_000,
+                3_600_000, 120_000, 65_536, 50, 100, 16_384, 200, 200, 5000, 0, 0, 0, 300_000,
                 120_000, 1_800_000
             ]
         );
+        assert_eq!(d.document_max_bytes, 16_384);
+        assert_eq!(d.wake_task_context_max_bytes, 1536);
         assert_eq!(d.validate(), Ok(()));
     }
 
@@ -247,6 +297,7 @@ mod tests {
             "context_renew_tokens",
             "server_restart_enabled",
             "server_deploy_enabled",
+            "host_exec_enabled",
             "server_control_cooldown_ms",
         ];
         let whole = serde_json::to_value(SupervisorLimits::default()).unwrap();

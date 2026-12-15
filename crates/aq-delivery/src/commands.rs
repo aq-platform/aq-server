@@ -16,7 +16,7 @@ mod head_ancestry;
 pub mod default_branch_checks;
 mod run;
 use checks::Refresh;
-pub use checks::{CheckRequest, Refreshed};
+pub use checks::{CheckRequest, HeldHead, Refreshed};
 pub use head_ancestry::{HeadEvidence, PR_HEAD_HOLD};
 pub use run::FrozenCommand;
 mod git;
@@ -24,6 +24,7 @@ mod host;
 mod renumber;
 mod work_observation;
 pub use renumber::{RENUMBER_TIMEOUT, RenumberScope};
+mod requeue;
 mod retired;
 pub use retired::{REFUSAL_HOLD, RetiredPullRequest, finished_elsewhere, retirement};
 
@@ -38,12 +39,22 @@ pub use host::{
 
 use crate::github::GitHubApiError;
 use crate::policy::{
-    CheckProgress, ChecksState, GitHubAdapter, GitHubRepository, MergeMethod, MergeObservation,
-    MergeOutcome, MergeRefusal, Mergeability, PullRequestState, QueueWait,
+    CheckProgress, ChecksState, GitHubAdapter, GitHubRepository, InvalidQueueRemoval, MergeMethod,
+    MergeObservation, MergeOutcome, MergeRefusal, Mergeability, PullRequestState, QueueWait,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
 use uuid::Uuid;
+
+impl Completion {
+    fn merge_head_changed() -> Self {
+        Self {
+            diagnostic: Some(PR_HEAD_HOLD),
+            detail: Some("The PR head differs from the recorded publication head.".into()),
+            ..Self::refused("head_changed")
+        }
+    }
+}
 
 /// The most names `failed` carries and the longest one, as the catalog bounds them.
 const FAILED_NAMES: usize = 64;
@@ -194,6 +205,11 @@ pub enum Step {
 enum MergeAttempt {
     Confirmed(String),
     Unconfirmed(Step),
+    /// The merge queue took the pull request out with `invalid_merge_commit`
+    /// ([`requeue`]): the caller decides between a retry and a refresh.
+    InvalidMergeCommit(InvalidQueueRemoval),
+    QueueReady,
+    EnqueueDeferred,
     /// Enqueued in the merge queue at the expected head, at GitHub's
     /// `enqueuedAt` (ms): the operation keeps it, then looks again.
     Enqueued(i64),
@@ -275,7 +291,7 @@ pub struct MergeGuard<'a> {
     pub result_head: Option<&'a str>,
     /// A base branch with a merge queue: when the merge began and whether its
     /// wait (Settings `delivery-limits.longest_merge_queue_wait_ms`) is over.
-    pub queue: QueueWait,
+    pub queue: QueueWait<'a>,
     /// Settings `delivery-limits.check_log_bytes`, for the failed checks of a
     /// merge group the queue took the pull request out for.
     pub check_log_bytes: u64,
@@ -631,6 +647,18 @@ impl Delivery {
         )
     }
 
+    /// Read a numbered PR, excluding forks. This is an observation only,
+    /// never a receipt that a retained result was delivered.
+    pub async fn task_pull_request(
+        &self,
+        target: &DeliveryTarget,
+        number: u64,
+    ) -> crate::github::GitHubResult<Option<crate::TaskPullRequest>> {
+        self.github
+            .delivery_pull_request(&target.github, number)
+            .await
+    }
+
     /// Read external merge evidence without issuing a merge request.
     pub async fn verified_external_merge(
         &self,
@@ -668,6 +696,16 @@ impl Delivery {
             MergeAttempt::Enqueued(_) => {
                 return Step::Retry("enqueued in the merge queue".into());
             }
+            // Without the host's records there is no earlier retry to know of.
+            MergeAttempt::InvalidMergeCommit(_) => {
+                return Step::Done(Completion::invalid_merge_commit_unrecovered(
+                    "no durable queue recovery is available for this merge".into(),
+                ));
+            }
+            MergeAttempt::QueueReady => return Step::Retry("the merge queue is ready".into()),
+            MergeAttempt::EnqueueDeferred => {
+                return Step::Retry("the queue state is not confirmed".into());
+            }
         }
         let central = guard.result_head.unwrap_or(guard.expected_head);
         self.finish_merge(scope, pr, (central, guard.expected_head))
@@ -689,6 +727,7 @@ impl Delivery {
             ..
         } = guard;
         let done = |completion| MergeAttempt::Unconfirmed(Step::Done(completion));
+        observation.verify_migrations = true;
         let merged = self
             .github
             .merge_observed(
@@ -712,6 +751,16 @@ impl Delivery {
             )),
             Ok(MergeOutcome::Behind) => done(Completion::behind_base()),
             Ok(MergeOutcome::Conflict) => done(Completion::new("conflict", json!({}))),
+            Ok(MergeOutcome::MigrationOrderConflict { message }) => done(Completion {
+                diagnostic: Some("migration_order_conflict"),
+                detail: Some(message),
+                ..Completion::new("conflict", json!({}))
+            }),
+            Ok(MergeOutcome::NotMergeable { message })
+                if !matches!(queue.action, crate::policy::QueueAction::Normal) =>
+            {
+                done(Completion::invalid_merge_commit_unrecovered(message))
+            }
             Ok(MergeOutcome::QueueRemovedManually { removal }) => {
                 done(queue_removal(operation, pr, expected_head, removal))
             }
@@ -744,12 +793,22 @@ impl Delivery {
                 };
                 done(Self::merge_group_failed(pr, expected_head, &names, log))
             }
+            Ok(MergeOutcome::InvalidMergeCommit(removal)) => {
+                MergeAttempt::InvalidMergeCommit(removal)
+            }
+            Ok(MergeOutcome::QueueReady) => MergeAttempt::QueueReady,
+            Ok(MergeOutcome::EnqueueDeferred) => MergeAttempt::EnqueueDeferred,
             Ok(MergeOutcome::Refused { reason, .. }) => done(match reason {
-                MergeRefusal::HeadMoved => Completion::refused("head_changed"),
+                MergeRefusal::HeadMoved => Completion::merge_head_changed(),
                 MergeRefusal::Closed => Completion::refused("no_pull_request"),
                 MergeRefusal::Invalid => Completion::new("not_mergeable", json!({})),
             }),
             Err(GitHubApiError::NotFound) => done(Completion::refused("no_pull_request")),
+            Err(GitHubApiError::ChecksUnavailable(detail)) => done(Completion {
+                diagnostic: Some("github_checks_unavailable"),
+                detail: Some(detail.to_string()),
+                ..Completion::new("not_mergeable", json!({}))
+            }),
             // On replay the adapter reads the PR and checks its head before any PUT.
             // A rate limit is transient: it retries (paced) instead of a final `unreachable`.
             Err(

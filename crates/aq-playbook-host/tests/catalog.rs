@@ -168,7 +168,6 @@ async fn install_current(owner: &Owner) -> String {
     digest
 }
 
-#[cfg(feature = "playbook_calls")]
 #[tokio::test]
 async fn active_artifacts_read_the_selected_definition_and_omit_unknown_bindings() {
     let owner = Owner::start("callables".into(), Limits::default(), || {

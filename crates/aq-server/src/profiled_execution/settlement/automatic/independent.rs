@@ -87,13 +87,23 @@ pub(crate) struct Subject<'a> {
 
 /// What the locked read froze for the Git reads; compared again before the
 /// decision is recorded.
-#[derive(PartialEq, Eq)]
 struct Frozen {
     main: MainSync,
     project_revision: u64,
 }
 
 impl Frozen {
+    fn same_basis(&self, current: Self) -> bool {
+        let Self {
+            mut main,
+            project_revision,
+        } = current;
+        // main_sync::record can refresh the observation time on the same
+        // retained head. Keep every other receipt field pinned across Git and CI.
+        main.synced_at_ms = self.main.synced_at_ms;
+        self.project_revision == project_revision && self.main == main
+    }
+
     fn git(&self) -> GitTarget {
         GitTarget {
             repository_id: self.main.repository_id,
@@ -515,7 +525,7 @@ pub(crate) async fn accept(
         .map_err(db)?
         .map(|row| row.get::<Value, _>("evidence"));
     eligible_locked(state, &mut tx, &r, s, Some(d), supervisor).await?;
-    if freeze(state, &mut tx, &r).await? != frozen {
+    if !frozen.same_basis(freeze(state, &mut tx, &r).await?) {
         return Err(refused(
             "the delivery target, project binding or synced main changed",
         ));
