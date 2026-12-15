@@ -300,12 +300,6 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "/api/manual-agents",
     ),
     owner(
-        "intelligence.list",
-        "dashboard.read",
-        "The intelligence profiles (levels): each document with its candidates",
-        "/api/settings/intelligence-profiles",
-    ),
-    owner(
         "intelligence.registry.show",
         "dashboard.read",
         "The intelligence registry: credentials and recent observations",

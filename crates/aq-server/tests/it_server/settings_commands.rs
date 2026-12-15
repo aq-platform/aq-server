@@ -2,6 +2,7 @@
 mod controls;
 mod credentials;
 mod host_exec;
+mod removal;
 mod stall;
 mod stores;
 mod values;
