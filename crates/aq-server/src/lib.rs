@@ -308,7 +308,7 @@ pub fn build_admin_router_with_optional_owners(
     let policy_routes = playbooks
         .clone()
         .map(playbooks::api::routes)
-        .unwrap_or_default();
+        .unwrap_or_else(playbooks::api::unmounted_routes);
     let review_routes = reviews
         .clone()
         .map(reviews::admin_routes)

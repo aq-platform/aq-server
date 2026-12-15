@@ -73,6 +73,7 @@ pub(crate) fn replay(
     family: Family<'_>,
     case: &Case,
     limit: usize,
+    _differences: &mut Vec<Value>,
 ) -> Result<(CaseReport, usize), String> {
     let mut report = CaseReport {
         name: case.name.clone(),
@@ -83,7 +84,7 @@ pub(crate) fn replay(
         problems: vec![],
     };
     let (engine, authority) = family.engine()?;
-    let mut host = FamilyHost::new(family, case);
+    let mut host = FamilyHost::new(family, case, &engine);
     if let Err(problem) = start(&engine, family.parent, &case.start, authority) {
         report.problems.push(problem);
         return Ok((report, 0));
@@ -106,22 +107,35 @@ pub(crate) fn replay(
     expected_calls(case, &report.calls, &mut report.problems);
     host.unused(case, &mut report.problems);
     report.passed = report.problems.is_empty();
+    #[cfg(feature = "scoped_playbooks")]
+    {
+        _differences.extend(crate::library::differences::observed(
+            &report,
+            case,
+            family.parent,
+            &host.call_origins,
+        ));
+    }
     Ok((report, used))
 }
 
 /// Answers each call of any member from the case and records it.
 struct FamilyHost<'a> {
     registries: Vec<&'a Registry>,
+    #[cfg(feature = "scoped_playbooks")]
+    engine: &'a CaseEngine,
     scope: String,
     returns: BTreeMap<String, VecDeque<CaseReturn>>,
     calls: Vec<Call>,
+    #[cfg(feature = "scoped_playbooks")]
+    call_origins: Vec<String>,
     problems: Vec<String>,
     completions: Vec<EventEnvelope>,
     handles: usize,
 }
 
 impl<'a> FamilyHost<'a> {
-    fn new(family: Family<'a>, case: &Case) -> Self {
+    fn new(family: Family<'a>, case: &Case, _engine: &'a CaseEngine) -> Self {
         Self {
             registries: family.members().map(|a| &a.content.registry).collect(),
             scope: family.parent.content.playbook.scope.clone(),
@@ -129,6 +143,10 @@ impl<'a> FamilyHost<'a> {
                 .map(|(k, v)| (k.clone(), v.iter().cloned().collect()))
                 .collect(),
             calls: vec![],
+            #[cfg(feature = "scoped_playbooks")]
+            call_origins: vec![],
+            #[cfg(feature = "scoped_playbooks")]
+            engine: _engine,
             problems: vec![],
             completions: vec![],
             handles: 0,
@@ -231,6 +249,13 @@ impl Host for FamilyHost<'_> {
             },
         };
         self.calls.push(call);
+        #[cfg(feature = "scoped_playbooks")]
+        {
+            let state = self.engine.snapshot().expect("case engine snapshot");
+            let run = &state.runs[&intent.run];
+            self.call_origins
+                .push(state.artifacts[&run.artifact].content.playbook.id.clone());
+        }
         result
     }
 

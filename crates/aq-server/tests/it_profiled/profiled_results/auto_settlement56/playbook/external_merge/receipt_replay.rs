@@ -126,7 +126,7 @@ async fn forge(c: &mut Case) -> Arc<AtomicUsize> {
     reads
 }
 
-async fn setup() -> (Case, Service, Uuid, String, Arc<AtomicUsize>) {
+async fn setup() -> (Case, Service, String, Arc<AtomicUsize>) {
     let (f, _, report) = Box::pin(prepare_with_policy_checks(
         true,
         true,
@@ -169,7 +169,7 @@ async fn setup() -> (Case, Service, Uuid, String, Arc<AtomicUsize>) {
     let graph = Arc::new(GatewayGraph(state.agent_access.clone().unwrap()));
     let mut service = Service::new_host2(
         state,
-        namespace.clone(),
+        namespace,
         Arc::new(keys),
         CatalogProfile::Host10,
         graph,
@@ -181,25 +181,6 @@ async fn setup() -> (Case, Service, Uuid, String, Arc<AtomicUsize>) {
     .unwrap();
     service.installation_routing = true;
     service.initialize(c.env.f.actor).await.unwrap();
-    let grant = Uuid::new_v4();
-    service
-        .grant(
-            c.env.f.actor,
-            grant,
-            GrantScope {
-                workspace_id: namespace.workspace_id,
-                project_id: namespace.project_id,
-                recipients: vec![],
-                capabilities: HOST10_CAPABILITIES
-                    .iter()
-                    .chain(&HOST10_DELIVERY_CAPABILITIES)
-                    .map(|name| name.to_string())
-                    .collect(),
-            },
-            NOW as i64 + 86_400_000,
-        )
-        .await
-        .unwrap();
 
     sqlx::query("INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms) VALUES($1,$2,'held','not_mergeable',$3)")
         .bind(c.id.report_id).bind(c.id.task_id).bind(NOW as i64)
@@ -229,7 +210,7 @@ async fn setup() -> (Case, Service, Uuid, String, Arc<AtomicUsize>) {
 
     let mut url = reqwest::Url::parse(&std::env::var("DATABASE_URL").unwrap()).unwrap();
     url.set_path(c.env.f.db.options().get_database().unwrap());
-    (c, service, grant, url.to_string(), reads)
+    (c, service, url.to_string(), reads)
 }
 
 fn artifact() -> aq_playbook_host::model::Artifact {
@@ -305,8 +286,49 @@ fn params(c: &Case, op: Uuid) -> Value {
         "assignment_generation":c.env.report.binding.assignment_generation,"pull_request":32})
 }
 
-async fn activate(driver: &Driver, grant: Uuid) {
+async fn activate(c: &Case, driver: &Driver) {
     let artifact = artifact();
+    if cfg!(feature = "scoped_playbooks") {
+        // Use the actual driver reconciliation on the first quantum and
+        // after restart. A legacy binding cannot receive project events.
+        sqlx::query("INSERT INTO playbook_sources(id,kind,binding,scope,purpose,judgment_purpose,commands,events,capabilities,facts,markdown,revision,updated_at_ms)
+                     VALUES('replay','registered','aq.delivery','project','Replay an exact merge','coding','[]','[]','[]','[]','Replay the verified merge and settle the original result.',1,1)")
+            .execute(&c.pool).await.unwrap();
+        sqlx::query("INSERT INTO playbook_authoring_runs(source_id,source_revision,source_digest,facts_digest,record_digest,status,active,artifact_digest,artifact,created_at_ms,finished_at_ms)
+                     VALUES('replay',1,$1,$1,$1,'saved',true,$2,$3,1,2)")
+            .bind(&artifact.content.source.digest).bind(&artifact.digest).bind(json!(artifact))
+            .execute(&c.pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO scoped_playbook_settings(key,value) VALUES($1,to_jsonb('replay'::text))",
+        )
+        .bind(format!("project.{}.playbooks.delivery", c.id.project_id))
+        .execute(&c.pool)
+        .await
+        .unwrap();
+        return;
+    }
+    let service = &driver.service;
+    let namespace = &service.namespace;
+    let grant = Uuid::new_v4();
+    service
+        .grant(
+            c.env.f.actor,
+            grant,
+            GrantScope {
+                workspace_id: namespace.workspace_id,
+                project_id: namespace.project_id,
+                recipients: vec![],
+                capabilities: HOST10_CAPABILITIES
+                    .iter()
+                    .chain(&HOST10_DELIVERY_CAPABILITIES)
+                    .map(|name| name.to_string())
+                    .collect(),
+            },
+            NOW as i64 + 86_400_000,
+        )
+        .await
+        .unwrap();
+
     driver.install(artifact.clone()).await.unwrap();
     driver
         .activate("aq.delivery".into(), artifact.digest, grant, 1)
@@ -398,9 +420,9 @@ async fn drive_delivery(c: &Case, driver: &Driver) {
 
 #[tokio::test]
 async fn a_verified_exact_merge_reannounces_the_dequeued_result() {
-    let (c, service, grant, url, reads) = Box::pin(setup()).await;
+    let (c, service, url, reads) = Box::pin(setup()).await;
     let driver = start_driver(service.clone(), &url).await;
-    activate(&driver, grant).await;
+    activate(&c, &driver).await;
 
     let operation = Uuid::new_v4();
     let input = params(&c, operation);
@@ -424,7 +446,45 @@ async fn a_verified_exact_merge_reannounces_the_dequeued_result() {
     assert_eq!(fresh["replayed_from"], json!(operation));
     assert_eq!(fresh["receipt"], receipt["receipt"]);
 
-    // The first quantum durably fans out the event. Recover that same run
+    #[cfg(feature = "scoped_playbooks")]
+    {
+        use aq_playbook_authoring::scoped_activations::binding;
+        // A listener on another project cannot consume this receipt. Leave
+        // it installed to check that restoring our assignment starts one run.
+        let other = Uuid::new_v4();
+        sqlx::query("INSERT INTO project_execution_bindings(project_id,revision,binding,validated_at_ms,binding_observation)
+                     VALUES($1,1,$2,1,'{}')")
+            .bind(other).bind(json!({"graph_workspace_id":Uuid::new_v4()}))
+            .execute(&c.pool).await.unwrap();
+        let key = format!("project.{}.playbooks.delivery", c.id.project_id);
+        sqlx::query("UPDATE scoped_playbook_settings SET key=$2 WHERE key=$1")
+            .bind(&key)
+            .bind(format!("project.{other}.playbooks.delivery"))
+            .execute(&c.pool)
+            .await
+            .unwrap();
+        driver.quantum().await.unwrap();
+        driver
+            .inspect_binding(binding(other, "aq.delivery"))
+            .await
+            .unwrap();
+        assert!(
+            driver
+                .inspect_binding(binding(c.id.project_id, "aq.delivery"))
+                .await
+                .is_err()
+        );
+        assert_eq!(report(&c, input.clone()).await["replay"]["state"], "queued");
+        assert!(events(&c).await.is_empty());
+        sqlx::query(
+            "INSERT INTO scoped_playbook_settings(key,value) VALUES($1,to_jsonb('replay'::text))",
+        )
+        .bind(key)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    }
+    // The first eligible quantum durably fans out the event. Recover that same run
     // after restarting the protected engine, with the result still held.
     driver.quantum().await.unwrap();
     let announced = events(&c).await;
@@ -470,7 +530,7 @@ async fn a_verified_exact_merge_reannounces_the_dequeued_result() {
 
 #[tokio::test]
 async fn replaying_a_legacy_receipt_repairs_only_its_original_result_and_preserves_owner_holds() {
-    let (c, service, grant, url, reads) = Box::pin(setup()).await;
+    let (c, service, url, reads) = Box::pin(setup()).await;
     let operation = Uuid::new_v4();
     let Verdict::Merged(verified) = c.verify(&c.id.head, &NoLineage).await else {
         panic!("fixture must provide an exact protected merge");
@@ -489,7 +549,7 @@ async fn replaying_a_legacy_receipt_repairs_only_its_original_result_and_preserv
             .await
             .unwrap();
     let driver = start_driver(service, &url).await;
-    activate(&driver, grant).await;
+    activate(&c, &driver).await;
     driver.quantum().await.unwrap();
     assert!(
         events(&c).await.is_empty(),

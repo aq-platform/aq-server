@@ -44,6 +44,28 @@ const DIGEST: &str = r#"{"type":"string","pattern":"^sha256:[0-9a-f]{64}$"}"#;
 const STATE: QueryParam = opt("state", r#"{"enum":["open","closed"],"default":"open"}"#);
 
 const NONE: &[QueryParam] = &[];
+
+/// Scoped library HTTP handlers in aq-playbook-authoring. GET and DELETE
+/// share a path, but only DELETE takes the required revision query.
+#[cfg(feature = "scoped_playbooks")]
+pub(super) fn playbook_library(route: &crate::Route) -> Option<&'static [QueryParam]> {
+    let path = route
+        .path
+        .strip_prefix(crate::OWNER_PREFIX)
+        .or_else(|| route.path.strip_prefix("/v1/supervisor/admin"))
+        .unwrap_or(route.path)
+        .strip_prefix("/api/playbooks/library")?;
+    Some(match (route.method, path) {
+        ("GET", "") => const { &[PROJECT] },
+        ("GET", "/{id}/graph") => const { &[opt("compile", DECIMAL)] },
+        (
+            "GET",
+            "/{id}" | "/{id}/description" | "/{id}/compiles" | "/{id}/compiles/{cid}/description",
+        ) => NONE,
+        ("DELETE", "/{id}") => const { &[req("expected_revision", SEQUENCE)] },
+        _ => return None,
+    })
+}
 /// dashboard_api.rs `ReadQuery`, for the reads that use only its scope.
 const SCOPED: &[QueryParam] = &[SCOPE];
 /// dashboard_api.rs `ReadQuery`.

@@ -904,7 +904,11 @@ fn owner_commands_follow_the_supervisor_route_policy() {
         };
         // Workspace requests and decisions cross project boundaries. The
         // supervisor owner bridge only establishes its home project actor.
-        if unbridged.contains(&c.name) {
+        if unbridged.contains(&c.name)
+            || (cfg!(feature = "scoped_playbooks")
+                && c.name.starts_with("playbook.source.")
+                && c.kind == Kind::Mutation)
+        {
             assert!(c.supervisor.is_none(), "{}", c.name);
             continue;
         }
@@ -2411,4 +2415,152 @@ fn scoped_playbook_commands_discover_and_forward_task_params() {
     assert_eq!(body["playbook_id"], "review");
     assert_eq!(body["operation_id"], json!(req.operation_id));
     assert!(body.get("project_id").is_none());
+}
+
+#[test]
+fn library_commands_require_the_scoped_feature() {
+    let registry = Registry::new(&actions()).unwrap();
+    let count = registry
+        .commands()
+        .iter()
+        .filter(|c| c.name.starts_with("playbook.library."))
+        .count();
+    assert_eq!(
+        count,
+        if cfg!(feature = "scoped_playbooks") {
+            12
+        } else {
+            0
+        }
+    );
+    for legacy in registry
+        .commands()
+        .iter()
+        .filter(|c| c.name.starts_with("playbook.source.") && c.kind == Kind::Mutation)
+    {
+        assert!(legacy.owner.is_some());
+        assert_eq!(
+            legacy.supervisor.is_some(),
+            cfg!(all(
+                feature = "supervisor_full_access",
+                not(feature = "scoped_playbooks")
+            )),
+            "{}",
+            legacy.name
+        );
+    }
+}
+
+#[cfg(feature = "scoped_playbooks")]
+#[test]
+fn scoped_library_forwards_the_same_typed_requests_through_both_bridges() {
+    let registry = Registry::new(&actions()).unwrap();
+    let bridge = if cfg!(feature = "supervisor_full_access") {
+        OWNER_PREFIX
+    } else {
+        "/v1/supervisor/admin"
+    };
+    let prefix = "/api/playbooks/library";
+    let project = "00000000-0000-4000-8000-000000000010";
+    let create =
+        json!({"name":"checks","purpose":"review","scope":{"kind":"project","project_id":project}});
+    let id = json!({"id":"checks"});
+    let compile = json!({"id":"checks","cid":"17"});
+    for (name, method, params, suffix, body) in [
+        (
+            "list",
+            "GET",
+            json!({"project_id":project}),
+            "?project_id=00000000-0000-4000-8000-000000000010",
+            None,
+        ),
+        ("show", "GET", id.clone(), "/checks", None),
+        (
+            "description",
+            "GET",
+            id.clone(),
+            "/checks/description",
+            None,
+        ),
+        ("compiles", "GET", id.clone(), "/checks/compiles", None),
+        (
+            "compile_description",
+            "GET",
+            compile.clone(),
+            "/checks/compiles/17/description",
+            None,
+        ),
+        (
+            "graph",
+            "GET",
+            json!({"id":"checks","compile":"17"}),
+            "/checks/graph?compile=17",
+            None,
+        ),
+        ("create", "POST", create.clone(), "", Some(create)),
+        (
+            "edit",
+            "PUT",
+            json!({"id":"checks","markdown":"test","expected_revision":1}),
+            "/checks/description",
+            Some(json!({"markdown":"test","expected_revision":1})),
+        ),
+        (
+            "compile",
+            "POST",
+            json!({"id":"checks","expected_revision":2}),
+            "/checks/compiles",
+            Some(json!({"expected_revision":2})),
+        ),
+        (
+            "answer",
+            "POST",
+            json!({"id":"checks","cid":"17","answer":"keep"}),
+            "/checks/compiles/17/answer",
+            Some(json!({"answer":"keep"})),
+        ),
+        (
+            "restore",
+            "POST",
+            compile,
+            "/checks/compiles/17/restore",
+            Some(json!({})),
+        ),
+        (
+            "delete",
+            "DELETE",
+            json!({"id":"checks","expected_revision":3}),
+            "/checks?expected_revision=3",
+            None,
+        ),
+    ] {
+        let name = format!("playbook.library.{name}");
+        let command = registry.get(&name).unwrap();
+        assert!(command.owner_only() && command.agent.is_none(), "{name}");
+        let requested = request(params);
+        for (route, base) in [
+            (command.owner.unwrap(), ""),
+            (command.supervisor.unwrap(), bridge),
+        ] {
+            let result = command.forward(&route, &requested, None).unwrap();
+            assert_eq!(result.method, method, "{name}");
+            assert_eq!(result.uri, format!("{base}{prefix}{suffix}"), "{name}");
+            assert_eq!(result.body, body, "{name}");
+            let schema = params_schema(&route, &BTreeMap::new(), &name);
+            assert_eq!(schema["additionalProperties"], false, "{name}");
+            for key in requested.params.keys() {
+                assert!(schema["properties"].get(key).is_some(), "{name} {key}");
+            }
+        }
+    }
+    let show = registry.get("playbook.library.show").unwrap();
+    for bad in [
+        json!({"id":"../other"}),
+        json!({"id":"checks","expected_revision":3}),
+    ] {
+        assert!(
+            show.forward(&show.supervisor.unwrap(), &request(bad), None)
+                .is_err()
+        );
+    }
 }

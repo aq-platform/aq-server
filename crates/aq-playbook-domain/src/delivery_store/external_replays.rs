@@ -52,7 +52,7 @@ pub(super) async fn plan(
     db: &mut PgConnection,
     namespace: (Uuid, i64),
     operations: &dyn DeliveryOps,
-    (project, limit): (Option<Uuid>, u32),
+    (projects, limit): (Option<&[Uuid]>, u32),
     timing: (i64, i64),
     planned: &mut Planned,
 ) -> Result<()> {
@@ -71,7 +71,7 @@ pub(super) async fn plan(
          JOIN delivery_pushed_results p ON p.report_id=h.report_id AND p.attempt_id=a.attempt_id
          LEFT JOIN delivery_tasks t ON t.task_id=x.task_id
          LEFT JOIN delivery_decisions d ON d.result_id=x.report_id
-         WHERE q.event_id IS NULL AND ($1::uuid IS NULL OR m.project_id=$1)
+         WHERE q.event_id IS NULL AND ($1::uuid[] IS NULL OR m.project_id=ANY($1))
            AND l.execution_spec#>>'{lifecycle,project_id}'=m.project_id::text
            AND x.receipt#>>'{identity,revision}'=r.report_digest
            AND x.receipt#>>'{identity,repository_id}'=g.repository_id::text
@@ -85,7 +85,7 @@ pub(super) async fn plan(
          ORDER BY GREATEST(q.queued_at_ms, COALESCE(t.checked_at_ms,0)), q.operation_id
          LIMIT $2 FOR UPDATE OF q SKIP LOCKED",
     )
-    .bind(project)
+    .bind(projects)
     .bind(i64::from(limit))
     .bind(&MERGE_RESOLVES[..])
     .fetch_all(&mut *db)

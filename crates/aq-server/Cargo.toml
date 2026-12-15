@@ -106,7 +106,7 @@ uuid.workspace = true
 
 [features]
 # Spec 0023: one installation namespace, caller/event project context.
-scoped_playbooks = ["aq-command-registry/scoped_playbooks", "aq-agent-grants/scoped_playbooks", "aq-playbook-authoring/scoped_playbooks", "aq-playbook-domain/scoped_playbooks", "aq-playbook-host/scoped_playbooks"]
+scoped_playbooks = ["aq-supervisor-control/scoped_playbooks", "aq-command-registry/scoped_playbooks", "aq-agent-grants/scoped_playbooks", "aq-playbook-authoring/scoped_playbooks", "aq-playbook-domain/scoped_playbooks", "aq-playbook-host/scoped_playbooks"]
 default = ["supervisor_full_access"]
 # Spec 0017 (sandbox environments per project and per task), off by default.
 project_environments = ["aq-agent-grants/project_environments", "aq-playbook-authoring/project_environments", "aq-playbook-domain/project_environments", "aq-command-registry/project_environments", "aq-environments/project_environments", "aq-human-work/project_environments", "aq-project-policy/project_environments", "aq-role-settings/project_environments", "aq-profiles/project_environments", "aq-selection/project_environments"]

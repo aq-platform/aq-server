@@ -503,6 +503,23 @@ async fn dispatch(
     if binding.is_some() && registry::checks_agent_result(spec) && response.status().is_success() {
         response = checked(response, spec, request_id).await;
     }
+    // Library REST handlers can return a bare status. The JSON command
+    // clients (including supervisor MCP) need a readable result in both cases.
+    #[cfg(feature = "scoped_playbooks")]
+    if spec.name.starts_with("playbook.library.") {
+        if response.status() == StatusCode::NO_CONTENT {
+            response = Json(json!({"ok":true})).into_response();
+        } else if response.status() == StatusCode::FORBIDDEN
+            && axum::body::HttpBody::is_end_stream(response.body())
+        {
+            response = error(
+                RefusalCode::ScopeDenied,
+                spec.name,
+                "The playbook is outside the caller's scope.",
+                request_id,
+            );
+        }
+    }
     if let Ok(v) = HeaderValue::from_str(spec.name) {
         response.headers_mut().insert("X-AQ-Command", v);
     }

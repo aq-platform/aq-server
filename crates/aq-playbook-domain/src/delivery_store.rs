@@ -81,9 +81,9 @@ impl Latest {
 #[async_trait::async_trait]
 pub trait DeliveryPort: Send + Sync {
     /// Results waiting for a decision, at most `limit`, the longest
-    /// unannounced first. `project` limits them to one project. Results with a
+    /// unannounced first. `projects` restricts the eligible projects. Results with a
     /// decision on them, or revoked/cancelled attempts, are not returned.
-    async fn pending(&self, project: Option<Uuid>, limit: u32) -> Result<Vec<Pending>>;
+    async fn pending(&self, projects: Option<&[Uuid]>, limit: u32) -> Result<Vec<Pending>>;
     /// Recheck dispatch authority at enqueue time, after the Graph read.
     async fn lock_announcement(&self, _db: &mut PgConnection, _pending: &Pending) -> Result<bool> {
         Ok(true)
@@ -114,7 +114,7 @@ pub struct PgDelivery(pub PgPool);
 
 #[async_trait::async_trait]
 impl DeliveryPort for PgDelivery {
-    async fn pending(&self, project: Option<Uuid>, limit: u32) -> Result<Vec<Pending>> {
+    async fn pending(&self, projects: Option<&[Uuid]>, limit: u32) -> Result<Vec<Pending>> {
         // A check timeout can leave the result undecided. While the project
         // is disabled, do not restart publication against a missing target.
         let rows = sqlx::query(concat!(
@@ -131,7 +131,7 @@ impl DeliveryPort for PgDelivery {
              WHERE a.kind='profiled_v1' AND a.holds_task AND n.revoked_at IS NULL \
              AND ah.state#>>'{stop,kind}'='stopped' \
              AND ah.state->'revoked'='false'::jsonb AND ah.state->>'cancellation_id' IS NULL \
-             AND ($1::uuid IS NULL OR (l.execution_spec#>>'{lifecycle,project_id}')::uuid=$1) \
+             AND ($1::uuid[] IS NULL OR (l.execution_spec#>>'{lifecycle,project_id}')::uuid=ANY($1)) \
              AND NOT EXISTS(SELECT 1 FROM project_execution_bindings b \
                  WHERE b.project_id=(l.execution_spec#>>'{lifecycle,project_id}')::uuid AND b.binding->'enabled'='false'::jsonb) \
              AND NOT EXISTS(SELECT 1 FROM delivery_decisions d WHERE d.result_id=h.report_id) \
@@ -144,7 +144,7 @@ impl DeliveryPort for PgDelivery {
              ORDER BY GREATEST(COALESCE(t.emitted_at_ms,0),COALESCE(t.checked_at_ms,0)),h.report_id \
              LIMIT $2",
         ))
-        .bind(project)
+        .bind(projects)
         .bind(i64::from(limit))
         .fetch_all(&self.0)
         .await?;
@@ -559,14 +559,18 @@ pub async fn plan(
         rejection_repeat_ms: (limits.hold_followup_interval_ms as i64).max(repeat_ms),
     };
     let mut planned = Planned::default();
-    if !active(db, namespace).await? {
-        return Ok(planned);
-    }
+    let active = active_projects(db, namespace).await?;
+    let projects = match (active.as_deref(), project.as_ref()) {
+        (Some([]), _) => return Ok(planned),
+        (Some(ids), Some(id)) if !ids.contains(id) => return Ok(planned),
+        (_, Some(id)) => Some(std::slice::from_ref(id)),
+        (ids, None) => ids,
+    };
     external_replays::plan(
         db,
         namespace,
         operations,
-        (project, limit),
+        (projects, limit),
         (now_ms, timing.run_bound_ms),
         &mut planned,
     )
@@ -575,7 +579,7 @@ pub async fn plan(
         return Ok(planned);
     }
     let mut savepoint = db.begin().await?;
-    let resumed = recover_held_delivery(&mut savepoint, operations, project, now_ms, limits).await;
+    let resumed = recover_held_delivery(&mut savepoint, operations, projects, now_ms, limits).await;
     let resumed = match resumed {
         Ok(resumed) => {
             savepoint.commit().await?;
@@ -602,7 +606,7 @@ pub async fn plan(
     )
     .await?;
     let pending = port
-        .pending(project, limit.saturating_sub(planned.due.len() as u32))
+        .pending(projects, limit.saturating_sub(planned.due.len() as u32))
         .await?;
     due(
         db,
@@ -624,7 +628,7 @@ pub async fn plan(
 async fn recover_held_delivery(
     db: &mut PgConnection,
     operations: &dyn DeliveryOps,
-    project: Option<Uuid>,
+    projects: Option<&[Uuid]>,
     now_ms: i64,
     limits: &aq_role_settings::delivery::DeliveryLimits,
 ) -> Result<Option<Pending>> {
@@ -708,12 +712,12 @@ async fn recover_held_delivery(
                   AND m.request#>>'{result_ready,result_id}'=h.report_id::text)))
          AND ah.state#>>'{stop,kind}'='stopped' AND p.head IS NOT NULL
          AND p.task_ref='refs/heads/aq/'||a.task_id::text
-         AND ($1::uuid IS NULL OR l.execution_spec#>>'{lifecycle,project_id}'=$1::uuid::text)
+         AND ($1::uuid[] IS NULL OR (l.execution_spec#>>'{lifecycle,project_id}')::uuid=ANY($1))
          AND GREATEST(d.decided_at_ms,COALESCE(t.checked_at_ms,0),COALESCE(t.emitted_at_ms,0))<=$2
          ORDER BY GREATEST(d.decided_at_ms,COALESCE(t.checked_at_ms,0),COALESCE(t.emitted_at_ms,0)),h.report_id
          LIMIT 1 FOR UPDATE OF a SKIP LOCKED",
     )
-    .bind(project)
+    .bind(projects)
     .bind(now_ms.saturating_sub(limits.decision_repeat_ms as i64))
     .bind(aq_delivery::commands::PR_HEAD_HOLD)
     .fetch_optional(&mut *db)
@@ -1348,17 +1352,55 @@ fn checks_comment(result: Uuid, head: &str, log: &str, max: usize) -> String {
     format!("{lead}{kept}\n```")
 }
 
-/// Whether an artifact is active on the delivery binding of the namespace:
-/// the event is sent only then (and the task read says so).
-pub async fn active(db: &mut PgConnection, namespace: (Uuid, i64)) -> Result<bool> {
-    Ok(sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM playbook_engine_bindings WHERE namespace_id=$1 AND generation=$2 AND binding=$3)",
-    )
-    .bind(namespace.0)
-    .bind(namespace.1)
-    .bind(DELIVERY_BINDING)
-    .fetch_one(db)
-    .await?)
+/// None means the installation binding still owns delivery. Once the engine
+/// projects scoped bindings, only projects with a result-ready listener may
+/// announce results. The listener can be an owner-selected custom source.
+/// Apply this before paging so unrelated projects cannot starve a listener.
+async fn active_projects(
+    db: &mut PgConnection,
+    namespace: (Uuid, i64),
+) -> Result<Option<Vec<Uuid>>> {
+    #[cfg(feature = "scoped_playbooks")]
+    let query = r#"SELECT CASE WHEN bool_or(b.binding=$3) AND NOT bool_or(b.binding LIKE 'project.%')
+              THEN NULL ELSE COALESCE(array_agg(DISTINCT p.project_id)
+              FILTER (WHERE p.project_id IS NOT NULL AND r.artifact#>'{content,playbook,triggers}'
+                      @> '[{"event":{"name":"aq.work.result_ready"}}]'::jsonb),'{}'::uuid[]) END
+        FROM playbook_engine_bindings b
+        LEFT JOIN project_execution_bindings p ON b.binding LIKE 'project.%'
+            AND split_part(b.binding,'.',2)=p.project_id::text AND p.deleted IS NULL
+        LEFT JOIN playbook_scoped_artifacts a ON a.digest=b.artifact
+        LEFT JOIN playbook_authoring_runs r ON r.artifact_digest=a.original_digest AND r.status='saved'
+        WHERE b.namespace_id=$1 AND b.generation=$2"#;
+    #[cfg(not(feature = "scoped_playbooks"))]
+    let query = "SELECT CASE WHEN EXISTS(SELECT 1 FROM playbook_engine_bindings
+                 WHERE namespace_id=$1 AND generation=$2 AND binding=$3)
+                 THEN NULL ELSE '{}'::uuid[] END";
+    Ok(sqlx::query_scalar(query)
+        .bind(namespace.0)
+        .bind(namespace.1)
+        .bind(DELIVERY_BINDING)
+        .fetch_one(db)
+        .await?)
+}
+
+/// Use the same active delivery projection as result announcement for this attempt.
+pub async fn active_for_attempt(
+    db: &mut PgConnection,
+    namespace: (Uuid, i64),
+    attempt_id: Uuid,
+) -> Result<bool> {
+    match active_projects(db, namespace).await? {
+        None => Ok(true),
+        Some(ids) if ids.is_empty() => Ok(false),
+        Some(ids) => Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM profiled_launches WHERE attempt_id=$1
+                AND (execution_spec#>>'{lifecycle,project_id}')::uuid=ANY($2))",
+        )
+        .bind(attempt_id)
+        .bind(ids)
+        .fetch_one(db)
+        .await?),
+    }
 }
 
 /// A pending result that is due an `aq.work.result_ready`, with the digest of

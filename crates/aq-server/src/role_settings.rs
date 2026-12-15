@@ -125,6 +125,8 @@ async fn remove(
 /// stored set's snapshot is made active. A stored set that does not compile
 /// is logged; the server starts and keeps the snapshot it had.
 pub(crate) async fn install(state: &AppState) -> Result<(), AppError> {
+    #[cfg(feature = "scoped_playbooks")]
+    aq_playbook_authoring::complete::defaults::install(&state.store.pool).await?;
     let now_ms = (state.clock)().timestamp_millis();
     let started = aq_role_settings::startup(&state.store.pool, now_ms)
         .await

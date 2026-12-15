@@ -576,6 +576,56 @@ fn describe_subject(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "scoped_playbooks")]
+    #[test]
+    fn scoped_playbook_commands_supply_native_tool_schemas_and_requests() {
+        use aq_command_registry::Principal;
+        use serde_json::json;
+        let discovery =
+            aq_server::commands::registry().discovery(Some(Principal::Supervisor), None, false);
+        let client = reqwest::Client::new();
+        let url = origin("http://127.0.0.1:9/").unwrap();
+        for (name, params) in [
+            (
+                "playbook.library.create",
+                json!({"name":"First","scope":{"kind":"server"},"purpose":"Review"}),
+            ),
+            (
+                "playbook.library.edit",
+                json!({"id":"first","markdown":"Review work","expected_revision":1}),
+            ),
+            (
+                "playbook.library.answer",
+                json!({"id":"first","cid":"7","answer":"intended"}),
+            ),
+            (
+                "playbook.library.delete",
+                json!({"id":"first","expected_revision":2}),
+            ),
+        ] {
+            let command = find_command(&discovery, name).unwrap();
+            let help = describe(command).unwrap();
+            let schema = &help["request_schema"]["properties"]["params"];
+            assert!(
+                aq_agent_api::check(schema, schema, &params),
+                "{name}: {schema}"
+            );
+            assert!(!aq_agent_api::check(schema, schema, &json!({})), "{name}");
+            let envelope = json!({"params":params});
+            let bytes = serde_json::to_vec(&envelope).unwrap();
+            let call = prepare(&client, &url, name, None, &bytes)
+                .unwrap()
+                .request
+                .build()
+                .unwrap();
+            assert_eq!(call.url().path(), format!("/api/v1/commands/{name}"));
+            let body: Value =
+                serde_json::from_slice(call.body().unwrap().as_bytes().unwrap()).unwrap();
+            assert_eq!(body["params"], envelope["params"]);
+        }
+        assert!(find_command(&discovery, "playbook.source.edit").is_none());
+    }
+
     fn retained(name: &str, request: Value) -> Value {
         let client = reqwest::Client::new();
         let url = origin("http://127.0.0.1:9/").unwrap();

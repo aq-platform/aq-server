@@ -221,6 +221,14 @@ fn json(value: impl Serialize) -> Result<Value, Error> {
 }
 impl Request {
     fn available(&self, shared: &Shared) -> bool {
+        #[cfg(feature = "scoped_playbooks")]
+        if let Request::AdmitScoped { artifacts, .. } = self {
+            return shared.stale_artifacts.get().is_none_or(|stale| {
+                artifacts
+                    .iter()
+                    .all(|artifact| !stale.contains(&artifact.digest))
+            });
+        }
         if let Request::PublishBindings { set } = self {
             return shared.stale_artifacts.get().is_none_or(|stale| {
                 set.artifacts
@@ -417,6 +425,22 @@ impl<S: Storage, H: DomainHost> Runtime<'_, S, H> {
         event: EventEnvelope,
         (requested, now): (Option<i64>, i64),
     ) -> Result<Value, Error> {
+        #[cfg(feature = "scoped_playbooks")]
+        let event = {
+            let mut event = event;
+            if event.scope.starts_with("project:") {
+                let state = self.engine.snapshot().map_err(engine_error)?;
+                crate::project_scopes::envelope(
+                    &mut event,
+                    state
+                        .artifacts
+                        .values()
+                        .flat_map(|a| a.content.registry.events.values()),
+                )
+                .map_err(engine_error)?;
+            }
+            event
+        };
         json(
             self.engine
                 .admit_event_at(producer, event, epoch, requested, now)
@@ -482,6 +506,26 @@ impl<S: Storage, H: DomainHost> Runtime<'_, S, H> {
             ),
             Cancel { run, now_ms } => self.cancel(&run, now_ms),
             Install { artifact } => install(self.engine, self.shared, *artifact),
+            #[cfg(feature = "scoped_playbooks")]
+            ReconcileProjects {
+                artifacts,
+                activations,
+                legacy,
+                now_ms,
+            } => {
+                binding_set::reconcile_projects(
+                    self.engine,
+                    &artifacts,
+                    &activations,
+                    &legacy,
+                    now_ms,
+                )
+                .map_err(engine_error)?;
+                for artifact in artifacts {
+                    remember_contracts(self.shared, &artifact.content.registry);
+                }
+                Ok(Value::Null)
+            }
             PublishBindings { set } => {
                 publish_bindings(self.engine, &set).map_err(engine_error)?;
                 for artifact in set.artifacts {
@@ -537,6 +581,20 @@ impl<S: Storage, H: DomainHost> Runtime<'_, S, H> {
                 authority,
                 now_ms,
             } => self.admit((&binding, &entry), (input, authority), now_ms),
+            #[cfg(feature = "scoped_playbooks")]
+            AdmitScoped {
+                request,
+                artifacts,
+                now_ms,
+            } => {
+                let disposition =
+                    binding_set::admit_scoped(self.engine, &artifacts, *request, now_ms)
+                        .map_err(runner_error)?;
+                for artifact in artifacts {
+                    remember_contracts(self.shared, &artifact.content.registry);
+                }
+                json(disposition)
+            }
             AdmitOnce {
                 request,
                 requested_at_ms,

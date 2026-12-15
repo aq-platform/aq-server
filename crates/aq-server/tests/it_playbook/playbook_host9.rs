@@ -2005,9 +2005,9 @@ mod delivery {
     }
     #[async_trait::async_trait]
     impl DeliveryPort for Port {
-        async fn pending(&self, project: Option<Uuid>, limit: u32) -> Result<Vec<Pending>> {
+        async fn pending(&self, projects: Option<&[Uuid]>, limit: u32) -> Result<Vec<Pending>> {
             let all = self.pending.lock().unwrap();
-            let of = |p: &&Pending| project.is_none_or(|id| id == p.project_id);
+            let of = |p: &&Pending| projects.is_none_or(|ids| ids.contains(&p.project_id));
             Ok(all
                 .iter()
                 .filter(of)
@@ -2850,6 +2850,36 @@ mod delivery {
             on_behalf_of: None,
         };
         let catalog = aq_playbook_host::project_facts::extend(CatalogProfile::Host10.registry());
+        // No project configuration yet. The delivery policy can distinguish
+        // this from [] and retain its explanation without returning the task.
+        let (task, pending) = h.stopped(h.other_project, "success");
+        let mut read = h.intent(
+            "scoped-unconfigured",
+            "work.read",
+            json!({"subject":{"id":task,"revision":1}}),
+        );
+        read.command = catalog.commands["work.read"].clone();
+        let observation = h.try_run(&read).await.unwrap();
+        assert_eq!(observation.outcome, "observed");
+        let facts = &observation.output["project_facts"];
+        assert_eq!(facts["project_id"], json!(h.other_project));
+        assert!(facts.get("required_checks").is_none());
+        let detail = "delivery is not configured for this project";
+        let mut hold = h.intent(
+            "scoped-hold",
+            "work.hold",
+            json!({"task":task,"result_id":pending.result_id,"reason":"policy","detail":detail}),
+        );
+        hold.command = catalog.commands["work.hold"].clone();
+        assert_eq!(h.try_run(&hold).await.unwrap().outcome, "held");
+        let decision: (String, String, String) = sqlx::query_as(
+            "SELECT decision, reason, detail FROM delivery_decisions WHERE result_id=$1",
+        )
+        .bind(pending.result_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(decision, ("held".into(), "policy".into(), detail.into()));
         for (project, names) in [
             (h.scope.project_id, json!(["correctness"])),
             (h.other_project, json!(["check", "deployment"])),
@@ -4472,6 +4502,11 @@ mod delivery {
             h.service.installation_routing = true;
             h.activated().await;
             let pool = h.pool().await;
+            #[cfg(feature = "scoped_playbooks")]
+            sqlx::query("INSERT INTO project_execution_bindings(project_id,revision,binding,validated_at_ms,binding_observation)
+                SELECT $2,revision,jsonb_set(binding,'{project_id}',to_jsonb($2::uuid)),validated_at_ms,binding_observation
+                FROM project_execution_bindings WHERE project_id=$1")
+                .bind(h.scope.project_id).bind(h.other_project).execute(&pool).await.unwrap();
             sqlx::query("UPDATE project_execution_bindings SET binding = binding || '{\"enabled\":false}' WHERE project_id=$1")
                 .bind(h.scope.project_id)
                 .execute(&pool)
@@ -4499,7 +4534,13 @@ mod delivery {
             .unwrap();
             assert_eq!(binding["enabled"], false);
             h.service.installation_routing = false;
-            assert!(h.service.initialize(h.f.actor).await.is_err());
+            // Scoped namespaces serve the whole installation even when
+            // automatic routing is off. The host workspace remains required.
+            if cfg!(feature = "scoped_playbooks") {
+                h.service.initialize(h.f.actor).await.unwrap();
+            } else {
+                assert!(h.service.initialize(h.f.actor).await.is_err());
+            }
             h.service.installation_routing = true;
             sqlx::query("UPDATE project_execution_bindings SET binding = binding - 'graph_workspace_id' WHERE project_id=$1")
                 .bind(h.scope.project_id).execute(&pool).await.unwrap();
@@ -5628,7 +5669,7 @@ mod environments {
     struct Bound;
     #[async_trait::async_trait]
     impl DeliveryPort for Bound {
-        async fn pending(&self, _: Option<Uuid>, _: u32) -> Result<Vec<Pending>> {
+        async fn pending(&self, _: Option<&[Uuid]>, _: u32) -> Result<Vec<Pending>> {
             Ok(vec![])
         }
         async fn latest(&self, _: Uuid) -> Result<Option<Latest>> {

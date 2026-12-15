@@ -39,7 +39,7 @@ async fn gate(State(budget): State<Arc<Budget>>, request: Request, next: Next) -
     };
     next.run(request).await
 }
-pub fn routes(driver: Arc<Driver>) -> Router<AppState> {
+fn driver_routes() -> Router<AppState> {
     Router::new()
         .route("/api/playbooks/status", get(status))
         .route("/api/playbooks/decisions", get(decisions))
@@ -73,6 +73,24 @@ pub fn routes(driver: Arc<Driver>) -> Router<AppState> {
         .route("/api/playbooks/stop", post(stop))
         .layer(DefaultBodyLimit::max(65536))
         .merge(artifacts::routes())
+}
+
+// Without a runtime the library's /api/playbooks/{id} would also match
+// driver commands such as POST /recover. Reserve the actual endpoints
+// and return the normal missing-route response before extracting a driver.
+pub(crate) fn unmounted_routes() -> Router<AppState> {
+    #[cfg(feature = "scoped_playbooks")]
+    {
+        driver_routes().route_layer(middleware::from_fn(|_: Request, _: Next| async {
+            crate::error::AppError::NotFound("no such route".into()).into_response()
+        }))
+    }
+    #[cfg(not(feature = "scoped_playbooks"))]
+    Router::new()
+}
+
+pub fn routes(driver: Arc<Driver>) -> Router<AppState> {
+    driver_routes()
         .layer(Extension(driver.clone()))
         .layer(middleware::from_fn_with_state(
             Arc::new(Budget {

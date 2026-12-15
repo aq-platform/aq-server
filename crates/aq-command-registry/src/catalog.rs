@@ -113,6 +113,8 @@ mod dashboard;
 mod identity;
 mod operations;
 #[cfg(feature = "scoped_playbooks")]
+mod playbook_library;
+#[cfg(feature = "scoped_playbooks")]
 mod playbook_runs;
 #[cfg(feature = "research_loops")]
 mod project_execution;
@@ -133,6 +135,8 @@ pub fn catalog() -> Vec<CommandSpec> {
     .concat();
     #[cfg(feature = "scoped_playbooks")]
     commands.extend_from_slice(playbook_runs::COMMANDS);
+    #[cfg(feature = "scoped_playbooks")]
+    commands.extend_from_slice(playbook_library::COMMANDS);
     commands.extend(settings::commands());
     commands.extend(operations::held_slot_diagnostics());
     #[cfg(feature = "research_loops")]

@@ -1,6 +1,6 @@
 use super::*;
 
-const LIBRARY: &str = "/api/playbooks";
+const LIBRARY: &str = "/api/playbooks/library";
 
 #[tokio::test]
 async fn library_migration_copies_builtin_documents_and_preserves_legacy_records() {
@@ -504,3 +504,6 @@ mod enabled {
         }
     }
 }
+
+#[cfg(feature = "scoped_playbooks")]
+mod reads;
