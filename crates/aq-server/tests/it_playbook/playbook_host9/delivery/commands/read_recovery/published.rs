@@ -653,3 +653,220 @@ async fn scoped_delivery_completion_reaches_only_the_originating_projects_joins(
         r.driver.stop().await.unwrap();
     }
 }
+
+/// Move publication and its join to a child. Both return operation_pending
+/// on timeout, leaving the reannouncement decision to ordinary policy.
+#[cfg(feature = "scoped_playbooks")]
+async fn with_publish_child(h: &D) {
+    let source = builtin::delivery(false);
+    let catalog = request::pinned_catalog(&source).unwrap();
+    let mut parent = draft::Workspace {
+        markdown: source.purpose.clone(),
+        record: request::engine_record(&source, "delivery-completion"),
+        catalog: request::catalog_for(&source, &catalog).unwrap(),
+        facts: BTreeMap::new(),
+        draft: scheduling::with_scope_branch(serde_json::from_str(OPENS).unwrap()),
+    };
+    let mut child = parent.clone();
+    child.record = draft::child_record(&parent.record, "publish");
+    child.draft["triggers"] = json!([]);
+    child.draft["entries"]["main"]["start"] = json!("publish");
+    child.draft["entries"]["main"]["outcomes"] = json!({
+        "published":{"type":"null"}, "failed":{"type":"null"}
+    });
+    child.draft["steps"]
+        .as_object_mut()
+        .unwrap()
+        .retain(|key, _| matches!(key.as_str(), "publish" | "await_publish" | "failed"));
+    child.draft["steps"]["published"] = child.draft["steps"]["failed"].clone();
+    child.draft["steps"]["published"]["op"]["outcome"] = json!("published");
+    child.draft["steps"]["await_publish"]["edges"] = json!({
+        "completed":"published", "timeout":"operation_pending", "no_match":"failed"
+    });
+    for ws in [&mut child, &mut parent] {
+        ws.draft["entries"]["main"]["outcomes"]["operation_pending"] = json!({"type":"null"});
+        ws.draft["steps"]["operation_pending"] = ws.draft["steps"]["failed"].clone();
+        ws.draft["steps"]["operation_pending"]["op"]["outcome"] = json!("operation_pending");
+    }
+    let child = draft::seal(&child).unwrap();
+    let mut child_source = source.clone();
+    child_source.id = "delivery.publish".into();
+    child_source.binding = child.content.playbook.id.clone();
+    save(h, child_source, &child).await;
+    parent
+        .record
+        .callables
+        .insert("publish".into(), draft::callable(&child));
+    parent.draft["steps"]
+        .as_object_mut()
+        .unwrap()
+        .remove("await_publish");
+    parent.draft["steps"]["merge"]["op"]["input"]["fields"]["expected_head_sha"] =
+        json!({"op":"ref","root":"facts_of","path":["facts","head"]});
+    parent.draft["steps"]["publish"] = json!({
+        "op":{"kind":"call","dependency":"publish","entry":"main","mode":"wait",
+              "bind":"answer","input":{"op":"ref","root":"input","path":[]}},
+        "edges":{"published":"open","operation_pending":"operation_pending","failed":"failed","cancelled":"failed"},
+        "on_error":"failed"
+    });
+    save(h, source, &draft::seal(&parent).unwrap()).await;
+}
+
+#[cfg(feature = "scoped_playbooks")]
+#[tokio::test]
+async fn scoped_delivery_completion_settles_only_the_exact_lost_receipt_after_timeout() {
+    let r = opening_for(true).await;
+    with_publish_child(&r.h).await;
+    let pool = r.h.pool().await;
+    let home = r.h.scope.project_id;
+    for _ in 0..40 {
+        r.driver.quantum().await.unwrap();
+        if !r.publications().await.is_empty() {
+            break;
+        }
+    }
+    let first = r.publications().await;
+    assert_eq!(first.len(), 1, "{:?}", r.runs().await);
+    let publication = &first[0];
+    assert_eq!(publication.status, "running");
+    // Reproduce the old collector assigning its own home project. The
+    // engine accepts the real sealed event there with zero destinations.
+    sqlx::query("UPDATE playbook_host_operations SET request=jsonb_set(request,'{_aq_project_id}',to_jsonb($2::uuid)) WHERE operation_id=$1")
+        .bind(publication.operation).bind(home).execute(&pool).await.unwrap();
+    for _ in 0..6 {
+        r.driver.quantum().await.unwrap();
+    }
+    let (event,receipt): (Uuid,Value) = sqlx::query_as("SELECT event_id,engine_receipt FROM playbook_outbox WHERE namespace_id=$1 AND status='engine_accepted' AND fanout_complete AND NOT (engine_receipt ? 'result_ready')")
+        .bind(r.h.service.namespace.namespace_id).fetch_one(&pool).await.unwrap();
+    assert_eq!(receipt["project_id"], json!(home));
+    assert_eq!(receipt["destinations"], 0);
+    let published = r.publications().await;
+    assert_eq!(published[0].status, "published");
+    let child = &publication.run;
+    let runs = r
+        .until("child waiting on lost completion", |runs| {
+            runs.iter()
+                .any(|v| &v.id == child && v.step == "await_publish" && v.status == "waiting")
+        })
+        .await;
+    let parent = &runs.iter().find(|v| &v.id == child).unwrap().root;
+    assert_ne!(parent, child);
+    r.h.later(PUBLISH_JOIN_MS + 1);
+    let finishing = |runs: &[RunView]| {
+        runs.iter()
+            .any(|v| &v.id == child && v.status == "finishing" && v.step == "operation_pending")
+            && runs
+                .iter()
+                .any(|v| &v.id == parent && v.status == "waiting" && v.step == "publish")
+    };
+    r.until("join times out", finishing).await;
+    let still_waiting = async || {
+        for _ in 0..4 {
+            r.driver.quantum().await.unwrap();
+        }
+        assert!(finishing(&r.runs().await));
+        assert_eq!(
+            r.effect(child, "branch.publish").await.as_deref(),
+            Some("unknown")
+        );
+        assert_eq!(r.opened(), 0);
+        assert!(r.settled().is_empty());
+    };
+    // Refuse explicit foreign provenance, even with an authentic event.
+    still_waiting().await;
+    // Legacy records have no marker, but a different retained answer
+    // cannot borrow this event's valid seal.
+    sqlx::query("UPDATE playbook_host_operations SET request=request-'_aq_project_id',output=$2 WHERE operation_id=$1")
+        .bind(publication.operation).bind(json!({"head":oid('b')})).execute(&pool).await.unwrap();
+    still_waiting().await;
+    sqlx::query("UPDATE playbook_host_operations SET output=$2 WHERE operation_id=$1")
+        .bind(publication.operation)
+        .bind(&published[0].output)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let input: String =
+        sqlx::query_scalar("SELECT input_digest FROM playbook_effects WHERE operation_id=$1")
+            .bind(publication.operation)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    sqlx::query(
+        "UPDATE playbook_effects SET input_digest=command_fingerprint WHERE operation_id=$1",
+    )
+    .bind(publication.operation)
+    .execute(&pool)
+    .await
+    .unwrap();
+    still_waiting().await;
+    sqlx::query("UPDATE playbook_effects SET input_digest=$2 WHERE operation_id=$1")
+        .bind(publication.operation)
+        .bind(input)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let flip = "UPDATE playbook_outbox SET ciphertext=set_byte(ciphertext,0,get_byte(ciphertext,0) # 1) WHERE event_id=$1";
+    sqlx::query(flip).bind(event).execute(&pool).await.unwrap();
+    still_waiting().await;
+    sqlx::query(flip).bind(event).execute(&pool).await.unwrap();
+    // A nonzero fanout or any admitted run rules out this repair.
+    for changed in [json!({"destinations":1}), json!({"runs":[parent]})] {
+        sqlx::query(
+            "UPDATE playbook_outbox SET engine_receipt=$2::jsonb || $3::jsonb WHERE event_id=$1",
+        )
+        .bind(event)
+        .bind(&receipt)
+        .bind(changed)
+        .execute(&pool)
+        .await
+        .unwrap();
+        still_waiting().await;
+    }
+    sqlx::query("UPDATE playbook_outbox SET engine_receipt=$2 WHERE event_id=$1")
+        .bind(event)
+        .bind(&receipt)
+        .execute(&pool)
+        .await
+        .unwrap();
+    r.until(
+        "effect settled without replacing either timeout result",
+        |runs| {
+            [child, parent].iter().all(|id| {
+                runs.iter().any(|v| {
+                    &v.id == *id
+                        && v.status == "completed"
+                        && v.outcome.as_deref() == Some("operation_pending")
+                })
+            })
+        },
+    )
+    .await;
+    assert_eq!(
+        r.effect(child, "branch.publish").await.as_deref(),
+        Some("completed")
+    );
+    assert_eq!(r.pushes().len(), 1);
+    assert_eq!(r.opened(), 0);
+    assert!(r.settled().is_empty());
+    assert_eq!(r.outbox_rows().await, 2, "no second completion event");
+
+    // Only the ordinary result timer may ask policy to deliver again.
+    let repeat = aq_role_settings::delivery::DeliveryLimits::default().decision_repeat_ms;
+    r.h.later(repeat as i64);
+    for _ in 0..80 {
+        r.driver.quantum().await.unwrap();
+        if r.checking().await.is_some() {
+            break;
+        }
+    }
+    assert!(r.checking().await.is_some(), "{:?}", r.runs().await);
+    let announcements = r.announced().await;
+    assert_eq!(announcements.len(), 2);
+    assert_eq!(announcements[0].0, announcements[1].0);
+    assert_eq!(r.pushes().len(), 1);
+    assert_eq!(r.opened(), 1);
+    assert_eq!(r.operations("pull_request.open").await.len(), 1);
+    assert!(r.operations("pull_request.merge").await.is_empty());
+    assert!(r.settled().is_empty());
+    r.driver.stop().await.unwrap();
+}
