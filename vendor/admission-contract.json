@@ -1,13 +1,13 @@
 {
   "repository": "https://github.com/aq-platform/aq-worker",
-  "source_revision": "a90cc88938cd8f2dc65677c51b5cf34e1d4db9fa",
+  "source_revision": "6d57a2252abbf8e57c3158bf779733224ed2f330",
   "source_path": "protocol/aq-admission",
-  "archive_url": "https://raw.githubusercontent.com/aq-platform/aq-worker/a90cc88938cd8f2dc65677c51b5cf34e1d4db9fa/protocol/releases/aq-admission-0.3.6.tar.gz",
-  "archive": "vendor/aq-admission-0.3.6.tar.gz",
-  "archive_sha256": "b641e18ab399bb7bb4157aecaaa7a5a6bce5bac259ba9b890f58d595028a0068",
-  "directory": "vendor/aq-admission-0.3.6",
+  "archive_url": "https://raw.githubusercontent.com/aq-platform/aq-worker/6d57a2252abbf8e57c3158bf779733224ed2f330/protocol/releases/aq-admission-0.3.7.tar.gz",
+  "archive": "vendor/aq-admission-0.3.7.tar.gz",
+  "archive_sha256": "f179aacc4b6da345692871a9920e51a00ebd687496799004822b3cc38dc93761",
+  "directory": "vendor/aq-admission-0.3.7",
   "files": {
-    "Cargo.toml": "8ff01e2335a5c4b87e3b21da55cd3b8ee6dc81c9823f2f419605ea67f8edd8c2",
+    "Cargo.toml": "143b1b232a29397ec0f41b550067347767d8dc9ad9781db77e82ba4465387b6e",
     "PREPARATION_V2.md": "5da9e9fe35efeefc34d1286a55cdb0dfbeb59f4c78184f4392505b05417def38",
     "README.md": "48693bb400a701e34cb83e6b097133053b679a65c220776664221e01a59bc943",
     "SCOPED_PRESENCE.md": "9d7e8670e296880817a465067130d00740adb53369e6c7aa36e33511bddb1524",
@@ -128,7 +128,7 @@
     "tools/preparation_v2_vectors.py": "1b4d6bec1963ef5bf12d52a50c0466658b879c795e8017ee0cd612dd68d4c67e",
     "tools/scoped_presence_vectors.py": "010a0a5b9e1f63bfe7b0ceca56d9f6265ab05b5e0756eccafcdcac2ba7fd83eb"
   },
-  "method": "Pinned merged worker release with the existing server shared-build-cache extension.",
+  "method": "Pinned worker release with the existing server shared-build-cache extension.",
   "compatibility_base_revision": "3e54e08a11b6b560c789220b5ed13032a0fc87de",
   "compatibility_files": [
     "README.md",

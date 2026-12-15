@@ -513,3 +513,88 @@ fn generated_antigravity_source_preserves_identity_and_accepts_reviewed_stream_u
     .unwrap();
     assert!(generated.sources.is_empty());
 }
+
+#[test]
+fn native_terminal_is_additive_for_only_the_exact_selected_antigravity_installation() {
+    let mut config = configured(&["claude", "codex"]);
+    let mut body: Value = serde_json::from_str(&config.bodies[1].1).unwrap();
+    body["runtime"] = reference("second-runtime");
+    config.bodies[1].1 = body.to_string();
+    config.bodies[1].0.digest = Digest::of(config.bodies[1].1.as_bytes());
+    config.harnesses[1].adapter = config.bodies[1].0.clone();
+    for kind in ["antigravity_oauth_token", "api_key"] {
+        let records = [record(1, spec("google", kind))];
+        let base = config.base();
+        let original = generate(&records, &base).unwrap();
+        assert_eq!(original.harnesses.len(), 2);
+        let first = &original.harnesses[0];
+        let prior = &original.harnesses[1];
+        let pin = &prior.qualification;
+        let with = |key: Option<&ArtifactRef>| {
+            generate_with_native_terminal(&records, &base, key).unwrap()
+        };
+        for stale in [
+            ArtifactRef {
+                digest: first.qualification.digest.clone(),
+                ..pin.clone()
+            },
+            ArtifactRef {
+                version: first.qualification.version.clone(),
+                ..pin.clone()
+            },
+            ArtifactRef {
+                id: prior.adapter.id.clone(),
+                ..pin.clone()
+            },
+            prior.adapter.clone(),
+        ] {
+            assert_eq!(with(Some(&stale)).definitions, original.definitions);
+        }
+        assert_eq!(with(None).definitions, original.definitions);
+        let upgraded = with(Some(pin));
+        assert_eq!(upgraded.harnesses.len(), 3);
+        assert_eq!(upgraded.definitions.len(), original.definitions.len() + 2);
+        assert!(
+            original
+                .definitions
+                .iter()
+                .all(|d| upgraded.definitions.contains(d))
+        );
+        let new = &upgraded.harnesses[2];
+        let catalog = aq_harness_catalog::catalog()
+            .harness("antigravity")
+            .unwrap();
+        let native = catalog.native_terminal_recipe.as_ref().unwrap();
+        let body = |a: &ArtifactRef| -> Value {
+            let d = upgraded
+                .definitions
+                .iter()
+                .find(|d| &d.artifact == a)
+                .unwrap();
+            assert_eq!(Digest::of(d.body.as_bytes()), a.digest);
+            assert_eq!(generated_version(&a.digest), a.version);
+            serde_json::from_str(&d.body).unwrap()
+        };
+        let mut expected = body(&prior.adapter);
+        expected["recipe"] = json!(native);
+        assert_eq!(body(&new.adapter), expected);
+        let mut qualification = body(pin);
+        qualification["recipe"] = json!(native);
+        qualification["adapter"] = json!(new.adapter);
+        assert_eq!(body(&new.qualification), qualification);
+        // Existing and upgraded workers receive only their exact installed adapter.
+        let registry = compose(None, &records, &upgraded).unwrap().unwrap();
+        for h in [first, prior, new] {
+            let chosen = registry
+                .installed_harnesses(std::slice::from_ref(&h.qualification))
+                .unwrap();
+            assert_eq!(chosen.len(), 1);
+            assert_eq!(chosen[0].adapter, h.adapter);
+        }
+        // The new reference can't recursively opt itself in.
+        assert_eq!(
+            with(Some(&new.qualification)).definitions,
+            original.definitions
+        );
+    }
+}

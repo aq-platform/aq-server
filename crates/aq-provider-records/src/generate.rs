@@ -99,6 +99,16 @@ fn composites<'a>(base: &Base<'a>) -> Vec<Composite<'a>> {
 /// A harness the configuration already qualifies in an environment is not
 /// generated again there, and a configured accounting source wins.
 pub fn generate(records: &[Record], base: &Base<'_>) -> Result<Generated> {
+    generate_with_native_terminal(records, base, None)
+}
+
+/// Only the owner-selected, exact existing Antigravity qualification can get
+/// a second adapter. A missing or stale pin leaves headless delivery unchanged.
+pub fn generate_with_native_terminal(
+    records: &[Record],
+    base: &Base<'_>,
+    terminal_for: Option<&ArtifactRef>,
+) -> Result<Generated> {
     let mut generated = Generated::default();
     let mut names = BTreeSet::new();
     let mut profiles = Vec::new();
@@ -139,7 +149,14 @@ pub fn generate(records: &[Record], base: &Base<'_>) -> Result<Generated> {
                     && existing.runtime == c.runtime
             });
             if !configured {
-                harness(&mut generated, h, c)?;
+                // Retain the original qualification for old nodes. An upgraded
+                // node explicitly advertises the separately installed version.
+                let qualification = harness(&mut generated, h, c, &h.bundle_recipe)?;
+                if terminal_for == Some(&qualification)
+                    && let Some(recipe) = &h.native_terminal_recipe
+                {
+                    harness(&mut generated, h, c, recipe)?;
+                }
             }
         }
     }
@@ -150,10 +167,15 @@ pub fn generate(records: &[Record], base: &Base<'_>) -> Result<Generated> {
 
 /// The composite adapter definition, harness qualification and harness entry
 /// of catalog harness `h` in `c`'s environment and runtime.
-fn harness(out: &mut Generated, h: &aq_harness_catalog::Harness, c: &Composite<'_>) -> Result<()> {
+fn harness(
+    out: &mut Generated,
+    h: &aq_harness_catalog::Harness,
+    c: &Composite<'_>,
+    recipe: &aq_harness_catalog::ArtifactRef,
+) -> Result<ArtifactRef> {
     let mut body = c.body.clone();
     body["profile"] = json!(h.result_profile);
-    body["recipe"] = reference(&h.bundle_recipe);
+    body["recipe"] = reference(recipe);
     let body = canonical(body)?;
     let adapter = artifact(&h.adapter_id, &body)?;
     let mut capabilities = c.entry.capabilities.clone();
@@ -171,7 +193,7 @@ fn harness(out: &mut Generated, h: &aq_harness_catalog::Harness, c: &Composite<'
         "schema_version": 1,
         "harness": h.name, "cli_version": h.cli_version,
         "adapter": adapter, "environment": c.entry.environment, "runtime": c.runtime,
-        "recipe": reference(&h.bundle_recipe),
+        "recipe": reference(recipe),
         "bundle": {"archive_sha256": h.bundle.archive_sha256, "binary_sha256": h.bundle.binary_sha256},
         "capabilities": capabilities, "limits": c.entry.limits,
         "catalog_schema_version": aq_harness_catalog::catalog().schema_version,
@@ -198,10 +220,10 @@ fn harness(out: &mut Generated, h: &aq_harness_catalog::Harness, c: &Composite<'
         body,
     });
     out.definitions.push(GeneratedDefinition {
-        artifact: qualification_ref,
+        artifact: qualification_ref.clone(),
         body: qualification,
     });
-    Ok(())
+    Ok(qualification_ref)
 }
 
 /// How a parser's token counts nest, by catalog observation source.

@@ -119,7 +119,10 @@ fn pins_recipe(sandbox: &DockerLocalProfile, recipe: &ArtifactRef) -> bool {
         recipe.version.as_str(),
         recipe.digest.as_str(),
     );
-    if cfg!(feature = "provider_records") && sandbox.bundle_recipe == (id, version, digest) {
+    let selected = (id, version, digest);
+    if cfg!(feature = "provider_records")
+        && (sandbox.bundle_recipe == selected || sandbox.native_terminal_recipe == Some(selected))
+    {
         return true;
     }
     version == "1" && sandbox.recipe_id == id && sandbox.recipe_digest.is_none_or(|d| d == digest)
@@ -296,6 +299,33 @@ mod tests {
                 sandbox.harness,
                 sandbox.cli_version
             );
+            if let Some((id, version, digest)) = sandbox.native_terminal_recipe {
+                let native = ArtifactRef {
+                    version: Text::new(version).unwrap(),
+                    ..public_reference(id, digest).unwrap()
+                };
+                let (adapter, defs) = select(sandbox.adapter, native.clone());
+                let result = from_definitions(&adapter, &defs);
+                if cfg!(feature = "provider_records") {
+                    let reporting = result.unwrap().unwrap();
+                    assert!(!reporting.interactive && reporting.long_phase);
+                } else {
+                    assert!(result.is_err());
+                }
+                for wrong in [
+                    ArtifactRef {
+                        digest: bundle.digest.clone(),
+                        ..native.clone()
+                    },
+                    ArtifactRef {
+                        version: bundle.version.clone(),
+                        ..native
+                    },
+                ] {
+                    let (adapter, defs) = select(sandbox.adapter, wrong);
+                    assert!(from_definitions(&adapter, &defs).is_err());
+                }
+            }
             for (adapter, recipe) in [
                 // Another recipe body under the same profile is refused.
                 (sandbox.adapter, reference(sandbox.recipe_id)),
