@@ -414,6 +414,8 @@ def verify_fresh(args):
                 continue
             fresh += 1
             kind = body["kind"]
+            if kind.get("kind") == "gap":
+                problems.append("fresh observations include a source gap")
             if kind.get("kind") != "usage":
                 continue
             usage += 1

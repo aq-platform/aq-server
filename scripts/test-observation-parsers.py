@@ -311,6 +311,15 @@ class ParserDriftTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertEqual((report["fresh_events"], report["usage_events"], report["models"]), (1, 1, ["gpt-5.1-codex"]))
 
+    def test_accepted_usage_does_not_hide_fresh_gaps(self):
+        gap = self.event()
+        gap["record"]["body"]["kind"] = {"kind": "gap", "reason": "replay_unavailable"}
+        code, report, _ = self.verify(self.page(self.event()), self.page(gap))
+        self.assertEqual(code, 1)
+        self.assertEqual(report["problems"], ["fresh observations include a source gap"])
+        gap["recorded_at_ms"] = 999
+        self.assertEqual(self.verify(self.page(self.event(), gap))[0], 0)
+
     def test_stale_legacy_or_misattributed_observations_do_not_verify(self):
         cases = {
             "before the change": self.event(at=999),

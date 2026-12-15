@@ -157,3 +157,29 @@ fn verify_fresh_requires_usage_model_basis_unknown_reasons_and_accounting() {
         );
     }
 }
+
+#[test]
+fn fresh_per_call_usage_cannot_hide_an_interrupted_counter_chain() {
+    let mut cap = release().parsers["codex"].clone();
+    cap.counter_basis = "native_message_call".into();
+    let event = json!({
+        "recorded_at_ms":100,
+        "record":{"body":{"provenance":{"parser":cap.parser},"kind":{"kind":"usage","usage":{
+            "call":{"model":"model-a"},"basis":{"kind":"per_call"},
+            "counters":{"input":{"kind":"known","value":99}}
+        }}}},
+        "accounting":{"kind":"contribution_recorded"}
+    });
+    let mut gap = event.clone();
+    gap["record"]["body"]["kind"] = json!({"kind":"gap","reason":"replay_unavailable"});
+    gap["accounting"]["kind"] = json!("observation_only");
+    let mixed = [event, gap];
+    let report = verify_events(&mixed, &cap, 100);
+    assert_eq!(report["usage_events"], 1);
+    assert_eq!(
+        report["problems"],
+        json!(["fresh observations include a source gap"])
+    );
+    assert_ne!(report["verdict"], "verified");
+    assert_eq!(verify_events(&mixed[..1], &cap, 100)["verdict"], "verified");
+}

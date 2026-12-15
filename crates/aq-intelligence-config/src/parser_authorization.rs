@@ -345,6 +345,9 @@ pub fn verify_events(events: &[Value], cap: &Capability, after_ms: u64) -> Value
             continue;
         }
         fresh += 1;
+        if body["kind"]["kind"] == "gap" {
+            problems.push("fresh observations include a source gap");
+        }
         if body["kind"]["kind"] != "usage" {
             continue;
         }
