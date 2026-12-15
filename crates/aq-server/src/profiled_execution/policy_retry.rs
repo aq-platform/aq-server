@@ -100,7 +100,7 @@ pub(crate) async fn observe_approval(
         if !owner_retry::available(&mut conn).await.map_err(db)? {
             return Ok(None);
         }
-        let Some(predecessor) = aq_machine_control::holds::latest_attempt(&mut conn, task)
+        let Some(predecessor) = owner_retry::predecessor(&mut conn, task)
             .await
             .map_err(crate::machine_api::mapped)?
         else {
@@ -572,7 +572,7 @@ pub(crate) async fn work_reason(
         return Ok(None);
     }
     let mut conn = pool.acquire().await.map_err(db)?;
-    let Some(predecessor) = aq_machine_control::holds::latest_attempt(&mut conn, task)
+    let Some(predecessor) = owner_retry::predecessor(&mut conn, task)
         .await
         .map_err(crate::machine_api::mapped)?
     else {
