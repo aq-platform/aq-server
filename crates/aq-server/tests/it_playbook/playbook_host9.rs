@@ -3245,6 +3245,7 @@ mod delivery {
 
         /// Both the central git and the forge, scripted.
         struct Fake {
+            disabled: Mutex<bool>,
             log: Mutex<Vec<String>>,
             checks: Mutex<(ChecksState, Vec<String>)>,
             pr_state: Mutex<PullRequestState>,
@@ -3618,7 +3619,7 @@ mod delivery {
         #[async_trait::async_trait]
         impl DeliveryOps for Ops {
             async fn target(&self, _: Uuid) -> Result<Option<DeliveryTarget>> {
-                Ok(Some(self.1.clone()))
+                Ok((!*self.0.disabled.lock().unwrap()).then(|| self.1.clone()))
             }
             async fn commands(&self) -> Option<Delivery> {
                 Some(Delivery::new(self.0.clone(), self.0.clone()))
@@ -3672,6 +3673,7 @@ mod delivery {
         async fn harness_for(target: DeliveryTarget) -> (D, Arc<Fake>) {
             let mut h = delivery(false).await;
             let fake = Arc::new(Fake {
+                disabled: Mutex::default(),
                 log: Mutex::default(),
                 checks: Mutex::new((ChecksState::Pending, vec![])),
                 pr_state: Mutex::new(PullRequestState::Open),
@@ -3905,6 +3907,105 @@ mod delivery {
                 hold, "held",
                 "the playbook still owns the delivery decision"
             );
+        }
+
+        #[tokio::test]
+        async fn a_paused_project_preserves_a_frozen_wait_and_its_deadline() {
+            let (h, forge) = harness().await;
+            h.limits(DeliveryLimits {
+                github_poll_interval_ms: 1_000,
+                ..Default::default()
+            })
+            .await;
+            let mut waits = Vec::new();
+            for deadline in [2_000, 5_000] {
+                let (task, _) = h.stopped(h.scope.project_id, "success");
+                h.pull_request(task, "pending", json!([])).await;
+                waits.push(
+                    h.accepted(
+                        "pull_request.await_checks",
+                        json!({"task":task,"deadline_ms":deadline}),
+                    )
+                    .await,
+                );
+            }
+            assert_eq!(h.pass().await, 0);
+            assert_eq!(*forge.check_reads.lock().unwrap(), 2);
+            *forge.disabled.lock().unwrap() = true;
+            *forge.checks.lock().unwrap() = (ChecksState::Passed, vec![]);
+            h.later(1_000);
+            assert_eq!(h.pass().await, 0);
+            h.later(1_000);
+            assert_eq!(h.pass().await, 1);
+            assert_eq!(*forge.check_reads.lock().unwrap(), 2);
+            *forge.disabled.lock().unwrap() = false;
+            h.later(1_000);
+            assert_eq!(h.pass().await, 1);
+            assert_eq!(
+                h.completions().await,
+                [
+                    (waits[0].clone(), json!({"outcome":"timeout","output":{}})),
+                    (waits[1].clone(), json!({"outcome":"passed","output":{}})),
+                ]
+            );
+        }
+
+        #[tokio::test]
+        async fn a_paused_project_false_closure_requires_the_original_open_green_pr() {
+            let (h, forge) = harness().await;
+            let (attempt, task, result, _) = seed_recoverable_hold(&h, "pull_request_closed").await;
+            seed_held_pull_request(&h, (attempt, task, result)).await;
+            let pool = h.pool().await;
+            let poll = h.clock();
+            sqlx::query("UPDATE playbook_host_operations SET status='closed',created_at_ms=$1-3000,observed_at_ms=$1,
+                         request=request||jsonb_build_object('deadline_at_ms',$1::bigint+1000)
+                         WHERE command_name='pull_request.await_checks'")
+                .bind(poll).execute(&pool).await.unwrap();
+            sqlx::query("UPDATE delivery_pull_requests SET checks_head=$1,checks_state='pending',updated_at_ms=$2 WHERE task_id=$3")
+                .bind(oid('a')).bind(poll-2_000).bind(task).execute(&pool).await.unwrap();
+            h.later(120_000);
+            assert_eq!(h.asked().await, 0, "no evidence of a project stop");
+            assert_eq!(*forge.check_reads.lock().unwrap(), 0);
+
+            let mut tx = pool.begin().await.unwrap();
+            sqlx::query("SET LOCAL session_replication_role=replica")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            let binding = json!({"binding":{"enabled":false,"repository_id":Uuid::from_u128(1),"repository_binding_generation":1}});
+            sqlx::query("INSERT INTO project_execution_binding_history(project_id,revision,record,actor_id,created_at_ms)
+                         SELECT $1,COALESCE(MAX(revision),0)+1,$2,$3,$4 FROM project_execution_binding_history WHERE project_id=$1")
+                .bind(h.scope.project_id).bind(binding).bind(Uuid::new_v4()).bind(poll-1_000)
+                .execute(&mut *tx).await.unwrap();
+            tx.commit().await.unwrap();
+            *forge.disabled.lock().unwrap() = true;
+            h.later(120_000);
+            assert_eq!(h.asked().await, 0, "project still stopped");
+            assert_eq!(*forge.check_reads.lock().unwrap(), 0);
+            *forge.disabled.lock().unwrap() = false;
+            h.later(120_000);
+            assert_eq!(h.asked().await, 0, "checks still pending");
+            assert_eq!(*forge.check_reads.lock().unwrap(), 1);
+            *forge.checks.lock().unwrap() = (ChecksState::Passed, vec![]);
+            for state in [PullRequestState::Closed, PullRequestState::Merged] {
+                *forge.pr_state.lock().unwrap() = state;
+                h.later(120_000);
+                assert_eq!(h.asked().await, 0, "PR is no longer open");
+            }
+            *forge.pr_state.lock().unwrap() = PullRequestState::Open;
+            *forge.pr_head.lock().unwrap() = oid('e');
+            h.later(120_000);
+            assert_eq!(h.asked().await, 0, "even a descendant head must stay held");
+            *forge.pr_head.lock().unwrap() = oid('a');
+            h.later(120_000);
+            assert_eq!(h.asked().await, 1);
+            assert_eq!(h.asked().await, 0);
+            assert_eq!(
+                h.events().await,
+                [json!({"task_id":task,"attempt_id":attempt,
+                "project_id":h.scope.project_id,"result_id":result,"version":3})]
+            );
+            assert!(forge.log.lock().unwrap().is_empty(), "no forge mutation");
         }
 
         #[tokio::test]

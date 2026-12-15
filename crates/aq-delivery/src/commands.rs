@@ -16,7 +16,7 @@ mod head_ancestry;
 pub mod default_branch_checks;
 mod run;
 use checks::Refresh;
-pub use checks::{CheckRequest, Refreshed};
+pub use checks::{CheckRequest, HeldHead, Refreshed};
 pub use head_ancestry::{HeadEvidence, PR_HEAD_HOLD};
 pub use run::FrozenCommand;
 mod git;

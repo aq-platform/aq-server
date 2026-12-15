@@ -44,6 +44,14 @@ pub enum Refreshed {
     },
 }
 
+/// Which green PRs can release a particular check barrier.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum HeldHead {
+    CurrentOrDescendant,
+    Descendant,
+    OpenExact,
+}
+
 pub struct CheckRequest<'a> {
     number: u64,
     required: Option<&'a [String]>,
@@ -245,7 +253,7 @@ impl Delivery {
         target: &DeliveryTarget,
         request: &Value,
         head: &str,
-        changed_only: bool,
+        eligible: HeldHead,
     ) -> bool {
         let Some(number) = request["pull_request"].as_u64() else {
             return false;
@@ -273,8 +281,11 @@ impl Delivery {
         {
             return false;
         }
+        if eligible == HeldHead::OpenExact {
+            return pr.state == PullRequestState::Open && pr.head_sha == head;
+        }
         if pr.head_sha == head {
-            return !changed_only;
+            return eligible != HeldHead::Descendant;
         }
         let published = request["result_head"].as_str().unwrap_or(head);
         self.descendant_head(
