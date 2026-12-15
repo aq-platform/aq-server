@@ -466,4 +466,4 @@ mod playbook;
 mod checkpoint_recovery;
 
 #[path = "auto_settlement56/blocked_unchanged.rs"]
-mod blocked_unchanged;
+pub(crate) mod blocked_unchanged;
