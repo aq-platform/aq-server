@@ -44,6 +44,57 @@ pub(crate) fn legacy_fingerprint(
     legacy.fingerprint().map(Some)
 }
 
+/// Delivery admitted before project specialization still joins on literal
+/// `project` and the original event fingerprint. Only the immutable caller and
+/// handle can establish this. A missing project grant is insufficient.
+pub(crate) fn legacy_delivery(
+    state: &crate::runner::State,
+    producer: &str,
+    epoch: u64,
+    envelope: &crate::model::EventEnvelope,
+) -> Result<bool, crate::model::ModelError> {
+    if producer != "aq.host.bridge@1"
+        || envelope.producer != producer
+        || envelope.contract.name != "aq.delivery.completed"
+    {
+        return Ok(false);
+    }
+    // On lost ACK, retain the original scope even after the caller has
+    // settled. The engine still checks the digest of the entire envelope.
+    let key = crate::model::digest(&(producer, epoch, &envelope.event_id))?;
+    if let Some(accepted) = state.events.get(&key) {
+        return Ok(accepted.envelope.scope == "project");
+    }
+    let Some(id) = envelope.causation.as_ref() else {
+        return Ok(false);
+    };
+    let Some(intent) = state.intents.get(id) else {
+        return Ok(false);
+    };
+    let Some(run) = state.runs.get(&intent.run) else {
+        return Ok(false);
+    };
+    let Some(artifact) = state.artifacts.get(&run.artifact) else {
+        return Ok(false);
+    };
+    let Some(contract) = &intent.command.asynchronous else {
+        return Ok(false);
+    };
+    let registry = &artifact.content.registry;
+    let Some(completion) = registry.events.get(&contract.completion_event) else {
+        return Ok(false);
+    };
+    Ok(intent.authority.scope == "project"
+        && intent.authority == run.authority
+        && artifact.content.playbook.scope == "project"
+        && crate::ASYNC_DELIVERY_COMMANDS.contains(&intent.command.name.as_str())
+        && registry.commands.get(&intent.command.name) == Some(&intent.command)
+        && contract.completion_event == envelope.contract.name
+        && completion.fingerprint()? == envelope.contract.fingerprint
+        && intent.handle.is_some()
+        && intent.handle.as_ref() == envelope.correlation.get(&contract.correlation_field))
+}
+
 /// Resolve the variant from installed immutable contracts, including historical
 /// plugin contracts retained by an existing run, rather than the current catalog.
 pub(crate) fn envelope<'a>(

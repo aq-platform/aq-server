@@ -953,3 +953,7 @@ async fn scoped_root_context_is_set_for_dispatch_and_recovery() {
     );
     owner.call(Request::Stop, DEADLINE).await.unwrap();
 }
+
+#[cfg(feature = "scoped_playbooks")]
+#[path = "registered/legacy_completion.rs"]
+mod legacy_completion;
