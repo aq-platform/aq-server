@@ -873,3 +873,6 @@ async fn a_held_merge_with_prior_dispatch_or_an_existing_decision_is_not_probed(
     assert_no_enqueue(&c).await;
     assert!(c.env.holds_task().await);
 }
+
+#[path = "admission_holds/external_wait.rs"]
+mod external_wait;

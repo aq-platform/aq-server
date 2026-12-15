@@ -5,6 +5,21 @@ use serde_json::json;
 
 const MERGE_RESOLVES: [&str; 3] = ["not_mergeable", "publish_conflict", "checks_timed_out"];
 
+// Ending an obsolete merge wait must not let its external receipt pass
+// the exact queue hold. Filter before LIMIT to avoid starving other work.
+// Publication holds still stop the replay at branch.publish.
+macro_rules! admission_blocked {
+    () => {
+        "EXISTS (SELECT 1 FROM delivery_admission_holds ahold
+                 WHERE ahold.project_id=m.project_id AND ahold.task_id=x.task_id
+                   AND ahold.mode='queue' AND x.receipt#>>'{merged,fit}'='exact'
+                   AND NOT EXISTS (SELECT 1 FROM delivery_admission_releases approved
+                       WHERE approved.hold_id=ahold.hold_id AND approved.result_id=x.report_id
+                         AND approved.pull_request=m.pull_request
+                         AND approved.published_head=m.expected_head_sha))"
+    };
+}
+
 /// Schedule in the receipt transaction, or repair one existing receipt. A
 /// replay after completion still answers with the original receipt and event.
 pub async fn schedule(db: &mut PgConnection, operation: Uuid, now: i64) -> sqlx::Result<Value> {
@@ -22,23 +37,25 @@ pub async fn schedule(db: &mut PgConnection, operation: Uuid, now: i64) -> sqlx:
     .bind(now)
     .execute(&mut *db)
     .await?;
-    sqlx::query_scalar(
+    sqlx::query_scalar(concat!(
         "SELECT jsonb_build_object('state', CASE
               WHEN d.decision='completed' THEN 'completed'
               WHEN NOT a.holds_task OR h.report_id IS DISTINCT FROM x.report_id
                  OR d.decision<>'held' THEN 'inactive'
               WHEN q.event_id IS NOT NULL THEN 'announced'
-              WHEN (d.decision='held' AND (d.reason=ANY($2)) IS NOT TRUE)
+              WHEN ", admission_blocked!(), "
+               OR (d.decision='held' AND (d.reason=ANY($2)) IS NOT TRUE)
                OR EXISTS (SELECT 1 FROM review_subjects s JOIN human_decision_requests r USING(subject_digest)
                           WHERE s.report_id=x.report_id AND r.state='pending') THEN 'held'
               WHEN q.operation_id IS NOT NULL THEN 'queued'
               ELSE 'inactive' END, 'event_id', q.event_id)
-         FROM delivery_external_merges x JOIN execution_attempts a USING(attempt_id)
-         LEFT JOIN profiled_result_heads h USING(attempt_id)
+         FROM delivery_external_merges x JOIN delivery_merge_evidence m USING(operation_id)
+         JOIN execution_attempts a ON a.attempt_id=x.attempt_id
+         LEFT JOIN profiled_result_heads h ON h.attempt_id=x.attempt_id
          LEFT JOIN delivery_decisions d ON d.result_id=x.report_id
          LEFT JOIN delivery_external_merge_replays q USING(operation_id)
          WHERE x.operation_id=$1",
-    )
+    ))
     .bind(operation)
     .bind(&MERGE_RESOLVES[..])
     .fetch_one(db)
@@ -56,7 +73,7 @@ pub(super) async fn plan(
     timing: (i64, i64),
     planned: &mut Planned,
 ) -> Result<()> {
-    let candidates = sqlx::query_as::<_, (Uuid, Uuid, Uuid, Uuid, Uuid, Uuid)>(
+    let candidates = sqlx::query_as::<_, (Uuid, Uuid, Uuid, Uuid, Uuid, Uuid)>(concat!(
         "SELECT q.operation_id,x.task_id,x.attempt_id,x.report_id,m.project_id,
                 (l.execution_spec#>>'{task,workspace_id}')::uuid
          FROM delivery_external_merge_replays q JOIN delivery_external_merges x USING(operation_id)
@@ -82,9 +99,10 @@ pub(super) async fn plan(
            AND (d.result_id IS NULL OR (d.decision='held' AND d.reason=ANY($3)))
            AND NOT EXISTS (SELECT 1 FROM review_subjects s JOIN human_decision_requests review USING(subject_digest)
                            WHERE s.report_id=x.report_id AND review.state='pending')
+           AND NOT ", admission_blocked!(), "
          ORDER BY GREATEST(q.queued_at_ms, COALESCE(t.checked_at_ms,0)), q.operation_id
          LIMIT $2 FOR UPDATE OF q SKIP LOCKED",
-    )
+    ))
     .bind(projects)
     .bind(i64::from(limit))
     .bind(&MERGE_RESOLVES[..])

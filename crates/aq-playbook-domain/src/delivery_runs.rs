@@ -601,6 +601,14 @@ impl DeliveryRuns<'_> {
                     {
                         revision.pull_request = Some(number);
                         revision.published_head = Some(head);
+                    } else if let Some(replay) = request["external_merge_replay"].as_str()
+                        && let Some(proof) =
+                            task.external_revision(db, origin.result_id, None).await?
+                        && proof.receipt.merge_operation_id.to_string() == replay
+                    {
+                        // This path can only replay a receipt, never submit a merge.
+                        revision.pull_request = Some(proof.receipt.pull_request);
+                        revision.published_head = Some(proof.identity.head);
                     }
                     // A queue approval always pins the exact PR and head the
                     // operation will submit, including an AQ refresh.
@@ -627,6 +635,16 @@ impl DeliveryRuns<'_> {
                         && probe.matches(&revision, target.as_ref())
                     {
                         return probe.retire(db, operation, &origin, now).await;
+                    }
+                    if merging
+                        && queue_hold
+                        && revision.published_head.is_none()
+                        && request["delivery_admission_waited"] == true
+                        && let Some(target) = &target
+                    {
+                        return self
+                            .retire_external_wait(db, operation, request, target)
+                            .await;
                     }
                     if merging && request["delivery_admission_waited"] != true {
                         sqlx::query("UPDATE playbook_host_operations
