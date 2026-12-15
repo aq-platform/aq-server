@@ -1,8 +1,8 @@
 {
   "repository": "https://github.com/aq-platform/aq-worker",
-  "source_revision": "ed70ea0ecb4a0d7892b40000402b1c06d9fe1560",
+  "source_revision": "6d57a2252abbf8e57c3158bf779733224ed2f330",
   "source_path": "protocol/aq-admission",
-  "archive_url": "https://raw.githubusercontent.com/aq-platform/aq-worker/ed70ea0ecb4a0d7892b40000402b1c06d9fe1560/protocol/releases/aq-admission-0.3.7.tar.gz",
+  "archive_url": "https://raw.githubusercontent.com/aq-platform/aq-worker/6d57a2252abbf8e57c3158bf779733224ed2f330/protocol/releases/aq-admission-0.3.7.tar.gz",
   "archive": "vendor/aq-admission-0.3.7.tar.gz",
   "archive_sha256": "f179aacc4b6da345692871a9920e51a00ebd687496799004822b3cc38dc93761",
   "directory": "vendor/aq-admission-0.3.7",
