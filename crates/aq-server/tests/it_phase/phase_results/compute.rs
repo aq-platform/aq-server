@@ -2,7 +2,7 @@
 // proof fixtures. This is compute reuse, not physical runtime qualification.
 use aq_server::profiled_execution::registration::{self, NativeRegistration};
 
-async fn replacement(f: &terminal::Prepared) -> aq_admission::transport::Register {
+pub(super) async fn replacement(f: &terminal::Prepared) -> aq_admission::transport::Register {
     let row: Value = sqlx::query_scalar("SELECT state FROM execution_nodes WHERE node_id=$1")
         .bind(f.c.request.identity.node_id)
         .fetch_one(&f.c.env.env.pool)

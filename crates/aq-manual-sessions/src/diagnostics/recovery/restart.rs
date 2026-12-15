@@ -21,13 +21,30 @@ pub(in crate::diagnostics) async fn verified(
     .await?)
 }
 
+pub(in crate::diagnostics) async fn continuation(
+    conn: &mut PgConnection,
+    node: Uuid,
+    boot: Uuid,
+    operation: Uuid,
+) -> Result<Option<DbJson<Target>>> {
+    Ok(sqlx::query_scalar(include_str!("continuation.sql"))
+        .bind(node)
+        .bind(boot)
+        .bind(operation)
+        .bind(now())
+        .fetch_optional(conn)
+        .await?)
+}
+
 // Called after explicit work on an authenticated idle poll with the node lock.
-// A refusal is conclusive for automatic retry. An operator can still investigate.
+// The only continuation after a refusal requires the paired durable stop,
+// a new receiver boot and the ability to verify regenerated acknowledgements.
 pub(in crate::diagnostics) async fn replay(
     conn: &mut PgConnection,
     node: Uuid,
     boot: Uuid,
     reads_cache: bool,
+    compares_ack: bool,
 ) -> Result<Option<Value>> {
     let target: Option<DbJson<Target>> = sqlx::query_scalar(
         "SELECT d.target FROM execution_attempt_compute c
@@ -53,23 +70,38 @@ pub(in crate::diagnostics) async fn replay(
     .bind(now())
     .fetch_optional(&mut *conn)
     .await?;
-    let Some(DbJson(target)) = target else {
-        return Ok(None);
-    };
+    let operation_id = Uuid::new_v4();
+    let target = match target {
+        Some(target) => target,
+        None if compares_ack => {
+            let Some(target) = continuation(conn, node, boot, operation_id).await? else {
+                return Ok(None);
+            };
+            target
+        }
+        None => return Ok(None),
+    }
+    .0;
     if !matches!(
         target
-            .current_hold(conn, Some(boot), false, now(), Purpose::ReceiptRecovery)
+            .current_hold(
+                conn,
+                Some(boot),
+                false,
+                now(),
+                Purpose::ReceiptRecovery(operation_id)
+            )
             .await?,
         Hold::Present { since: None, .. }
     ) {
         return Ok(None);
     }
     let req = Request {
-        operation_id: Uuid::new_v4(),
+        operation_id,
         target,
         reason: "Check the original acknowledged receipts after confirmed stop on a previous boot"
             .into(),
     };
     request(conn, node, None, req).await?;
-    dispatch(conn, node, reads_cache).await
+    dispatch(conn, node, reads_cache, compares_ack).await
 }

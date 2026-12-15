@@ -30,7 +30,7 @@ pub(super) struct Target {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Purpose {
     Diagnosis,
-    ReceiptRecovery,
+    ReceiptRecovery(Uuid),
 }
 
 impl Target {
@@ -100,7 +100,7 @@ impl Target {
         };
         // A stopped assignment can still own its task after its physical slot
         // has been reused. The worker verifies the original sealed journal.
-        if purpose == Purpose::ReceiptRecovery {
+        if matches!(purpose, Purpose::ReceiptRecovery(_)) {
             let archived: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM execution_attempts a
                  JOIN profiled_stopped_receipts s USING(attempt_id,node_id)
@@ -117,13 +117,25 @@ impl Target {
         }
         let Some(slot) = report.unavailable.into_iter().find(|s| s.slot == self.slot) else {
             // The assignment boot scopes the sealed journal. The receiver boot
-            // above fences dispatch and acknowledgment. A restarted receiver
-            // may replay only after this boot proved the original stopped.
-            if purpose == Purpose::ReceiptRecovery
+            // above fences dispatch and acknowledgment. Require the current
+            // boot's proof unless replay already committed the exact phase stop.
+            if let Purpose::ReceiptRecovery(operation) = purpose
                 && self.boot_id != boot
                 && !recovery::restart::verified(conn, self, boot).await?
             {
-                return Ok(Hold::Missing("stale_boot"));
+                // A durable phase stop and prior verified diagnosis can outlive
+                // the receiver boot. Only finish the interrupted recovery.
+                let resume =
+                    recovery::restart::continuation(conn, self.node_id, boot, operation).await?;
+                if resume.as_deref() != Some(self) {
+                    return Ok(Hold::Missing("stale_boot"));
+                }
+                if let Some(why) =
+                    receiver_unavailable(conn, self.node_id, boot, at, recovery::ACK).await?
+                {
+                    return Ok(Hold::Missing(why));
+                }
+                return Ok(Hold::Present { boot, since: None });
             }
             if received_available {
                 return Ok(Hold::Present { boot, since: None });
