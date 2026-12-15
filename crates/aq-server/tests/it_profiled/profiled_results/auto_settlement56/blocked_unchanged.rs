@@ -8,12 +8,20 @@ const BLOCKED: &str =
     "Outcome: blocked; Changes: none; Copied: none; Codex exit 0; Result: missing input";
 
 async fn blocked(conclusion: &str) -> (Fixture, ResultReport, TaskRef) {
-    let (mut f, start, mut report) = Box::pin(prepare_with_policy(
+    with_context(conclusion, false).await
+}
+
+pub(super) async fn with_context(
+    conclusion: &str,
+    snapshot: bool,
+) -> (Fixture, ResultReport, TaskRef) {
+    let (mut f, start, mut report) = Box::pin(prepare_with_policy_checks(
         true,
         false,
         None,
-        false,
+        snapshot,
         Some(default_policy("not_required")),
+        !snapshot,
     ))
     .await;
     let auth = context(&f).await;
@@ -118,7 +126,8 @@ async fn blocked_fresh_checkout_can_prove_custody_without_publication_or_retry()
     Box::pin(check_custody(f, report, served)).await;
 }
 
-const COPY_BOUND: &str = "Changes: none; Runner failure: Git source exceeds the sandbox copy bound";
+pub(super) const COPY_BOUND: &str =
+    "Changes: none; Runner failure: Git source exceeds the sandbox copy bound";
 
 // Like seed_native_offer_clock, complete the synthetic native offer in
 // this test database before exercising the real settlement path.
@@ -138,7 +147,7 @@ async fn seed_workspace(pool: &sqlx::PgPool, attempt: Uuid, required: bool) {
     tx.commit().await.unwrap();
 }
 
-async fn hosted(f: &Fixture, report: &ResultReport) {
+pub(super) async fn hosted(f: &Fixture, report: &ResultReport) {
     let pool = f.db.pool().await;
     let attempt = report.binding.attempt_id;
     let scope = json!({"read_only_git":true,"sources":[],"services":[],

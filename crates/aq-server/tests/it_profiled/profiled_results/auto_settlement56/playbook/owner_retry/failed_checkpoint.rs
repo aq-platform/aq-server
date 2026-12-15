@@ -435,26 +435,7 @@ async fn owner_retry_reconciles_cancelled_failed_head_after_published_report() {
     ))
     .await;
     let mut h = RetryHistory::of(env).await;
-    // The snapshot fixture leaves the binding observation empty. The owner
-    // API reads a validated binding when approving the retry's task content.
-    use aq_server::project_bindings::domain::{BindingObservation, ExternalStatus};
-    let observation = BindingObservation {
-        repository_id: h.env.f.profiled.source.repository_id,
-        graph_workspace_id: h.env.f.selection.lineage.workspace_id,
-        repository_adapter_reference: "aq.git.configured".into(),
-        graph_adapter_reference: "aq.graph.configured".into(),
-        repository: ExternalStatus::Verified,
-        graph: ExternalStatus::Verified,
-        repository_generation: Some(1),
-        observed_at_ms: NOW,
-        expires_at_ms: NOW + 30_000,
-    };
-    sqlx::query("UPDATE project_execution_bindings SET binding_observation=$1 WHERE project_id=$2")
-        .bind(json!(observation))
-        .bind(h.env.f.selection.lineage.project_id)
-        .execute(&h.pool)
-        .await
-        .unwrap();
+    observe_binding(&h).await;
     let earlier = h.result;
     h.record("branch.publish", "published", earlier).await;
     sqlx::query("INSERT INTO delivery_pull_requests(task_id,number,url,state,mergeable,checks_state,checks_failed,updated_at_ms) VALUES($1,228,'https://example.test/pr/228','open','mergeable','passed','[]',$2)")
@@ -547,4 +528,176 @@ async fn owner_retry_reconciles_cancelled_failed_head_after_published_report() {
         0,
         "retry never completes the task"
     );
+}
+
+async fn observe_binding(h: &RetryHistory) {
+    // The snapshot fixture leaves the binding observation empty. The owner
+    // API reads a validated binding when approving the retry's task content.
+    use aq_server::project_bindings::domain::{BindingObservation, ExternalStatus};
+    let observation = BindingObservation {
+        repository_id: h.env.f.profiled.source.repository_id,
+        graph_workspace_id: h.env.f.selection.lineage.workspace_id,
+        repository_adapter_reference: "aq.git.configured".into(),
+        graph_adapter_reference: "aq.graph.configured".into(),
+        repository: ExternalStatus::Verified,
+        graph: ExternalStatus::Verified,
+        repository_generation: Some(1),
+        observed_at_ms: NOW,
+        expires_at_ms: NOW + 30_000,
+    };
+    sqlx::query("UPDATE project_execution_bindings SET binding_observation=$1 WHERE project_id=$2")
+        .bind(json!(observation))
+        .bind(h.env.f.selection.lineage.project_id)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+}
+
+async fn export_history(conclusion: &str) -> RetryHistory {
+    use super::super::super::blocked_unchanged;
+    let (mut f, report, served) = Box::pin(blocked_unchanged::with_context(conclusion, true)).await;
+    blocked_unchanged::hosted(&f, &report).await;
+    let source = blocked_unchanged::link_base(&f, &report, &served).await;
+    let checkpoint = f.profiled.source.base.hex.clone();
+    *served.at.lock().unwrap() = Some(checkpoint.clone());
+    let facts = settlement::record_replacement_facts(&f.state, report.report_id)
+        .await
+        .unwrap();
+    assert!(facts.source_retained && facts.effects_quiescent);
+    let expected_version = f.profiled.offer.manifest.bindings.task_revision;
+    let graph = GraphPeer::install(&mut f, expected_version, axum::http::StatusCode::OK).await;
+    let h = RetryHistory::of(AutoEnv {
+        f,
+        report,
+        source,
+        checkpoint,
+        check_id: String::new(),
+        validator: String::new(),
+        expected_version,
+        writes: graph.writes,
+        bodies: graph.bodies,
+        recovery: graph.recovery,
+        _directory: graph.directory,
+        _task_ref: Some(served),
+    })
+    .await;
+    observe_binding(&h).await;
+    h
+}
+
+async fn refused_export_retry(h: &RetryHistory) -> Uuid {
+    let operation = Uuid::new_v4();
+    let (_, body) = h.retry(operation).await;
+    assert_eq!(body["data"]["disposition"], "rejected", "{body}");
+    assert_eq!(
+        body["data"]["reason"], "policy_retry_custody_missing",
+        "{body}"
+    );
+    assert!(h.env.holds_task().await);
+    let unchanged: bool = sqlx::query_scalar(
+        "SELECT NOT EXISTS(SELECT FROM task_limit_overrides WHERE task_id=$1)
+            AND NOT EXISTS(SELECT FROM retained_local_integrations WHERE task_id=$1)
+            AND NOT EXISTS(SELECT FROM profiled_replacement_releases WHERE task_id=$1)
+            AND NOT EXISTS(SELECT FROM owner_task_retry_intents WHERE task_id=$1 AND released_at IS NOT NULL)")
+        .bind(h.task).fetch_one(&h.pool).await.unwrap();
+    assert!(unchanged);
+    operation
+}
+
+#[tokio::test]
+async fn export_retry_rechecks_git_under_lock_and_only_a_new_owner_approval_can_release() {
+    use super::super::super::blocked_unchanged::COPY_BOUND;
+    let h = Box::pin(export_history(COPY_BOUND)).await;
+    let served = h.env._task_ref.as_ref().unwrap();
+    let base = h.env.checkpoint.clone();
+    *served.at.lock().unwrap() = Some("4".repeat(40));
+    let rejected = Box::pin(refused_export_retry(&h)).await;
+    *served.at.lock().unwrap() = Some(base.clone());
+    served.retention.lock().unwrap().as_mut().unwrap()["state"] = json!("released");
+    Box::pin(refused_export_retry(&h)).await;
+    served.retention.lock().unwrap().as_mut().unwrap()["state"] = json!("active");
+
+    // The first inspection passes. The ref disappears before release.
+    served.drop_after_inspect.store(true, Ordering::SeqCst);
+    Box::pin(refused_export_retry(&h)).await;
+    assert_eq!(*served.at.lock().unwrap(), None);
+    *served.at.lock().unwrap() = Some(base.clone());
+    let (_, replay) = h.retry(rejected).await;
+    assert_eq!(replay["data"]["disposition"], "rejected", "{replay}");
+    assert!(h.env.holds_task().await);
+
+    let operation = Uuid::new_v4();
+    let prior = *served.calls.lock().unwrap();
+    let (_, body) = h.retry(operation).await;
+    assert_eq!(body["data"]["disposition"], "confirmed", "{body}");
+    assert_eq!(*served.calls.lock().unwrap(), prior + 2);
+    assert!(!h.env.holds_task().await);
+    let (_, replay) = h.retry(operation).await;
+    assert_eq!(replay["data"]["disposition"], "confirmed", "{replay}");
+    let plan: Value = sqlx::query_scalar(
+        "SELECT p.plan FROM retained_local_integrations p JOIN owner_task_retry_intents i USING(operation_id)
+         JOIN task_limit_overrides o USING(operation_id)
+         WHERE p.operation_id=$1 AND p.predecessor=$2 AND p.report_id=$3 AND i.released_at IS NOT NULL
+           AND NOT EXISTS(SELECT FROM owner_task_retry_intents WHERE task_id=p.task_id AND operation_id<>$1 AND released_at IS NOT NULL)
+           AND NOT EXISTS(SELECT FROM delivery_pushed_results WHERE attempt_id=$2)
+           AND (SELECT count(*) FROM profiled_replacement_releases WHERE task_id=p.task_id)=1")
+        .bind(operation).bind(h.attempt).bind(h.result).fetch_one(&h.pool).await.unwrap();
+    assert_eq!(plan["evidence"]["source_base"], base);
+    assert_eq!(plan["evidence"]["source_head"], base);
+    assert_eq!(
+        plan["evidence"]["custody"]["unchanged_export"]["id"],
+        format!("aq.source-export/{}", h.env.source)
+    );
+    assert_eq!(plan["patch_base64"], "");
+    assert_eq!(h.env.writes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn export_retry_refuses_another_report_even_with_a_retained_base() {
+    let h = Box::pin(export_history(
+        "Outcome: blocked; Changes: none; Copied: none; missing input",
+    ))
+    .await;
+    Box::pin(refused_export_retry(&h)).await;
+}
+
+#[tokio::test]
+async fn export_retry_refuses_a_different_retention_digest_or_an_unresolved_intent() {
+    use super::super::super::blocked_unchanged::COPY_BOUND;
+    let h = Box::pin(export_history(COPY_BOUND)).await;
+    let hot: Value =
+        sqlx::query_scalar("SELECT state FROM profiled_authority_hot WHERE attempt_id=$1")
+            .bind(h.attempt)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    let set_hot = async |value: &Value| {
+        sqlx::query("UPDATE profiled_authority_hot SET state=$2 WHERE attempt_id=$1")
+            .bind(h.attempt)
+            .bind(value)
+            .execute(&h.pool)
+            .await
+            .unwrap();
+    };
+    let mut stale = hot.clone();
+    stale["retention"]["receipt"]["digest"] = json!(aq_admission::Digest::of(b"different export"));
+    set_hot(&stale).await;
+    let rejected = Box::pin(refused_export_retry(&h)).await;
+    set_hot(&hot).await;
+
+    // A second admitted request has an unknown result. Never ignore it as
+    // though it were the terminal refusal above.
+    let other = Uuid::new_v4();
+    sqlx::query(
+        "WITH copied AS (
+           INSERT INTO dashboard_operations(operation_id,principal_id,kind,scope,request_digest,disposition,response,created_at,updated_at)
+           SELECT $1,principal_id,kind,scope,request_digest,'unknown',
+             (response-'reason')||jsonb_build_object('operation_id',$1::uuid,'disposition','unknown'),created_at,updated_at
+           FROM dashboard_operations WHERE operation_id=$2 RETURNING operation_id)
+         INSERT INTO owner_task_retry_intents(operation_id,project_id,project_revision,task_id,predecessor,request,next_check_at)
+         SELECT copied.operation_id,project_id,project_revision,task_id,predecessor,
+           jsonb_set(jsonb_set(request,'{operation_id}',to_jsonb($1::uuid)),'{payload,operation_id}',to_jsonb($1::uuid)),next_check_at
+         FROM copied,owner_task_retry_intents i WHERE i.operation_id=$2")
+        .bind(other).bind(rejected).execute(&h.pool).await.unwrap();
+    Box::pin(refused_export_retry(&h)).await;
 }

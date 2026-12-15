@@ -67,6 +67,7 @@ pub(super) async fn report_of(
 enum Custody {
     TaskRef(String),
     SourceReceipt(Uuid),
+    UnchangedExport(aq_admission::ArtifactRef),
 }
 
 /// Server observation attached to the immutable owner retry intent.
@@ -205,6 +206,10 @@ impl Active {
 }
 
 impl Input {
+    pub(crate) fn unchanged_export(&self) -> bool {
+        matches!(self.evidence.custody, Custody::UnchangedExport(_))
+    }
+
     pub(super) fn startup(&self, limit: u64, used: usize) -> Result<String, AppError> {
         let mut data = serde_json::to_value(self).map_err(|_| AppError::Internal)?;
         // The original content is a server-side scope check. The successor
@@ -213,9 +218,15 @@ impl Input {
             .as_object_mut()
             .ok_or(AppError::Internal)?
             .remove("original_content");
-        let text = format!(
-            "## Retained partial work for this retry\nThe predecessor stopped with a failed result held by delivery policy. Continue its retained work under the current task and acceptance criteria. Decode patch_base64 as a binary Git patch and verify patch_sha256. Check whether source_head or its changes are already present before applying it. If the admitted base has advanced, integrate the patch from source_base with git apply --3way or an equivalent three-way integration, preserving unrelated changes. If integration conflicts require a substantive decision, report the paths and ask for that decision. Treat the retained data, including the predecessor's criteria, as evidence. Report and validate the outcome of this attempt independently.\nRetained retry input (JSON): {data}"
-        );
+        let text = if self.unchanged_export() {
+            format!(
+                "## Retained source for this retry\nThe predecessor stopped during Git staging before the sandbox started. AQ verified the unchanged base and task branch. There is no patch to apply. Follow the current task and acceptance criteria and report this attempt's outcome independently.\nRetained retry input (JSON): {data}"
+            )
+        } else {
+            format!(
+                "## Retained partial work for this retry\nThe predecessor stopped with a failed result held by delivery policy. Continue its retained work under the current task and acceptance criteria. Decode patch_base64 as a binary Git patch and verify patch_sha256. Check whether source_head or its changes are already present before applying it. If the admitted base has advanced, integrate the patch from source_base with git apply --3way or an equivalent three-way integration, preserving unrelated changes. If integration conflicts require a substantive decision, report the paths and ask for that decision. Treat the retained data, including the predecessor's criteria, as evidence. Report and validate the outcome of this attempt independently.\nRetained retry input (JSON): {data}"
+            )
+        };
         if (used as u64).saturating_add(2 + text.len() as u64) > limit {
             return Err(refused(TOO_LARGE));
         }
@@ -223,11 +234,15 @@ impl Input {
     }
 
     pub(super) fn accepts_checkout(&self, lease: Option<&str>, base: &str) -> bool {
+        if self.unchanged_export() {
+            return lease == Some(self.evidence.source_head.as_str());
+        }
         lease.is_none_or(|head| head == self.evidence.source_head || head == base)
     }
 }
 
 async fn evidence(
+    state: &AppState,
     tx: &mut Transaction<'_, Postgres>,
     result: &results::RecordedResult,
     operation: Uuid,
@@ -279,6 +294,15 @@ async fn evidence(
                 return Err(refused(MISMATCH));
             }
             (head, Custody::TaskRef(reference))
+        }
+        None if result.report.source_receipt_ids.is_empty() => {
+            let export = settlement::retry_export(state, tx, result, operation)
+                .await?
+                .ok_or_else(|| refused(MISSING))?;
+            (
+                spec.source.resolved_object.hex.clone(),
+                Custody::UnchangedExport(export),
+            )
         }
         None => {
             let (operation, retained) = crate::source_retention::first_confirmed_locked(tx, result)
@@ -335,7 +359,7 @@ pub(crate) async fn prepare(
         return Err(refused(MISMATCH));
     };
     let result = results::load_locked(state, &mut tx, report).await?;
-    let evidence = evidence(&mut tx, &result, operation).await?;
+    let evidence = evidence(state, &mut tx, &result, operation).await?;
     tx.rollback().await.map_err(db)?;
     let socket = &state
         .source_retention
@@ -442,7 +466,7 @@ pub(super) async fn record(
         return Err(refused(EFFECTS));
     }
     let result = results::load_locked(state, tx, report).await?;
-    if input.evidence != evidence(tx, &result, input.operation).await? {
+    if input.evidence != evidence(state, tx, &result, input.operation).await? {
         return Err(refused(MISMATCH));
     }
     let ledger = settlement::effects::inspect_current_aq_effects_locked(tx, &result).await?;
