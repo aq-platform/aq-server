@@ -203,7 +203,7 @@ impl authoring::Deployer for AppState {
             let artifact: Json<authoring::model::Artifact> = sqlx::query_scalar("SELECT artifact FROM playbook_authoring_runs WHERE artifact_digest=$1 AND status='saved' ORDER BY id DESC LIMIT 1")
                 .bind(digest).fetch_one(&self.store.pool).await?;
             driver
-                .reconcile_projects(&[artifact.0], &[])
+                .reconcile_projects(None, &[artifact.0], &[])
                 .await
                 .map_err(engine)
         }
@@ -239,9 +239,8 @@ impl authoring::Deployer for AppState {
         let driver = self.internal_work.authoring().driver()?;
         #[cfg(feature = "scoped_playbooks")]
         {
-            let _ = source;
             driver
-                .reconcile_projects(artifacts, removed)
+                .reconcile_projects(Some(source), artifacts, removed)
                 .await
                 .map_err(engine)
         }

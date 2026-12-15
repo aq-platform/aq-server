@@ -410,6 +410,11 @@ pub(crate) async fn restore(
     .await
 }
 
+/// The machine bridge also holds this credential lock. Retain its share until
+/// the source commit if the HTTP future drops during an authorized restore.
+#[cfg(feature = "scoped_playbooks")]
+pub(crate) type Admission = std::sync::Arc<sqlx::Transaction<'static, sqlx::Postgres>>;
+
 enum Selection<'a> {
     Rollback,
     Latest {
@@ -417,17 +422,17 @@ enum Selection<'a> {
         expected_artifact: &'a str,
     },
     #[cfg(feature = "scoped_playbooks")]
-    Compile(i64, Value),
+    Compile(i64, Value, Option<Admission>),
 }
 
 async fn switch(s: &impl Server, source: &str, selection: Selection<'_>) -> Result<()> {
     #[cfg(feature = "scoped_playbooks")]
     let restore_description = match &selection {
-        Selection::Compile(_, by) => Some(by.clone()),
+        Selection::Compile(_, by, guard) => Some((by.clone(), guard.clone())),
         _ => None,
     };
     let pool: &PgPool = s.as_ref();
-    let (_gate, mut tx) = crate::calls::lock(pool).await?;
+    let (gate, mut tx) = crate::calls::lock(pool).await?;
     store::require_parent(&mut *tx, source).await?;
     sqlx::query("SELECT 1 FROM playbook_sources WHERE id=$1 FOR UPDATE")
         .bind(source)
@@ -461,7 +466,7 @@ async fn switch(s: &impl Server, source: &str, selection: Selection<'_>) -> Resu
             (target, artifact)
         }
         #[cfg(feature = "scoped_playbooks")]
-        Selection::Compile(selected, _) => {
+        Selection::Compile(selected, _, _) => {
             let row: Option<sqlx::types::Json<Value>> = sqlx::query_scalar(
                 "SELECT artifact FROM playbook_authoring_runs WHERE source_id=$1 AND id=$2 AND status='saved' AND parent_run_id IS NULL FOR UPDATE"
             ).bind(source).bind(selected).fetch_optional(&mut *tx).await?;
@@ -482,6 +487,43 @@ async fn switch(s: &impl Server, source: &str, selection: Selection<'_>) -> Resu
     let children = family::bindings(&mut *tx, source).await?;
     if children.is_empty() {
         s.install(&artifact).await?;
+    }
+    // Authorization, selection and locking stay cancellable. Once the
+    // owner can commit, retain the same transaction and admission fences
+    // even if HTTP stops waiting. The gate limits continuations to one.
+    let s = s.clone();
+    let finish = async move {
+        let _guard = gate;
+        publish_switch(
+            &s,
+            tx,
+            record,
+            target,
+            artifact,
+            children,
+            #[cfg(feature = "scoped_playbooks")]
+            restore_description,
+        )
+        .await
+    };
+    #[cfg(not(feature = "scoped_playbooks"))]
+    return finish.await;
+    // One default engine deadline (60.5s), plus projection and commit.
+    #[cfg(feature = "scoped_playbooks")]
+    finish_switch(finish, Duration::from_secs(75)).await
+}
+
+async fn publish_switch(
+    s: &impl Server,
+    mut tx: sqlx::Transaction<'static, sqlx::Postgres>,
+    record: SourceRecord,
+    target: i64,
+    artifact: Artifact,
+    children: Vec<String>,
+    #[cfg(feature = "scoped_playbooks")] restore_description: Option<(Value, Option<Admission>)>,
+) -> Result<()> {
+    let source = record.id.as_str();
+    if children.is_empty() {
         s.activate(source, &record.binding, &artifact.digest)
             .await?;
     } else {
@@ -518,7 +560,7 @@ async fn switch(s: &impl Server, source: &str, selection: Selection<'_>) -> Resu
         family::publish(s, &mut *tx, &record, target, artifact, children).await?;
     }
     #[cfg(feature = "scoped_playbooks")]
-    if let Some(by) = restore_description {
+    if let Some((by, _)) = &restore_description {
         sqlx::query(
         "UPDATE playbook_sources s SET description_markdown=COALESCE(r.markdown,r.description,''),
          revision=s.revision+1,updated_at_ms=$3 FROM playbook_authoring_runs r
@@ -529,10 +571,45 @@ async fn switch(s: &impl Server, source: &str, selection: Selection<'_>) -> Resu
     .bind(now)
     .execute(&mut *tx)
     .await?;
-        crate::library::supervision::edited(&mut tx, source, &by, now).await?;
+        crate::library::supervision::edited(&mut tx, source, by, now).await?;
     }
     tx.commit().await?;
     Ok(())
+}
+
+#[cfg(feature = "scoped_playbooks")]
+async fn finish_switch(
+    finish: impl Future<Output = Result<()>> + Send + 'static,
+    limit: Duration,
+) -> Result<()> {
+    let unknown =
+        || Error::Host("Playbook switch interrupted. Check the active run before retrying.".into());
+    tokio::spawn(async move {
+        let result = tokio::time::timeout(limit, finish)
+            .await
+            .unwrap_or_else(|_| Err(unknown()));
+        if let Err(ref error) = result {
+            tracing::warn!(%error, "playbook switch did not finish");
+        }
+        result
+    })
+    .await
+    .map_err(|_| unknown())?
+}
+
+#[cfg(all(test, feature = "scoped_playbooks"))]
+#[tokio::test]
+async fn stalled_switch_stops_at_its_own_deadline() {
+    let gate = tokio::sync::Mutex::new(());
+    let gate = std::sync::Arc::new(gate);
+    let guard = gate.clone().lock_owned().await;
+    let stalled = async move {
+        let _guard = guard;
+        std::future::pending().await
+    };
+    let result = finish_switch(stalled, Duration::ZERO).await;
+    assert!(matches!(result, Err(Error::Host(_))));
+    assert!(gate.try_lock().is_ok());
 }
 
 /// Deletes a registered source: its grant is revoked, so its playbook can do
@@ -778,7 +855,14 @@ pub async fn serve<S: Server>(s: S, mut stop: tokio::sync::watch::Receiver<bool>
 
 #[cfg(feature = "scoped_playbooks")]
 pub async fn restore_compile<S: Server>(s: &S, source: &str, selected: i64) -> Result<()> {
-    restore_by(s, source, selected, json!({"kind":"agent","name":"AQ"})).await
+    restore_by(
+        s,
+        source,
+        selected,
+        json!({"kind":"agent","name":"AQ"}),
+        None,
+    )
+    .await
 }
 
 #[cfg(feature = "scoped_playbooks")]
@@ -787,8 +871,9 @@ pub(crate) async fn restore_by<S: Server>(
     source: &str,
     selected: i64,
     by: Value,
+    guard: Option<Admission>,
 ) -> Result<()> {
-    switch(s, source, Selection::Compile(selected, by)).await
+    switch(s, source, Selection::Compile(selected, by, guard)).await
 }
 
 #[cfg(feature = "scoped_playbooks")]

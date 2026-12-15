@@ -134,11 +134,12 @@ pub(super) async fn answer<S: Server, O, E: From<Error>>(
 pub(super) async fn restore<S: Server, O: Into<Uuid>, E: From<Error>>(
     State(s): State<S>,
     owner: O,
+    guard: Option<axum::Extension<crate::complete::Admission>>,
     access: Access,
     Path((id, cid)): Path<(String, i64)>,
 ) -> std::result::Result<StatusCode, E> {
     parent(s.as_ref(), &id).await?;
     let by = access.by(s.as_ref(), owner.into()).await?;
-    crate::complete::restore_by(&s, &id, cid, by).await?;
+    crate::complete::restore_by(&s, &id, cid, by, guard.map(|g| g.0)).await?;
     Ok(StatusCode::NO_CONTENT)
 }

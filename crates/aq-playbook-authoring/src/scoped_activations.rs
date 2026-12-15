@@ -213,3 +213,10 @@ pub async fn revision(pool: &PgPool) -> Result<String> {
     ).fetch_one(pool).await?;
     crate::model::digest(&value).map_err(|_| Error::Corrupt)
 }
+
+/// Ordinary driver reconciliation must not read the old catalog between an
+/// engine publication and its author's commit. Take this before the driver's
+/// binding lock, in the same order as saves, switches and startup repair.
+pub async fn reconciliation_guard() -> tokio::sync::MutexGuard<'static, ()> {
+    crate::calls::SAVE_GATE.lock().await
+}

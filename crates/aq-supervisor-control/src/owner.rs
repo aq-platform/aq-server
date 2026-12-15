@@ -284,7 +284,7 @@ pub fn routes<S: Clone + Send + Sync + 'static>(
             // fenced through the library transaction, including legacy path aliases.
             let scoped = cfg!(feature = "scoped_playbooks")
                 && (uri.path() == "/api/playbooks" || uri.path().starts_with("/api/playbooks/"));
-            let _guard = scoped.then_some(permit.guard);
+            let guard = scoped.then_some(permit.guard).map(std::sync::Arc::new);
             if scoped
                 && (uri.path() == "/api/playbooks/sources"
                     || uri.path().starts_with("/api/playbooks/sources/"))
@@ -318,6 +318,11 @@ pub fn routes<S: Clone + Send + Sync + 'static>(
             }
             forwarded.extensions_mut().insert(permit.owner.clone());
             forwarded.extensions_mut().insert(permit.supervisor);
+            // A scoped restore retains this fence through owner publication,
+            // even if the outer HTTP request is cancelled.
+            if let Some(guard) = &guard {
+                forwarded.extensions_mut().insert(guard.clone());
+            }
             let response: Response = OWNER_CREDENTIAL_DIGEST
                 .scope(
                     permit.credential_digest,
