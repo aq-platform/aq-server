@@ -2,6 +2,7 @@
 //! Server-owned adapters authenticate facts and recheck them at actual admission.
 pub mod antigravity_quota;
 mod candidate_core;
+pub use candidate_core::has_approved_candidate;
 mod credential_policy;
 pub use credential_policy::*;
 mod domain;

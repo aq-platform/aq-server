@@ -197,6 +197,7 @@ fn fixture_selection(input: &mut aq_selection::SelectionInputs) -> aq_selection:
         rules_md: String::new(),
     };
     let candidate = Candidate {
+        routing: None,
         provider: "fixture-a".into(),
         model: "model-a".into(),
         reasoning: "high".into(),

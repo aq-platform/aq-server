@@ -23,6 +23,7 @@ pub mod engine_retention;
 mod operations;
 pub mod plugins;
 pub mod protected;
+pub mod qualified_route;
 pub mod retention;
 mod validation;
 mod worker;
@@ -1349,6 +1350,9 @@ pub fn accepts_command(registry: &Registry, contract: &CommandContract) -> bool 
             }
             return accepts_command(&registry, &legacy);
         }
+    }
+    if contract.name == "work.route" {
+        return qualified_route::accepts(registry, contract);
     }
     if contract.name == RENUMBER_MIGRATIONS {
         return served_command(registry, RENUMBER_MIGRATIONS) == Some(contract);

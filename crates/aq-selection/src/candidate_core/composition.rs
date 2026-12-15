@@ -130,6 +130,12 @@ impl Composition<'_> {
         if let Some(reason) = refusal {
             return Err((CandidateState::PolicyDenied, reason));
         }
+        if let Some(required) = input
+            .balancing_policy()
+            .and_then(|p| p.qualification.as_ref())
+        {
+            candidate.qualify(required)?;
+        }
         if harness.harness == "opencode" {
             crate::harness_catalog::check_opencode_provider(
                 harness,

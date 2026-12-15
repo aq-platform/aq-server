@@ -171,6 +171,7 @@ fn every_harness_has_an_explicit_set_of_reasoning_levels() {
 }
 fn candidate(provider: &str, reasoning: &str, harnesses: &[&str]) -> Candidate {
     Candidate {
+        routing: None,
         provider: provider.into(),
         model: "m".into(),
         reasoning: reasoning.into(),

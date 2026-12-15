@@ -53,6 +53,11 @@ pub enum OfferRefusal {
         reason: SourceFailure,
     },
     HostedWorkspaceCapacityUnavailable,
+    RouteApprovalMissing,
+    /// The selected profile cannot expand the actual grant or provision tools.
+    RouteToolUnavailable {
+        tool: String,
+    },
     /// Spec 0017 §5.4: `environment` lacks the `missing` labels of the
     /// task's `aq:needs`.
     #[cfg(feature = "project_environments")]
@@ -294,6 +299,8 @@ impl OfferRefusal {
             Self::PlatformTextMissing { .. } => "platform_text_missing",
             Self::DeliveryAncestry { .. } => "delivery_ancestry_wait",
             Self::SourceObservation { .. } => "source_observation",
+            Self::RouteApprovalMissing => "route_approval_missing",
+            Self::RouteToolUnavailable { .. } => "route_tool_unavailable",
             Self::HostedWorkspaceCapacityUnavailable => "hosted_workspace_capacity_unavailable",
             #[cfg(feature = "project_environments")]
             Self::EnvironmentMissingCapability { .. } => "environment_missing_capability",
@@ -357,6 +364,10 @@ impl OfferRefusal {
                 wait.message()
             ),
             Self::SourceObservation { reason } => reason.message().into(),
+            Self::RouteApprovalMissing => "No candidate allowed by this role is approved for the route's risk and capabilities. Review the level's routing approvals in Settings.".into(),
+            Self::RouteToolUnavailable { tool } => format!(
+                "This route requires {tool}. Check the task's workspace, execution environment and role permissions."
+            ),
             Self::HostedWorkspaceCapacityUnavailable => "AQ is waiting for a Git Home worktree and a qualified multi-UID rootless DockerLocal worker with workspace bind paths and the admitted PostgreSQL 17 template ready on its current boot.".into(),
             #[cfg(feature = "project_environments")]
             Self::EnvironmentMissingCapability {

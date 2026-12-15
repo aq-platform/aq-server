@@ -472,3 +472,6 @@ fn reserved_aliases_are_never_normalized_to_an_ollama_or_magnitude_route() {
         assert!(!opencode_local_models(input.node.harnesses[0].clone()).contains(&alias));
     }
 }
+
+#[path = "opencode_qualification.rs"]
+mod qualification;

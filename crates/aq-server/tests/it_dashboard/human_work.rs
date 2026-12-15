@@ -27,6 +27,7 @@ mod hold_observation;
 mod labels;
 mod list_states;
 mod offer_waits;
+mod routing_decisions;
 
 #[derive(Clone, Default)]
 struct Graph {
@@ -1195,6 +1196,7 @@ async fn work_read_reports_waiting_then_routed() {
         json!({"state":"routed","since_ms":1790000000000_i64,"route":{"class":"standard-high",
             "harnesses":["codex"],"providers":["openai"],"prefer":[],"lane":"backend",
             "prefer_providers":["openai"],"prefer_harnesses":["codex"],
+            "sequence":1,"required_harnesses":["codex"],"required_providers":["openai"],
             "provider_intent":"any","source":"owner","policy_digest":null}})
     );
     swarm_ceiling_holds_a_routed_task_until_it_expires(&x, id).await;
@@ -1309,6 +1311,8 @@ async fn routes_history_lists_reasons_newest_first() {
     effective["provider_intent"] = json!("any");
     effective["prefer_providers"] = json!([]);
     effective["prefer_harnesses"] = json!(["codex"]);
+    effective["required_harnesses"] = json!([]);
+    effective["required_providers"] = json!([]);
     assert_eq!(
         body,
         json!({"items":[{"sequence":2,"at_ms":2000,"route":null},

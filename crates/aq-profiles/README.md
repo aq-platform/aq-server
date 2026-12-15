@@ -107,9 +107,29 @@ description: Ordinary work that touches several parts or needs careful checking.
 | openai | gpt-6 | high | codex |
 ```
 
-A profile is its candidates and nothing else by default.
+To approve a model for automatic routes with explicit requirements, add
+both optional columns to the same table.
 
-`## Candidates` is a table with exactly this header row, a rule row, and one
+```markdown
+| provider | model | reasoning | harnesses | max_risk | capabilities |
+|---|---|---|---|---|---|
+| anthropic | claude-sonnet-5-5 | high | claude | medium | checkout_write, git_history |
+| openai | gpt-6 | high | codex |  |  |
+```
+
+Approval applies to the exact model, reasoning effort and single harness
+in this level. Leave both cells empty to keep a candidate unapproved. An
+unchanged four-column table also carries no approvals. Existing explicit
+owner routes retain their limits. For automatic routes that request a
+qualification, the candidate needs approval at or above the requested risk,
+plus every listed capability. Project and worker checks still apply.
+
+Use `low`, `medium`, `high` or `very_high` for the maximum risk. Use up to
+12 unique capability names separated by commas. Each starts with a lowercase
+ASCII letter and contains at most 32 lowercase letters, digits or underscores.
+A blank list grants no special capabilities.
+
+`## Candidates` is a table with either header above, a rule row, and one
 row per candidate in preference order. `harnesses` is a comma-separated list.
 `reasoning` is the effort itself and must be one the named harness accepts
 (`roles::harness_supports`):
@@ -118,12 +138,12 @@ row per candidate in preference order. `harnesses` is a comma-separated list.
 |---|---|
 | `claude` | `default`, `off`, `low`, `medium`, `high`, `xhigh`, `max` |
 | `codex`, `opencode` | `default`, `low`, `medium`, `high` |
-| `gemini` | `default` |
+| `gemini`, `antigravity` | `default` |
 
 The table is the worker's: it refuses any other value by name.
 
 `default` is the harness's own setting, so a profile can name a model on any
-of the four harnesses. The `claude` harness takes provider `anthropic` and
+of these harnesses. The `claude` harness takes provider `anthropic` and
 `codex` takes `openai`. A profile cannot list the same provider, model and
 reasoning twice. A candidate has no id to write; `Candidate::derived_id` is
 `provider:model:reasoning`.
