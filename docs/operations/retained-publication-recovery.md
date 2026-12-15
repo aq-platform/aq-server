@@ -435,6 +435,27 @@ outcome and diagnostic code), and a reused publication logs
 `reason=published_by_host_operation`; `platform.diagnostics` returns both under
 `delivery_dispatch`.
 
+## A project stops during a pull request check
+
+Stopping a project disables its delivery target. A check already tracking a
+specific pull request waits for the same target to return. AQ makes no
+forge calls for that check while the target is absent. The original deadline
+still applies. If it expires, the wait answers `timeout`.
+
+Older hosts sometimes answered `closed` when a project stopped. If the task
+shows `pull_request_closed` while GitHub still shows the original pull
+request open, check the App's access to branch rules, checks and commit
+statuses. Restore access and enable the same project with its original
+repository binding. Keep the original branch, pull request and result.
+
+AQ checks the project history for a stop between the last open, pending
+observation and the premature closure. Recovery requires the same repository
+generation, target, pull request and published commit, a successful retained
+result, fresh passing checks and an open mergeable pull request. A changed
+head, a previous merge command or an independent task hold prevents this
+recovery. The normal delivery playbook reuses the publication receipt and
+finds the existing pull request. All merge checks and approvals still apply.
+
 ## A new result on a branch whose earlier pull request already finished
 
 Task 5e6ef613 (live 2026-12-08, task 25a7152b, result 4986698e): an earlier

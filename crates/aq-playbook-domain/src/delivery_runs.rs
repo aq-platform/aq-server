@@ -232,7 +232,7 @@ impl DeliveryRuns<'_> {
             "UPDATE delivery_decisions SET reason=$2,reannounced_refusal=$3,decided_at_ms=$4,detail=$6
              WHERE result_id=$1 AND decision='held'
              AND ((reason=$2 AND reannounced_refusal IS NULL)
-               OR reason IN ('publish_conflict','returns_exhausted','not_mergeable','checks_timed_out',$5))",
+               OR reason IN ('publish_conflict','returns_exhausted','not_mergeable','checks_timed_out','pull_request_closed',$5))",
         )
         .bind(event.result_id)
         .bind(HOST_REFUSAL_HOLD)
@@ -821,7 +821,7 @@ impl DeliveryRuns<'_> {
                 sqlx::query(
                     "UPDATE delivery_decisions SET reason=$2,decided_at_ms=$3
                      WHERE result_id=$1 AND decision='held'
-                     AND reason IN ('publish_conflict','returns_exhausted','not_mergeable','checks_timed_out')",
+                     AND reason IN ('publish_conflict','returns_exhausted','not_mergeable','checks_timed_out','pull_request_closed')",
                 )
                 .bind(origin.result_id)
                 .bind(delivery::PR_HEAD_HOLD)
