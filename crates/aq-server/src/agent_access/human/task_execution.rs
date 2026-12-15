@@ -120,7 +120,7 @@ async fn stale_base(
     let context = rt.scheduling_context_latest(&revision, state);
     let context = context.await.map_err(|_| unavailable())?;
     let mut conn = state.store.pool.acquire().await.map_err(crate::error::db)?;
-    let latest = holds::latest_attempt(&mut conn, task).await;
+    let latest = owner_retry::predecessor(&mut conn, task).await;
     match latest.map_err(|_| AppError::Internal)? {
         Some(attempt) => replacement::fresh_base(state, task, attempt, &context.context).await,
         None => Ok(false),
