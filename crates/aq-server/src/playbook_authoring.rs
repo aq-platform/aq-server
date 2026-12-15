@@ -160,11 +160,16 @@ impl authoring::Deployer for AppState {
     async fn revoke_grant(&self, source: &str) -> Result<()> {
         #[cfg(feature = "scoped_playbooks")]
         {
-            let driver = self.internal_work.authoring().driver()?;
-            let ns = &driver.service.namespace;
-            let ids: Vec<Uuid> = sqlx::query_scalar("SELECT grant_id FROM playbook_project_grants JOIN playbook_grants USING(grant_id) WHERE source_id=$1 AND namespace_id=$2 AND generation=$3 AND revoked_at_ms IS NULL")
-                .bind(source).bind(ns.namespace_id).bind(ns.generation).fetch_all(&self.store.pool).await?;
-            for id in ids {
+            // An uncompiled library draft can be deleted before an engine
+            // is configured. Only a live grant needs an owning runtime.
+            let ids: Vec<(Uuid, Uuid, i64)> = sqlx::query_as("SELECT grant_id, namespace_id, generation FROM playbook_project_grants JOIN playbook_grants USING(grant_id) WHERE source_id=$1 AND revoked_at_ms IS NULL")
+                .bind(source).fetch_all(&self.store.pool).await?;
+            for (id, namespace, generation) in ids {
+                let driver = self.internal_work.authoring().driver()?;
+                let ns = &driver.service.namespace;
+                if (ns.namespace_id, ns.generation) != (namespace, generation) {
+                    continue;
+                }
                 driver
                     .service
                     .revoke(ns.owner_user_id, id)

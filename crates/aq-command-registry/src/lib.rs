@@ -191,6 +191,10 @@ impl Route {
     /// The query params the handler at this path accepts, for a GET. `None`
     /// when the path has no declaration (a test requires one per GET).
     pub fn query(&self) -> Option<&'static [QueryParam]> {
+        #[cfg(feature = "scoped_playbooks")]
+        if let Some(params) = queries::playbook_library(self) {
+            return Some(params);
+        }
         queries::declared(self.path)
     }
     /// Whether the route accepts an outer request field in its body.

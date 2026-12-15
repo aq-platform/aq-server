@@ -53,6 +53,24 @@ async fn every_library_handler_checks_the_stored_scope_on_both_aliases() {
     let other = delegated(&owner, Some(Uuid::new_v4()));
     let global = delegated(&owner, None);
     let id = create(&local, json!({"kind":"project","project_id":project})).await;
+    for (method, suffix) in [
+        ("POST", ""),
+        ("PUT", "/id/markdown"),
+        ("POST", "/id/runs"),
+        ("POST", "/id/rollback"),
+        ("POST", "/id/restore"),
+        ("DELETE", "/id"),
+        ("POST", "/routing/recompile"),
+    ] {
+        assert_eq!(
+            global
+                .call(method, &format!("{SOURCES}{suffix}"), None)
+                .await
+                .0,
+            403,
+            "{method} {suffix}"
+        );
+    }
     let server = create(&global, json!({"kind":"server"})).await;
     for (actor, forbidden) in [(&local, &server), (&global, &id), (&other, &id)] {
         for prefix in [LIBRARY, "/api/playbooks"] {
@@ -149,7 +167,7 @@ async fn attempts_are_per_playbook_replays_preserve_the_actor_and_only_a_save_re
     assert_eq!(messages.len(), 3);
     for (recipient, body) in messages {
         assert_eq!(recipient, project);
-        for value in [&id, "needs_answer", "Which branch?", "input.branch"] {
+        for value in [id.as_str(), "needs_answer", "Which branch?", "input.branch"] {
             assert!(body.contains(value), "{body}");
         }
     }

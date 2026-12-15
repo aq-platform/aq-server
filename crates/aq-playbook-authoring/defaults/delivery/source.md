@@ -46,8 +46,10 @@ closure, timeouts and refused merges separately.
 
 ## Send back
 
-Reread before returning work. Give the agent the failure details and ask
-for a refresh from the default branch when required. At the repair limit,
+Reread after a conflict to distinguish a failed merge queue check. For
+conflicts and check failures, refresh from the default branch. Include the
+first failing check when the checks request lists failures. Give the
+agent policy feedback without a refresh. After three repair returns,
 hold the result and tell the supervisor. Ignore stale results.
 
 ## Hold

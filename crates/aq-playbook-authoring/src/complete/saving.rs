@@ -335,7 +335,7 @@ async fn previous_cases(pool: &PgPool, in_effect: Option<&ActiveRun>) -> Result<
     }))
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "delivery_enrollment"))]
 fn check_set(
     config: &Config,
     claim: Claim,

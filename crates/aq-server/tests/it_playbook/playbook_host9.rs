@@ -2850,6 +2850,36 @@ mod delivery {
             on_behalf_of: None,
         };
         let catalog = aq_playbook_host::project_facts::extend(CatalogProfile::Host10.registry());
+        // No project configuration yet. The delivery policy can distinguish
+        // this from [] and retain its explanation without returning the task.
+        let (task, pending) = h.stopped(h.other_project, "success");
+        let mut read = h.intent(
+            "scoped-unconfigured",
+            "work.read",
+            json!({"subject":{"id":task,"revision":1}}),
+        );
+        read.command = catalog.commands["work.read"].clone();
+        let observation = h.try_run(&read).await.unwrap();
+        assert_eq!(observation.outcome, "observed");
+        let facts = &observation.output["project_facts"];
+        assert_eq!(facts["project_id"], json!(h.other_project));
+        assert!(facts.get("required_checks").is_none());
+        let detail = "delivery is not configured for this project";
+        let mut hold = h.intent(
+            "scoped-hold",
+            "work.hold",
+            json!({"task":task,"result_id":pending.result_id,"reason":"policy","detail":detail}),
+        );
+        hold.command = catalog.commands["work.hold"].clone();
+        assert_eq!(h.try_run(&hold).await.unwrap().outcome, "held");
+        let decision: (String, String, String) = sqlx::query_as(
+            "SELECT decision, reason, detail FROM delivery_decisions WHERE result_id=$1",
+        )
+        .bind(pending.result_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(decision, ("held".into(), "policy".into(), detail.into()));
         for (project, names) in [
             (h.scope.project_id, json!(["correctness"])),
             (h.other_project, json!(["check", "deployment"])),

@@ -62,6 +62,7 @@ where
 
 async fn recompile_routing<S: Server, O: Into<Uuid>, E: From<Error>>(
     State(s): State<S>,
+    #[cfg(feature = "scoped_playbooks")] _: crate::library::supervision::LegacyWrite,
     owner: O,
     Json(request): Json<crate::continuity::Recompile>,
 ) -> Result<Json<Value>, E> {
@@ -135,6 +136,7 @@ async fn legacy_owner(_pool: &PgPool, _owner: Uuid) -> Result<Option<Value>, Err
 /// it names: the abilities those commands need, and no more.
 async fn register<S: Server, O: Into<Uuid>, E: From<Error>>(
     State(s): State<S>,
+    #[cfg(feature = "scoped_playbooks")] _: crate::library::supervision::LegacyWrite,
     owner: O,
     Json(body): Json<Register>,
 ) -> Result<Json<Value>, E> {
@@ -191,6 +193,7 @@ struct Markdown {
 
 async fn markdown<S: Server, O: Into<Uuid>, E: From<Error>>(
     State(s): State<S>,
+    #[cfg(feature = "scoped_playbooks")] _: crate::library::supervision::LegacyWrite,
     owner: O,
     Path(id): Path<String>,
     Json(body): Json<Markdown>,
@@ -213,6 +216,7 @@ async fn markdown<S: Server, O: Into<Uuid>, E: From<Error>>(
 
 async fn again<S: Server, O: Into<Uuid>, E: From<Error>>(
     State(s): State<S>,
+    #[cfg(feature = "scoped_playbooks")] _: crate::library::supervision::LegacyWrite,
     owner: O,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, E> {
@@ -223,6 +227,7 @@ async fn again<S: Server, O: Into<Uuid>, E: From<Error>>(
 
 async fn rollback<S: Server, O, E: From<Error>>(
     State(s): State<S>,
+    #[cfg(feature = "scoped_playbooks")] _: crate::library::supervision::LegacyWrite,
     _: O,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, E> {
@@ -239,6 +244,7 @@ struct Restore {
 
 async fn restore<S: Server, O, E: From<Error>>(
     State(s): State<S>,
+    #[cfg(feature = "scoped_playbooks")] _: crate::library::supervision::LegacyWrite,
     _: O,
     Path(id): Path<String>,
     Json(body): Json<Restore>,
@@ -249,6 +255,7 @@ async fn restore<S: Server, O, E: From<Error>>(
 
 async fn remove<S: Server, O, E: From<Error>>(
     State(s): State<S>,
+    #[cfg(feature = "scoped_playbooks")] _: crate::library::supervision::LegacyWrite,
     _: O,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, E> {

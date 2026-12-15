@@ -265,6 +265,37 @@ async fn task_starts_waits_and_observes_only_own_project_runs() {
     assert_eq!(ended["outcome"], "ok");
     assert_eq!(ended["output"], "finished");
 
+    // Child source rows carry no project. They inherit their parent's
+    // visibility and may be started without assigning either source a role.
+    let mut child = pure_artifact().content;
+    child.playbook.id = "pure.child".into();
+    child.source.header.id = child.playbook.id.clone();
+    let child = aq_playbook_host::model::Artifact::seal(child).unwrap();
+    sqlx::query("INSERT INTO playbook_sources(id,kind,binding,scope,purpose,judgment_purpose,commands,events,capabilities,facts,parent_source_id,child_name,revision,updated_at_ms) VALUES('test-child','registered','pure.child','installation','test','coding','[]','[]','[]','[]','test-pure','child',1,1)")
+        .execute(&e.pool).await.unwrap();
+    sqlx::query("INSERT INTO playbook_authoring_runs(source_id,source_revision,source_digest,facts_digest,record_digest,status,active,artifact_digest,artifact,created_at_ms,finished_at_ms,parent_run_id) SELECT 'test-child',1,source_digest,facts_digest,record_digest,'saved',true,$1,$2,1,2,id FROM playbook_authoring_runs WHERE source_id='test-pure' AND active")
+        .bind(&child.digest).bind(json!(child)).execute(&e.pool).await.unwrap();
+    let child_request =
+        || json!({"params":{"playbook_id":"test-child"},"operation_id":Uuid::new_v4()});
+    let (status, started_child) = send(
+        &e.app,
+        &command("playbook.run.start"),
+        Some(&e.token),
+        Some(child_request()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{started_child}");
+    assert_ne!(started_child["run_id"], started["run_id"]);
+    assert!(
+        driver
+            .inspect_binding(aq_playbook_authoring::scoped_activations::binding(
+                project,
+                "pure.child"
+            ))
+            .await
+            .is_err()
+    );
+
     // An unassigned server book is also callable by the owner using library
     // metadata. Neither a stale version nor a stale digest may admit a run.
     sqlx::query("UPDATE playbook_sources SET project_id=NULL WHERE id='test-pure'")
@@ -383,6 +414,21 @@ async fn task_starts_waits_and_observes_only_own_project_runs() {
         .0,
         StatusCode::NOT_FOUND
     );
+    assert_eq!(
+        send(
+            &e.app,
+            &command("playbook.run.start"),
+            Some(&e.token),
+            Some(child_request()),
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    sqlx::query("UPDATE playbook_sources SET deleted_at_ms=3 WHERE id='test-child'")
+        .execute(&e.pool)
+        .await
+        .unwrap();
     sqlx::query("UPDATE playbook_sources SET project_id=NULL WHERE id='test-pure'")
         .execute(&e.pool)
         .await

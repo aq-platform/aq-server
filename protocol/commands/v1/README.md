@@ -13,8 +13,10 @@ supervisor or the owner may run, and how a refusal says why. The design is
   §6.5). `commands::every_mounted_route_is_a_command_or_reviewed` fails on
   any mounted route that is neither a command route nor listed here.
   The registry adds the separate `scoped_playbooks` list only in builds
-  with that feature. These owner administration paths include both library
-  prefixes. Task agents discover `playbook.run.start`, `playbook.run.wait`
+  with that feature. These owner administration paths cover the shorter
+  library aliases and trailing slashes. The canonical library paths serve
+  `playbook.library.*` commands for owners and supervisors. Task agents
+  discover `playbook.run.start`, `playbook.run.wait`
   and `playbook.run.show` through the command registry when granted access.
 - `schema.json`: the grant vocabulary (`Operation`, `Scope`, `Grant`,
   `GrantSet`), the structured refusal (`Refusal`, §6.8), `CommandRequest`,
@@ -50,13 +52,33 @@ that route's request from `params` and serves it in process, so the
 response is that route's response: the same receipts, idempotency and
 recovery as the REST form. Responses carry `X-AQ-Command: <name>`.
 
+With `scoped_playbooks`, owners and supervisors discover `playbook.library.*`
+through `GET /api/v1/commands`. The native supervisor can use `aq_discover`,
+`aq_describe` and `aq_command`. For example, this call lists visible playbooks.
+
+```json
+{"name":"playbook.library.list","request":{"params":{}}}
+```
+
+Use the returned `id` with `show`, `description`, `graph` and `compiles`.
+The `edit`, `compile` and `delete` calls require `expected_revision`. Saving
+an edit and starting a compile are separate actions. For a particular
+compile, pass its `cid` with `compile_description`, `answer` or `restore`.
+Project supervisors can author their own project playbooks. Global
+supervisors can author server playbooks. The library checks the stored
+scope on every item request. New playbooks use `create` with `name`,
+`purpose` and a `scope` of `{"kind":"server"}` or
+`{"kind":"project","project_id":"…"}`. The command surface maps successful
+empty library responses to `{"ok":true}` and empty scope refusals to
+`scope_denied` so clients receive JSON. Raw REST responses are unchanged.
+
 Body mappings:
 
 | `body` | The route receives |
 | --- | --- |
 | `params` | `params` |
 | `params_with_api_version` | `params` plus `"api_version": 1` |
-| `query` | a GET; path segments from the named params, the other params as query string values. The route's `params_schema` lists the query params its handler accepts; a param it does not list is refused with `invalid_request` (`unknown param`) and nothing is forwarded. The lists are declared in `crates/aq-command-registry/src/queries.rs` |
+| `query` | A GET or the scoped library DELETE. Named path params fill the route segments. The remaining params become query string values. The handler's accepted params are declared in `crates/aq-command-registry/src/queries.rs` and published in `params_schema`. Unknown params are refused with `invalid_request` before forwarding. |
 | `graph_read` | an agent-access-1 `ReadRequest` with the attempt's binding. The principal entry's `graph_query` names the query `kind`, the `defaults` for omitted fields (`knowledge.search`: `kind_filter` null, `limit` 20, `cursor` null) and the params sent under another field (`rename`: `task_id` is the query's `node_id`) |
 | `graph_command` | an agent-access-1 `CommandRequest`: `params` plus the binding (and `operation_id`/`reason` from the request when absent) |
 | `action_request` | an `ActionRequest` with `kind` = the command name and `payload` = `params` (the operation ID is added when `params` omits it). The request's `subject` and `expected_versions` are sent as given. When `subject` is omitted they follow from `params` by the principal entry's `subject` rule: `type`; the id from `id_param` (a param with an `id_param_schema` is not a payload field and is taken out of the payload) or the fixed `id`; and, when the rule has a `revision_param`, that param's value as the subject revision and as `expected_versions[version_key]`. The rules are declared in `crates/aq-command-registry/src/subjects.rs` |

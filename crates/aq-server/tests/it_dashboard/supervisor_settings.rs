@@ -641,3 +641,76 @@ async fn authenticated_library_actions_are_scoped_and_cannot_use_legacy_authorin
         );
     }
 }
+
+#[cfg(feature = "scoped_playbooks")]
+#[tokio::test]
+async fn authenticated_library_actions_reach_the_supervisor_command_surface() {
+    let f = Fixture::new().await;
+    let scoped = Some(f.scoped.as_str());
+    let (status, discovery) = f
+        .request(scoped, "GET", "/api/v1/commands", Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let commands = discovery["commands"].as_array().unwrap();
+    for action in [
+        "list",
+        "show",
+        "create",
+        "delete",
+        "description",
+        "edit",
+        "compiles",
+        "compile",
+        "answer",
+        "restore",
+        "compile_description",
+        "graph",
+    ] {
+        let name = format!("playbook.library.{action}");
+        assert!(
+            commands.iter().any(|command| command["name"] == name),
+            "{name}"
+        );
+    }
+    let command = |name: &str| format!("/api/v1/commands/playbook.library.{name}");
+    let (status,item)=f.request(scoped,"POST",&command("create"),
+        json!({"params":{"name":"Scoped command","scope":{"kind":"project","project_id":PROJECT},"purpose":"Check a change"}})).await;
+    assert_eq!(status, StatusCode::OK, "{item}");
+    let id = item["id"].as_str().unwrap();
+    let edit = json!({"params":{"id":id,"expected_revision":1,"markdown":"Supervisor edit"}});
+    let (status, rejected) = f
+        .request(Some(&f.global), "POST", &command("edit"), edit.clone())
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{rejected}");
+    assert_eq!(rejected["code"], "scope_denied");
+    let (status, saved) = f.request(scoped, "POST", &command("edit"), edit).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["revision"], 2);
+    let (status, description) = f
+        .request(
+            scoped,
+            "POST",
+            &command("description"),
+            json!({"params":{"id":id}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{description}");
+    assert_eq!(description["markdown"], "Supervisor edit");
+    let (status, deletion) = f
+        .request(
+            scoped,
+            "POST",
+            &command("delete"),
+            json!({"params":{"id":id,"expected_revision":2}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{deletion}");
+    assert_eq!(deletion, json!({"ok":true}));
+    let deleted: bool =
+        sqlx::query_scalar("SELECT deleted_at_ms IS NOT NULL FROM playbook_sources WHERE id=$1")
+            .bind(id)
+            .fetch_one(&f.env.pool)
+            .await
+            .unwrap();
+    assert!(deleted);
+}

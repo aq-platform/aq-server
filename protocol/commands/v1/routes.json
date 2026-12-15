@@ -10,15 +10,7 @@
       "infra": "Health and readiness probes."
   },
   "scoped_playbooks": [
-    {"path": "/api/playbooks/library", "class": "owner_admin", "note": "List and create scoped library entries through the owner router."},
     {"path": "/api/playbooks/library/", "class": "owner_admin", "note": "Trailing-slash alias for the library collection."},
-    {"path": "/api/playbooks/library/{id}", "class": "owner_admin", "note": "Read or remove a scoped library entry through the owner router."},
-    {"path": "/api/playbooks/library/{id}/description", "class": "owner_admin", "note": "Read or edit the description through the owner router."},
-    {"path": "/api/playbooks/library/{id}/compiles", "class": "owner_admin", "note": "Inspect compile history or request compilation through the owner router."},
-    {"path": "/api/playbooks/library/{id}/compiles/{cid}/description", "class": "owner_admin", "note": "Inspect a compile's retained description through the owner router."},
-    {"path": "/api/playbooks/library/{id}/compiles/{cid}/answer", "class": "owner_admin", "note": "Answer a compile question through the owner router."},
-    {"path": "/api/playbooks/library/{id}/compiles/{cid}/restore", "class": "owner_admin", "note": "Restore a prior description through the owner router."},
-    {"path": "/api/playbooks/library/{id}/graph", "class": "owner_admin", "note": "Inspect a scoped library entry's graph through the owner router."},
     {"path": "/api/playbooks", "class": "owner_admin", "note": "List and create scoped library entries through the owner router."},
     {"path": "/api/playbooks/", "class": "owner_admin", "note": "Trailing-slash alias for the shorter library collection URL."},
     {"path": "/api/playbooks/{id}", "class": "owner_admin", "note": "Read or remove a scoped library entry through the owner router."},

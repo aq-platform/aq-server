@@ -356,3 +356,83 @@ async fn inspector_roundtrips_every_shipped_delivery_step_and_child_link() {
     }
     assert_eq!(seen, books.into_keys().collect::<BTreeSet<_>>());
 }
+
+// The installed delivery family exercises the other five kinds. These saved
+// read fixtures also cover wait correlation and the loop body projection.
+#[tokio::test]
+async fn inspector_roundtrips_wait_and_iteration_expressions() {
+    use authoring::model::{ContractRef, IterationFailure};
+    let (_db, host, api) = api().await;
+    let mut saved = artifact();
+    let step = |op| Step {
+        op,
+        edges: BTreeMap::new(),
+        on_error: None,
+    };
+    let next = saved
+        .content
+        .playbook
+        .entries
+        .values()
+        .next()
+        .unwrap()
+        .start
+        .clone();
+    let steps = &mut saved.content.playbook.steps;
+    steps.insert(
+        "watch".into(),
+        step(Operation::Wait {
+            event: Some(ContractRef {
+                name: "aq.work.changed".into(),
+                fingerprint: authoring::source_digest("event"),
+            }),
+            correlation: BTreeMap::from([(
+                "project".into(),
+                Expr::literal(json!("fixture-project")),
+            )]),
+            minimum_revision: None,
+            deadline_ms: 10_000,
+            bind: "observed".into(),
+        }),
+    );
+    steps.insert(
+        "each".into(),
+        step(Operation::ForEach {
+            collection: Expr::literal(json!(["first", "second"])),
+            item: "item".into(),
+            body: "watch".into(),
+            next,
+            max_items: 2,
+            concurrency: 1,
+            on_failure: IterationFailure::Stop,
+        }),
+    );
+    saved.digest = authoring::source_digest("wait and iterate");
+    persist(&host, "iterate", &saved, None).await;
+    let (status, graph) = api
+        .call("GET", &format!("{LIBRARY}/iterate/graph"), None)
+        .await;
+    assert_eq!(status, 200, "{graph}");
+    assert_graph(&graph, &saved);
+    let steps = graph["steps"].as_array().unwrap();
+    let watch = steps.iter().find(|s| s["id"] == "watch").unwrap();
+    assert_eq!(watch["detail"]["event"], "aq.work.changed");
+    assert_eq!(watch["detail"]["deadline_ms"], 10000);
+    let correlation = &watch["detail"]["correlation"];
+    assert!(
+        correlation["text"]
+            .as_str()
+            .unwrap()
+            .contains("fixture-project")
+    );
+    assert!(correlation["refs"].is_array() && correlation["names"].is_array());
+    let each = steps.iter().find(|s| s["id"] == "each").unwrap();
+    assert_eq!(each["detail"]["bind"], "item");
+    assert_eq!(each["detail"]["body"], json!(["watch"]));
+    assert!(
+        each["detail"]["items"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("second")
+    );
+}

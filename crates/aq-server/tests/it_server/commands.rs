@@ -321,10 +321,15 @@ fn parse_source_routes(
 #[test]
 fn scoped_library_routes_are_reviewed_only_with_the_feature() {
     let registry = aq_server::commands::registry();
-    let expected = cfg!(feature = "scoped_playbooks").then_some(Class::OwnerAdmin);
     for prefix in ["/api/playbooks", "/api/playbooks/library"] {
         for suffix in ["", "/", "/{id}/compiles/{cid}/restore"] {
             let path = format!("{prefix}{suffix}");
+            let class = if prefix.ends_with("/library") && suffix != "/" {
+                Class::Command
+            } else {
+                Class::OwnerAdmin
+            };
+            let expected = cfg!(feature = "scoped_playbooks").then_some(class);
             assert_eq!(routes::classify(registry, &path), expected, "{path}");
         }
     }
