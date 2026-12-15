@@ -53,7 +53,7 @@ async fn blocked(conclusion: &str) -> (Fixture, ResultReport, TaskRef) {
     (f, report, served)
 }
 
-async fn link_base(f: &Fixture, report: &ResultReport, served: &TaskRef) -> Uuid {
+pub(crate) async fn link_base(f: &Fixture, report: &ResultReport, served: &TaskRef) -> Uuid {
     let source = &f.profiled.source;
     let operation = Uuid::new_v4();
     let request = source_exports::Request {

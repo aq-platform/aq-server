@@ -263,6 +263,7 @@ dependencies = [
  "aq-admission 0.1.13",
  "aq-agent-api",
  "aq-dashboard-contract",
+ "aq-machine-control",
  "aq-role-settings",
  "aq-worker-protocol",
  "async-trait",
