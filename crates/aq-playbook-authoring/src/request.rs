@@ -241,9 +241,7 @@ pub fn catalog_2_5_delivery() -> Result<Registry> {
 fn catalog_notes(record: &SourceRecord, _catalog: &Registry) -> Result<String> {
     #[cfg(feature = "research_loops")]
     if research_source(&record.commands, &record.events) {
-        let (commands, events) = (&record.commands, &record.events);
-        return docs::catalog_with_extensions(_catalog, CATALOG_2_11_NOTES, commands, events, &[])
-            .map_err(Error::Invalid);
+        return render_notes(record, _catalog, CATALOG_2_11_NOTES);
     }
     #[cfg(feature = "project_environments")]
     if environment_delivery(record) {
@@ -255,14 +253,7 @@ fn catalog_notes(record: &SourceRecord, _catalog: &Registry) -> Result<String> {
         for name in ["work.read", "branch.renumber_migrations"] {
             notes["commands"][name] = v2_10["commands"][name].take();
         }
-        let mut text = docs::catalog_with_extensions(
-            _catalog,
-            &notes.to_string(),
-            &record.commands,
-            &record.events,
-            &[],
-        )
-        .map_err(Error::Invalid)?;
+        let mut text = render_notes(record, _catalog, &notes.to_string())?;
         text.push_str(include_str!("delivery_review_contract.md"));
         return Ok(text);
     }
@@ -275,19 +266,10 @@ fn catalog_notes(record: &SourceRecord, _catalog: &Registry) -> Result<String> {
             .get("work.route")
             .is_some_and(|c| c.version == "2.5.0")
     {
-        let (commands, events) = (&record.commands, &record.events);
-        return docs::catalog_with_extensions(_catalog, CATALOG_2_5_NOTES, commands, events, &[])
-            .map_err(Error::Invalid);
+        return render_notes(record, _catalog, CATALOG_2_5_NOTES);
     }
     if record.id == crate::builtin::DELIVERY {
-        let mut text = docs::catalog_with_extensions(
-            _catalog,
-            CATALOG_2_10_NOTES,
-            &record.commands,
-            &record.events,
-            &[],
-        )
-        .map_err(Error::Invalid)?;
+        let mut text = render_notes(record, _catalog, CATALOG_2_10_NOTES)?;
         text.push_str(include_str!("delivery_review_contract.md"));
         return Ok(text);
     }
@@ -297,9 +279,50 @@ fn catalog_notes(record: &SourceRecord, _catalog: &Registry) -> Result<String> {
         .get("work.read")
         .is_some_and(|c| c.version == "2.3.0")
     {
+        #[cfg(feature = "scoped_playbooks")]
+        return render_notes(record, _catalog, docs::CATALOG_2_3_NOTES);
+        #[cfg(not(feature = "scoped_playbooks"))]
         return docs::catalog_2_3(&record.commands, &record.events).map_err(Error::Invalid);
     }
-    docs::catalog(&record.commands, &record.events).map_err(Error::Invalid)
+    #[cfg(feature = "scoped_playbooks")]
+    {
+        render_notes(record, _catalog, docs::CATALOG_NOTES)
+    }
+    #[cfg(not(feature = "scoped_playbooks"))]
+    {
+        docs::catalog(&record.commands, &record.events).map_err(Error::Invalid)
+    }
+}
+
+/// The compiler validates field notes against the exact catalog. Keep the
+/// published base documents immutable, including for older workspaces.
+fn render_notes(record: &SourceRecord, catalog: &Registry, notes: &str) -> Result<String> {
+    #[cfg(feature = "scoped_playbooks")]
+    let notes = &{
+        let mut text: Value = serde_json::from_str(notes).map_err(|_| Error::Corrupt)?;
+        if let Some(hold) = catalog.commands.get("work.hold")
+            && let aq_playbooks_model::Schema::Object { properties, .. } = &hold.input
+            && properties.contains_key("detail")
+        {
+            text["commands"]["work.hold"]["input"]["detail"] = json!(
+                "Optional explanation of this hold, up to 1024 bytes. Keep the reason code in `reason`."
+            );
+        }
+        if catalog
+            .commands
+            .get("work.read")
+            .is_some_and(aq_playbook_host::project_facts::requested)
+        {
+            let observed = &mut text["commands"]["work.read"]["outcomes"]["observed"];
+            let prior = observed.as_str().ok_or(Error::Corrupt)?;
+            *observed = json!(format!(
+                "{prior} `project_facts` reports the task's project ID, repository, `renumber_migrations` and `required_checks`. The check list is absent when unconfigured or outside the host limits. An empty list explicitly requires no checks. A configured list has up to 64 names of at most 256 bytes each."
+            ));
+        }
+        text.to_string()
+    };
+    docs::catalog_with_extensions(catalog, notes, &record.commands, &record.events, &[])
+        .map_err(Error::Invalid)
 }
 
 /// `catalog` kept to what the record allows (and what those commands need).

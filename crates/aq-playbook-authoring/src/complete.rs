@@ -91,6 +91,14 @@ impl Now {
         })
     }
 
+    // Select the runtime contracts only after the saved source digest
+    // check. The workspace and the server's independent reseal must agree.
+    #[cfg(feature = "scoped_playbooks")]
+    fn for_catalog(mut self, catalog: &crate::model::Registry) -> Result<Self> {
+        crate::library::apply_catalog(&mut self.record, catalog)?;
+        Ok(self)
+    }
+
     fn document_is(&self, run: &Run) -> bool {
         source_digest(&self.markdown) == run.source_digest
             && record_digest(&self.record) == run.record_digest
@@ -164,6 +172,8 @@ async fn submit_workspace<S: Server>(s: &S, run: &Run, now: Now) -> Result<()> {
     let pool: &PgPool = s.as_ref();
     let previous = previous(pool, &run.source_id).await?;
     let catalog = s.catalog(&now.record)?;
+    #[cfg(feature = "scoped_playbooks")]
+    let now = now.for_catalog(&catalog)?;
     let callables = crate::calls::callables(s, &now.record).await?;
     let files = request::workspace_files_with_callables(
         &now.record,

@@ -303,6 +303,8 @@ fn inputs_for<S: Server>(
     let previous: Option<Artifact> =
         in_effect.and_then(|a| serde_json::from_value(a.artifact.clone()).ok());
     let catalog = s.catalog(&now.record)?;
+    #[cfg(feature = "scoped_playbooks")]
+    let now = now.for_catalog(&catalog)?;
     Ok(save::Inputs {
         grant_capabilities: now.record.capabilities.clone(),
         record: now.record,

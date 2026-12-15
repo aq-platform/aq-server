@@ -375,13 +375,24 @@ pub(crate) async fn engine_record(
     mut record: crate::SourceRecord,
 ) -> Result<crate::SourceRecord> {
     let catalog = crate::request::pinned_catalog(&record)?;
-    record.commands = catalog.commands.keys().cloned().collect();
-    record.events = catalog.events.keys().cloned().collect();
-    record.capabilities =
-        crate::compiler::draft::retain_registry(&catalog, &record.commands, &record.events)
-            .map_err(|e| Error::Invalid(e.to_string()))?
-            .1;
+    apply_catalog(&mut record, &catalog)?;
     record.callees = sqlx::query_scalar("SELECT s.binding FROM playbook_sources s JOIN playbook_authoring_runs r ON r.source_id=s.id AND r.active WHERE s.deleted_at_ms IS NULL ORDER BY s.binding")
         .fetch_all(pool).await?;
     Ok(record)
+}
+
+/// Store reads use the build's catalog. At compile time the running
+/// namespace can have a more specific pin (Host10 on an environments
+/// build). Derive the entire compiler header from that same pin.
+pub(crate) fn apply_catalog(
+    record: &mut crate::SourceRecord,
+    catalog: &crate::model::Registry,
+) -> Result<()> {
+    record.commands = catalog.commands.keys().cloned().collect();
+    record.events = catalog.events.keys().cloned().collect();
+    record.capabilities =
+        crate::compiler::draft::retain_registry(catalog, &record.commands, &record.events)
+            .map_err(|e| Error::Invalid(e.to_string()))?
+            .1;
+    Ok(())
 }
