@@ -642,6 +642,19 @@ async fn refused_successor(
         skipped.insert(task);
         return true;
     }
+    // A sibling can finish publishing and release its task claim between
+    // our fresh assessment and claim_task. Selection re-reads the attempt
+    // count. Skip this stale first attempt and let the next poll assess
+    // the predecessor. Never infer replacement authority from a count.
+    if successor.is_none()
+        && decision.outcome.resolved.is_none()
+        && decision.inputs.budget.attempts_started > 0
+    {
+        let task = decision.inputs.project.lineage.task_id;
+        diagnostics.record(Some(task), "task_assembly_contention");
+        skipped.insert(task);
+        return true;
+    }
     let (None, Some(s)) = (&decision.outcome.resolved, successor) else {
         return false;
     };
@@ -1275,6 +1288,10 @@ async fn offers(
             task: task.task_id,
             project: policy.project_id,
         };
+        #[cfg(feature = "test-support")]
+        if let Some(pause) = &state.store.pause_before_claim {
+            pause.once().await;
+        }
         let claim = match aq_machine_control::offer_assembly::claim_task(
             policy.project_id,
             task.task_id,
