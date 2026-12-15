@@ -51,11 +51,11 @@ pub(super) async fn list<S: Server, O, E: From<Error>>(
         "SELECT jsonb_build_object('id',id::text,'status',CASE status WHEN 'question' THEN 'needs_answer'
           WHEN 'superseded' THEN 'failed' ELSE status END,
          'created_at_ms',created_at_ms,'finished_at_ms',finished_at_ms,
-         'by',jsonb_build_object('kind','owner','name','owner'), 'artifact',artifact_digest,
+         'by',COALESCE(started_by,jsonb_build_object('kind','supervisor','name','supervisor')), 'artifact',artifact_digest,
          'active',active,'abilities_changed',COALESCE(comparison->>'change'='abilities',false),
          'message',COALESCE(refusal,question->>'question',unable->>'reason'),
          'differences',differences)
-         FROM playbook_authoring_runs WHERE source_id=$1 AND parent_run_id IS NULL ORDER BY id DESC",
+         FROM playbook_authoring_runs WHERE source_id=$1 AND parent_run_id IS NULL ORDER BY created_at_ms DESC,id DESC",
     ).bind(id).fetch_all(s.as_ref()).await.map_err(Error::from)?;
     Ok(Json(json!({"items": rows})))
 }

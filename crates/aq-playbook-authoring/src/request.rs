@@ -33,6 +33,15 @@ something the host does not offer, do not guess: end with `aq-playbooks ask`. Wh
 playbook at all, end with `aq-playbooks unable`. Otherwise end with `aq-playbooks save`. End exactly once, and only \
 through one of those three commands; never write out/outcome.json yourself.";
 
+/// Scoped recompiles preserve wording that the owner did not change.
+fn instructions() -> String {
+    let mut text = INSTRUCTIONS.to_owned();
+    if cfg!(feature = "scoped_playbooks") {
+        text.push_str("\nCompare source.md with previous/source.md and previous.artifact.json. Keep the exact literal values of every step the description did not change, including call inputs. Do the same for child playbooks.\n");
+    }
+    text
+}
+
 /// JSON Schema of `out/outcome.json` as internal work checks it. The engine's
 /// own strict reading of the outcome follows, on the server.
 pub const OUTCOME_SCHEMA: &str = r#"{"type":"object","required":["kind"],"properties":{"kind":{"enum":["saved","question","unable"]}}}"#;
@@ -409,7 +418,7 @@ pub(crate) fn write_previous(
 pub fn request(record: &SourceRecord, files: BTreeMap<String, String>, config: &Config) -> Request {
     Request {
         purpose: Purpose::PlaybookCompilation,
-        instructions: INSTRUCTIONS.to_owned(),
+        instructions: instructions(),
         input: String::new(),
         answer: AnswerShape::Json {
             schema: serde_json::from_str(OUTCOME_SCHEMA).unwrap_or_else(|_| json!({})),
@@ -533,6 +542,14 @@ mod tests {
             cases: vec![json!({"name": "Task gone!"}), json!({"name": "ok"})],
         };
         let files = files(Some(&previous));
+        let captured = request(&notify(), files.clone(), &Config::default());
+        #[cfg(feature = "scoped_playbooks")]
+        assert!(captured.instructions.contains(
+            "Keep the exact literal values of every step the description did not change"
+        ));
+        #[cfg(not(feature = "scoped_playbooks"))]
+        assert_eq!(captured.instructions, INSTRUCTIONS);
+        assert!(captured.agent.unwrap().files["previous.artifact.json"].contains(&artifact.digest));
         let kept: Artifact = serde_json::from_str(&files["previous.artifact.json"]).unwrap();
         assert_eq!(kept, artifact);
         assert_eq!(files["previous/source.md"], "Before.\n");
