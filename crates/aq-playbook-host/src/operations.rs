@@ -132,6 +132,27 @@ struct TickBound {
 }
 /// The most commands one transition's follow-up hands to the host.
 const FOLLOW_UP_DISPATCHES: usize = 16;
+
+impl Shared {
+    fn inspection_waiting(&self) -> bool {
+        let queues = self.queues.lock().unwrap_or_else(|e| e.into_inner());
+        queues.work.iter().any(|envelope| {
+            matches!(
+                envelope,
+                Envelope::Catalog { .. }
+                    | Envelope::ActiveArtifacts { .. }
+                    | Envelope::Operation {
+                        request: Inspect { .. }
+                            | Runs { .. }
+                            | Binding { .. }
+                            | InstalledArtifact { .. },
+                        ..
+                    }
+            )
+        })
+    }
+}
+
 fn tick<S: Storage>(
     engine: &Engine<S>,
     host: &mut impl DomainHost,
@@ -170,7 +191,12 @@ fn tick<S: Storage>(
         let timed_out = bound
             .budget
             .is_some_and(|budget| started.elapsed() >= budget);
-        if transitions >= bound.transitions || timed_out {
+        // A driver tick can outlast an inspection's entire deadline. Yield to
+        // the existing FIFO only after one transition and its follow-up dispatches.
+        // The driver schedules another quantum as soon as it sees `more`.
+        let yield_to_reader =
+            transitions > 0 && bound.budget.is_some() && shared.inspection_waiting();
+        if transitions >= bound.transitions || timed_out || yield_to_reader {
             more = true;
             break;
         }
