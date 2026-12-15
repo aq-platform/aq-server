@@ -2,7 +2,10 @@
 
 mod balancing;
 pub mod classify;
+pub mod visibility;
 pub use balancing::BalancingPolicy;
+mod qualification;
+pub use qualification::{Locality, Qualification, Risk};
 
 use std::fmt;
 use std::str::FromStr;
@@ -202,6 +205,10 @@ pub struct CompactRoute {
 /// Retained route lists and the explicit balancing policy for selection.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouteLimits {
+    /// Sequence of the exact compact route used for this decision. Do not
+    /// add the field on replay of earlier decisions: their digest is sealed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub balancing: Option<BalancingPolicy>,
     /// Current owner routes order eligible compositions by this harness list.
@@ -269,7 +276,17 @@ impl CompactRoute {
     /// cannot satisfy the task (task e3a91f5c), so it stays and placement
     /// parks the task while no node advertises the harness.
     fn predates_attempt(&self, ended_attempts: u64) -> bool {
-        self.s == Source::Router && self.a < ended_attempts && self.required_harnesses().is_empty()
+        self.s == Source::Router
+            && self.a < ended_attempts
+            && self.required_harnesses().is_empty()
+            && !self.local_only()
+    }
+
+    fn local_only(&self) -> bool {
+        self.balancing
+            .as_deref()
+            .and_then(|policy| policy.qualification.as_ref())
+            .is_some_and(|q| q.locality == Locality::LocalOnly)
     }
 
     /// The harnesses placement requires for this route (its valid balancing
@@ -302,6 +319,7 @@ impl CompactRoute {
 
     pub fn limits(&self) -> RouteLimits {
         RouteLimits {
+            sequence: Some(self.n),
             balancing: self.policy(),
             preferred_harnesses: if self.s == Source::Owner && self.i == ProviderIntent::Any {
                 self.preferred_harnesses()
@@ -416,6 +434,14 @@ pub fn keeps_required_harnesses(
     by: Source,
     next: Option<&CompactRoute>,
 ) -> bool {
+    // Automatic retries must not silently permit remote inference. As for
+    // required harnesses, only the owner may lift this restriction.
+    if by == Source::Router
+        && stored.is_some_and(CompactRoute::local_only)
+        && !next.is_some_and(CompactRoute::local_only)
+    {
+        return false;
+    }
     let required = stored.map(CompactRoute::required_harnesses);
     let required = required.unwrap_or_default();
     if by == Source::Owner || required.is_empty() {
@@ -686,6 +712,36 @@ mod tests {
         assert!(invalid.required_harnesses().is_empty());
         let md = json!({"aq:route": serde_json::to_value(&invalid).unwrap()});
         assert_eq!(Placement::of(true, true, &md, 2), Placement::Reroute);
+    }
+
+    #[test]
+    fn automatic_retries_never_drop_local_only_but_an_owner_can_clear_it() {
+        let mut r = requiring(&[]);
+        r.balancing.as_mut().unwrap().qualification = Some(Qualification {
+            risk: Risk::Low,
+            capabilities: vec![],
+            locality: Locality::LocalOnly,
+        });
+        let local = r.compact(1).unwrap();
+        let md = json!({"aq:route": local});
+        assert_eq!(
+            Placement::of(true, true, &md, 10),
+            Placement::Routed(local.clone())
+        );
+        let remote = route().compact(2).unwrap();
+        for next in [None, Some(&remote)] {
+            assert!(!keeps_required_harnesses(
+                Some(&local),
+                Source::Router,
+                next
+            ));
+            assert!(keeps_required_harnesses(Some(&local), Source::Owner, next));
+        }
+        assert!(keeps_required_harnesses(
+            Some(&local),
+            Source::Router,
+            Some(&local)
+        ));
     }
 
     #[test]

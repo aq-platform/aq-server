@@ -14,7 +14,6 @@ use aq_profiles::{
     GraphAccessPolicy, GraphAccessPolicyKind,
     roles::{self, Snapshot, StartupInput, StartupText},
 };
-#[cfg(feature = "project_environments")]
 use aq_role_settings::refusals;
 use aq_selection::{CapabilitySnapshot, PreparedLaunch};
 use aq_session_api::Permission;
@@ -92,6 +91,34 @@ pub async fn compile(
         return Err(refused("role disabled"));
     }
     let execution = launch.execution;
+    let qualification = route
+        .and_then(|r| r.balancing.as_ref())
+        .and_then(|p| p.qualification.as_ref());
+    if let Some(required) = qualification
+        && !aq_selection::has_approved_candidate(&launch, required)
+    {
+        let reason = refusals::OfferRefusal::RouteApprovalMissing;
+        return Err(crate::role_settings::offer_refused(
+            state,
+            context.revision.task_id,
+            binding.project_id,
+            &reason,
+        )
+        .await);
+    }
+    let requirements = qualification.map_or(&[][..], |q| q.capabilities.as_slice());
+    // A route cannot confer Git access or add a service to the reviewed
+    // workspace. Verify the actual scope again when composing each offer.
+    #[cfg(feature = "project_environments")]
+    let services = {
+        let mut needs = workspace.service_needs().to_vec();
+        if requirements.iter().any(|name| name == "browser")
+            && !needs.iter().any(|name| name == "browser")
+        {
+            needs.push("browser".into());
+        }
+        needs
+    };
     #[cfg(not(feature = "project_environments"))]
     let (environment, workspace_alternative) = {
         let _ = workspace;
@@ -104,7 +131,10 @@ pub async fn compile(
         let hosted = workspace
             .read_only_git
             .then_some(crate::task_workspace_resume::HOSTED_ENVIRONMENT);
-        if let Some(environment) = hosted {
+        let needs_pg17 = requirements.iter().any(|c| c == "postgres_17")
+            && workspace.service_needs().iter().any(|s| s == "postgres");
+        if hosted.is_some() || needs_pg17 {
+            let environment = crate::task_workspace_resume::HOSTED_ENVIRONMENT;
             let ready = execution
                 .confinement
                 .execution_confinement()
@@ -130,7 +160,7 @@ pub async fn compile(
             }
         }
         let routed = route.and_then(|r| r.e.as_deref());
-        let services = workspace.service_needs();
+        let services = services.as_slice();
         let mut metadata = if metadata.is_object() {
             metadata.clone()
         } else {
@@ -239,6 +269,35 @@ pub async fn compile(
     let requested = roles::requested_permissions(launch.role, project, repository);
     let effective = requested.effective(&ceilings, &ceilings);
     let requested = requested.into_permissions();
+    if !requirements.is_empty() {
+        #[cfg(feature = "project_environments")]
+        let tools = RouteTools {
+            writable: effective.iter().any(|p| p.operation == roles::SOURCE_WRITE),
+            git: workspace.read_only_git,
+            // The admitted hosted template is the one qualified for v17.
+            // A generic postgres service alone proves no specific version.
+            pg17: workspace.service_needs().iter().any(|s| s == "postgres")
+                && environment == crate::task_workspace_resume::HOSTED_ENVIRONMENT,
+            // Placement checked the label. The digest check below filters
+            // the selected worker's actual inventory, including on retries.
+            browser: services.iter().any(|s| s == "browser"),
+        };
+        #[cfg(not(feature = "project_environments"))]
+        let tools = RouteTools {
+            writable: effective.iter().any(|p| p.operation == roles::SOURCE_WRITE),
+            ..Default::default()
+        };
+        if let Some(tool) = tools.missing(requirements) {
+            let reason = refusals::OfferRefusal::RouteToolUnavailable { tool };
+            return Err(crate::role_settings::offer_refused(
+                state,
+                context.revision.task_id,
+                project,
+                &reason,
+            )
+            .await);
+        }
+    }
     let projection = context_projection::project(
         context,
         project,
@@ -268,11 +327,11 @@ pub async fn compile(
     // A task with workspace services runs only where the node lists the exact
     // definition (digest included) that provides them.
     #[cfg(feature = "project_environments")]
-    let services = workspace.service_needs();
+    let services = services.as_slice();
     #[cfg(feature = "project_environments")]
     harnesses.retain(|h| services.is_empty() || catalog.serves(&h.environment, services));
     #[cfg(feature = "project_environments")]
-    if workspace.read_only_git {
+    if workspace.read_only_git || requirements.iter().any(|s| s == "postgres_17") {
         harnesses.retain(|h| {
             h.capabilities.iter().any(|c| {
                 c.version == 1
@@ -486,4 +545,53 @@ async fn unlisted(
 }
 fn digest<T: serde::Serialize>(value: &T) -> Result<String, AppError> {
     aq_profiles::digest(value).map_err(|_| AppError::Internal)
+}
+
+#[derive(Default)]
+struct RouteTools {
+    writable: bool,
+    git: bool,
+    pg17: bool,
+    browser: bool,
+}
+
+impl RouteTools {
+    fn missing(&self, required: &[String]) -> Option<String> {
+        required
+            .iter()
+            .find(|name| match name.as_str() {
+                "checkout_write" => !self.writable,
+                "git_history" => !self.git,
+                "postgres_17" => !self.pg17,
+                "browser" => !self.browser,
+                // Other tags qualify the candidate, e.g. broad_scope.
+                _ => false,
+            })
+            .cloned()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn route_tools_need_independent_evidence() {
+    let needs = [
+        "broad_scope",
+        "checkout_write",
+        "git_history",
+        "postgres_17",
+        "browser",
+    ]
+    .map(String::from);
+    let mut tools = RouteTools::default();
+    assert_eq!(tools.missing(&[]), None);
+    for (i, tool) in needs.iter().enumerate().skip(1) {
+        assert_eq!(tools.missing(&needs).as_ref(), Some(tool));
+        match i {
+            1 => tools.writable = true,
+            2 => tools.git = true,
+            3 => tools.pg17 = true,
+            _ => tools.browser = true,
+        }
+    }
+    assert_eq!(tools.missing(&needs), None);
 }

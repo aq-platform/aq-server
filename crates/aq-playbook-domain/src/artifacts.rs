@@ -452,17 +452,17 @@ fn valid_id(s: &str) -> Result<()> {
 }
 
 /// Decode verified immutable bytes and check every contract is exactly the
-/// owner's pinned catalog contract.
+/// owner's pinned catalog contract or the one additional Host10 route pin.
 pub fn validate(registry: &Registry, bytes: &[u8]) -> Result<Artifact> {
     if bytes.len() > MAX_ARTIFACT_BYTES {
         return Err(Error::Invalid);
     }
     let artifact = Artifact::from_canonical_bytes(bytes).map_err(|_| Error::Invalid)?;
     let r = &artifact.content.registry;
-    let commands = r
-        .commands
-        .iter()
-        .all(|(n, c)| registry.commands.get(n) == Some(c));
+    let commands = r.commands.iter().all(|(n, c)| {
+        registry.commands.get(n) == Some(c)
+            || (n == "work.route" && aq_playbook_host::qualified_route::accepts(registry, c))
+    });
     let events = r
         .events
         .iter()

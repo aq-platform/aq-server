@@ -75,7 +75,7 @@ async fn store(
     let next = route.map(|r| r.compact(0)).transpose();
     let next = next.map_err(|e| AppError::BadRequest(e.to_string()))?;
     if !aq_routing::keeps_required_harnesses(stored.as_ref(), by, next.as_ref()) {
-        tracing::info!(%task, "route write refused: it would drop the task's required harness");
+        tracing::info!(%task, "route write refused: it would drop a required harness or local inference");
         return Ok(Written::Stale);
     }
     let pool = &state.store.pool;

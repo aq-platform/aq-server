@@ -237,7 +237,7 @@ pub async fn set_limits(
             .sort_by(|a, b| a.provider.cmp(&b.provider));
     }
     if let Some(policy) = request.balancing {
-        if !policy.valid() {
+        if policy.qualification.is_some() || !policy.valid() {
             return Err(invalid("Invalid routing balancing policy"));
         }
         settings.limits.balancing = policy;

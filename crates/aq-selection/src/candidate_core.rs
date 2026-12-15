@@ -34,6 +34,7 @@ pub(crate) struct CoreCandidate<'a> {
     /// as stated, or the candidate is unsupported on a harness that does not
     /// accept it.
     pub reasoning: &'a str,
+    pub approval: Option<&'a aq_profiles::roles::RoutingApproval>,
     pub harnesses: &'a [String],
 }
 impl<'a> CoreProfile<'a> {
@@ -48,6 +49,7 @@ impl<'a> CoreProfile<'a> {
                     provider: &c.provider,
                     model: &c.model,
                     reasoning: &c.reasoning,
+                    approval: c.routing.as_ref(),
                     harnesses: &c.harnesses,
                 })
                 .collect(),
@@ -108,6 +110,13 @@ pub(crate) struct CoreOutcome {
 pub(crate) fn profile_key(profile: &aq_session_protocol::ArtifactRef) -> String {
     format!("{}@{}", profile.id.as_str(), profile.version.as_str())
 }
+impl CoreInputs<'_> {
+    fn balancing_policy(&self) -> Option<&BalancingPolicy> {
+        self.route
+            .and_then(|r| r.balancing.as_ref())
+            .or_else(|| self.balancing.map(|s| &s.policy))
+    }
+}
 struct Evaluation<'a> {
     profile: &'a CoreProfile<'a>,
     policy: &'a SelectionPolicy,
@@ -140,13 +149,7 @@ pub(crate) fn evaluate(
     for candidate in &profile.candidates {
         context.candidate_rows(candidate, &harnesses, &mut rows)?;
     }
-    rank(
-        rows,
-        input.route,
-        input.balancing,
-        input.now_ms,
-        unavailable,
-    )
+    rank(rows, input, unavailable)
 }
 
 impl Evaluation<'_> {
@@ -258,7 +261,38 @@ impl Evaluation<'_> {
     }
 }
 
+/// An empty approval set is a task-wide wait, independent of the polling
+/// worker. Reuse the exact same approval check as per-composition selection.
+pub fn has_approved_candidate(
+    launch: &aq_profiles::roles::Launch<'_>,
+    required: &aq_routing::Qualification,
+) -> bool {
+    CoreProfile::launch(launch)
+        .candidates
+        .iter()
+        .any(|c| c.qualify(required).is_ok())
+}
+
 impl CoreCandidate<'_> {
+    // The launch is resolved from this exact level and execution profile.
+    // An installed model alone cannot extend its approved scope.
+    fn qualify(&self, required: &aq_routing::Qualification) -> CandidateResult {
+        let denied = CandidateState::PolicyDenied;
+        let Some(approval) = self.approval.filter(|_| self.harnesses.len() == 1) else {
+            return Err((denied, "route_approval_missing"));
+        };
+        if !required.risk.approved_by(&approval.max_risk) {
+            return Err((denied, "route_risk_not_approved"));
+        }
+        if !required
+            .capabilities
+            .iter()
+            .all(|c| approval.capabilities.contains(c))
+        {
+            return Err((denied, "route_capabilities_not_approved"));
+        }
+        Ok(())
+    }
     fn trace(&self, id: String, harness: &str, environment: String) -> CandidateTrace {
         CandidateTrace {
             balancing: None,
