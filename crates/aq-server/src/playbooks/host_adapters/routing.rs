@@ -176,16 +176,17 @@ impl Service {
     /// the namespace's project.
     pub(super) async fn routed_task(
         &self,
-        subject: &Value,
+        intent: &Intent,
     ) -> Result<std::result::Result<(Uuid, (Uuid, Uuid), Value), &'static str>> {
+        let subject = &intent.input["subject"];
         let ports = self.ports()?;
         let Ok(task) = Uuid::parse_str(text(subject, "id")?) else {
             return Ok(Err("unknown_task"));
         };
         let own = (self.workspace_id(), self.project_id());
         let (workspace, project) = ports.routing.located(task).await?.unwrap_or(own);
-        let outside =
-            project != own.1 && !(self.installation_routing || cfg!(feature = "scoped_playbooks"));
+        self.check_target(intent, (workspace, project))?;
+        let outside = project != own.1 && !self.installation_routing;
         if outside || !ports.routing.on_router(project).await? {
             return Ok(Err("not_on_router"));
         }
@@ -208,7 +209,7 @@ impl Service {
         let asked = input["subject"]["revision"]
             .as_i64()
             .ok_or(Error::Invalid)?;
-        let (task, (workspace, project), node) = match self.routed_task(&input["subject"]).await? {
+        let (task, (workspace, project), node) = match self.routed_task(intent).await? {
             Ok(found) => found,
             Err(reason) => return Ok(host_result("refused", host9::refusal(id, asked, reason))),
         };
@@ -359,7 +360,7 @@ impl Service {
         // Catalog 2.5.0 is routing's: only a task on the automatic router.
         #[cfg(feature = "project_environments")]
         if version == "2.5.0"
-            && let Err(reason) = self.routed_task(&input["subject"]).await?
+            && let Err(reason) = self.routed_task(intent).await?
         {
             return refused(reason);
         }
@@ -369,6 +370,7 @@ impl Service {
         let own = (self.workspace_id(), self.project_id());
         let fallback = ports.routing.located(task).await?.unwrap_or(own);
         let (latest, at, bound) = store::locate(&*self.delivery, task, fallback).await?;
+        self.check_target(intent, at)?;
         let Some(node) = ports.graph.node(at.0, task).await?.filter(|_| bound) else {
             return refused(if bound {
                 "unknown_task"

@@ -75,13 +75,30 @@ impl Recovery {
 /// A delivery namespace whose active playbook is [`OPENS`], with one stopped
 /// result (head `a…`) that its attempt still holds.
 async fn opening() -> Recovery {
+    opening_for(false).await
+}
+
+async fn opening_for(other: bool) -> Recovery {
     let (h, fake) = harness().await;
-    let (task, original) = h.stopped(h.scope.project_id, "success");
+    let project = if other {
+        sqlx::query("INSERT INTO project_execution_bindings(project_id,revision,binding,validated_at_ms,binding_observation) SELECT $2,revision,jsonb_set(binding,'{project_id}',to_jsonb($2::uuid)),validated_at_ms,binding_observation FROM project_execution_bindings WHERE project_id=$1")
+            .bind(h.scope.project_id).bind(h.other_project)
+            .execute(&h.pool().await).await.unwrap();
+        h.other_project
+    } else {
+        h.scope.project_id
+    };
+    let (task, original) = h.stopped(project, "success");
     h.seed_publication_result(&identity(task, &original, &oid('a')))
         .await;
     super::dispatch::eligible(&h, &original).await;
     let driver = open_driver(&h).await;
     let draft = serde_json::from_str(OPENS).unwrap();
+    let draft = if other {
+        scheduling::with_scope_branch(draft)
+    } else {
+        draft
+    };
     install_draft(&h, &driver, builtin::delivery(false), draft).await;
     Recovery {
         h,
@@ -573,4 +590,66 @@ async fn repeated_requests_for_a_published_result_never_push_or_open_twice() {
     let pushes: Vec<_> = log.iter().filter(|l| l.starts_with("publish ")).collect();
     assert_eq!(pushes, [&format!("publish {branch} lease absent")]);
     assert_eq!(log.iter().filter(|l| l.starts_with("open ")).count(), 1);
+}
+
+/// Both projects have an active delivery binding. Only the non-home project
+/// has a result. Each operation's event completes a join without starting
+/// another run, including a publication queued before the marker was added.
+#[cfg(feature = "scoped_playbooks")]
+#[tokio::test]
+async fn scoped_delivery_completion_reaches_only_the_originating_projects_joins() {
+    for legacy in [false, true] {
+        let r = opening_for(true).await;
+        let pool = r.h.pool().await;
+        let project = r.h.other_project;
+        *r.fake.checks.lock().unwrap() = (ChecksState::Passed, vec![]);
+        for _ in 0..40 {
+            r.driver.quantum().await.unwrap();
+            if !r.publications().await.is_empty() {
+                break;
+            }
+        }
+        let publications = r.publications().await;
+        assert_eq!(publications.len(), 1, "{:?}", r.runs().await);
+        let publication = &publications[0];
+        assert_eq!(publication.status, "running");
+        assert_eq!(publication.request["_aq_project_id"], json!(project));
+        if legacy {
+            sqlx::query("UPDATE playbook_host_operations SET request=request-'_aq_project_id' WHERE operation_id=$1")
+                .bind(publication.operation).execute(&pool).await.unwrap();
+        }
+
+        let runs = r
+            .until("the non-home project delivers", |runs| {
+                runs.len() == 1 && runs[0].outcome.as_deref() == Some("delivered")
+            })
+            .await;
+        assert_eq!(runs[0].id, publication.run);
+        r.h.port.pending.lock().unwrap().clear();
+        for _ in 0..3 {
+            r.driver.quantum().await.unwrap();
+        }
+        assert_eq!(r.runs().await.len(), 1);
+        assert_eq!(r.pushes().len(), 1);
+        assert_eq!(r.opened(), 1);
+        assert_eq!(r.settled(), [("complete".into(), r.original.result_id)]);
+        for command in [
+            "branch.publish",
+            "pull_request.open",
+            "pull_request.await_checks",
+            "pull_request.merge",
+        ] {
+            assert_eq!(r.operations(command).await.len(), 1, "{command}");
+        }
+        let receipts: Vec<Value> = sqlx::query_scalar("SELECT engine_receipt FROM playbook_outbox WHERE namespace_id=$1 AND status='engine_accepted' AND fanout_complete ORDER BY sequence")
+            .bind(r.h.service.namespace.namespace_id).fetch_all(&pool).await.unwrap();
+        assert_eq!(receipts.len(), 5, "{receipts:?}");
+        assert_eq!(receipts[0]["runs"], json!([publication.run]));
+        for receipt in &receipts[1..] {
+            assert_eq!(receipt["project_id"], json!(project));
+            assert_eq!(receipt["destinations"], 0);
+            assert_eq!(receipt["runs"], json!([]));
+        }
+        r.driver.stop().await.unwrap();
+    }
 }

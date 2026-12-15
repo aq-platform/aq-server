@@ -1,24 +1,19 @@
 use super::*;
 
 impl Service {
-    pub(in crate::playbooks) fn authority_matches(
-        &self,
+    // Host::authorize has no run ID. The bridge's last dispatched project
+    // belongs to a different callback and may even be from a different run.
+    fn grant_matches(
         scope: &GrantScope,
         expected: &aq_playbook_host::runner::Authority,
         actual: &aq_playbook_host::runner::Authority,
     ) -> bool {
         #[cfg(feature = "scoped_playbooks")]
         {
-            if actual.scope != "project"
-                && (scope.project_id != self.project_id()
-                    || scope.workspace_id != self.workspace_id())
-            {
-                return false;
-            }
             aq_playbook_authoring::scoped_activations::authority_matches(
                 expected,
                 actual,
-                self.project_id(),
+                scope.project_id,
             )
         }
         #[cfg(not(feature = "scoped_playbooks"))]
@@ -26,6 +21,20 @@ impl Service {
             let _ = scope;
             expected == actual
         }
+    }
+
+    /// Before any effect, the engine supplies the actual root of the call
+    /// tree. Check its project and current workspace against the same grant.
+    pub(in crate::playbooks) fn authority_matches(
+        &self,
+        scope: &GrantScope,
+        expected: &aq_playbook_host::runner::Authority,
+        actual: &aq_playbook_host::runner::Authority,
+    ) -> bool {
+        Self::grant_matches(scope, expected, actual)
+            && (actual.scope == "project"
+                || (scope.project_id == self.project_id()
+                    && scope.workspace_id == self.workspace_id()))
     }
 
     fn validate_new_scope(&self, scope: &GrantScope) -> Result<()> {
@@ -224,13 +233,29 @@ impl Service {
         let scope = self
             .grant_locked(&mut tx, GrantRevision::new(id, revision), live)
             .await?;
-        if !self.authority_matches(
+        if !Self::grant_matches(
             &scope,
             &self.grant_authority(id, revision, &scope)?,
             authority,
         ) || !contract.capabilities.is_subset(&scope.capabilities)
         {
             return Err(Error::Forbidden);
+        }
+        // The project is bound by its grant even before the runner hands us
+        // a root. Do not prepare a dispatch after deletion or a workspace move.
+        #[cfg(feature = "scoped_playbooks")]
+        if authority.scope != "project" {
+            let bound: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM project_execution_bindings
+                 WHERE project_id=$1 AND deleted IS NULL AND binding->>'graph_workspace_id'=$2)",
+            )
+            .bind(scope.project_id)
+            .bind(scope.workspace_id.to_string())
+            .fetch_one(&mut *tx)
+            .await?;
+            if !bound {
+                return Err(Error::Forbidden);
+            }
         }
         if live {
             self.check_expiry(&mut tx, id).await?;

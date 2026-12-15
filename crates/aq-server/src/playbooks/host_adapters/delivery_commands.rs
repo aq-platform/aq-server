@@ -283,7 +283,11 @@ impl Service {
             Stage::Pending(_) => return Err(Error::Unknown),
             Stage::Fresh => {}
         }
-        let runs = self.delivery_runs()?;
+        let namespace = self.execution_namespace();
+        let runs = DeliveryRuns {
+            namespace: &namespace,
+            ..self.delivery_runs()?
+        };
         let prepared = match runs
             .prepare(
                 &mut tx,
@@ -309,7 +313,14 @@ impl Service {
             EffectReceipt::new(outcome, output),
         )
         .await?;
-        runs.enqueue(&mut tx, operation, intent, prepared, self.now()?)
+        prepared
+            .enqueue(
+                &mut tx,
+                &self.execution_namespace(),
+                operation,
+                intent,
+                self.now()?,
+            )
             .await?;
         self.commit_fresh(tx, id, intent).await?;
         Ok(accepted)

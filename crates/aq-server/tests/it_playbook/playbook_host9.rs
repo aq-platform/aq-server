@@ -1330,23 +1330,7 @@ mod adapters {
         }
     }
 
-    // The whole path: placement records a waiting task, the server sends
-    // aq.work.route_needed, the event starts a run of the installed artifact
-    // that triggers on it (the engine's worked example, sealed here), and
-    // the run reads the task, asks the judgment and writes the route.
-    #[tokio::test]
-    async fn the_event_starts_a_run_of_an_installed_artifact_that_triggers_on_it() {
-        use aq_playbooks_compiler::draft;
-        use aq_server::playbooks::driver::Driver;
-        let example = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../vendor/aq-playbooks-e8b8241f/crates/aq-playbooks-compiler/authoring-examples/escalate-on-judgment");
-        let workspace = draft::Workspace::read(&example).unwrap();
-        let artifact = draft::seal(&workspace).unwrap();
-        let h = host(true, Some(Arc::new(LowRisk))).await;
-        (h.routing.options.lock().unwrap().classes).insert(
-            "simple-high".parse().unwrap(),
-            vec![offer("anthropic", "claude")],
-        );
+    async fn protected_driver(h: &Host) -> aq_server::playbooks::driver::Driver {
         h.service.retire_runtime(&h.runtime).await.unwrap();
         // The engine on protected PostgreSQL, in the fixture's database.
         let mut url = reqwest::Url::parse(&std::env::var("DATABASE_URL").unwrap()).unwrap();
@@ -1368,9 +1352,116 @@ mod adapters {
             )
         };
         let limits = aq_playbook_host::Limits::default();
-        let driver = Driver::start(h.service.clone(), limits, factory)
+        aq_server::playbooks::driver::Driver::start(h.service.clone(), limits, factory)
             .await
-            .unwrap();
+            .unwrap()
+    }
+
+    #[cfg(feature = "scoped_playbooks")]
+    #[tokio::test]
+    async fn scoped_authority_follows_the_event_outside_the_namespace_project() {
+        // Match startup order. Install playbooks before the profile fixture
+        // gives the store role documents, which mark an existing installation.
+        let f = aq_server::test_support::with_store_profile(
+            aq_server::STATE_FORMAT_VERSION,
+            common::profiled::fixture(),
+        )
+        .await;
+        let pool = f.db.pool().await;
+        assert!(
+            aq_playbook_authoring::complete::defaults::install(&pool)
+                .await
+                .unwrap()
+        );
+        aq_role_settings::startup(&pool, 0).await.unwrap();
+        common::profiled::insert(&f).await;
+        let h = host_as(
+            f,
+            true,
+            Some(Arc::new(LowRisk)),
+            CatalogProfile::Host10,
+            |s| s,
+        )
+        .await;
+        let other = h.other_project;
+        let workspace = Uuid::new_v4();
+        sqlx::query("INSERT INTO project_execution_bindings(project_id,revision,binding,validated_at_ms,binding_observation)
+            SELECT $2,revision,jsonb_set(jsonb_set(binding,'{project_id}',to_jsonb($2::uuid)),'{graph_workspace_id}',to_jsonb($3::uuid)),validated_at_ms,binding_observation
+            FROM project_execution_bindings WHERE project_id=$1")
+            .bind(h.scope.project_id).bind(other).bind(workspace).execute(&pool).await.unwrap();
+        let driver = protected_driver(&h).await;
+        // The second event must not be authorized as the previous one.
+        for (project, workspace) in [
+            (other, workspace),
+            (h.scope.project_id, h.scope.workspace_id),
+        ] {
+            let task = h.graph.task("Fix a documentation typo", json!({}));
+            h.routing
+                .located
+                .lock()
+                .unwrap()
+                .insert(task, (workspace, project));
+            h.wanted(task, 3, project).await;
+            sqlx::query("UPDATE route_needed_emissions SET workspace_id=$1 WHERE task_id=$2")
+                .bind(workspace)
+                .bind(task)
+                .execute(&pool)
+                .await
+                .unwrap();
+            for _ in 0..12 {
+                driver.quantum().await.unwrap();
+                if h.graph.stored(task).is_some() {
+                    break;
+                }
+            }
+            let run: String = sqlx::query_scalar(
+                "SELECT engine_receipt->'runs'->>0 FROM playbook_outbox
+                 WHERE engine_receipt->>'project_id'=$1 AND jsonb_array_length(engine_receipt->'runs')>0",
+            ).bind(project.to_string()).fetch_one(&pool).await.unwrap();
+            let history = driver
+                .inspect_run_timeline(h.f.actor, run.clone(), Default::default())
+                .await
+                .unwrap();
+            assert!(
+                !history
+                    .receipts
+                    .items
+                    .iter()
+                    .any(|r| r.kind == "authority_blocked"),
+                "{:?}",
+                history.receipts.items
+            );
+            let reads: Vec<(String, String)> = sqlx::query_as(
+                "SELECT g.scope->>'project_id',e.status FROM playbook_effects e
+                 JOIN playbook_grants g USING(grant_id) WHERE command_name='work.read' AND e.run_id=$1",
+            ).bind(run).fetch_all(&pool).await.unwrap();
+            assert_eq!(reads, [(project.to_string(), "observed".to_string())]);
+            assert!(
+                h.graph.stored(task).is_some(),
+                "{:?}",
+                history.receipts.items
+            );
+        }
+        driver.stop().await.unwrap();
+    }
+
+    // The whole path: placement records a waiting task, the server sends
+    // aq.work.route_needed, the event starts a run of the installed artifact
+    // that triggers on it (the engine's worked example, sealed here), and
+    // the run reads the task, asks the judgment and writes the route.
+    #[tokio::test]
+    async fn the_event_starts_a_run_of_an_installed_artifact_that_triggers_on_it() {
+        use aq_playbooks_compiler::draft;
+        let example = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../vendor/aq-playbooks-e8b8241f/crates/aq-playbooks-compiler/authoring-examples/escalate-on-judgment");
+        let workspace = draft::Workspace::read(&example).unwrap();
+        let artifact = draft::seal(&workspace).unwrap();
+        let h = host(true, Some(Arc::new(LowRisk))).await;
+        (h.routing.options.lock().unwrap().classes).insert(
+            "simple-high".parse().unwrap(),
+            vec![offer("anthropic", "claude")],
+        );
+        let driver = protected_driver(&h).await;
         driver.install(artifact.clone()).await.unwrap();
         // Codex review 4: activated through the driver alone (as a configured
         // deployment or the authoring path does), with no ledger row: the
@@ -2835,6 +2926,39 @@ mod delivery {
             let announced = h.asked().await;
             assert_eq!(announced, if installation { 2 } else { 1 });
         }
+    }
+
+    #[cfg(feature = "scoped_playbooks")]
+    #[tokio::test]
+    async fn scoped_authority_cannot_follow_a_foreign_command_subject() {
+        use aq_server::playbooks::domain::Error;
+        let h = delivery(true).await;
+        let (task, latest) = h.stopped(h.other_project, "success");
+        let own = h.scope.project_id;
+        let foreign = h.other_project;
+        let input = json!({"subject":{"id":task,"revision":1}});
+        // Even a matching grant and caller project cannot authorize commands
+        // against a different project visible to this installation.
+        for (command, input) in [
+            ("work.read", input.clone()),
+            (
+                "work.hold",
+                json!({"task":task,"result_id":latest.result_id,"reason":"policy"}),
+            ),
+            ("branch.publish", json!({"task":task})),
+        ] {
+            let mut intent = h.intent(command, command, input);
+            intent.authority.scope = format!("project:{own}");
+            assert!(
+                matches!(h.try_run(&intent).await, Err(Error::Forbidden)),
+                "{command}"
+            );
+        }
+        let mut mismatch = h.intent("mismatch", "work.read", input);
+        mismatch.authority.scope = format!("project:{foreign}");
+        assert!(matches!(h.try_run(&mismatch).await, Err(Error::Forbidden)));
+        // Legacy installation authority retains its explicit reach.
+        assert_eq!(h.read(task).await.outcome, "observed");
     }
 
     #[cfg(feature = "scoped_playbooks")]

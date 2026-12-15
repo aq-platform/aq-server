@@ -222,6 +222,16 @@ impl Service {
         self.host.as_deref().ok_or(Error::Forbidden)
     }
 
+    // Installation routing can locate work in any bound project. An
+    // explicit project grant still limits the target of this command.
+    fn check_target(&self, intent: &Intent, target: (Uuid, Uuid)) -> Result<()> {
+        if intent.authority.scope != "project" && target != (self.workspace_id(), self.project_id())
+        {
+            return Err(Error::Forbidden);
+        }
+        Ok(())
+    }
+
     /// Dispatch one profile-3 command. `Error::Unknown` means the effect may
     /// be pending; re-dispatch of the same intent resumes it idempotently.
     pub async fn host_dispatch(
@@ -366,7 +376,12 @@ impl Service {
             Some(task) => routing::task_location(&mut **tx, task).await?,
             None => None,
         };
-        let project = located.map_or(self.project_id(), |(_, project)| project);
+        // A foreign subject cannot redirect even the refusal notice.
+        let (task, project) = match located {
+            Some(at) if self.check_target(intent, at).is_err() => (None, self.project_id()),
+            Some((_, project)) => (task, project),
+            None => (task, self.project_id()),
+        };
         aq_playbook_domain::host_rejection::notify_supervisor(
             tx,
             self.current_time(),

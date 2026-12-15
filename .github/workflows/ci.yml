@@ -456,6 +456,10 @@ jobs:
           | test(=playbook_host9::delivery::scoped_work_read_uses_each_results_project)
           | test(=playbook_host9::delivery::commands::read_recovery::a_rejected_delivery_read_keeps_a_classified_host_receipt)
           | test(=playbook_contract::vendored_explain_is_callable_from_server)
+          | test(/^playbook_host9::(adapters|delivery)::scoped_authority_/)
+          | test(=playbook_host9::adapters::work_read_returns_the_facts_of_a_task_in_another_project_on_the_router)
+          | test(=playbook_host9::environments::work_read_answers_only_for_a_task_on_the_router)
+          | test(/^playbook_host9::delivery::commands::read_recovery::published::scoped_delivery_completion/)
           | test(/^profiled_results::auto_settlement56::playbook::external_merge::receipt_replay::/)'
       - name: Scoped grants, authoring, host and supervisor libraries
         run: >-
