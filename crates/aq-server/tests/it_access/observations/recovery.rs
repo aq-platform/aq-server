@@ -33,6 +33,15 @@ async fn json_body(response: Response, expected: StatusCode) -> Value {
 
 #[tokio::test]
 async fn owner_recovers_lost_acknowledgments_and_worker_replays_boot_then_drains() {
+    recover_and_drain(false).await;
+}
+
+#[tokio::test]
+async fn recovery_after_another_restart_requires_committed_boot_and_current_worker_report() {
+    recover_and_drain(true).await;
+}
+
+async fn recover_and_drain(restarted: bool) {
     let (f, source) = setup().await;
     let admin = aq_server::build_admin_router(f.state.clone());
     let worker = aq_server::build_worker_router(f.state.clone());
@@ -93,7 +102,7 @@ async fn owner_recovers_lost_acknowledgments_and_worker_replays_boot_then_drains
         StatusCode::CONFLICT
     );
 
-    let gap = CursorGap {
+    let mut gap = CursorGap {
         node_id: f.node.node_id,
         owner_id: old.marker.owner_id,
         store_id: old.marker.store_id,
@@ -104,6 +113,26 @@ async fn owner_recovers_lost_acknowledgments_and_worker_replays_boot_then_drains
         worker_acknowledged_through: 4,
         retained: Some(RetainedRange { first: 5, last: 6 }),
     };
+    if restarted {
+        // The server committed the boot but the client could not accept
+        // the cursor. A previous registration's report cannot authorize it.
+        assert_eq!(
+            post(&worker, CURSOR_GAP, json!(gap), credential)
+                .await
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        let next_boot = Uuid::new_v4();
+        sqlx::query("UPDATE execution_nodes SET state=jsonb_set(state,'{identity,boot_id}',$2) WHERE node_id=$1")
+            .bind(f.node.node_id).bind(json!(next_boot)).execute(&pool).await.unwrap();
+        assert_eq!(
+            post(&worker, CURSOR_GAP, json!(gap), credential)
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
+        gap.admitted_boot_id = next_boot;
+    }
     let request = json!({"operation_id": Uuid::new_v4(), "reason": "Restore lost acknowledgments", "gap": gap});
     let invoke = async |params: &Value| {
         let mut params = params.clone();
@@ -139,6 +168,17 @@ async fn owner_recovers_lost_acknowledgments_and_worker_replays_boot_then_drains
         post(&worker, CURSOR_GAP, json!(gap), None).await.status(),
         StatusCode::UNAUTHORIZED
     );
+    if restarted {
+        assert_eq!(invoke(&request).await.status(), StatusCode::CONFLICT);
+        let mut other_spool = request.clone();
+        other_spool["gap"]["retained"]["last"] = json!(7);
+        assert_eq!(
+            post(&worker, CURSOR_GAP, other_spool["gap"].clone(), credential)
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
+    }
     assert_eq!(
         post(&worker, CURSOR_GAP, json!(gap), credential)
             .await
@@ -147,6 +187,16 @@ async fn owner_recovers_lost_acknowledgments_and_worker_replays_boot_then_drains
     );
     assert_eq!(counts(&f).await, (1, 1));
 
+    if restarted {
+        let mut unreported = request.clone();
+        unreported["gap"]["worker_acknowledged_through"] = json!(5);
+        unreported["gap"]["retained"]["first"] = json!(6);
+        assert_eq!(invoke(&unreported).await.status(), StatusCode::CONFLICT);
+        let mut mismatched = request.clone();
+        mismatched["gap"]["retained"]["last"] = json!(5);
+        assert_eq!(invoke(&mismatched).await.status(), StatusCode::CONFLICT);
+        assert_eq!(counts(&f).await, (1, 1));
+    }
     let receipt = json_body(invoke(&request).await, StatusCode::OK).await;
     assert_eq!(receipt["first_missing_sequence"], 2);
     assert_eq!(receipt["last_missing_sequence"], 4);
@@ -166,6 +216,26 @@ async fn owner_recovers_lost_acknowledgments_and_worker_replays_boot_then_drains
     assert_eq!(resumed.receipt, stranded.receipt);
     assert_eq!(resumed.current_owner, stranded.current_owner);
     assert_eq!(resumed.accepted_through + 1, gap.retained.unwrap().first);
+    if restarted {
+        let next = aq_observation_admission::Request {
+            version: VERSION,
+            operation_id: Uuid::new_v4(),
+            node_id: f.node.node_id,
+            operation: Operation::AdvanceBoot {
+                marker: old.marker.clone(),
+                expected_boot_id: new_boot,
+                expected_revision: resumed.current_owner.revision,
+                new_boot_id: gap.admitted_boot_id,
+                next_sequence: 7,
+            },
+        };
+        let response = post(&worker, TRANSPORT, json!(next), credential).await;
+        let body = json_body(response, StatusCode::OK).await;
+        assert_eq!(
+            body["current_owner"]["current_boot_id"],
+            json!(gap.admitted_boot_id)
+        );
+    }
 
     let response = post(&worker, BATCH, json!(retained), credential).await;
     let admitted = json_body(response, StatusCode::OK).await;
