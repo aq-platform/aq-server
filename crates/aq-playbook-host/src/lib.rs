@@ -95,6 +95,17 @@ pub trait DomainHost: Host {
     fn reconcile_delivery(&mut self, _intent: &Intent) -> Option<DispatchResult> {
         None
     }
+    /// Read a matching sealed completion only. A finishing run has already
+    /// selected its return edge and cannot accept a new admission or effect.
+    #[cfg(feature = "scoped_playbooks")]
+    fn retained_delivery_completion(
+        &mut self,
+        _root: &str,
+        _intent: &Intent,
+        _completion: &model::EventContract,
+    ) -> Option<(String, Value)> {
+        None
+    }
     fn dispatch_unavailable_plugin(&mut self, _intent: &Intent) -> DispatchResult {
         DispatchResult::Unknown {
             reason: "plugin contract is unavailable".into(),
@@ -813,14 +824,38 @@ fn reconcile_delivery<S: Storage>(
             continue;
         }
         #[cfg(feature = "scoped_playbooks")]
-        if !engine
-            .snapshot()
-            .map_err(engine_error)?
-            .runs
-            .get(&intent.run)
-            .is_some_and(|run| host.set_run_root(&run.root))
         {
-            continue;
+            let snapshot = engine.snapshot().map_err(engine_error)?;
+            let Some(run) = snapshot
+                .runs
+                .get(&intent.run)
+                .filter(|run| host.set_run_root(&run.root))
+            else {
+                continue;
+            };
+            if run.status == runner::RunStatus::Finishing {
+                // Never run normal reconciliation (which may resume a decision
+                // or close an unadmitted request) for a finishing run.
+                if finishing_delivery(run, &intent)
+                    && let Some(contract) = snapshot
+                        .artifacts
+                        .get(&run.artifact)
+                        .and_then(|a| a.content.registry.events.get("aq.delivery.completed"))
+                    && let Some((outcome, output)) =
+                        host.retained_delivery_completion(&run.root, &intent, contract)
+                {
+                    let at = host.transition_time(now_ms).max(now_ms);
+                    engine
+                        .record_result(
+                            &intent.id,
+                            DispatchResult::Completed { outcome, output },
+                            at,
+                        )
+                        .map_err(engine_error)?;
+                    count += 1;
+                }
+                continue;
+            }
         }
         let Some(answer) = host.reconcile_delivery(&intent) else {
             continue;
@@ -1105,6 +1140,22 @@ fn routing_expired_before_dispatch(intent: &Intent) -> bool {
         }
 }
 
+/// The call has timed out after accepting a handle. Its chosen return
+/// still waits for the external effect to settle. Leave live joins alone.
+fn finishing_delivery(run: &runner::Run, intent: &Intent) -> bool {
+    cfg!(feature = "scoped_playbooks")
+        && run.status == runner::RunStatus::Finishing
+        && intent.status == IntentStatus::Unknown
+        && intent.authority.scope.starts_with("project:")
+        && intent.handle.is_some()
+        && !intent.cancel_requested
+        && !intent.cancel_dispatched
+        && intent.result.is_none()
+        && intent.completion_event.is_none()
+        && intent.command.asynchronous.is_some()
+        && ASYNC_DELIVERY_COMMANDS.contains(&intent.command.name.as_str())
+}
+
 fn reconcilable_delivery(state: &runner::State, ids: &[String]) -> runner::Result<Vec<Intent>> {
     let mut found = Vec::new();
     for id in ids {
@@ -1119,7 +1170,8 @@ fn reconcilable_delivery(state: &runner::State, ids: &[String]) -> runner::Resul
             continue;
         };
         if run.status.terminal()
-            || !matches!(&run.pending, Some(runner::Pending::Effect { intent: pending }) if pending == &intent.id)
+            || !(matches!(&run.pending, Some(runner::Pending::Effect { intent: pending }) if pending == &intent.id)
+                || finishing_delivery(run, intent))
         {
             continue;
         }

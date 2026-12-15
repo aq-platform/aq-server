@@ -38,6 +38,8 @@ mod context;
 mod delivery_commands;
 mod delivery_decisions;
 mod delivery_port;
+#[cfg(feature = "scoped_playbooks")]
+mod delivery_receipts;
 mod effects;
 mod events;
 use events::HostEvent;
