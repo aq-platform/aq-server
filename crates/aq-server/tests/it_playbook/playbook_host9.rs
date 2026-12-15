@@ -4534,7 +4534,13 @@ mod delivery {
             .unwrap();
             assert_eq!(binding["enabled"], false);
             h.service.installation_routing = false;
-            assert!(h.service.initialize(h.f.actor).await.is_err());
+            // Scoped namespaces serve the whole installation even when
+            // automatic routing is off. The host workspace remains required.
+            if cfg!(feature = "scoped_playbooks") {
+                h.service.initialize(h.f.actor).await.unwrap();
+            } else {
+                assert!(h.service.initialize(h.f.actor).await.is_err());
+            }
             h.service.installation_routing = true;
             sqlx::query("UPDATE project_execution_bindings SET binding = binding - 'graph_workspace_id' WHERE project_id=$1")
                 .bind(h.scope.project_id).execute(&pool).await.unwrap();

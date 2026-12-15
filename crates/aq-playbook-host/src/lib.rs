@@ -1297,12 +1297,21 @@ fn remember_contracts(shared: &Shared, registry: &Registry) {
         .declared_events
         .write()
         .unwrap_or_else(|e| e.into_inner())
-        .extend(
-            registry
-                .events
-                .values()
-                .filter_map(|contract| Some((contract.name.clone(), contract.fingerprint().ok()?))),
-        );
+        .extend(registry.events.values().flat_map(event_keys));
+}
+
+// The driver checks an outbox fingerprint before assigning project scope.
+// Remember the exact source contract alongside its installed specialization.
+fn event_keys(contract: &model::EventContract) -> impl Iterator<Item = (String, String)> + '_ {
+    let installed = contract.fingerprint().ok();
+    #[cfg(feature = "scoped_playbooks")]
+    let original = project_scopes::legacy_fingerprint(contract).ok().flatten();
+    #[cfg(not(feature = "scoped_playbooks"))]
+    let original = None;
+    installed
+        .into_iter()
+        .chain(original)
+        .map(|pin| (contract.name.clone(), pin))
 }
 
 fn accepts(registry: &Registry, artifact: &Registry) -> bool {

@@ -291,13 +291,20 @@ async fn activate(c: &Case, driver: &Driver) {
     if cfg!(feature = "scoped_playbooks") {
         // Use the actual driver reconciliation on the first quantum and
         // after restart. A legacy binding cannot receive project events.
-        sqlx::query("INSERT INTO playbook_sources(id,kind,binding,scope,purpose,judgment_purpose,commands,events,capabilities,facts,revision,updated_at_ms)
-                     VALUES('delivery','builtin','aq.delivery','project','Replay an exact merge','coding','[]','[]','[]','[]',1,1)")
+        sqlx::query("INSERT INTO playbook_sources(id,kind,binding,scope,purpose,judgment_purpose,commands,events,capabilities,facts,markdown,revision,updated_at_ms)
+                     VALUES('replay','registered','aq.delivery','project','Replay an exact merge','coding','[]','[]','[]','[]','Replay the verified merge and settle the original result.',1,1)")
             .execute(&c.pool).await.unwrap();
         sqlx::query("INSERT INTO playbook_authoring_runs(source_id,source_revision,source_digest,facts_digest,record_digest,status,active,artifact_digest,artifact,created_at_ms,finished_at_ms)
-                     VALUES('delivery',1,$1,$1,$1,'saved',true,$2,$3,1,2)")
+                     VALUES('replay',1,$1,$1,$1,'saved',true,$2,$3,1,2)")
             .bind(&artifact.content.source.digest).bind(&artifact.digest).bind(json!(artifact))
             .execute(&c.pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO scoped_playbook_settings(key,value) VALUES($1,to_jsonb('replay'::text))",
+        )
+        .bind(format!("project.{}.playbooks.delivery", c.id.project_id))
+        .execute(&c.pool)
+        .await
+        .unwrap();
         return;
     }
     let service = &driver.service;
@@ -439,7 +446,45 @@ async fn a_verified_exact_merge_reannounces_the_dequeued_result() {
     assert_eq!(fresh["replayed_from"], json!(operation));
     assert_eq!(fresh["receipt"], receipt["receipt"]);
 
-    // The first quantum durably fans out the event. Recover that same run
+    #[cfg(feature = "scoped_playbooks")]
+    {
+        use aq_playbook_authoring::scoped_activations::binding;
+        // A listener on another project cannot consume this receipt. Leave
+        // it installed to check that restoring our assignment starts one run.
+        let other = Uuid::new_v4();
+        sqlx::query("INSERT INTO project_execution_bindings(project_id,revision,binding,validated_at_ms,binding_observation)
+                     VALUES($1,1,$2,1,'{}')")
+            .bind(other).bind(json!({"graph_workspace_id":Uuid::new_v4()}))
+            .execute(&c.pool).await.unwrap();
+        let key = format!("project.{}.playbooks.delivery", c.id.project_id);
+        sqlx::query("UPDATE scoped_playbook_settings SET key=$2 WHERE key=$1")
+            .bind(&key)
+            .bind(format!("project.{other}.playbooks.delivery"))
+            .execute(&c.pool)
+            .await
+            .unwrap();
+        driver.quantum().await.unwrap();
+        driver
+            .inspect_binding(binding(other, "aq.delivery"))
+            .await
+            .unwrap();
+        assert!(
+            driver
+                .inspect_binding(binding(c.id.project_id, "aq.delivery"))
+                .await
+                .is_err()
+        );
+        assert_eq!(report(&c, input.clone()).await["replay"]["state"], "queued");
+        assert!(events(&c).await.is_empty());
+        sqlx::query(
+            "INSERT INTO scoped_playbook_settings(key,value) VALUES($1,to_jsonb('replay'::text))",
+        )
+        .bind(key)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    }
+    // The first eligible quantum durably fans out the event. Recover that same run
     // after restarting the protected engine, with the result still held.
     driver.quantum().await.unwrap();
     let announced = events(&c).await;
