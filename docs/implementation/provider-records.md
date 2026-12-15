@@ -47,6 +47,30 @@ Generated bodies are kept in `provider_generated_definitions`.
 The composed revision is the configured one plus the number of records, so
 each added record installs a higher revision.
 
+## Antigravity observations
+
+For Google/Antigravity, the generated source keeps the catalog's original
+`aq-observation` parser and its source descriptor. The server also lists
+the two reviewed `aq-observation-engine` identities for the exact 1.5.25
+CLI binary and catalog entry. Worker releases 61d4371b and 16ac98e9 share
+one identity. Release 2c8b835b has another because its shared normalizer
+changed. Registration alone grants no parser authority.
+
+The worker's pinned CLI replay in
+`crates/aq-observation/tests/normalizers/antigravity.rs` checks 27 recorded
+streams against a loopback provider. Fixture F23 reports 276 input tokens
+and 1024 separate cache reads. Its 56 output tokens already include 50
+thinking tokens. The layout descriptor covers these overlap flags. Each
+parser has priority 1 and its own category claim. Usage stays partial.
+
+Before adding an engine identity, verify the exact release archive against
+its capability artifact, replay the selected CLI fixtures and check the
+proposed catalog with `scripts/check-observation-parsers.py`. After a
+server rollout, verify the effective observation catalog and accepted
+events from a new attempt. Existing generations retain their authority.
+On installations using the provider-records cutover, configured sources
+come from the imported base and take precedence over generated entries.
+
 ## Applying without a restart
 
 The server keeps a live view (`Config::provider_records`), rebuilt from the

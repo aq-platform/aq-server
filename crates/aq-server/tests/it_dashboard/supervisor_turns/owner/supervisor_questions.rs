@@ -250,6 +250,10 @@ async fn the_answer_reaches_the_asking_supervisor_once_and_closes_the_episode() 
         .await;
     assert_eq!(status, StatusCode::OK, "{out}");
     let decision = decision_of(&out);
+    // A dismissal keeps this pending question answerable and the escalation open.
+    let id = format!("supervisor_question:{decision}:{}", o.project);
+    assert_eq!(o.clear_question(&id, "1").await.0, StatusCode::OK);
+    assert_eq!(o.answers_in(o.f.conversation, decision).await, 0);
     // The project supervisor cannot read the escalation itself (no project in
     // the path); the owner can.
     let path = format!("/api/owner-escalations/{decision}/revisions/1");
@@ -308,6 +312,16 @@ async fn the_answer_reaches_the_asking_supervisor_once_and_closes_the_episode() 
     let (status, shown) = call(&o.owner, "GET", &path, As::Owner { csrf: false }, None).await;
     assert_eq!(status, StatusCode::OK, "{shown}");
     assert_eq!(shown["open"], false, "{shown}");
+    assert_eq!(o.clear_question(&id, "1").await.0, StatusCode::CONFLICT);
+    assert_eq!(
+        o.inbox_get("/api/questions/decisions?state=closed").await["items"][0]["decision_id"],
+        json!(decision)
+    );
+    assert_eq!(
+        o.inbox_get("/api/questions/decisions?dismissed_only=true")
+            .await["items"],
+        json!([])
+    );
     // The owner's list shows it answered, delivered to the supervisor inbox.
     let (status, closed) = call(
         &o.owner,
@@ -349,4 +363,147 @@ async fn a_retry_of_an_earlier_text_only_escalation_stays_a_notification() {
             .await
             .unwrap();
     assert_eq!(count, 0);
+}
+
+impl Owner {
+    async fn clear_question(&self, id: &str, revision: &str) -> (StatusCode, Value) {
+        call(
+            &self.owner,
+            "POST",
+            &format!("/api/v1/attention/{}/dismiss", id.replace(':', "%3A")),
+            As::Owner { csrf: true },
+            Some(json!({"expected_revision":revision})),
+        )
+        .await
+    }
+    async fn inbox_get(&self, path: &str) -> Value {
+        let (status, body) = call(&self.owner, "GET", path, As::Owner { csrf: false }, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body
+    }
+    async fn question_badge(&self) -> Value {
+        let data = self.inbox_get("/api/v1/overview").await;
+        data["data"]["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["source"] == "questions")
+            .unwrap()["total"]["value"]
+            .clone()
+    }
+}
+
+#[tokio::test]
+async fn supervisor_inbox_dismissals_are_explicit_personal_and_paged_before_limit() {
+    let o = owner().await;
+    let project = o.project;
+    for _ in 0..3 {
+        let (status, out) = o
+            .command("question.ask", ask(project, Uuid::new_v4(), &["A", "B"]))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{out}");
+    }
+    let open = "/api/questions/decisions?state=open";
+    let hidden = "/api/questions/decisions?state=open&dismissed_only=true";
+    let all = o.inbox_get(open).await;
+    let items = all["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    let first = decision_of(&items[0]);
+    let second = decision_of(&items[1]);
+    let id = format!("supervisor_question:{first}:{project}");
+    let reminder = format!("question:{first}:{project}");
+    // Earlier Overview-only dismissals do not carry over into Decisions.
+    assert_eq!(o.clear_question(&reminder, "1").await.0, StatusCode::OK);
+    assert_eq!(o.inbox_get(open).await["items"], all["items"]);
+    assert_eq!(o.inbox_get(hidden).await["items"], json!([]));
+    assert_eq!(o.question_badge().await, 3);
+    for (key, rev) in [
+        (&id, "2"),
+        (&format!("supervisor_question:{first}:{}", o.other), "1"),
+    ] {
+        let (status, error) = o.clear_question(key, rev).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{error}");
+        assert_eq!(error["code"], "attention_revision_changed");
+    }
+    let path = format!("/api/v1/attention/{id}/dismiss");
+    let body = Some(json!({"expected_revision":"1"}));
+    assert!(
+        !o.supervisor("POST", &path, body.clone())
+            .await
+            .0
+            .is_success()
+    );
+    assert!(
+        !call(&o.owner, "POST", &path, As::Owner { csrf: false }, body)
+            .await
+            .0
+            .is_success()
+    );
+    let (status, receipt) = o.clear_question(&id, "1").await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert_eq!(receipt["attention_id"], id);
+    assert_eq!(o.clear_question(&id, "1").await.1, receipt);
+    assert_eq!(
+        o.clear_question(&format!("supervisor_question:{second}:{project}"), "1")
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let page = o.inbox_get(&format!("{open}&limit=1")).await;
+    assert_eq!(page["items"], json!([items[2]]));
+    assert_eq!(page["next_cursor"], Value::Null);
+    assert_eq!(o.question_badge().await, 1);
+    let attention = o.inbox_get("/api/v1/attention?kind=question").await;
+    assert_eq!(attention["data"]["items"].as_array().unwrap().len(), 1);
+    let page = o.inbox_get(&format!("{hidden}&limit=1")).await;
+    assert_eq!(page["items"], json!([items[0]]));
+    let cursor = page["next_cursor"].as_str().unwrap();
+    let next = o
+        .inbox_get(&format!("{hidden}&limit=1&cursor={cursor}"))
+        .await;
+    assert_eq!(next["items"], json!([items[1]]));
+    assert_eq!(next["next_cursor"], Value::Null);
+    let mismatch = format!("{open}&limit=1&cursor={cursor}");
+    assert_eq!(
+        call(&o.owner, "GET", &mismatch, As::Owner { csrf: false }, None)
+            .await
+            .0,
+        StatusCode::GONE
+    );
+    assert_eq!(
+        o.inbox_get(&format!("/api/questions/decisions/{first}"))
+            .await["item"],
+        items[0]
+    );
+    let (_, supervisor) = o.command("question.list", json!({"params":{}})).await;
+    assert_eq!(supervisor["items"], all["items"]);
+    assert_eq!(o.answers_in(o.f.conversation, first).await, 0);
+    let keys: Vec<String> =
+        sqlx::query_scalar("SELECT attention_id FROM dashboard_attention_dismissals")
+            .fetch_all(&o.f.pool)
+            .await
+            .unwrap();
+    assert_eq!(keys.len(), 4);
+    assert!(keys.contains(&format!("question:{second}:{project}")));
+    // A second owner has a separate inbox.
+    let email = "second-owner@localhost";
+    sqlx::query("INSERT INTO users(id,email,role,issuer,subject,created_at) VALUES($1,$2,'owner','dev',$2,now())")
+        .bind(Uuid::new_v4()).bind(email).execute(&o.f.pool).await.unwrap();
+    let request = Request::get(open)
+        .header("x-aq-dev-email", email)
+        .body(Body::empty())
+        .unwrap();
+    let response = o.owner.clone().oneshot(request).await.unwrap();
+    let other: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(other["items"], all["items"], "{other}");
+    sqlx::query("UPDATE question_decisions SET decision_revision=2 WHERE decision_id=$1")
+        .bind(first)
+        .execute(&o.f.pool)
+        .await
+        .unwrap();
+    assert_eq!(o.listed(first).await["decision_revision"], "2");
+    assert_eq!(o.question_badge().await, 2);
+    assert_eq!(o.inbox_get(hidden).await["items"], json!([items[1]]));
+    assert_eq!(o.clear_question(&id, "1").await.0, StatusCode::CONFLICT);
 }

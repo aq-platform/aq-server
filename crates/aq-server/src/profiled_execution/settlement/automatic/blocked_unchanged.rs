@@ -50,6 +50,65 @@ pub(super) async fn receipt(
     r: &results::RecordedResult,
     view: &authority::AuthorityView,
 ) -> Result<Option<ArtifactRef>> {
+    // For profiled attempts this projects release readiness (stop,
+    // retention and effects), not deletion of the Git export. A retry
+    // requires these facts already recorded and rechecks Git below.
+    if view.retention_released {
+        return Ok(None);
+    }
+    verify(state, tx, r, view, None).await
+}
+
+/// Only the proven pre-sandbox refusal can use the input export for an
+/// owner retry. Compare the full artifact pinned by settlement, including
+/// its digest. Recheck both Git observations under the release locks.
+pub(crate) async fn retry_export(
+    state: &AppState,
+    tx: &mut Transaction<'_, Postgres>,
+    r: &results::RecordedResult,
+    operation: Uuid,
+) -> Result<Option<ArtifactRef>> {
+    let attempt = r.report.binding.attempt_id;
+    let task = r.spec.task.task_id;
+    if r.report.conclusion.as_str() != GIT_COPY_BOUND
+        || !r.is_current_report_head
+        || !aq_machine_control::owner_retry::authorized(tx, operation, task, attempt)
+            .await
+            .map_err(db)?
+    {
+        return Ok(None);
+    }
+    lock_settlement(tx, r.report.report_id).await.map_err(db)?;
+    let view = locked_identity(state, tx, r).await?;
+    let Some(Retention::Retained { receipt }) = &view.retention else {
+        return Ok(None);
+    };
+    if !view.holds_task
+        || !view.release_ready
+        || !view.stopped
+        || view.revoked
+        || view.cancellation_id.is_some()
+        || !matches!(view.effects, Some(Effects::Quiescent { .. }))
+        || owner_settled(tx, attempt).await.map_err(db)?
+        || graph_completion::lock_row(tx, r.report.report_id)
+            .await
+            .map_err(db)?
+            .is_some()
+    {
+        return Ok(None);
+    }
+    Ok(verify(state, tx, r, &view, Some(operation))
+        .await?
+        .filter(|verified| verified == receipt))
+}
+
+async fn verify(
+    state: &AppState,
+    tx: &mut Transaction<'_, Postgres>,
+    r: &results::RecordedResult,
+    view: &authority::AuthorityView,
+    retry: Option<Uuid>,
+) -> Result<Option<ArtifactRef>> {
     let report = &r.report;
     let attempt = view.attempt.attempt_id;
     let task = view.task_id;
@@ -64,15 +123,20 @@ pub(super) async fn receipt(
         || !report.source_receipt_ids.is_empty()
         || !report.pending_effect_ids.is_empty()
         || report.supersedes.is_some()
-        || view.retention_released
         || crate::task_workspace_resume::checkpoint_required(tx, attempt).await?
-        || aq_delivery::git_grant::held_gate(tx, task)
-            .await
-            .map_err(db)?
-            != Some("delivery_policy_held")
     {
         return Ok(None);
     }
+    // Release sees its own uncommitted override. No other operation
+    // may have removed the policy hold.
+    let overridden = match aq_delivery::git_grant::held_gate(tx, task)
+        .await
+        .map_err(db)?
+    {
+        Some("delivery_policy_held") => false,
+        None if retry.is_some() => true,
+        _ => return Ok(None),
+    };
     if conclusion == GIT_COPY_BOUND
         && !failed_git_staging(tx, attempt, view.identity.node_id).await?
     {
@@ -118,7 +182,27 @@ pub(super) async fn receipt(
             AND NOT EXISTS(SELECT FROM source_transfers WHERE attempt_id=$1)
             AND NOT EXISTS(SELECT FROM task_workspace_git_grants WHERE attempt_id=$1)
             AND NOT EXISTS(SELECT FROM environment_try_refs WHERE attempt_id=$1)
-            AND NOT EXISTS(SELECT FROM owner_task_retry_intents WHERE task_id=$3 AND released_at IS NULL)
+            AND (NOT $11 OR EXISTS(SELECT FROM task_limit_overrides WHERE task_id=$3
+                 AND attempt_id=$1 AND operation_id=$10 AND hold_code='delivery_policy_held'))
+            -- Periodic settlement still rejects every unreleased intent.
+            -- A new approval can follow an inert terminal refusal for this
+            -- exact predecessor. It never reopens that operation.
+            AND NOT EXISTS(
+              SELECT FROM owner_task_retry_intents i LEFT JOIN dashboard_operations o USING(operation_id)
+              WHERE i.task_id=$3 AND CASE
+                WHEN $10::uuid IS NULL THEN i.released_at IS NULL
+                WHEN i.released_at IS NOT NULL OR i.predecessor IS DISTINCT FROM $1
+                  OR i.project_id<>e.project_id OR i.project_revision<>$12
+                  OR o.kind IS DISTINCT FROM 'task.retry'
+                  OR coalesce(i.request#>'{payload,fresh}', 'false')<>'false'
+                  OR coalesce(i.request#>'{payload,enqueue}', 'false')<>'false' THEN true
+                WHEN i.operation_id=$10 THEN false
+                ELSE o.disposition IS DISTINCT FROM 'rejected'
+                  OR o.response->>'reason' IS DISTINCT FROM 'policy_retry_custody_missing'
+                  OR EXISTS(SELECT FROM task_limit_overrides WHERE operation_id=i.operation_id)
+                  OR EXISTS(SELECT FROM task_startup_overrides WHERE operation_id=i.operation_id)
+                  OR EXISTS(SELECT FROM retained_local_integrations WHERE operation_id=i.operation_id)
+              END)
             AND NOT EXISTS(SELECT FROM delivery_pull_requests WHERE task_id=$3)
             AND NOT EXISTS(SELECT FROM playbook_host_operations WHERE subject_id=$3::uuid::text
                   AND (command_name='branch.publish' OR command_name LIKE 'pull_request.%'))
@@ -133,6 +217,9 @@ pub(super) async fn receipt(
     .bind(req.operation_id)
     .bind(req.source_retention_handle)
     .bind(view.identity.node_id)
+    .bind(retry)
+    .bind(overridden)
+    .bind(i64::try_from(req.project_revision).map_err(|_| AppError::Internal)?)
     .fetch_one(&mut **tx)
     .await
     .map_err(db)?;
