@@ -313,7 +313,14 @@ impl Service {
             EffectReceipt::new(outcome, output),
         )
         .await?;
-        runs.enqueue(&mut tx, operation, intent, prepared, self.now()?)
+        prepared
+            .enqueue(
+                &mut tx,
+                &self.execution_namespace(),
+                operation,
+                intent,
+                self.now()?,
+            )
             .await?;
         self.commit_fresh(tx, id, intent).await?;
         Ok(accepted)

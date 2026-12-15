@@ -93,7 +93,9 @@ async fn two_event_projects_resolve_their_own_repository_and_credentials() {
         workspace_id: namespace.workspace_id,
         project_id: home,
         recipients: vec![],
-        capabilities: BTreeSet::from(HOST7_CAPABILITIES.map(String::from)),
+        capabilities: BTreeSet::from(
+            aq_server::playbooks::review_domain::HOST9_CAPABILITIES.map(String::from),
+        ),
     };
     service
         .grant(f.actor, grant, scope.clone(), now + 10_000)
@@ -182,7 +184,7 @@ async fn two_event_projects_resolve_their_own_repository_and_credentials() {
         );
         let input = json!({"budget":{"deadline_ms":60000,"max_cost_microunits":50000,"max_input_tokens":8192,"max_output_tokens":512},"context":{"artifacts":[],"text":"Context"},"output":{"choices":["yes"],"rationale_max_bytes":2048},"question":"Ready?","subject":{"id":"candidate-subject","revision":1}});
         let mut intent = h.intent(&format!("judgment-{index}"), "judgment.request", input);
-        intent.run = run;
+        intent.run = run.clone();
         assert_eq!(
             h.service
                 .host_dispatch(&h.runtime, grant, 1, &intent)
@@ -191,6 +193,53 @@ async fn two_event_projects_resolve_their_own_repository_and_credentials() {
                 .outcome,
             "accepted"
         );
+
+        // Routing judgments also finish asynchronously. The unavailable
+        // provider must still produce exactly one answer for this caller.
+        let input = json!({
+            "subject":{"id":task_id,"revision":1},
+            "question":"Classify this task for routing.",
+            "context":{"items":[{"label":"Title","text":"Fix rounding"}]},
+            "fields":[{"id":"risk","description":"Risk","choices":["low","high"]}],
+            "flags":[{"id":"narrow","description":"Touches one module."}],
+            "rationale_max_bytes":200,
+            "budget":{"deadline_ms":120000,"max_output_tokens":2048}
+        });
+        let mut assess = h.intent(&format!("assess-{index}"), "judgment.assess", input);
+        assess.run = run;
+        let result = h
+            .service
+            .host_dispatch(&h.runtime, grant, 1, &assess)
+            .await
+            .unwrap();
+        assert_eq!(result.outcome, "accepted");
+        let event = stable_id(
+            "aq.playbook.judgment.assess.completion",
+            namespace.namespace_id,
+            namespace.generation,
+            &assess.id,
+        )
+        .unwrap();
+        let saved = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let pair: Option<(String,String)> = sqlx::query_as(
+                    "SELECT op.request->>'_aq_project_id',o.engine_receipt->>'project_id'
+                     FROM playbook_host_operations op JOIN playbook_outbox o USING(namespace_id,generation)
+                     WHERE op.intent_id=$1 AND o.event_id=$2 AND op.status='failed'"
+                ).bind(&assess.id).bind(event).fetch_optional(&pool).await.unwrap();
+                if let Some(pair) = pair {
+                    break pair;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(saved, (project.to_string(), project.to_string()));
+        let replay = h
+            .service
+            .host_dispatch(&h.runtime, grant, 1, &assess)
+            .await
+            .unwrap();
+        assert_eq!(replay.output, result.output);
     }
     assert_eq!(
         base.prepares

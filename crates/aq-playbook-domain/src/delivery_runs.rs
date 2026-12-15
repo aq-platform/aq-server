@@ -174,6 +174,30 @@ impl Prepared {
             request,
         }
     }
+
+    /// Freeze the caller's execution project with the operation, just as for
+    /// judgments and checks. The dispatcher's storage namespace may be shared.
+    pub async fn enqueue(
+        self,
+        db: &mut PgConnection,
+        execution: &Namespace,
+        operation: Uuid,
+        intent: &Intent,
+        now: i64,
+    ) -> Result<()> {
+        crate::host_operations::Operations(execution)
+            .record(
+                db,
+                operation,
+                &intent.id,
+                &intent.command.name,
+                &json!({"id": self.subject_id, "revision": 0}),
+                None,
+                &self.request,
+                now,
+            )
+            .await
+    }
 }
 
 impl DeliveryRuns<'_> {
@@ -471,33 +495,6 @@ impl DeliveryRuns<'_> {
             }));
         }
         Ok(Err("unknown_task"))
-    }
-
-    /// Queue a prepared operation in the same transaction as its accepted intent.
-    pub async fn enqueue(
-        &self,
-        db: &mut PgConnection,
-        operation: Uuid,
-        intent: &Intent,
-        prepared: Prepared,
-        now: i64,
-    ) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO playbook_host_operations
-             (operation_id,namespace_id,generation,intent_id,command_name,subject_id,subject_revision,check_id,request,status,created_at_ms)
-             VALUES($1,$2,$3,$4,$5,$6,0,NULL,$7,'running',$8)",
-        )
-        .bind(operation)
-        .bind(self.namespace.namespace_id)
-        .bind(self.namespace.generation)
-        .bind(&intent.id)
-        .bind(&intent.command.name)
-        .bind(prepared.subject_id)
-        .bind(prepared.request)
-        .bind(now)
-        .execute(db)
-        .await?;
-        Ok(())
     }
 
     /// Probe an existing queue hold before opening the transaction. Reads
