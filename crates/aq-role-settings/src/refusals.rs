@@ -324,9 +324,10 @@ impl OfferRefusal {
                 node_id,
                 provider,
                 model,
-            } => format!(
-                "AQ does not offer this task on node {node_id}: node does not advertise OpenCode on {provider} for model `{model}`."
-            ),
+            } => {
+                let source = if aq_profiles::roles::magnitude::reserved(model) { "Magnitude" } else { provider };
+                format!("AQ skipped node {node_id} because the node does not advertise OpenCode on {source} for model `{model}`.")
+            }
             Self::ContextTruncated => "Graph Context is truncated; readiness is unknown.".into(),
             Self::StartupOverLimit {
                 bytes,

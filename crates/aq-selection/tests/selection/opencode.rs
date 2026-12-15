@@ -379,3 +379,96 @@ fn local_ollama_uses_the_authenticated_node_sandbox_without_delegated_placement(
     let denied = change_confinement(&fx, Confinement::NativeRequired, &mut input);
     assert!(select(&denied, &input).unwrap().resolved.is_none());
 }
+
+const MAGNITUDE_QWEN4: &str =
+    "magnitude/hf:magnitudedev/Qwen4-35B-A3B-GGUF/NVFP4/Qwen4-35B-A3B-NVFP4-00001-of-00002.gguf";
+
+#[test]
+fn magnitude_requires_its_exact_route_and_model_on_the_same_local_worker() {
+    let (mut fx, mut input) = ollama_fixture();
+    input.placement = None;
+    fx.intelligence.candidates[0].model = MAGNITUDE_QWEN4.into();
+    let magnitude = opencode_magnitude_qualification();
+    assert_eq!(
+        magnitude.digest.as_str(),
+        "d87784a375bcfa1b250dd508ef2ea994e7c0d5330e684de8ebeee75693cabc48"
+    );
+    assert!(
+        resolve_template_qualifications(&[(OPENCODE_MAGNITUDE.into(), magnitude.clone())].into())
+            .is_err()
+    );
+    // An Ollama tag alone must not route this request.
+    input.node.harnesses[0]
+        .ollama_models
+        .push(MAGNITUDE_QWEN4.into());
+    let missing = select(&fx, &input).unwrap();
+    assert!(missing.resolved.is_none());
+    assert_eq!(
+        missing.traces[0].reason_codes,
+        ["node_does_not_advertise_magnitude_model"]
+    );
+    assert!(
+        !opencode_local_models(input.node.harnesses[0].clone())
+            .contains(&MAGNITUDE_QWEN4.to_string())
+    );
+
+    input.node.harnesses[0]
+        .template_harness_qualifications
+        .insert(OPENCODE_MAGNITUDE.into(), magnitude);
+    let installed = &input.node.harnesses[0];
+    resolve_template_qualifications(&installed.template_harness_qualifications).unwrap();
+    assert_eq!(
+        opencode_local_models(installed.clone()),
+        installed.ollama_models
+    );
+    let choice = select(&fx, &input).unwrap().resolved.unwrap().choice;
+    assert_eq!(choice.model, MAGNITUDE_QWEN4);
+    assert_eq!(choice.provider, "ollama");
+    assert!(choice.is_local_ollama());
+    assert!(choice.manifest_credentials().is_empty());
+    assert_eq!(choice.credential_profile, input.credentials[1].profile);
+    assert!(check_opencode_provider(installed, "openai", MAGNITUDE_QWEN4).is_err());
+
+    let mut drift = installed.clone();
+    drift
+        .template_harness_qualifications
+        .get_mut(OPENCODE_MAGNITUDE)
+        .unwrap()
+        .digest = Digest::of(b"changed");
+    assert!(resolve_template_qualifications(&drift.template_harness_qualifications).is_err());
+    assert!(check_opencode_provider(&drift, "ollama", MAGNITUDE_QWEN4).is_err());
+    // A fresh report dropping the exact model closes the grant fence.
+    input.node.harnesses[0].ollama_models.pop();
+    assert!(select(&fx, &input).unwrap().resolved.is_none());
+    assert!(check_opencode_provider(&input.node.harnesses[0], "ollama", MAGNITUDE_QWEN4).is_err());
+    fx.intelligence.candidates[0].model = "qwen3.5:9b".into();
+    assert_eq!(
+        select(&fx, &input).unwrap().resolved.unwrap().choice.model,
+        "qwen3.5:9b"
+    );
+}
+
+#[test]
+fn reserved_aliases_are_never_normalized_to_an_ollama_or_magnitude_route() {
+    let (mut fx, mut input) = ollama_fixture();
+    let h = &mut input.node.harnesses[0];
+    h.template_harness_qualifications.insert(
+        OPENCODE_MAGNITUDE.into(),
+        opencode_magnitude_qualification(),
+    );
+    h.ollama_models.push(MAGNITUDE_QWEN4.into());
+    for alias in [
+        format!("ollama/{MAGNITUDE_QWEN4}"),
+        MAGNITUDE_QWEN4.trim_start_matches("magnitude/").into(),
+        MAGNITUDE_QWEN4.to_ascii_uppercase(),
+        "magnitude/hf:magnitudedev/../other".into(),
+        "magnitude/hf:magnitudedev/".into(),
+        "magnitude/qwen3.5:9b".into(),
+    ] {
+        fx.intelligence.candidates[0].model = alias.clone();
+        assert!(select(&fx, &input).unwrap().resolved.is_none(), "{alias}");
+        input.node.harnesses[0].ollama_models.push(alias.clone());
+        assert!(select(&fx, &input).unwrap().resolved.is_none(), "{alias}");
+        assert!(!opencode_local_models(input.node.harnesses[0].clone()).contains(&alias));
+    }
+}
