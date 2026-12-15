@@ -240,7 +240,6 @@ fn oversized_body_fits_terminal_with_attachment_and_byte_continuation() {
 }
 
 #[test]
-<<<<<<< HEAD
 fn events_coalesce_at_the_interval_boundary_into_one_input() {
     let limits = SupervisorLimits {
         inputs_per_hour: 0,
@@ -427,7 +426,9 @@ fn replies_trimmed_from_the_terminal_input_bypass_the_event_backlog() {
         assert_eq!(input["messages"][0]["body"], "escalation reply");
         assert_eq!(delivery.inbox_cursor, 0);
     }
-=======
+}
+
+#[test]
 fn held_task_wake_carries_current_facts_and_respects_the_context_setting() {
     let task = Uuid::from_u128(1);
     let work = json!({"task_id":task,"task_state":"active","version":"9",
@@ -492,5 +493,30 @@ fn task_context_shares_one_escaped_byte_budget_across_messages() {
         out["messages"][0]["task_context"][0]["latest"]["result_id"],
         Value::Null
     );
->>>>>>> refs/remotes/central/main
+}
+
+#[test]
+fn task_context_does_not_trim_an_immediate_reply_from_the_selected_input() {
+    for sender in [
+        json!({"kind":"central_supervisor"}),
+        json!({"kind":"system","component":"supervisor_question_answer"}),
+    ] {
+        let mut p = page(&[&"event".repeat(460), "escalation reply"]);
+        p.messages[0]["sender"] = json!({"kind":"system","component":"digest"});
+        p.messages[1]["sender"] = sender;
+        for message in &mut p.messages {
+            message["recipient"] = json!({"kind":"supervisor_inbox"});
+        }
+        let delivery = Delivery::default();
+        prepare_input(Uuid::nil(), &mut p, &delivery).unwrap();
+        assert_eq!(p.messages.len(), 2);
+        let mut remaining = SupervisorLimits::default().wake_task_context_max_bytes as usize;
+        task_context::add_context(&mut p, 0, json!({"facts":"c".repeat(1200)}), &mut remaining);
+        assert!(p.messages[0].get("task_context").is_some());
+        let line = prepare_input(Uuid::nil(), &mut p, &delivery).unwrap();
+        let input: Value = serde_json::from_str(line.strip_prefix(INLINE_PREFIX).unwrap()).unwrap();
+        assert_eq!(input["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(input["messages"][1]["body"], "escalation reply");
+        assert!(line.len() <= INLINE_BODY_BYTES);
+    }
 }

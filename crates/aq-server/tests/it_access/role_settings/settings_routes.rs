@@ -372,12 +372,9 @@ async fn the_supervisor_limits_are_defaulted_validated_and_fenced_over_http() {
     let mut changed = defaults.clone();
     changed["inputs_per_hour"] = json!(0);
     changed["digest_interval_ms"] = json!(60000);
-<<<<<<< HEAD
     changed["event_wake_interval_ms"] = json!(0);
-=======
     changed["wake_task_context_max_bytes"] = json!(1024);
     changed["document_max_bytes"] = json!(32768);
->>>>>>> refs/remotes/central/main
     let put = json!({"limits": changed, "expected_revision": "0",
         "operation_id": Uuid::new_v4()});
     let (status, body) = f.viewer().put(PATH, put.clone()).await;
@@ -458,12 +455,9 @@ async fn the_supervisor_limits_are_defaulted_validated_and_fenced_over_http() {
     assert_eq!(now["limits"]["inspect_actions"], 7);
     assert_eq!(now["limits"]["digest_interval_ms"], 60000);
     assert_eq!(now["limits"]["inputs_per_hour"], 0);
-<<<<<<< HEAD
     assert_eq!(now["limits"]["event_wake_interval_ms"], 0);
-=======
     assert_eq!(now["limits"]["wake_task_context_max_bytes"], 1024);
     assert_eq!(now["limits"]["document_max_bytes"], 32768);
->>>>>>> refs/remotes/central/main
 }
 
 #[tokio::test]

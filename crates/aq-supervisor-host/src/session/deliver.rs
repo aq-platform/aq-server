@@ -186,6 +186,20 @@ fn prepare_input(
             anyhow::ensure!(line.len() <= INLINE_BODY_BYTES, "inline input bound");
             return Ok(line);
         }
+        // Optional context must not evict mail already selected for this wake,
+        // especially an escalation reply that released the event batch.
+        if let Some(message) = page
+            .messages
+            .iter_mut()
+            .rev()
+            .find(|message| message.get("task_context").is_some())
+        {
+            message
+                .as_object_mut()
+                .context("mail message")?
+                .remove("task_context");
+            continue;
+        }
         page.messages.pop();
         page.has_more = true;
         page.owner_cursor = delivery.delivered_cursor;
