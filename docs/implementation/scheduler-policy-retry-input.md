@@ -1,4 +1,4 @@
-# PR description: scheduler retry-input diagnostics
+# Scheduler retry-input diagnostics
 
 A failed result held by delivery policy previously stopped an offer with only
 `policy_retry_input_missing`. The scheduler now records `input_key`, `policy_id`,
@@ -54,7 +54,26 @@ structured detail before reducing the error to the stable poll reason code.
 Both new tests passed: **2 passed, 0 failed** (**1 passed, 0 failed per test**)
 in the scheduler run below.
 
-## Validation
+## Integration verification
+
+The integration branch preserves the original checkpoint as a merge parent.
+It includes protected main through 0ed207a03 and initializes the worker boot
+field in the feature-enabled test fixture. The typed refusal codes now live
+with the refusal record. The report query remains scoped to the same task
+and predecessor. No retry authority or policy limits changed.
+
+All 70 selected worker offer tests passed with project environments,
+provider records, scoped playbooks and full supervisor access enabled.
+This covers the ancestry and hold modules plus the zero-concurrency case,
+including both new regressions and all three earlier failures. The migration
+check against Git found zero new migrations. The server build budget and
+schema syntax checks passed.
+
+## Original sandbox validation
+
+The following notes describe the earlier run before integration. Paths
+and tool availability refer to that sandbox.
+
 
 This attempt uses PostgreSQL 17.12 at the supplied `DATABASE_URL`. Targets,
 toolchain, downloads and logs are under `/tmp`; the sandbox supplied
