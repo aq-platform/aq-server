@@ -1,4 +1,6 @@
 //! Work inspector recovery information. A verification time is not progress.
+pub mod notice;
+
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
 use sqlx::{PgPool, Row};

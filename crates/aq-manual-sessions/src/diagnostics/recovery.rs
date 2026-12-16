@@ -295,3 +295,22 @@ pub(super) async fn save(conn: &mut PgConnection, node: Uuid, id: Uuid, body: Va
     .await?;
     Ok(())
 }
+
+/// Classify a missed source handoff for a stopped claim. Only the caller
+/// knows whether the source is still missing after ordinary reconciliation.
+pub async fn source_handoff(
+    pool: &sqlx::PgPool,
+    attempt: Uuid,
+    project: Uuid,
+    now: i64,
+) -> sqlx::Result<String> {
+    Ok(
+        sqlx::query_scalar(include_str!("recovery/source_handoff.sql"))
+            .bind(attempt)
+            .bind(project)
+            .bind(now)
+            .fetch_optional(pool)
+            .await?
+            .unwrap_or_else(|| "no_matching_request".into()),
+    )
+}

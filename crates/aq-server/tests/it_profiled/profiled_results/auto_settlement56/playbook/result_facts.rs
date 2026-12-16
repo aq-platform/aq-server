@@ -41,6 +41,33 @@ async fn platform_retry_owns_only_verified_stopped_result_and_spends_no_budget()
         VALUES($1,$2,$3,$4,$5,'interrupted replay',1,2,'receiver_unavailable')")
         .bind(operation).bind(f.actor).bind(project).bind(f.node.node_id).bind(target)
         .execute(&pool).await.unwrap();
+    use aq_manual_sessions::receipt_recovery::source_handoff;
+    assert_eq!(
+        source_handoff(&pool, attempt, project, 10).await.unwrap(),
+        "receiver_unavailable"
+    );
+    assert_eq!(
+        source_handoff(&pool, attempt, Uuid::new_v4(), 10)
+            .await
+            .unwrap(),
+        "no_matching_request"
+    );
+    let later = Uuid::new_v4();
+    sqlx::query("INSERT INTO worker_receipt_recoveries(operation_id,actor_id,project_id,node_id,target,reason,requested_at_ms,expires_at_ms,receiver_boot_id,dispatched_at_ms,received_at_ms,result)
+        SELECT $1,actor_id,project_id,node_id,target,reason,3,9,$2,4,5,$3 FROM worker_receipt_recoveries WHERE operation_id=$4")
+        .bind(later).bind(f.node.boot_id)
+        .bind(serde_json::json!({"ok":false,"details":{"refusal":"digest_mismatch"}}))
+        .bind(operation).execute(&pool).await.unwrap();
+    assert_eq!(
+        source_handoff(&pool, attempt, project, 10).await.unwrap(),
+        "digest_mismatch"
+    );
+    sqlx::query("UPDATE worker_receipt_recoveries SET target=jsonb_set(target,'{boot_id}',to_jsonb($1::uuid)) WHERE operation_id=$2")
+        .bind(Uuid::new_v4()).bind(later).execute(&pool).await.unwrap();
+    assert_eq!(
+        source_handoff(&pool, attempt, project, 10).await.unwrap(),
+        "receiver_unavailable"
+    );
     drop(pool);
     let mut stopped = super::super::super::native_started::stop_request(&start);
     stopped.evidence.reason = StopReason::GuardianFailure;
