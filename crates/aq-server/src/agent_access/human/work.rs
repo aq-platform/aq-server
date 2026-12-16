@@ -145,9 +145,50 @@ impl TaskWork<'_> {
         }
         let reason = aq_role_settings::refusals::shown(self.pool, self.id).await?;
         #[cfg(feature = "project_environments")]
-        if reason["code"] == "no_node_has_environment" {
-            return self.environment_hold(reason).await;
+        if matches!(
+            reason["code"].as_str(),
+            Some(
+                "no_node_has_environment"
+                    | "environment_missing_capability"
+                    | "hosted_workspace_capacity_unavailable"
+                    | "hosted_environment_identity_conflict"
+            )
+        ) {
+            return self
+                .current_placement(&raw["node"]["metadata"], Some(reason))
+                .await;
         }
+        Some(reason)
+    }
+    #[cfg(feature = "project_environments")]
+    async fn current_placement(&self, metadata: &Value, previous: Option<Value>) -> Option<Value> {
+        let inspected = super::placement::inspect(self.state, self.record, self.id, metadata).await;
+        let fresh = matches!(inspected, Ok(Some(_)));
+        let mut reason = match inspected {
+            Ok(Some(observation)) if !observation.missing_harnesses.is_empty() => {
+                let route = aq_routing::CompactRoute::from_metadata(metadata).ok()??;
+                return previous.is_none().then(||json!({
+                    "code":aq_swarm_settings::admission::HARNESS_UNAVAILABLE,
+                    "harnesses": observation.missing_harnesses,
+                    "intelligence_class":route.c.to_string(),
+                    "message":"No eligible worker offers this environment on a harness allowed by the route. AQ will recheck when worker availability changes."
+                }));
+            }
+            Ok(Some(observation)) => observation.shown((self.state.clock)().timestamp_millis())?,
+            _ => previous?,
+        };
+        if reason["code"] != "no_node_has_environment" {
+            return Some(reason);
+        }
+        let detailed = self.environment_hold(reason.clone()).await;
+        if detailed.is_some() || !fresh {
+            return detailed;
+        }
+        // The capacity summary also counts harnesses outside this profile.
+        reason.as_object_mut()?.remove("additional_needs");
+        reason["message"] = json!(
+            "No eligible worker reports this environment on a permitted harness. Check the worker inventory, project access, route and execution profile."
+        );
         Some(reason)
     }
     #[cfg(feature = "project_environments")]
@@ -414,15 +455,6 @@ impl TaskWork<'_> {
             }
             readiness["blocker_counts"] = summary.counts();
         }
-        if open
-            && supervised_recovery_available
-            && let Some(recovery) =
-                aq_human_work::recovery::read(pool, p, id, now_ms, readiness["state"] == "held")
-                    .await
-                    .map_err(crate::error::db)?
-        {
-            readiness["recovery"] = recovery;
-        }
         let route_policy = aq_routing::CompactRoute::from_metadata(&raw["node"]["metadata"])
             .ok()
             .flatten()
@@ -439,6 +471,28 @@ impl TaskWork<'_> {
         )
         .await
         .map_err(|_| unavailable())?;
+        #[cfg(feature = "project_environments")]
+        if readiness["state"] == "ready"
+            && crate::role_settings::tables(s)
+            && let Some(reason) = self.current_placement(&raw["node"]["metadata"], None).await
+        {
+            readiness["state"] =
+                if reason["code"] == aq_swarm_settings::admission::HARNESS_UNAVAILABLE {
+                    json!("waiting")
+                } else {
+                    json!("held")
+                };
+            readiness["reasons"] = json!([reason]);
+        }
+        if open
+            && supervised_recovery_available
+            && let Some(recovery) =
+                aq_human_work::recovery::read(pool, p, id, now_ms, readiness["state"] == "held")
+                    .await
+                    .map_err(crate::error::db)?
+        {
+            readiness["recovery"] = recovery;
+        }
         Ok(Assessed {
             raw,
             root,
