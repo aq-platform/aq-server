@@ -196,38 +196,13 @@ async fn eligible_locked(
     if !view.stopped || !matches!(hot.stop, Stop::Stopped { .. }) {
         return Err(refused("the attempt is live or has no confirmed stop"));
     }
-    let blocked: Option<String> = sqlx::query_scalar(
-        "SELECT CASE
-           WHEN EXISTS(SELECT 1 FROM execution_attempts WHERE task_id=$2 AND attempt_id<>$1 AND holds_task)
-             THEN 'another attempt holds the task'
-           WHEN EXISTS(SELECT 1 FROM profiled_stopped_dispositions WHERE attempt_id=$1)
-             THEN 'the attempt already has a disposition'
-           WHEN EXISTS(SELECT 1 FROM task_holds_current WHERE task_id=$2)
-             THEN 'the task has an owner hold'
-           WHEN EXISTS(SELECT 1 FROM question_decisions WHERE attempt_id=$1 AND state='pending')
-             OR EXISTS(SELECT 1 FROM review_subjects s JOIN human_decision_requests d USING(subject_digest)
-                       WHERE s.report_id=$3 AND d.state='pending')
-             THEN 'an owner decision is pending'
-           WHEN EXISTS(SELECT 1 FROM owner_task_retry_intents i JOIN dashboard_operations d USING(operation_id)
-                       WHERE i.predecessor=$1 AND i.released_at IS NULL AND d.disposition IN ('pending','unknown'))
-             THEN 'an owner retry is pending'
-           WHEN EXISTS(SELECT 1 FROM reviewed_revision_deliveries WHERE report_id=$3)
-             OR EXISTS(SELECT 1 FROM delivery_merge_evidence WHERE result_id=$3)
-             OR EXISTS(SELECT 1 FROM delivery_ancestry_receipts WHERE report_id=$3)
-             THEN 'this result already has a verified delivery; settle it through that path'
-           WHEN EXISTS(SELECT 1 FROM delivery_decisions WHERE result_id=$3 AND decision<>'held')
-             THEN 'the result already has a delivery decision'
-           WHEN EXISTS(SELECT 1 FROM profiled_auto_settlements WHERE report_id=$3
-                       AND (disposition<>'held' OR operation_id IS NOT NULL))
-             THEN 'another settlement already owns this result'
-         END",
-    )
-    .bind(attempt)
-    .bind(task)
-    .bind(report)
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(db)?;
+    let blocked: Option<String> = sqlx::query_scalar(include_str!("independent_blockers.sql"))
+        .bind(attempt)
+        .bind(task)
+        .bind(report)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(db)?;
     if let Some(why) = blocked {
         return Err(refused(&why));
     }
@@ -533,15 +508,36 @@ pub(crate) async fn accept(
     fence_actor(state, &mut tx, actor).await?;
     // Reconcile the attempt's outstanding effects and retain its source. The
     // progress is kept even when the decision must wait for the rest.
-    let facts = refresh_stopped_facts_locked(&mut tx, &r).await?;
+    let mut facts = refresh_stopped_facts_locked(&mut tx, &r).await?;
+    let attempt = r.report.binding.attempt_id;
+    let mut hot = lock_hot_state(&mut tx, attempt).await.map_err(db)?;
+    let mut checkout = None;
+    // Only after independent acceptance, with the exact main and every
+    // authority fence locked. The proof and decision commit together.
+    if !facts.source_retained
+        && facts.effects_quiescent
+        && let Some(runtime) = &state.source_retention
+        && let Some(proof) = aq_delivery::git_grant::prepared::retained_checkout(
+            &mut tx,
+            &runtime.config.git_socket,
+            r.spec.task.task_id,
+            &r.report,
+            &frozen.main,
+            &d.delivered_head,
+        )
+        .await
+        .map_err(db)?
+    {
+        hot.retention = Retention::Retained {
+            receipt: reference(format!("aq.retained-checkout/{}", s.report), &proof)?,
+        };
+        facts = save_facts(&mut tx, &r, &hot, true).await?;
+        checkout = Some(proof);
+    }
     if let Some(why) = missing_facts(facts) {
         tx.commit().await.map_err(db)?;
         return Err(refused(why));
     }
-    let attempt = r.report.binding.attempt_id;
-    let hot = aq_profiled_state::result_reads::lock_hot_state(&mut tx, attempt)
-        .await
-        .map_err(db)?;
     let delivery_hold: Option<Value> =
         sqlx::query_scalar("SELECT to_jsonb(d) FROM delivery_decisions d WHERE result_id=$1")
             .bind(s.report)
@@ -550,7 +546,7 @@ pub(crate) async fn accept(
             .map_err(db)?;
     let task = rebase::expected_for(&r, &observed).clone();
     let time = now(state)?;
-    let receipt = json!({"kind":KIND,"operation_id":d.operation_id,"reviewer":reviewer,
+    let mut receipt = json!({"kind":KIND,"operation_id":d.operation_id,"reviewer":reviewer,
         "request_digest":request,"reason":d.reason,
         "identity":{"project_id":s.project,"report_id":s.report,"revision":s.revision,
             "repository_id":frozen.main.repository_id,"binding_generation":frozen.main.binding_generation,
@@ -569,6 +565,9 @@ pub(crate) async fn accept(
         "commands":d.commands,"acceptance":d.acceptance,
         "previous_settlement":previous,"previous_delivery_decision":delivery_hold,
         "recorded_at_ms":time});
+    if let Some(proof) = checkout {
+        receipt["original"]["retained_checkout"] = proof;
+    }
     let inserted = sqlx::query(
         "INSERT INTO independent_delivery_decisions(report_id,attempt_id,task_id,operation_id,
             repository_id,binding_generation,delivered_head,published_head,request_digest,receipt,recorded_at_ms)
