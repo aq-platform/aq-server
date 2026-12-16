@@ -71,21 +71,26 @@ pub struct Observation {
 }
 
 impl Observation {
-    pub fn changed(&self) -> sqlx::Result<bool> {
-        let next = self
-            .refusal
+    // Dispatch owns tool refusals. Preflight may only replace an older
+    // capacity observation and show the current tool requirement in Work.
+    fn persistable(&self) -> sqlx::Result<Option<Value>> {
+        self.refusal
             .as_ref()
+            .filter(|r| !matches!(r, OfferRefusal::RouteToolUnavailable { .. }))
             .map(serde_json::to_value)
             .transpose()
-            .map_err(|e| sqlx::Error::Encode(e.into()))?;
-        Ok(self.previous.as_ref().map(|x| &x.0) != next.as_ref())
+            .map_err(|e| sqlx::Error::Encode(e.into()))
+    }
+
+    pub fn changed(&self) -> sqlx::Result<bool> {
+        Ok(self.previous.as_ref().map(|x| &x.0) != self.persistable()?.as_ref())
     }
 
     pub fn shown(&self, now: i64) -> Option<Value> {
         let at = if self.changed().ok()? {
             now
         } else {
-            self.previous.as_ref()?.1
+            self.previous.as_ref().map_or(now, |row| row.1)
         };
         Some(self.refusal.as_ref()?.shown(at))
     }
@@ -131,7 +136,14 @@ impl Check<'_> {
         let route = match Placement::of(true, on, metadata, 0) {
             Placement::Unchanged => None,
             Placement::Routed(route) => Some(route),
-            Placement::Reroute | Placement::Wait => return Ok(None),
+            Placement::Reroute | Placement::Wait => {
+                return Ok(Some(Observation {
+                    missing_harnesses: Vec::new(),
+                    task,
+                    refusal: None,
+                    previous,
+                }));
+            }
         };
         let role = aq_role_settings::tasks::effective_role(metadata, &binding.default_role);
         let level = route
@@ -162,41 +174,12 @@ impl Check<'_> {
             offline_after_secs: self.offline_after_secs,
             harnesses: Some(&harnesses),
         };
-        if workspace.read_only_git || postgres17 {
-            let environment = hosted_environment(&binding.allowed_environments);
-            let refusal =
-                if aq_environments::hosted::hosted_definition_conflict(pool, environment).await? {
-                    Some(OfferRefusal::HostedEnvironmentIdentityConflict {
-                        environment: environment.into(),
-                    })
-                } else if (workspace.read_only_git && !self.hosted_git_enabled)
-                    || !execution
-                        .confinement
-                        .execution_confinement()
-                        .require_container
-                    || !aq_environments::hosted::ready(
-                        pool,
-                        workers,
-                        catalog,
-                        environment,
-                        &needs,
-                        workspace.read_only_git,
-                        self.now,
-                    )
-                    .await?
-                {
-                    Some(OfferRefusal::HostedWorkspaceCapacityUnavailable)
-                } else {
-                    None
-                };
-            return Ok(Some(Observation {
-                missing_harnesses: Vec::new(),
-                task,
-                refusal,
-                previous,
-            }));
-        }
-        let pin = execution.environment.as_deref();
+        let postgres = hosted_environment(&binding.allowed_environments);
+        let hosted = workspace.read_only_git || postgres17;
+        let pin = workspace
+            .read_only_git
+            .then_some(postgres)
+            .or(execution.environment.as_deref());
         let routed = route.as_ref().and_then(|r| r.e.as_deref());
         let mut missing_harnesses = Vec::new();
         let refusal = match aq_environments::place(
@@ -205,44 +188,84 @@ impl Check<'_> {
         .await
         {
             Err(missing) => Some(missing),
+            Ok((environment, _))
+                if postgres17
+                    && (environment != postgres || !services.iter().any(|s| s == "postgres")) =>
+            {
+                Some(OfferRefusal::RouteToolUnavailable {
+                    tool: "postgres_17".into(),
+                })
+            }
+            Ok(_)
+                if hosted
+                    && aq_environments::hosted::hosted_definition_conflict(pool, postgres)
+                        .await? =>
+            {
+                Some(OfferRefusal::HostedEnvironmentIdentityConflict {
+                    environment: postgres.into(),
+                })
+            }
             Ok((environment, _)) => {
-                if !binding.allowed_environments.contains(&environment) {
-                    return Ok(None);
-                }
-                let served =
-                    aq_environments::served(pool, catalog, workers, &environment, &needs, self.now)
-                        .await?;
-                // When only the owner or route restriction excludes all
-                // eligible workers, admission owns the harness wait.
-                if !served
-                    && harnesses != execution.harnesses
-                    && aq_environments::served(
+                let served = async |scope: WorkerScope<'_>| {
+                    if !hosted {
+                        return aq_environments::served(
+                            pool,
+                            catalog,
+                            scope,
+                            &environment,
+                            &needs,
+                            self.now,
+                        )
+                        .await;
+                    }
+                    if environment != postgres
+                        || (workspace.read_only_git && !self.hosted_git_enabled)
+                        || !execution
+                            .confinement
+                            .execution_confinement()
+                            .require_container
+                    {
+                        return Ok(false);
+                    }
+                    aq_environments::hosted::ready(
                         pool,
+                        scope,
                         catalog,
-                        WorkerScope {
-                            harnesses: Some(&execution.harnesses),
-                            ..workers
-                        },
-                        &environment,
+                        postgres,
                         &needs,
+                        workspace.read_only_git,
                         self.now,
                     )
+                    .await
+                };
+                if served(workers).await? {
+                    None
+                } else if harnesses != execution.harnesses
+                    && served(WorkerScope {
+                        harnesses: Some(&execution.harnesses),
+                        ..workers
+                    })
                     .await?
-                    && let Some(policy) = route.as_ref().and_then(|r| r.limits().balancing)
                 {
-                    missing_harnesses = policy.required_harnesses;
+                    missing_harnesses = route
+                        .as_ref()
+                        .map_or_else(Vec::new, |r| r.required_harnesses());
                     missing_harnesses.sort();
                     missing_harnesses.dedup();
-                }
-                (!served && missing_harnesses.is_empty()).then(|| {
-                    OfferRefusal::NoNodeHasEnvironment {
+                    None
+                } else if hosted {
+                    Some(OfferRefusal::HostedWorkspaceCapacityUnavailable)
+                } else if !binding.allowed_environments.contains(&environment) {
+                    return Ok(None);
+                } else {
+                    Some(OfferRefusal::NoNodeHasEnvironment {
                         environment,
                         additional_needs: needs
                             .into_iter()
                             .filter(|n| !workspace.service_needs().contains(n))
                             .collect(),
-                    }
-                })
+                    })
+                }
             }
         };
         Ok(Some(Observation {
@@ -256,16 +279,8 @@ impl Check<'_> {
     /// Compare-and-swap the observed row only. An intervening offer, new
     /// claim or project revision wins. Never evict another task for a scan.
     pub async fn reconcile(&self, pool: &PgPool, observation: Observation) -> sqlx::Result<()> {
-        let Observation {
-            task,
-            refusal,
-            previous,
-            ..
-        } = observation;
-        let next = refusal
-            .map(serde_json::to_value)
-            .transpose()
-            .map_err(|e| sqlx::Error::Encode(e.into()))?;
+        let next = observation.persistable()?;
+        let Observation { task, previous, .. } = observation;
         if previous.as_ref().map(|x| &x.0) == next.as_ref() {
             return Ok(());
         }
