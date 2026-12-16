@@ -877,6 +877,7 @@ async fn pending_review(c: &Case) -> Uuid {
 }
 
 // The fixture clock is fixed. Make the same operation due at the next poll.
+#[cfg(feature = "scoped_playbooks")]
 async fn due_again(c: &Case, operation: Uuid) {
     sqlx::query("UPDATE playbook_host_operations SET observed_at_ms=NULL WHERE operation_id=$1")
         .bind(operation)
