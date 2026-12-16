@@ -309,10 +309,19 @@ impl Service {
         // Spec 0017 §5.4: a routed environment is one the project allows
         // that provides every need; a refusal says which and why.
         #[cfg(feature = "project_environments")]
-        if let Some(environment) = route.environment.as_deref() {
+        let needs = host10::route_needs(
+            metadata,
+            route
+                .balancing
+                .as_ref()
+                .and_then(|policy| policy.qualification.as_ref())
+                .map_or(&[], |q| q.capabilities.as_slice()),
+        );
+        #[cfg(feature = "project_environments")]
+        if route.environment.is_some() || !needs.is_empty() {
             let environments = routing.environments(target.project).await?;
-            let needs = host10::needs(metadata);
-            if let Some(refusal) = environments.refusal(environment, &needs) {
+            if let Some(refusal) = environments.route_refusal(route.environment.as_deref(), &needs)
+            {
                 let mut input = target.input.clone();
                 input["environment_refusal"] = refusal;
                 let offers = environments.offers_digest(&options);

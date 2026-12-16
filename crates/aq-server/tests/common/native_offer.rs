@@ -383,6 +383,10 @@ async fn setup_with(
                 json!({"ready":open.is_empty(),"total_blockers":completed + open.len(),"satisfied_blockers":completed,
                     "unsatisfied_blocker_ids":open,"unsatisfied_blockers_truncated":false})
             } else if uri.path().ends_with(&format!("/nodes/{task}/relationships"))
+                && mode == READY_WITHOUT_BLOCKERS
+            {
+                json!({"items":[],"next_cursor":null,"total":0})
+            } else if uri.path().ends_with(&format!("/nodes/{task}/relationships"))
                 && mode == 14
             {
                 // The 120 completed blockers' `blocks` edges, 50 to a page,

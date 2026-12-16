@@ -49,6 +49,11 @@ fn action(blocker: &str, delivery: bool) -> Option<Action> {
             "reconcile_delivery_effects",
             "Ask delivery to reconcile the original publication and operation receipts for this result.",
         ),
+        aq_machine_control::fresh::HOLD => (
+            "project_supervisor",
+            "review_project_revision",
+            "Check the current project binding against the original source and delivery evidence. Reconcile existing work first. A fresh start requires an explicit decision under the new binding. Never reuse old approval.",
+        ),
         "source_unavailable" => (
             "project_supervisor",
             "inspect_unavailable_source",
@@ -218,6 +223,11 @@ pub(crate) async fn deliver(state: &AppState) -> Result<(), AppError> {
     let pool = &state.store.pool;
     let now_ms = (state.clock)().timestamp_millis();
     import_expired(pool, now_ms).await?;
+    sqlx::query(include_str!("recovery_revision.sql"))
+        .bind(now_ms)
+        .execute(pool)
+        .await
+        .map_err(crate::error::db)?;
     let Some(check) = claim(pool, now_ms).await? else {
         return Ok(());
     };
@@ -453,5 +463,41 @@ pub(crate) async fn readiness(
             recovery["owner_decision"] = json!(decision);
         }
         Some(recovery)
+    }))
+}
+
+/// A supervised hold can predate an attempt or outlive the worker. Only
+/// expose the current task's review schedule, never the cross-project ledger.
+pub(crate) async fn review(
+    pool: &PgPool,
+    project: Uuid,
+    task: Uuid,
+) -> Result<Option<Value>, AppError> {
+    let row: Option<(String, String, i64)> = sqlx::query_as(
+        "SELECT CASE WHEN value#>>'{status,kind}'='escalated' THEN 'global_supervisor'
+                     ELSE value#>>'{owner,kind}' END,
+                value#>>'{cause,state}', (value->>'next_check_ms')::bigint
+         FROM supervisor_followthrough, jsonb_each(ledger->'findings')
+         WHERE singleton AND value#>>'{cause,mechanism}'='hold_review'
+           AND value#>>'{cause,project}'=$1 AND value#>>'{cause,task}'=$2
+           AND value#>>'{status,kind}' IN ('recovering','escalated')
+         ORDER BY 3 LIMIT 1",
+    )
+    .bind(project.to_string())
+    .bind(task.to_string())
+    .fetch_optional(pool)
+    .await
+    .map_err(crate::error::db)?;
+    Ok(row.and_then(|(owner,reason,ms)| {
+        let next=DateTime::<Utc>::from_timestamp_millis(ms)?;
+        let action=match reason.as_str() {
+            "replacement_project_revision_changed"=>"review_project_revision",
+            "policy"|"delivery_policy_held"=>"review_delivery_policy",
+            "not_mergeable"=>"verify_pull_request_and_checks",
+            "stopped_claim"=>"reconcile_stopped_attempt",
+            _ if reason.contains("environment")=>"verify_environment_and_worker",
+            _=>"review_current_hold",
+        };
+        Some(json!({"owner":owner,"action":action,"next_check_at":next.to_rfc3339_opts(SecondsFormat::Millis,true)}))
     }))
 }

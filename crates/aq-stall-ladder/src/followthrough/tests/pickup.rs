@@ -187,7 +187,15 @@ fn completed_cause_drops_running_and_granted_waiters() {
             ..READY
         },
     ] {
-        assert_eq!(waiter(facts), TaskState::PickedUp);
+        // A grant prevents a second offer but only a start proves pickup.
+        assert_eq!(
+            waiter(facts),
+            if facts.started {
+                TaskState::PickedUp
+            } else {
+                TaskState::Waiting
+            }
+        );
         let (mut l, mut obs, id) = cleared_with_waiter(TaskState::Ready);
         set(&mut obs, D, waiter(facts));
         assert!(late_notices(&cycles(&mut l, &mut obs, 4)).is_empty());

@@ -21,6 +21,7 @@ use uuid::Uuid;
 
 pub mod catalog;
 mod group;
+pub mod holds;
 #[cfg(test)]
 mod tests;
 
@@ -108,7 +109,7 @@ impl TaskState {
             Self::Completed
         } else if f.canceled {
             Self::Canceled
-        } else if f.started || f.held {
+        } else if f.started {
             Self::PickedUp
         } else if f.open && !f.held && !f.gated && f.unblocked {
             Self::Ready
@@ -780,6 +781,12 @@ pub fn step(ledger: &mut Ledger, obs: &Observation, policy: &Policy) -> Vec<Effe
                 }
                 // A project supervisor can be approved after the finding opened.
                 f.owner = owner_for(t.project, &obs.supervised);
+                if holds::applies(t) {
+                    if now >= f.next_check_ms {
+                        holds::advance(f, t, now, &mut out);
+                    }
+                    continue;
+                }
                 // A permission or a new fact can make an escalated finding
                 // actionable between scheduled checks. Normal retries keep
                 // their backoff and an outstanding action keeps its identity.
@@ -946,6 +953,9 @@ fn verify(f: &mut Finding, obs: &Observation, policy: &Policy, out: &mut Vec<Eff
             f.next_action = next;
             f.next_check_ms = now.saturating_add(policy.pickup_ms);
         }
+        return;
+    }
+    if holds::reviewing(f) && !holds::pickup_verified(f, obs, policy, out) {
         return;
     }
     if f.affected.is_empty() {

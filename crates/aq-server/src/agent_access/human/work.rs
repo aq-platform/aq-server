@@ -409,6 +409,13 @@ impl TaskWork<'_> {
         }
         if let Some(supervised) = supervised {
             readiness["recovery"] = supervised;
+        } else if open
+            && supervised_recovery_available
+            && readiness["state"] == "held"
+            && let Some(review) =
+                super::task_execution::recovery_notice::review(pool, p, id).await?
+        {
+            readiness["recovery"] = review;
         }
         let route_policy = aq_routing::CompactRoute::from_metadata(&raw["node"]["metadata"])
             .ok()

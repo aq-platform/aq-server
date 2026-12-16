@@ -1277,3 +1277,84 @@ fn merge_queue_wait_uses_its_deadline_and_then_inspects_merge() {
             .any(|effect| matches!(effect, Effect::Run { .. }))
     );
 }
+
+#[test]
+fn protected_holds_get_bounded_review_without_retry_or_notice_loops() {
+    let mut obs = Observation {
+        now_ms: T0 + 30 * MIN,
+        ..Default::default()
+    };
+    obs.supervised.insert(SERVER);
+    obs.grants.push(Grant {
+        actor: Actor::GlobalSupervisor,
+        command: "task.retry".into(),
+    });
+    obs.transitions.push(holds::review(
+        SERVER,
+        A1,
+        B,
+        "policy".into(),
+        T0,
+        "result B".into(),
+    ));
+    let id = finding_id(&obs.transitions[0]);
+    let mut ledger = Ledger::default();
+    let p = Policy::v1();
+    let initial = step(&mut ledger, &obs, &p);
+    assert!(matches!(
+        initial.as_slice(),
+        [Effect::Notify {
+            to: Actor::ProjectSupervisor(SERVER),
+            ..
+        }]
+    ));
+    assert!(
+        ledger.findings[&id]
+            .next_action
+            .contains("existing decision")
+    );
+    ledger.settle(initial[0].id(), Outcome::Done, obs.now_ms);
+    obs.now_ms += 5 * MIN;
+    assert!(step(&mut ledger, &obs, &p).is_empty());
+    let mut ledger = Ledger::from_bytes(&ledger.to_bytes()).unwrap();
+    obs.now_ms += 25 * MIN;
+    let late = step(&mut ledger, &obs, &p);
+    assert!(matches!(
+        late.as_slice(),
+        [Effect::Notify {
+            to: Actor::GlobalSupervisor,
+            ..
+        }]
+    ));
+    obs.now_ms += 24 * 60 * MIN;
+    assert!(step(&mut ledger, &obs, &p).is_empty());
+    assert!(ledger.findings[&id].actions.is_empty());
+    assert!(ledger.findings[&id].next_check_ms > obs.now_ms);
+    obs.transitions.clear();
+    obs.tasks.push(TaskView {
+        project: SERVER,
+        task: A1,
+        state: TaskState::of(WaiterFacts {
+            held: true,
+            ..Default::default()
+        }),
+    });
+    step(&mut ledger, &obs, &p);
+    assert!(matches!(
+        ledger.findings[&id].status,
+        Status::Verifying { .. }
+    ));
+    obs.now_ms += p.pickup_ms;
+    assert!(matches!(
+        step(&mut ledger, &obs, &p).as_slice(),
+        [Effect::Notify { .. }]
+    ));
+    obs.now_ms += p.pickup_ms;
+    assert!(step(&mut ledger, &obs, &p).is_empty());
+    set(&mut obs, A1, TaskState::PickedUp);
+    step(&mut ledger, &obs, &p);
+    assert!(matches!(
+        ledger.findings[&id].status,
+        Status::Resolved { .. }
+    ));
+}

@@ -501,6 +501,13 @@ pub fn routing_failure(outcome: &str, version: i64, input: &Value) -> (String, S
     let refusal = &input["environment_refusal"];
     let environment = refusal["environment"].as_str().unwrap_or("unknown");
     let (cause, words) = match outcome {
+        "not_offered" if refusal["unplaceable"] == true => (
+            "environment_missing_capability",
+            format!(
+                "No single environment allowed by this project provides all requirements ({}). Check the task and route requirements. Admit a compatible environment or arrange an explicit verification handoff. Keep required checks intact.",
+                names(&refusal["needs"]).join(", ")
+            ),
+        ),
         "not_offered" if refusal["allowed"] == false => (
             "environment_not_allowed",
             format!(
