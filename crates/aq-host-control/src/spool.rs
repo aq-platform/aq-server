@@ -15,14 +15,14 @@ const MAX_FILE_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct Spool {
-    dir: PathBuf,
+    pub(crate) dir: PathBuf,
 }
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.to_string())
 }
 
-fn read_bounded(path: &Path) -> io::Result<Vec<u8>> {
+pub(crate) fn read_bounded(path: &Path) -> io::Result<Vec<u8>> {
     use io::Read;
     let mut bytes = Vec::new();
     fs::File::open(path)?

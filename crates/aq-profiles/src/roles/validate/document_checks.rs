@@ -161,6 +161,11 @@ fn check_candidate(r: &mut Report<'_>, c: &super::super::Candidate, field: &str)
         }
     }
     r.harnesses(field, &c.harnesses);
+    if let Some(approval) = &c.routing
+        && let Err(problem) = approval.check(&c.harnesses)
+    {
+        r.add(field, problem);
+    }
     check_candidate_harnesses(r, c, field);
 }
 fn check_candidate_harnesses(r: &mut Report<'_>, c: &super::super::Candidate, field: &str) {
@@ -169,7 +174,10 @@ fn check_candidate_harnesses(r: &mut Report<'_>, c: &super::super::Candidate, fi
         .iter()
         .filter(|h| HARNESSES.contains(&h.as_str()))
     {
-        if !crate::roles::model_allowed(harness, &c.model) {
+        let wrong_local_route = harness == "opencode"
+            && crate::roles::magnitude::reserved(&c.model)
+            && (c.provider != "ollama" || !crate::roles::magnitude::valid(&c.model));
+        if wrong_local_route || !crate::roles::model_allowed(harness, &c.model) {
             r.problems.push(Problem {
                 document: r.document.clone(),
                 field: field.into(),

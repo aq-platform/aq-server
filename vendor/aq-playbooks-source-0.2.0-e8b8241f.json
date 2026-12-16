@@ -2,7 +2,7 @@
   "schema_version": 1,
   "source_repository": "aq-playbooks",
   "source_revision": "e8b8241f85b75f96251db3a7e8ed68ff84cf15a9",
-  "publication_profile": "Exact aq-playbooks protected main containing Scoped playbooks E1 (PR #28), E2 (PR #27) and E3 (PR #29). Plus the local scoped_playbooks S7 runner patch recorded in local_patches.",
+  "publication_profile": "Exact aq-playbooks protected main containing Scoped playbooks E1 (PR #28), E2 (PR #27) and E3 (PR #29). Plus the scoped_playbooks S7 runner and catalog inspection patches recorded in local_patches.",
   "archive_format": "git archive --format=tar e8b8241f85b75f96251db3a7e8ed68ff84cf15a9 Cargo.toml Cargo.lock crates scripts contracts skills/aq-playbook-author docs/implementation/current-catalog-inspection-design.md docs/specs/0003-live-state-only.md docs/implementation/0003-live-state-only.md docs/implementation/0004-playbook-authoring.md docs/aq-host-integration.md docs/steps",
   "archive_sha256": "3181a64e37d164b78d4a4595ad6869aa91f8cf5282983e21dd3e055510293e2c",
   "vendor_root": "vendor/aq-playbooks-e8b8241f",
@@ -2482,8 +2482,8 @@
     {
       "path": "crates/aq-playbooks-postgres/src/snapshot.rs",
       "mode": "100644",
-      "bytes": 10968,
-      "sha256": "0240aa5d630c422aa88f6acefc6d88464086eda721bcfa2c325f221d10da3ad5"
+      "bytes": 11366,
+      "sha256": "3f66ffdd8ceb473a8071051e831d09b1e2945f85e2ad0ad475cb5a814bf597c4"
     },
     {
       "path": "crates/aq-playbooks-postgres/tests/keyed_admission.rs",
@@ -2674,8 +2674,8 @@
     {
       "path": "crates/aq-playbooks-runner/src/catalog_inspection.rs",
       "mode": "100644",
-      "bytes": 12521,
-      "sha256": "cb80bff93d2256c7b2b720842dc3b875ae297605dc27d9baa2181f6707490c2b"
+      "bytes": 12670,
+      "sha256": "8b0932a7276cd8a987ab13fff8bc94b1c2c666c39de9bf1d5d736038fa75bae9"
     },
     {
       "path": "crates/aq-playbooks-runner/src/clock_rebase/deadlines.rs",
@@ -3497,6 +3497,22 @@
           "path": "crates/aq-playbooks-runner/src/inspection.rs",
           "upstream_bytes": 8953,
           "upstream_sha256": "876b54029708135e703486a911e67958c3a58ca7a3dda88fb5b6925ec10ea320"
+        }
+      ]
+    },
+    {
+      "name": "Project-scoped current catalog inspection",
+      "description": "Backport aq-platform/aq-playbooks#32 (fdd769fc8153af693d53008a8f9d6a97bcd95e90). Accept model-validated concrete project scopes with scoped_playbooks enabled and materialize previously unsupported catalogs on the next owned commit.",
+      "files": [
+        {
+          "path": "crates/aq-playbooks-runner/src/catalog_inspection.rs",
+          "upstream_bytes": 12521,
+          "upstream_sha256": "cb80bff93d2256c7b2b720842dc3b875ae297605dc27d9baa2181f6707490c2b"
+        },
+        {
+          "path": "crates/aq-playbooks-postgres/src/snapshot.rs",
+          "upstream_bytes": 10968,
+          "upstream_sha256": "0240aa5d630c422aa88f6acefc6d88464086eda721bcfa2c325f221d10da3ad5"
         }
       ]
     }

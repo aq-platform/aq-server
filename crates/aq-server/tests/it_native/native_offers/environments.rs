@@ -24,6 +24,9 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use uuid::Uuid;
 
+#[path = "environments/hosted_workspace.rs"]
+mod hosted_workspace;
+
 /// The binding allows `confined-worktree`, `web` (node) and `full` (node,
 /// playwright, rust), with `default` as its default environment.
 async fn environments(c: &mut Case, default: &str) {
@@ -531,7 +534,7 @@ async fn docker_local(c: &mut Case) -> aq_selection::InstalledHarness {
     let mut intelligence = config.intelligence.as_ref().unwrap().config.clone();
     intelligence.revision += 1;
     intelligence.qualified_harnesses = vec![harness.clone()];
-    config.intelligence = Some(Arc::new(intelligence.load().unwrap()));
+    selection::replace_startup_registry(&mut config, intelligence.load().unwrap());
     env.state.config = Arc::new(config);
     aq_server::profiled_execution::policies::install(&env.state)
         .await

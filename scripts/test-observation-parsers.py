@@ -3,6 +3,7 @@
 production example catalog: the real Codex and Claude mismatches,
 the happy path after a qualified change, and incompatible inputs."""
 import contextlib
+import copy
 import hashlib
 import importlib.util
 import io
@@ -73,6 +74,31 @@ class ParserDriftTests(unittest.TestCase):
         return code, (json.loads(out.getvalue()) if out.getvalue() else None), err.getvalue()
 
     # ------------------------------------------------------------ check
+
+    def test_runtime_catalog_checks_all_four_engine_versions_without_granting_authority(self):
+        release = CHECK.release(CHECK.DEFAULT_MANIFEST)
+        sources = []
+        for harness, provider in CHECK.CHECK_PROVIDERS.items():
+            parser = CHECK.as_ref(release["parsers"][harness]["parser"])
+            if harness in ("antigravity", "opencode"):
+                parser["version"] = "0.1.0"
+            sources.append(dict(harness=harness, provider=provider,
+                                parsers=[dict(parser=parser, category_claim=parser)]))
+        path = self.dir / "observation_catalog.json"
+        path.write_text(json.dumps(dict(sources=sources, warnings=[])))
+        code, data, err = self.run_check("check", "--catalog", str(path))
+        self.assertEqual(code, 1, err)
+        for h in ("antigravity", "opencode"):
+            row = data["harnesses"][h]
+            self.assertEqual(row["status"], "parser_drift")
+            self.assertIn("worker version 0.0.1-engine, catalog versions 0.1.0", row["drift"])
+            with self.assertRaises(CHECK.Refused):
+                CHECK.qualify(dict(harness=h), release, {}, self.dir)
+        self.assertEqual(data["harnesses"]["opencode"]["provider"], "ollama")
+        self.assertEqual(data["harnesses"]["antigravity"]["provider"], "google")
+        self.assertEqual(self.run_check("check", "--catalog", str(path), "--harness", "codex")[0], 0)
+        path.write_text(json.dumps(dict(observation_catalog=dict(sources=sources))))
+        self.assertEqual(self.run_check("check", "--catalog", str(path))[0], 2)
 
     def test_laptop_worker_parser_must_be_in_the_catalog(self):
         # Use the exact reference from the historical worker without fetching its archive.
@@ -216,6 +242,60 @@ class ParserDriftTests(unittest.TestCase):
         out.write_text(json.dumps(record))
         return out
 
+    def test_codex_per_call_checks_every_distinct_total_against_the_native_last_call(self):
+        release = CHECK.release(CHECK.DEFAULT_MANIFEST)
+        release["parsers"]["codex"]["counter_basis"] = "native_message_call"
+        record = json.loads(self.record().read_text())
+        record["counter_semantics"]["counter_basis"] = "native_message_call"
+        path = self.dir / record["transcript"]["path"]
+        meta, model, _ = map(json.loads, path.read_text().splitlines())
+
+        def verify(rows):
+            data = "".join(json.dumps(row) + "\n" for row in rows).encode()
+            path.write_bytes(data)
+            record["transcript"]["sha256"] = CHECK.sha256(data)
+            return CHECK.qualify(record, release, {"codex": {SELECTED_CLI}}, self.dir)
+
+        def sample(n):
+            return dict(input_tokens=10*n, output_tokens=3*n, cached_input_tokens=2*n,
+                        cache_write_input_tokens=0, reasoning_output_tokens=n, total_tokens=13*n)
+
+        def usage(n):
+            info = dict(total_token_usage=sample(n), last_token_usage=sample(1), last_usage_includes_reasoning=True)
+            return {"type": "event_msg", "payload": {"type": "token_count", "info": info}}
+
+        duplicate = usage(1)
+        duplicate["payload"]["info"]["last_token_usage"] = None
+        rows = [meta, model, {"type": "event_msg", "payload": {"type": "token_count", "info": None}},
+                usage(1), duplicate, usage(2)]
+        self.assertEqual(verify(rows), "codex")
+        self.assertEqual(CHECK.transcript_facts("codex", path.read_bytes(), "native_message_call")["message_usage"], 2)
+        for case in [rows[:3], [meta, model, usage(2)], rows + [usage(1)], [meta, *rows],
+                     [meta, usage(1), model], rows + [{"type": "turn_context", "payload": {"model": "other"}}]]:
+            with self.assertRaises(CHECK.Refused):
+                verify(case)
+        for index, field, value in [
+                (0, "forked_from_id", "another"),
+                (3, "info.total_token_usage", None),
+                (3, "info.last_token_usage", None),
+                (5, "info.last_token_usage", None),
+                (5, "info.last_usage_includes_reasoning", False),
+                (5, "info.last_token_usage.cache_write_input_tokens", None),
+                (5, "info.last_token_usage.reasoning_output_tokens", 0),
+                (5, "info.total_token_usage.cached_input_tokens", 5),
+                (5, "info.total_token_usage.input_tokens", 2**64),
+                (5, "info.total_token_usage.total_tokens", 25),
+                (5, "info.total_token_usage.cache_write_input_tokens", False)]:
+            with self.subTest(index=index, field=field):
+                invalid = copy.deepcopy(rows)
+                obj = invalid[index]["payload"]
+                *keys, name = field.split(".")
+                for key in keys:
+                    obj = obj[key]
+                obj[name] = value
+                with self.assertRaises(CHECK.Refused):
+                    verify(invalid)
+
     def test_a_qualified_release_parser_is_added_beside_the_legacy_entry_with_a_rollback(self):
         code, change, err = self.run_check("--config", str(self.config()), "authorize",
                                            "--qualification", str(self.record()))
@@ -310,6 +390,15 @@ class ParserDriftTests(unittest.TestCase):
         code, report, err = self.verify(self.page(self.event()))
         self.assertEqual(code, 0, err)
         self.assertEqual((report["fresh_events"], report["usage_events"], report["models"]), (1, 1, ["gpt-5.1-codex"]))
+
+    def test_accepted_usage_does_not_hide_fresh_gaps(self):
+        gap = self.event()
+        gap["record"]["body"]["kind"] = {"kind": "gap", "reason": "replay_unavailable"}
+        code, report, _ = self.verify(self.page(self.event()), self.page(gap))
+        self.assertEqual(code, 1)
+        self.assertEqual(report["problems"], ["fresh observations include a source gap"])
+        gap["recorded_at_ms"] = 999
+        self.assertEqual(self.verify(self.page(self.event(), gap))[0], 0)
 
     def test_stale_legacy_or_misattributed_observations_do_not_verify(self):
         cases = {

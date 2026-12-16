@@ -613,6 +613,26 @@ pub async fn hold(
     Ok(())
 }
 
+/// Whether a validated delivery notice calls for a supervisor decision.
+/// Non-delivery notifications retain their existing wake behavior.
+pub async fn notification_wakes(
+    db: &mut PgConnection,
+    origin: Option<ResultReady>,
+) -> Result<bool> {
+    let Some(origin) = origin else {
+        return Ok(true);
+    };
+    let reason: Option<String> = sqlx::query_scalar(
+        "SELECT reason FROM delivery_decisions WHERE result_id=$1 AND task_id=$2 AND decision='held'",
+    )
+    .bind(origin.result_id)
+    .bind(origin.task_id)
+    .fetch_optional(db)
+    .await?
+    .flatten();
+    Ok(reason.as_deref().is_none_or(crate::hold_notice::actionable))
+}
+
 /// The notification for a delivery event is tied to a recorded hold on its current result.
 pub async fn notification(
     db: &mut PgConnection,

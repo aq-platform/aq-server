@@ -45,13 +45,13 @@ impl Context {
     }
 }
 
-static SAVE_GATE: Mutex<()> = Mutex::const_new(());
+pub(crate) static SAVE_GATE: Mutex<()> = Mutex::const_new(());
 
 /// Serialize interface checks through recording an activation. Acquire the local gate
 /// first so concurrent saves do not fill the connection pool while waiting for the lock.
 pub(crate) async fn lock(
     pool: &PgPool,
-) -> crate::Result<(MutexGuard<'static, ()>, Transaction<'_, Postgres>)> {
+) -> crate::Result<(MutexGuard<'static, ()>, Transaction<'static, Postgres>)> {
     let gate = SAVE_GATE.lock().await;
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock($1)")

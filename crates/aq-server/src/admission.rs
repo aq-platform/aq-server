@@ -262,6 +262,7 @@ pub fn classify(path: &str) -> Class {
         path,
         "/v1/worker/observations/batch"
             | "/v1/worker/observations/transport"
+            | "/v1/worker/observations/transport/cursor-gap"
             | "/v1/worker/observations/vm-time"
     ) {
         return Class::Observation;
@@ -509,6 +510,30 @@ fn busy(class: Class, path: &str, message: &'static str, elapsed: Duration) -> R
     }
     response
 }
+// A scoped switch can still commit after this listener stops waiting.
+// In particular, retrying a rollback can select a different predecessor.
+fn playbook_switch(path: &str) -> bool {
+    let path = path
+        .strip_prefix("/v1/supervisor/owner")
+        .or_else(|| path.strip_prefix("/v1/supervisor/admin"))
+        .unwrap_or(path);
+    if let Some(name) = path.strip_prefix("/api/v1/commands/") {
+        return matches!(
+            name,
+            "playbook.source.restore" | "playbook.source.rollback" | "playbook.library.restore"
+        );
+    }
+    let Some(path) = path.strip_prefix("/api/playbooks/") else {
+        return false;
+    };
+    matches!(
+        path.split('/').collect::<Vec<_>>().as_slice(),
+        ["sources", _, "restore" | "rollback"]
+            | [_, "compiles", _, "restore"]
+            | ["library", _, "compiles", _, "restore"]
+    )
+}
+
 async fn gate_inner(
     State(admission): State<Arc<Admission>>,
     request: Request,
@@ -544,6 +569,7 @@ async fn gate_inner(
             arrival.elapsed(),
         );
     };
+    let post = request.method() == axum::http::Method::POST;
     let handled = next.run(request);
     let outcome = match arrival.checked_add(timeout) {
         Some(deadline) => tokio::time::timeout_at(deadline, handled).await,
@@ -558,6 +584,16 @@ async fn gate_inner(
         }
         Err(_) => {
             admission.refused(class, "deadline");
+            if cfg!(feature = "scoped_playbooks") && post && playbook_switch(&path) {
+                let mut response = busy(
+                    class,
+                    &path,
+                    "Request deadline exceeded. The playbook switch may still complete. Check the active run and project bindings before retrying. Each rollback goes back one more version.",
+                    arrival.elapsed(),
+                );
+                response.headers_mut().remove(header::RETRY_AFTER);
+                return response;
+            }
             busy(
                 class,
                 &path,

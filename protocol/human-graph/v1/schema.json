@@ -2916,6 +2916,20 @@
                       "maxLength": 128
                     }
                   },
+                  "sequence": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "required_harnesses": {
+                    "type": "array",
+                    "maxItems": 16,
+                    "items": { "type": "string", "maxLength": 128 }
+                  },
+                  "required_providers": {
+                    "type": "array",
+                    "maxItems": 16,
+                    "items": { "type": "string", "maxLength": 128 }
+                  },
                   "prefer_harnesses": {
                     "type": "array",
                     "maxItems": 64,
@@ -2945,6 +2959,21 @@
                       "stale_after_ms": {
                         "type": "integer",
                         "minimum": 1
+                      },
+                      "qualification": {
+                        "type": "object",
+                        "properties": {
+                          "risk": { "enum": ["low", "medium", "high", "very_high"] },
+                          "locality": { "enum": ["balanced", "prefer_local", "local_only"] },
+                          "capabilities": {
+                            "type": "array",
+                            "maxItems": 12,
+                            "uniqueItems": true,
+                            "items": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$" }
+                          }
+                        },
+                        "required": ["risk", "locality", "capabilities"],
+                        "additionalProperties": false
                       },
                       "required_harnesses": {
                         "type": "array",
@@ -3478,11 +3507,12 @@
           "code": { "const": "delivery_admission_held" },
           "hold_id": { "type": "string", "format": "uuid" },
           "mode": { "enum": ["publish", "queue"] },
+          "result_id": { "type": "string", "format": "uuid", "description": "The current result this hold retains or keeps out of the merge queue" },
           "message": { "type": "string", "minLength": 1, "maxLength": 2048 },
           "blocker_owner": { "$ref": "#/components/schemas/HumanDeliveryHoldActor" },
           "wake_condition": { "type": "string", "minLength": 1, "maxLength": 512 }
         },
-        "required": ["code", "hold_id", "mode", "message", "blocker_owner", "wake_condition"],
+        "required": ["code", "hold_id", "mode", "result_id", "message", "blocker_owner", "wake_condition"],
         "additionalProperties": false
       },
       "HumanResultHoldReason": {
@@ -3698,6 +3728,7 @@
           "observation_expired",
           "invalid_observation",
           "export_unavailable",
+          "export_capacity_busy",
           "export_mismatch"
         ]
       },
@@ -3897,7 +3928,8 @@
             "properties": {
               "code": {
                 "enum": [
-                  "platform_text_missing"
+                  "platform_text_missing",
+                  "hosted_environment_identity_conflict"
                 ]
               },
               "environment": {
@@ -3997,6 +4029,19 @@
               "reason": {
                 "$ref": "#/components/schemas/HumanSourceFailure"
               },
+              "source_code": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "claim_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "stage": {
+                "type": "string",
+                "maxLength": 128
+              },
               "message": {
                 "type": "string",
                 "maxLength": 512
@@ -4008,6 +4053,49 @@
             "required": [
               "code",
               "reason",
+              "message",
+              "recorded_at_ms"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "code": { "const": "route_approval_missing" },
+              "message": { "type": "string", "maxLength": 512 },
+              "recorded_at_ms": { "type": "integer" }
+            },
+            "required": ["code", "message", "recorded_at_ms"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "code": { "const": "route_tool_unavailable" },
+              "tool": { "enum": ["checkout_write", "git_history", "postgres_17", "browser"] },
+              "message": { "type": "string", "maxLength": 512 },
+              "recorded_at_ms": { "type": "integer" }
+            },
+            "required": ["code", "tool", "message", "recorded_at_ms"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "description": "The hosted workspace needs Git Home and a qualified worker with the PostgreSQL 17 template ready on its current boot.",
+            "properties": {
+              "code": {
+                "const": "hosted_workspace_capacity_unavailable"
+              },
+              "message": {
+                "type": "string",
+                "maxLength": 512
+              },
+              "recorded_at_ms": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "code",
               "message",
               "recorded_at_ms"
             ],

@@ -28,6 +28,7 @@ pub use policy::{
     ComparedCommitMetadata,
 };
 pub mod host_ci;
+pub mod project_execution;
 mod protocol;
 pub mod publication_evidence;
 pub mod pull_request_interventions;

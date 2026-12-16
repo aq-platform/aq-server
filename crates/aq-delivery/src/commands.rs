@@ -16,7 +16,7 @@ mod head_ancestry;
 pub mod default_branch_checks;
 mod run;
 use checks::Refresh;
-pub use checks::{CheckRequest, Refreshed};
+pub use checks::{CheckRequest, HeldHead, Refreshed};
 pub use head_ancestry::{HeadEvidence, PR_HEAD_HOLD};
 pub use run::FrozenCommand;
 mod git;
@@ -647,6 +647,18 @@ impl Delivery {
         )
     }
 
+    /// Read a numbered PR, excluding forks. This is an observation only,
+    /// never a receipt that a retained result was delivered.
+    pub async fn task_pull_request(
+        &self,
+        target: &DeliveryTarget,
+        number: u64,
+    ) -> crate::github::GitHubResult<Option<crate::TaskPullRequest>> {
+        self.github
+            .delivery_pull_request(&target.github, number)
+            .await
+    }
+
     /// Read external merge evidence without issuing a merge request.
     pub async fn verified_external_merge(
         &self,
@@ -792,6 +804,11 @@ impl Delivery {
                 MergeRefusal::Invalid => Completion::new("not_mergeable", json!({})),
             }),
             Err(GitHubApiError::NotFound) => done(Completion::refused("no_pull_request")),
+            Err(GitHubApiError::ChecksUnavailable(detail)) => done(Completion {
+                diagnostic: Some("github_checks_unavailable"),
+                detail: Some(detail.to_string()),
+                ..Completion::new("not_mergeable", json!({}))
+            }),
             // On replay the adapter reads the PR and checks its head before any PUT.
             // A rate limit is transient: it retries (paced) instead of a final `unreachable`.
             Err(

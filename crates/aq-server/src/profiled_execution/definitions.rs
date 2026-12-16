@@ -202,15 +202,19 @@ pub async fn retain_required(
 /// Spec 0017 §6.3: the boot config's definitions and template allowlist with
 /// the admitted environment versions, read through one catalog.
 #[cfg(feature = "project_environments")]
-pub async fn catalog<'e>(
-    state: &AppState,
-    db: impl sqlx::PgExecutor<'e>,
-) -> Result<aq_environments::Catalog<'_>, AppError> {
+pub(crate) fn boot_environments(state: &AppState) -> aq_environments::BootEnvironments<'_> {
     let bodies = (state.config.profiled_execution.as_deref()).map(|c| &c.definition_bodies[..]);
     // Generated definitions (provider records) are looked up beside this
     // catalog (`with_generated`); the catalog borrows the boot config only.
     let defs = (bodies.unwrap_or_default().iter()).map(|d| (&d.artifact, d.body.as_str()));
-    let boot = aq_environments::BootEnvironments::new(defs, state.config.templates.as_deref());
+    aq_environments::BootEnvironments::new(defs, state.config.templates.as_deref())
+}
+#[cfg(feature = "project_environments")]
+pub async fn catalog<'e>(
+    state: &AppState,
+    db: impl sqlx::PgExecutor<'e>,
+) -> Result<aq_environments::Catalog<'_>, AppError> {
+    let boot = boot_environments(state);
     // A historical test store, older than migration 0172, has no versions.
     #[cfg(feature = "test-support")]
     if state.store.fixture_profile.is_some_and(|v| v < 172) {

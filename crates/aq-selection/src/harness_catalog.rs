@@ -186,20 +186,34 @@ pub fn validate_antigravity_model_on_route(
 pub const OPENCODE_OLLAMA: &str = "opencode-ollama";
 pub const OPENCODE_OLLAMA_BODY: &str =
     r#"{"harness":"opencode","provider":"ollama","cli_version":"1.18.35","credentials":[]}"#;
-pub fn opencode_ollama_qualification() -> crate::ArtifactRef {
+pub const OPENCODE_MAGNITUDE: &str = "opencode-magnitude";
+pub const OPENCODE_MAGNITUDE_BODY: &str =
+    r#"{"harness":"opencode","provider":"magnitude","cli_version":"1.18.35","credentials":[]}"#;
+fn local_qualification(id: &str, body: &str) -> crate::ArtifactRef {
     crate::ArtifactRef {
-        id: crate::Text::new(OPENCODE_OLLAMA).expect("static id"),
+        id: crate::Text::new(id).expect("static id"),
         version: crate::Text::new("1").expect("static version"),
-        digest: crate::Digest::of(OPENCODE_OLLAMA_BODY.as_bytes()),
+        digest: crate::Digest::of(body.as_bytes()),
     }
+}
+pub fn opencode_ollama_qualification() -> crate::ArtifactRef {
+    local_qualification(OPENCODE_OLLAMA, OPENCODE_OLLAMA_BODY)
+}
+pub fn opencode_magnitude_qualification() -> crate::ArtifactRef {
+    local_qualification(OPENCODE_MAGNITUDE, OPENCODE_MAGNITUDE_BODY)
 }
 
 /// Unknown keys and non-exact references fail closed, including digest drift.
 pub fn resolve_template_qualifications(
     entries: &std::collections::BTreeMap<String, crate::ArtifactRef>,
 ) -> Result<(), HarnessCatalogError> {
-    if entries.iter().all(|(key, reference)| {
-        key == OPENCODE_OLLAMA && *reference == opencode_ollama_qualification()
+    if entries.iter().all(|(key, reference)| match key.as_str() {
+        OPENCODE_OLLAMA => *reference == opencode_ollama_qualification(),
+        OPENCODE_MAGNITUDE => {
+            entries.contains_key(OPENCODE_OLLAMA)
+                && *reference == opencode_magnitude_qualification()
+        }
+        _ => false,
     }) {
         Ok(())
     } else {
@@ -207,13 +221,50 @@ pub fn resolve_template_qualifications(
     }
 }
 
+pub(crate) fn advertises_ollama(harness: &InstalledHarness) -> bool {
+    harness.template_harness_qualifications.get(OPENCODE_OLLAMA)
+        == Some(&opencode_ollama_qualification())
+}
+
+/// An Ollama tag with a reserved name is never evidence of a Magnitude
+/// endpoint. Require the engine qualification on the same worker snapshot.
+fn qualified_magnitude(harness: &InstalledHarness, model: &str) -> bool {
+    aq_profiles::roles::magnitude::valid(model)
+        && harness
+            .template_harness_qualifications
+            .get(OPENCODE_MAGNITUDE)
+            == Some(&opencode_magnitude_qualification())
+}
+
+/// Apply the same local routing rules to suggestions as to placement.
+pub fn opencode_local_models(mut harness: InstalledHarness) -> Vec<String> {
+    if harness.harness != "opencode" || !advertises_ollama(&harness) {
+        return Vec::new();
+    }
+    let mut models = std::mem::take(&mut harness.ollama_models);
+    models.retain(|model| {
+        !aq_profiles::roles::magnitude::reserved(model) || qualified_magnitude(&harness, model)
+    });
+    models
+}
+
 pub fn check_opencode_provider(
     harness: &InstalledHarness,
     provider: &str,
     model: &str,
 ) -> Result<(), &'static str> {
-    let ollama = harness.template_harness_qualifications.get(OPENCODE_OLLAMA)
-        == Some(&opencode_ollama_qualification());
+    let ollama = advertises_ollama(harness);
+    if aq_profiles::roles::magnitude::reserved(model) {
+        return if provider == "ollama"
+            && ollama
+            && qualified_magnitude(harness, model)
+            && harness.ollama_models.iter().any(|m| m == model)
+        {
+            Ok(())
+        } else {
+            Err("node_does_not_advertise_magnitude_model")
+        };
+    }
     match provider {
         "ollama" if !ollama => Err("node_does_not_advertise_opencode_on_ollama"),
         "ollama" if !harness.ollama_models.iter().any(|m| m == model) => {

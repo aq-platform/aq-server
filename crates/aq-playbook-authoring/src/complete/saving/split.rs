@@ -192,3 +192,61 @@ fn a_split_that_changes_a_previous_case_is_a_question_naming_it() {
         asked.owner
     );
 }
+
+#[cfg(feature = "scoped_playbooks")]
+#[test]
+fn scoped_feedback_identifies_the_child_and_intended_replaces_only_named_cases() {
+    let (inputs, old) = previous();
+    let config = Config::default();
+    let refused = check_set(
+        &config,
+        claim("Please describe this task."),
+        &inputs,
+        &Default::default(),
+        vec![],
+    )
+    .err()
+    .unwrap();
+    assert!(!refused.differences.is_empty());
+    for difference in &refused.differences {
+        assert_eq!(
+            difference["playbook_id"],
+            format!("{}.notify", inputs.record.id)
+        );
+        assert_eq!(difference["step_id"], "remind");
+        assert_eq!(difference["field"], "input.body");
+        assert_eq!(difference["expected"], SAME);
+        assert_eq!(difference["actual"], "Please describe this task.");
+    }
+    let accepted = check_set_accepted(
+        &config,
+        claim("Please describe this task."),
+        &inputs,
+        &Default::default(),
+        vec![],
+        refused.differences,
+    )
+    .unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(accepted.parent.case_files.len(), old.len());
+    for case in &accepted.parent.case_files {
+        let prior = old.iter().find(|c| c.name == case.name).unwrap();
+        if case
+            .expect
+            .calls
+            .iter()
+            .any(|c| c.command == "message.send")
+        {
+            assert_eq!(
+                case.expect
+                    .calls
+                    .iter()
+                    .find(|c| c.command == "message.send")
+                    .unwrap()
+                    .input["body"],
+                "Please describe this task."
+            );
+        } else {
+            assert_eq!(case, prior);
+        }
+    }
+}

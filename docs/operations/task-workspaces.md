@@ -138,6 +138,67 @@ account. For hosted qualification, run an approved task that checks out its
 Git sources and executes `psql "$DATABASE_URL" -c 'SHOW server_version' -c 'SELECT 1'`
 against the provisioned PostgreSQL 17 service.
 
+## Hosted Git history and PostgreSQL 17
+
+The `aq-server` project defaults to a read-only Git history mount at
+`/aq/git-source` and a private PostgreSQL 17 instance. Working files stay
+under `/aq/work`. In the server's `[projects]` configuration,
+`hosted_git_postgres_projects` overrides the list of project UUIDs that use
+this default. The owner can set `use_workspace_defaults: false` in a
+`task.needs.set` request to opt out for one task, and use `true` to restore
+the project default. Existing sibling workspace and service requests still
+apply. Include the task's explicit environment needs in that request if
+they should continue to apply.
+
+Use a container execution profile, enable Git delivery for the project,
+and allow `postgres17-canary@2` in the project binding. In
+`[projects.hosted_git_postgres_nodes]`, map each verified node UUID to its
+registered boot UUID after qualifying the rootless multi-UID daemon and
+deploying an aq-worker revision that supports `read_only_git`.
+The operator admits the reviewed PostgreSQL 17 template, configures the
+node's Git Home and `workspace_bind_paths`, and qualifies the runtime as
+`docker_local`. The worker must advertise Git workspace support, list the
+exact admitted definition, and report its template digest ready on the
+same boot.
+AQ holds tasks with `hosted_workspace_capacity_unavailable` while these
+requirements cannot be met.
+
+### Resolve a PostgreSQL environment identity conflict
+
+An offer held with `hosted_environment_identity_conflict` references a
+different definition from one AQ already retained under that name and
+version. Changing workers cannot resolve this conflict. AQ records the
+reason before requesting the Git export.
+
+Migration 0296 handles the specific prebuilt `postgres17-canary@2` image
+whose digest starts with `sha256:c98986ae`. When an earlier definition
+names a different image, the migration copies the affected catalog entry
+to the unused version `postgres17-canary@3`. It keeps the original
+definition, receipts, jobs and project binding intact. It skips existing
+version 3 definitions and bindings. The new entry uses exactly the same
+image and capabilities. The worker reports the latest version and keeps
+any version required by a running attempt.
+
+1. Back up the database and project binding. Drain the affected worker
+   and let current attempts finish.
+2. Verify the catalog entries match in every field except version, including
+   the complete image digest. Confirm a fresh report from the approved
+   worker boot and both the new environment and its derived adapters in
+   inventory. If either version is missing or the entries differ, leave
+   the binding unchanged and investigate the conflicting definitions.
+3. With the owner's approval, use the project binding command with its
+   current revision to replace only `postgres17-canary@2` with
+   `postgres17-canary@3` in `allowed_environments`. A binding that still
+   allows version 2 keeps that pin. Restart scheduling for the drained
+   worker and verify the original task receives one offer with the reviewed
+   Git refs and PostgreSQL service.
+4. To roll back, drain the worker, wait for affected attempts and restore
+   the prior binding through a new guarded revision. Keep all catalog and
+   receipt history. A conflicting version 2 remains held. After migration
+   commits, the server must support state format 296. For a code rollback,
+   deploy a compatible build that retains migration 0296. A format 295
+   server will refuse the upgraded store.
+
 For a local server and dashboard from separate checkouts, build the dashboard with `pnpm build` and use `compose.dashboard.yaml` with `AQ_DASHBOARD_BUNDLE` set to the absolute path of its `dist` directory.
 
 ## Retained source and delivery

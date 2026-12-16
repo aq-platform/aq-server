@@ -567,6 +567,29 @@ async fn typed_subcommands_refuse_mode_mismatches_without_sending() {
     // Owner subcommands that need the admin listener are not sent through the channel.
     let err = fake.run(&["tasks", "list"]).await.unwrap_err();
     assert_eq!(err["code"], "unsupported");
+    // So are the owner's cross-project dependency commands: an agent gains no route.
+    let task = "00000000-0000-4000-8000-000000000020";
+    let project = "00000000-0000-4000-8000-000000000010";
+    for args in [
+        vec!["tasks", "dependencies", "show", task, "--project", project],
+        vec![
+            "tasks",
+            "dependencies",
+            "add",
+            task,
+            "--project",
+            project,
+            "--blocker-project-id",
+            "00000000-0000-4000-8000-000000000030",
+            "--blocker-id",
+            "00000000-0000-4000-8000-000000000040",
+            "--revision",
+            "1",
+        ],
+    ] {
+        let err = fake.run(&args).await.unwrap_err();
+        assert_eq!(err["code"], "unsupported", "{args:?}");
+    }
     assert!(fake.drain().is_empty());
 }
 

@@ -94,6 +94,10 @@ const GRAPH_MUTATIONS: &[(&str, &str)] = &[
         "Task routes require an owner account and configured Graph mutation identity",
     ),
     (
+        "tasks.cross_project_dependencies",
+        "Cross-project links require an owner account and configured Graph mutation identity",
+    ),
+    (
         "tasks.dependencies.add",
         "Dependency changes require an owner account and configured Graph mutation identity",
     ),

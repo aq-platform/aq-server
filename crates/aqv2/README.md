@@ -231,6 +231,10 @@ aq tasks list
 aq tasks list --project PROJECT_UUID --limit 25 --cursor CURSOR
 aq tasks show TASK_UUID --project PROJECT_UUID
 aq tasks create --project PROJECT_UUID --expected-project-revision 1 --title "Write launch notes" --body "Document accepted behavior" --acceptance-criteria "Notes reviewed" --label docs --task-state draft
+aq tasks dependencies show TASK_UUID --project PROJECT_UUID
+aq tasks dependencies list --project PROJECT_UUID --cursor EDGE_UUID
+aq tasks dependencies add TASK_UUID --project PROJECT_UUID --blocker-project-id BLOCKER_PROJECT_UUID --blocker-id BLOCKER_UUID
+aq tasks dependencies remove TASK_UUID --project PROJECT_UUID --edge-id EDGE_UUID --revision 5
 aq decisions list --project PROJECT_UUID --state open
 aq decisions show DECISION_UUID
 aq decisions respond DECISION_UUID --request answer.json
@@ -284,6 +288,51 @@ worker revocation and supervisor message enqueue through the action union.
   IDs, not keys), or the node ID of a legacy node that belongs to no service
   machine (sent as `node:<uuid>`). The server refuses a node of a service
   machine and asks for the machine.
+
+### Cross-project dependencies
+
+`tasks dependencies` calls the owner's cross-project dependency routes,
+`/api/human/projects/{P}/tasks/{ID}/cross-project-dependencies` (GET, POST) and
+`/api/human/projects/{P}/cross-project-dependencies` (GET). It does not use the
+action union. They are documented in
+[`docs/operations/agent-access.md`](../../docs/operations/agent-access.md#cross-project-dependencies).
+The server checks direct owner access, both projects' bindings, the task
+version and any live attempt. Graph refuses cycles, duplicate links and
+closed blockers. The CLI decides none of these.
+
+- `show ID --project P` prints the task's `version`, `can_add` and its links
+  in both directions. `incoming` links block the task, and `outgoing` links
+  point to tasks it blocks. Each link has `edge_id`, `satisfied` and `other`, the
+  linked task with `project_id`, `project_name` and `enabled`. `other` is null when
+  the linked project is not visible. `list --project P` gives every link of the
+  project, with the local `task_id` on each. Pages hold up to 64 links. Pass
+  `next_cursor` back as `--cursor`.
+- `add ID --project P --blocker-project-id BP --blocker-id B` makes `B` in
+  project `BP` block `ID`. `BP` must differ from `P`. A blocker in the same
+  project is refused before sending, with a pointer to
+  `task dependency add`, which is unchanged.
+- `remove ID --project P --edge-id E` removes a link from its dependent, the
+  task whose `show` lists it as `incoming`. For an outgoing link, run it with
+  the other task and project. A link stays removable while `other` is null.
+- `add` and `remove` send `--revision R` (alias `--expected-version`) or the
+  `version` that `show` reads first. Each sends exactly one POST with a fresh
+  operation ID, or with `--operation-id`. On success they print `operation_id`,
+  `edge_id`, `expected_version` and the task's new `version`.
+- Errors carry `operation_id` and `expected_version`. The server's message is
+  never printed:
+  - Exit 11, `dependency_conflict` (409): a cycle, a duplicate link, a closed
+    blocker, a stale version, a disabled project or a live attempt. Read
+    `show` again before retrying.
+  - Exit 12, `dependency_rejected` (400).
+  - Exit 1, `not_found` (404): the project, task, blocker or edge is unavailable.
+  - Exit 14, `owner_only` (403): not a direct owner request. Supervisor
+    delegation is refused.
+  - Exit 10 (5xx), 13 (transport) or 15 (invalid receipt): the outcome is
+    unknown. These print a `recovery` command that repeats the same operation
+    ID and version, which the server replays. These operations are not in
+    `operations show`.
+- Through the channel, `tasks dependencies` is refused like the other owner
+  groups, so agents gain no access.
 
 `workers enroll` and `projects onboard` return `unsupported` without making
 HTTP requests: no action kind serves them, and this CLI does not route around

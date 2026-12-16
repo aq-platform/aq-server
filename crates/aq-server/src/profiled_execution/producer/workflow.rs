@@ -510,16 +510,20 @@ async fn record_source_failure(
         wait_ms = assembly.wait_ms,
         reason = reason.code(), "offer source observation refused"
     );
-    diagnostics.record_with_assembly(Some(refused.task), reason.code(), Some(Box::new(assembly)));
     if crate::role_settings::tables(state) {
         aq_role_settings::refusals::record(
             &state.store.pool,
             refused,
-            &OfferRefusal::SourceObservation { reason },
+            &OfferRefusal::SourceObservation {
+                reason,
+                claim_id: Some(assembly.claim_id),
+                stage: Some(assembly.stage.into()),
+            },
             (state.clock)().timestamp_millis(),
         )
         .await;
     }
+    diagnostics.record_with_assembly(Some(refused.task), reason.code(), Some(Box::new(assembly)));
 }
 
 fn export_error(error: AppError) -> AppError {
@@ -587,6 +591,7 @@ async fn refused_successor(
                     "node_does_not_advertise_opencode_on_ollama"
                         | "node_does_not_advertise_opencode_on_openai"
                         | "node_does_not_advertise_ollama_model"
+                        | "node_does_not_advertise_magnitude_model"
                 )
             })
         })
@@ -638,6 +643,19 @@ async fn refused_successor(
             };
             diagnostics.record(Some(task), reason);
         }
+        skipped.insert(task);
+        return true;
+    }
+    // A sibling can finish publishing and release its task claim between
+    // our fresh assessment and claim_task. Selection re-reads the attempt
+    // count. Skip this stale first attempt and let the next poll assess
+    // the predecessor. Never infer replacement authority from a count.
+    if successor.is_none()
+        && decision.outcome.resolved.is_none()
+        && decision.inputs.budget.attempts_started > 0
+    {
+        let task = decision.inputs.project.lineage.task_id;
+        diagnostics.record(Some(task), "task_assembly_contention");
         skipped.insert(task);
         return true;
     }
@@ -1152,6 +1170,12 @@ async fn offers(
                                 crate::task_workspace_resume::scope_at_poll(state, project, task)
                                     .await?
                                     .blocker(supports_workspace)
+                            && (reason != crate::task_workspace_resume::UNSUPPORTED
+                                || !state
+                                    .config
+                                    .projects
+                                    .hosted_git_postgres_projects
+                                    .contains(&project))
                         {
                             return Ok(Assessment::Blocked(reason));
                         }
@@ -1268,6 +1292,10 @@ async fn offers(
             task: task.task_id,
             project: policy.project_id,
         };
+        #[cfg(feature = "test-support")]
+        if let Some(pause) = &state.store.pause_before_claim {
+            pause.once().await;
+        }
         let claim = match aq_machine_control::offer_assembly::claim_task(
             policy.project_id,
             task.task_id,
@@ -1344,7 +1372,8 @@ async fn offers(
             skipped.insert(task.task_id);
             continue;
         }
-        let enrolled = super::super::delivery_enrolled(state, policy.project_id, task.task_id);
+        let enrolled =
+            super::super::delivery_enrolled(state, policy.project_id, task.task_id).await?;
         let replacement = assessment.replacement().cloned();
         // R6: a successor's hold is recorded against the attempt count read before its refusal.
         let successor = match &replacement {
@@ -1356,18 +1385,73 @@ async fn offers(
             }),
             None => None,
         };
-        let workspace =
+        let mut workspace =
             crate::task_workspace_resume::scope_at_poll(state, policy.project_id, task.task_id)
                 .await?;
+        let metadata = (ready.items.iter())
+            .find(|r| r.revision == task)
+            .map(|r| r.node["metadata"].clone())
+            .ok_or_else(|| refused("ready task metadata missing"))?;
+        workspace.apply_project_defaults(&state.config.projects, policy.project_id, &metadata);
+        #[cfg(feature = "project_environments")]
+        if workspace.read_only_git {
+            let environment = crate::task_workspace_resume::hosted_environment(
+                &record.binding.allowed_environments,
+            );
+            if record
+                .binding
+                .allowed_environments
+                .iter()
+                .any(|e| e == environment)
+                && crate::task_workspace_resume::hosted_definition_conflict(state, environment)
+                    .await?
+            {
+                let refusal = OfferRefusal::HostedEnvironmentIdentityConflict {
+                    environment: environment.into(),
+                };
+                crate::role_settings::offer_refused(
+                    state,
+                    task.task_id,
+                    policy.project_id,
+                    &refusal,
+                )
+                .await;
+                diagnostics.record(Some(task.task_id), refusal.code());
+                skipped.insert(task.task_id);
+                continue;
+            }
+        }
+        if workspace.read_only_git
+            && (!cfg!(feature = "project_environments")
+                || !supports_workspace
+                || !enrolled
+                || state.source_retention.is_none()
+                || state
+                    .config
+                    .delivery
+                    .as_ref()
+                    .is_none_or(|d| d.git_http_socket.is_none())
+                || runtime.backend_kind != Some(aq_selection::BackendKind::DockerLocal)
+                || !modes.contains(&aq_selection::ConfinementMode::Container.capability())
+                || state
+                    .config
+                    .projects
+                    .hosted_git_postgres_nodes
+                    .get(&auth.id())
+                    != Some(&request.identity.boot_id))
+        {
+            let refusal = OfferRefusal::HostedWorkspaceCapacityUnavailable;
+            crate::role_settings::offer_refused(state, task.task_id, policy.project_id, &refusal)
+                .await;
+            diagnostics.record(Some(task.task_id), refusal.code());
+            skipped.insert(task.task_id);
+            continue;
+        }
         if let Some(reason) = workspace.blocker(supports_workspace) {
             diagnostics.record(Some(task.task_id), reason);
             skipped.insert(task.task_id);
             continue;
         }
-        let metadata = (ready.items.iter())
-            .find(|r| r.revision == task)
-            .map(|r| r.node["metadata"].clone())
-            .ok_or_else(|| refused("ready task metadata missing"))?;
         let context = on_heap(|| graph.scheduling_context_current(&task, 1, 1_048_576, state))
             .await
             .map_err(|_| refused("Graph task context read"))?;
@@ -1556,7 +1640,7 @@ async fn offers(
         let repin = (retained.as_ref().map(|r| r.token().request().clone()))
             .filter(|r| r.project_revision != compiled.frozen.project.revision);
         let mut export_owner = None;
-        let mut keep_export = false;
+        let mut invalid_export = false;
         let stop_poll: Result<bool, AppError> = async {
             let mut recovered_main = None;
             let (token, fact) = if let Some(retained) = retained.filter(|_| repin.is_none()) {
@@ -1565,6 +1649,30 @@ async fn offers(
             } else {
                 // Freeze the configured source, or a fresh export of a fixed commit.
                 let fresh = async {
+                    let runtime =
+                        state
+                            .source_retention
+                            .as_ref()
+                            .ok_or(AppError::SourceObservation(
+                                SourceFailure::GitServiceUnavailable,
+                            ))?;
+                    // Queue before observing source or charging quota. Keep the same
+                    // permit through verification so another export cannot take it.
+                    claim.stage("source export reservation");
+                    let bulk = match runtime.bulk().try_acquire() {
+                        Ok(permit) => permit,
+                        Err(_) => {
+                            record_source_failure(
+                                state,
+                                &diagnostics,
+                                refused_task,
+                                &claim,
+                                SourceFailure::ExportCapacityBusy,
+                            )
+                            .await;
+                            runtime.bulk().acquire().await.map_err(|_| AppError::Busy)?
+                        }
+                    };
                     let predecessor = replacement.as_ref().map(|r| r.predecessor);
                     let frozen = &compiled.frozen;
                     claim.stage("initial source read");
@@ -1605,29 +1713,23 @@ async fn offers(
                         frozen,
                     )
                     .map_err(|_| AppError::Internal)?;
-                    // Hold actual capacity through verification. Another operation
-                    // cannot take the slot between the reservation and Git I/O.
-                    let runtime =
-                        state
-                            .source_retention
-                            .as_ref()
-                            .ok_or(AppError::SourceObservation(
-                                SourceFailure::GitServiceUnavailable,
-                            ))?;
-                    let bulk = runtime.bulk().try_acquire().map_err(|_| {
-                        AppError::SourceObservation(SourceFailure::ExportCapacityBusy)
-                    })?;
-                    // Keep this owner through the launch link or fallback release.
+                    // Keep this owner through the launch link or allow a later offer to adopt it.
                     claim.stage("source export ownership");
                     let permit = state
                         .store
                         .offer_export_owners
-                        .try_acquire()
+                        .acquire()
+                        .await
                         .map_err(|_| AppError::Busy)?;
-                    let (owner, operation) =
-                        source_exports::orphans::own_offer(state, operation).await?;
+                    let (owner, operation) = source_exports::orphans::own_scheduled_offer(
+                        state,
+                        operation,
+                        &observed.admission,
+                        task.task_id,
+                        (handoff.is_some() || repin.is_some()).then_some(observed.retention_handle),
+                    )
+                    .await?;
                     export_owner = Some((owner, operation, permit));
-                    keep_export = true;
                     claim.stage("source export reservation");
                     let reserved = on_heap(|| {
                         reservation(state, &compiled, operation, task.task_id, observed, &bulk)
@@ -1641,7 +1743,7 @@ async fn offers(
                             })
                             .await
                             .map_err(|error| {
-                                keep_export = !matches!(error, AppError::Conflict(_));
+                                invalid_export = matches!(error, AppError::Conflict(_));
                                 export_error(error)
                             })?;
                             // A failed commit can leave either a pending row
@@ -1649,7 +1751,6 @@ async fn offers(
                             on_heap(|| source_exports::finalize(state, &token, &fact))
                                 .await
                                 .map_err(export_error)?;
-                            keep_export = false;
                             (token, fact)
                         }
                         source_exports::Reservation::Verified {
@@ -1661,7 +1762,6 @@ async fn offers(
                                 &canonical_verified,
                             )
                             .map_err(export_error)?;
-                            keep_export = false;
                             (reservation, fact)
                         }
                     })
@@ -1741,10 +1841,6 @@ async fn offers(
                 };
                 if let Some(reason) = inventory_renewal::wait(&mut snapshot, read).await? {
                     diagnostics.record(Some(task.task_id), reason);
-                    // Keep the verified export for the next poll, which derives the
-                    // same operation and reuses it instead of repeating a slow export.
-                    // Unclaimed, housekeeping releases it after the orphan grace.
-                    drop(export_owner.take());
                     return Ok(true);
                 }
             }
@@ -1814,7 +1910,7 @@ async fn offers(
                     skipped.insert(task.task_id);
                     return Ok(false);
                 }
-                Err(AppError::Conflict(reason)) if reason.starts_with(compose::INELIGIBLE) => {
+                Err(AppError::Conflict(reason)) if not_offered(&reason) => {
                     diagnostics.record(Some(task.task_id), "composition_refused");
                     skipped.insert(task.task_id);
                     return Ok(false);
@@ -1932,7 +2028,7 @@ async fn offers(
                 let inspection = on_heap(|| profiled_base::inspect_retained(state, &token, &fact))
                     .await
                     .map_err(|error| {
-                        keep_export = matches!(error, AppError::UpdatesUnavailable(_));
+                        invalid_export = matches!(error, AppError::Conflict(_));
                         export_error(error)
                     })?;
                 // Publish only while the owner lock still fences orphan cleanup:
@@ -1952,16 +2048,6 @@ async fn offers(
                     tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
                     offer = on_heap(publish).await;
                 }
-                // The offer can expire before the inspection does, or while
-                // publication waits for locks. Keep only the immutable export.
-                // The next poll must rebuild the offer and inspect it again.
-                keep_export = matches!(
-                    offer,
-                    Ok(publication::Outcome::Expired)
-                        | Err(AppError::SourceObservation(
-                            SourceFailure::ObservationExpired
-                        ))
-                );
                 offer
             };
             let offer = Box::pin(assemble).await;
@@ -2010,6 +2096,20 @@ async fn offers(
                     diagnostics.record(Some(task.task_id), "publication_unavailable");
                     return Ok(true);
                 }
+                #[cfg(feature = "project_environments")]
+                publication::Outcome::HostedWorkspaceUnavailable => {
+                    let refusal = OfferRefusal::HostedWorkspaceCapacityUnavailable;
+                    crate::role_settings::offer_refused(
+                        state,
+                        task.task_id,
+                        policy.project_id,
+                        &refusal,
+                    )
+                    .await;
+                    diagnostics.record(Some(task.task_id), refusal.code());
+                    skipped.insert(task.task_id);
+                    return Ok(false);
+                }
                 publication::Outcome::TaskBlocked(reason) => {
                     diagnostics.record(Some(task.task_id), reason);
                     skipped.insert(task.task_id);
@@ -2041,11 +2141,10 @@ async fn offers(
         }
         .await;
         if let Some((owner, operation, _permit)) = export_owner {
-            if keep_export {
-                // Keep the immutable intent charged until a later owning poll
-                // can replay it, or the existing orphan policy settles it.
-                owner.rollback().await.map_err(db)?;
-            } else {
+            // Release only an export Git refused. A valid one stays charged for
+            // the next offer on this base to adopt; orphan reconciliation settles
+            // it if no offer does.
+            if invalid_export {
                 claim.stage("source export release");
                 on_heap(|| {
                     source_exports::orphans::release_offer(
@@ -2056,6 +2155,8 @@ async fn offers(
                     )
                 })
                 .await?;
+            } else if let Err(error) = owner.rollback().await {
+                tracing::warn!(%operation, %error, "source export ownership rollback failed");
             }
         }
         if stop_poll? {

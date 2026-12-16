@@ -1,4 +1,9 @@
 //! Project/task fences for approval of publication and queue admission.
+use crate::{
+    DeliveryError,
+    commands::{DeliveryTarget, GitTarget, onboarded_target},
+    external_merge, retained_publication,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::PgConnection;
@@ -30,6 +35,13 @@ pub struct Revision {
 pub struct Task {
     pub project: Uuid,
     pub task: Uuid,
+}
+
+/// A closed PR can be reviewed against this receipt, never dispatched.
+pub struct ExternalRevision {
+    pub receipt: external_merge::Exact,
+    pub identity: retained_publication::Identity,
+    pub target: DeliveryTarget,
 }
 
 impl Task {
@@ -66,13 +78,92 @@ impl Task {
             result_id,
             ..Revision::default()
         };
-        if let Some(result) = result_id
-            && let Some((number, head)) = self.published_revision(db, result).await?
-        {
-            revision.pull_request = Some(number);
-            revision.published_head = Some(head);
+        if let Some(result) = result_id {
+            if let Some((number, head)) = self.published_revision(db, result).await? {
+                revision.pull_request = Some(number);
+                revision.published_head = Some(head);
+            } else if let Some(merged) = self.external_revision(db, result, None).await? {
+                revision.pull_request = Some(merged.receipt.pull_request);
+                revision.published_head = Some(merged.identity.head);
+            }
         }
         Ok(revision)
+    }
+
+    /// Use the exact external receipt for the held revision. A prior release
+    /// already identifies its tuple even if the hold predates publication or
+    /// an older merge operation still has a running host row. Each hold still
+    /// needs its own approval for that tuple.
+    pub async fn external_revision(
+        self,
+        db: &mut PgConnection,
+        result: Uuid,
+        waiting: Option<Uuid>,
+    ) -> sqlx::Result<Option<ExternalRevision>> {
+        let row: Option<(String, Uuid)> = sqlx::query_as(
+            "SELECT r.report_digest,g.repository_id FROM delivery_external_merges x
+             JOIN delivery_merge_evidence m USING(operation_id)
+             JOIN delivery_external_merge_replays q USING(operation_id)
+             JOIN profiled_result_reports r ON r.report_id=x.report_id
+             JOIN delivery_pull_requests p ON p.task_id=x.task_id
+             JOIN delivery_git_grants g ON g.attempt_id=x.attempt_id
+             JOIN project_execution_bindings b ON b.project_id=m.project_id
+             WHERE b.deleted IS NULL AND b.paused IS NULL AND x.report_id=$1 AND x.task_id=$2 AND m.project_id=$3
+               AND p.state='merged' AND p.number=m.pull_request AND p.checks_head=m.expected_head_sha
+               AND (
+                 ($4::uuid IS NULL AND EXISTS (SELECT 1 FROM delivery_admission_holds h
+                   JOIN delivery_admission_releases r USING(hold_id)
+                   WHERE h.project_id=m.project_id AND h.task_id=x.task_id AND h.mode='queue'
+                     AND r.result_id=x.report_id AND r.pull_request=m.pull_request
+                     AND r.published_head=m.expected_head_sha))
+                 OR (
+                   (SELECT bool_and(h.activation=jsonb_build_object(
+                        'result_id',x.report_id,'pull_request',m.pull_request,'published_head',m.expected_head_sha))
+                    FROM delivery_admission_holds h
+                    WHERE h.project_id=m.project_id AND h.task_id=x.task_id AND h.mode='queue')
+                   AND NOT EXISTS (SELECT 1 FROM playbook_host_operations o
+                       WHERE o.subject_id=$2::uuid::text AND o.command_name='pull_request.merge'
+                         AND o.request#>>'{result_ready,result_id}'=$1::uuid::text
+                         AND o.status='running' AND NOT o.request?'external_merge_replay'
+                         AND o.operation_id IS DISTINCT FROM $4)
+                 )
+               )
+             FOR SHARE OF b,p",
+        )
+        .bind(result).bind(self.task).bind(self.project).bind(waiting)
+        .fetch_optional(&mut *db).await?;
+        let Some((digest, repository_id)) = row else {
+            return Ok(None);
+        };
+        let identity = match retained_publication::identity(
+            &mut *db,
+            self.project,
+            result,
+            &digest,
+            repository_id,
+        )
+        .await
+        {
+            Ok(id) => id,
+            Err(DeliveryError::Database(e)) => return Err(e),
+            _ => return Ok(None),
+        };
+        let git = GitTarget {
+            repository_id,
+            binding_generation: identity.binding_generation,
+        };
+        let Some(target) = onboarded_target(&mut *db, self.project, git).await? else {
+            return Ok(None);
+        };
+        match external_merge::exact(db, &identity, &target).await {
+            Ok(Some(receipt)) => Ok(Some(ExternalRevision {
+                receipt,
+                identity,
+                target,
+            })),
+            Err(DeliveryError::Database(e)) => Err(e),
+            _ => Ok(None),
+        }
     }
 
     pub async fn published_revision(
@@ -103,6 +194,7 @@ impl Task {
              LEFT JOIN delivery_branch_refreshes r ON r.task_id=p.task_id AND r.project_id::text=$2
                AND r.result_head=b.head
              WHERE p.task_id=$1 AND p.state='open' AND b.head IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM delivery_external_merges WHERE report_id=$3::text::uuid)
                AND EXISTS (
                    SELECT 1 FROM playbook_host_operations o
                    WHERE o.subject_id=$1::uuid::text AND o.request->>'project'=$2

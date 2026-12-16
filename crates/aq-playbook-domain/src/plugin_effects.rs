@@ -2,7 +2,7 @@
 use crate::{Error, Namespace, Result, digest, host_values::HostResult, stable_id};
 use aq_playbook_host::{
     model::{EventEnvelope, canonical_bytes},
-    plugins::{Call, Invocation, Plugin, Response},
+    plugins::{Call, Invocation, Plugin, Response, validate_output},
     runner::Intent,
 };
 use chrono::{DateTime, Utc};
@@ -69,15 +69,7 @@ pub async fn invoke(
                 })
                 .collect::<Option<Vec<_>>>();
             match validated {
-                Some(validated)
-                    if intent
-                        .command
-                        .outcomes
-                        .get(&outcome)
-                        .is_some_and(|schema| schema.validate(&output).is_ok())
-                        && canonical_bytes(&output)
-                            .is_ok_and(|bytes| bytes.len() <= intent.command.max_payload_bytes) =>
-                {
+                Some(validated) if validate_output(&intent.command, &outcome, &output).is_ok() => {
                     events = validated;
                     (HostResult { outcome, output }, false)
                 }

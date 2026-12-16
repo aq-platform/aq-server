@@ -10,10 +10,7 @@ use uuid::Uuid;
 
 /// Placement refuses a node whose used share is strictly above this.
 pub const REFUSE_ABOVE_BPS: i32 = 8500;
-/// A `storage.pressure` episode opens when usage reaches this share.
-pub const OPEN_AT_BPS: i32 = 8000;
-/// An open `storage.pressure` episode resolves once usage drops below this.
-pub const RESOLVE_BELOW_BPS: i32 = 7500;
+pub use aq_notification_service::sources::{OPEN_AT_BPS, RESOLVE_BELOW_BPS};
 /// Subject of the central host's own report.
 pub const CENTRAL: &str = "central";
 /// Central state root sampled with statvfs.

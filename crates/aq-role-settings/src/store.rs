@@ -168,7 +168,6 @@ fn stored_selection_defaults(value: Option<serde_json::Value>) -> Result<Selecti
 pub async fn settings(pool: &PgPool) -> Result<Settings> {
     read_settings(&mut *pool.acquire().await?, Lock::None).await
 }
-#[cfg(feature = "research_loops")]
 pub async fn profiled_project_limit(conn: &mut PgConnection) -> Result<usize> {
     Ok(read_settings(conn, Lock::Share)
         .await?
@@ -279,7 +278,7 @@ async fn activate(
 mod mutation;
 pub mod settings_backend;
 mod values;
-pub use mutation::{apply, apply_referenced};
+pub use mutation::{apply, apply_referenced, save_delivery_document_in};
 
 /// Create or replace one document. `expected_revision` is the document's
 /// revision as last read, 0 when it does not exist yet.

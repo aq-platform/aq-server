@@ -161,7 +161,9 @@ impl TaskWork<'_> {
             return None;
         }
         let now = (self.state.clock)().timestamp_millis();
+        let boot = crate::profiled_execution::definitions::boot_environments(self.state);
         let scope = WorkerScope {
+            boot: Some(&boot),
             projects: &self.state.config.projects,
             offline_after_secs: self.state.config.workers.offline_after_secs,
         };
@@ -170,23 +172,24 @@ impl TaskWork<'_> {
             .execute(&mut *tx)
             .await
             .ok()?;
-        let capacity = environment_capacity::read(&mut tx, binding, scope, environment, now)
+        let workspace = crate::task_workspace_resume::scope(&mut tx, binding.project_id, self.id)
             .await
-            .inspect_err(|error| tracing::warn!(task = %self.id, ?error, "environment eligibility unavailable"))
             .ok()?;
+        let capacity = environment_capacity::read(
+            &mut tx,
+            binding,
+            scope,
+            environment,
+            workspace.service_needs(),
+            now,
+        )
+        .await
+        .inspect_err(
+            |error| tracing::warn!(task = %self.id, ?error, "environment eligibility unavailable"),
+        )
+        .ok()?;
         tx.commit().await.ok()?;
-        if capacity.reporting_nodes == 0 {
-            return Some(previous);
-        }
-        (capacity.eligible_nodes == 0).then(|| {
-            json!({
-                "code": "environment_workers_ineligible",
-                "environment": environment,
-                "capacity": capacity,
-                "message": format!("Workers report environment `{environment}`. {}.", capacity.message()),
-                "observed_at_ms": now,
-            })
-        })
+        capacity.hold(previous, workspace.service_needs(), now)
     }
     async fn role_hold(&self, node: &Value) -> Result<Option<Value>> {
         // Spec 0014 §5.5: a task whose effective role is disabled or gone is held.
@@ -353,6 +356,7 @@ impl TaskWork<'_> {
                     "code": "delivery_admission_held",
                     "hold_id": hold["hold_id"],
                     "mode": hold["mode"],
+                    "result_id": hold["current_revision"]["result_id"],
                     "message": hold["reason"],
                     "blocker_owner": hold["owner"],
                     "wake_condition": hold["release_condition"],
@@ -396,10 +400,22 @@ impl TaskWork<'_> {
             },
         );
         if let Some(summary) = &summary {
+            // A caller with access to only one workspace receives the
+            // blocker counts but no task IDs from other workspaces.
+            if summary.unsatisfied_count() > 0 && readiness["state"] == "ready" {
+                readiness["state"] = json!("waiting");
+            }
             readiness["blocker_counts"] = summary.counts();
         }
         if let Some(supervised) = supervised {
             readiness["recovery"] = supervised;
+        } else if open
+            && supervised_recovery_available
+            && readiness["state"] == "held"
+            && let Some(review) =
+                super::task_execution::recovery_notice::review(pool, p, id).await?
+        {
+            readiness["recovery"] = review;
         }
         let route_policy = aq_routing::CompactRoute::from_metadata(&raw["node"]["metadata"])
             .ok()
@@ -551,6 +567,7 @@ pub(super) async fn history(
         kind: format!("history:{id}"),
         limit: HISTORY_LIMIT,
         q: None,
+        label: None,
     };
     let mut query = vec![("limit".to_owned(), HISTORY_LIMIT.to_string())];
     if let Some(token) = q.cursor {

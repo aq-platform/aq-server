@@ -4,7 +4,7 @@ use axum::{
     http::{Request, StatusCode},
 };
 
-fn request() -> Value {
+pub(super) fn request() -> Value {
     json!({"operation_id":Uuid::new_v4(),"published_head":MAIN,
         "reason":"The retained change shipped on main"})
 }
@@ -29,7 +29,7 @@ async fn owner(f: &Fixture, path: String, body: &Value) -> (StatusCode, Value) {
     .await
 }
 
-async fn settle(f: &Fixture, attempt: Uuid, body: &Value) -> (StatusCode, Value) {
+pub(super) async fn settle(f: &Fixture, attempt: Uuid, body: &Value) -> (StatusCode, Value) {
     owner(
         f,
         format!("/api/execution/attempts/{attempt}/external-settlement"),

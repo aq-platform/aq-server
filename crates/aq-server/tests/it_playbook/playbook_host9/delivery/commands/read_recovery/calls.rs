@@ -156,6 +156,19 @@ async fn install(h: &D, driver: &Driver, command: &str, depth: usize) -> u64 {
     active["revision"].as_u64().unwrap()
 }
 
+async fn automatic(h: &D, driver: &Driver, command: &str, depth: usize) {
+    if !cfg!(feature = "scoped_playbooks") {
+        install(h, driver, command, depth).await;
+        return;
+    }
+    for artifact in family(command, depth) {
+        let mut source = builtin::delivery(false);
+        source.binding = artifact.content.playbook.id.clone();
+        source.id = source.binding.trim_start_matches("aq.").into();
+        save(h, source, &artifact).await;
+    }
+}
+
 async fn manual(h: &D, driver: &Driver, p: Pending, revision: u64) -> String {
     let prepared = driver.service.prepare(h.f.actor, PrepareRequest {
         request_id: Uuid::new_v4(), grant_id: h.grant, grant_revision: 1,
@@ -204,12 +217,13 @@ async fn publication_is_recorded_from_parent_child_grandchild_and_manual_runs() 
     let (h, _) = harness().await;
     let driver = open_driver(&h).await;
     for (depth, by_hand) in [(0, false), (1, false), (2, false), (0, true)] {
-        let revision = install(&h, &driver, "branch.publish", depth).await;
         let (task, p) = h.stopped(h.scope.project_id, "success");
         let root = if by_hand {
+            let revision = install(&h, &driver, "branch.publish", depth).await;
             h.port.pending.lock().unwrap().clear();
             Some(manual(&h, &driver, p, revision).await)
         } else {
+            automatic(&h, &driver, "branch.publish", depth).await;
             None
         };
         let (run, status, request) = recorded(&h, &driver, "branch.publish", task).await;
@@ -279,7 +293,7 @@ async fn child_delivery_commands_use_the_result_they_name_or_resolve() {
 async fn parent_policy_hold_records_the_child_host_refusal() {
     let (h, _) = harness().await;
     let driver = open_driver(&h).await;
-    install(&h, &driver, "work.read", 1).await;
+    automatic(&h, &driver, "work.read", 1).await;
     let (task, p) = h.stopped(h.scope.project_id, "success");
     *h.routing.unavailable.lock().unwrap() = true;
     let (run, status, _) = recorded(&h, &driver, "work.hold", task).await;

@@ -21,6 +21,16 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             "Run a bounded shell command on the AQ host as the dedicated host user. Global supervisor only, off until the owner enables host_exec_enabled in Settings. Supply a reason and operation_id. Repeat the same request to recover its result.",
         )
     },
+    owner_write(
+        "observation.transport.recover",
+        "observation.transport.admin",
+        "Record the lost observation sequence range and advance a node's server cursor to its worker's acknowledged cursor. Owner only. Repeat the same operation_id and evidence to retrieve the original receipt.",
+        post_route(
+            "/api/observations/transport/recover",
+            &[],
+            r#"{"type":"object","additionalProperties":false,"required":["operation_id","reason","gap"],"properties":{"operation_id":{"type":"string","format":"uuid"},"reason":{"type":"string","minLength":1,"maxLength":2048},"gap":{"type":"object","additionalProperties":false,"required":["node_id","owner_id","store_id","admitted_boot_id","server_owner_revision","worker_owner_revision","server_through","worker_acknowledged_through"],"properties":{"node_id":{"type":"string","format":"uuid"},"owner_id":{"type":"string","format":"uuid"},"store_id":{"type":"string","format":"uuid"},"admitted_boot_id":{"type":"string","format":"uuid"},"server_owner_revision":{"type":"integer","minimum":2},"worker_owner_revision":{"type":"integer","minimum":2},"server_through":{"type":"integer","minimum":0},"worker_acknowledged_through":{"type":"integer","minimum":0},"retained":{"type":["object","null"],"additionalProperties":false,"required":["first","last"],"properties":{"first":{"type":"integer","minimum":1},"last":{"type":"integer","minimum":1}}}}}}}"#,
+        ),
+    ),
     owner_write("observation.parser.upload", "intelligence.admin", "Stage bounded archive or transcript chunks for parser qualification; actor-bound and retryable by upload_id and byte_offset; returns next_offset", post_route("/api/intelligence/parsers/upload", &[], r#"{"type":"object","additionalProperties":false,"required":["upload_id","kind","byte_offset","data_base64"],"properties":{"upload_id":{"type":"string","format":"uuid"},"kind":{"enum":["archive","transcript"]},"byte_offset":{"type":"integer","minimum":0},"data_base64":{"type":"string","maxLength":32768,"description":"At most 24576 decoded bytes; retry identical bytes at the same offset"}}}"#)),
 
     read("observation.parser.check", "intelligence.admin", TargetRule::Own, "Report parser drift per harness for every enrolled worker revision against the effective catalog; unknown releases require registration").with_owner(Some(post_route("/api/intelligence/parsers/check", &[], r#"{"type":"object","additionalProperties":false,"properties":{},"required":[]}"#))),
@@ -106,34 +116,14 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             "/api/projects/{project_id}/tasks/{task_id}/delivery-holds",
             &[("project_id", "project_id"), ("task_id", "task_id")],
         ))),
-    read(
-        "performance.delivery.show",
-        "dashboard.read",
-        P,
-        "Read the project default or work-class delivery reporting preference",
-    )
-    .with_owner(Some(Route::get(
-        "/api/settings/performance/delivery/{id}",
-        &[("id", "project_id")],
-    ))),
-    owner_write(
-        "performance.delivery.set",
-        "project.admin",
-        "Set a delivery reporting preference (single-PR milestone for target merges), or restore inheritance with a null definition",
-        post_route(
-            "/api/settings/performance/delivery/{id}",
-            &[("id", "project_id")],
-            r#"{"type":"object","additionalProperties":false,"required":["project_id","operation_id","expected_revision","definition"],"properties":{"project_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid"},"expected_revision":{"type":"integer","minimum":0},"work_class":{"type":"string","minLength":1,"maxLength":128},"definition":{"oneOf":[{"type":"null"},{"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"enum":["not_tracked","confirmed_completion"]}}},{"type":"object","additionalProperties":false,"required":["kind","repository_id","target_ref"],"properties":{"kind":{"const":"target_branch_merge"},"repository_id":{"type":"string","format":"uuid"},"target_ref":{"type":"string","pattern":"^refs/heads/","maxLength":255}}}]}}}"#,
-        ),
-    ),
     owner_write(
         "project.set",
         "project.admin",
-        "Create a project or replace its binding (repository, profiles, limits, publication)",
+        "Create a project at expected_revision 0; use settings.set project.<id>.binding for edits",
         post_route(
             "/api/projects/{id}",
             &[("id", "project_id")],
-            r#"{"type":"object","additionalProperties":false,"required":["project_id","operation_id","expected_revision","binding"],"properties":{"project_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"expected_revision":{"type":"integer","minimum":0,"description":"The project's current revision; 0 creates it"},"binding":{"type":"object","description":"The whole binding, as project.show returns it; its project_id must be this project"}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["project_id","operation_id","expected_revision","binding"],"properties":{"project_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"expected_revision":{"type":"integer","minimum":0,"description":"Must be 0 to create; use settings.set project.<id>.binding for edits"},"binding":{"type":"object","description":"The whole binding, as project.show returns it; its project_id must be this project"}}}"#,
         ),
     ),
     owner_write(
@@ -237,16 +227,6 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         ),
     ),
     owner_write(
-        "supervisor.set",
-        "supervisor.control",
-        "Turn a supervisor on or off and choose the profile it runs on",
-        post_route(
-            "/api/supervisors/{id}/control",
-            &[("id", "conversation_id")],
-            r#"{"type":"object","additionalProperties":false,"required":["conversation_id","operation_id","expected_revision","enabled"],"properties":{"conversation_id":{"type":"string","format":"uuid","description":"The supervisor's conversation, as supervisor.list shows it"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"expected_revision":{"type":"integer","minimum":0},"enabled":{"type":"boolean"},"intelligence_profile":{"type":"object","additionalProperties":false,"required":["profile_id","candidate_id"],"description":"A level and one of its candidates","properties":{"profile_id":{"type":"string","description":"The level document's id"},"candidate_id":{"type":"string","description":"provider:model:reasoning, as the list shows it"}}}}}"#,
-        ),
-    ),
-    owner_write(
         "server.restart",
         "server.admin",
         "Restart the AQ server through the host (global supervisor and owner). Off until the owner turns it on in Settings (supervisor.server_restart_enabled). Running attempts keep running and their workers reconnect; the server reloads what it reads at startup, such as provider credentials. Refused while another restart or deploy is in progress and during the cool-down; answers 202 with the operation, and server.status then shows the new boot",
@@ -294,16 +274,6 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             "/api/manual-agents/{id}/stop",
             &[("id", "session_id")],
             r#"{"type":"object","additionalProperties":false,"required":["session_id","operation_id"],"properties":{"session_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"}}}"#,
-        ),
-    ),
-    owner_write(
-        "session.manual.slots.set",
-        "worker.admin",
-        "Set how many hand-started sessions a worker offers a project",
-        post_route(
-            "/api/manual-agents/workers/{node}/projects/{project}/slots",
-            &[("node", "node_id"), ("project", "project_id")],
-            r#"{"type":"object","additionalProperties":false,"required":["node_id","project_id","operation_id","expected_revision","slots"],"properties":{"node_id":{"type":"string","format":"uuid"},"project_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"expected_revision":{"type":"integer","minimum":0},"slots":{"type":"integer","minimum":0,"maximum":1024}}}"#,
         ),
     ),
     owner_write(

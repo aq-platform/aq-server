@@ -39,6 +39,11 @@ pub struct Config {
         deserialize_with = "crate::intelligence::config::deserialize_registry"
     )]
     pub intelligence: Option<std::sync::Arc<crate::intelligence::config::LoadedRegistry>>,
+    /// Optional exact, existing AG bundle qualification for the additional
+    /// native terminal recipe. The headless adapter remains independently valid.
+    #[cfg(feature = "provider_records")]
+    #[serde(default)]
+    pub antigravity_native_terminal_for: Option<aq_selection::ArtifactRef>,
     /// Spec 0022 §2: the registry and definitions generated from provider
     /// records, rebuilt at the admission fence. Never configured.
     #[cfg(feature = "provider_records")]
@@ -179,7 +184,7 @@ impl Default for EnrollmentConfig {
 pub struct WorkersConfig {
     pub heartbeat_interval_secs: u64,
     pub offline_after_secs: u64,
-    /// Silence between harness output/events before H3 requests a stop and hold.
+    /// Initial global.stall_limits.harness_silence_secs; stored Settings take precedence.
     pub harness_silence_secs: u64,
     /// `[workers.heartbeat_log]`: rolling deletion of the heartbeat log.
     pub heartbeat_log: aq_row_retention::HeartbeatLog,
@@ -535,6 +540,8 @@ mod tests {
             templates: None,
             #[cfg(feature = "project_environments")]
             environment_base: None,
+            #[cfg(feature = "provider_records")]
+            antigravity_native_terminal_for: None,
             #[cfg(feature = "provider_records")]
             provider_records: Default::default(),
             #[cfg(feature = "provider_records")]

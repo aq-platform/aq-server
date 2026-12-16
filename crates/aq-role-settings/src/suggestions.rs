@@ -68,13 +68,18 @@ pub fn read(path: Option<&Path>) -> Vec<Harness> {
         .collect()
 }
 
-/// Ollama suggestions are inventory facts, never host-tool cache presets.
+/// Local OpenCode suggestions come from authenticated worker inventories.
 pub fn with_ollama(
     mut harnesses: Vec<Harness>,
     models: impl IntoIterator<Item = String>,
 ) -> Vec<Harness> {
     for harness in &mut harnesses {
-        harness.models.retain(|model| model.provider != "ollama");
+        harness.models.retain(|model| {
+            model.provider != "ollama"
+                && !(harness.harness == "opencode"
+                    && (model.provider == "magnitude"
+                        || aq_profiles::roles::magnitude::reserved(&model.model)))
+        });
     }
     let mut models: Vec<_> = models.into_iter().collect();
     models.sort();
@@ -92,11 +97,20 @@ pub fn with_ollama(
             });
         harnesses[index]
             .models
-            .extend(models.into_iter().map(|model| Model {
-                provider: "ollama".into(),
-                model,
-                source: Some("Node Ollama inventory".into()),
-                observed_at: None,
+            .extend(models.into_iter().map(|model| {
+                Model {
+                    provider: "ollama".into(),
+                    source: Some(
+                        if aq_profiles::roles::magnitude::valid(&model) {
+                            "Node Magnitude inventory"
+                        } else {
+                            "Node Ollama inventory"
+                        }
+                        .into(),
+                    ),
+                    model,
+                    observed_at: None,
+                }
             }));
     }
     harnesses
@@ -181,6 +195,31 @@ mod ollama_tests {
         );
         assert!(result[0].models.iter().all(|m| m.provider == "ollama"));
         assert!(with_ollama(cached, [])[0].models.is_empty());
+    }
+    #[test]
+    fn magnitude_cannot_return_from_a_stale_discovery_cache() {
+        let model = "magnitude/hf:magnitudedev/a/model.gguf";
+        let cached = vec![Harness {
+            harness: "opencode".into(),
+            models: ["ollama", "magnitude", "openai"]
+                .into_iter()
+                .map(|provider| Model {
+                    provider: provider.into(),
+                    model: model.into(),
+                    source: None,
+                    observed_at: None,
+                })
+                .collect(),
+        }];
+        assert!(with_ollama(cached.clone(), [])[0].models.is_empty());
+        let result = with_ollama(cached, [model.into(), model.into(), "qwen3.5:9b".into()]);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].models.len(), 2);
+        assert_eq!(result[0].models[0].model, model);
+        assert_eq!(
+            result[0].models[0].source.as_deref(),
+            Some("Node Magnitude inventory")
+        );
     }
     #[test]
     fn work_view_names_the_node_and_unadvertised_route() {

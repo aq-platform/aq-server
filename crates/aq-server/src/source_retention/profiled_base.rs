@@ -506,6 +506,7 @@ async fn inspect_retained_inner(
     let end = stamp(state)?;
     let expires = start.checked_add(30_000).ok_or_else(refused)?;
     if end < start || end >= expires {
+        // The observation expired. Retry the read using the same verified export.
         return Err(pending());
     }
     let observation = RetentionObservation {
@@ -557,6 +558,7 @@ impl ChunkRange {
     }
 }
 /// Bounded I/O; route fences authority/retention and workers verify the whole artifact digest.
+/// The file gate lets workers download a linked base while offer exports queue for bulk I/O.
 pub(crate) async fn read_chunk(
     state: &AppState,
     linked: &LinkedExport,
@@ -569,7 +571,6 @@ pub(crate) async fn read_chunk(
         return Err(refused());
     }
     let rt = runtime(state)?;
-    let _bulk = rt.bulk.try_acquire().map_err(|_| pending())?;
     let slot = file_slot()?;
     let root = rt.config.git_root.clone();
     let fact = fact.clone();

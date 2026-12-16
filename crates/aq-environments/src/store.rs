@@ -43,6 +43,27 @@ pub(crate) async fn versions<'e>(db: impl sqlx::PgExecutor<'e>) -> sqlx::Result<
     .await?;
     rows.into_iter().map(version).collect()
 }
+/// Exact canonical bytes of one version for preflight checks. A poll does not
+/// need to load the entire catalog or derive unrelated harness adapters.
+pub async fn admitted_definition(
+    db: &sqlx::PgPool,
+    id: &str,
+    revision: &str,
+) -> sqlx::Result<Option<(Digest, String)>> {
+    let row: Option<Row> = sqlx::query_as(
+        "SELECT environment_id,version,template_digest,image,provides,platform_text,toolchain,harnesses,warm
+         FROM environment_versions WHERE environment_id=$1 AND version=$2",
+    )
+    .bind(id)
+    .bind(revision)
+    .fetch_optional(db)
+    .await?;
+    Ok(row
+        .map(version)
+        .transpose()?
+        .map(|v| (v.body_digest, v.body)))
+}
+
 /// The newest AQ build base as `repo@sha256:…`.
 pub(crate) async fn base<'e>(db: impl sqlx::PgExecutor<'e>) -> sqlx::Result<Option<String>> {
     sqlx::query_scalar(newest!(

@@ -123,14 +123,8 @@ impl Service {
             .execute(&mut **tx)
             .await?;
         if cfg!(feature = "scoped_playbooks") {
-            let retained: Option<String> = match &event.causation {
-                Some(causation) => sqlx::query_scalar("SELECT request->>'_aq_project_id' FROM playbook_host_operations WHERE namespace_id=$1 AND generation=$2 AND intent_id=$3 AND request ? '_aq_project_id'")
-                    .bind(self.namespace.namespace_id).bind(self.namespace.generation).bind(causation).fetch_optional(&mut **tx).await?,
-                None => None,
-            };
-            if let Some(project) =
-                retained.or_else(|| self.execution_project.map(|p| p.to_string()))
-            {
+            let retained = self.operation_project(tx, event).await?;
+            if let Some(project) = retained.or(self.execution_project) {
                 sqlx::query("UPDATE playbook_outbox SET engine_receipt=$4 WHERE namespace_id=$1 AND generation=$2 AND event_id=$3")
                     .bind(self.namespace.namespace_id).bind(self.namespace.generation).bind(row_id).bind(json!({"project_id":project})).execute(&mut **tx).await?;
             }

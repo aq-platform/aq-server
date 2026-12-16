@@ -43,11 +43,7 @@ pub async fn own_operation(
     let mut tx = state.store.pool.begin().await.map_err(crate::error::db)?;
     // The guard stays live during external I/O, up to `OWNER_IDLE`.
     bound_idle(&mut tx).await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,719247032))")
-        .bind(operation.to_string())
-        .execute(&mut *tx)
-        .await
-        .map_err(crate::error::db)?;
+    lock_operation(&mut tx, operation).await?;
     Ok(tx)
 }
 
@@ -59,12 +55,7 @@ pub(crate) async fn try_own_operation(
 ) -> Result<Option<Transaction<'static, Postgres>>, AppError> {
     let mut tx = state.store.pool.begin().await.map_err(crate::error::db)?;
     bound_idle(&mut tx).await?;
-    let owned: bool =
-        sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1,719247032))")
-            .bind(operation.to_string())
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(crate::error::db)?;
+    let owned = try_lock_operation(&mut tx, operation).await?;
     Ok(owned.then_some(tx))
 }
 
@@ -73,31 +64,122 @@ pub(crate) async fn try_own_operation(
 /// Lock every selected ID before inspecting it so cleanup cannot race admission.
 pub async fn own_offer(
     state: &AppState,
-    mut operation: Uuid,
+    operation: Uuid,
 ) -> Result<(Transaction<'static, Postgres>, Uuid), AppError> {
-    let mut owner = own_operation(state, operation).await?;
-    loop {
-        // Historical stores cannot have released rows or the release columns.
-        // Inspect the state before reading the receipt added by the migration.
-        let released: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM profiled_source_exports WHERE operation_id=$1 AND state='released')",
-        ).bind(operation).fetch_one(&mut *owner).await.map_err(crate::error::db)?;
-        if !released {
-            return Ok((owner, operation));
-        }
-        let released: i64 = sqlx::query_scalar(
-            "SELECT released_at_ms FROM profiled_source_exports WHERE operation_id=$1",
-        )
+    let mut owner = state.store.pool.begin().await.map_err(crate::error::db)?;
+    bound_idle(&mut owner).await?;
+    next_offer_operation(owner, operation, None).await
+}
+
+struct OfferSource<'a> {
+    admission: &'a aq_admission::SourceAdmission,
+    task: Uuid,
+    required_handle: Option<Uuid>,
+}
+
+/// Adopt a spare verified export. Fixed successor sources also require the
+/// original handle that proves the handoff or re-pin. The operation lock fences
+/// other offers and orphan cleanup through publication.
+pub(crate) async fn own_scheduled_offer(
+    state: &AppState,
+    operation: Uuid,
+    source: &aq_admission::SourceAdmission,
+    task: Uuid,
+    required_handle: Option<Uuid>,
+) -> Result<(Transaction<'static, Postgres>, Uuid), AppError> {
+    let mut owner = state.store.pool.begin().await.map_err(crate::error::db)?;
+    bound_idle(&mut owner).await?;
+    let source = OfferSource {
+        admission: source,
+        task,
+        required_handle,
+    };
+    if let Some(reusable) = reusable_offer(&mut owner, &source, None).await?
+        && try_lock_operation(&mut owner, reusable).await?
+        && reusable_offer(&mut owner, &source, Some(reusable)).await? == Some(reusable)
+    {
+        return Ok((owner, reusable));
+    }
+    next_offer_operation(owner, operation, Some(&source)).await
+}
+
+async fn reusable_offer(
+    conn: &mut sqlx::PgConnection,
+    source: &OfferSource<'_>,
+    operation: Option<Uuid>,
+) -> Result<Option<Uuid>, AppError> {
+    let admission = source.admission;
+    sqlx::query_scalar(include_str!("reusable_offer.sql"))
+        .bind(admission.project_id)
+        .bind(admission.project_revision.to_string())
+        .bind(admission.repository_id.to_string())
+        .bind(admission.repository_binding_generation.to_string())
+        .bind(&admission.resolved_object.hex)
+        .bind(source.task)
         .bind(operation)
-        .fetch_one(&mut *owner)
+        .bind(source.required_handle.map(|handle| handle.to_string()))
+        .fetch_optional(conn)
+        .await
+        .map_err(crate::error::db)
+}
+
+async fn try_lock_operation(
+    conn: &mut sqlx::PgConnection,
+    operation: Uuid,
+) -> Result<bool, AppError> {
+    sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1,719247032))")
+        .bind(operation.to_string())
+        .fetch_one(conn)
+        .await
+        .map_err(crate::error::db)
+}
+
+async fn lock_operation(conn: &mut sqlx::PgConnection, operation: Uuid) -> Result<(), AppError> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,719247032))")
+        .bind(operation.to_string())
+        .execute(conn)
         .await
         .map_err(crate::error::db)?;
-        operation = Uuid::new_v5(&operation, &released.to_be_bytes());
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,719247032))")
-            .bind(operation.to_string())
-            .execute(&mut *owner)
-            .await
-            .map_err(crate::error::db)?;
+    Ok(())
+}
+
+async fn next_offer_operation(
+    mut owner: Transaction<'static, Postgres>,
+    mut operation: Uuid,
+    source: Option<&OfferSource<'_>>,
+) -> Result<(Transaction<'static, Postgres>, Uuid), AppError> {
+    loop {
+        lock_operation(&mut owner, operation).await?;
+        let state: Option<String> =
+            sqlx::query_scalar("SELECT state FROM profiled_source_exports WHERE operation_id=$1")
+                .bind(operation)
+                .fetch_optional(&mut *owner)
+                .await
+                .map_err(crate::error::db)?;
+        match state.as_deref() {
+            Some("released") => {
+                // Historical stores have neither released rows nor the release columns.
+                let released: i64 = sqlx::query_scalar(
+                    "SELECT released_at_ms FROM profiled_source_exports WHERE operation_id=$1",
+                )
+                .bind(operation)
+                .fetch_one(&mut *owner)
+                .await
+                .map_err(crate::error::db)?;
+                operation = Uuid::new_v5(&operation, &released.to_be_bytes());
+            }
+            Some("verified")
+                if let Some(source) = source
+                    && reusable_offer(&mut owner, source, Some(operation))
+                        .await?
+                        .is_none() =>
+            {
+                // A fresh start can have the same Graph revision and base as the
+                // abandoned attempt. Its deterministic key must still pass the reuse check.
+                operation = Uuid::new_v5(&operation, b"next scheduled source export");
+            }
+            _ => return Ok((owner, operation)),
+        }
     }
 }
 

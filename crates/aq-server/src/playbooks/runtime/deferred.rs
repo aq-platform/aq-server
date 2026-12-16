@@ -31,10 +31,11 @@ impl DeferredMount {
                 )
             }
         };
-        let fallback = axum::Router::new()
-            .route("/api/playbooks/{*rest}", axum::routing::any(unavailable))
-            .with_state(state.clone());
-        let current = Arc::new(std::sync::RwLock::new(build(None).merge(fallback)));
+        let fallback = until_open(
+            build(None),
+            axum::routing::any(unavailable).with_state(state.clone()),
+        );
+        let current = Arc::new(std::sync::RwLock::new(fallback));
         let serving = current.clone();
         tokio::spawn(async move {
             let backoff =
@@ -72,5 +73,57 @@ impl DeferredMount {
             }
         };
         axum::Router::new().fallback(route)
+    }
+}
+
+// The library also mounts /api/playbooks/{id}/... . Axum rejects a wildcard
+// merged with those parameters. Reserve the namespace in a separate router
+// while the owner is opening. The regular app still handles everything else.
+fn until_open(app: axum::Router, unavailable: axum::routing::MethodRouter) -> axum::Router {
+    axum::Router::new()
+        .route("/api/playbooks", unavailable.clone())
+        .route("/api/playbooks/", unavailable.clone())
+        .route("/api/playbooks/{*rest}", unavailable)
+        .fallback_service(app)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::until_open;
+    use axum::{
+        Router,
+        body::Body,
+        http::{Request, StatusCode},
+        routing::{any, get},
+    };
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn opening_with_a_scoped_library_preserves_other_routes() {
+        let app = Router::new()
+            .route(
+                "/api/playbooks/{id}/compiles/{cid}/restore",
+                any(|| async { StatusCode::CREATED }),
+            )
+            .route("/healthz", get(|| async { StatusCode::OK }));
+        let router = until_open(app, any(|| async { StatusCode::SERVICE_UNAVAILABLE }));
+        for path in [
+            "/api/playbooks",
+            "/api/playbooks/",
+            "/api/playbooks/a/compiles/b/restore",
+            "/api/playbooks/recover",
+            "/healthz",
+        ] {
+            let req = Request::builder().uri(path).body(Body::empty()).unwrap();
+            let status = router.clone().oneshot(req).await.unwrap().status();
+            assert_eq!(
+                status,
+                if path == "/healthz" {
+                    StatusCode::OK
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
+            );
+        }
     }
 }

@@ -127,7 +127,7 @@ dependencies = [
 name = "aq-admission"
 version = "0.1.13"
 dependencies = [
- "aq-admission 0.3.6",
+ "aq-admission 0.3.7",
  "aq-harness-catalog",
  "aq-lifecycle-protocol",
  "aq-session-protocol",
@@ -140,7 +140,7 @@ dependencies = [
 
 [[package]]
 name = "aq-admission"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "aq-harness-catalog",
  "aq-lifecycle-protocol",
@@ -245,7 +245,7 @@ dependencies = [
 name = "aq-delegated-permits"
 version = "0.1.0"
 dependencies = [
- "aq-admission 0.3.6",
+ "aq-admission 0.3.7",
  "base64 0.22.1",
  "hmac 0.12.1",
  "serde",
@@ -263,6 +263,7 @@ dependencies = [
  "aq-admission 0.1.13",
  "aq-agent-api",
  "aq-dashboard-contract",
+ "aq-machine-control",
  "aq-role-settings",
  "aq-worker-protocol",
  "async-trait",
@@ -344,7 +345,7 @@ dependencies = [
 
 [[package]]
 name = "aq-harness-catalog"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -592,6 +593,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "aq-notification-service"
+version = "0.1.0"
+dependencies = [
+ "aq-delivery",
+ "aq-lifecycle-api",
+ "aq-notifications",
+ "aq-role-settings",
+ "aq-settings",
+ "async-trait",
+ "axum",
+ "chrono",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "sqlx-postgres",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
 name = "aq-notifications"
 version = "0.1.0"
 dependencies = [
@@ -705,6 +728,7 @@ name = "aq-playbook-domain"
 version = "0.1.0"
 dependencies = [
  "aq-delivery",
+ "aq-environments",
  "aq-internal-work",
  "aq-machine-control",
  "aq-playbook-host",
@@ -1045,7 +1069,7 @@ dependencies = [
  "anyhow",
  "aq-accounting",
  "aq-admission 0.1.13",
- "aq-admission 0.3.6",
+ "aq-admission 0.3.7",
  "aq-agent-api",
  "aq-agent-grants",
  "aq-command-registry",
@@ -1066,6 +1090,7 @@ dependencies = [
  "aq-login-store",
  "aq-machine-control",
  "aq-manual-sessions",
+ "aq-notification-service",
  "aq-notifications",
  "aq-observation-admission",
  "aq-observation-api",

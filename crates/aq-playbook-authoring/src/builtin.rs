@@ -217,8 +217,14 @@ mod tests {
         assert!(catalog.events.contains_key("aq.work.result_ready"));
         let v2_3: aq_playbooks_model::Registry =
             serde_json::from_str(docs::CATALOG_2_3_REGISTRY).unwrap();
+        #[cfg(feature = "scoped_playbooks")]
+        let v2_3 = aq_playbook_host::project_facts::extend(v2_3);
         for (name, contract) in &v2_3.commands {
-            assert_eq!(name == "work.read", &catalog.commands[name] != contract);
+            assert_eq!(
+                name == "work.read",
+                &catalog.commands[name] != contract,
+                "{name}"
+            );
         }
         assert_eq!(catalog.events, v2_3.events);
         let workspace = crate::request::workspace_files(
@@ -243,6 +249,14 @@ mod tests {
             "judgment.assess",
         ] {
             assert!(workspace["CATALOG.md"].contains(fact), "{fact}");
+        }
+        #[cfg(feature = "scoped_playbooks")]
+        for note in [
+            "Optional explanation of this hold",
+            "project_facts",
+            "required_checks",
+        ] {
+            assert!(workspace["CATALOG.md"].contains(note), "{note}");
         }
         // 2.2.0 does not know the event: it is not the catalog of this record.
         assert!(docs::catalog(&record.commands, &record.events).is_err());
@@ -878,6 +892,8 @@ mod tests {
         assert!(!record.capabilities.contains("work.route"));
         let catalog = crate::request::pinned_catalog(&record).unwrap();
         let v2_10 = crate::request::catalog_2_10().unwrap();
+        #[cfg(feature = "scoped_playbooks")]
+        let v2_10 = aq_playbook_host::project_facts::extend(v2_10);
         let v2_5: aq_playbooks_model::Registry =
             serde_json::from_str(crate::request::CATALOG_2_5_REGISTRY).unwrap();
         for name in &record.commands {
@@ -963,6 +979,42 @@ mod tests {
         .unwrap();
         assert!(workspace["CATALOG.md"].contains("work.route"));
         assert!(!workspace["CATALOG.md"].contains("default_environment"));
+    }
+
+    #[cfg(all(feature = "scoped_playbooks", feature = "project_environments"))]
+    #[test]
+    fn scoped_host10_routing_compiles_against_the_runtime_catalog() {
+        use crate::library::apply_catalog;
+        use crate::request;
+        let mut record = routing();
+        let build = request::pinned_catalog(&record).unwrap();
+        apply_catalog(&mut record, &build).unwrap();
+        assert!(record.commands.contains("environment.build"));
+        let host = aq_playbook_host::project_facts::extend(request::catalog_2_3().unwrap());
+        assert!(request::catalog_for(&record, &host).is_err());
+        apply_catalog(&mut record, &host).unwrap();
+        assert_eq!(record.commands, host.commands.keys().cloned().collect());
+        assert_eq!(record.events, host.events.keys().cloned().collect());
+        assert_eq!(record.kind, SourceKind::Builtin);
+        assert!(!record.capabilities.contains("environment.build"));
+        let (_, expected) =
+            draft::retain_registry(&host, &record.commands, &record.events).unwrap();
+        assert_eq!(record.capabilities, expected);
+        let files = request::workspace_files(
+            &record,
+            request::WorkspaceSource {
+                markdown: "Route ready work",
+                facts: &Default::default(),
+                facts_version: "1",
+            },
+            &host,
+            None,
+        )
+        .unwrap();
+        let catalog: aq_playbooks_model::Registry =
+            serde_json::from_str(&files[draft::CATALOG_FILE]).unwrap();
+        assert_eq!(catalog, host);
+        assert!(!files["CATALOG.md"].contains("default_environment"));
     }
 
     /// The published routing example of spec 0017 §5.4 (vendored byte for

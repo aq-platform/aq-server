@@ -1,10 +1,10 @@
-//! The complete "Needs you" list (View All) and clearing an informational entry.
+//! The complete "Needs you" list (View All) and clearing a reminder.
 //!
 //! The list is the overview's own attention list, read through the same owners and
 //! the same cleared-state filter, so the overview count and this list cannot
 //! disagree. Clearing records a per-user notification state only: it never
-//! resolves, approves or cancels the record behind the entry, and an entry that
-//! needs a decision cannot be cleared at all.
+//! resolves, approves or cancels the record behind the entry, and a pending
+//! review gate cannot be cleared.
 use super::{
     DashboardRequest, MountedOwners, ReadQuery, aggregation, contract::attention as view,
     contract::*, service::auth, *,
@@ -145,19 +145,12 @@ async fn clear(
         return Err(Error::NotDismissible);
     }
     check_revision(&body.expected_revision, None)?;
-    let mut parts = id.split(':');
-    let kind = parts.next().ok_or(Error::Invalid)?;
-    let subject: Uuid = parts
-        .next()
-        .ok_or(Error::Invalid)?
-        .parse()
-        .map_err(|_| Error::Invalid)?;
-    if subject.is_nil() {
-        return Err(Error::Invalid);
-    }
+    use view::DismissalTarget;
+    let (subject, target) = view::dismissal_target(&id).ok_or(Error::Invalid)?;
     let mut tx = state.store.pool.begin().await?;
-    let current = match kind {
-        "internal_work" if parts.next().is_none() => {
+    let mut reminder = None;
+    let current = match target {
+        DismissalTarget::InternalWork => {
             let row = sqlx::query("SELECT xmin::text AS revision,affected_kind,affected_id FROM internal_tasks WHERE id=$1 FOR SHARE")
                 .bind(subject).fetch_optional(&mut *tx).await?;
             if let Some(row) = &row {
@@ -173,41 +166,49 @@ async fn clear(
             }
             row.map(|r| r.get::<String, _>("revision"))
         }
-        "result" => {
-            let project: Uuid = parts
-                .next()
-                .ok_or(Error::Invalid)?
-                .parse()
-                .map_err(|_| Error::Invalid)?;
-            if parts.next().is_some() || project.is_nil() {
-                return Err(Error::Invalid);
-            }
-            // Read the exact retained subject, not a bounded overview sample.
-            let row = sqlx::query("SELECT r.report_digest,l.execution_spec#>>'{lifecycle,project_id}' AS project FROM profiled_result_reports r JOIN profiled_launches l USING(attempt_id) WHERE r.report_id=$1 FOR SHARE OF r")
-                .bind(subject).fetch_optional(&mut *tx).await?;
-            if let Some(row) = &row
-                && row.get::<String, _>("project") != project.to_string()
-            {
-                return Err(Error::Invalid);
-            }
-            row.map(|r| format!("sha256:{}", r.get::<String, _>("report_digest")))
+        DismissalTarget::Question(project) => {
+                // Only hide a real, currently open question at the displayed revision.
+                let revision: String = sqlx::query_scalar("SELECT decision_revision::text FROM question_decisions WHERE decision_id=$1 AND project_id=$2 AND state='pending' FOR SHARE")
+                    .bind(subject).bind(project).fetch_optional(&mut *tx).await?.ok_or(Error::RevisionChanged)?;
+                Some(revision)
         }
-        "worker" | "operation" => {
-            let project = parts.next().ok_or(Error::Invalid)?;
-            if (!project.is_empty() && project.parse::<Uuid>().is_err()) || parts.next().is_some() {
-                return Err(Error::Invalid);
+        DismissalTarget::SupervisorQuestion(project) => {
+            if aq_supervisor_control::read::acting_supervisor().is_some() {
+                return Err(crate::error::AppError::Forbidden("owner required".into()).into());
             }
-            if kind == "worker" {
+            let eligible = crate::agent_access::questions::inbox::DISMISSIBLE;
+            let (revision, allowed): (String, bool) = sqlx::query_as(&format!(
+                "SELECT decision_revision::text, ({eligible}) FROM question_decisions
+                 WHERE decision_id=$1 AND project_id=$2 AND state='pending' FOR SHARE"
+            ))
+            .bind(subject).bind(project).fetch_optional(&mut *tx).await?.ok_or(Error::RevisionChanged)?;
+            if !allowed {
+                return Err(Error::NotDismissible);
+            }
+            reminder = Some(format!("question:{subject}:{project}"));
+            Some(revision)
+        }
+        DismissalTarget::Result(project) => {
+                // Read the exact retained subject, not a bounded overview sample.
+                let row = sqlx::query("SELECT r.report_digest,l.execution_spec#>>'{lifecycle,project_id}' AS project FROM profiled_result_reports r JOIN profiled_launches l USING(attempt_id) WHERE r.report_id=$1 FOR SHARE OF r")
+                .bind(subject).fetch_optional(&mut *tx).await?;
+                if let Some(row) = &row
+                    && row.get::<String, _>("project") != project.to_string()
+                {
+                    return Err(Error::Invalid);
+                }
+                row.map(|r| format!("sha256:{}", r.get::<String, _>("report_digest")))
+        }
+        DismissalTarget::Worker => {
                 sqlx::query_scalar("SELECT xmin::text FROM nodes WHERE id=$1 FOR SHARE")
                     .bind(subject)
                     .fetch_optional(&mut *tx)
                     .await?
-            } else {
+        }
+        DismissalTarget::Operation => {
                 sqlx::query_scalar("SELECT request_digest FROM dashboard_operations WHERE operation_id=$1 AND principal_id=$2 FOR SHARE")
                     .bind(subject).bind(user.id).fetch_optional(&mut *tx).await?
-            }
         }
-        _ => return Err(Error::Invalid),
     };
     check_revision(&body.expected_revision, current.as_deref())?;
     if review_gate(&mut tx, subject).await? {
@@ -227,6 +228,11 @@ async fn clear(
     let now = service::stamp(state)? as i64;
     let at: i64 = sqlx::query_scalar("INSERT INTO dashboard_attention_dismissals(principal_id,attention_id,expected_revision,dismissed_at_ms) VALUES($1,$2,$3,$4) ON CONFLICT(principal_id,attention_id,expected_revision) DO UPDATE SET dismissed_at_ms=dashboard_attention_dismissals.dismissed_at_ms RETURNING dismissed_at_ms")
         .bind(user.id).bind(&id).bind(&body.expected_revision).bind(now).fetch_one(&mut *tx).await?;
+    if let Some(reminder) = reminder {
+        // Preserve an earlier Overview-only dismissal and its timestamp.
+        sqlx::query("INSERT INTO dashboard_attention_dismissals(principal_id,attention_id,expected_revision,dismissed_at_ms) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING")
+            .bind(user.id).bind(reminder).bind(&body.expected_revision).bind(at).execute(&mut *tx).await?;
+    }
     tx.commit().await?;
     Ok(view::AttentionDismissal {
         attention_id: id,

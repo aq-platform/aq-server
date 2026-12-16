@@ -3,12 +3,14 @@ use super::{
     config::{ProfiledConfig, ProjectPolicy},
     policies,
 };
+#[cfg(feature = "research_loops")]
+use crate::authz::RequireOwner;
 use crate::{
     AppState,
-    authz::RequireOwner,
     error::{AppError, db},
 };
-use aq_research::project_execution as stored;
+use aq_delivery::project_execution as stored;
+#[cfg(feature = "research_loops")]
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, State},
@@ -18,18 +20,21 @@ use axum::{
 use sqlx::{PgConnection, Postgres, Transaction};
 use uuid::Uuid;
 
+#[cfg(feature = "research_loops")]
 pub(crate) fn admin_routes() -> Router<AppState> {
     Router::new()
         .route("/api/project-execution", post(owner_set))
         .layer(DefaultBodyLimit::max(65536))
 }
 
+#[cfg(feature = "research_loops")]
 pub(crate) fn machine_routes() -> Router<AppState> {
     Router::new()
         .route("/v1/supervisor/project-execution", post(supervisor_set))
         .layer(DefaultBodyLimit::max(65536))
 }
 
+#[cfg(feature = "research_loops")]
 async fn owner_set(
     State(state): State<AppState>,
     RequireOwner(owner): RequireOwner,
@@ -47,9 +52,10 @@ async fn owner_set(
             "current owner authority required".into(),
         ));
     }
-    save(&state, tx, entry).await
+    save(&state, tx, entry, None).await.map(Json)
 }
 
+#[cfg(feature = "research_loops")]
 async fn supervisor_set(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -83,14 +89,15 @@ async fn supervisor_set(
             "global supervisor authority required".into(),
         ));
     }
-    save(&state, tx, entry).await
+    save(&state, tx, entry, None).await.map(Json)
 }
 
-async fn save(
+pub(crate) async fn save(
     state: &AppState,
     mut tx: Transaction<'_, Postgres>,
     entry: ProjectPolicy,
-) -> Result<Json<ProjectPolicy>, AppError> {
+    onboarding: Option<Uuid>,
+) -> Result<ProjectPolicy, AppError> {
     entry.validate().map_err(AppError::BadRequest)?;
     if entry.enabled && state.config.terminals.is_none() {
         return Err(terminals_required());
@@ -103,7 +110,7 @@ async fn save(
     policies::fence_configuration_locked(&mut tx, config).await?;
     enforce_limit(&mut tx, config, Some(entry.project_id)).await?;
     let bound: Option<Uuid> = sqlx::query_scalar(
-        "SELECT project_id FROM project_execution_bindings WHERE project_id=$1 FOR UPDATE",
+        "SELECT project_id FROM project_execution_bindings b WHERE project_id=$1 AND to_jsonb(b)->>'deleted' IS NULL FOR UPDATE",
     )
     .bind(entry.project_id)
     .fetch_optional(&mut *tx)
@@ -112,11 +119,29 @@ async fn save(
     if bound.is_none() {
         return Err(AppError::NotFound("project binding not found".into()));
     }
+    if let Some(operation) = onboarding {
+        if !stored::enroll(&mut tx, entry.project_id, operation)
+            .await
+            .map_err(db)?
+        {
+            return Err(AppError::Conflict(
+                "Project binding has changed since registration.".into(),
+            ));
+        }
+        // A delayed retry must never overwrite a later policy change.
+        if let Some(existing) = stored::entry(&mut *tx, entry.project_id)
+            .await
+            .map_err(db)?
+        {
+            tx.commit().await.map_err(db)?;
+            return Ok(existing.policy);
+        }
+    }
     stored::save(&mut tx, entry.project_id, &entry)
         .await
         .map_err(db)?;
     tx.commit().await.map_err(db)?;
-    Ok(Json(entry))
+    Ok(entry)
 }
 
 pub(super) async fn check_install(
@@ -136,7 +161,7 @@ pub(super) async fn check_install(
 
 /// Both the vault installer and the setter hold the installer lock. Reading
 /// Settings under a share lock keeps a concurrent limit edit ordered with them.
-async fn enforce_limit(
+pub(crate) async fn enforce_limit(
     conn: &mut PgConnection,
     config: &ProfiledConfig,
     adding: Option<Uuid>,

@@ -58,6 +58,63 @@ async fn queued_merge_with_running_then_green_checks_waits_until_merge_deadline(
 }
 
 #[tokio::test]
+async fn recorded_merge_with_unfinished_cleanup_allows_eligible_external_settlement() {
+    use super::super::external_settlement::{request, settle};
+
+    let held = Box::pin(granted()).await;
+    held.history(intact());
+    let env = &held.env;
+    let report = env.report.report_id;
+    let attempt = env.report.binding.attempt_id;
+    let lineage = &env.f.selection.lineage;
+    let pool = env.f.db.pool().await;
+    let operation = queued(&held, &pool, NOW + 60_000).await;
+    let params = request();
+
+    let (status, refusal) = settle(&env.f, attempt, &params).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refusal}");
+    assert_eq!(refusal["error"], "merge_in_flight");
+    assert!(refusal.to_string().contains(&operation.to_string()));
+    assert!(held.git.operations().is_empty());
+
+    // The driver commits this evidence before branch cleanup and host completion.
+    let merge_sha = "6".repeat(40);
+    sqlx::query(
+        "INSERT INTO delivery_merge_evidence(operation_id,project_id,task_id,attempt_id,result_id,
+         pull_request,target,target_ref,expected_head_sha,merge_sha,observed_at_ms)
+         VALUES($1,$2,$3,$4,$5,678,'{}','refs/heads/main',$6,$7,$8)",
+    )
+    .bind(operation)
+    .bind(lineage.project_id)
+    .bind(lineage.task_id)
+    .bind(attempt)
+    .bind(report)
+    .bind(&held.head)
+    .bind(&merge_sha)
+    .bind(NOW as i64)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let (status, receipt) = settle(&env.f, attempt, &params).await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert_eq!(receipt["disposition"], "delivered_externally");
+    assert_eq!(receipt["operation_id"], params["operation_id"]);
+    assert!(!env.holds_task().await);
+    assert_eq!(env.writes.load(Ordering::SeqCst), 0);
+    let retained: (String, String) = sqlx::query_as(
+        "SELECT o.status,m.merge_sha FROM playbook_host_operations o
+         JOIN delivery_merge_evidence m USING(operation_id) WHERE o.operation_id=$1",
+    )
+    .bind(operation)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(retained, ("running".into(), merge_sha));
+    assert_eq!(settle(&env.f, attempt, &params).await, (status, receipt));
+}
+
+#[tokio::test]
 async fn expired_merge_queue_wait_names_operation_pr_and_merge_next_action() {
     let held = Box::pin(granted()).await;
     let pool = authorize(&held).await;

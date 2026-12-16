@@ -364,6 +364,8 @@ pub async fn in_flight(
 /// The operation holding publication authority, used to identify the recovery blocker.
 /// A dispatch can consume the queued first request before its Git answer is known.
 /// Keep that dispatch visible when evaluating retirement against an external merge.
+/// A merge can leave its host row running after the forge effect is proven.
+/// Preserve any outstanding admission approval before clearing that blocker.
 pub async fn in_flight_operation(
     db: &mut PgConnection,
     report: Uuid,
@@ -375,6 +377,29 @@ pub async fn in_flight_operation(
            WHERE o.request#>>'{result_ready,result_id}'=$1::text AND o.status='running'
            AND (o.command_name IN ('branch.publish','branch.renumber_migrations')
                 OR o.command_name LIKE 'pull_request.%')
+           AND NOT (o.command_name='pull_request.merge' AND EXISTS (
+               SELECT 1 FROM delivery_merge_evidence m
+               LEFT JOIN delivery_external_merges x USING(operation_id)
+               WHERE m.operation_id IN (o.operation_id,
+                   (SELECT operation_id FROM delivery_external_merges WHERE report_id=$1))
+                 AND m.result_id=$1 AND m.task_id::text=o.subject_id
+                 AND ((x.operation_id IS NULL AND m.operation_id=o.operation_id) OR (
+                     x.report_id=m.result_id AND m.task_id=x.task_id
+                     AND m.project_id::text=o.request#>>'{result_ready,project_id}'
+                     AND m.attempt_id=x.attempt_id AND m.attempt_id::text=o.request#>>'{result_ready,attempt_id}'
+                     AND m.target=o.request->'merge_target'
+                     AND m.pull_request::text=o.request->>'pull_request'
+                     AND m.expected_head_sha=o.request->>'expected_head_sha'
+                     AND x.receipt#>>'{merged,pull_request_head}'=
+                         COALESCE(o.request->>'pull_request_head',m.expected_head_sha)
+                 ))
+                 AND NOT EXISTS (SELECT 1 FROM delivery_admission_holds h
+                     WHERE h.project_id=m.project_id AND h.task_id=m.task_id
+                       AND NOT EXISTS (SELECT 1 FROM delivery_admission_releases r
+                           WHERE r.hold_id=h.hold_id AND r.result_id=m.result_id
+                             AND (h.mode='publish' OR (r.pull_request=m.pull_request
+                                 AND r.published_head=COALESCE(o.request->>'pull_request_head',m.expected_head_sha)))))
+           ))
          UNION ALL
          SELECT q.operation_id FROM retained_publication_redispatch_requests q WHERE q.report_id=$1 AND q.operation_id IS DISTINCT FROM $2
            AND NOT EXISTS(SELECT 1 FROM retained_publication_redispatches d
@@ -1419,10 +1444,14 @@ pub async fn authorize_redispatch_for(
             "permanent host refusal requires operator redispatch",
         ));
     }
+    let repaired = explicit
+        && dispatch.is_none()
+        && crate::git_grant::repaired_base(&mut tx, identity.report_id).await?;
     // Only an explicit publication request can clear a protected result hold.
     let cleared = sqlx::query(
         "DELETE FROM delivery_decisions WHERE result_id=$1 AND task_id=$2 AND decision='held'
-         AND (reason IN ($3,$4) OR ($5 AND reason IN ($6,$7,$8)))",
+         AND (reason IN ($3,$4) OR ($5 AND reason IN ($6,$7,$8))
+             OR ($9 AND reason='policy'))",
     )
     .bind(identity.report_id)
     .bind(identity.task_id)
@@ -1432,6 +1461,7 @@ pub async fn authorize_redispatch_for(
     .bind(crate::result_guard::OWNER_DRAFT)
     .bind(crate::result_guard::ACTORLESS_LINEAGE)
     .bind(HOST_REFUSAL_HOLD)
+    .bind(repaired)
     .execute(&mut *tx)
     .await?
     .rows_affected()

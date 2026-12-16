@@ -11,7 +11,7 @@ use crate::common;
 use aq_server::profiled_execution::{started, stopped};
 use axum::http::StatusCode;
 use common::{
-    native_started::{context, setup, stop_request},
+    native_started::{activate_observation_transport, context, setup, stop_request},
     profiled::{Fixture, NOW},
 };
 use serde_json::{Value, json};
@@ -67,6 +67,7 @@ impl Case {
 /// registered terminal whose peer has just made contact.
 async fn case() -> Case {
     let (f, start) = setup(true).await;
+    activate_observation_transport(&f).await;
     let auth = context(&f).await;
     started::record(&f.state, &auth, &start).await.unwrap();
     let pool = f.db.pool().await;
@@ -122,6 +123,57 @@ async fn heartbeat(c: &Case, now: u64) {
         .record_heartbeat(c.f.node.node_id, "fixture-worker", 2, (c.f.state.clock)())
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn stall_sweep_observes_a_setting_changed_without_restart() {
+    use aq_server::stall::{runtime::Sweep, settings};
+    use aq_settings::{Actor, Backends, Caller, Service, Set};
+    let c = case().await;
+    let mut sweep = Sweep::default();
+    let now = NOW + 3 * MIN;
+    heartbeat(&c, now).await;
+    c.terminal(now, NOW).await;
+    sweep.tick_current(&c.f.state, now).await.unwrap();
+    assert_eq!(
+        common::native_started::state(&c.f, &c.start).await["status"],
+        "granted"
+    );
+    let service = Service::new(&c.pool).with(Backends::new(
+        settings::PATTERNS,
+        vec![Box::new(settings::Store(c.pool.clone()))],
+    ));
+    let key = "global.stall_limits.harness_silence_secs";
+    let read = service.get(Caller::Owner, key, None).await.unwrap();
+    service
+        .set(
+            Actor {
+                caller: Caller::Owner,
+                id: Uuid::new_v4(),
+                on_behalf_of: None,
+            },
+            &Set {
+                key: key.into(),
+                value: json!(120),
+                expected_revision: read["revision"].as_str().unwrap().into(),
+                operation_id: Uuid::new_v4(),
+                reason: Some("Runtime sweep test".into()),
+            },
+            now as i64,
+        )
+        .await
+        .unwrap();
+    // Same state, sweep, clock and evidence; only the setting changed.
+    for _ in 0..4 {
+        // The bounded sweep wraps its page cursor on every other call.
+        sweep.tick_current(&c.f.state, now).await.unwrap();
+    }
+    let work = aq_human_work::holding_executions(&c.pool, c.project, &[c.task])
+        .await
+        .unwrap();
+    assert_eq!(work[0]["status"], "cancelling");
+    assert_eq!(work[0]["stall"]["reason"], "harness_silence");
+    assert_eq!(work[0]["stall"]["silence_bound_ms"], 120000);
 }
 
 #[tokio::test]
@@ -311,6 +363,103 @@ async fn pending_silence_stop_rechecks_output_before_cancelling() {
 }
 
 #[tokio::test]
+async fn inactive_transport_is_signal_missing_and_blocks_pending_silence_stop() {
+    use aq_observation_admission::CursorGap;
+    use aq_server::{
+        observations::transport,
+        stall::{
+            engine::{self, Ports, Target, Tick},
+            evidence::Explanation,
+            ladder::{self, Intent},
+            policy::ExecutionPolicy,
+            ports::DbPorts,
+            store,
+        },
+    };
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let c = case().await;
+    let target = Target {
+        attempt_id: c.attempt,
+        session_id: c.session,
+        task_id: c.task,
+        project_id: c.project,
+        workspace_id: c.f.selection.lineage.workspace_id,
+        generation: 1,
+    };
+    let policy = ExecutionPolicy::v1();
+    let now = NOW + policy.silence_bound_ms;
+    heartbeat(&c, now).await;
+    let ports = DbPorts {
+        state: c.f.state.clone(),
+    };
+    let ep = store::open(&c.pool, &target, &policy, now).await.unwrap();
+    let evidence = ports.evidence(&target, &policy, now).await.unwrap();
+    assert_eq!(evidence.explanation, Some(Explanation::SessionSilent));
+    let (next, intent) = ladder::step(&ep, &evidence, &policy, now);
+    let intent = intent.unwrap();
+    assert_eq!(intent, Intent::SilenceStop { ordinal: 2 });
+    let action = engine::Action::new(Uuid::new_v4(), &intent);
+    assert!(
+        store::commit(&c.pool, (&next, ep.revision), Some(action), now)
+            .await
+            .unwrap()
+    );
+
+    let status = transport::status(&c.f.state, c.f.node.node_id)
+        .await
+        .unwrap();
+    let owner = status.owner.unwrap();
+    let report = CursorGap {
+        node_id: c.f.node.node_id,
+        owner_id: owner.marker.owner_id,
+        store_id: owner.marker.store_id,
+        admitted_boot_id: status.admitted_node_boot_id,
+        server_owner_revision: owner.revision,
+        worker_owner_revision: owner.revision,
+        server_through: status.accepted_through,
+        worker_acknowledged_through: 1,
+        retained: None,
+    };
+    let response = c
+        .machine
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/worker/observations/transport/cursor-gap")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {}", c.f.credential))
+                .body(Body::from(serde_json::to_vec(&report).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let evidence = ports.evidence(&target, &policy, now).await.unwrap();
+    assert_eq!(evidence.explanation, Some(Explanation::SignalMissing));
+    assert_eq!(evidence.silence_since_ms, None);
+    let (_, intent) = ladder::step(&ep, &evidence, &policy, now);
+    assert!(matches!(intent, Some(Intent::MonitoringIncident { .. })));
+
+    // The stored intent was created while the signal was active. Its effect
+    // must recheck the transport and clear the old silence observation.
+    engine::tick(&c.pool, &ports, &target, Tick::new(&policy, now))
+        .await
+        .unwrap();
+    let receipt: Value = sqlx::query_scalar("SELECT receipt FROM stall_actions WHERE action_id=$1")
+        .bind(action.id)
+        .fetch_one(&c.pool)
+        .await
+        .unwrap();
+    assert_eq!(receipt["kind"], "silence_cleared");
+    let effects: (i64, i64) = sqlx::query_as("SELECT (SELECT count(*) FROM profiled_cancellations WHERE attempt_id=$1),(SELECT count(*) FROM stall_quarantines WHERE attempt_id=$1)")
+        .bind(c.attempt).fetch_one(&c.pool).await.unwrap();
+    assert_eq!(effects, (0, 0));
+}
+
+#[tokio::test]
 async fn digest_reports_silence_from_a_live_worker_without_a_transcript_source() {
     use aq_playbook_domain::supervisor_digest::{
         self as digest, Scope, Settings, Signal, WorkerScope,
@@ -330,6 +479,8 @@ async fn digest_reports_silence_from_a_live_worker_without_a_transcript_source()
             now as i64,
             &settings.limits,
             WorkerScope {
+                #[cfg(feature = "project_environments")]
+                boot: None,
                 projects: &c.f.state.config.projects,
                 offline_after_secs: c.f.state.config.workers.offline_after_secs,
             },
@@ -403,6 +554,8 @@ async fn parser_refusal_and_quota_exhaustion_keep_live_peers_out_of_quarantine()
                 .execute(&c.pool).await.unwrap();
         }
         let scope = WorkerScope {
+            #[cfg(feature = "project_environments")]
+            boot: None,
             projects: &c.f.state.config.projects,
             offline_after_secs: c.f.state.config.workers.offline_after_secs,
         };

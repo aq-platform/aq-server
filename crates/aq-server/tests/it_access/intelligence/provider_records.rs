@@ -99,7 +99,19 @@ fn generated_definitions_pass_result_startup_and_inventory_for_every_harness() {
             harnesses: &harnesses,
             sources: &[],
         };
-        let generated = aq_provider_records::generate(&records, &base).unwrap();
+        let original = aq_provider_records::generate(&records, &base).unwrap();
+        let prior = original
+            .harnesses
+            .iter()
+            .find(|h| h.harness == "antigravity")
+            .unwrap();
+        let generated = aq_provider_records::generate_with_native_terminal(
+            &records,
+            &base,
+            Some(&prior.qualification),
+        )
+        .unwrap();
+        assert_eq!(generated.harnesses.len(), original.harnesses.len() + 1);
         let composed = aq_provider_records::compose(None, &records, &generated)
             .unwrap()
             .unwrap();

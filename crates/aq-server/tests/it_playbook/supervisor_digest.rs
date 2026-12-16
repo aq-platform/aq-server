@@ -146,6 +146,8 @@ fn worker_scope() -> WorkerScope<'static> {
     static PROJECTS: std::sync::LazyLock<aq_project_policy::ProjectConfig> =
         std::sync::LazyLock::new(Default::default);
     WorkerScope {
+        #[cfg(feature = "project_environments")]
+        boot: None,
         projects: &PROJECTS,
         offline_after_secs: 60,
     }

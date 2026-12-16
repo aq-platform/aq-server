@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fs, path::Path};
 
 const FIXTURES: &str =
-    include_str!("../../../../vendor/aq-admission-0.3.6/artifacts/sandbox-v1.fixtures.json");
+    include_str!("../../../../vendor/aq-admission-0.3.7/artifacts/sandbox-v1.fixtures.json");
 
 fn fixture_kind(case: &FixtureCase) -> &'static str {
     match case {
@@ -94,7 +94,7 @@ fn permit_fixture_conformance() {
         ])
     );
     let published_schema: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../../vendor/aq-admission-0.3.6/artifacts/sandbox-v1.schema.json"
+        "../../../../vendor/aq-admission-0.3.7/artifacts/sandbox-v1.schema.json"
     ))
     .unwrap();
     assert_eq!(sandbox::schema(), published_schema);

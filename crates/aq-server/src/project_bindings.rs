@@ -487,7 +487,8 @@ pub(crate) fn role_references(
     use aq_profiles::roles::Kind;
     Box::pin(async move {
         let rows: Vec<Value> = sqlx::query_scalar(
-            "SELECT binding FROM project_execution_bindings ORDER BY project_id",
+            "SELECT binding FROM project_execution_bindings b
+             WHERE to_jsonb(b)->>'deleted' IS NULL ORDER BY project_id",
         )
         .fetch_all(conn)
         .await?;

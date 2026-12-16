@@ -132,6 +132,11 @@ impl Commit<'_> {
             return Err(backend("catalog projection revision mismatch"));
         }
         catalog::validate_counts(&row)?;
+        // A previous writer may have accepted the State but not its catalog
+        // (e.g. a concrete project scope). Only diff against published rows.
+        // With no supported projection, sync requires an empty catalog and
+        // materializes every row under the current State publication fence.
+        let catalog_metadata = catalog_metadata.filter(|_| row.get("catalog_supported"));
         let refresh_artifacts = self.force_artifact_refresh
             || self.storage.keyring.as_ref().is_some_and(|keys| {
                 row.get::<_, Option<String>>("protection_key_id").as_deref()

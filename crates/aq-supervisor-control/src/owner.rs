@@ -91,6 +91,10 @@ async fn project_body(
         )
         .into_response()
     };
+    if crate::admin::library(uri.path()) {
+        // The library reads its scope from the database, never a supplied project id.
+        return Ok(body);
+    }
     if method == Method::GET && uri.path() == "/api/playbooks/inspection/admissions" {
         *uri = crate::read::narrow_uri(uri, project, false).ok_or_else(refusal)?;
         return Ok(body);
@@ -271,13 +275,23 @@ pub fn routes<S: Clone + Send + Sync + 'static>(
                 Ok(p) => p,
                 Err(e) => return crate::read::Refused::from(e).into_response(),
             };
-            // Release the credential locks: the owner handler may write the same rows.
-            drop(permit.guard);
             let (parts, body) = request.into_parts();
             let mut uri = match owner_uri(&parts.uri) {
                 Some(uri) => uri,
                 None => return StatusCode::BAD_REQUEST.into_response(),
             };
+            // Scoped authoring never writes supervisor credentials. Keep admission
+            // fenced through the library transaction, including legacy path aliases.
+            let scoped = cfg!(feature = "scoped_playbooks")
+                && (uri.path() == "/api/playbooks" || uri.path().starts_with("/api/playbooks/"));
+            let guard = scoped.then_some(permit.guard).map(std::sync::Arc::new);
+            if scoped
+                && (uri.path() == "/api/playbooks/sources"
+                    || uri.path().starts_with("/api/playbooks/sources/"))
+                && !matches!(parts.method, Method::GET | Method::HEAD)
+            {
+                return StatusCode::FORBIDDEN.into_response();
+            }
             let body = match permit.project {
                 Some(project) => {
                     match project_body(&pool, project, (&parts.method, &mut uri), body).await {
@@ -304,6 +318,11 @@ pub fn routes<S: Clone + Send + Sync + 'static>(
             }
             forwarded.extensions_mut().insert(permit.owner.clone());
             forwarded.extensions_mut().insert(permit.supervisor);
+            // A scoped restore retains this fence through owner publication,
+            // even if the outer HTTP request is cancelled.
+            if let Some(guard) = &guard {
+                forwarded.extensions_mut().insert(guard.clone());
+            }
             let response: Response = OWNER_CREDENTIAL_DIGEST
                 .scope(
                     permit.credential_digest,

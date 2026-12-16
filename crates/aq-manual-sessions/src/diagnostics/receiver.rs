@@ -44,10 +44,10 @@ impl Receiver {
                 }
                 if id == "hosted"
                     || (version == 2 && feature == held_slot::KIND)
-                    || (id == "legacy" && feature == SLOT_RELEASE)
+                    || feature == SLOT_RELEASE
                     || (id == "legacy"
                         && version == 2
-                        && matches!(feature, recovery::KIND | recovery::CACHED))
+                        && matches!(feature, recovery::KIND | recovery::CACHED | recovery::ACK))
                 {
                     features.push(feature.to_owned());
                 }

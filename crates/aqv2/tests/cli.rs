@@ -121,6 +121,8 @@ fn confirmed(id: &str) -> Value {
 mod actions;
 #[path = "cli/binary.rs"]
 mod binary;
+#[path = "cli/dependencies.rs"]
+mod dependencies;
 #[path = "cli/flags.rs"]
 mod flags;
 #[path = "cli/reads.rs"]

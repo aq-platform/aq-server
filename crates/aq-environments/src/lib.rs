@@ -19,6 +19,7 @@ pub mod commands;
 pub mod git;
 pub mod prebuilt;
 mod store;
+pub use store::admitted_definition;
 pub mod worker;
 
 /// What the boot config holds: each definition's exact reference and body,
@@ -164,6 +165,13 @@ impl<'a> Catalog<'a> {
         let provided = self.provides(&exact);
         services.iter().all(|service| provided.contains(service))
     }
+    /// Whether the inventory names the admitted definition, including its digest.
+    pub fn is_admitted(&self, environment: &str, listed: &ArtifactRef) -> bool {
+        self.admitted(environment)
+            .and_then(harnesses::reference)
+            .as_ref()
+            == Some(listed)
+    }
     /// The platform text the admitted version of `environment` carries; none
     /// for a boot environment, whose text the server ships.
     pub fn platform_text(&self, environment: &str) -> Option<&str> {
@@ -193,15 +201,15 @@ fn matches(admitted: &Admitted, environment: &str) -> bool {
 }
 
 /// Capabilities provided by environments that an unexpired worker inventory
-/// lists and this project permits. Match exact versions before reading provides.
+/// lists and this project permits. Require the exact definition digest, as placement does.
 pub async fn live_services(
     pool: &PgPool,
     catalog: &Catalog<'_>,
     binding: &ProjectBinding,
     now_ms: i64,
 ) -> sqlx::Result<std::collections::BTreeSet<String>> {
-    let environments: Vec<String> = sqlx::query_scalar(
-        "SELECT DISTINCT (h#>>'{environment,id}')||'@'||(h#>>'{environment,version}')
+    let environments: Vec<Value> = sqlx::query_scalar(
+        "SELECT DISTINCT h->'environment'
          FROM intelligence_node_snapshots s,
               jsonb_array_elements(s.snapshot->'harnesses') h
          WHERE (s.snapshot->>'expires_at_ms')::bigint > $1",
@@ -210,16 +218,19 @@ pub async fn live_services(
     .fetch_all(pool)
     .await?;
     Ok(environments
-        .iter()
-        .filter(|environment| {
-            binding.allowed_environments.iter().any(|allowed| {
-                allowed == *environment
-                    || environment
-                        .split_once('@')
-                        .is_some_and(|(id, _)| id == allowed)
-            })
+        .into_iter()
+        .filter_map(|value| serde_json::from_value::<ArtifactRef>(value).ok())
+        .filter(|listed| catalog.definition(listed).is_some())
+        .filter_map(|listed| {
+            let id = listed.id.as_str();
+            let exact = format!("{id}@{}", listed.version.as_str());
+            binding
+                .allowed_environments
+                .iter()
+                .any(|allowed| allowed == id || allowed == &exact)
+                .then_some(exact)
         })
-        .flat_map(|environment| catalog.provides(environment))
+        .flat_map(|environment| catalog.provides(&environment))
         .collect())
 }
 

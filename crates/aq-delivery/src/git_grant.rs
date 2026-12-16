@@ -17,6 +17,9 @@
 //! caller has authorized, under a fixed read grant.
 #[cfg(any(test, feature = "test-support"))]
 pub mod fake;
+mod unchanged;
+pub(crate) use unchanged::repaired_base;
+pub use unchanged::{recover_unchanged, reports_no_changes};
 #[cfg(test)]
 mod tests;
 
@@ -629,12 +632,22 @@ async fn confirm_head(
 pub async fn confirm_headers(
     pool: &PgPool,
     git: &SocketGit,
-    ids: (Uuid, Uuid, Uuid),
+    node: Uuid,
+    report: &aq_admission::transport::ResultReport,
     headers: &http::HeaderMap,
-    no_changes: bool,
 ) -> Result<(), PushedRefusal> {
+    let ids = (node, report.binding.attempt_id, report.report_id);
     match Pushed::from_headers(headers)? {
-        Some(Pushed::At(at)) if no_changes && at.valid() => Ok(()),
+        Some(Pushed::At(at)) if reports_no_changes(report) && at.valid() => {
+            if unchanged::eligible(report) {
+                let mut db = pool
+                    .acquire()
+                    .await
+                    .map_err(|_| PushedRefusal::Unavailable)?;
+                unchanged::confirm(&mut db, git, report, node, Some(&at)).await?;
+            }
+            Ok(())
+        }
         Some(pushed) => confirm_pushed(pool, git, ids, &pushed).await,
         None => Ok(()),
     }

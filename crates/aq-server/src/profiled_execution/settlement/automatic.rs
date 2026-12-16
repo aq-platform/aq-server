@@ -27,6 +27,7 @@ use serde_json::{Value, json};
 use sqlx::{PgConnection, Postgres, Row, Transaction};
 use uuid::Uuid;
 
+pub(super) mod blocked_unchanged;
 pub(super) mod cancelled_retry;
 pub(super) mod checkpoint;
 pub(super) mod deliverable;
@@ -587,6 +588,21 @@ async fn replacement_facts(
     }
     let mut changed = retain_replacement_source_locked(&mut tx, &r, &mut hot).await?;
     changed |= settle_replacement_effects_locked(&mut tx, &r, &mut hot).await?;
+    // A periodic evidence check can repair custody alone. Never turn this
+    // proof into an owner override, rework decision or delivery publication.
+    if !owner_retry
+        && reworked
+        && settlement.is_none()
+        && !platform_retry
+        && !view.revoked
+        && view.cancellation_id.is_none()
+        && matches!(hot.retention, Retention::Pending)
+        && matches!(hot.effects, Effects::Quiescent { .. })
+        && let Some(receipt) = blocked_unchanged::receipt(state, &mut tx, &r, &view).await?
+    {
+        hot.retention = Retention::Retained { receipt };
+        changed = true;
+    }
     let facts = save_facts(&mut tx, &r, &hot, changed).await?;
     // Only a checkpoint retry reports which replacement proof is still missing.
     let gap = match checkpoint_retry {

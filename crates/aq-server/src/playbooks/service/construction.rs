@@ -209,6 +209,7 @@ impl Service {
         };
         Ok(Self {
             namespace,
+            execution_root: None,
             execution_project: None,
             execution_workspace: None,
             pool,

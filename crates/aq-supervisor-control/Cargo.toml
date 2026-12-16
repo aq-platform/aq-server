@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 [features]
+scoped_playbooks = []
 default = ["supervisor_full_access"]
 # Supervisors get full access (owner scope and registry), including read-only
 # code access through aq-git (`/v1/supervisor/git`); off by default.

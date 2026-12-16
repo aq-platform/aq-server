@@ -2,6 +2,8 @@
 mod controls;
 mod credentials;
 mod host_exec;
+mod removal;
+mod stall;
 mod stores;
 mod values;
 use crate::common::supervisor::supervisor_token;
@@ -601,4 +603,71 @@ async fn journal_retention_keeps_replays_after_the_role_receipt_rolls_off() {
     assert_eq!(entries.len(), 2);
     assert_eq!(entries[0]["revision"], third["revision"]);
     assert_eq!(entries[1]["revision"], second["revision"]);
+}
+
+#[cfg(feature = "scoped_playbooks")]
+#[tokio::test]
+async fn scoped_playbook_dashboard_settings_use_one_revision_per_key() {
+    let f = Fixture::new().await;
+    let project = f.project("standard-high").await;
+    let prefix = format!("project.{project}");
+    let path = "/api/v1/settings/value";
+    let mut stale = Value::Null;
+    for (key, default, change) in [
+        (
+            "global.playbooks.routing".to_owned(),
+            json!("routing"),
+            None,
+        ),
+        (
+            "global.playbooks.delivery".to_owned(),
+            json!("delivery"),
+            None,
+        ),
+        (
+            "global.playbooks.supervisor_fix_attempts".to_owned(),
+            json!(3),
+            Some(json!(4)),
+        ),
+        (
+            "global.playbooks.max_run_depth".to_owned(),
+            json!(3),
+            Some(json!(5)),
+        ),
+        (format!("{prefix}.playbooks.routing"), json!(""), None),
+        (format!("{prefix}.playbooks.delivery"), json!(""), None),
+        (
+            format!("{prefix}.delivery.renumber_migrations"),
+            json!(false),
+            Some(json!(true)),
+        ),
+        (
+            format!("{prefix}.delivery.required_checks"),
+            Value::Null,
+            Some(json!([])),
+        ),
+    ] {
+        let read = format!("{path}?key={key}");
+        let (status, current) = f.request(None, "GET", &read, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{current}");
+        assert_eq!(current["key"], key);
+        assert_eq!(current["value"], default);
+        assert_eq!(current["revision"], "0");
+        if let Some(value) = change {
+            let body = json!({"key":key, "value":value, "expected_revision":current["revision"], "operation_id":Uuid::new_v4()});
+            let (status, receipt) = f.request(None, "PUT", path, body.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{receipt}");
+            assert_eq!(receipt["key"], key);
+            assert_eq!(receipt["previous_revision"], current["revision"]);
+            assert!(receipt["revision"].is_string());
+            let (_, saved) = f.request(None, "GET", &read, Value::Null).await;
+            assert_eq!(saved["revision"], receipt["revision"]);
+            assert_eq!(saved["value"], value);
+            stale = body;
+        }
+    }
+    stale["operation_id"] = json!(Uuid::new_v4());
+    stale["value"] = json!(["changed"]);
+    let (status, conflict) = f.request(None, "PUT", path, stale).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
 }

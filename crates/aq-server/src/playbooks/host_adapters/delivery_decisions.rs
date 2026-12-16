@@ -62,12 +62,15 @@ fn decision_subject(input: &Value) -> Result<(Uuid, Uuid)> {
 
 impl Service {
     /// What `input` names, with a resultless task told apart by the Graph.
-    async fn named(&self, input: &Value) -> Result<std::result::Result<(Uuid, Latest), &str>> {
+    async fn named(&self, intent: &Intent) -> Result<std::result::Result<(Uuid, Latest), &str>> {
         let own = (self.workspace_id(), self.project_id());
         let routing = self.installation_routing || cfg!(feature = "scoped_playbooks");
         Ok(
-            match decisions::named(&*self.delivery, input, own, routing).await? {
-                Named::Latest { task, latest } => Ok((task, latest)),
+            match decisions::named(&*self.delivery, &intent.input, own, routing).await? {
+                Named::Latest { task, latest } => {
+                    self.check_target(intent, (latest.workspace_id, latest.project_id))?;
+                    Ok((task, latest))
+                }
                 Named::Refused(reason) => Err(reason),
                 Named::Resultless(task) => match self.ports()?.graph.node(own.0, task).await? {
                     Some(_) => Err("unknown_result"),
@@ -171,8 +174,7 @@ impl Service {
         tx: &mut Transaction<'_, Postgres>,
         intent: &Intent,
     ) -> Result<std::result::Result<(Uuid, Uuid), HostResult>> {
-        let input = &intent.input;
-        let (task, latest) = match self.named(input).await? {
+        let (task, latest) = match self.named(intent).await? {
             Ok(named) => named,
             Err(reason) => return Ok(Err(decisions::refused(reason))),
         };
@@ -214,7 +216,7 @@ impl Service {
             tx.commit().await?;
             return Ok(retained);
         }
-        let (task, latest) = match self.named(&intent.input).await? {
+        let (task, latest) = match self.named(intent).await? {
             Ok(named) => named,
             Err("stale_result") => return Err(Error::Conflict),
             Err(_) => return Err(Error::Invalid),
@@ -222,6 +224,8 @@ impl Service {
         if !self.lock_named_result(&mut tx, task, &latest).await? {
             return Err(Error::Conflict);
         }
+        #[cfg(feature = "scoped_playbooks")]
+        let detail = detail.or_else(|| intent.input["detail"].as_str());
         decisions::hold(
             &mut tx,
             (task, latest.result_id),
@@ -251,6 +255,7 @@ impl Service {
         }
         let input = &intent.input;
         let project = Uuid::parse_str(text(input, "project")?).map_err(|_| Error::Invalid)?;
+        self.check_target(intent, (self.workspace_id(), project))?;
         self.authorize_notification_project(project).await?;
         let origin = delivery_runs::origin(&mut tx, &self.namespace, &intent.run).await?;
         let (key, body) =
@@ -260,9 +265,14 @@ impl Service {
         if !told {
             let now = self.now()?;
             let at = u64::try_from(now).map_err(|_| Error::Invalid)?;
-            use crate::agent_access::supervisor_conversation::system_message_in;
-            let message = system_message_in(&mut tx, Some(project), &body, at);
-            let message = message.await.map_err(|error| match error {
+            use crate::agent_access::supervisor_conversation::{system_message_in, system_wait_in};
+            let wakes = decisions::notification_wakes(&mut tx, origin).await?;
+            let message = if wakes {
+                system_message_in(&mut tx, Some(project), &body, at).await
+            } else {
+                system_wait_in(&mut tx, Some(project), &body, at).await
+            };
+            let message = message.map_err(|error| match error {
                 crate::error::AppError::BadRequest(_) => Error::Invalid,
                 crate::error::AppError::Maintenance(_) => Error::Overloaded,
                 _ => Error::Unknown,
