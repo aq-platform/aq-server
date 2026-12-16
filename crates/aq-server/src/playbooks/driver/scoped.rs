@@ -118,6 +118,18 @@ impl Driver {
                     );
                 }
             }
+            // A plugin upgrade can invalidate a saved activation. Do not let
+            // that prevent other projects or already admitted runs from ticking.
+            // Keep the saved assignment for the next compatible catalog.
+            if ordinary
+                && derived.values().any(|a| {
+                    !aq_playbook_host::plugins_match(self.service.registry(), &a.content.registry)
+                })
+            {
+                tracing::warn!(project = %assignment.project, source = %assignment.source,
+                    "scoped activation unavailable until plugin contracts match the saved playbook");
+                continue;
+            }
             let authority = self
                 .project_authority(assignment.project, &assignment.parent, &derived)
                 .await?;
