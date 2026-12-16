@@ -148,3 +148,139 @@ at startup is unavailable.
 ## Trust model
 
 Plugins are trusted code that an operator installs. They run as the aq-server uid and can technically read anything aq-server can, including the vault. Clearing the environment prevents accidental leaks, not deliberate ones. Untrusted plugins need a future transport, such as a sidecar or a separate uid; this protocol allows that without changing the messages.
+
+## Dashboard part
+
+A trusted package may also ship a plain ES module. Add this to `plugin.toml`:
+
+```toml
+[dashboard]
+entry = "dashboard/index.js"
+host_api = 1
+commands = ["ext.example.lookup"]
+```
+
+`entry` must be inside `dashboard/`. Every listed command must belong to this
+package's server registry. Server fields `exe`, `contracts` and `notes` must
+be all present or all absent; a dashboard-only package uses `commands = []`.
+A missing entry drops only the dashboard part. A refused server catalog overlay
+clears callable commands but can leave the UI available. Discovery and overlay
+happen once at startup. Mount the package directory under `server.plugins_dir`
+(default `/opt/aq/plugins`) and restart AQ to install or update it. Do not install
+the acceptance fixture on a live host.
+
+The module exports `register(host)`. Use `host.react` and `host.ui`; do not bundle
+or import another React. Host API 1 offers `slots.workAction`, `slots.page`,
+`commands.call`, `request` and `navigate`. A Work action receives the current
+project and `close()`. A page receives the project and its route `subpath` and
+must render deep links without relying on dialog state. Plugin navigation is
+relative to its own namespace: `{to:"plugin", path:"lookup/AQ-23"}` reaches
+`<base>/plugins/example/lookup/AQ-23`. The host supplies the current path base.
+Slots, the host dialog, routing and browser containment require the paired
+dashboard host implementation; the server does not execute the module.
+
+`GET <base>/api/plugins` lists dashboard packages for signed-in people. The
+example entry is `<base>/plugin-assets/example/index.js`. Assets require a
+signed-in person (anonymous gets 404), reject traversal and symlinks, and use
+`Cache-Control: no-cache` plus ETag. A plugin page deep link serves the dashboard
+application. Unsupported host API versions must be handled by the dashboard
+loader before import.
+
+### Command wire contract
+
+An Owner can submit the following, without a playbook `ext.example` grant:
+
+```http
+POST /api/plugins/example/commands/ext.example.lookup
+Content-Type: application/json
+X-AQ-Request: 1
+
+{"project_id":"<bound project UUID>","idempotency_key":"example-lookup-1","input":{"reference":"AQ-23"}}
+```
+
+The response is HTTP 200:
+
+```json
+{"outcome":"ok","output":{"title":"Fixture AQ-23"}}
+```
+
+With a path base, use the identical body at
+`/aq/team/api/plugins/example/commands/ext.example.lookup`. Discovery and module
+URLs become `/aq/team/api/plugins` and
+`/aq/team/plugin-assets/example/index.js`; the final page is
+`/aq/team/plugins/example/lookup/AQ-23` (or `/plugins/example/lookup/AQ-23` at root).
+The host module calls `commands.call("ext.example.lookup", {reference:"AQ-23"},
+{projectId, idempotencyKey:"example-lookup-1"})`.
+
+The dashboard CSRF rule applies first. `RequireOwner` then rejects Viewers with
+403, before the existing human project `access()` check and plugin allowlist.
+Nil projects get 400, unknown projects 404, and saved bindings for an unsupported
+Graph adapter 503. An unlisted command, wrong plugin, dashboard-only package or
+refused server overlay gets 404. Authorization refusals never start a child.
+
+AQ derives `digest(("dashboard", project_id, command, idempotency_key))` using
+canonical JSON and passes that key to the plugin, never the raw client key.
+Resending the same project, command and key replays; changing the project or
+command separates calls. AQ creates no dashboard response store. The plugin
+keeps replay state. The full command, input and project reach the existing
+transport; `remaining_ms` is the contract deadline, so the child receives half
+that deadline. Plugin events from these calls are discarded and their count is
+logged, including when output validation fails. No events are published.
+
+| Invocation | HTTP | Exact body shape |
+| --- | --- | --- |
+| Valid response (including a plugin refusal) | 200 | `{"outcome":"<name>","output":{...}}` |
+| Unavailable executable or bindings | 200 | `{"outcome":"refused","output":{"reason":"plugin_unavailable"}}` |
+| Invalid response shape, outcome or output contract | 200 | `{"outcome":"refused","output":{"reason":"invalid_plugin_response"}}` |
+| Unparseable stdout, crash, nonzero exit or deadline | 503 | `{"error":"plugin_outcome_unknown"}` |
+
+The plugin's stdout still includes `events: []`; HTTP omits events. Output
+validation is shared with playbooks. Playbooks retain their event validation,
+publication and unknown-outcome recovery. On an unknown dashboard outcome, the
+client may retry once with the same key.
+
+### Disposable acceptance setup
+
+The shared package is `crates/aq-server/tests/fixtures/plugins/example`, version
+1.0.0, protocol `aq.plugin/1`. It has its own registry and notes, an executable
+Python 3 child and `dashboard/index.js`. It exposes only `ext.example.lookup`,
+uses no vendor, network or secrets, and stores replay responses in disposable
+plugin state. Its action `lookup` is labelled “Look up reference”; its nav page
+`lookup` is titled “Example lookup”. After submission it displays “Fixture
+AQ-23”; “Open lookup” closes the dialog and navigates to the reference subpath.
+A reload renders “Reference: AQ-23” from the URL alone.
+
+Run the direct executable and module contract checks from the repository root:
+
+```sh
+python3 crates/aq-server/tests/fixtures/plugins/example/test_fixture.py
+node crates/aq-server/tests/fixtures/plugins/example/test_module.mjs
+```
+
+The latter uses a host stub, not React, a router or a browser. It does not qualify
+the paired browser scenario. The server integration tests use real discovery,
+authentication, PostgreSQL and children, with a synthetic dashboard app bundle:
+
+```sh
+export CARGO_TARGET_DIR=/tmp/aq-target
+# DATABASE_URL must point only at disposable PostgreSQL 17.
+cargo nextest run -p aq-server --locked --test it_dashboard -E 'test(/^dashboard_plugins::/)'
+cargo nextest run -p aq-server --locked --test it_playbook -E 'test(/^playbook_plugins::/)'
+cargo nextest run -p aq-playbook-host --locked --test catalog -E 'test(/^plugins::/)'
+```
+
+To reproduce against a disposable AQ listener, create temporary package/state/
+vault directories, copy only `example/` beneath the package root, and configure
+that listener's `server.plugins_dir`, `server.state_root` and vault to those
+paths. Start/restart the disposable listener with a compatible dashboard bundle,
+sign in as an Owner and select a bound project. In the browser open Work, click
+“Look up reference”, submit AQ-23, check the title, click “Open lookup”, then
+hard reload and check “Reference: AQ-23”. Repeat at root and `/aq/team`. Use
+that listener's normal authenticated session for the sample POST, including
+`X-AQ-Request: 1`. No interception or live install is needed. Stop the listener
+and delete the temporary directories afterwards.
+
+The server tests do not qualify the browser host, dialog focus, routing or
+render containment. Fixture-only module checks and paired listener/browser runs
+must be reported separately. This server checkout does not contain the paired
+dashboard host/browser suite; those runs remain pending until it is available.
