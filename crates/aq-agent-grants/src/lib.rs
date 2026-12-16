@@ -40,8 +40,16 @@ pub mod op {
     /// Spec 0017 §6.2: build a recipe from the task's pushed head and run a command in it.
     #[cfg(feature = "project_environments")]
     pub const ENVIRONMENT_TRY: &str = "environment.try";
+    #[cfg(feature = "scoped_playbooks")]
+    pub const PLAYBOOK_START: &str = "playbook.run.start";
+    #[cfg(feature = "scoped_playbooks")]
+    pub const PLAYBOOK_SHOW: &str = "playbook.run.show";
+    #[cfg(feature = "scoped_playbooks")]
+    pub const PLAYBOOK_WAIT: &str = "playbook.run.wait";
     /// Every grantable operation, in the order the spec lists them.
-    pub const ALL: [&str; 19 + cfg!(feature = "project_environments") as usize] = [
+    pub const ALL: [&str;
+        19 + cfg!(feature = "project_environments") as usize
+            + 3 * cfg!(feature = "scoped_playbooks") as usize] = [
         WORKSPACE_REQUEST,
         TASK_READ,
         TASK_CREATE_SUBTASK,
@@ -63,11 +71,17 @@ pub mod op {
         RESULT_READ,
         #[cfg(feature = "project_environments")]
         ENVIRONMENT_TRY,
+        #[cfg(feature = "scoped_playbooks")]
+        PLAYBOOK_START,
+        #[cfg(feature = "scoped_playbooks")]
+        PLAYBOOK_SHOW,
+        #[cfg(feature = "scoped_playbooks")]
+        PLAYBOOK_WAIT,
     ];
 }
 
 /// Operations no agent can hold (§6.2). Answers, decisions, verification,
-/// waivers, playbook control, administration and grant changes stay with the
+/// waivers, playbook activation, administration and grant changes stay with the
 /// owner, so nothing an agent writes can approve its own work.
 pub const OWNER_ONLY: [&str; 11] = [
     "question.answer",
@@ -457,7 +471,12 @@ pub fn check(grants: &GrantSet, holder: Holder, request: GrantRequest<'_>) -> De
 /// the registry command it maps to (spec 0006 §9). The graph and message
 /// routes keep checking their agent-access-1 profile capability.
 pub const AGENT_ROUTE_GRANTS: [(&str, &str, &str);
-    16 + 2 * cfg!(feature = "project_environments") as usize] = [
+    18 + 2 * cfg!(feature = "project_environments") as usize] = [
+    (
+        "/v1/agent/workspace/withdraw",
+        "task.workspace.withdraw",
+        op::WORKSPACE_REQUEST,
+    ),
     (
         "/v1/agent/workspace/request",
         "task.workspace.request",
@@ -495,6 +514,7 @@ pub const AGENT_ROUTE_GRANTS: [(&str, &str, &str);
     ("/v1/agent/waits/ack", "wait.ack", op::WAIT_ACK),
     ("/v1/agent/waits/list", "wait.list", op::WAIT_READ),
     ("/v1/agent/waits/show", "wait.show", op::WAIT_READ),
+    ("/v1/agent/results/present", "result.present", op::TASK_READ),
     (
         "/v1/agent/results/list",
         "result.review.list",

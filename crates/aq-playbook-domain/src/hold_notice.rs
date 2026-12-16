@@ -9,6 +9,18 @@ use crate::{Result, delivery_store};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
+/// AQ watches these conditions and resumes the work itself. A supervisor
+/// has no decision to make until reconciliation produces an actionable hold.
+pub fn actionable(reason: &str) -> bool {
+    !matches!(
+        reason,
+        "publish_conflict"
+            | "launch_closure_pending"
+            | "replacement_effects_unreconciled"
+            | "replacement_source_retention_unknown"
+    )
+}
+
 /// The commands a supervisor can answer a hold with. Names only: each
 /// command's own contract is in the command registry.
 pub const COMMANDS: &str = "Commands that apply to a held task: task.work (the hold and its reasons), task.history (its attempts), task.retry (a new attempt), task.create (a task that fixes the cause, for every task it holds back), task.dependency.add with \"resume_held\": true (make this task wait on that fix; it resumes when the fix completes), supervisor.escalate (a decision that is not yours to make), attempt.abandon (release a claim whose attempt will not finish), task.edit (change the task) and task.cancel (end it).";
@@ -104,6 +116,28 @@ pub async fn complete(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_aq_managed_waits_are_silent() {
+        for reason in [
+            "publish_conflict",
+            "launch_closure_pending",
+            "replacement_effects_unreconciled",
+            "replacement_source_retention_unknown",
+        ] {
+            assert!(!actionable(reason), "{reason}");
+        }
+        for reason in [
+            "returns_exhausted",
+            "publication_stuck",
+            "publication_refused",
+            "owner_draft",
+            "stopped_without_result",
+            "unknown_future_hold",
+        ] {
+            assert!(actionable(reason), "{reason}");
+        }
+    }
 
     #[test]
     fn an_attempt_line_states_its_outcome_stop_and_claim() {

@@ -71,6 +71,13 @@ async fn issue_prepared_grant(
     {
         return Err(refused());
     }
+    if aq_machine_control::holds::owner_gate(&mut tx, after.input.spec.task.task_id)
+        .await
+        .map_err(crate::machine_api::mapped)?
+        .is_some()
+    {
+        return Err(refused());
+    }
     let counts = lock_unissued_lineage(&mut tx, after).await?;
     let issued = now(state)?;
     observed.validate_for(&after.input, issued)?;

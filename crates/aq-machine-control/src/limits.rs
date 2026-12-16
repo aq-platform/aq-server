@@ -47,7 +47,8 @@ pub struct LaunchLimits {
     pub reserved_statement_timeout_ms: u64,
     pub reserved_lock_timeout_ms: u64,
     pub reserved_idle_timeout_ms: u64,
-    /// How long after its provisioning was observed an inventory may still be recorded.
+    /// How long provisioning observations and bundle reports remain fresh, in milliseconds.
+    /// Allow for the nodes' five-second bundle reporting cadence and scheduling delays.
     pub inventory_freshness_ms: u64,
     /// Owner actions that lock node rows (machine stop or drain, owner
     /// availability, revoke) wait this long for each lock; 0 waits without bound.
@@ -81,7 +82,7 @@ impl LaunchLimits {
         reserved_statement_timeout_ms: 750,
         reserved_lock_timeout_ms: 150,
         reserved_idle_timeout_ms: 2000,
-        inventory_freshness_ms: 2000,
+        inventory_freshness_ms: 30_000,
         owner_lock_timeout_ms: 1000,
         revoke_drain_wait_ms: 1000,
         revoke_drain_tries: 10,
@@ -181,6 +182,11 @@ mod tests {
             LaunchLimits::DEFAULT.offer_assemblies
         );
         assert!(parsed.validate().is_ok());
+        assert_eq!(parsed.inventory_freshness_ms, 30_000);
+        let custom: LaunchLimits =
+            serde_json::from_str(r#"{"inventory_freshness_ms":10000}"#).unwrap();
+        assert_eq!(custom.inventory_freshness_ms, 10_000);
+        assert!(custom.validate().is_ok());
         let zero = LaunchLimits {
             bulk_transfers: 0,
             ..parsed

@@ -305,6 +305,118 @@ fn check_forwarded(fake: &FakeGitHttp, grant: &GitGrant) -> usize {
 
     seen.len()
 }
+/// A dashboard binding stores a public policy digest rather than adding an
+/// entry to the boot catalog. Dispatch must materialize and retain those
+/// bytes without a config edit, even after the original registration.
+#[tokio::test]
+async fn dashboard_binding_offers_and_retains_its_pinned_policy() {
+    use crate::common::{native_offer, roles, selection};
+    use aq_admission::{ArtifactKind, Digest};
+    use aq_server::profiled_execution::artifacts;
+    use serde_json::json;
+    let subscriber = tracing_subscriber::fmt()
+        .with_test_writer()
+        .with_env_filter("aq_refusal=debug,aq_server::profiled_execution=debug")
+        .finish();
+    let _trace = tracing::subscriber::set_default(subscriber);
+    let mut c = setup().await;
+    let project = c.env.lineage.project_id;
+    let repository = c.env.frozen.project.binding.repository_id;
+    let pool = c.env.env.pool.clone();
+    let root = &c
+        .env
+        .env
+        .state
+        .source_retention
+        .as_ref()
+        .unwrap()
+        .config
+        .git_root;
+    let fake = FakeGitHttp::start(root, repository, "refs/heads/main").await;
+    configure(&mut c, &fake, [], None);
+    let execution = roles::execution(8192).replace("cpu_millis: 60000", "cpu_millis: 2000");
+    roles::save(
+        &pool,
+        c.env.actor,
+        aq_profiles::roles::Kind::Execution,
+        "sandbox",
+        &execution,
+    )
+    .await;
+    let mut binding = c.env.env.body.clone();
+    let id = format!("aq.project:{project}");
+    let ceilings = aq_delivery::repository_onboarding::projects::ceilings_v1(project, repository);
+    let bytes = serde_json::to_vec(&ceilings).unwrap();
+    let digest = Digest::of(&bytes);
+    binding["ceilings"] = ceilings;
+    binding["policy"] = json!({"identity":id,"revision":"1","digest":digest});
+    let (status, saved) = selection::call(
+        &c.env.env.app,
+        &selection::path(),
+        Some(json!({"operation_id":Uuid::new_v4(),"expected_revision":2,"binding":binding})),
+        "owner@localhost",
+    )
+    .await;
+    assert_eq!(status, 200, "{saved}");
+    sqlx::query("INSERT INTO repository_onboardings
+        (operation_id,actor_id,request_digest,project_id,repository_id,step,state,created_at_ms,updated_at_ms)
+        VALUES ($1,$2,repeat('a',64),$3,$4,'bound',$5,1,1)")
+        .bind(Uuid::new_v4()).bind(c.env.actor).bind(project).bind(repository)
+        .bind(json!({"project_delivery":true,"binding_generation":binding["repository_binding_generation"]}))
+        .execute(&pool).await.unwrap();
+    let (status, mut body) = native_offer::poll(&c).await;
+    assert_eq!(status, 200, "{body}");
+    native_offer::assembled(&c).await;
+    if body["body"]["offers"].as_array().is_none_or(Vec::is_empty) {
+        body = native_offer::poll(&c).await.1;
+    }
+    let ControlReply::Poll(page) = decode_reply(&serde_json::to_vec(&body).unwrap()).unwrap()
+    else {
+        panic!("{body}")
+    };
+    page.validate_for(&c.request).unwrap();
+    assert_eq!(page.offers.len(), 1, "{body}");
+    let offer = &page.offers[0];
+    offer.validate().unwrap();
+    let attempt = offer.offered.lifecycle_binding.attempt_id;
+    let (status, grant) = get_grant(&c, &c.env.env.credential, attempt).await;
+    assert_eq!(status, 200, "{grant}");
+    check_grant(
+        &pool,
+        offer,
+        &serde_json::from_value(grant).unwrap(),
+        repository,
+    )
+    .await;
+    let mut tx = pool.begin().await.unwrap();
+    let linked: Uuid = sqlx::query_scalar(
+        "SELECT a.artifact_id FROM profiled_launch_artifacts l
+        JOIN admission_artifacts a USING(artifact_id)
+        WHERE l.attempt_id=$1 AND a.descriptor#>>'{artifact,id}'=$2",
+    )
+    .bind(attempt)
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    let policy = artifacts::load_locked(&mut tx, linked).await.unwrap();
+    assert_eq!(policy.project_id, project);
+    assert_eq!(policy.descriptor.kind, ArtifactKind::Definition);
+    assert_eq!(policy.descriptor.artifact.digest, digest);
+    assert_eq!(policy.bytes, bytes);
+    assert!(
+        offer
+            .offered
+            .artifacts
+            .iter()
+            .any(|a| a.artifact == policy.descriptor.artifact
+                && a.retention_receipt == policy.descriptor.retention_receipt)
+    );
+    tx.rollback().await.unwrap();
+    let request = native_offer::acceptance(&c, offer);
+    native_offer::accept(&c, &request).await;
+}
+
 #[tokio::test]
 async fn a_node_clones_and_pushes_only_its_attempts_task_ref_through_v1_git() {
     let mut c = setup().await;

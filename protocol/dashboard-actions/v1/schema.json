@@ -2828,6 +2828,123 @@
         {
           "properties": {
             "kind": {
+              "const": "task.milestone.set"
+            },
+            "payload": {
+              "$defs": {
+                "MilestoneCaptureInput": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "count": {
+                      "format": "uint16",
+                      "maximum": 65535,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "description": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "description",
+                    "count"
+                  ],
+                  "type": "object"
+                }
+              },
+              "$id": "urn:aq:dashboard-actions:1:task.milestone.set:payload",
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {
+                "expected_version": {
+                  "type": "string"
+                },
+                "operation_id": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "project_id": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "requirements": {
+                  "description": "null clears the milestone; [] means summary only.",
+                  "items": {
+                    "$ref": "#/$defs/MilestoneCaptureInput"
+                  },
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "operation_id",
+                "project_id",
+                "expected_version"
+              ],
+              "title": "Set",
+              "type": "object"
+            }
+          },
+          "required": [
+            "kind",
+            "payload"
+          ]
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "task.parent.set"
+            },
+            "payload": {
+              "$id": "urn:aq:dashboard-actions:1:task.parent.set:payload",
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "description": "`task.parent.set`: set, replace or clear the parent of an existing task.",
+              "properties": {
+                "expected_version": {
+                  "pattern": "^[1-9][0-9]{0,18}$",
+                  "type": "string"
+                },
+                "operation_id": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "parent_id": {
+                  "description": "The new parent: a live, unretired, open task of the same project that\nis neither the task nor one of its descendants. Null or absent clears\nthe parent.",
+                  "format": "uuid",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "project_id": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "operation_id",
+                "project_id",
+                "expected_version"
+              ],
+              "title": "TaskParentSet",
+              "type": "object"
+            }
+          },
+          "required": [
+            "kind",
+            "payload"
+          ]
+        },
+        {
+          "properties": {
+            "kind": {
               "const": "task.reopen"
             },
             "payload": {
@@ -2924,8 +3041,12 @@
               "$id": "urn:aq:dashboard-actions:1:task.retry:payload",
               "$schema": "https://json-schema.org/draft/2020-12/schema",
               "additionalProperties": false,
-              "description": "`task.retry`: the owner releases a settled attempt for a replacement attempt. With `fresh`\nthe task instead starts from the project's current pinned source under the current binding,\na first attempt rather than a replacement; only for a task held by\n`replacement_project_revision_changed`.",
+              "description": "`task.retry`: the owner releases a settled attempt for a replacement attempt. With `fresh`\nthe task instead starts from the project's current pinned source under the current binding,\na first attempt rather than a replacement; only for a task held by\n`replacement_project_revision_changed`. `enqueue` explicitly authorizes delivery\nafter a supervisor dequeue, once this retry is confirmed.",
               "properties": {
+                "enqueue": {
+                  "description": "Explicitly allow delivery to enqueue after a recorded supervisor dequeue.",
+                  "type": "boolean"
+                },
                 "expected_version": {
                   "pattern": "^[1-9][0-9]{0,18}$",
                   "type": "string"
@@ -3876,6 +3997,29 @@
         }
       ],
       "description": "One scalar run input."
+    },
+    "MilestoneCaptureInput": {
+      "additionalProperties": false,
+      "properties": {
+        "count": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "description": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "description",
+        "count"
+      ],
+      "type": "object"
     },
     "Observation": {
       "additionalProperties": false,

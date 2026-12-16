@@ -109,12 +109,13 @@ mod admission;
 mod observation;
 mod reservation;
 pub use reservation::reserve;
-pub(super) use reservation::reserve_with_observation;
+pub(super) use reservation::{check_replay_flight, reserve_with_observation};
 
 mod completion;
 pub use completion::{LinkedExport, finalize, load_linked_locked};
 mod link;
 pub use link::{LinkEvidence, link_locked};
 
+pub(crate) mod deletions;
 pub mod orphans;
 pub(crate) mod pressure;

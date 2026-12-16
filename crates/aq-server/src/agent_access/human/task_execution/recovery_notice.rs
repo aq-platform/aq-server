@@ -49,6 +49,11 @@ fn action(blocker: &str, delivery: bool) -> Option<Action> {
             "reconcile_delivery_effects",
             "Ask delivery to reconcile the original publication and operation receipts for this result.",
         ),
+        "source_unavailable" => (
+            "project_supervisor",
+            "inspect_unavailable_source",
+            "Source custody was not established within the reconcile window. Inspect the stopped result and resolve its protected effects or owner gates before explicitly abandoning the old lineage; do not reuse unproven partial work.",
+        ),
         "replacement_prior_execution_uncertain" => (
             "aq_worker",
             "verify_stop",
@@ -68,6 +73,12 @@ fn action(blocker: &str, delivery: bool) -> Option<Action> {
             "project_supervisor",
             "inspect_retry_evidence",
             "Inspect the stopped result, retained workspace and operation receipts to identify the missing proof.",
+        ),
+        // Task 0890c907-cb15-4970-91bc-20261210e734: the wait is the result's publication.
+        "replacement_publication_redispatch_pending" | "replacement_publication_unreachable" => (
+            "project_supervisor",
+            "inspect_publication",
+            "Inspect the result's publication with result.publication.show. When its target is reachable, result.publication.redispatch queues it again; an owner retry of this attempt starts a new one instead.",
         ),
         code if holds::is_budget_hold(code) => (
             "project_supervisor",
@@ -263,17 +274,35 @@ pub(crate) async fn deliver(state: &AppState) -> Result<(), AppError> {
     } else {
         None
     };
+    let source_expired = still_current
+        && row.get::<bool, _>("source_interrupted")
+        && report.is_some()
+        && row.get::<Option<String>, _>("stop_receipt").is_some()
+        && row.get::<Option<String>, _>("source_receipt").is_none()
+        && row
+            .get::<Option<i64>, _>("report_recorded_at_ms")
+            .is_some_and(|at| {
+                now_ms.saturating_sub(at)
+                    >= crate::profiled_execution::disposition::SOURCE_RECONCILE_MS
+            });
     let revision = row.get::<Option<String>, _>("report_revision");
     let evidence = json!({
         "report_id": report, "report_revision": revision,
+        "source_disposition": source_expired.then_some("source_unavailable"),
         "authority_revision": row.get::<Option<i64>, _>("authority_revision"),
         "stop_receipt": row.get::<Option<String>, _>("stop_receipt"),
         "source_receipt": row.get::<Option<String>, _>("source_receipt"),
         "effects_receipt": row.get::<Option<String>, _>("effects_receipt"),
         "delivery_pending": row.get::<bool, _>("delivery_pending"),
     });
-    let plan =
-        blocker.and_then(|code| action(code, row.get("delivery_pending")).map(|a| (code, a)));
+    let plan = blocker.and_then(|code| {
+        let owner_action = if source_expired {
+            "source_unavailable"
+        } else {
+            code
+        };
+        action(owner_action, row.get("delivery_pending")).map(|a| (code, a))
+    });
     finish(state, &check, plan, evidence, now_ms).await
 }
 

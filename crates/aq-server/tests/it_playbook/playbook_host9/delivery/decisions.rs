@@ -79,6 +79,17 @@ impl D {
         let query = sqlx::query_as(sql).bind(result);
         query.fetch_optional(&self.pool().await).await.unwrap()
     }
+    async fn refused_return_receipt(&self, intent: &str) -> Value {
+        sqlx::query_scalar(
+            "SELECT receipt FROM playbook_effects WHERE namespace_id=$1 AND generation=1
+             AND intent_id=$2 AND command_name='work.return' AND status='refused'",
+        )
+        .bind(self.service.namespace.namespace_id)
+        .bind(intent)
+        .fetch_one(&self.pool().await)
+        .await
+        .unwrap()
+    }
     async fn returns(&self, task: Uuid) -> Value {
         self.read(task).await.output["facts"]["returns"].clone()
     }
@@ -96,21 +107,64 @@ impl D {
 }
 
 #[tokio::test]
-async fn the_delivery_binding_does_not_accept_manual_result_ids() {
+async fn delivery_uses_the_command_task_even_for_another_projects_event() {
+    let h = delivery(true).await;
+    let (source, event) = h.stopped(h.scope.project_id, "success");
+    let run = h.event_run(source).await;
+    let (task, target) = h.stopped(h.other_project, "success");
+    let publish = in_run(
+        h.intent("publish", "branch.publish", json!({"task":task})),
+        &run,
+    );
+    assert_eq!(h.try_run(&publish).await.unwrap().outcome, "accepted");
+    let frozen: Value = sqlx::query_scalar(
+        "SELECT request->'result_ready' FROM playbook_host_operations WHERE intent_id='publish'",
+    )
+    .fetch_one(&h.pool().await)
+    .await
+    .unwrap();
+    assert_eq!(frozen["result_id"], json!(target.result_id));
+    assert_eq!(frozen["project_id"], json!(target.project_id));
+    let held = in_run(
+        h.intent("hold", "work.hold", hold(task, target.result_id, "policy")),
+        &run,
+    );
+    assert_eq!(h.try_run(&held).await.unwrap(), empty("held"));
+    let done = in_run(
+        h.intent("done", "work.complete", decide(task, target.result_id)),
+        &run,
+    );
+    assert_eq!(h.try_run(&done).await.unwrap(), empty("completed"));
+    assert_eq!(h.decision(event.result_id).await, None);
+}
+
+#[tokio::test]
+async fn delivery_refuses_a_grant_without_publish_even_when_its_authority_matches() {
     let h = delivery(false).await;
-    let request = super::PrepareRequest {
-        request_id: Uuid::new_v4(),
-        grant_id: h.grant,
-        grant_revision: 1,
-        binding: "aq.delivery".into(),
-        expected_activation_revision: 1,
-        entry: "main".into(),
-        input: json!({}),
-    };
-    assert!(matches!(
-        h.service.prepare(h.f.actor, request).await,
-        Err(Error::Forbidden)
-    ));
+    let (task, _) = h.stopped(h.scope.project_id, "success");
+    let mut scope = h.scope.clone();
+    assert!(scope.capabilities.remove("branch.publish"));
+    let grant = Uuid::new_v4();
+    h.service
+        .grant(h.f.actor, grant, scope.clone(), h.clock() + 60_000)
+        .await
+        .unwrap();
+    let mut intent = h.intent("publish", "branch.publish", json!({"task":task}));
+    intent.authority = super::CatalogProfile::Host10
+        .authority(grant, 1, &scope)
+        .unwrap();
+    assert_eq!(
+        h.service
+            .host_dispatch(&h.runtime, grant, 1, &intent)
+            .await
+            .unwrap_err(),
+        Error::Forbidden
+    );
+    let operations: i64 = sqlx::query_scalar("SELECT count(*) FROM playbook_host_operations")
+        .fetch_one(&h.pool().await)
+        .await
+        .unwrap();
+    assert_eq!(operations, 0);
 }
 
 #[tokio::test]
@@ -768,7 +822,7 @@ async fn work_return_sends_the_task_back_and_counts_each_result_once() {
     assert_eq!(h.returns(task).await, 2);
     let decided = h.decision(next).await.unwrap();
     assert_eq!(decided, returned_for("merge_conflict", None, true));
-    // A fenced or stale return changes nothing and counts nothing.
+    // A refused current return holds for the owner and counts no return.
     let third = h.next_result(task);
     h.answers(Settled::Stale);
     let fenced = h.run("return-4", "work.return", back(task, third, "policy"));
@@ -779,7 +833,16 @@ async fn work_return_sends_the_task_back_and_counts_each_result_once() {
         refused("stale_result")
     );
     assert_eq!(h.returns(task).await, 2);
-    assert_eq!(h.decision(third).await, None);
+    assert_eq!(h.decision(third).await, Some(held_for("policy")));
+    let receipt = h.refused_return_receipt("return-4").await;
+    assert_eq!(
+        receipt["return_hold"]["wake_condition"],
+        "owner task.retry authorized"
+    );
+    assert_eq!(
+        h.refused_return_receipt("return-5").await,
+        json!({"reason":"stale_result"})
+    );
 }
 
 #[tokio::test]
@@ -846,7 +909,7 @@ async fn a_hold_expires_and_its_task_returns_to_an_agent_on_current_main() {
     let held = h.run(
         "hold-1",
         "work.hold",
-        hold(task, p.result_id, "returns_exhausted"),
+        hold(task, p.result_id, "checks_failed"),
     );
     assert_eq!(held.await, empty("held"));
     h.answers(Settled::Returned);
@@ -877,9 +940,12 @@ async fn a_hold_expires_and_its_task_returns_to_an_agent_on_current_main() {
     assert_eq!(returns, 1);
 }
 
-/// A held result and the delivery limits (the live 30-minute interval), with the
-/// hold watch begun now.
-async fn held_and_watched(h: &D) -> (Uuid, aq_role_settings::delivery::DeliveryLimits) {
+/// A result held for `reason` and the delivery limits (the live 30-minute interval),
+/// with the hold watch begun now.
+async fn held_and_watched(
+    h: &D,
+    reason: &str,
+) -> (Uuid, aq_role_settings::delivery::DeliveryLimits) {
     h.limits(aq_role_settings::delivery::DeliveryLimits {
         hold_followup_interval_ms: 1_800_000,
         ..Default::default()
@@ -888,11 +954,7 @@ async fn held_and_watched(h: &D) -> (Uuid, aq_role_settings::delivery::DeliveryL
     h.activated().await;
     let (task, p) = h.stopped(h.scope.project_id, "failed");
     assert_eq!(h.asked().await, 1);
-    let held = h.run(
-        "hold-1",
-        "work.hold",
-        hold(task, p.result_id, "returns_exhausted"),
-    );
+    let held = h.run("hold-1", "work.hold", hold(task, p.result_id, reason));
     assert_eq!(held.await, empty("held"));
     h.answers(Settled::Returned);
     let (limits, _) = aq_role_settings::delivery_limits(&h.pool().await)
@@ -905,7 +967,7 @@ async fn held_and_watched(h: &D) -> (Uuid, aq_role_settings::delivery::DeliveryL
 #[tokio::test]
 async fn a_short_restart_continues_the_hold_watch() {
     let mut h = delivery(false).await;
-    let (result, limits) = held_and_watched(&h).await;
+    let (result, limits) = held_and_watched(&h, "checks_failed").await;
     let (after, gap) = (
         limits.hold_followup_interval_ms as i64,
         limits.hold_watch_restart_gap_ms as i64,
@@ -932,7 +994,7 @@ async fn a_short_restart_continues_the_hold_watch() {
 #[tokio::test]
 async fn an_outage_longer_than_the_gap_starts_a_new_hold_watch() {
     let mut h = delivery(false).await;
-    let (result, limits) = held_and_watched(&h).await;
+    let (result, limits) = held_and_watched(&h, "checks_failed").await;
     let (after, gap) = (
         limits.hold_followup_interval_ms as i64,
         limits.hold_watch_restart_gap_ms as i64,
@@ -955,6 +1017,90 @@ async fn an_outage_longer_than_the_gap_starts_a_new_hold_watch() {
     h.asked().await;
     assert_eq!(h.settled(), [("hold_expired".to_owned(), result)]);
     assert_eq!(*h.settle.released.lock().unwrap(), [back]);
+}
+
+// Task 0890c907: after the 2026-12-10 outage and deploy, a `policy` hold and a
+// `returns_exhausted` hold expired into new attempts half an hour after the restart,
+// with no retry. Such a hold is ended only by an explicit command, however many
+// restarts and intervals pass.
+#[tokio::test]
+async fn an_owner_gated_hold_survives_restarts_and_never_returns_its_task() {
+    for (reason, legacy_dequeue) in [
+        ("policy", false),
+        ("returns_exhausted", false),
+        ("supervisor_dequeued", false),
+        ("delivery_result_not_deliverable", false),
+        ("actorless_lineage", false),
+        ("owner_draft", false),
+        ("not_mergeable", false),
+        ("not_mergeable", true),
+    ] {
+        let mut h = delivery(false).await;
+        let (result, limits) = held_and_watched(&h, "policy").await;
+        let pool = h.pool().await;
+        let (task, held_since): (Uuid, i64) = sqlx::query_as(
+            "SELECT task_id,decided_at_ms FROM delivery_decisions WHERE result_id=$1",
+        )
+        .bind(result)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        // Settlement and dequeue paths record internal reasons that the pinned
+        // work.hold catalog does not accept. Model their persisted decision;
+        // later playbook observations still use the catalog's policy reason.
+        sqlx::query("UPDATE delivery_decisions SET reason=$2 WHERE result_id=$1")
+            .bind(result)
+            .bind(reason)
+            .execute(&pool)
+            .await
+            .unwrap();
+        if legacy_dequeue {
+            let operation = Uuid::new_v4();
+            sqlx::query("INSERT INTO playbook_host_operations(operation_id,namespace_id,generation,intent_id,command_name,subject_id,subject_revision,request,status,output,created_at_ms,completed_at_ms) VALUES($1,$2,1,$3,'pull_request.merge',$4,0,$5,'not_mergeable','{}',$6,$6)")
+                .bind(operation).bind(h.service.namespace.namespace_id).bind(operation.to_string())
+                .bind(task.to_string())
+                .bind(json!({"result_ready":{"result_id":result},"pull_request_intervention":"dequeue"}))
+                .bind(held_since).execute(&pool).await.unwrap();
+        }
+        let (after, gap) = (
+            limits.hold_followup_interval_ms as i64,
+            limits.hold_watch_restart_gap_ms as i64,
+        );
+        // A deploy within the gap, then an outage longer than it, each followed by
+        // the server (and its workers) watching for several whole intervals.
+        for away in [gap, gap + 1, 5 * 60 * 60 * 1000] {
+            h.service = h.service.clone().restarted();
+            h.later(away);
+            h.asked().await;
+            for _ in 0..3 {
+                h.later(after);
+                h.asked().await;
+                // A later playbook run may observe the same held result again.
+                // Neither that observation nor the expiry sweep restarts its timer.
+                let id = format!("hold-again-{}", h.clock());
+                let held = h.run(&id, "work.hold", hold(task, result, "policy"));
+                assert_eq!(held.await, empty("held"));
+                let decided_at: i64 = sqlx::query_scalar(
+                    "SELECT decided_at_ms FROM delivery_decisions WHERE result_id=$1",
+                )
+                .bind(result)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert_eq!(decided_at, held_since, "{reason}: hold start changed");
+            }
+        }
+        assert!(h.settled().is_empty(), "{reason}: nothing was sent back");
+        assert_eq!(
+            h.decision(result).await,
+            Some(held_for(reason)),
+            "{reason}: the hold is still recorded"
+        );
+        // The explicit command still ends it.
+        let sent = h.run("return", "work.return", back(task, result, "policy"));
+        assert_eq!(sent.await, empty("returned"), "{reason}");
+        assert_eq!(h.settled(), [("policy".to_owned(), result)]);
+    }
 }
 
 #[tokio::test]
@@ -1086,4 +1232,125 @@ async fn supervisor_notify_is_once_per_identity_in_each_project() {
     let input = notice(Uuid::new_v4(), "x", &text);
     let intent = h.intent("unbound", "supervisor.notify", input);
     assert!(matches!(h.try_run(&intent).await, Err(Error::Forbidden)));
+}
+
+/// A queued run can reach work.return after its newest attempt was cancelled.
+/// The earlier publication remains known, but this run names the failed head.
+#[tokio::test]
+async fn refused_return_records_one_owner_decision_and_stops_result_ready_dispatch() {
+    for prior_hold in [None, Some("not_mergeable")] {
+        let h = delivery(false).await;
+        h.activated().await;
+        let (task, published) = h.stopped(h.scope.project_id, "success");
+        h.pull_request(task, "passed", json!([])).await;
+        let failed = h.next_result(task);
+        let attempt = {
+            let mut latest = h.port.latest.lock().unwrap();
+            let latest = latest.get_mut(&task).unwrap();
+            latest.outcome = "failed".into();
+            latest.attempt_id
+        };
+        {
+            let mut pending = h.port.pending.lock().unwrap();
+            pending[0].result_id = failed;
+            pending[0].attempt_id = attempt;
+        }
+        assert_eq!(h.asked().await, 1, "the failed head was initially eligible");
+        // The settlement port's Stale verdict covers revoked/cancelled attempts.
+        h.answers(Settled::Stale);
+        assert_ne!(failed, published.result_id);
+        if let Some(reason) = prior_hold {
+            sqlx::query("INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms) VALUES($1,$2,'held',$3,$4)")
+            .bind(failed).bind(task).bind(reason).bind(h.clock()).execute(&h.pool().await).await.unwrap();
+        }
+        let input = back(task, failed, "policy");
+        let mut intent = h.intent("cancelled-return", "work.return", input);
+        intent.run = h.event_run(task).await;
+        h.acknowledge_ready(Some(std::slice::from_ref(&intent.run)), true)
+            .await;
+        assert_eq!(h.try_run(&intent).await.unwrap(), refused("stale_result"));
+        let decision = held_for("policy");
+        assert_eq!(h.decision(failed).await, Some(decision.clone()));
+        let receipt = h.refused_return_receipt(&intent.id).await;
+        assert_eq!(
+            receipt,
+            json!({
+                "reason": "stale_result",
+                "return_hold": {
+                    "task_id": task,
+                    "result_id": failed,
+                    "owner_user_id": h.service.namespace.owner_user_id,
+                    "wake_condition": "owner task.retry authorized",
+                }
+            })
+        );
+        assert_eq!(
+            h.service.host_retained(h.grant, 1, &intent).await.unwrap(),
+            Some(refused("stale_result"))
+        );
+        // The engine archived the refused run. It no longer owns the event;
+        // only the recorded decision can stop another two-minute dispatch.
+        sqlx::raw_sql("CREATE SCHEMA IF NOT EXISTS aq_playbooks; CREATE TABLE IF NOT EXISTS aq_playbooks.run_history(namespace text,kind text,item_key text,run_id text,root_id text,sequence bigint,finished_at_ms bigint,public_value jsonb,PRIMARY KEY(namespace,kind,item_key))")
+            .execute(&h.pool().await).await.unwrap();
+        sqlx::query("INSERT INTO aq_playbooks.run_history VALUES($1,'runs',$2,$2,$2,0,$3,$4)")
+            .bind(format!("aq/{}/1", h.service.namespace.namespace_id))
+            .bind(&intent.run)
+            .bind(h.clock())
+            .bind(json!({"status":{"kind":"completed","outcome":"superseded"}}))
+            .execute(&h.pool().await)
+            .await
+            .unwrap();
+        let finished: bool = sqlx::query_scalar("SELECT playbook_run_finished($1,1,$2)")
+            .bind(h.service.namespace.namespace_id)
+            .bind(&intent.run)
+            .fetch_one(&h.pool().await)
+            .await
+            .unwrap();
+        assert!(finished, "an in-flight event must not mask redispatch");
+        for _ in 0..3 {
+            h.later(120_000);
+            assert_eq!(h.asked().await, 0);
+            assert_eq!(h.try_run(&intent).await.unwrap(), refused("stale_result"));
+            assert_eq!(h.decision(failed).await, Some(decision.clone()));
+        }
+        assert!(
+            h.events().await.is_empty(),
+            "no repeated result-ready event"
+        );
+        assert_eq!(h.settled(), [("policy".into(), failed)]);
+        assert_eq!(h.refused_return_receipt(&intent.id).await, receipt);
+        let count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM delivery_decisions WHERE task_id=$1")
+                .bind(task)
+                .fetch_one(&h.pool().await)
+                .await
+                .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(h.returns(task).await, 0);
+    }
+}
+
+#[tokio::test]
+async fn refused_return_preserves_an_existing_owner_gate() {
+    let h = delivery(false).await;
+    let (task, pending) = h.stopped(h.scope.project_id, "failed");
+    let reason = aq_playbook_domain::delivery_decisions::OWNER_DRAFT;
+    sqlx::query("INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms) VALUES($1,$2,'held',$3,$4)")
+        .bind(pending.result_id).bind(task).bind(reason).bind(h.clock()).execute(&h.pool().await).await.unwrap();
+    let before = h.decision(pending.result_id).await;
+    h.answers(Settled::Stale);
+    assert_eq!(
+        h.run(
+            "owner-gated-return",
+            "work.return",
+            back(task, pending.result_id, "policy")
+        )
+        .await,
+        refused("stale_result")
+    );
+    assert_eq!(h.decision(pending.result_id).await, before);
+    assert_eq!(
+        h.refused_return_receipt("owner-gated-return").await,
+        json!({"reason": "stale_result"})
+    );
 }

@@ -45,11 +45,6 @@ pub(super) async fn timed<T>(
     result
 }
 
-fn projects_of(state: &AppState) -> Vec<Uuid> {
-    (state.config.profiled_execution.as_ref())
-        .map(|c| c.enabled_projects())
-        .unwrap_or_default()
-}
 pub(super) async fn swarm(
     request: &DashboardRequest,
     scope: Scope,
@@ -118,7 +113,8 @@ async fn load(
         .filter(|n| n.health == WorkerHealth::Online)
         .map(|n| n.node.id)
         .collect();
-    let projects = projects_of(state);
+    let projects =
+        crate::profiled_execution::config::effective::enabled_projects(state, &mut *tx).await?;
     let snapshot = history_snapshot(state, &mut tx, now).await?;
     let history = aq_history_caps::swarm_holds(&mut tx, &online, &projects, snapshot).await?;
     let admission_projects: Vec<_> = projects

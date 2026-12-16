@@ -102,6 +102,298 @@ async fn states(c: &Case, seeded: &[Uuid]) -> Vec<(String, i64)> {
 }
 
 #[tokio::test]
+async fn journaled_export_deadline_and_inspection_replay_admit_two_same_base_tasks() {
+    use super::node_slots::{offered, poll_slot, register};
+    use aq_role_settings::refusals::{self, SourceFailure};
+    use std::{sync::Arc, sync::atomic::Ordering, time::Duration};
+
+    let mut c = setup().await;
+    let pool = c.env.env.pool.clone();
+    let project = c.env.lineage.project_id;
+    let task = c.env.lineage.task_id;
+    let path = format!("/api/projects/{project}/source-exports");
+    sqlx::query("UPDATE worker_settings SET max_agents=2 WHERE kind='node' AND id=$1")
+        .bind(c.env.env.node.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    register(&c, 2, None).await;
+    let mut config = c
+        .env
+        .env
+        .state
+        .source_retention
+        .as_ref()
+        .unwrap()
+        .config
+        .clone();
+    config.bulk_concurrency = 2;
+    config.git_deadline_ms = 120_000;
+    c.env.env.state.source_retention = Some(Arc::new(
+        aq_server::source_retention::Runtime::new(config).unwrap(),
+    ));
+    c.mode.store(7, Ordering::SeqCst);
+    c.export_journal.deadlines.store(1, Ordering::SeqCst);
+    c.export_journal
+        .fail_inspection_after
+        .store(1, Ordering::SeqCst);
+
+    // Git has journaled the intent, but has yet to answer the owning poll.
+    let (first, entered) = tokio::join!(
+        poll_slot(&c, 1),
+        tokio::time::timeout(Duration::from_secs(10), c.observation_entered.acquire()),
+    );
+    assert!(first.is_empty());
+    entered.unwrap().unwrap().forget();
+    let claim = aq_machine_control::offer_assembly::current(project, task).unwrap();
+    assert_eq!(claim.stage, "source export verification");
+    let (_, live) = owner(&c, "GET", &path).await;
+    let current = &live["operations"][0];
+    let operation: Uuid = serde_json::from_value(current["operation_id"].clone()).unwrap();
+    assert_eq!(current["live_owner"], true);
+    assert_eq!(current["action"], "wait_for_live_owner");
+    assert_eq!(current["linked"], false);
+    assert_eq!(current["reserved_bytes"], 2_097_152);
+    assert_eq!(c.export_journal.show(operation)["status"], "pending");
+    let reconcile = format!("{path}/{operation}/reconcile");
+    assert_eq!(
+        owner(&c, "POST", &reconcile).await.1["outcome"],
+        "preserved_live_owner"
+    );
+    assert!(poll_slot(&c, 2).await.is_empty());
+    native_offer::assembled_in_slot(&c, 2).await;
+    assert_eq!(c.export_journal.counts(), (1, 1, 0));
+
+    c.mode.store(0, Ordering::SeqCst);
+    c.observation_resume.add_permits(1);
+    native_offer::assembled_in_slot(&c, 1).await;
+    let first_refusal = refusals::shown(&pool, task).await.unwrap();
+    assert_eq!(
+        first_refusal["reason"],
+        json!(SourceFailure::ExportUnavailable)
+    );
+    let (_, after_deadline) = owner(&c, "GET", &path).await;
+    let intent = c.export_journal.show(operation);
+    assert_eq!(intent["status"], "pending");
+    assert_eq!(intent["phase"], "intent");
+    assert_eq!(intent["payload"]["operation"], "artifact.export");
+
+    // The next poll resumes the same intent. Git completes, but the first
+    // export-retention read is unavailable. A completed Git replay must return
+    // the original receipt without rebuilding the files.
+    assert!(poll_slot(&c, 1).await.is_empty());
+    native_offer::assembled_in_slot(&c, 1).await;
+    let (_, after_inspection) = owner(&c, "GET", &path).await;
+    eprintln!(
+        "claim={} poll={} operation={operation} stage={} deadline_ms={} Git=pending/intent refusal={}\nfirst deadline: {after_deadline}\nsecond refusal: {after_inspection}",
+        claim.claim_id,
+        claim.poll_operation_id,
+        claim.stage,
+        c.export_journal.deadline_ms(operation),
+        first_refusal["reason"],
+    );
+    for (read, status) in [
+        (&after_deadline, "pending"),
+        (&after_inspection, "complete"),
+    ] {
+        assert_eq!(read["source_exports"]["pending_rows"], 1, "{read}");
+        assert_eq!(
+            read["operations"][0]["operation_id"],
+            json!(operation),
+            "{read}"
+        );
+        assert_eq!(read["operations"][0]["git"]["status"], status, "{read}");
+        assert_eq!(read["operations"][0]["action"], "reconcile", "{read}");
+        assert_eq!(read["operations"][0]["linked"], false, "{read}");
+        assert_eq!(read["settled_operations"], json!([]), "{read}");
+        assert_eq!(read["staging"]["used_bytes"], 2_097_152, "{read}");
+    }
+    assert_eq!(claim.git_operation_id, Some(operation));
+    assert_eq!(c.export_journal.deadline_ms(operation), 120_000);
+    assert_eq!(c.export_journal.counts(), (1, 2, 1));
+    let completed = c.export_journal.show(operation);
+    assert_eq!(completed["payload"], intent["payload"]);
+
+    // Let verification finalize, then lose the separate publication inspection.
+    // The verified row can be reused without another artifact.export call.
+    c.export_journal
+        .fail_inspection_after
+        .store(2, Ordering::SeqCst);
+    assert!(poll_slot(&c, 1).await.is_empty());
+    native_offer::assembled_in_slot(&c, 1).await;
+    assert_eq!(states(&c, &[operation]).await, [("verified".into(), 1)]);
+    assert_eq!(c.export_journal.counts(), (1, 3, 1));
+    assert_eq!(c.export_journal.show(operation), completed);
+
+    c.mode.store(7, Ordering::SeqCst);
+    let (first, second) = tokio::join!(offered(&c, 1), offered(&c, 2));
+    let mut tasks = vec![];
+    for offer in [first, second] {
+        tasks.push(offer.offered.offer.manifest.bindings.task_id);
+        super::lost::running_started(&mut c, &offer).await;
+    }
+    assert!(tasks.contains(&task) && tasks.contains(&c.second_task));
+    let linked: Vec<(Uuid, String, Uuid)> = sqlx::query_as(
+        "SELECT e.operation_id,convert_from(e.request_bytes,'UTF8')::jsonb#>>'{base,hex}',s.operation_id
+         FROM profiled_source_exports e JOIN profiled_launch_source_exports l USING(operation_id)
+         JOIN profiled_started_receipts s USING(attempt_id) WHERE e.state='verified'
+         ORDER BY e.operation_id"
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(linked.len(), 2, "{linked:?}");
+    assert!(linked.iter().any(|(id, _, _)| *id == operation));
+    assert!(linked.iter().all(|(_, base, _)| *base == "a".repeat(40)));
+    assert_eq!(c.export_journal.counts(), (2, 4, 2));
+    let (_, settled) = owner(&c, "GET", &path).await;
+    assert_eq!(settled["source_exports"]["rows"], 2, "{settled}");
+    assert_eq!(settled["source_exports"]["pending_rows"], 0, "{settled}");
+    assert_eq!(settled["settled_operations"], json!([]), "{settled}");
+    eprintln!("linked export and Started operation receipts: {linked:?}");
+    c.env.env.time.fetch_add(3_600_001, Ordering::SeqCst);
+    let reaped = aq_server::profiled_execution::source_exports::orphans::reconcile(
+        &c.env.env.state,
+        false,
+        "reaper",
+    )
+    .await
+    .unwrap();
+    assert_eq!(reaped["items"], json!([]), "{reaped}");
+}
+
+// Pause the second retention read, after verification and before publication.
+// The clock can cross either the offer deadline or the inspection's own expiry.
+async fn expire_during_publication_inspection(c: &Case, elapsed: i64) -> Uuid {
+    use std::{sync::atomic::Ordering, time::Duration};
+
+    c.mode.store(13, Ordering::SeqCst);
+    let expire = async {
+        tokio::time::timeout(Duration::from_secs(10), c.observation_entered.acquire())
+            .await
+            .unwrap()
+            .unwrap()
+            .forget();
+        let operation: Uuid = sqlx::query_scalar(
+            "SELECT operation_id FROM profiled_source_exports WHERE state='verified'",
+        )
+        .fetch_one(&c.env.env.pool)
+        .await
+        .unwrap();
+        c.mode.store(0, Ordering::SeqCst);
+        c.env.env.time.fetch_add(elapsed, Ordering::SeqCst);
+        c.observation_resume.add_permits(1);
+        operation
+    };
+    let ((status, page), operation) = tokio::join!(poll(c), expire);
+    assert_eq!(status, 200, "{page}");
+    assert!(offers(&page).is_empty());
+    native_offer::assembled(c).await;
+    let attempts: i64 = sqlx::query_scalar("SELECT count(*) FROM execution_attempts")
+        .fetch_one(&c.env.env.pool)
+        .await
+        .unwrap();
+    assert_eq!(attempts, 0);
+    assert_eq!(states(c, &[operation]).await, [("verified".into(), 1)]);
+    assert_eq!(c.export_journal.counts(), (1, 1, 1));
+    operation
+}
+
+#[tokio::test]
+async fn expired_publication_inspection_keeps_the_verified_export_without_issuing_an_offer() {
+    use aq_role_settings::refusals::{self, SourceFailure};
+
+    let c = setup().await;
+    expire_during_publication_inspection(&c, 30_000).await;
+    let refusal = refusals::shown(&c.env.env.pool, c.env.lineage.task_id)
+        .await
+        .unwrap();
+    assert_eq!(refusal["reason"], json!(SourceFailure::ExportUnavailable));
+}
+
+#[tokio::test]
+async fn offer_deadline_during_fresh_inspection_reuses_the_export_with_new_inventory() {
+    let mut c = setup().await;
+    let pool = c.env.env.pool.clone();
+    let node = c.env.env.node;
+    let inventory = |snapshot: Value| {
+        sqlx::query("UPDATE intelligence_node_snapshots SET snapshot=$2 WHERE node_id=$1")
+            .bind(node)
+            .bind(snapshot)
+            .execute(&pool)
+    };
+    // Expire just the inventory inside the five-second Git read budget.
+    let mut snapshot = c.env.input.node.clone();
+    snapshot.expires_at_ms = snapshot.observed_at_ms + 3_000;
+    inventory(json!(snapshot)).await.unwrap();
+    let operation = expire_during_publication_inspection(&c, 3_000).await;
+
+    snapshot.observed_at_ms = snapshot.expires_at_ms;
+    snapshot.expires_at_ms = snapshot.observed_at_ms + 30_000;
+    for credential in &mut snapshot.credential_bindings {
+        credential.observed_at_ms = snapshot.observed_at_ms;
+        credential.expires_at_ms = snapshot.expires_at_ms;
+    }
+    inventory(json!(snapshot)).await.unwrap();
+    c.request.operation_id = Uuid::new_v4();
+    let offer = super::node_slots::offered(&c, 1).await;
+    let attempt = super::lost::running(&mut c, &offer).await;
+    let linked: Uuid = sqlx::query_scalar(
+        "SELECT operation_id FROM profiled_launch_source_exports WHERE attempt_id=$1",
+    )
+    .bind(attempt)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(linked, operation);
+    assert_eq!(c.export_journal.counts(), (1, 1, 1));
+}
+
+#[tokio::test]
+async fn a_changed_source_pin_leaves_the_old_uncertain_operation_unlinked() {
+    use std::{sync::atomic::Ordering, time::Duration};
+
+    let mut c = setup().await;
+    let pool = c.env.env.pool.clone();
+    let project = c.env.lineage.project_id;
+    let path = format!("/api/projects/{project}/source-exports");
+    c.export_journal.deadlines.store(1, Ordering::SeqCst);
+    let (first, entered) = tokio::join!(
+        poll(&c),
+        tokio::time::timeout(Duration::from_secs(10), c.observation_entered.acquire()),
+    );
+    assert_eq!(first.0, 200);
+    assert!(offers(&first.1).is_empty(), "{:?}", first.1);
+    entered.unwrap().unwrap().forget();
+    let (_, live) = owner(&c, "GET", &path).await;
+    let original: Uuid =
+        serde_json::from_value(live["operations"][0]["operation_id"].clone()).unwrap();
+    assert_eq!(live["operations"][0]["base"], "a".repeat(40));
+    c.observation_resume.add_permits(1);
+    native_offer::assembled(&c).await;
+
+    let changed = "d".repeat(40);
+    let new_pin = c.pin_source(changed.clone()).await;
+    let offer = super::node_slots::offered(&c, 1).await;
+    let attempt = super::lost::running(&mut c, &offer).await;
+    let (linked, request): (Uuid, Value) = sqlx::query_as(
+        "SELECT operation_id,convert_from(request_bytes,'UTF8')::jsonb
+         FROM profiled_source_exports JOIN profiled_launch_source_exports USING(operation_id)
+         WHERE attempt_id=$1 AND state='verified'",
+    )
+    .bind(attempt)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_ne!(linked, original);
+    assert_eq!(request["base"]["hex"], changed);
+    assert_eq!(request["source_retention_handle"], json!(new_pin));
+    assert_eq!(states(&c, &[original]).await, [("pending".into(), 1)]);
+    assert_eq!(c.export_journal.show(original)["status"], "pending");
+    assert_eq!(c.export_journal.counts(), (2, 2, 1));
+}
+
+#[tokio::test]
 async fn a_project_held_by_pending_exports_recovers_one_exact_operation_and_offers_independent_work()
  {
     let c = setup().await;
@@ -224,7 +516,7 @@ async fn refused_export_does_not_leave_an_unattached_source_observation() {
 }
 
 #[tokio::test]
-async fn source_failures_during_offer_assembly_release_staging_before_fallback() {
+async fn a_failed_source_recheck_releases_staging_before_fallback() {
     use aq_role_settings::refusals::{self, SourceFailure};
     use std::sync::atomic::Ordering;
 
@@ -234,42 +526,33 @@ async fn source_failures_during_offer_assembly_release_staging_before_fallback()
     let (_, before) = owner(&c, "GET", &path).await;
     assert_eq!(before["staging"]["used_bytes"], 0, "{before}");
 
-    // First refuse the source recheck after verification, then refuse verification
-    // itself at the export's retention inspection (fixture mode 17).
-    for (index, (mode, reason)) in [
-        (
-            native_offer::GIT_BUSY_AFTER_EXPORT,
-            SourceFailure::GitReadBusy,
-        ),
-        (17, SourceFailure::ExportUnavailable),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        c.mode.store(mode, Ordering::SeqCst);
-        let (status, body) = poll(&c).await;
-        assert_eq!(status, 200, "{body}");
-        assert!(offers(&body).is_empty(), "{body}");
-        native_offer::assembled(&c).await;
-        let refusal = refusals::shown(pool, c.env.lineage.task_id).await.unwrap();
-        assert_eq!(refusal["reason"], json!(reason), "{refusal}");
+    c.mode
+        .store(native_offer::GIT_BUSY_AFTER_EXPORT, Ordering::SeqCst);
+    let (status, body) = poll(&c).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(offers(&body).is_empty(), "{body}");
+    native_offer::assembled(&c).await;
+    let refusal = refusals::shown(pool, c.env.lineage.task_id).await.unwrap();
+    assert_eq!(
+        refusal["reason"],
+        json!(SourceFailure::GitReadBusy),
+        "{refusal}"
+    );
 
-        let (status, after) = owner(&c, "GET", &path).await;
-        assert_eq!(status, 200, "{after}");
-        assert_eq!(
-            after["staging"]["used_bytes"],
-            before["staging"]["used_bytes"]
-        );
-        assert_eq!(after["operations"], json!([]), "{after}");
-        let settled = after["settled_operations"].as_array().unwrap();
-        assert_eq!(settled.len(), index + 1, "{after}");
-        for export in settled {
-            assert_eq!(export["state"], "released");
-            assert_eq!(export["release_actor"], "offer_assembly");
-            assert_eq!(export["charged_bytes"], 0);
-            assert!(export["reserved_bytes"].as_i64().unwrap() > 0);
-        }
-    }
+    let (status, after) = owner(&c, "GET", &path).await;
+    assert_eq!(status, 200, "{after}");
+    assert_eq!(
+        after["staging"]["used_bytes"],
+        before["staging"]["used_bytes"]
+    );
+    assert_eq!(after["operations"], json!([]), "{after}");
+    let settled = after["settled_operations"].as_array().unwrap();
+    assert_eq!(settled.len(), 1, "{after}");
+    let export = &settled[0];
+    assert_eq!(export["state"], "released");
+    assert_eq!(export["release_actor"], "offer_assembly");
+    assert_eq!(export["charged_bytes"], 0);
+    assert!(export["reserved_bytes"].as_i64().unwrap() > 0);
     let attempts: i64 = sqlx::query_scalar("SELECT count(*) FROM execution_attempts")
         .fetch_one(pool)
         .await

@@ -131,10 +131,13 @@ async fn digest(c: &Case, delivered: usize) -> String {
         &env.pool,
         (env.state.clock)().timestamp_millis(),
         WorkerScope {
+            #[cfg(feature = "project_environments")]
+            boot: None,
             projects: &env.state.config.projects,
             offline_after_secs: env.state.config.workers.offline_after_secs,
         },
         false,
+        std::collections::BTreeSet::new(),
         digest_in,
     )
     .await
@@ -218,7 +221,7 @@ async fn work_and_supervisor_recheck_the_worker_that_returns_with_the_exact_envi
     let mut intelligence = config.intelligence.as_ref().unwrap().config.clone();
     intelligence.revision += 1;
     intelligence.credentials[0].allowed_node_ids.push(node);
-    config.intelligence = Some(Arc::new(intelligence.load().unwrap()));
+    selection::replace_startup_registry(&mut config, intelligence.load().unwrap());
     env.state.config = Arc::new(config);
     env.app = aq_server::build_admin_router(env.state.clone());
     let (status, body) = selection::call(

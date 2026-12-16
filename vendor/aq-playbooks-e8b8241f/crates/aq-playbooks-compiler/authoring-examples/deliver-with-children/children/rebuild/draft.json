@@ -1,0 +1,267 @@
+{
+  "purpose": "Rebuild a project's environments on its new base and admit the builds, notifying the supervisor when that fails",
+  "entries": {
+    "main": {
+      "input": {
+        "type": "object",
+        "properties": {
+          "project": {
+            "type": "string",
+            "max_length": 4096
+          }
+        },
+        "required": [
+          "project"
+        ]
+      },
+      "outcomes": {
+        "rebuilt": {
+          "type": "null"
+        },
+        "unchanged": {
+          "type": "null"
+        },
+        "reported": {
+          "type": "null"
+        },
+        "failed": {
+          "type": "null"
+        }
+      },
+      "start": "build"
+    }
+  },
+  "triggers": [],
+  "steps": {
+    "build": {
+      "op": {
+        "kind": "invoke",
+        "command": "environment.build",
+        "bind": "build_op",
+        "retry": null,
+        "input": {
+          "op": "object",
+          "fields": {
+            "project": {
+              "op": "ref",
+              "root": "input",
+              "path": [
+                "project"
+              ]
+            }
+          }
+        }
+      },
+      "edges": {
+        "accepted": "await_build",
+        "built": "notify",
+        "unchanged": "unchanged",
+        "failed": "notify"
+      },
+      "on_error": "notify"
+    },
+    "await_build": {
+      "op": {
+        "kind": "join",
+        "members": [
+          {
+            "op": "ref",
+            "root": "build_op",
+            "path": []
+          }
+        ],
+        "member_keys": [
+          "b"
+        ],
+        "mode": "all",
+        "accepted_outcomes": [
+          "built"
+        ],
+        "deadline_ms": 1860000,
+        "remaining": "track",
+        "bind": "rebuilt"
+      },
+      "edges": {
+        "completed": "admit",
+        "no_match": "await_failure",
+        "timeout": "notify"
+      },
+      "on_error": "notify"
+    },
+    "await_failure": {
+      "op": {
+        "kind": "join",
+        "members": [
+          {
+            "op": "ref",
+            "root": "build_op",
+            "path": []
+          }
+        ],
+        "member_keys": [
+          "f"
+        ],
+        "mode": "all",
+        "accepted_outcomes": [
+          "failed"
+        ],
+        "deadline_ms": 60000,
+        "remaining": "track",
+        "bind": "failure"
+      },
+      "edges": {
+        "completed": "notify",
+        "no_match": "unchanged",
+        "timeout": "notify"
+      },
+      "on_error": "notify"
+    },
+    "admit": {
+      "op": {
+        "kind": "invoke",
+        "command": "environment.admit",
+        "bind": "admit_op",
+        "retry": null,
+        "input": {
+          "op": "object",
+          "fields": {
+            "project": {
+              "op": "ref",
+              "root": "input",
+              "path": [
+                "project"
+              ]
+            },
+            "builds": {
+              "op": "ref",
+              "root": "rebuilt",
+              "path": [
+                "b",
+                "output",
+                "builds"
+              ]
+            }
+          }
+        }
+      },
+      "edges": {
+        "accepted": "await_admit",
+        "admitted": "rebuilt",
+        "refused": "notify"
+      },
+      "on_error": "notify"
+    },
+    "await_admit": {
+      "op": {
+        "kind": "join",
+        "members": [
+          {
+            "op": "ref",
+            "root": "admit_op",
+            "path": []
+          }
+        ],
+        "member_keys": [
+          "a"
+        ],
+        "mode": "all",
+        "accepted_outcomes": [
+          "admitted"
+        ],
+        "deadline_ms": 300000,
+        "remaining": "track",
+        "bind": "admitted"
+      },
+      "edges": {
+        "completed": "rebuilt",
+        "no_match": "notify",
+        "timeout": "notify"
+      },
+      "on_error": "notify"
+    },
+    "notify": {
+      "op": {
+        "kind": "invoke",
+        "command": "supervisor.notify",
+        "bind": "notify_op",
+        "retry": null,
+        "input": {
+          "op": "object",
+          "fields": {
+            "project": {
+              "op": "ref",
+              "root": "input",
+              "path": [
+                "project"
+              ]
+            },
+            "identity": {
+              "op": "ref",
+              "root": "input",
+              "path": [
+                "project"
+              ]
+            },
+            "text": {
+              "op": "literal",
+              "value": "A project's environments could not be rebuilt on the new base, so the project keeps the environments it has."
+            }
+          }
+        }
+      },
+      "edges": {
+        "sent": "reported",
+        "duplicate": "reported"
+      },
+      "on_error": "failed"
+    },
+    "rebuilt": {
+      "op": {
+        "kind": "return",
+        "outcome": "rebuilt",
+        "output": {
+          "op": "literal",
+          "value": null
+        }
+      },
+      "edges": {},
+      "on_error": null
+    },
+    "unchanged": {
+      "op": {
+        "kind": "return",
+        "outcome": "unchanged",
+        "output": {
+          "op": "literal",
+          "value": null
+        }
+      },
+      "edges": {},
+      "on_error": null
+    },
+    "reported": {
+      "op": {
+        "kind": "return",
+        "outcome": "reported",
+        "output": {
+          "op": "literal",
+          "value": null
+        }
+      },
+      "edges": {},
+      "on_error": null
+    },
+    "failed": {
+      "op": {
+        "kind": "return",
+        "outcome": "failed",
+        "output": {
+          "op": "literal",
+          "value": null
+        }
+      },
+      "edges": {},
+      "on_error": null
+    }
+  }
+}

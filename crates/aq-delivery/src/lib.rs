@@ -2,6 +2,7 @@
 //! only `git_grant` (spec 0016 §5.2) serves the server's `/v1/git` route.
 //! Policy callers supply retained receipt IDs; this module resolves all source
 //! OIDs and retention handles itself. Remote credentials remain inside aq-git.
+pub mod admission_holds;
 pub mod alternate_integration;
 pub mod artifact_files;
 pub mod commands;
@@ -27,6 +28,7 @@ pub use policy::{
     ComparedCommitMetadata,
 };
 pub mod host_ci;
+pub mod project_execution;
 mod protocol;
 pub mod publication_evidence;
 pub mod pull_request_interventions;
@@ -76,6 +78,8 @@ pub enum DeliveryError {
     Indeterminate,
     #[error("destination_blocked: unresolved publication")]
     DestinationBlocked,
+    #[error("not_a_publication_operation: operation kind {operation_kind}")]
+    NotAPublicationOperation { operation_kind: String },
     #[error("invalid delivery input: {0}")]
     InvalidInput(&'static str),
     #[error("invalid or incompatible aq-git response")]
@@ -83,9 +87,15 @@ pub enum DeliveryError {
     #[error("aq-git transport unavailable; retry the same non-publication operation")]
     Transport,
     #[error("aq-git temporarily refused the main read")]
-    GitReadBusy,
+    GitReadBusy {
+        code: Option<String>,
+        operation_state: Option<OperationStatus>,
+    },
     #[error("aq-git refused the main read")]
-    GitReadRefused,
+    GitReadRefused {
+        code: Option<String>,
+        operation_state: Option<OperationStatus>,
+    },
     #[error("retained main observation expired before use")]
     ObservationExpired,
     #[error("delivery database error")]

@@ -83,6 +83,21 @@ pub trait Host: AsRef<PgPool> + Clone + Send + Sync + 'static {
     ) -> impl Future<Output = Result<BTreeMap<String, Value>>> + Send;
 }
 
+/// Scoped builds own every description on the record. The host's legacy
+/// Settings document adapter remains unchanged when the feature is disabled.
+pub(crate) async fn markdown<H: Host>(host: &H, source: &SourceRecord) -> Result<(String, u64)> {
+    #[cfg(feature = "scoped_playbooks")]
+    {
+        crate::stored_markdown(host.as_ref(), &source.id)
+            .await?
+            .ok_or_else(|| crate::Error::Host(format!("{} has no document yet", source.id)))
+    }
+    #[cfg(not(feature = "scoped_playbooks"))]
+    {
+        host.markdown(source).await
+    }
+}
+
 /// `sha256:<hex>` of the Markdown text.
 pub fn source_digest(markdown: &str) -> String {
     format!("sha256:{:x}", Sha256::digest(markdown.as_bytes()))

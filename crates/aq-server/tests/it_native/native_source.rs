@@ -354,6 +354,26 @@ async fn offer_expiry_during_git_io_refuses_preflight_authority() {
     assert_eq!(response.status(), 409);
 }
 
+#[tokio::test]
+async fn unavailable_chunk_inspection_is_retryable_only_while_the_offer_is_current() {
+    use std::sync::atomic::Ordering;
+
+    for (elapsed, expected) in [(1, 503), (30_000, 409)] {
+        let p = prepared().await;
+        p.pause.store(true, Ordering::SeqCst);
+        let read = get(&p, "/bundle?offset=0&limit=1", &p.f.credential, Some("1"));
+        let lose_reply = async {
+            tokio::time::timeout(std::time::Duration::from_secs(3), p.entered.notified())
+                .await
+                .unwrap();
+            p.f.time.store((NOW + elapsed) as i64, Ordering::SeqCst);
+            p.peer.abort();
+        };
+        let (response, ()) = tokio::join!(read, lose_reply);
+        assert_eq!(response.status(), expected, "elapsed {elapsed} ms");
+    }
+}
+
 async fn original_observation(
     pool: &sqlx::PgPool,
     request: &source_exports::Request,
@@ -506,4 +526,50 @@ async fn link_export(
         .bind(serde_json::json!(aq_server::execution::authority::hot::HotState::from_compat(&f.profiled).unwrap()))
         .execute(pool).await.unwrap();
     (fact, value)
+}
+
+/// An attempt with a delivery Git grant must start from the node's Git
+/// checkout. A node without node Git would stage the bundle as plain files and
+/// launch the harness with no checkout. The bundle is refused, so preparation
+/// fails before launch.
+#[tokio::test]
+async fn an_attempt_with_a_git_grant_cannot_stage_its_source_without_a_git_checkout() {
+    use http_body_util::BodyExt;
+    let p = prepared().await;
+    let pool = p.f.db.pool().await;
+    let attempt = p.f.profiled.offer.binding.attempt_id;
+    let chunk = "/bundle?offset=2&limit=5";
+    assert_eq!(
+        get(&p, chunk, &p.f.credential, Some("1")).await.status(),
+        200
+    );
+    sqlx::query(
+        "INSERT INTO delivery_git_grants(attempt_id,repository_id,base,task_ref) VALUES($1,$2,$3,$4)",
+    )
+    .bind(attempt)
+    .bind(p.f.profiled.source.repository_id)
+    .bind(&p.f.profiled.source.base.hex)
+    .bind(format!("refs/heads/aq/{}", Uuid::new_v4()))
+    .execute(&pool)
+    .await
+    .unwrap();
+    // The status read stays available: a node with node Git reads it before its checkout.
+    assert_eq!(get(&p, "", &p.f.credential, Some("1")).await.status(), 200);
+    for member in [chunk, "/manifest?offset=0&limit=16"] {
+        let refused = get(&p, member, &p.f.credential, Some("1")).await;
+        assert_eq!(refused.status(), 403);
+        assert!(refused.headers().get("aq-source-transfer").is_none());
+        let bytes = refused.into_body().collect().await.unwrap().to_bytes();
+        assert!(matches!(
+            decode_reply(&bytes).unwrap(),
+            ControlReply::Failure(_)
+        ));
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM profiled_started_receipts")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
 }

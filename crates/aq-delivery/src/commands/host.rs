@@ -229,7 +229,17 @@ pub async fn frozen_request(
             {
                 return Ok(Err(reason));
             }
-            request["pull_request_head"] = json!(accepting.checked_head(pool, &request).await?);
+            if let (Some(task), Some(target)) = (task, &accepting.target) {
+                request["pull_request_head"] = json!(
+                    eligible_merge_head(
+                        pool,
+                        (accepting.project, task, target),
+                        accepting.head,
+                        &request,
+                    )
+                    .await?
+                );
+            }
         }
         "pull_request.close" => {
             request["pull_request"] = json!(known.as_ref().map(number));
@@ -390,6 +400,49 @@ pub async fn accepted_head<'c>(
         .await
 }
 
+// A recorded AQ refresh or renumbering advances the publication. A passed
+// check can advance the merge pin when it proves the exact PR head added
+// only protected-base merges to that publication.
+async fn eligible_merge_head<'c>(
+    db: impl sqlx::PgExecutor<'c>,
+    (project, task, target): (Uuid, Uuid, &DeliveryTarget),
+    result: &str,
+    request: &Value,
+) -> Result<Option<String>, DeliveryError> {
+    sqlx::query_scalar(
+        "WITH publication AS (
+            SELECT (SELECT merged_head FROM delivery_branch_refreshes
+                    WHERE project_id=$1 AND task_id=$2 AND repository_id=$3 AND result_head=$4)
+                   AS refreshed
+         ), checked AS (
+            SELECT request->'head_evidence' AS evidence FROM playbook_host_operations
+            WHERE subject_id=$2::uuid::text AND command_name='pull_request.await_checks'
+              AND status='passed' AND request->>'result_head'=$4 AND request->'check_target'=$5
+              AND request->>'pull_request'=$6 AND request#>>'{result_ready,attempt_id}'=$7
+              AND request#>>'{result_ready,result_id}'=$8
+              AND request#>>'{result_ready,project_id}'=$1::uuid::text
+            ORDER BY completed_at_ms DESC,operation_id DESC LIMIT 1
+         )
+         SELECT COALESCE(
+             (SELECT evidence->>'head' FROM checked WHERE evidence->>'published_head'=$4
+              AND evidence->>'verified_from'=COALESCE(publication.refreshed,$4)
+              AND evidence->'base_merges'>'0'::jsonb AND evidence->'owner_commits'='0'::jsonb),
+             publication.refreshed)
+         FROM publication",
+    )
+    .bind(project)
+    .bind(task)
+    .bind(target.git.repository_id)
+    .bind(result)
+    .bind(serde_json::to_value(target)?)
+    .bind(request["pull_request"].as_u64().map(|pr| pr.to_string()))
+    .bind(request["attempt_id"].as_str())
+    .bind(request["result_id"].as_str())
+    .fetch_one(db)
+    .await
+    .map_err(Into::into)
+}
+
 /// The request with the refresh recorded for its result head and, for a
 /// wait, whether it may ask for one now. A repository refreshes one pull
 /// request at a time, oldest queued first: another task's row holds the slot
@@ -523,6 +576,7 @@ pub async fn run_step(
         operation,
         name: command,
         request,
+        ..
     } = frozen;
     let DeliveryRuntime {
         service: delivery,
@@ -541,6 +595,14 @@ pub async fn run_step(
             }
             .run(pool, db, runtime)
             .await?
+        }
+        // A disabled project has no target. Losing access to a previously
+        // pinned PR cannot tell us it closed. Like a changed binding, wait
+        // for the original target to return or the frozen deadline to pass.
+        ("pull_request.await_checks", None, _)
+            if request["pull_request"].is_u64() && request["check_target"].is_object() =>
+        {
+            None
         }
         (_, None, _) => Some(without_target(command)),
         (_, Some(_), None) => without_delivery(command),
@@ -579,6 +641,7 @@ pub async fn run_step(
                     {
                         // Preserve first-dispatch eligibility for an explicit
                         // publication request of the held result.
+                        completion.detail = completion.diagnostic.map(str::to_owned);
                         completion.diagnostic = Some("publication_not_dispatched");
                     }
                     return Ok(blocked);
@@ -640,8 +703,8 @@ pub async fn run_step(
                         }
                     }
                     step
-                } else if identity.prepare_source(delivery, target).await.is_err() {
-                    Step::Retry("prepare the retained checkpoint".into())
+                } else if let Err(step) = identity.prepare_source(delivery, target).await {
+                    step
                 } else if !explicit
                     && request["expected_old"].is_string()
                     && result_guard::owner_draft(delivery, target, identity.task_id).await?
@@ -654,10 +717,9 @@ pub async fn run_step(
                         now_ms,
                     )
                     .await?;
-                    Step::Done(Completion {
-                        diagnostic: Some("publication_not_dispatched"),
-                        ..Completion::refused("unreachable")
-                    })
+                    Step::Done(retained_publication::pre_dispatch_refusal(
+                        result_guard::OWNER_DRAFT,
+                    ))
                 } else if !crate::retained_publication::reserve(pool, frozen, target).await? {
                     Step::Done(
                         crate::retained_publication::recover_step(
@@ -889,7 +951,34 @@ impl MergeStep<'_> {
             result,
             observation: MergeObservation::default(),
         };
-        let recorded = recovery.load(db).await?;
+        let approval = if self.frozen.hold_approved {
+            let result = request_uuid(request, "result_id")
+                .ok_or(DeliveryError::InvalidInput("approved result_id"))?;
+            Some(crate::admission_holds::QueueApproval {
+                task: crate::admission_holds::Task {
+                    project: self.project,
+                    task: self.task,
+                },
+                result,
+                pull_request: number,
+                head: frozen_pin.to_owned(),
+            })
+        } else {
+            None
+        };
+        let recorded = if approval.is_some() {
+            None
+        } else {
+            recovery.load(db).await?
+        };
+        if request["result_ready"].is_object() {
+            recovery.observation.dispatch = Some(crate::admission_holds::MergeDispatch {
+                pool: pool.clone(),
+                operation,
+                now_ms: self.now_ms,
+                approval,
+            });
+        }
         let pin = match &recorded {
             Some((
                 _,
@@ -909,6 +998,18 @@ impl MergeStep<'_> {
         };
 
         if retained.is_none() {
+            let eligible =
+                eligible_merge_head(&mut *db, (self.project, self.task, target), result, request)
+                    .await?;
+            // Refreshing only observes the reserved update. The updated
+            // head must be recorded before recovery may enqueue it.
+            let observing_refresh = matches!(
+                &recorded,
+                Some((_, sqlx::types::Json(Recovery::Refreshing { .. })))
+            );
+            if !observing_refresh && pin != eligible.as_deref().unwrap_or(result) {
+                return Ok(Some(Step::Done(Completion::merge_head_changed())));
+            }
             let method = request["method"]
                 .as_str()
                 .ok_or(DeliveryError::InvalidInput("method"))?;
@@ -932,14 +1033,6 @@ impl MergeStep<'_> {
             .await;
             let sha = match outcome {
                 super::MergeAttempt::Confirmed(sha) => sha,
-                super::MergeAttempt::Unconfirmed(Step::Done(completion))
-                    if completion.output["reason"] == "head_changed" =>
-                {
-                    return Ok(Some(Step::Done(super::checks::moved_head(
-                        "not_mergeable",
-                        "The PR head changed after the merge was pinned.",
-                    ))));
-                }
                 super::MergeAttempt::Unconfirmed(step) => return Ok(Some(step)),
                 super::MergeAttempt::Enqueued(enqueued_at_ms) => {
                     self.record_enqueue(pool, (pr, pin), enqueued_at_ms).await?;

@@ -76,15 +76,25 @@ impl Registration<'_> {
             gate["metadata"]["aq:epic_feature_retirement"],
             json!({"registration":ids.registration,"role":"closure_gate"})
         );
+        // The registration's parent-child edge from the epic is live again,
+        // and the restore's own change set added it (a827402b did not).
         let context = self.at.graph_node(closure, "/context").await;
-        assert!(
-            context["edges"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|e| e["edge_type"] == "parent-child"
+        let parents: Vec<_> = (context["edges"].as_array().unwrap().iter())
+            .filter(|e| {
+                e["edge_type"] == "parent-child"
                     && e["source"] == json!(ids.epic)
-                    && e["target"] == json!(closure))
+                    && e["target"] == json!(closure)
+                    && e["deleted"] != true
+            })
+            .collect();
+        assert_eq!(parents.len(), 1, "{context}");
+        let change_set = &restored["data"]["receipt_refs"][0]["id"];
+        let history = self.at.history(closure).await;
+        assert!(
+            history
+                .iter()
+                .any(|h| h["category"] == "edge" && &h["change_set_id"] == change_set),
+            "{history:?}"
         );
     }
     async fn record_approval(&self) {

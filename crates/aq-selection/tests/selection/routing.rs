@@ -55,6 +55,18 @@ fn node_advertising_both_sandbox_harnesses_is_selected_for_either() {
             version: 1,
         }];
     }
+    for harness in &mut input.node.harnesses {
+        if let Some(h) = aq_harness_catalog::catalog().harness(&harness.harness) {
+            harness.cli_version = h.cli_version.clone();
+            harness.bundle = Some(harness_catalog::BundleInventory {
+                installed: true,
+                version: h.cli_version.clone(),
+                bundle_digest: Some(h.bundle.archive_sha256.clone()),
+                runnable_models: h.runnable_models(&h.cli_version),
+                unsupported_models: Some(h.unsupported_models(&h.cli_version)),
+            });
+        }
+    }
     for harness in ["codex", "claude"] {
         input.route = route(|r| {
             r.balancing = Some(BalancingPolicy {
@@ -256,4 +268,46 @@ fn an_unavailable_preferred_model_does_not_hide_an_eligible_model_of_that_provid
     let choice = out.resolved.unwrap().choice;
     assert_eq!(choice.provider, "fixture-a");
     assert_eq!(choice.model, "model-a-alternate");
+}
+
+#[test]
+fn only_an_explicit_opt_out_removes_a_class_from_the_automatic_catalog() {
+    use aq_profiles::roles::RoutingApproval;
+    use serde_json::json;
+    let mut level = fixture().0.intelligence;
+    level.id = "simple-low".into();
+    let mut explicit = level.clone();
+    explicit.id = "simple-medium".into();
+    explicit.candidates[0].provider = "explicit-only".into();
+    let approval = RoutingApproval {
+        max_risk: "low".into(),
+        capabilities: vec![],
+    };
+    let mut helper = level.clone();
+    helper.id = "helper".into();
+    helper.candidates[0].routing = Some(approval.clone());
+
+    let legacy = automatic_routing_options([&helper, &level, &explicit]);
+    assert_eq!(
+        legacy.facts()["levels"],
+        json!(["simple-low", "simple-medium"])
+    );
+    assert_eq!(legacy, automatic_routing_options([&level, &explicit]));
+    let prior = automatic_routing_options([&level]);
+    assert_eq!(prior.offers().count(), 2);
+
+    level.candidates[0].routing = Some(approval);
+    assert_eq!(
+        legacy,
+        automatic_routing_options([&helper, &explicit, &level])
+    );
+    explicit.automatic_routing = false;
+    let qualified = automatic_routing_options([&helper, &explicit, &level]);
+    assert_eq!(qualified, prior);
+    assert_eq!(qualified.facts(), prior.facts());
+    assert!(
+        !qualified
+            .classes
+            .contains_key(&"simple-medium".parse().unwrap())
+    );
 }

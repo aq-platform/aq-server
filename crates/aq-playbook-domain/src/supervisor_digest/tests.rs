@@ -77,12 +77,14 @@ fn edges(signal: Signal, threshold: u64, build: impl Fn(i64) -> Sources) -> [boo
 fn a_task_without_progress_is_found_at_the_setting() {
     let build = |since| Sources {
         active: vec![ActiveAttempt {
+            node: Uuid::nil(),
             project: P,
             task: id(1),
             attempt: id(2),
             active_at_ms: since,
             stall_rung: Some("suspected".into()),
             observation_enrolled: true,
+            worker_heartbeating: false,
             observation_refusal: None,
         }],
         ..sources()
@@ -174,7 +176,7 @@ fn an_operation_stuck_running_is_found_at_the_setting_and_grouped_by_kind() {
 }
 
 #[test]
-fn every_hold_is_found_and_unstarted_holds_are_attempts_that_never_started() {
+fn actionable_holds_are_found_and_aq_managed_waits_are_silent() {
     let hold = |task, reason: &str, cause: Option<&str>| Hold {
         project: P,
         task: id(task),
@@ -190,6 +192,9 @@ fn every_hold_is_found_and_unstarted_holds_are_attempts_that_never_started() {
             hold(3, "returns_exhausted", None),
             hold(4, "launch_closure_pending", None),
             hold(5, "stopped_without_result", None),
+            hold(6, "publish_conflict", None),
+            hold(7, "replacement_effects_unreconciled", None),
+            hold(8, "replacement_source_retention_unknown", None),
         ],
         ..sources()
     };
@@ -210,10 +215,7 @@ fn every_hold_is_found_and_unstarted_holds_are_attempts_that_never_started() {
         .iter()
         .map(|f| f.cause.as_str())
         .collect();
-    assert_eq!(
-        unstarted,
-        ["launch_closure_pending", "stopped_without_result"]
-    );
+    assert_eq!(unstarted, ["stopped_without_result"]);
 }
 
 #[test]
@@ -908,12 +910,14 @@ fn truncated_context_is_visible_in_its_project_digest_without_capacity_samples()
 fn missing_observation_source_is_a_gap_not_a_stall() {
     let mut sources = Sources {
         active: vec![ActiveAttempt {
+            node: Uuid::nil(),
             project: P,
             task: id(1),
             attempt: id(2),
             active_at_ms: NOW - limits().digest_no_progress_ms as i64,
             stall_rung: Some("observing".into()),
             observation_enrolled: false,
+            worker_heartbeating: false,
             observation_refusal: None,
         }],
         ..Sources::default()
@@ -923,6 +927,14 @@ fn missing_observation_source_is_a_gap_not_a_stall() {
         let gap = of(&findings, Signal::ObservationGap)[0];
         assert_eq!(gap.cause, "no_observation_source");
         assert!(gap.detail.contains("progress is unknown"));
+    }
+    sources.active[0].worker_heartbeating = true;
+    for findings in [project(&sources), global(&sources)] {
+        assert!(of(&findings, Signal::ObservationGap).is_empty());
+        assert_eq!(
+            of(&findings, Signal::NoProgress)[0].cause,
+            "no harness activity observed on a heartbeating worker"
+        );
     }
     sources.telemetry_degraded = true;
     for enrolled in [false, true] {
@@ -934,6 +946,16 @@ fn missing_observation_source_is_a_gap_not_a_stall() {
             "telemetry_ingress_refused"
         );
     }
+    // A batch can hit its quota even when the node has some room left.
+    sources.quota_refused_nodes.insert(sources.active[0].node);
+    let findings = project(&sources);
+    assert!(of(&findings, Signal::NoProgress).is_empty());
+    assert_eq!(
+        of(&findings, Signal::ObservationQuota)[0].cause,
+        "observation_quota_exhausted"
+    );
+    sources.active[0].node = id(3);
+    assert!(of(&project(&sources), Signal::ObservationQuota).is_empty());
 }
 
 /// The hosted Dashboard attempt of 2026-12-06: an enrolled Codex source, no
@@ -944,12 +966,14 @@ fn a_parser_refusal_is_named_as_an_observation_gap_not_a_stall() {
     let refused_at = NOW - 2 * HOUR_MS;
     let build = |since| Sources {
         active: vec![ActiveAttempt {
+            node: Uuid::nil(),
             project: P,
             task: id(1),
             attempt: id(2),
             active_at_ms: since,
             stall_rung: Some("suspected".into()),
             observation_enrolled: true,
+            worker_heartbeating: false,
             observation_refusal: Some(ObservationRefusal {
                 reason: "parser".into(),
                 sequence: 51154,
@@ -996,12 +1020,14 @@ fn a_parser_refusal_is_named_as_an_observation_gap_not_a_stall() {
 fn a_binding_refusal_names_its_reason_without_the_parser_hint() {
     let sources = Sources {
         active: vec![ActiveAttempt {
+            node: Uuid::nil(),
             project: P,
             task: id(1),
             attempt: id(2),
             active_at_ms: NOW - limits().digest_no_progress_ms as i64,
             stall_rung: None,
             observation_enrolled: true,
+            worker_heartbeating: false,
             observation_refusal: Some(ObservationRefusal {
                 reason: "binding".into(),
                 sequence: 7,

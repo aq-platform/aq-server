@@ -1,0 +1,30 @@
+{
+  "name": "unchanged",
+  "situation": "The new base changes none of the project's environments",
+  "start": {
+    "kind": "entry",
+    "entry": "main",
+    "input": {
+      "project": "project-1"
+    }
+  },
+  "returns": {
+    "environment.build": [
+      {
+        "outcome": "unchanged",
+        "output": {}
+      }
+    ]
+  },
+  "expect": {
+    "outcome": "unchanged",
+    "calls": [
+      {
+        "command": "environment.build",
+        "input": {
+          "project": "project-1"
+        }
+      }
+    ]
+  }
+}

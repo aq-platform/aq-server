@@ -19,7 +19,10 @@ use aq_admission::{
     startup::NativeOffer,
     transport::{Feature, ProcessOutcome, ResultReport},
 };
-use aq_lifecycle_api::worker_lifecycle as lc;
+use aq_lifecycle_api::{
+    server::{ContinuationIdentity, ContinuationLookup, ContinuationRequest, Directives},
+    worker_lifecycle as lc,
+};
 use aq_server::{
     agent_access::{questions, waits},
     execution::{
@@ -354,26 +357,55 @@ async fn retain(c: &Case, attempt: Uuid, role: &str, bytes: &[u8]) -> lc::Retent
     serde_json::from_value(done["receipt"].clone()).unwrap()
 }
 
+fn continuation_lookup(offer: &NativeOffer) -> ContinuationLookup {
+    ContinuationLookup {
+        successor: offer.offered.lifecycle_binding.clone(),
+        fresh_offer_digest: aq_session_protocol::canonical_digest(&offer.offered.offer).unwrap(),
+    }
+}
+
+async fn lookup(c: &Case, request: &ContinuationLookup) -> (StatusCode, Vec<u8>) {
+    worker(
+        c,
+        Request::post("/v1/worker/lifecycle/continuation/lookup"),
+        serde_json::to_vec(request).unwrap(),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn continuation_lookup_rejects_ungranted_or_unknown_attempt() {
+    let (c, offer) = native_offer::published().await;
+    let mut request = continuation_lookup(&offer);
+    assert_eq!(lookup(&c, &request).await.0, StatusCode::CONFLICT);
+
+    request.successor.attempt_id = Uuid::new_v4();
+    assert_eq!(lookup(&c, &request).await.0, StatusCode::FORBIDDEN);
+}
+
 #[tokio::test]
 async fn ordinary_native_admission_has_no_continuation() {
     let (mut c, offer) = native_offer::published().await;
     let _grant = granted(&mut c, &offer).await;
-    let digest = aq_session_protocol::canonical_digest(&offer.offered.offer).unwrap();
-    let (status, body) = worker(
-        &c,
-        Request::post("/v1/worker/lifecycle/continuation/lookup"),
-        serde_json::to_vec(&json!({
-            "successor": offer.offered.lifecycle_binding,
-            "fresh_offer_digest": digest,
-        }))
-        .unwrap(),
-    )
-    .await;
+    let (status, body) = lookup(&c, &continuation_lookup(&offer)).await;
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
     assert_eq!(
         serde_json::from_slice::<Value>(&body).unwrap(),
         json!({"continuation_id": null})
     );
+}
+
+async fn successor_directives(c: &Case, attempt: Uuid) -> Directives {
+    let (status, body) = worker(
+        c,
+        Request::get(format!(
+            "/v1/worker/lifecycle/directives?attempt_id={attempt}"
+        )),
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    serde_json::from_slice(&body).unwrap()
 }
 
 async fn parked() -> Parked {
@@ -740,31 +772,31 @@ async fn verify_retained_parking_handoff(wait_deadline_reached: bool) {
         .await
         .unwrap();
     assert_eq!(answer["answer"], "Use the disposable schema");
-    let offer_digest = aq_session_protocol::canonical_digest(&successor.offered.offer).unwrap();
-    let lookup = |binding: lc::Binding| {
-        let body = json!({"successor":binding,"fresh_offer_digest":offer_digest}).to_string();
-        worker(
-            &p.c,
-            Request::post("/v1/worker/lifecycle/continuation/lookup"),
-            body.into_bytes(),
-        )
-    };
-    let mut foreign = successor.offered.lifecycle_binding.clone();
-    foreign.task_id = Uuid::new_v4();
-    assert_eq!(lookup(foreign).await.0, 409);
-    let (status, body) = lookup(successor.offered.lifecycle_binding.clone()).await;
+    let discovery = continuation_lookup(&successor);
+    let mut foreign = discovery.clone();
+    foreign.successor.task_id = Uuid::new_v4();
+    assert_eq!(lookup(&p.c, &foreign).await.0, StatusCode::CONFLICT);
+    let (status, body) = lookup(&p.c, &discovery).await;
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
-    let found: aq_lifecycle_api::server::ContinuationIdentity =
-        serde_json::from_slice(&body).unwrap();
+    let found: ContinuationIdentity = serde_json::from_slice(&body).unwrap();
     assert_eq!(found.continuation_id, Some(p.continuation()));
-    let request = json!({"continuation_id":found.continuation_id.unwrap(),
-        "successor":successor.offered.lifecycle_binding,
-        "fresh_offer_digest":aq_session_protocol::canonical_digest(&successor.offered.offer).unwrap()});
+    assert_eq!(lookup(&p.c, &discovery).await, (status, body));
+    assert!(
+        successor_directives(&p.c, next)
+            .await
+            .continuation
+            .is_none()
+    );
+    let request = ContinuationRequest {
+        continuation_id: found.continuation_id.unwrap(),
+        successor: discovery.successor,
+        fresh_offer_digest: discovery.fresh_offer_digest,
+    };
     let attach = || async {
         worker(
             &p.c,
             Request::post("/v1/worker/lifecycle/continuation"),
-            request.to_string().into_bytes(),
+            serde_json::to_vec(&request).unwrap(),
         )
         .await
     };
@@ -779,6 +811,10 @@ async fn verify_retained_parking_handoff(wait_deadline_reached: bool) {
     assert_eq!(attachment.successor.attempt_id, next);
     assert_eq!(attachment.admission_id, grant.original.grant.grant_id);
     assert_eq!(attachment.retained, p.central);
+    assert_eq!(
+        successor_directives(&p.c, next).await.continuation,
+        Some(packet.clone())
+    );
     // Criterion 3: the replayed attachment is byte-identical.
     let (status, replay) = attach().await;
     assert_eq!((status, replay), (StatusCode::OK, body));

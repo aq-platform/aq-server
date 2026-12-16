@@ -44,15 +44,14 @@ fn completion65_body(name: &str) -> Result<&'static str> {
 }
 pub(super) async fn validate(tx: &mut Transaction<'_, Postgres>, supported: u32) -> Result<()> {
     let name = "profiled_auto_settlement_owner";
-    let expected = if supported >= 168 {
-        aq_profiled_state::sql_function_body(
-            include_str!("../../migrations/0168_resume_graph_completion.sql"),
-            name,
-        )
-        .ok_or_else(corrupt)?
+    let migration = if supported >= 287 {
+        include_str!("../../migrations/0287_evidence_only_delivery.sql")
+    } else if supported >= 168 {
+        include_str!("../../migrations/0168_resume_graph_completion.sql")
     } else {
-        function_body(name)?
+        include_str!("../../migrations/0059_auto_settlement.sql")
     };
+    let expected = aq_profiled_state::sql_function_body(migration, name).ok_or_else(corrupt)?;
     let actual: Option<String> = sqlx::query_scalar("SELECT p.prosrc FROM pg_proc p JOIN pg_language l ON l.oid=p.prolang WHERE p.oid=to_regprocedure('profiled_auto_settlement_owner()') AND NOT p.prosecdef AND p.proconfig IS NULL AND l.lanname='plpgsql' AND p.prorettype=to_regtype('trigger')")
         .fetch_optional(&mut **tx).await?;
     if actual.as_deref() != Some(expected) {

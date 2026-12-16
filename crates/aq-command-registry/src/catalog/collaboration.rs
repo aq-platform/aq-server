@@ -32,7 +32,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "supervisor.inbox",
         "supervisor.control",
         TargetRule::Own,
-        "Page a supervisor's mailbox, newest first, as message.inbox holds it (owner mail and internal mail): sender, subject line, time and read state, without bodies; never marks mail read (global supervisor and owner)",
+        "Page a supervisor's mailbox, newest first, as message.inbox holds it (owner mail and internal mail): resolved sender, time, thread, subject line, body (cut at 2048 bytes and flagged body_truncated), attachment names, read state, and delivery and acknowledgment as separate facts; never marks mail read (global supervisor and owner)",
     ).with_owner(Some(Route::get(
         "/api/supervisors/{id}/inbox",
         &[("id", "conversation_id")],
@@ -41,7 +41,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "supervisor.inbox.body",
         "supervisor.control",
         TargetRule::Own,
-        "One message of a supervisor's mailbox with its body and attachments; never marks it read (global supervisor and owner)",
+        "A bounded chunk of one message body of a supervisor's mailbox, from offset (default 0) for at most max_bytes (1024 to 16384, default 16384, so the whole body); never marks it read (global supervisor and owner)",
     ).with_owner(Some(Route::get(
         "/api/supervisors/{id}/inbox/{message_id}",
         &[("id", "conversation_id")],

@@ -62,7 +62,8 @@ locks were held.
   - `reserved_acquire_timeout_ms` (250), `reserved_statement_timeout_ms` (750),
     `reserved_lock_timeout_ms` (150) and `reserved_idle_timeout_ms` (2000)
     bound the renewal and presence pools.
-  - `inventory_freshness_ms` (2000).
+  - `inventory_freshness_ms` (30000) keeps bundle reports fresh across the
+    nodes' five-second reporting cadence, with room for scheduling delays.
   - `owner_lock_timeout_ms` (1000) replaces the `OWNER_LOCK_TIMEOUT` constant.
   - `revoke_drain_wait_ms` (1000) and `revoke_drain_tries` (10).
 

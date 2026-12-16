@@ -247,6 +247,8 @@ async fn probe_refusal_is_typed_and_redacted_in_responses_logs_actions_and_diges
         NOW as i64 + 10,
         &Default::default(),
         aq_playbook_domain::supervisor_digest::WorkerScope {
+            #[cfg(feature = "project_environments")]
+            boot: None,
             projects: &Default::default(),
             offline_after_secs: 60,
         },
@@ -410,6 +412,8 @@ async fn a_provider_refusal_is_a_typed_needs_reload_state_until_reloaded() {
         NOW as i64 + 10,
         &Default::default(),
         aq_playbook_domain::supervisor_digest::WorkerScope {
+            #[cfg(feature = "project_environments")]
+            boot: None,
             projects: &Default::default(),
             offline_after_secs: 60,
         },

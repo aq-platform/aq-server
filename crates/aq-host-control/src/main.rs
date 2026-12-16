@@ -21,6 +21,9 @@ struct Args {
     /// Handle the requests now waiting, then exit.
     #[arg(long)]
     once: bool,
+    /// Serve only the private host.exec socket (Linux system service).
+    #[arg(long, conflicts_with = "once")]
+    exec_only: bool,
 }
 
 fn now_ms() -> i64 {
@@ -66,7 +69,7 @@ async fn handle_waiting(spool: &Spool, host: &CommandHost) {
         }
         tracing::info!(operation = %request.operation_id, kind = request.kind.as_str(), reason = %request.reason, "carrying out");
         let receipt = execute(host, &request, &now_ms).await;
-        tracing::info!(operation = %request.operation_id, outcome = receipt.outcome.as_str(), error = ?receipt.error, "finished");
+        tracing::info!(operation = %request.operation_id, outcome = receipt.outcome.as_str(), error = ?receipt.error, detail = %receipt.detail, "finished");
         if let Err(error) = spool.write_receipt(&receipt) {
             tracing::error!(%error, "cannot write the receipt");
         }
@@ -89,7 +92,11 @@ async fn main() -> std::process::ExitCode {
             return std::process::ExitCode::from(2);
         }
     };
+    if args.exec_only {
+        return serve_exec(config.exec).await;
+    }
     let (spool, poll) = (Spool::new(&config.spool_dir), config.poll_secs);
+    let owner = config.private_repository_owner.clone();
     let host = match CommandHost::new(config) {
         Ok(host) => host,
         Err(error) => {
@@ -100,9 +107,32 @@ async fn main() -> std::process::ExitCode {
     settle_abandoned(&spool);
     loop {
         handle_waiting(&spool, &host).await;
+        if let Some(owner) = &owner
+            && let Err(error) = aq_host_control::repositories::create_waiting(&spool, owner).await
+        {
+            tracing::error!(%error, "private repository request failed");
+        }
         if args.once {
             return std::process::ExitCode::SUCCESS;
         }
         tokio::time::sleep(Duration::from_secs(poll)).await;
     }
+}
+
+async fn serve_exec(config: Option<aq_host_control::exec::Config>) -> std::process::ExitCode {
+    #[cfg(target_os = "linux")]
+    if let Some(config) = config {
+        let error = match aq_host_control::exec::Listener::bind(config) {
+            Ok(listener) => listener.serve().await.err(),
+            Err(error) => Some(error),
+        };
+        if let Some(error) = error {
+            tracing::error!(%error, "host exec socket unavailable");
+        }
+        return std::process::ExitCode::FAILURE;
+    }
+    #[cfg(not(target_os = "linux"))]
+    drop(config);
+    eprintln!("aq-host-control: --exec-only requires Linux and an [exec] section");
+    std::process::ExitCode::from(2)
 }

@@ -4,6 +4,8 @@
 mod cancellation;
 #[path = "profiled_results/checkpoint_comments.rs"]
 mod checkpoint_comments;
+#[path = "profiled_results/checkpoint_sweep.rs"]
+mod checkpoint_sweep;
 use crate::common;
 #[path = "profiled_results/notification_sources.rs"]
 mod notification_sources;
@@ -68,7 +70,7 @@ async fn prepare_with_policy(
     .await
 }
 /// `keep_checks: false` is the production offer shape: the producer seals no
-/// required checks (MS1 review B1).
+/// required checks (AQ review B1).
 async fn prepare_with_policy_checks(
     pin: bool,
     stop_now: bool,
@@ -113,9 +115,37 @@ async fn prepare_on(
 }
 #[allow(clippy::too_many_arguments)]
 async fn prepare_on_checks(
-    mut f: Fixture,
+    f: Fixture,
     pin: bool,
     stop_now: bool,
+    graph_profile: Option<serde_json::Value>,
+    pilot: bool,
+    policy_actor: Option<aq_server::profiled_execution::definitions::Definition>,
+    keep_checks: bool,
+    checks: Option<(Vec<aq_admission::outcome::RequiredCheck>, bool)>,
+) -> (Fixture, aq_admission::started::Request, ResultReport) {
+    let (f, start, report) = Box::pin(prepare_before_start(
+        f,
+        pin,
+        graph_profile,
+        pilot,
+        policy_actor,
+        keep_checks,
+        checks,
+    ))
+    .await;
+    let auth = context(&f).await;
+    started::record(&f.state, &auth, &start).await.unwrap();
+    let stop = native_started::stop_request(&start);
+    if stop_now {
+        stopped::record(&f.state, &auth, &stop).await.unwrap();
+    }
+    (f, start, report)
+}
+
+async fn prepare_before_start(
+    mut f: Fixture,
+    pin: bool,
     graph_profile: Option<serde_json::Value>,
     pilot: bool,
     policy_actor: Option<aq_server::profiled_execution::definitions::Definition>,
@@ -365,12 +395,7 @@ async fn prepare_on_checks(
         .await;
         tx.commit().await.unwrap();
     }
-    let auth = context(&f).await;
-    started::record(&f.state, &auth, &start).await.unwrap();
     let stop = native_started::stop_request(&start);
-    if stop_now {
-        stopped::record(&f.state, &auth, &stop).await.unwrap();
-    }
     let report = ResultReport {
         schema_version: 1,
         operation_id: Uuid::new_v4(),

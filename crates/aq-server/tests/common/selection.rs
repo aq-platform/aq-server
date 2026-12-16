@@ -394,6 +394,20 @@ pub async fn bind(env: &Env) -> Value {
     assert_eq!(status, StatusCode::OK, "{v}");
     v
 }
+/// Simulate a daemon restart with a new startup registry. Cloning Config alone
+/// shares the previous provider snapshot, even when startup credentials or
+/// harnesses have changed.
+pub fn replace_startup_registry(
+    config: &mut Config,
+    registry: aq_server::intelligence::config::LoadedRegistry,
+) {
+    config.intelligence = Some(Arc::new(registry));
+    #[cfg(feature = "provider_records")]
+    {
+        config.provider_records = Default::default();
+    }
+}
+
 pub struct SelectionFixture {
     pub env: Env,
     /// The active role snapshot (`roles::install`).
@@ -518,6 +532,7 @@ pub async fn selection_fixture_with_secondary(secondary: bool) -> SelectionFixtu
                 allow_enrolled_nodes: false,
                 secret_file: Some(key.clone()),
                 delivery_mode: None,
+                local_endpoint: false,
             }
         })
         .collect();
@@ -537,6 +552,7 @@ pub async fn selection_fixture_with_secondary(secondary: bool) -> SelectionFixtu
         allow_enrolled_nodes: false,
         secret_file: Some(key.clone()),
         delivery_mode: None,
+        local_endpoint: false,
     });
     let config = IntelligenceConfig {
         accounting: Default::default(),

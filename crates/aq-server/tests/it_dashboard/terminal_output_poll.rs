@@ -554,8 +554,13 @@ fn unwatched_upload(r: &Register) -> PeerUpload {
 }
 
 #[tokio::test]
-async fn upload_under_general_saturation_is_visible_in_attempt_activity() {
+async fn worker_control_and_upload_survive_report_saturation_and_upload_remains_visible() {
     let (f, dir, r) = Box::pin(setup()).await;
+    sqlx::query("UPDATE nodes SET machine_key='relay-fixture',slot=1 WHERE id=$1")
+        .bind(f.node.node_id)
+        .execute(&f.db.pool().await)
+        .await
+        .unwrap();
     let request = || {
         Request::post("/v1/terminal-relay/upload")
             .header("authorization", format!("Bearer {}", f.credential))
@@ -587,11 +592,38 @@ async fn upload_under_general_saturation_is_visible_in_attempt_activity() {
     for _ in 0..data_pool.options().get_max_connections() {
         held.push(data_pool.acquire().await.unwrap());
     }
-    let worker = aq_server::build_worker_router(f.state.clone());
+    let general_pool = f.db.pool().await;
+    let mut worker_state = f.state.clone();
+    worker_state.store = worker_state
+        .store
+        .with_pool_for_testing(general_pool.clone());
+    let worker = aq_server::build_worker_router(worker_state);
+    let mut general_connections = Vec::new();
+    for _ in 0..general_pool.options().get_max_connections() {
+        general_connections.push(general_pool.acquire().await.unwrap());
+    }
+    let reports = f.state.store.hold_report_connections_for_testing().await;
+    let worker_post = |path, body: &'static str| {
+        worker.clone().oneshot(
+            Request::post(path)
+                .header("authorization", format!("Bearer {}", f.credential))
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+    };
+    let control = worker_post("/v1/worker/control", r#"{"schema_version":1}"#);
+    #[cfg(feature = "project_environments")]
+    let ready = worker_post("/v1/worker/environments/ready", r#"{"ready":[]}"#);
+    assert_eq!(control.await.unwrap().status(), StatusCode::OK);
+    #[cfg(feature = "project_environments")]
+    assert_eq!(ready.await.unwrap().status(), StatusCode::OK);
     assert_eq!(
-        worker.oneshot(request()).await.unwrap().status(),
+        worker.clone().oneshot(request()).await.unwrap().status(),
         StatusCode::OK
     );
+    drop(reports);
+    drop(general_connections);
     drop(held);
     drop(general);
 
@@ -604,6 +636,15 @@ async fn upload_under_general_saturation_is_visible_in_attempt_activity() {
     };
     assert_eq!(activity().await["last_output_at_ms"], NOW);
     assert_eq!(activity().await["telemetry"], "missing");
+
+    // Retrying an already observed output sequence does not refresh its clock.
+    f.time
+        .store((NOW + 1) as i64, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        worker.oneshot(request()).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(activity().await["last_output_at_ms"], NOW);
 
     // Another runtime that does not own the persisted terminal returns 503.
     let mut unavailable = f.state.clone();
@@ -623,7 +664,7 @@ async fn upload_under_general_saturation_is_visible_in_attempt_activity() {
     let body = response.into_body().collect().await.unwrap().to_bytes();
     let diagnostics: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(
-        diagnostics["terminal_upload_refused_total"]["unavailable"],
+        diagnostics["terminal_upload_refused_total"]["runtime_owner_changed"],
         1
     );
 }

@@ -60,6 +60,22 @@ impl authoring::Deployer for Host {
         &self,
         bindings: &[String],
     ) -> authoring::Result<BTreeMap<String, authoring::model::Artifact>> {
+        #[cfg(feature = "scoped_playbooks")]
+        if self.runner.is_none() {
+            let rows: Vec<(String, sqlx::types::Json<authoring::model::Artifact>)> =
+                sqlx::query_as(
+                    "SELECT s.binding,r.artifact FROM playbook_sources s
+                 JOIN playbook_authoring_runs r ON r.source_id=s.id AND r.active
+                 WHERE s.binding=ANY($1) AND s.deleted_at_ms IS NULL",
+                )
+                .bind(bindings)
+                .fetch_all(&self.pool)
+                .await?;
+            return Ok(rows
+                .into_iter()
+                .map(|(binding, artifact)| (binding, artifact.0))
+                .collect());
+        }
         let state = self.runner.as_ref().unwrap().snapshot().unwrap();
         Ok(bindings
             .iter()
@@ -140,6 +156,14 @@ impl authoring::Deployer for Host {
         engine.activations.push((binding.into(), digest.into()));
         Ok(())
     }
+    async fn publish_family(
+        &self,
+        _: &str,
+        _: &[authoring::model::Artifact],
+        _: &[String],
+    ) -> authoring::Result<()> {
+        panic!("family publication is tested against the server's real driver")
+    }
 }
 
 fn login_candidate() -> aq_internal_work::Candidate {
@@ -159,6 +183,30 @@ fn clock_ms() -> i64 {
 }
 
 impl authoring::Server for Host {
+    #[cfg(feature = "scoped_playbooks")]
+    fn supervisor(&self, extensions: &axum::http::Extensions) -> Option<(Uuid, Option<Uuid>)> {
+        aq_supervisor_control::read::delegated_supervisor(extensions)
+            .map(|s| (s.actor_id, s.project_id))
+    }
+
+    #[cfg(feature = "scoped_playbooks")]
+    async fn compile_notice(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        project: Option<Uuid>,
+        body: &str,
+    ) -> authoring::Result<()> {
+        sqlx::query("CREATE TABLE IF NOT EXISTS test_compile_notices (project_id UUID, body TEXT)")
+            .execute(&mut **tx)
+            .await?;
+        sqlx::query("INSERT INTO test_compile_notices(project_id,body) VALUES($1,$2)")
+            .bind(project)
+            .bind(body)
+            .execute(&mut **tx)
+            .await?;
+        Ok(())
+    }
+
     async fn config(&self) -> authoring::Result<authoring::Config> {
         Ok(authoring::Config {
             keep_finished_runs: 3,
@@ -565,5 +613,10 @@ mod recovery;
 mod registration;
 mod requests;
 mod results;
+mod scoped;
+#[cfg(feature = "scoped_playbooks")]
+mod scoped_feedback;
+#[cfg(feature = "scoped_playbooks")]
+mod scoped_supervision;
 mod settings_sources;
 mod supersession;

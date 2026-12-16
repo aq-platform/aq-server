@@ -1,7 +1,7 @@
 //! F1b credentials authorize only creation, with a session-private journal.
 use super::super::graph_actions::{
-    DependencyAdd, DependencyRemove, GraphAction, TaskEdit, TaskReprioritize, TaskRoleSet,
-    TaskRouteClear, TaskRouteSet,
+    DependencyAdd, DependencyRemove, GraphAction, TaskEdit, TaskParentSet, TaskReprioritize,
+    TaskRoleSet, TaskRouteClear, TaskRouteSet,
 };
 use super::*;
 use crate::agent_access::supervisor_conversation::reply::{
@@ -150,6 +150,7 @@ fn registry(state: &AppState, p: SupervisorPrincipal) -> ApiResult<Registry> {
     r.register(adapter!(TaskRouteClear))?;
     r.register(adapter!(DependencyAdd))?;
     r.register(adapter!(DependencyRemove))?;
+    r.register(adapter!(TaskParentSet))?;
     Ok(r)
 }
 pub(crate) fn routes() -> Router<AppState> {
@@ -248,10 +249,88 @@ async fn lookup(
         }
         (op, _) => op,
     };
+    let op = match (op, p.project_id) {
+        (Err(e), Some(project)) if e.status() == StatusCode::NOT_FOUND => {
+            delivery_merge(&mut tx, project, id).await?.ok_or(e)
+        }
+        (op, _) => op,
+    };
     let response = actions::response(&state, op?);
     tx.commit().await?;
     Ok(Json(response))
 }
+
+async fn delivery_merge(
+    db: &mut sqlx::PgConnection,
+    project: Uuid,
+    id: Uuid,
+) -> ApiResult<Option<actions::Operation>> {
+    use actions::{Disposition, EntityRef, Recovery};
+    use chrono::{DateTime, SecondsFormat, Utc};
+    use sqlx::Row;
+
+    let row = sqlx::query(
+        "SELECT subject_id,status,request,output->>'reason' AS reason,created_at_ms,completed_at_ms
+         FROM playbook_host_operations
+         WHERE operation_id=$1 AND command_name='pull_request.merge' AND request->>'project'=$2",
+    )
+    .bind(id)
+    .bind(project.to_string())
+    .fetch_optional(db)
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let task: String = row.try_get("subject_id")?;
+    let status: &str = row.try_get("status")?;
+    let request: Value = row.try_get("request")?;
+    let created: i64 = row.try_get("created_at_ms")?;
+    let completed: Option<i64> = row.try_get("completed_at_ms")?;
+    let timestamp = |ms| {
+        DateTime::<Utc>::from_timestamp_millis(ms)
+            .map(|time| time.to_rfc3339_opts(SecondsFormat::Millis, true))
+            .ok_or_else(ApiError::unavailable)
+    };
+    let (disposition, recovery) = match status {
+        "running" => (Disposition::Pending, Recovery::LookupOriginal),
+        "merged" => (Disposition::Confirmed, Recovery::None),
+        "conflict" => (Disposition::Conflict, Recovery::RefreshAndReview),
+        _ => (Disposition::Rejected, Recovery::None),
+    };
+    let request_digest = aq_playbook_domain::digest(&(
+        "pull_request.merge",
+        project,
+        &task,
+        &request["pull_request"],
+        &request["expected_head_sha"],
+        &request["pull_request_head"],
+        &request["method"],
+        &request["result_id"],
+    ))
+    .map_err(|_| ApiError::unavailable())?;
+    Ok(Some(actions::Operation {
+        operation_id: id,
+        scope: Scope::Project {
+            project_id: project,
+        },
+        disposition,
+        request_digest,
+        created_at: timestamp(created)?,
+        updated_at: timestamp(completed.unwrap_or(created))?,
+        subject_refs: vec![EntityRef {
+            entity_type: "task".into(),
+            id: task,
+            revision: None,
+        }],
+        receipt_refs: vec![],
+        affected_entities: vec![],
+        recovery,
+        current_versions: Default::default(),
+        reason: row.try_get("reason")?,
+        activation: None,
+    }))
+}
+
 /// Agent actions use an attempt-private journal and a fixed adapter set.
 fn agent_registry(
     state: &AppState,

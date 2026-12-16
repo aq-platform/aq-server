@@ -10,6 +10,7 @@ use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, FromRequest, Path, Query, Request, State},
     http::HeaderMap,
+    response::IntoResponse,
     routing::{MethodRouter, get, post},
 };
 use serde::de::DeserializeOwned;
@@ -173,17 +174,35 @@ impl Endpoint {
                   SafeJson(request): SafeJson<Q>| {
                 let dispatch = dispatch.clone();
                 async move {
-                    let node = super::peer::authenticate(&state, &headers)
-                        .await
-                        .map_err(|e| relay_failure(e, self.failure_code))?;
-                    tokio::time::timeout(
-                        Duration::from_secs(self.timeout_secs),
-                        dispatch(state, node, request),
-                    )
-                    .await
-                    .map_err(|_| AppError::IdentityUnavailable(self.deadline_error.into()))?
-                    .map(Json)
-                    .map_err(|e| relay_failure(e, self.failure_code))
+                    let handled = async {
+                        let node = super::peer::authenticate(&state, &headers)
+                            .await
+                            .map_err(|e| refusal(relay_failure(e, self.failure_code)))?;
+                        let deadline = Duration::from_secs(self.timeout_secs);
+                        tokio::time::timeout(deadline, dispatch(state, node, request))
+                            .await
+                            .map_err(|_| {
+                                let error =
+                                    AppError::IdentityUnavailable(self.deadline_error.into());
+                                (error, "handler_deadline")
+                            })?
+                            .map_err(|e| refusal(relay_failure(e, self.failure_code)))
+                    };
+                    match handled.await {
+                        Ok(reply) => Json(reply).into_response(),
+                        // The typed reason names a server-side refusal in the admission
+                        // counter and the telemetry ingress log; client errors keep
+                        // their own refusal code.
+                        Err((error, reason)) => {
+                            let mut response = error.into_response();
+                            if response.status().is_server_error() {
+                                response
+                                    .extensions_mut()
+                                    .insert(crate::admission::telemetry::AdmissionReason(reason));
+                            }
+                            response
+                        }
+                    }
                 }
             },
         )
@@ -262,6 +281,20 @@ async fn tail(
             .map_err(|_| AppError::Internal)?,
     );
     Ok((headers, Json(reply)))
+}
+
+/// A relay endpoint failure with the typed reason a 5xx refusal is counted and logged under.
+fn refusal(error: AppError) -> (AppError, &'static str) {
+    let reason = match &error {
+        AppError::Busy => "database_busy",
+        AppError::IdentityUnavailable(m) if m == super::persistence::OWNER_CHANGED => {
+            "runtime_owner_changed"
+        }
+        AppError::IdentityUnavailable(_) => "relay_unavailable",
+        e if e.status() == axum::http::StatusCode::SERVICE_UNAVAILABLE => "unavailable",
+        _ => "handler_error",
+    };
+    (error, reason)
 }
 
 /// Keep authorization and domain refusals intact. Internal failures still fail

@@ -34,6 +34,8 @@ struct Journal {
     absent_by_default: AtomicBool,
     /// One field of an `intent` journal that names something else.
     forged: Mutex<Option<(&'static str, Value)>>,
+    checkpoint: Mutex<Option<(Uuid, Uuid)>>,
+    publish_barriers: Mutex<Option<(Arc<tokio::sync::Barrier>, Arc<tokio::sync::Barrier>)>>,
 }
 impl Journal {
     fn set(&self, operation: Uuid, journal: &'static str) {
@@ -87,6 +89,23 @@ impl Journal {
 }
 #[async_trait::async_trait]
 impl GitPort for Journal {
+    async fn prepare_checkpoint(
+        &self,
+        candidate: Uuid,
+        _: &GitTarget,
+        head: &str,
+        handle: Uuid,
+    ) -> std::result::Result<(), GitFailure> {
+        assert_eq!(*self.checkpoint.lock().unwrap(), Some((candidate, handle)));
+        assert_eq!(self.head.lock().unwrap().as_deref(), Some(head));
+        Err(GitFailure {
+            code: "object_unavailable".into(),
+            message: "commit is unavailable locally".into(),
+            transient: false,
+            details: Value::Null,
+        })
+    }
+
     async fn inspect_publication(
         &self,
         original: Uuid,
@@ -174,6 +193,11 @@ impl GitPort for Journal {
                 "recovery must never publish or force"
             );
         }
+        let barriers = self.publish_barriers.lock().unwrap().clone();
+        if let Some((entered, resume)) = barriers {
+            entered.wait().await;
+            resume.wait().await;
+        }
         self.pushes.lock().unwrap().push((
             operation,
             expected_old.map(str::to_owned),
@@ -211,6 +235,10 @@ struct Forge {
     ancestry: Mutex<Option<(String, String)>>,
     /// The head branch of each pull request the forge created.
     opened: Mutex<Vec<String>>,
+    green_queue: AtomicBool,
+    merge_observation: Mutex<Option<aq_delivery::TaskPullRequest>>,
+    merge_reads: AtomicUsize,
+    enqueues: Mutex<Vec<String>>,
 }
 impl Forge {
     fn pull_request(number: u64, head: &str) -> PullRequest {
@@ -230,6 +258,15 @@ fn unread<T>() -> GitHubResult<T> {
 }
 #[async_trait::async_trait]
 impl GitHubAdapter for Forge {
+    async fn delivery_pull_request(
+        &self,
+        _: &GitHubRepository,
+        _: u64,
+    ) -> GitHubResult<Option<aq_delivery::TaskPullRequest>> {
+        self.merge_reads.fetch_add(1, Ordering::SeqCst);
+        Ok(self.merge_observation.lock().unwrap().clone())
+    }
+
     async fn branch_has_draft(&self, _: &GitHubRepository, _: &str) -> GitHubResult<bool> {
         Ok(false)
     }
@@ -267,22 +304,39 @@ impl GitHubAdapter for Forge {
     }
     async fn checks(
         &self,
-        _: &GitHubRepository,
-        _: u64,
+        repo: &GitHubRepository,
+        number: u64,
         _: Option<&[String]>,
     ) -> GitHubResult<Checks> {
-        unread()
+        if !self.green_queue.load(Ordering::SeqCst) {
+            return unread();
+        }
+        let mut pull = self.pull_request(repo, number).await?;
+        pull.mergeability = aq_delivery::Mergeability::Clean;
+        Ok(Checks {
+            state: aq_delivery::ChecksState::Passed,
+            failed: vec![],
+            required: vec!["checks".into()],
+            pull_request: pull,
+            merge_queue: true,
+            required_progress: None,
+        })
     }
     async fn merge(
         &self,
-        _: &GitHubRepository,
-        _: u64,
+        repo: &GitHubRepository,
+        number: u64,
         _: MergeMethod,
-        _: &str,
+        head: &str,
         _: &str,
         _: QueueWait<'_>,
     ) -> GitHubResult<MergeOutcome> {
-        unread()
+        let checks = self.checks(repo, number, None).await?;
+        assert_eq!(checks.pull_request.head_sha, head);
+        self.enqueues.lock().unwrap().push(head.into());
+        Ok(MergeOutcome::Enqueued {
+            enqueued_at_ms: NOW as i64,
+        })
     }
     async fn close(&self, _: &GitHubRepository, _: u64) -> GitHubResult<PullRequest> {
         unread()
@@ -339,6 +393,10 @@ struct Case {
 impl Case {
     async fn new() -> Self {
         let env = Box::pin(auto_env("not_required", axum::http::StatusCode::OK)).await;
+        Self::of(env).await
+    }
+    /// The publication recovery case of `env`'s result.
+    async fn of(env: AutoEnv) -> Self {
         let pool = env.f.db.pool().await;
         let report = env.report.report_id;
         let project = env.f.selection.lineage.project_id;
@@ -381,6 +439,8 @@ impl Case {
             journals: Mutex::new(HashMap::new()),
             absent_by_default: AtomicBool::new(false),
             forged: Mutex::new(None),
+            checkpoint: Mutex::new(None),
+            publish_barriers: Mutex::default(),
         });
         let forge = Arc::new(Forge::default());
         let delivery = Delivery::new(journal.clone(), forge.clone());
@@ -452,6 +512,9 @@ impl Case {
     async fn duplicate_with_id(&self) -> (aq_delivery::commands::Completion, Uuid) {
         let request = self.request();
         let duplicate = self.original().await;
+        (self.step(duplicate, &request).await, duplicate)
+    }
+    async fn step(&self, operation: Uuid, request: &Value) -> aq_delivery::commands::Completion {
         let mut tx = self.pool.begin().await.unwrap();
         sqlx::query("SET LOCAL lock_timeout='10s'")
             .execute(&mut *tx)
@@ -469,14 +532,14 @@ impl Case {
                 service: Some(&self.delivery),
                 target: Some(&self.target),
             },
-            FrozenCommand::new(duplicate, "branch.publish", &request),
+            FrozenCommand::new(operation, "branch.publish", request),
             NOW as i64,
         )
         .await
         .unwrap()
         .unwrap();
         tx.commit().await.unwrap();
-        (step, duplicate)
+        step
     }
     /// Settings `delivery-limits.publication_refusal_limit`.
     async fn refusal_limit(&self, limit: u64) {
@@ -543,6 +606,17 @@ async fn owner_publication_command_reads_retained_outcome_only_for_its_repositor
 
     let c = Box::pin(Case::new()).await;
     let original = c.original().await;
+    // The receipt remains readable after the originating outbox row is gone.
+    sqlx::query(
+        "INSERT INTO delivery_decisions(result_id,task_id,decision,reason,reannounced_refusal,decided_at_ms)
+         VALUES($1,$2,'held',$3,'identity_conflict',1)",
+    )
+    .bind(c.id.report_id)
+    .bind(c.id.task_id)
+    .bind(publication::HOST_REFUSAL_HOLD)
+    .execute(&c.pool)
+    .await
+    .unwrap();
     let git = tempfile::tempdir().unwrap();
     let socket = git.path().join("git.sock");
     let calls = super::super::git_peer::silent_git(&socket);
@@ -591,10 +665,18 @@ async fn owner_publication_command_reads_retained_outcome_only_for_its_repositor
             assert_eq!(operations[0]["status"], "refused");
             assert_eq!(operations[0]["diagnostic"], "remote_rejected");
             assert_eq!(operations[0]["reason"], "unreachable");
+            assert_eq!(body["host_refusal"]["class"], "permanent");
+            assert_eq!(body["host_refusal"]["code"], "identity_conflict");
+            assert_eq!(
+                body["delivery_decision"]["reason"],
+                publication::HOST_REFUSAL_HOLD
+            );
         } else {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
             assert!(
-                body.get("identity").is_none() && body.get("operations").is_none(),
+                body.get("identity").is_none()
+                    && body.get("operations").is_none()
+                    && body.get("host_refusal").is_none(),
                 "{body}"
             );
         }
@@ -979,6 +1061,77 @@ async fn a_proven_preflight_refusal_does_not_fence_a_fresh_request_but_a_dispatc
 }
 
 #[tokio::test]
+async fn inherited_checkpoint_publication_requests_reupload_before_dispatch() {
+    let (f, _, report) = Box::pin(prepare_with_policy_checks(
+        true,
+        true,
+        None,
+        false,
+        Some(default_policy("not_required")),
+        true,
+    ))
+    .await;
+    // The successor reports its inherited head unchanged and supplies a source
+    // receipt under its own assignment. It never pushes a central task ref.
+    let head = f.profiled.source.base.hex.clone();
+    let receipt = Uuid::new_v4();
+    retained_checkpoint_at(&f, &report, receipt, &head).await;
+    let env = Box::pin(finish_auto_env(
+        f,
+        report,
+        axum::http::StatusCode::OK,
+        ReportSource::UnverifiedReceipt(receipt),
+    ))
+    .await;
+    let c = Case::of(env).await;
+    let checkpoint = c.id.checkpoint.as_ref().unwrap();
+    assert_eq!(checkpoint.receipt_id, receipt);
+    assert_eq!(c.id.head, head);
+    *c.journal.checkpoint.lock().unwrap() = Some((
+        Uuid::new_v5(&c.id.report_id, b"aq.retained-publication.checkpoint.v1"),
+        checkpoint.retention_handle,
+    ));
+
+    let old = "b".repeat(40);
+    *c.forge.branch.lock().unwrap() = Some(Some(old.clone()));
+    let mut request = c.request();
+    request["expected_old"] = json!(old);
+    let operation = c.original().await;
+    let step = c.step(operation, &request).await;
+    retainable(&step);
+    assert_eq!(step.outcome, "refused");
+    request["answer_note"] = json!(format!(
+        "{}: {}",
+        step.diagnostic.unwrap(),
+        step.detail.unwrap()
+    ));
+    sqlx::query("UPDATE playbook_host_operations SET request=$2,output=$3 WHERE operation_id=$1")
+        .bind(operation)
+        .bind(&request)
+        .bind(step.output)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    assert!(c.pushes().is_empty());
+    assert!(
+        !publication::dispatched(&c.pool, Uuid::nil(), c.id.report_id)
+            .await
+            .unwrap()
+    );
+
+    let evidence = c.recover(Uuid::new_v4(), operation).await.unwrap();
+    assert_eq!(evidence["publisher"]["state"], "not_dispatched");
+    assert_eq!(evidence["observation"]["reason"], "object_unavailable");
+    assert!(
+        evidence["observation"]["required_action"]
+            .as_str()
+            .unwrap()
+            .contains("re-upload")
+    );
+    assert_eq!(evidence["identity"]["head"], head);
+}
+
+#[tokio::test]
 async fn a_duplicate_publication_recovers_the_proven_original_head_without_another_push() {
     let c = Box::pin(Case::new()).await;
     let original = c.dispatch().await;
@@ -1280,6 +1433,8 @@ async fn reconcile_settles_whatever_redispatch_refuses_as_already_published() {
     assert!(c.env.holds_task().await);
 }
 
+#[path = "publication_recovery/claim.rs"]
+mod claim;
 #[cfg(feature = "supervisor_full_access")]
 #[path = "publication_recovery/followthrough.rs"]
 mod followthrough;
@@ -1412,3 +1567,6 @@ async fn project_supervisor_publication_recovery_is_scoped_to_its_own_result() {
     }
     assert!(c.pushes().is_empty());
 }
+
+#[path = "publication_recovery/admission_holds.rs"]
+mod admission_holds;

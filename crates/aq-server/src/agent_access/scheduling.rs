@@ -253,7 +253,7 @@ impl Runtime {
         let mut page = ready_page(workspace, limit, cursor, value, stamp)?;
         if let Some((state, record)) = project {
             let (pool, project_id) = (&state.store.pool, record.binding.project_id);
-            first_ready::enqueue(pool, project_id, workspace, evidence);
+            first_ready::enqueue(&state.store.report_pool, project_id, workspace, evidence);
             if !page.items.is_empty() {
                 let tasks: Vec<_> = page
                     .items

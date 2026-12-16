@@ -170,12 +170,12 @@ pub async fn fetch(
         || selected.choice.provider != lease.provider.as_str()
         || selected.choice.account_reference != lease.account_reference.as_str()
         || selected.choice.endpoint_reference != lease.endpoint_reference.as_str()
-        || lease.purpose.as_str() != "model-authentication"
+        || lease.purpose.as_str() != material::issuance::purpose(&selected.choice)
     {
         return Err(refused());
     }
     if selected.choice.harness == "opencode" {
-        let registry = state.config.intelligence.as_ref().ok_or_else(refused)?;
+        let registry = state.intelligence().ok_or_else(refused)?;
         let credential = registry
             .credentials
             .iter()
@@ -188,7 +188,7 @@ pub async fn fetch(
             credential.kind,
         )
         .map_err(|_| refused())?;
-        material::validate_opencode_material(route, version.is_some(), bytes.bytes())
+        material::issuance::validate_opencode_material(route, version.is_some(), bytes.bytes())
             .map_err(|_| refused())?;
     }
     // The original expiry is immutable. Every retry charges time spent waiting
@@ -229,7 +229,7 @@ async fn read_candidate_material(
     auth: &AuthenticatedNode,
     request: &MaterialFetch,
 ) -> Result<(MaterialLease, material::ProtectedMaterial, Option<i64>), AppError> {
-    let registry = state.config.intelligence.clone().ok_or_else(|| refused())?;
+    let registry = state.intelligence().ok_or_else(|| refused())?;
     // This first read is only a bounded candidate for private file I/O. It grants
     // no delivery permission. All mutable owners are rechecked afterward.
     let candidate: Value = sqlx::query_scalar(

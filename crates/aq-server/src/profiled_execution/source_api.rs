@@ -4,7 +4,7 @@ use super::{
     registration,
     source_exports::{self, LinkedExport},
 };
-use crate::source_retention::profiled_base::ChunkRange;
+use crate::source_retention::profiled_base::{ChunkRange, inspect_retained, read_chunk};
 use crate::{
     AppState,
     error::AppError,
@@ -78,6 +78,21 @@ fn refused() -> AppError {
     AppError::Conflict("native source is not currently available to this assignment".into())
 }
 use crate::error::db;
+/// The reason an attempt with a Git grant may not stage its source bundle.
+const GIT_CHECKOUT_REQUIRED: &str = "git_checkout_required";
+/// An attempt with a delivery Git grant gets its workspace as the node's Git
+/// checkout of that grant. Only a node without node Git falls back to the
+/// bundle. That workspace has no checkout, cannot push, and its source upload is
+/// refused (`source_retention::upload`). The refusal ends preparation before
+/// the harness starts.
+fn git_checkout_required(attempt: Uuid) -> AppError {
+    tracing::warn!(
+        %attempt,
+        reason = GIT_CHECKOUT_REQUIRED,
+        "source bundle refused: the attempt holds a Git grant, so its workspace must be the node's Git checkout"
+    );
+    AppError::Forbidden("attempt prepares its source through its Git grant".into())
+}
 fn version(headers: &HeaderMap) -> Result<(), AppError> {
     if headers.get_all(VERSION_HEADER).iter().count() != 1
         || headers.get(VERSION_HEADER).is_none_or(|v| v != "1")
@@ -144,7 +159,6 @@ struct SourceRead<'a> {
     state: &'a AppState,
     auth: &'a AuthenticatedNode,
     binding: &'a LaunchBinding,
-    config: &'a super::config::ProfiledConfig,
 }
 impl<'a> SourceRead<'a> {
     async fn qualified(
@@ -181,7 +195,6 @@ impl<'a> SourceRead<'a> {
             state,
             auth,
             binding,
-            config,
         })
     }
     async fn check_project(
@@ -213,11 +226,9 @@ impl<'a> SourceRead<'a> {
             return Err(refused());
         }
         let enabled_revision = project.get::<i64, _>("revision") as u64 == revision
-            && self
-                .config
-                .projects
-                .iter()
-                .find(|project| project.project_id == view.project_id)
+            && super::config::effective::project(self.state, &mut **tx, view.project_id)
+                .await
+                .map_err(db)?
                 .is_some_and(|project| project.enabled);
         if enabled_revision {
             Ok(())
@@ -330,15 +341,12 @@ async fn status(
     let mut tx = state.store.pool.begin().await.map_err(db)?;
     let before = locked(&state, &mut tx, &auth, &binding).await?;
     tx.commit().await.map_err(db)?;
-    let observation = crate::source_retention::profiled_base::inspect_retained(
-        &state,
-        before.token(),
-        before.fact(),
-    )
-    .await?;
+    // A pending inspection is retryable only if the assignment is still current.
+    // Recheck authority before propagating the Git result.
+    let observation = inspect_retained(&state, before.token(), before.fact()).await;
     let mut tx = state.store.pool.begin().await.map_err(db)?;
     let after = locked(&state, &mut tx, &auth, &binding).await?;
-    check_observation(&state, &before, &after, &observation)?;
+    check_observation(&state, &before, &after, &observation?)?;
     let mut response = Json(after.manifest()).into_response();
     tx.commit().await.map_err(db)?;
     response
@@ -396,19 +404,22 @@ async fn chunk(
     )
     .await?;
     let binding = candidate(&state, &auth, attempt).await?;
+    if super::has_delivery_grant(&state.store.pool, attempt).await? {
+        return Err(git_checkout_required(attempt).into());
+    }
     let mut tx = state.store.pool.begin().await.map_err(db)?;
     let before = locked(&state, &mut tx, &auth, &binding).await?;
     tx.commit().await.map_err(db)?;
-    let observation = crate::source_retention::profiled_base::inspect_retained(
-        &state,
-        before.token(),
-        before.fact(),
-    )
-    .await?;
-    let bytes =
-        crate::source_retention::profiled_base::read_chunk(&state, &before, member, range).await?;
+    // Keep file I/O conditional on inspection success, and both outside the locks.
+    let read = async {
+        let observation = inspect_retained(&state, before.token(), before.fact()).await?;
+        let bytes = read_chunk(&state, &before, member, range).await?;
+        Ok::<_, AppError>((observation, bytes))
+    }
+    .await;
     let mut tx = state.store.pool.begin().await.map_err(db)?;
     let after = locked(&state, &mut tx, &auth, &binding).await?;
+    let (observation, bytes) = read?;
     check_observation(&state, &before, &after, &observation)?;
     let descriptor = serde_json::to_vec(after.manifest()).map_err(|_| AppError::Internal)?;
     let encoded = URL_SAFE_NO_PAD.encode(descriptor);

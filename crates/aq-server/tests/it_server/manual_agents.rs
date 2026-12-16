@@ -1486,11 +1486,12 @@ fn configure_subscription_login(f: &mut common::profiled::Fixture, path: &std::p
             allow_enrolled_nodes: false,
             secret_file: Some(path.to_path_buf()),
             delivery_mode: Some(MaterialDeliveryMode::ServerMaterialV1),
+            local_endpoint: false,
         }],
         qualified_harnesses: vec![],
     };
     let mut config = (*f.state.config).clone();
-    config.intelligence = Some(Arc::new(cfg.load().unwrap()));
+    common::selection::replace_startup_registry(&mut config, cfg.load().unwrap());
     f.state.config = Arc::new(config);
 }
 
@@ -1590,7 +1591,7 @@ async fn login_delivery_enforces_placement_and_kind(f: &common::profiled::Fixtur
             Denial::NotSubscriptionLogin => credential.kind = CredentialKind::ApiKey,
             Denial::BackendNotAllowed => credential.allowed_backends = vec![BackendKind::Boat],
         }
-        blocked.intelligence = Some(Arc::new(registry.load().unwrap()));
+        common::selection::replace_startup_registry(&mut blocked, registry.load().unwrap());
         let mut state = f.state.clone();
         state.config = Arc::new(blocked);
         let denied = build_worker_router(state);
