@@ -193,6 +193,56 @@ async fn platform_retry_owns_only_verified_stopped_result_and_spends_no_budget()
             .unwrap()
             .is_empty()
     );
+    use aq_manual_sessions::receipt_recovery::reconciled_gate;
+    let gate = Uuid::new_v4();
+    assert!(
+        reconciled_gate(&mut db, project, operation, gate)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    drop(db);
+    let mut tx = pool.begin().await.unwrap();
+    aq_profiled_state::replacement_sql::record_release(&mut tx, task, scheduled, NOW + 1)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let mut db = pool.acquire().await.unwrap();
+    let candidates = sqlx::query(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/stall/followthrough/holds.sql"
+    )))
+    .bind(NOW as i64)
+    .fetch_all(&mut *db)
+    .await
+    .unwrap();
+    use sqlx::Row as _;
+    assert!(
+        candidates
+            .iter()
+            .any(|r| r.get::<Uuid, _>("identity") == operation
+                && r.get::<String, _>("reason")
+                    == aq_stall_ladder::followthrough::holds::DRAFT_REVIEW)
+    );
+    let evidence = reconciled_gate(&mut db, project, operation, gate)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(evidence.contains(&result.to_string()) && evidence.contains(&head));
+    assert!(
+        reconciled_gate(&mut db, Uuid::new_v4(), operation, gate)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    sqlx::query("UPDATE worker_receipt_recoveries SET target=jsonb_set(target,'{boot_id}',to_jsonb($1::uuid)) WHERE operation_id=$2")
+        .bind(Uuid::new_v4()).bind(operation).execute(&mut *db).await.unwrap();
+    assert!(
+        reconciled_gate(&mut db, project, operation, gate)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 /// Spec 0016 section 7: recording a result stores its facts and decides

@@ -64,6 +64,34 @@ pub async fn show(conn: &mut PgConnection, scope: Option<Uuid>, id: Uuid) -> Res
     Ok(observation)
 }
 
+/// A reason to review a draft dependency, never authorization to remove it.
+/// Use the same exact assignment check as the supervisor's status read.
+pub async fn reconciled_gate(
+    db: &mut PgConnection,
+    project: Uuid,
+    operation: Uuid,
+    gate: Uuid,
+) -> sqlx::Result<Option<String>> {
+    let current: Option<Value> = sqlx::query_scalar(include_str!("recovery/current_attempt.sql"))
+        .bind(operation)
+        .bind(project)
+        .fetch_optional(db)
+        .await?;
+    let Some(current) = current else {
+        return Ok(None);
+    };
+    if current["receipts_reconciled"] != true || current["holds_task"] != false {
+        return Ok(None);
+    }
+    let (Some(report), Some(head)) = (current["report_id"].as_str(), current["git_head"].as_str())
+    else {
+        return Ok(None);
+    };
+    Ok(Some(format!(
+        "draft dependency {gate}, historical receipt recovery {operation}, report {report}, retained Git head {head}, stop and quiescent effects verified, compute and claim released"
+    )))
+}
+
 pub async fn request(
     conn: &mut PgConnection,
     actor: Uuid,
