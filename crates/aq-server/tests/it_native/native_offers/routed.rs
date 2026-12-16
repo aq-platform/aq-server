@@ -774,6 +774,14 @@ async fn provider_capacity_honors_a_current_owner_harness_route() {
         .execute(pool).await.unwrap();
 
     *c.metadata.lock().unwrap() = json!({"aq:route": owner(&["opencode", "antigravity"])});
+    #[cfg(feature = "project_environments")]
+    {
+        let before = read(&work).await;
+        let ready = &before["data"]["readiness"];
+        assert_eq!(ready["state"], "waiting", "{ready}");
+        assert_eq!(ready["reasons"][0]["code"], HARNESS_UNAVAILABLE);
+        assert_eq!(ready["reasons"][0]["intelligence_class"], "standard-high");
+    }
     let (status, body) = poll(&c).await;
     assert_eq!(status, 200, "{body}");
     assert!(offered(&body).is_empty(), "{body}");
