@@ -356,6 +356,7 @@ impl TaskWork<'_> {
                     "code": "delivery_admission_held",
                     "hold_id": hold["hold_id"],
                     "mode": hold["mode"],
+                    "result_id": hold["current_revision"]["result_id"],
                     "message": hold["reason"],
                     "blocker_owner": hold["owner"],
                     "wake_condition": hold["release_condition"],

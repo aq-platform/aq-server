@@ -3507,11 +3507,12 @@
           "code": { "const": "delivery_admission_held" },
           "hold_id": { "type": "string", "format": "uuid" },
           "mode": { "enum": ["publish", "queue"] },
+          "result_id": { "type": "string", "format": "uuid", "description": "The current result this hold retains or keeps out of the merge queue" },
           "message": { "type": "string", "minLength": 1, "maxLength": 2048 },
           "blocker_owner": { "$ref": "#/components/schemas/HumanDeliveryHoldActor" },
           "wake_condition": { "type": "string", "minLength": 1, "maxLength": 512 }
         },
-        "required": ["code", "hold_id", "mode", "message", "blocker_owner", "wake_condition"],
+        "required": ["code", "hold_id", "mode", "result_id", "message", "blocker_owner", "wake_condition"],
         "additionalProperties": false
       },
       "HumanResultHoldReason": {
