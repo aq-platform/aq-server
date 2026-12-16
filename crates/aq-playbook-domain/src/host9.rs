@@ -56,6 +56,26 @@ pub fn route_source(metadata: &Value) -> Option<Source> {
         .map(|r| r.s)
 }
 
+/// Keep the judgment until placement can clear it through the normal
+/// versioned route history. An unavailable tool may prevent a first attempt.
+pub fn mark_changed_route_inputs(node: &Value, patch: &mut serde_json::Map<String, Value>) {
+    let changed = [("title", TITLE_BYTES), ("body", DESCRIPTION_BYTES)]
+        .into_iter()
+        .any(|(field, limit)| {
+            patch.get(field).and_then(Value::as_str).is_some_and(|new| {
+                truncate(new, limit) != truncate(node[field].as_str().unwrap_or(""), limit)
+            })
+        });
+    if changed
+        && matches!(CompactRoute::from_metadata(&node["metadata"]), Ok(Some(route)) if route.can_refresh())
+    {
+        let metadata = patch
+            .entry("metadata")
+            .or_insert_with(|| node["metadata"].clone());
+        metadata[aq_routing::ROUTE_KEY]["input_changed"] = json!(true);
+    }
+}
+
 impl WorkFacts {
     /// The facts of a graph task node. `in_namespace` says a playbook of this
     /// namespace created it; nothing else about who filed a task is recorded,
