@@ -76,6 +76,10 @@ pub enum OfferRefusal {
     #[cfg(feature = "project_environments")]
     NoNodeHasEnvironment {
         environment: String,
+        /// Task and route capabilities at refusal. Workspace services are
+        /// read separately so withdrawing a request takes effect immediately.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        additional_needs: Vec<String>,
     },
     /// The offer needs more than one slot of node `node_id` provides.
     SlotResourcesShort {
@@ -389,7 +393,7 @@ impl OfferRefusal {
                 missing.join(", ")
             ),
             #[cfg(feature = "project_environments")]
-            Self::NoNodeHasEnvironment { environment } => format!(
+            Self::NoNodeHasEnvironment { environment, .. } => format!(
                 "AQ does not offer this task yet: no node lists environment `{environment}` in its inventory. It is offered once a node can run that environment."
             ),
             Self::SlotResourcesShort {

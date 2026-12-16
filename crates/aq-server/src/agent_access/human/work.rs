@@ -147,9 +147,11 @@ impl TaskWork<'_> {
         Some(reason)
     }
     #[cfg(feature = "project_environments")]
-    async fn environment_hold(&self, previous: Value) -> Option<Value> {
+    async fn environment_hold(&self, mut previous: Value) -> Option<Value> {
         use aq_playbook_domain::supervisor_digest::{WorkerScope, environment_capacity};
 
+        // Keep diagnostic inputs out of the public human-graph-1 schema.
+        let labels = previous.as_object_mut()?.remove("additional_needs");
         let environment = previous["environment"].as_str()?;
         let binding = &self.record.binding;
         if !binding.enabled
@@ -175,12 +177,18 @@ impl TaskWork<'_> {
         let workspace = crate::task_workspace_resume::scope(&mut tx, binding.project_id, self.id)
             .await
             .ok()?;
+        let mut needs = workspace.service_needs().to_vec();
+        if let Some(labels) = labels {
+            needs.extend(serde_json::from_value::<Vec<String>>(labels).ok()?);
+        }
+        needs.sort();
+        needs.dedup();
         let capacity = environment_capacity::read(
             &mut tx,
             binding,
             scope,
             environment,
-            workspace.service_needs(),
+            &needs,
             now,
         )
         .await
@@ -189,7 +197,7 @@ impl TaskWork<'_> {
         )
         .ok()?;
         tx.commit().await.ok()?;
-        capacity.hold(previous, workspace.service_needs(), now)
+        capacity.hold(previous, &needs, now)
     }
     async fn role_hold(&self, node: &Value) -> Result<Option<Value>> {
         // Spec 0014 §5.5: a task whose effective role is disabled or gone is held.
