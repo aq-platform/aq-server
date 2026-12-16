@@ -589,6 +589,15 @@ impl DeliveryRuns<'_> {
             {
                 return Ok(Some(Completion::new("merged", json!({}))));
             }
+            let recovered = if command == "pull_request.merge" {
+                self.waiting_child_replay(db, operation, request, target.as_ref())
+                    .await?
+            } else {
+                None
+            };
+            let replay_id = request["external_merge_replay"]
+                .as_str()
+                .or(recovered.as_deref());
             if let Some(task) = admission {
                 if (task.project, task.task) != (origin.project_id, origin.task_id) {
                     return Ok(Some(stale_completion(command)));
@@ -605,7 +614,7 @@ impl DeliveryRuns<'_> {
                     {
                         revision.pull_request = Some(number);
                         revision.published_head = Some(head);
-                    } else if let Some(replay) = request["external_merge_replay"].as_str()
+                    } else if let Some(replay) = replay_id
                         && let Some(proof) =
                             task.external_revision(db, origin.result_id, None).await?
                         && proof.receipt.merge_operation_id.to_string() == replay
@@ -662,7 +671,7 @@ impl DeliveryRuns<'_> {
                     && request["delivery_admission_waited"] == true
                     && request["delivery_admission_started"].is_null();
             }
-            if let Some(operation) = request["external_merge_replay"].as_str() {
+            if let Some(operation) = replay_id {
                 if !self.results.lock_current(db, &origin).await? {
                     return Ok(Some(stale_completion(command)));
                 }
