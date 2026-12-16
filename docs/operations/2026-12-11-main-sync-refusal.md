@@ -101,3 +101,116 @@ the exact request, checks the warning's reason, code and state, and verifies
 that the adapter message and details stay out of it. The fixture's refusal
 was injected locally. The December 11 error code and operation state remain
 unknown.
+
+## Read-only capture worksheet (follow-up #779)
+
+Historical attribution remains **open**. This sandbox has no original warning
+UUID or matching December 11 receipt. Neither the December 14 empty slice nor
+a synthetic fixture fills that gap. A later ordinary deferral gets a separate
+record even if its project and error code resemble the incident. Decision 4201
+split this correlation work into task `b52a40a2`; decision 556 and the Git
+activation hold remain in force. Do not start AQ Server, enable projects,
+replay `repo.retain_ref`, reconcile operations or induce a deferral for this
+procedure.
+
+Global/operator supplies the following through the existing owner route; the
+sandbox does not read private logs or production:
+
+1. Read `server.status` and `platform.diagnostics` on the already-running
+   server. Record the status evidence reference, boot identity and full deployed
+   AQ revision, with lookup time. Confirm that revision contains #759. Read
+   status again after the diagnostic lookup; if the boot changed, do not pair
+   those warnings with the new boot. The diagnostic response has
+   `generated_at_ms`, `bounds.rows`, `server_log.warnings_kept`,
+   `server_log.errors_kept` and `server_log.lines` (newest first). A line has
+   `at_ms`, `level`, `target` and `text`. Inspect only the bounded returned
+   slice. Select WARN, target `aq_delivery::main_sync::follower`, message
+   `main sync deferred`, reason `source_git_operation_failed`. Project and
+   operation must be full UUIDs; project prefixes are insufficient. Copy only
+   those fields and the two Git diagnostic fields, not `text` or the entire
+   diagnostic response. Convert `at_ms` to UTC for the human record, retaining
+   the original milliseconds. An empty slice is not proof of no incident;
+   record slice bounds, lookup time and boot. Recheck on ordinary passes only
+   while the operator's existing monitoring is active; do not wait in a task
+   sandbox for a production warning.
+2. Through global, the aq-git owner supplies the repository UUID and binding
+   generation **at the warning time**, with a retained binding evidence
+   reference. Do not assume today's binding is the historical binding. The
+   owner makes one read-only `operation.show` request: protocol version 1,
+   a fresh lookup `request_id`/`operation_id`, the confirmed repository and
+   `expected_binding_generation`, and
+   `params.target_operation_id` equal to the warning's operation UUID. The
+   lookup UUID is distinct from the target UUID. Check protocol version and
+   matching reply request ID (and reply operation ID if present) before
+   projecting the journal result. Do not invoke AQ delivery's durable
+   `Delivery::operation_show` wrapper for this procedure: it records an AQ
+   intent. Use the aq-git owner's read-only journal surface instead.
+3. The owner supplies lookup UTC time, aq-git full runtime revision (or a
+   separately retained immutable image digest resolving to that revision),
+   and an evidence reference for the bounded result. On success, check
+   `result.version == 1`, `result.id == target_operation_id`,
+   `result.payload.operation == repo.retain_ref`, repository UUID and expected
+   binding generation. Record `result.status` as the journal state at lookup
+   time, separately from the warning's response state. The journal's
+   `result.error.code`, if present, is separate from the warning code too;
+   later state or error differences do not rewrite the original response.
+   `operation_not_found` is a missing receipt, not a matched journal. Record
+   `not_found` or `unavailable` and lookup time; request the original bounded
+   failure response if the journal cannot supply it. Do not substitute the
+   lookup's own envelope state for the target journal status.
+
+Keep the evidence references on task `b52a40a2` alongside the validated record
+and link that record from this incident note when collected. Required references
+are the AQ warning projection, same-boot status/deploy evidence, historical
+binding evidence and owner journal projection/runtime evidence (or explicit
+missing-receipt outcome). These are operator-supplied receipts, not artifacts
+available in this sandbox. No owner acceptance or production receipt is claimed
+by this procedure. To close historical attribution, recover the **original
+December 11** warning timestamp and UUID and matching response/journal under
+that incident binding; also recover the incident aq-git deployment identity.
+A next-occurrence capture alone cannot close it.
+
+### Offline validation
+
+[`scripts/main-sync-evidence.py`](../../scripts/main-sync-evidence.py) validates
+a small operator projection from the existing diagnostics and journal. It does
+not fetch data or authenticate supplied identities. Feed it only projected
+fields, never raw responses or log lines. Its input has these sections:
+
+| Section | Fields |
+| --- | --- |
+| `warning` | `at_ms`, `boot` (hex boot identifier), `revision` (40 lowercase hex), `project`, `operation`, `reason`, optional `git_error_code`, optional `git_operation_state` |
+| `binding` | `repository_id`, positive integer `generation` |
+| `lookup` | `at_ms`, fresh `request_id`, `operation` (`operation.show`), `target_operation_id`, aq-git `revision`, `outcome` (`found`, `not_found`, `unavailable`) |
+| `lookup.journal` (only when found) | Projected `operation.show` result: `version`, `id`, `status`, `payload` containing only `operation`, `repository_id`, `expected_binding_generation`; optional `error` containing only `code` |
+
+The validator checks the target UUID, operation, repository and generation
+join. It emits only allowlisted fields; omitted states become JSON null,
+unknown states fail validation, and codes outside `[a-z0-9_]{1,64}` become null.
+It keeps warning state and journal status separate and always emits
+`attribution: historical_open`: historical authenticity requires the receipts
+above and operator review. A successful validation proves consistency of the
+projection only. Error output is fixed text without input values.
+
+Run against a bounded projection stored by the operator in a temporary file:
+
+```sh
+python3 scripts/main-sync-evidence.py < /tmp/main-sync-projection.json
+```
+
+Retain the validated output and evidence references, not that temporary input.
+Do not include adapter messages, details, remote URLs or credentials in either
+projection. This local synthetic check exercises matching and rejected UUID,
+operation, binding and repository joins, omitted response state versus later
+journal state, absent receipts, unsafe codes and non-echoing CLI errors:
+
+```sh
+python3 scripts/test-main-sync-evidence.py
+```
+
+On the task source based on `2dba39b24461735ac68b591aa8e98799c6e51f45`, this
+command passed five tests. The tested additions are the validator and fixture
+in this delivery; the final AQ workspace commit identifies their exact revision.
+No production event was observed or manufactured. The fixture is a procedure
+check only; December 11's error code, response state and refusal cause remain
+unknown.
