@@ -208,10 +208,11 @@ impl DeliveryRuns<'_> {
         &self,
         db: &mut Transaction<'_, Postgres>,
         intent: &Intent,
+        root: &str,
         cause: &crate::host_rejection::Rejection,
         now: i64,
     ) -> Result<()> {
-        let Some(event) = origin(db, self.namespace, &intent.run).await? else {
+        let Some(event) = origin(db, self.namespace, root).await? else {
             return Ok(());
         };
         if intent.input["task"] != event.task_id.to_string()
@@ -229,7 +230,7 @@ impl DeliveryRuns<'_> {
         )
         .bind(self.namespace.namespace_id)
         .bind(self.namespace.generation)
-        .bind(&intent.run)
+        .bind(root)
         .bind(cause.receipt())
         .execute(&mut **db)
         .await?;
@@ -282,12 +283,15 @@ impl DeliveryRuns<'_> {
         &self,
         db: &mut PgConnection,
         intent: &Intent,
+        root: &str,
         task_version: impl FnOnce(Uuid, Uuid) -> F,
         now: impl FnOnce() -> Result<i64>,
     ) -> Result<std::result::Result<Prepared, HostResult>> {
         let (name, input) = (intent.command.name.as_str(), &intent.input);
-        let replay = if intent.run.starts_with("event-") && name != "main.sync" {
-            external_replay_origin(db, self.namespace, &intent.run).await?
+        // The sealed result event announces the root. A waiting sub-playbook
+        // has its own run ID, absent from the outbox's list of destinations.
+        let replay = if root.starts_with("event-") && name != "main.sync" {
+            external_replay_origin(db, self.namespace, root).await?
         } else {
             None
         };
@@ -684,6 +688,11 @@ impl DeliveryRuns<'_> {
                                 (request["expected_head_sha"] == r.result_head
                                     && request["pull_request"].as_u64() == Some(r.pull_request))
                                 .then(|| Completion::new("merged", json!({})))
+                            } else if command == aq_playbook_host::RENUMBER_MIGRATIONS {
+                                // Migration preparation is a pre-merge operation.
+                                // Never rewrite a branch for an already landed result.
+                                (request["result_head"] == r.result_head)
+                                    .then(|| Completion::new("passed", json!({})))
                             } else {
                                 aq_delivery::external_merge::replay_completion(command, &r)
                             }

@@ -259,7 +259,15 @@ impl Service {
             }
             let cause = aq_playbook_domain::host_rejection::classify(Some(&error.to_string()));
             self.delivery_runs()?
-                .hold_refused_publication(&mut tx, command.intent, &cause, self.now()?)
+                .hold_refused_publication(
+                    &mut tx,
+                    command.intent,
+                    self.execution_root
+                        .as_deref()
+                        .unwrap_or(&command.intent.run),
+                    &cause,
+                    self.now()?,
+                )
                 .await?;
             tx.commit().await?;
         }
@@ -292,6 +300,7 @@ impl Service {
             .prepare(
                 &mut tx,
                 intent,
+                self.execution_root.as_deref().unwrap_or(&intent.run),
                 |workspace, task| self.delivery_task_version(workspace, task),
                 || self.now(),
             )

@@ -1435,6 +1435,8 @@ pub struct Due {
     pub redispatch: Option<Uuid>,
     /// The immutable external merge receipt that owns this replay.
     pub external_merge: Option<Uuid>,
+    /// Prior finished event whose children lost the replay identity.
+    repair_of: Option<Uuid>,
 }
 impl Due {
     /// The ids the event carries, for the task at `version`.
@@ -1552,6 +1554,7 @@ async fn due(
                     facts,
                     redispatch,
                     external_merge: None,
+                    repair_of: None,
                 });
             }
             Ok(Looked::Waits(wake)) => {
@@ -1794,8 +1797,26 @@ pub async fn sent(db: &mut PgConnection, due: &Due, now_ms: i64, event: Uuid) ->
         .execute(&mut *db)
         .await?;
     if let Some(operation) = due.external_merge {
-        sqlx::query("UPDATE delivery_external_merge_replays SET event_id=$2 WHERE operation_id=$1 AND event_id IS NULL")
-            .bind(operation).bind(event).execute(db).await?;
+        if let Some(prior) = due.repair_of {
+            // Preserve the prior event and identify its successor in the same
+            // transaction that queues the replacement. No task retry is issued.
+            let changed = sqlx::query(
+                "UPDATE playbook_outbox SET engine_receipt=engine_receipt || $2
+                 WHERE event_id=$1 AND NOT engine_receipt?'recovered_by'",
+            )
+            .bind(prior)
+            .bind(serde_json::json!({"recovered_external_merge":operation,"recovered_by":event}))
+            .execute(&mut *db)
+            .await?;
+            if changed.rows_affected() != 1 {
+                return Err(crate::Error::Conflict);
+            }
+        }
+        let changed=sqlx::query("UPDATE delivery_external_merge_replays SET event_id=$2 WHERE operation_id=$1 AND event_id IS NOT DISTINCT FROM $3")
+            .bind(operation).bind(event).bind(due.repair_of).execute(db).await?;
+        if changed.rows_affected() != 1 {
+            return Err(crate::Error::Conflict);
+        }
     }
     Ok(())
 }
