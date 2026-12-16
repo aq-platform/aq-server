@@ -324,11 +324,6 @@ impl TaskWork<'_> {
         };
         let now_ms = (s.clock)().timestamp_millis();
         let supervised_recovery_available = super::task_execution::recovery_notice::available(s);
-        let supervised = if open && supervised_recovery_available {
-            super::task_execution::recovery_notice::readiness(pool, p, id, now_ms).await?
-        } else {
-            None
-        };
         let launch_overdue = match (&hold, open) {
             (Some(h), true) => aq_human_work::launch_overdue_wait(pool, h, now_ms).await,
             _ => None,
@@ -419,15 +414,14 @@ impl TaskWork<'_> {
             }
             readiness["blocker_counts"] = summary.counts();
         }
-        if let Some(supervised) = supervised {
-            readiness["recovery"] = supervised;
-        } else if open
+        if open
             && supervised_recovery_available
-            && readiness["state"] == "held"
-            && let Some(review) =
-                super::task_execution::recovery_notice::review(pool, p, id).await?
+            && let Some(recovery) =
+                aq_human_work::recovery::read(pool, p, id, now_ms, readiness["state"] == "held")
+                    .await
+                    .map_err(crate::error::db)?
         {
-            readiness["recovery"] = review;
+            readiness["recovery"] = recovery;
         }
         let route_policy = aq_routing::CompactRoute::from_metadata(&raw["node"]["metadata"])
             .ok()

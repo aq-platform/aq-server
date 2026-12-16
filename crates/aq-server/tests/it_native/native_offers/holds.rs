@@ -2576,7 +2576,7 @@ async fn grouped_review_only_exposes_the_waiting_tasks_schedule() {
     let other = Uuid::new_v4();
     let now = (c.env.env.state.clock)().timestamp_millis();
     let finding = json!({
-        "cause":{"mechanism":"hold_review","task":root,"project":other,"state":"private_reason"},
+        "cause":{"mechanism":"hold_review","task":root,"project":other,"state":"private_reason","since_ms":now-999999},
         "owner":{"kind":"project_supervisor","project":other},
         "status":{"kind":"recovering"}, "next_check_ms":now+60000,
         "affected":{(task.to_string()):{"project":project,"state":"waiting"}}
@@ -2615,6 +2615,9 @@ async fn grouped_review_only_exposes_the_waiting_tasks_schedule() {
             };
             assert_eq!(view["recovery"]["owner"], owner);
             assert!(view["recovery"]["next_check_at"].is_string());
+            for field in ["last_progress_at", "last_checked_at", "blocked_since"] {
+                assert!(view["recovery"].get(field).is_none());
+            }
         }
         for private in [root.to_string(), other.to_string(), "private_reason".into()] {
             assert!(!view.to_string().contains(&private));
