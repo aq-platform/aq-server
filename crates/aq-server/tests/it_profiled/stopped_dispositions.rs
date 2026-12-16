@@ -740,6 +740,13 @@ async fn hold_expiry_preserves_a_pending_owner_decision_without_a_result() {
     let attempt = start.binding.attempt_id;
     expiry_ready(&f, attempt).await;
     let pool = f.db.pool().await;
+    crate::common::supervisor::pending_chat(
+        &pool,
+        f.selection.lineage.project_id,
+        f.selection.lineage.task_id,
+    )
+    .await;
+    assert_eq!(expiry_facts(&f, attempt).await["owner_decision"], false);
     sqlx::query("INSERT INTO question_decisions(decision_id,attempt_id,operation_id,node_id,project_id,workspace_id,task_id,session,attempt_generation,question,question_digest,subject_revision,decision_revision,state,expires_at_ms,wait_id,created_at_ms) VALUES($1,$2,$3,$4,$5,$6,$7,'{}',1,'Keep this work?','fixture','1',1,'pending',$8,$9,1)")
         .bind(Uuid::new_v4()).bind(attempt).bind(Uuid::new_v4()).bind(f.node.node_id)
         .bind(f.selection.lineage.project_id).bind(f.selection.lineage.workspace_id)

@@ -303,6 +303,7 @@ async fn global_follows_up_only_after_escalation_and_receipt() {
     let (project, local) = supervised(&pool).await;
     let global = enable_supervisor(&pool, None).await;
     let task = Uuid::new_v4();
+    crate::common::supervisor::pending_chat(&pool, project, task).await;
     let mut obs = Observation {
         now_ms: NOW as u64,
         ..Default::default()
