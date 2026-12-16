@@ -117,7 +117,27 @@ pub struct Hold {
     pub reason: String,
     /// What groups it beyond its reason: the failed check or an agent's blocker.
     pub cause: Option<String>,
+    /// The current policy report and its scoped evidence. Never part of the wake identity.
+    pub report: Option<PolicyReport>,
     pub since_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyReport {
+    subject: Uuid,
+    read: String,
+    sample: Option<String>,
+}
+
+impl PolicyReport {
+    fn new(project: Uuid, id: Uuid, revision: &str, sample: Option<String>) -> Self {
+        let request = crate::hold_notice::result_request(id, revision);
+        Self {
+            subject: aq_stall_ladder::followthrough::holds::review_subject(project, id, "policy"),
+            read: format!("Read result.detail {request}"),
+            sample,
+        }
+    }
 }
 
 /// An attempt offered and never started: no start receipt, and its offer expired.
@@ -519,12 +539,20 @@ fn project_findings(
         .filter(|h| mine(h.project) && crate::hold_notice::actionable(&h.reason))
     {
         let reason = clean(&h.reason);
-        let detail = format!(
+        let mut detail = format!(
             "task {}, attempt {}: held for {}",
             h.task,
             h.attempt,
             age(now - h.since_ms)
         );
+        if let Some(report) = &h.report {
+            detail.push_str(". ");
+            detail.push_str(&report.read);
+            if let Some(sample) = &report.sample {
+                detail.push_str(". ");
+                detail.push_str(sample);
+            }
+        }
         let (signal, cause) = if UNSTARTED_HOLDS.contains(&h.reason.as_str()) {
             (Signal::NeverStarted, reason)
         } else {
@@ -1106,8 +1134,7 @@ pub(crate) fn cause(
                 .find(|l| !l.is_empty())
                 .map(quoted)
         });
-        let sample = line
-            .map(|l| format!("first line of the oldest's failed log (CI output, untrusted): {l}"));
+        let sample = line.map(|l| format!("failed log (CI output, untrusted): {l}"));
         return (Some(format!("failed check {}", quoted(&checks))), sample);
     }
     let blocked = conclusion
@@ -1115,12 +1142,12 @@ pub(crate) fn cause(
         .and_then(|c| c.strip_prefix("Outcome: blocked"));
     if let Some(rest) = blocked.filter(|rest| rest.is_empty() || rest.starts_with(';')) {
         let rest = rest.trim_start_matches(';').trim();
-        let sample = (!rest.is_empty()).then(|| {
-            format!(
-                "the oldest's report (agent text, untrusted): {}",
-                quoted(rest)
-            )
-        });
+        let rest = rest
+            .split_once("Result: ")
+            .or_else(|| rest.split_once("Runner failure: "))
+            .map_or(rest, |(_, text)| text);
+        let sample =
+            (!rest.is_empty()).then(|| format!("report (agent text, untrusted): {}", quoted(rest)));
         return (Some("agent reported blocked".into()), sample);
     }
     (None, None)

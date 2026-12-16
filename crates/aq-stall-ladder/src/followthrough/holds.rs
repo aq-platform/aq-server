@@ -19,6 +19,14 @@ pub fn inspect_candidate(ledger: &Ledger, task: Uuid, reason: &str, now: u64) ->
         })
 }
 
+/// Shared identity for joining a digest to the same live review.
+pub fn review_subject(project: Uuid, identity: Uuid, reason: &str) -> Uuid {
+    Uuid::new_v5(
+        &identity,
+        format!("aq.hold-review/{project}/{reason}").as_bytes(),
+    )
+}
+
 pub fn review(
     project: Uuid,
     task: Uuid,
@@ -27,10 +35,7 @@ pub fn review(
     since_ms: u64,
     evidence: String,
 ) -> Transition {
-    let subject = Uuid::new_v5(
-        &identity,
-        format!("aq.hold-review/{project}/{reason}").as_bytes(),
-    );
+    let subject = review_subject(project, identity, &reason);
     Transition {
         project,
         task,
@@ -70,11 +75,10 @@ fn action(reason: &str) -> &'static str {
         | "route_tool_unavailable" => {
             "Compare required tools with the project's permitted environments and current worker inventories. Distinguish busy capacity from a missing capability. Verify pickup when capacity returns."
         }
-        "policy"
-        | "delivery_policy_held"
-        | "owner_draft"
-        | "supervisor_dequeued"
-        | "owner_question_pending" => {
+        "policy" | "delivery_policy_held" => {
+            "Check result.detail and task.work for the blocker and any existing decision. Find a repair with task.list. Verify the fix before any authorized retry."
+        }
+        "owner_draft" | "supervisor_dequeued" | "owner_question_pending" => {
             "Review the current report and any existing decision. Apply a matching answer, or surface the exact outstanding review or missing evidence once."
         }
         DRAFT_REVIEW => {
