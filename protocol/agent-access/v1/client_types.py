@@ -481,7 +481,6 @@ class DraftDependencyAdd(TypedDict):
     project_id: str
     expected_version: str
     blocker_id: str
-    blocker_project_id: NotRequired[Union[str, None]]
 
 class DraftDependencyRemove(TypedDict):
     operation_id: str

@@ -41,9 +41,9 @@ impl OwnerRead<'_> {
                 self.state,
                 self.runtime,
                 self.user.clone(),
-                (claim.project, subject),
+                claim.project,
+                subject,
                 claim.entity,
-                None,
                 None,
             )
             .await
@@ -54,9 +54,9 @@ impl OwnerRead<'_> {
                 self.state,
                 self.runtime,
                 self.user.clone(),
-                (claim.project, *task),
+                claim.project,
+                *task,
                 "task",
-                None,
                 None,
             )
             .await

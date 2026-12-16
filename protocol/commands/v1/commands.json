@@ -15763,7 +15763,7 @@
       "principals": {
         "agent": {
           "body": "action_request",
-          "params_digest": "sha256:13781e4378689ca387af002e405aa4c724721d0821d45a9bc1773092f23bb968",
+          "params_digest": "sha256:9e81027b5267e663025a4ca8f6ad960cf3a29b855b9598ecf1e3eb110c0ba6dc",
           "params_schema": {
             "$ref": "protocol/dashboard-actions/v1/schema.json#kind=task.dependency.add"
           },
@@ -15784,7 +15784,7 @@
         },
         "owner": {
           "body": "action_request",
-          "params_digest": "sha256:13781e4378689ca387af002e405aa4c724721d0821d45a9bc1773092f23bb968",
+          "params_digest": "sha256:9e81027b5267e663025a4ca8f6ad960cf3a29b855b9598ecf1e3eb110c0ba6dc",
           "params_schema": {
             "$ref": "protocol/dashboard-actions/v1/schema.json#kind=task.dependency.add"
           },
@@ -15805,7 +15805,7 @@
         },
         "supervisor": {
           "body": "action_request",
-          "params_digest": "sha256:13781e4378689ca387af002e405aa4c724721d0821d45a9bc1773092f23bb968",
+          "params_digest": "sha256:9e81027b5267e663025a4ca8f6ad960cf3a29b855b9598ecf1e3eb110c0ba6dc",
           "params_schema": {
             "$ref": "protocol/dashboard-actions/v1/schema.json#kind=task.dependency.add"
           },
@@ -15825,7 +15825,7 @@
           }
         }
       },
-      "summary": "Make one task block another, across projects with blocker_project_id. Use resume_held to make a task held at a limit wait on the blocker",
+      "summary": "Make one task block another; with resume_held, a task held at a limit waits on it instead",
       "target": {
         "rule": "subject"
       }

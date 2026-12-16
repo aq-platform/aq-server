@@ -604,11 +604,7 @@ pub(super) async fn read(
             facts.unblocked = graph
                 .scheduling_readiness_current(&revision, &*state.clock)
                 .await?
-                .ready
-                && crate::agent_access::dependencies::waiting(state, project, &[task])
-                    .await
-                    .map_err(|error| anyhow::anyhow!("{error:?}"))?
-                    .is_empty();
+                .ready;
         }
         let state = TaskState::of(facts);
         obs.tasks.push(TaskView {

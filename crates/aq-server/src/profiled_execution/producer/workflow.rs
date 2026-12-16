@@ -847,16 +847,6 @@ async fn offers(
         }
         let offer = &native.native.offered.offer;
         let binding = &offer.manifest.bindings;
-        let waiting = crate::agent_access::dependencies::waiting(
-            state,
-            binding.project_id,
-            &[binding.task_id],
-        )
-        .await?;
-        if !waiting.is_empty() {
-            diagnostics.record(Some(binding.task_id), "blocked");
-            return Ok(page);
-        }
         let mut connection = state.store.pool.acquire().await.map_err(db)?;
         if let Some(reason) = crate::task_workspace_resume::still_current(
             &mut connection,
@@ -1839,11 +1829,10 @@ async fn offers(
                 }
             }
             claim.stage("graph recheck");
-            let ready = on_heap(|| {
-                graph.scheduling_task_ready_for_project(&task, state, policy.project_id)
-            })
-            .await
-            .map_err(|_| refused("Graph ready task recheck"))?;
+            let ready =
+                on_heap(|| graph.scheduling_task_ready_current(&task, state.clock.as_ref()))
+                    .await
+                    .map_err(|_| refused("Graph ready task recheck"))?;
             if canonical(
                 &ready
                     .items

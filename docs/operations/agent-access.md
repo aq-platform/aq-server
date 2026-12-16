@@ -105,10 +105,9 @@ and both must be tasks in the batch. The batch is applied atomically.
 
 With `edit_drafts = true`, the attempt can call `task.edit`,
 `task.dependency.add`, `task.dependency.remove` and `task.cancel` on drafts
-in that scope. A dependency's subject and any blocker in the same project
-must be in-scope drafts. Supply the current task `expected_version`, plus
-`blocker_id` for adding a dependency or `edge_id` and `edge_version` for
-removing one.
+in that scope. Both endpoints of a dependency must be in-scope drafts. Supply
+the current task `expected_version`, plus `blocker_id` for adding a
+dependency or `edge_id` and `edge_version` for removing one.
 
 Use `aq commands` to see the attempt's available commands. Invoke the task
 actions through `aq run <command>` or the equivalent `aq task …` commands.
@@ -117,33 +116,6 @@ original ID.
 
 ### Dependency project scope
 
-<<<<<<< HEAD
-Pass `blocker_project_id` when the blocker belongs to another project in this
-installation. Omitting it looks up `blocker_id` in the subject's project.
-
-```sh
-aq task dependency add --task-id "$subject" --project-id "$subject_project" \
-  --expected-version "$version" --blocker-id "$blocker" --blocker-project-id "$blocker_project"
-aq task graph show --task-id "$subject" --project-id "$subject_project"
-```
-
-Owners and global supervisors can link tasks across projects. Project
-supervisors and task agents need permission to edit the subject and read
-the blocker's project. A supervisor without blocker access receives
-`blocker_project_forbidden`. Agents receive their grant or scope refusal.
-An authorized lookup with no matching task returns `blocker_not_found`.
-Local lookups retain the `blocker_not_in_project` refusal.
-An edge that would close a cycle through both projects returns
-`dependency_cycle`.
-
-The work view shows waiting tasks with their blockers. A completed blocker
-clears the wait on the next scheduling check. A canceled blocker still blocks,
-and deleting a blocker removes it from readiness as with a local edge.
-`task.show` and `task.graph.show` show cross-project relationships in both
-directions. Use the edge ID and version with `task.dependency.remove` to clear
-the dependency. With `resume_held=true`, a subject held at a retry limit waits
-on the new dependency before being eligible for replacement.
-=======
 `task.dependency.add` supports blockers in the dependent task's project only.
 Cross-project links use the separate owner API below. Owner and supervisor callers receive HTTP 422 with the non-retryable
 code `blocker_not_in_project` if the blocker ID is absent from that workspace or
@@ -155,7 +127,8 @@ is recorded and no hold is released.
 
 ### Cross-project dependencies
 
-With an owner account, use the dashboard or `/api/human/projects/{project_id}/tasks/{task_id}/cross-project-dependencies`.
+With an owner account, use the dashboard, the CLI (`aqv2 tasks dependencies show|list|add|remove`; see
+[`crates/aqv2/README.md`](../../crates/aqv2/README.md#cross-project-dependencies)) or `/api/human/projects/{project_id}/tasks/{task_id}/cross-project-dependencies`.
 The endpoint requires a configured Graph server with migration 0013. Local project supervisors and task agents cannot read the other project's tasks through these routes.
 
 GET lists incoming blockers and outgoing dependents in `items`. The page also includes the current task `version` as a decimal string, `can_add`, and `next_cursor` (UUID or null).
@@ -205,4 +178,3 @@ To remove an incoming dependency, use its edge ID from the successful write or G
 A successful write returns the edge ID and updated version. Reuse the identical operation and request if the response was lost. If an edit conflicts with a live assignment, stale version, cycle or duplicate link, read the task again before deciding whether to retry.
 
 The scheduler checks Graph readiness on discovery and again before granting execution. A prerequisite satisfies a dependency only while it is a completed task. Disabling or deleting a project never satisfies unfinished work. An unavailable endpoint appears as `other: null`, with the incoming edge still removable using the dependent's own permissions. The owner can see disabled projects but cannot add new links to them.
->>>>>>> refs/remotes/central/main

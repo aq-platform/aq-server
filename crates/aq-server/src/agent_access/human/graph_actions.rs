@@ -18,7 +18,6 @@ use axum::http::StatusCode;
 use schemars::JsonSchema;
 use std::collections::{BTreeMap, BTreeSet};
 mod admission;
-mod dependency;
 pub(super) use admission::{Claim, OwnerRead};
 mod dispatch;
 mod journal;
@@ -96,9 +95,6 @@ pub(crate) trait GraphPayload:
     }
     /// The blocker a held subject waits on instead (`task.dependency.add` with `resume_held`).
     fn resume_held(&self) -> Option<Uuid> {
-        None
-    }
-    fn dependency(&self) -> Option<dependency::Change> {
         None
     }
     /// `task.parent.set`, whose refusals need fresh reads of the new parent.

@@ -15,7 +15,7 @@ pub(crate) mod task_execution;
 pub(crate) mod task_references;
 pub mod task_termination;
 mod work;
-use super::{Runtime, contract, dependencies};
+use super::{Runtime, contract};
 use crate::{
     AppState,
     authz::RequireOwner,
@@ -24,7 +24,6 @@ use crate::{
     store::User,
 };
 use aq_human_work::task_list;
-use aq_supervisor_control::read::DelegatedSupervisor;
 use axum::{
     Extension, Json, Router,
     extract::{Path, Query, Request, State},
@@ -214,17 +213,9 @@ pub(crate) async fn authorize_task(
     task: Uuid,
 ) -> Result<()> {
     let runtime = ReadRuntime::new(state);
-    detail(
-        state,
-        &runtime,
-        actor.clone(),
-        (project, task),
-        "task",
-        None,
-        None,
-    )
-    .await
-    .map(|_| ())
+    detail(state, &runtime, actor.clone(), project, task, "task", None)
+        .await
+        .map(|_| ())
 }
 /// Bounded task title and direct downstream reach for decision views.
 #[derive(Clone, Debug)]
@@ -890,10 +881,10 @@ async fn detail(
     s: &AppState,
     r: &ReadRuntime,
     u: User,
-    (p, id): (Uuid, Uuid),
+    p: Uuid,
+    id: Uuid,
     kind: &str,
     revision: Option<u64>,
-    dependency_access: Option<&(dyn Fn(Uuid) -> bool + Sync)>,
 ) -> Result<Json<Envelope>> {
     if id.is_nil() || revision.is_some_and(|n| n == 0 || n > i64::MAX as u64) {
         return Err(invalid());
@@ -923,11 +914,6 @@ async fn detail(
     if kind == "task" {
         crate::role_settings::show(&mut projected, &raw, &a.record.binding.default_role);
     }
-    if let Some(visible) = dependency_access {
-        dependencies::view(s, &r.pool, (p, id), visible, false)
-            .await?
-            .append(&mut projected);
-    }
     finish(s, r, a, projected).await
 }
 async fn task(
@@ -935,17 +921,8 @@ async fn task(
     Extension(r): Extension<Arc<ReadRuntime>>,
     RequireOwner(u): RequireOwner,
     Path((p, id)): Path<(Uuid, Uuid)>,
-    supervisor: Option<Extension<DelegatedSupervisor>>,
 ) -> Result<Json<Envelope>> {
-    let visible = dependency_access(supervisor);
-    detail(&s, &r, u, (p, id), "task", None, Some(&visible)).await
-}
-fn dependency_access(supervisor: Option<Extension<DelegatedSupervisor>>) -> impl Fn(Uuid) -> bool {
-    let scope = supervisor
-        .map(|Extension(s)| s)
-        .or_else(aq_supervisor_control::read::acting_supervisor)
-        .and_then(|s| s.project_id);
-    move |project| scope.is_none_or(|scope| scope == project)
+    detail(&s, &r, u, p, id, "task", None).await
 }
 async fn document(
     State(s): State<AppState>,
@@ -955,7 +932,7 @@ async fn document(
     q: std::result::Result<Query<Revision>, axum::extract::rejection::QueryRejection>,
 ) -> Result<Json<Envelope>> {
     let Query(q) = q.map_err(|_| invalid())?;
-    detail(&s, &r, u, (p, id), "knowledge", q.revision, None).await
+    detail(&s, &r, u, p, id, "knowledge", q.revision).await
 }
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -1027,7 +1004,6 @@ async fn graph(
     Extension(r): Extension<Arc<ReadRuntime>>,
     RequireOwner(u): RequireOwner,
     Path((p, id)): Path<(Uuid, Uuid)>,
-    supervisor: Option<Extension<DelegatedSupervisor>>,
     q: std::result::Result<Query<GraphPage>, axum::extract::rejection::QueryRejection>,
 ) -> Result<Json<Envelope>> {
     let Query(q) = q.map_err(|_| invalid())?;
@@ -1045,7 +1021,7 @@ async fn graph(
     let role =
         |p: &mut Value, n: &Value| crate::role_settings::show(p, n, &a.record.binding.default_role);
     let parent = parent(&raw, w, id)?;
-    let mut data = aq_human_work::projection::neighborhood(
+    let data = aq_human_work::projection::neighborhood(
         &raw,
         aq_human_work::projection::Neighborhood {
             id,
@@ -1060,8 +1036,5 @@ async fn graph(
         },
     )
     .ok_or_else(unavailable)?;
-    dependencies::view(&s, &r.pool, (p, id), dependency_access(supervisor), false)
-        .await?
-        .append_graph(&mut data, id);
     finish(&s, &r, a, data).await
 }

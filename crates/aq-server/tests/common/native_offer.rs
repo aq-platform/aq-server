@@ -26,9 +26,6 @@ use uuid::Uuid;
 /// The commit the synthetic aq-git peer creates for every `candidate.create`.
 pub const HANDOFF_CANDIDATE: &str = "6666666666666666666666666666666666666666";
 pub const GIT_BUSY_AFTER_EXPORT: u8 = 19;
-<<<<<<< HEAD
-pub const ADDITIONAL_PROJECT_TASK_COMPLETED: u8 = 20;
-=======
 #[derive(Default)]
 pub struct ExportJournal {
     pub deadlines: AtomicU8,
@@ -126,7 +123,6 @@ fn take_fault(counter: &AtomicU8) -> bool {
 
 /// Graph reports a complete context and an empty, ready blocker aggregate.
 pub const READY_WITHOUT_BLOCKERS: u8 = 20;
->>>>>>> refs/remotes/central/main
 pub struct Case {
     pub env: SelectionFixture,
     pub request: Poll,
@@ -309,10 +305,7 @@ async fn setup_with(
         let entered = peer_entered.clone();
         let resume = peer_resume.clone();
         async move {
-            if let Some((prefix, mut node)) = other.filter(|(prefix, _)| uri.path().starts_with(prefix)) {
-                if mode == ADDITIONAL_PROJECT_TASK_COMPLETED {
-                    node["task_state"] = json!("completed");
-                }
+            if let Some((prefix, node)) = other.filter(|(prefix, _)| uri.path().starts_with(prefix)) {
                 let path = uri.path().strip_prefix(&prefix).unwrap();
                 let value = match path {
                     "ready" | "nodes" => json!({"items":[node],"next_cursor":null}),

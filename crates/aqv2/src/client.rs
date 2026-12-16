@@ -37,8 +37,6 @@ pub(crate) fn response(value: aq_human_http::JsonResponse) -> Result<Value> {
                 | "unauthenticated"
                 | "forbidden"
                 | "not_found"
-                | "blocker_project_forbidden"
-                | "blocker_not_found"
                 | "operation_conflict"
                 | "expired"
                 | "request_too_large"
@@ -224,6 +222,7 @@ async fn tasks(http: &Client, command: &Tasks) -> Result<Value> {
         Tasks::Create(args) => submit(http, &actions::task(args)).await,
         Tasks::Cancel(c) => task_change(http, "task.cancel", c).await,
         Tasks::Retry(c) => task_change(http, "task.retry", c).await,
+        Tasks::Dependencies(c) => crate::dependencies::execute(http, c).await,
     }
 }
 async fn decisions(http: &Client, command: &Decisions) -> Result<Value> {

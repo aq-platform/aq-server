@@ -268,42 +268,10 @@ impl<'a> Scope<'a> {
         self.require(&context, true).map_err(|refusal| *refusal)?;
         let blocker = match self.spec.name {
             "task.dependency.add" => {
-                if !request.payload["blocker_project_id"].is_null() {
-                    let project = uuid(&request.payload["blocker_project_id"])
-                        .ok_or_else(|| self.invalid())?;
-                    if project != self.a.ids.project_id {
-                        use aq_agent_grants::{GrantRequest, op::TASK_READ};
-                        return match aq_agent_grants::check(
-                            &self.a.grants,
-                            Holder {
-                                project: self.a.ids.project_id,
-                            },
-                            GrantRequest::new(self.spec.name, TASK_READ, Target::Project(project)),
-                        ) {
-                            Decision::Allow(_) => Ok(()),
-                            Decision::Deny(refusal) => Err(refusal),
-                        };
-                    }
-                }
                 Some(uuid(&request.payload["blocker_id"]).ok_or_else(|| self.invalid())?)
             }
             "task.dependency.remove" => {
                 let edge_id = uuid(&request.payload["edge_id"]).ok_or_else(|| self.invalid())?;
-                if super::dependencies::available(self.state) {
-                    let cross: bool = sqlx::query_scalar(
-                        "SELECT EXISTS(SELECT 1 FROM cross_project_task_dependencies
-                         WHERE edge_id=$1 AND subject_project=$2 AND subject_task=$3)",
-                    )
-                    .bind(edge_id)
-                    .bind(self.a.ids.project_id)
-                    .bind(task)
-                    .fetch_one(&self.state.store.pool)
-                    .await
-                    .map_err(|_| error_for_unavailable(self.spec))?;
-                    if cross {
-                        return Ok(());
-                    }
-                }
                 Some(
                     self.task_scope
                         .blocker(&context, task, edge_id)

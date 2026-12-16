@@ -1,6 +1,6 @@
 //! Execute a validated Graph action against the observed subject and retain its native intent.
 use super::*;
-use crate::agent_access::{dependencies, settlement_post, settlement_service_identity};
+use crate::agent_access::{settlement_post, settlement_service_identity};
 /// Graph refused the change itself (for example an open child of a task being completed).
 const GRAPH_REJECTED: &str = "graph_rejected";
 pub(super) struct Dispatch<'a, P> {
@@ -16,7 +16,6 @@ struct Subject {
     version: u64,
     node: Value,
 }
-type DependencyTransaction = sqlx::Transaction<'static, sqlx::Postgres>;
 impl Subject {
     /// Sets or clears the task's route; the stale check is the same as a patch's.
     async fn route(&self, state: &AppState, change: RouteChange) -> Result<Outcome> {
@@ -122,24 +121,6 @@ impl<P: GraphPayload> Dispatch<'_, P> {
             return Ok(Outcome::refused(reason));
         }
         let edge = async {
-            // Serialize cycle checks with both kinds of dependency writes.
-            // Queue locally before acquiring a connection so writers waiting
-            // on PostgreSQL leave connections for the active writer's reads.
-            let _writer;
-            let _lock = if let Some(change) = self.payload.dependency()
-                && dependencies::available(self.state)
-            {
-                _writer = graph.dependency_writes.lock().await;
-                let tx = dependencies::lock(&self.state.store.pool)
-                    .await
-                    .map_err(crate::error::db)?;
-                match self.write_dependency(graph, &subject, tx, change).await? {
-                    Ok(outcome) => return Ok(outcome),
-                    Err(tx) => Some(tx),
-                }
-            } else {
-                None
-            };
             let operations:Vec<_>=self.action.guards.iter().map(|(id,version)|json!({"op":"update_node","id":id,"expected_version":version,"patch":{}})).chain(mutations).collect();
             let id = self.payload.operation_id();
             let bytes = self.body(id, &operations)?;
@@ -187,98 +168,6 @@ impl<P: GraphPayload> Dispatch<'_, P> {
         let at = (&record, subject.workspace, subject.id, blocker);
         let caller = (self.state, self.user, self.request);
         super::super::task_execution::resume_held(caller, at, edge).await
-    }
-    async fn write_dependency(
-        &self,
-        graph: &Runtime,
-        subject: &Subject,
-        mut tx: DependencyTransaction,
-        change: dependency::Change,
-    ) -> Result<std::result::Result<Outcome, DependencyTransaction>> {
-        let project = self.payload.project_id();
-        let write = dependency::Write {
-            subject: (project, subject.id),
-            operation: self.payload.operation_id(),
-        };
-        let blocker = match change {
-            dependency::Change::Remove { id, version } => {
-                if let Some(outcome) = write.remove(&mut tx, id, version).await? {
-                    if outcome.disposition == Disposition::Confirmed
-                        && let Some(refusal) = self.cross_subject(graph, subject).await?
-                    {
-                        return Ok(Ok(refusal));
-                    }
-                    tx.commit().await.map_err(crate::error::db)?;
-                    return Ok(Ok(outcome));
-                }
-                return Ok(Err(tx));
-            }
-            dependency::Change::Add { project, blocker } => (project, blocker),
-        };
-        let cross = blocker.0 != project;
-        let workspace = if cross {
-            match self
-                .action
-                .blocker(self.state, blocker.0, blocker.1, false)
-                .await
-            {
-                Ok(workspace) => workspace,
-                Err(error) if error.status() == StatusCode::NOT_FOUND => {
-                    return Ok(Ok(Outcome::refused("blocker_not_found")));
-                }
-                Err(_) => return Err(unavailable()),
-            }
-        } else {
-            subject.workspace
-        };
-        if dependencies::closes_cycle(
-            &mut tx,
-            self.state,
-            graph,
-            ((workspace, blocker.1), (subject.workspace, subject.id)),
-            cross,
-        )
-        .await?
-        {
-            return Ok(Ok(Outcome::refused("dependency_cycle")));
-        }
-        if !cross {
-            return Ok(Err(tx));
-        }
-        if let Some(refusal) = self.cross_subject(graph, subject).await? {
-            return Ok(Ok(refusal));
-        }
-        let actor = self
-            .action
-            .supervisor
-            .as_ref()
-            .map(|p| p.actor_id)
-            .or_else(|| aq_supervisor_control::read::acting_supervisor().map(|p| p.actor_id))
-            .unwrap_or(self.user.id);
-        write
-            .add(tx, blocker, actor, self.payload.resume_held().is_some())
-            .await
-            .map(Ok)
-    }
-    async fn cross_subject(&self, graph: &Runtime, subject: &Subject) -> Result<Option<Outcome>> {
-        let live = current(graph, subject.workspace, subject.id, "task").await?;
-        let version = live["version"].as_u64().ok_or_else(unavailable)?;
-        if version != subject.version {
-            return Ok(Some(stale(P::ENTITY, version)));
-        }
-        if live["metadata"]
-            .get("aq:project_id")
-            .is_some_and(|p| p != &json!(self.payload.project_id()))
-        {
-            return Ok(Some(Outcome::refused("subject_outside_project")));
-        }
-        for (&task, &version) in &self.action.guards {
-            let guard = current(graph, subject.workspace, task, "task").await?;
-            if guard["version"].as_u64() != Some(version) {
-                return Ok(Some(Outcome::conflict(BTreeMap::new())));
-            }
-        }
-        Ok(None)
     }
     async fn subject(&self, rt: &Runtime, record: &ProjectRecord, id: Uuid) -> Result<Subject> {
         let workspace = record.binding.graph_workspace_id;

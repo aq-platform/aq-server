@@ -1,7 +1,6 @@
 //! Online attempt credentials, scoped graph reads, durable graph intent and mail.
 mod agent_tasks;
 mod contract;
-pub(crate) mod dependencies;
 mod draft_tasks;
 pub(crate) mod grant_check;
 mod graph;
@@ -143,7 +142,6 @@ pub struct Runtime {
     token: String,
     ttl: u64,
     mutation_actor: Option<String>,
-    dependency_writes: tokio::sync::Mutex<()>,
 }
 impl Runtime {
     pub async fn new(config: &AgentAccessConfig) -> anyhow::Result<Self> {
@@ -200,7 +198,6 @@ impl Runtime {
             token,
             ttl: config.credential_ttl_ms,
             mutation_actor: config.mutation_actor_id.clone(),
-            dependency_writes: tokio::sync::Mutex::new(()),
         })
     }
 }
