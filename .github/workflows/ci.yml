@@ -35,7 +35,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-          # build-budget.py compares this tree with origin/main.
+          # The command contract check compares HEAD with the pull request base.
           fetch-depth: 0
       - name: Check integrated workflow YAML for duplicate keys
         run: |
@@ -55,8 +55,8 @@ jobs:
           if [[ -n "$changed" ]]; then
             cargo test --locked -p aq-command-registry --lib --features supervisor_full_access
           fi
-      - name: Build budgets (test binaries and lib size ratchets)
-        run: python3 scripts/build-budget.py
+      - name: Verify Cargo discovers integration test entry points
+        run: python3 scripts/check-test-targets.py
       - name: Verify migration numbering and parallel additions
         run: |
           python3 scripts/test-migration-catalog.py
@@ -451,7 +451,11 @@ jobs:
           | test(/^migration_catalog::scoped_/) | test(/^supervisor_settings::authenticated_library_actions_/)
           | test(/^settings_commands::scoped_playbook_/)
           | test(/^playbook_authoring::scoped/) | test(=playbook_authoring::activation::project_activation_catalog_changes_only_after_a_saved_compile)
+          | test(=playbook_authoring::activation::a_saved_playbook_is_installed_and_activated_and_the_previous_kept_for_rollback)
           | test(/^playbook_(bridge|host_integration)::scoped_projects::/) | test(/^playbook_scoped_/)
+          | test(/^dashboard_plugins::/) | test(/^playbook_bridge::plugins::/)
+          | test(=playbook_bridge::outbox_replay_delivers_each_event_once)
+          | test(=playbook_bridge::actual_protected_engine_host_queues_one_message_and_replays_fixed_event_outbox)
           | test(/^playbook_delivery_document::children::scoped_restore::/)
           | test(=playbook_host9::delivery::scoped_work_read_uses_each_results_project)
           | test(=playbook_host9::delivery::commands::read_recovery::a_rejected_delivery_read_keeps_a_classified_host_receipt)

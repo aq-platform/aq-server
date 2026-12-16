@@ -111,3 +111,191 @@ async fn a013e310_the_owner_repair_settles_a_recorded_merge_and_nothing_else() {
     assert!(c.merge_settled(operation).await);
     assert_eq!(c.env.writes.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn revision_review_includes_the_current_report_and_only_its_own_verified_merge() {
+    use sqlx::Row;
+    let c = Box::pin(Case::new()).await;
+    let id = &c.id;
+    sqlx::query("INSERT INTO task_holds(comment_id,project_id,task_id,attempt_id,attempts,reason,comment_body,held_at)
+        VALUES($1,$2,$3,$4,1,'replacement_project_revision_changed','test',to_timestamp(1))")
+        .bind(Uuid::new_v4()).bind(id.project_id).bind(id.task_id).bind(id.attempt_id).execute(&c.pool).await.unwrap();
+    let gate = || async {
+        sqlx::query(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/stall/followthrough/holds.sql"
+        )))
+        .bind(NOW as i64)
+        .fetch_all(&c.pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.get::<Uuid, _>("task_id") == id.task_id)
+        .unwrap()
+    };
+    let before = gate().await;
+    assert_eq!(
+        before.get::<Option<Uuid>, _>("report_id"),
+        Some(id.report_id)
+    );
+    assert_eq!(
+        before.get::<String, _>("reason"),
+        "replacement_project_revision_changed"
+    );
+    let mut tx = c.pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL aq.settlement_owner='aq.settlement-owner.auto.1'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO profiled_auto_settlements(report_id,attempt_id,policy_actor,disposition,reason,evidence,operation_id,workspace_id,task_id,expected_version,expected_content_revision,payload_bytes,created_at_ms,updated_at_ms)
+        VALUES($1,$2,'aq.settlement.default-policy@1','held','graph_version_conflict','{}',$3,$4,$5,11,11,$6,1,1)")
+        .bind(id.report_id).bind(id.attempt_id).bind(Uuid::new_v4()).bind(Uuid::new_v4()).bind(id.task_id).bind(b"{}".as_slice()).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    sqlx::query("INSERT INTO delivery_merge_evidence(operation_id,project_id,task_id,attempt_id,result_id,pull_request,target,target_ref,expected_head_sha,merge_sha,observed_at_ms)
+        VALUES($1,$2,$3,$4,$5,999,'{}','refs/heads/main',$6,$7,$8)")
+        .bind(Uuid::new_v4()).bind(Uuid::new_v4()).bind(id.task_id).bind(id.attempt_id).bind(id.report_id)
+        .bind(&id.head).bind("a".repeat(40)).bind(MERGED_AT).execute(&c.pool).await.unwrap();
+    assert!(!gate().await.get::<String, _>("evidence").contains("#999"));
+    use serde_json::json;
+    let now = NOW as i64;
+    sqlx::query("INSERT INTO task_attempt_recovery(project_id,project_revision,task_id,attempt_id,blocker,owner,action,next_check_at_ms,last_checked_at_ms)
+        SELECT project_id,revision,$2,$3,'replacement_project_revision_changed','project_supervisor','review_project_revision',$4,$5
+        FROM project_execution_bindings WHERE project_id=$1")
+        .bind(id.project_id).bind(id.task_id).bind(id.attempt_id).bind(now+1000).bind(now-1000)
+        .execute(&c.pool).await.unwrap();
+    let cause = aq_stall_ladder::followthrough::holds::review(
+        id.project_id,
+        id.task_id,
+        before.get("identity"),
+        "merged_graph_version_conflict".into(),
+        100,
+        String::new(),
+    );
+    let finding = json!({
+        "cause":cause,
+        "owner":{"kind":"project_supervisor"}, "status":{"kind":"escalated"},
+        "next_check_ms":now+5000
+    });
+    sqlx::query(
+        "INSERT INTO supervisor_followthrough(singleton,ledger) VALUES(true,$1)
+        ON CONFLICT(singleton) DO UPDATE SET ledger=excluded.ledger",
+    )
+    .bind(json!({"findings":{"review":finding}}))
+    .execute(&c.pool)
+    .await
+    .unwrap();
+    let read = || async {
+        aq_human_work::recovery::read(
+            &c.pool,
+            id.project_id,
+            id.task_id,
+            now,
+            &serde_json::json!({"state":"held"}),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    };
+    let pending = read().await;
+    assert_eq!(pending["action"], "review_project_revision");
+    assert_eq!(pending["blocked_since"], "1970-01-01T00:00:01.000Z");
+    assert!(pending["last_checked_at"].is_string());
+    c.running_playbook_merge().await;
+    let merged = read().await;
+    assert_eq!(
+        merged["action"],
+        "review_merged_work_against_current_task_version"
+    );
+    assert_eq!(merged["owner"], "global_supervisor");
+    assert_ne!(merged["next_check_at"], pending["next_check_at"]);
+    assert!(merged["last_progress_at"].is_string());
+    sqlx::query("UPDATE task_attempt_recovery SET last_checked_at_ms=$2 WHERE attempt_id=$1")
+        .bind(id.attempt_id)
+        .bind(now)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    let polled = read().await;
+    assert_eq!(polled["last_progress_at"], merged["last_progress_at"]);
+    assert_ne!(polled["last_checked_at"], merged["last_checked_at"]);
+    let after = gate().await;
+    assert_eq!(
+        after.get::<String, _>("reason"),
+        "merged_graph_version_conflict"
+    );
+    let proof = after.get::<String, _>("evidence");
+    for expected in [
+        "verified PR #233",
+        "expected task v11",
+        "replacement_project_revision_changed",
+    ] {
+        assert!(proof.contains(expected), "{proof}");
+    }
+    assert!(c.env.holds_task().await);
+    assert_eq!(c.env.writes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn delivery_policy_preserves_the_result_and_tracks_only_its_own_escalation() {
+    use serde_json::json;
+    let c = Box::pin(Case::new()).await;
+    let id = &c.id;
+    let now = NOW as i64;
+    sqlx::query("INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms) VALUES($1,$2,'held','not_mergeable',$3)")
+        .bind(id.report_id).bind(id.task_id).bind(now-10000).execute(&c.pool).await.unwrap();
+    // An existing schedule still has the old generic retry advice on upgrade.
+    sqlx::query("INSERT INTO task_attempt_recovery(project_id,project_revision,task_id,attempt_id,blocker,owner,action,next_check_at_ms,last_checked_at_ms)
+        SELECT project_id,revision,$2,$3,'delivery_policy_held','project_supervisor','inspect_retry_exhaustion',$4,$5
+        FROM project_execution_bindings WHERE project_id=$1")
+        .bind(id.project_id).bind(id.task_id).bind(id.attempt_id).bind(now+1000).bind(now-1000)
+        .execute(&c.pool).await.unwrap();
+    let read = || async {
+        aq_human_work::recovery::read(
+            &c.pool,
+            id.project_id,
+            id.task_id,
+            now,
+            &serde_json::json!({"state":"held"}),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    };
+    let prior = read().await;
+    assert_eq!(prior["action"], "verify_pull_request_and_checks");
+    for (identity, reason, owner) in [
+        (Uuid::new_v4(), "not_mergeable", "project_supervisor"),
+        (id.report_id, "policy", "project_supervisor"),
+        (id.report_id, "not_mergeable", "global_supervisor"),
+    ] {
+        let cause = aq_stall_ladder::followthrough::holds::review(
+            id.project_id,
+            id.task_id,
+            identity,
+            reason.into(),
+            100,
+            String::new(),
+        );
+        let finding = json!({"cause":cause,"owner":{"kind":"project_supervisor"},"status":{"kind":"escalated"},"next_check_ms":now+5000});
+        sqlx::query(
+            "INSERT INTO supervisor_followthrough(singleton,ledger) VALUES(true,$1)
+            ON CONFLICT(singleton) DO UPDATE SET ledger=excluded.ledger",
+        )
+        .bind(json!({"findings":{"review":finding}}))
+        .execute(&c.pool)
+        .await
+        .unwrap();
+        let view = read().await;
+        assert_eq!(view["owner"], owner, "{view}");
+        assert_eq!(view["action"], prior["action"]);
+        assert_eq!(view["last_progress_at"], prior["last_progress_at"]);
+        assert_eq!(view["last_checked_at"], prior["last_checked_at"]);
+    }
+    sqlx::query("UPDATE task_attempt_recovery SET owner='aq_worker',action='verify_retained_source' WHERE attempt_id=$1")
+        .bind(id.attempt_id).execute(&c.pool).await.unwrap();
+    let worker = read().await;
+    assert_eq!(worker["owner"], "aq_worker");
+    assert_eq!(worker["action"], "verify_retained_source");
+    assert!(c.env.holds_task().await);
+    assert_eq!(c.env.writes.load(Ordering::SeqCst), 0);
+}

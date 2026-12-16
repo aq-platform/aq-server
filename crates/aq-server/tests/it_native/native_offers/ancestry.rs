@@ -42,6 +42,7 @@ struct Fixture {
     requests: Arc<Mutex<Vec<Value>>>,
     // Reveal the blockers after the first context read to exercise the final fence.
     late_blockers: Arc<AtomicBool>,
+    single_blocker: Arc<AtomicBool>,
     context_reads: Arc<AtomicUsize>,
     unavailable_on_old_base: Arc<AtomicBool>,
     blockers: [Uuid; 6],
@@ -132,6 +133,8 @@ impl Fixture {
         let context_reads = Arc::new(AtomicUsize::new(0));
         let late_blockers = Arc::new(AtomicBool::new(false));
         let (peer_reads, peer_late) = (context_reads.clone(), late_blockers.clone());
+        let single_blocker = Arc::new(AtomicBool::new(false));
+        let peer_single = single_blocker.clone();
         let root = Arc::new(Mutex::new(root));
         let edit_root = root.clone();
         let mutations = axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
@@ -170,7 +173,14 @@ impl Fixture {
                 } else if uri.path().ends_with(&format!("/nodes/{task}/context")) {
                     let mut context = match peer_reads.fetch_add(1, Ordering::SeqCst) {
                         0 if peer_late.load(Ordering::SeqCst) => initial_context.clone(),
-                        _ => full_context.clone(),
+                        _ => {
+                            let mut context = full_context.clone();
+                            if peer_single.load(Ordering::SeqCst) {
+                                context["nodes"] = json!([context["nodes"][0]]);
+                                context["edges"] = json!([context["edges"][0]]);
+                            }
+                            context
+                        },
                     };
                     context["node"] = root;
                     context
@@ -425,6 +435,7 @@ impl Fixture {
             remote,
             requests,
             late_blockers,
+            single_blocker,
             context_reads,
             unavailable_on_old_base,
             blockers,
@@ -1650,6 +1661,159 @@ async fn a_fresh_retry_is_accepted_when_the_last_base_lacks_a_blocker_merge() {
     assert!(!holding, "the retry released the predecessor");
     let second = f.offer().await;
     assert_eq!(f.granted_base(&second).await.as_deref(), Some(NEW));
+}
+
+/// The e2f7ae48 shape: ready, no own attempts, completed blockers with retained results.
+/// The built-in retry custody check is enabled; blockers must never become predecessors.
+#[tokio::test]
+async fn policy_retry_input_does_not_apply_to_a_never_attempted_ready_task() {
+    let mut f = Fixture::new(true, false).await;
+    f.single_blocker.store(true, Ordering::SeqCst);
+    let mut decisions = aq_server::test_support::scheduling_decisions(&mut f.case.env.env.state);
+    f.insert_pushed_result(f.blockers[0], MERGE).await;
+    f.insert_merges(true).await;
+    *f.remote.lock().unwrap() = NEW;
+    assert_eq!(f.affected_attempts().await, 0);
+    let offer = f.offer().await;
+    let binding = &offer.offered.lifecycle_binding;
+    assert_eq!(binding.task_id, f.case.env.lineage.task_id);
+    assert!(
+        !decisions()
+            .iter()
+            .any(|(_, reason)| reason == "policy_retry_input_missing")
+    );
+    assert!(f.refusal().await.is_none());
+    assert!(
+        !super::launches::startup_text(&f.case, &offer)
+            .await
+            .contains("Retained retry input (JSON):")
+    );
+}
+
+#[tokio::test]
+async fn policy_retry_missing_input_names_the_key_and_check_in_refusal_work_and_digest() {
+    let mut f = Fixture::new(true, false).await;
+    super::holds::owner_actions(&mut f.case).await;
+    crate::common::roles::save(
+        &f.case.env.env.pool,
+        f.case.env.actor,
+        aq_profiles::roles::Kind::Execution,
+        "sandbox",
+        &crate::common::roles::execution(32768),
+    )
+    .await;
+    let mut decisions = aq_server::test_support::scheduling_decisions(&mut f.case.env.env.state);
+    let first = f.offer().await;
+    decisions();
+    f.task_heads.lock().unwrap().insert(
+        aq_delivery::commands::task_branch(f.case.env.lineage.task_id),
+        MERGE.into(),
+    );
+    let report = super::handoff::failed_with_push(&mut f.case, &first, MERGE).await;
+    let pool = &f.case.env.env.pool;
+    let task = f.case.env.lineage.task_id;
+    let project = f.case.env.lineage.project_id;
+    let now = (f.case.env.env.state.clock)().timestamp_millis();
+    sqlx::query("INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms) VALUES($1,$2,'held','policy',$3)")
+        .bind(report).bind(task).bind(now).execute(pool).await.unwrap();
+    let operation = Uuid::new_v4();
+    let (status, receipt) = super::holds::retry_with(&f.case, operation, None, false).await;
+    assert_eq!(status, 200, "{receipt}");
+    assert_eq!(receipt["data"]["disposition"], "confirmed", "{receipt}");
+    // Inject a missing retained input after the actual owner release. All other
+    // retry proofs remain intact, so the poll must name this input specifically.
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role=replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let removed = sqlx::query("DELETE FROM retained_local_integrations WHERE operation_id=$1")
+        .bind(operation)
+        .execute(&mut *tx)
+        .await
+        .unwrap()
+        .rows_affected();
+    assert_eq!(removed, 1);
+    tx.commit().await.unwrap();
+    let (status, body) = poll(&f.case).await;
+    assembled(&f.case).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body["body"]["offers"].as_array().unwrap().is_empty(),
+        "{body}"
+    );
+    let observed = decisions();
+    assert!(
+        observed
+            .iter()
+            .any(|(id, reason)| *id == Some(task) && reason == "policy_retry_input_missing"),
+        "{observed:?}"
+    );
+    let refusal = f.refusal().await.expect("durable retry input refusal");
+    assert_eq!(refusal["code"], "policy_retry_input_missing");
+    assert_eq!(refusal["input_key"], "retained_local_integrations.plan");
+    assert_eq!(refusal["policy_id"], "aq.policy-retry-partial-result.v1");
+    assert_eq!(refusal["policy_digest"].as_str().unwrap().len(), 64);
+    let readiness = super::holds::work(&f.case, task).await;
+    let shown = readiness["reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["code"] == "policy_retry_input_missing")
+        .expect("task.work names the missing input");
+    for key in ["input_key", "policy_id", "policy_digest"] {
+        assert_eq!(shown[key], refusal[key], "{readiness}");
+    }
+    use aq_playbook_domain::supervisor_digest::{self, Scope, Settings, WorkerScope};
+    let mut sources = supervisor_digest::store::gather(
+        pool,
+        now,
+        &Default::default(),
+        WorkerScope {
+            #[cfg(feature = "project_environments")]
+            boot: None,
+            projects: &f.case.env.env.state.config.projects,
+            offline_after_secs: f.case.env.env.state.config.workers.offline_after_secs,
+        },
+    )
+    .await
+    .unwrap();
+    // Global diagnostics must retain the input detail when a project has its own supervisor.
+    sources
+        .supervisors
+        .push(supervisor_digest::SupervisorState {
+            conversation: Uuid::new_v4(),
+            project: Some(project),
+            label: "retry fixture".into(),
+            session: Uuid::new_v4(),
+            phase: Some("running".into()),
+            heartbeat_at_ms: Some(now),
+            restarts: 0,
+            last_error: None,
+            unread_since_ms: None,
+            unchanged_since_ms: None,
+            last_command_ms: None,
+        });
+    let settings = Settings {
+        limits: Default::default(),
+        longest_merge_queue_wait_ms: 0,
+    };
+    for scope in [Scope::Project(project), Scope::Global] {
+        let findings = supervisor_digest::compose(scope, now, &settings, &sources);
+        let finding = findings
+            .iter()
+            .find(|f| f.cause == "policy_retry_input_missing")
+            .expect("digest finding");
+        let rendered = supervisor_digest::render(scope, now, &findings);
+        for key in ["input_key", "policy_id", "policy_digest"] {
+            assert!(
+                finding.detail.contains(refusal[key].as_str().unwrap())
+                    && rendered.contains(refusal[key].as_str().unwrap()),
+                "{}",
+                finding.detail
+            );
+        }
+    }
 }
 
 async fn pushed_result_fixture() -> (Fixture, NativeOffer) {

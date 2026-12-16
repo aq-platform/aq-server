@@ -138,6 +138,14 @@ pub(super) async fn exercise(
     let shown = supervised(app, owner, READ, read).await.1;
     assert_eq!(shown["status"], "refused");
     assert_eq!(shown["result"], ack["report"]);
+    let current = &shown["current_attempt"];
+    assert_eq!(
+        current["attempt_id"], target["expected_attempt_id"],
+        "{shown}"
+    );
+    assert_eq!(current["holds_task"], true);
+    assert_eq!(current["receipts_reconciled"], false);
+    assert!(current["git_head"].is_null());
     assert!(poll(app, token, FEATURES, &json!({})).await.1["operation_id"].is_null());
 }
 

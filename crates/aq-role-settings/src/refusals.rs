@@ -1,9 +1,10 @@
-//! Why the last offer of a task was refused before any attempt existed
+//! Why the last offer of a task was refused
 //! (spec 0014 §6.1): the startup text is over its byte limit, or the
 //! environment has no platform text. The offer path records it; the work
 //! read lists it as a readiness reason, the way a missing level is listed.
 //! One row per task, removed when a later offer of the task composes; the
 //! table is a rolling set of the newest `refusals_kept` tasks.
+pub mod policy_retry;
 use crate::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -13,6 +14,12 @@ use uuid::Uuid;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "code", rename_all = "snake_case", deny_unknown_fields)]
 pub enum OfferRefusal {
+    /// A failed result held by delivery policy needs its retained retry evidence.
+    PolicyRetryInputMissing {
+        input_key: String,
+        policy_id: String,
+        policy_digest: String,
+    },
     /// A bounded Graph Context omitted relationships; no offer can be composed.
     ContextTruncated,
     /// A schema-3 node cannot serve the selected CLI from a verified bundle.
@@ -76,6 +83,10 @@ pub enum OfferRefusal {
     #[cfg(feature = "project_environments")]
     NoNodeHasEnvironment {
         environment: String,
+        /// Task and route capabilities at refusal. Workspace services are
+        /// read separately so withdrawing a request takes effect immediately.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        additional_needs: Vec<String>,
     },
     /// The offer needs more than one slot of node `node_id` provides.
     SlotResourcesShort {
@@ -299,6 +310,7 @@ impl SourceFailure {
 impl OfferRefusal {
     pub fn code(&self) -> &'static str {
         match self {
+            Self::PolicyRetryInputMissing { .. } => "policy_retry_input_missing",
             Self::ContextTruncated => "context_truncated",
             Self::NodeHarnessBundleUnavailable { .. } => "node_harness_bundle_unavailable",
             Self::NodeOpenCodeRouteUnavailable { .. } => "node_opencode_route_unavailable",
@@ -332,6 +344,13 @@ impl OfferRefusal {
     }
     pub fn message(&self) -> String {
         match self {
+            Self::PolicyRetryInputMissing {
+                input_key,
+                policy_id,
+                policy_digest,
+            } => format!(
+                "Missing retry input `{input_key}` required by check `{policy_id}` (digest {policy_digest}). Use task.retry to prepare retained failed-result evidence."
+            ),
             Self::NodeHarnessBundleUnavailable {
                 machine,
                 cli,
@@ -389,7 +408,7 @@ impl OfferRefusal {
                 missing.join(", ")
             ),
             #[cfg(feature = "project_environments")]
-            Self::NoNodeHasEnvironment { environment } => format!(
+            Self::NoNodeHasEnvironment { environment, .. } => format!(
                 "AQ does not offer this task yet: no node lists environment `{environment}` in its inventory. It is offered once a node can run that environment."
             ),
             Self::SlotResourcesShort {

@@ -9,6 +9,7 @@ pub mod dashboard_api;
 pub mod dashboard_assets;
 pub mod delegated_permits;
 mod host_exec;
+mod plugin_assets;
 mod scheduling_diagnostics;
 mod task_workspace_resume;
 pub use aq_delivery as delivery;
@@ -199,7 +200,8 @@ impl AppState {
 async fn harden(req: Request, next: Next) -> Response {
     let api = req.uri().path() == "/api" || req.uri().path().starts_with("/api/");
     let mut resp = aq_request_site::record(req, next).await; // for the refusal log
-    let success = resp.status().is_success();
+    let resp_status = resp.status();
+    let success = resp_status.is_success();
     let h = resp.headers_mut();
     h.insert(
         header::X_CONTENT_TYPE_OPTIONS,
@@ -207,7 +209,7 @@ async fn harden(req: Request, next: Next) -> Response {
     );
     let cache = h.get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok());
     let cacheable_asset = !api
-        && success
+        && (success || resp_status == StatusCode::NOT_MODIFIED)
         && matches!(
             cache,
             Some("no-cache" | "private, max-age=31536000, immutable")
@@ -319,10 +321,15 @@ pub fn build_admin_router_with_optional_owners(
         .map(result_media::api::routes)
         .unwrap_or_else(|| result_media::api::unavailable_routes(false));
 
+    let plugin_routes = plugin_assets::routes(plugin_assets::startup(
+        &state.config,
+        state.config.playbooks.as_ref().map(|config| config.profile),
+    ));
     let supervisor_terminals = manual_agents::supervisor_terminals(&state).0;
 
     let app = Router::new()
         .merge(supervisor_terminals)
+        .merge(plugin_routes)
         .merge(
             dashboard
                 .as_ref()

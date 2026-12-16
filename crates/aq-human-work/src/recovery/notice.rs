@@ -1,0 +1,93 @@
+//! Advice for a recorded attempt blocker. The supervisor and the Work
+//! projection use these names. Only the attempt owner changes authority.
+use aq_machine_control::{failed_checkpoint::Gap, holds};
+
+#[derive(Clone, Copy)]
+pub struct Action {
+    pub owner: &'static str,
+    pub name: &'static str,
+    pub request: &'static str,
+}
+
+pub fn action(blocker: &str, delivery: bool) -> Option<Action> {
+    let (owner, name, request) = match blocker {
+        "replacement_effects_unreconciled" | "failed_checkpoint_effects_outstanding"
+            if !delivery =>
+        {
+            (
+                "aq_worker",
+                "reconcile_worker_effects",
+                "Ask the worker to inspect the original retained workspace and reconcile the attempt's outstanding operations against their receipts.",
+            )
+        }
+        "replacement_effects_unreconciled"
+        | "failed_checkpoint_effects_outstanding"
+        | "replacement_delivery_effects_pending"
+        | "failed_checkpoint_delivery_recorded" => (
+            "delivery_playbook",
+            "reconcile_delivery_effects",
+            "Ask delivery to reconcile the original publication and operation receipts for this result.",
+        ),
+        aq_machine_control::fresh::HOLD => (
+            "project_supervisor",
+            "review_project_revision",
+            "Check the current project binding against the original source and delivery evidence. Reconcile existing work first. A fresh start requires an explicit decision under the new binding. Never reuse old approval.",
+        ),
+        "missed_source_handoff" => (
+            "project_supervisor",
+            "inspect_source_handoff",
+            "Source receipt still missing after the worker handoff window. Check the exact assignment and retained Git head. For digest_mismatch compare the original journal and operation digests before any new request. For an unsupported receiver verify the installed release and boot. Recover a matching receipt or identify the precise missing evidence. Preserve the claim, branch and report. Never retry work or waive custody from this notice.",
+        ),
+        "source_unavailable" => (
+            "project_supervisor",
+            "inspect_unavailable_source",
+            "Source custody was not established within the reconcile window. Inspect the stopped result and resolve its protected effects or owner gates before explicitly abandoning the old lineage; do not reuse unproven partial work.",
+        ),
+        "replacement_prior_execution_uncertain" => (
+            "aq_worker",
+            "verify_stop",
+            "Ask the worker to verify the original execution and recover its stop receipt.",
+        ),
+        "replacement_source_retention_unknown" => (
+            "aq_worker",
+            "verify_retained_source",
+            "Ask the worker to locate the original retained workspace and verify its source receipt.",
+        ),
+        "replacement_lineage_history_unknown" => (
+            "aq_operator",
+            "recover_attempt_history",
+            "Recover the unavailable original attempt history.",
+        ),
+        "owner_retry_evidence_wait_expired" => (
+            "project_supervisor",
+            "inspect_retry_evidence",
+            "Inspect the stopped result, retained workspace and operation receipts to identify the missing proof.",
+        ),
+        // Task 0890c907-cb15-4970-91bc-20261210e734: the wait is the result's publication.
+        "replacement_publication_redispatch_pending" | "replacement_publication_unreachable" => (
+            "project_supervisor",
+            "inspect_publication",
+            "Inspect the result's publication with result.publication.show. When its target is reachable, result.publication.redispatch queues it again; an owner retry of this attempt starts a new one instead.",
+        ),
+        "delivery_policy_held" => (
+            "project_supervisor",
+            "review_delivery_policy",
+            "Check the retained result, pull request, required checks and delivery decision. Reconcile the existing publication or identify the exact outstanding policy decision. Preserve the claim and approvals. Do not start a new attempt.",
+        ),
+        code if holds::is_budget_hold(code) => (
+            "project_supervisor",
+            "inspect_retry_exhaustion",
+            "Review the exhausted retry budget and the latest evidence for this attempt. If a further retry is warranted, obtain an explicit retry decision for this failure.",
+        ),
+        code => {
+            let gap = Gap::from_code(code)?;
+            let (owner, name, request) = gap.explain();
+            (owner, name, request)
+        }
+    };
+    Some(Action {
+        owner,
+        name,
+        request,
+    })
+}

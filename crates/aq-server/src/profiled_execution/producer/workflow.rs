@@ -406,6 +406,15 @@ impl<'a> PollDiagnostics<'a> {
         }
     }
 
+    async fn record_retry(&self, state: &AppState, subject: RefusedTask, reason: &str) {
+        use super::super::policy_retry;
+        policy_retry::record_refusal(state, subject.project, subject.task, reason).await;
+        self.record(
+            Some(subject.task),
+            policy_retry::refusal_code(reason).expect("known retry reason"),
+        );
+    }
+
     fn record(&self, task: Option<Uuid>, reason: &'static str) {
         self.record_with_assembly(task, reason, None);
     }
@@ -1228,6 +1237,13 @@ async fn offers(
                                 .await?
                                 .is_some()
                             {
+                                let reason = super::super::policy_retry::missing_reason(
+                                    "retained_local_integrations.plan",
+                                );
+                                super::super::policy_retry::record_refusal(
+                                    state, project, task, &reason,
+                                )
+                                .await;
                                 return Ok(Assessment::Blocked(
                                     super::super::policy_retry::NEEDS_RETRY,
                                 ));
@@ -1486,10 +1502,7 @@ async fn offers(
             Err(AppError::Conflict(reason))
                 if super::super::policy_retry::refusal_code(&reason).is_some() =>
             {
-                diagnostics.record(
-                    Some(task.task_id),
-                    super::super::policy_retry::refusal_code(&reason).expect("known retry reason"),
-                );
+                diagnostics.record_retry(state, refused_task, &reason).await;
                 skipped.insert(task.task_id);
                 continue;
             }
@@ -1894,11 +1907,7 @@ async fn offers(
                 Err(AppError::Conflict(reason))
                     if super::super::policy_retry::refusal_code(&reason).is_some() =>
                 {
-                    diagnostics.record(
-                        Some(task.task_id),
-                        super::super::policy_retry::refusal_code(&reason)
-                            .expect("known retry reason"),
-                    );
+                    diagnostics.record_retry(state, refused_task, &reason).await;
                     skipped.insert(task.task_id);
                     return Ok(false);
                 }
@@ -2063,11 +2072,7 @@ async fn offers(
                 Err(AppError::Conflict(reason))
                     if super::super::policy_retry::refusal_code(&reason).is_some() =>
                 {
-                    diagnostics.record(
-                        Some(task.task_id),
-                        super::super::policy_retry::refusal_code(&reason)
-                            .expect("known retry reason"),
-                    );
+                    diagnostics.record_retry(state, refused_task, &reason).await;
                     skipped.insert(task.task_id);
                     return Ok(false);
                 }

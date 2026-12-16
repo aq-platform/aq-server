@@ -366,19 +366,10 @@ impl Driver {
     /// Not mounted as an HTTP route or present in ordinary release builds.
     pub async fn test_commit_event_without_aq_ack(&self) -> Result<EventDisposition> {
         let page = self.service.outbox(&self.runtime, 0, 1).await?;
-        let (_, _, event) = page.into_iter().next().ok_or(Error::Invalid)?;
+        let (_, id, event) = page.into_iter().next().ok_or(Error::Invalid)?;
         let value = self
             .owner
-            .call(
-                Request::Event {
-                    authenticated_producer: event.producer.clone(),
-                    epoch: 0,
-                    event: Box::new(event),
-                    requested_at_ms: None,
-                    now_ms: self.service.current_time(),
-                },
-                self.deadline,
-            )
+            .call(self.event_request(id, &event).await?, self.deadline)
             .await
             .map_err(Error::from)?;
         serde_json::from_value(value).map_err(|_| Error::Unknown)

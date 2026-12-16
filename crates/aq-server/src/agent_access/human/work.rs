@@ -131,8 +131,12 @@ impl TaskWork<'_> {
         }
     }
     async fn offer_hold(&self, open: bool, execution: &Value, raw: &Value) -> Option<Value> {
-        if !open || !execution.is_null() || !crate::role_settings::tables(self.state) {
+        if !open || !crate::role_settings::tables(self.state) {
             return None;
+        }
+        if !execution.is_null() {
+            let reason = aq_role_settings::refusals::shown(self.pool, self.id).await?;
+            return (reason["code"] == "policy_retry_input_missing").then_some(reason);
         }
         if let Err(error) =
             super::offer_waits::refresh(self.state, &self.record.binding, self.id, raw).await
@@ -141,15 +145,58 @@ impl TaskWork<'_> {
         }
         let reason = aq_role_settings::refusals::shown(self.pool, self.id).await?;
         #[cfg(feature = "project_environments")]
-        if reason["code"] == "no_node_has_environment" {
-            return self.environment_hold(reason).await;
+        if matches!(
+            reason["code"].as_str(),
+            Some(
+                "no_node_has_environment"
+                    | "environment_missing_capability"
+                    | "hosted_workspace_capacity_unavailable"
+                    | "hosted_environment_identity_conflict"
+            )
+        ) {
+            return self
+                .current_placement(&raw["node"]["metadata"], Some(reason))
+                .await;
         }
         Some(reason)
     }
     #[cfg(feature = "project_environments")]
-    async fn environment_hold(&self, previous: Value) -> Option<Value> {
+    async fn current_placement(&self, metadata: &Value, previous: Option<Value>) -> Option<Value> {
+        let inspected = super::placement::inspect(self.state, self.record, self.id, metadata).await;
+        let fresh = matches!(inspected, Ok(Some(_)));
+        let mut reason = match inspected {
+            Ok(Some(observation)) if !observation.missing_harnesses.is_empty() => {
+                let route = aq_routing::CompactRoute::from_metadata(metadata).ok()??;
+                return previous.is_none().then(||json!({
+                    "code":aq_swarm_settings::admission::HARNESS_UNAVAILABLE,
+                    "harnesses": observation.missing_harnesses,
+                    "intelligence_class":route.c.to_string(),
+                    "message":"No eligible worker offers this environment on a harness allowed by the route. AQ will recheck when worker availability changes."
+                }));
+            }
+            Ok(Some(observation)) => observation.shown((self.state.clock)().timestamp_millis())?,
+            _ => previous?,
+        };
+        if reason["code"] != "no_node_has_environment" {
+            return Some(reason);
+        }
+        let detailed = self.environment_hold(reason.clone()).await;
+        if detailed.is_some() || !fresh {
+            return detailed;
+        }
+        // The capacity summary also counts harnesses outside this profile.
+        reason.as_object_mut()?.remove("additional_needs");
+        reason["message"] = json!(
+            "No eligible worker reports this environment on a permitted harness. Check the worker inventory, project access, route and execution profile."
+        );
+        Some(reason)
+    }
+    #[cfg(feature = "project_environments")]
+    async fn environment_hold(&self, mut previous: Value) -> Option<Value> {
         use aq_playbook_domain::supervisor_digest::{WorkerScope, environment_capacity};
 
+        // Keep diagnostic inputs out of the public human-graph-1 schema.
+        let labels = previous.as_object_mut()?.remove("additional_needs");
         let environment = previous["environment"].as_str()?;
         let binding = &self.record.binding;
         if !binding.enabled
@@ -175,12 +222,18 @@ impl TaskWork<'_> {
         let workspace = crate::task_workspace_resume::scope(&mut tx, binding.project_id, self.id)
             .await
             .ok()?;
+        let mut needs = workspace.service_needs().to_vec();
+        if let Some(labels) = labels {
+            needs.extend(serde_json::from_value::<Vec<String>>(labels).ok()?);
+        }
+        needs.sort();
+        needs.dedup();
         let capacity = environment_capacity::read(
             &mut tx,
             binding,
             scope,
             environment,
-            workspace.service_needs(),
+            &needs,
             now,
         )
         .await
@@ -189,7 +242,7 @@ impl TaskWork<'_> {
         )
         .ok()?;
         tx.commit().await.ok()?;
-        capacity.hold(previous, workspace.service_needs(), now)
+        capacity.hold(previous, &needs, now)
     }
     async fn role_hold(&self, node: &Value) -> Result<Option<Value>> {
         // Spec 0014 §5.5: a task whose effective role is disabled or gone is held.
@@ -312,11 +365,6 @@ impl TaskWork<'_> {
         };
         let now_ms = (s.clock)().timestamp_millis();
         let supervised_recovery_available = super::task_execution::recovery_notice::available(s);
-        let supervised = if open && supervised_recovery_available {
-            super::task_execution::recovery_notice::readiness(pool, p, id, now_ms).await?
-        } else {
-            None
-        };
         let launch_overdue = match (&hold, open) {
             (Some(h), true) => aq_human_work::launch_overdue_wait(pool, h, now_ms).await,
             _ => None,
@@ -407,16 +455,6 @@ impl TaskWork<'_> {
             }
             readiness["blocker_counts"] = summary.counts();
         }
-        if let Some(supervised) = supervised {
-            readiness["recovery"] = supervised;
-        } else if open
-            && supervised_recovery_available
-            && readiness["state"] == "held"
-            && let Some(review) =
-                super::task_execution::recovery_notice::review(pool, p, id).await?
-        {
-            readiness["recovery"] = review;
-        }
         let route_policy = aq_routing::CompactRoute::from_metadata(&raw["node"]["metadata"])
             .ok()
             .flatten()
@@ -433,6 +471,27 @@ impl TaskWork<'_> {
         )
         .await
         .map_err(|_| unavailable())?;
+        #[cfg(feature = "project_environments")]
+        if readiness["state"] == "ready"
+            && crate::role_settings::tables(s)
+            && let Some(reason) = self.current_placement(&raw["node"]["metadata"], None).await
+        {
+            readiness["state"] =
+                if reason["code"] == aq_swarm_settings::admission::HARNESS_UNAVAILABLE {
+                    json!("waiting")
+                } else {
+                    json!("held")
+                };
+            readiness["reasons"] = json!([reason]);
+        }
+        if open
+            && supervised_recovery_available
+            && let Some(recovery) = aq_human_work::recovery::read(pool, p, id, now_ms, &readiness)
+                .await
+                .map_err(crate::error::db)?
+        {
+            readiness["recovery"] = recovery;
+        }
         Ok(Assessed {
             raw,
             root,

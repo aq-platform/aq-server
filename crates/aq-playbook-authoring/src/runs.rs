@@ -132,6 +132,7 @@ fn not_found(source: &str) -> Error {
 
 /// What one request read: the host's Markdown revision and the digests.
 struct Read {
+    before_self_activation: Option<String>,
     revision: i64,
     source: String,
     facts: String,
@@ -179,7 +180,20 @@ pub(crate) async fn requested_by<H: Host>(
         }
         let (markdown, markdown_revision) = crate::source::markdown(host, &record).await?;
         let facts = host.facts(&record).await?;
+        // The first save adds this binding to its own callable catalog.
+        // Compare against the pre-save catalog only for deduplication of an
+        // active save. Running and explicit compiles retain the full record.
+        let before_self_activation = (cfg!(feature = "scoped_playbooks")
+            && record.callees.contains(&record.binding))
+        .then(|| {
+            let mut previous = record.clone();
+            previous
+                .callees
+                .retain(|binding| binding != &record.binding);
+            record_digest(&previous)
+        });
         let read = Read {
+            before_self_activation,
             revision: i64::try_from(markdown_revision)
                 .map_err(|_| Error::Host(format!("{source} has an out-of-range revision")))?,
             source: source_digest(&markdown),
@@ -242,12 +256,13 @@ async fn record_read(
     let unchanged: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM playbook_authoring_runs WHERE source_id=$1
             AND status='saved' AND active AND source_digest=$2 AND facts_digest=$3
-            AND record_digest=$4)",
+            AND (record_digest=$4 OR record_digest=$5))",
     )
     .bind(source)
     .bind(&read.source)
     .bind(&read.facts)
     .bind(&read.record)
+    .bind(&read.before_self_activation)
     .fetch_one(&mut *tx)
     .await?;
     if unchanged && !force {

@@ -17,6 +17,7 @@
 //! caller has authorized, under a fixed read grant.
 #[cfg(any(test, feature = "test-support"))]
 pub mod fake;
+pub mod prepared;
 mod unchanged;
 pub(crate) use unchanged::repaired_base;
 pub use unchanged::{recover_unchanged, reports_no_changes};

@@ -213,3 +213,349 @@ fn every_partial_server_triple_refuses_the_package_even_with_a_dashboard() {
         );
     }
 }
+
+use super::dashboard_assets::{bundle, request, state};
+use aq_server::{
+    AppState, build_admin_router_with_dashboard, dashboard_assets::DashboardAssets,
+    test_support::TestDb,
+};
+use axum::{
+    Router,
+    http::{Request, StatusCode},
+};
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+impl Packages {
+    async fn app(
+        &self,
+        base: &str,
+        refused: bool,
+    ) -> (TestDb, AppState, Router, tempfile::TempDir) {
+        let (db, mut state) = state().await;
+        let config_text = format!(
+            r#"
+format_version=1
+environment="production"
+[server]
+admin_bind="127.0.0.1:0"
+worker_bind="127.0.0.1:0"
+public_origin="https://aq.example.test"
+plugins_dir={:?}
+state_root={:?}
+[auth]
+mode="cloudflare_access"
+team_domain="https://fixture.cloudflareaccess.com"
+audience="fixture"
+[bootstrap]
+enabled=false
+"#,
+            self.root().join("plugins"),
+            self.root().join("state")
+        );
+        fs::write(self.root().join("vault/config.toml"), config_text).unwrap();
+        let config = aq_server::config::load(&self.root().join("vault")).unwrap();
+        if refused {
+            let discovered = self.discover();
+            let base = discovered.get("test").unwrap().registry().clone();
+            aq_server::test_support::install_plugin_discovery(&config, discovered.overlay(base));
+        }
+        state.config = Arc::new(config);
+        let bundle = bundle();
+        let app = build_admin_router_with_dashboard(
+            state.clone(),
+            Arc::new(DashboardAssets::load(bundle.path()).unwrap()),
+        );
+        let app = if base.is_empty() {
+            app
+        } else {
+            Router::new().nest(base, app)
+        };
+        (db, state, app, bundle)
+    }
+}
+
+#[tokio::test]
+async fn read_discovery_is_authenticated_base_aware_and_uses_one_overlay() {
+    for base in ["", "/aq/team"] {
+        for refused in [false, true] {
+            let files = Packages::new();
+            files.combined();
+            files.neighbor(); // server only: never listed
+            files.dashboard("future", "dashboard/index.js", 999, "[]");
+            let ui = files.root().join("plugins/ui");
+            fs::rename(
+                ui.join("dashboard/index.js"),
+                ui.join("dashboard/entry #%.js"),
+            )
+            .unwrap();
+            let manifest = fs::read_to_string(ui.join("plugin.toml")).unwrap();
+            fs::write(
+                ui.join("plugin.toml"),
+                manifest.replace("dashboard/index.js", "dashboard/entry #%.js"),
+            )
+            .unwrap();
+            let (_db, state, app, dashboard_bundle) = files.app(base, refused).await;
+            // No manifest reads or child invocations on requests, even after router rebuild.
+            for name in ["test", "ui", "future"] {
+                fs::write(
+                    files.root().join(format!("plugins/{name}/plugin.toml")),
+                    "broken",
+                )
+                .unwrap();
+            }
+            let executable = files.root().join("plugins/test/bin/test");
+            let marker = files.root().join("invoked");
+            fs::write(executable, format!("#!/bin/sh\ntouch {:?}\n", marker)).unwrap();
+            let url = format!("{base}/api/plugins");
+            assert_eq!(
+                request(&app, Request::get(&url), None).await.0,
+                StatusCode::UNAUTHORIZED
+            );
+            for email in ["owner@example.test", "viewer@example.test"] {
+                let (status, headers, body) = request(&app, Request::get(&url), Some(email)).await;
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(headers["cache-control"], "no-store");
+                let body: Value = serde_json::from_slice(&body).unwrap();
+                let commands = if refused {
+                    json!([])
+                } else {
+                    json!(["ext.test.ping"])
+                };
+                assert_eq!(
+                    body,
+                    json!({"plugins": [
+                        {"name":"future", "version":"1.0.0", "host_api":999,
+                         "entry":format!("{base}/plugin-assets/future/index.js"), "commands":[]},
+                        {"name":"test", "version":"1.0.0", "host_api":1,
+                         "entry":format!("{base}/plugin-assets/test/index.js"), "commands":commands},
+                        {"name":"ui", "version":"1.0.0", "host_api":1,
+                         "entry":format!("{base}/plugin-assets/ui/entry%20%23%25.js"), "commands":[]}
+                    ]})
+                );
+            }
+            let worker = aq_server::build_worker_router(state.clone());
+            for path in ["/api/plugins", "/plugin-assets/ui/entry%20%23%25.js"] {
+                assert_eq!(
+                    request(&worker, Request::get(path), Some("owner@example.test"))
+                        .await
+                        .0,
+                    StatusCode::NOT_FOUND
+                );
+            }
+            let rebuilt = build_admin_router_with_dashboard(
+                state,
+                Arc::new(DashboardAssets::load(dashboard_bundle.path()).unwrap()),
+            );
+            let (_, _, body) = request(
+                &rebuilt,
+                Request::get("/api/plugins"),
+                Some("owner@example.test"),
+            )
+            .await;
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).unwrap()["plugins"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                3
+            );
+            assert!(!marker.exists());
+            assert_eq!(
+                request(
+                    &app,
+                    Request::get(format!("{base}/plugin-assets/ui/entry%20%23%25.js")),
+                    Some("viewer@example.test")
+                )
+                .await
+                .0,
+                StatusCode::OK
+            );
+            // A refused overlay still serves its UI.
+            assert_eq!(
+                request(
+                    &app,
+                    Request::get(format!("{base}/plugin-assets/test/index.js")),
+                    Some("viewer@example.test")
+                )
+                .await
+                .0,
+                StatusCode::OK
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn plugin_files_mime_cache_etag_and_confinement() {
+    use std::os::unix::{ffi::OsStrExt, fs::symlink};
+    for base in ["", "/aq/team"] {
+        let files = Packages::new();
+        let dir = files.root().join("plugins/ui/dashboard");
+        fs::create_dir(dir.join("nested")).unwrap();
+        for (extension, _) in MIME_TYPES {
+            fs::write(
+                dir.join(format!("nested/asset.{extension}")),
+                format!("fixture {extension}"),
+            )
+            .unwrap();
+        }
+        fs::write(dir.join("secret.txt"), "outside allowlist").unwrap();
+        fs::create_dir(dir.join("folder.js")).unwrap();
+        let fifo = std::ffi::CString::new(dir.join("pipe.js").as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { nix::libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        symlink("../plugin.toml", dir.join("escape.js")).unwrap();
+        symlink("nested", dir.join("link")).unwrap();
+        symlink("nested/asset.js", dir.join("internal.js")).unwrap();
+        symlink(files.root(), dir.join("outside")).unwrap();
+        let (_db, _state, app, _bundle) = files.app(base, false).await;
+        for (extension, mime) in MIME_TYPES {
+            let url = format!("{base}/plugin-assets/ui/nested/asset.{extension}");
+            // Anonymous cannot distinguish existing from missing or unsupported files.
+            assert_eq!(
+                request(&app, Request::get(&url), None).await.0,
+                StatusCode::NOT_FOUND
+            );
+            for email in ["owner@example.test", "viewer@example.test"] {
+                let (status, headers, body) = request(&app, Request::get(&url), Some(email)).await;
+                assert_eq!(status, StatusCode::OK, "{url}");
+                assert_eq!(headers["content-type"], mime);
+                assert_eq!(headers["cache-control"], "no-cache");
+                assert_eq!(headers["x-content-type-options"], "nosniff");
+                assert_eq!(body, format!("fixture {extension}").as_bytes());
+                let etag = headers["etag"].to_str().unwrap();
+                for condition in [
+                    etag.to_owned(),
+                    format!("W/{etag}"),
+                    format!("\"other\", {etag}"),
+                    "*".to_owned(),
+                ] {
+                    let (status, cached, body) = request(
+                        &app,
+                        Request::get(&url).header("if-none-match", condition),
+                        Some(email),
+                    )
+                    .await;
+                    assert_eq!(status, StatusCode::NOT_MODIFIED);
+                    assert_eq!(cached["cache-control"], "no-cache");
+                    assert_eq!(cached["etag"], etag);
+                    assert!(body.is_empty());
+                }
+                assert_eq!(
+                    request(
+                        &app,
+                        Request::get(&url).header("if-none-match", "\"other\""),
+                        Some(email)
+                    )
+                    .await
+                    .0,
+                    StatusCode::OK
+                );
+                let (status, _, body) = request(&app, Request::head(&url), Some(email)).await;
+                assert_eq!(status, StatusCode::OK);
+                assert!(body.is_empty());
+            }
+        }
+        for path in [
+            "ui/missing.js",
+            "absent/index.js",
+            "test/index.js",
+            "ui/secret.txt",
+            "ui/../plugin.toml",
+            "ui/%2e%2e/plugin.toml",
+            "ui/%2Fetc/passwd.js",
+            "ui//nested/asset.js",
+            "ui/folder.js",
+            "ui/pipe.js",
+            "ui/escape.js",
+            "ui/link/asset.js",
+            "ui/internal.js",
+            "ui/outside/plugins/ui/dashboard/index.js",
+            "ui/%00.js",
+            "ui/%5Cescape.js",
+        ] {
+            let url = format!("{base}/plugin-assets/{path}");
+            for email in [None, Some("owner@example.test")] {
+                let (status, headers, _) = request(
+                    &app,
+                    Request::get(&url).header("accept", "text/html"),
+                    email,
+                )
+                .await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{url}");
+                assert_eq!(headers["cache-control"], "no-store");
+                assert_ne!(headers["content-type"], "text/html; charset=utf-8");
+            }
+        }
+        // Replacing a directory with a symlink after startup cannot redirect reads.
+        fs::rename(&dir, dir.with_file_name("original")).unwrap();
+        symlink(files.root(), &dir).unwrap();
+        assert_eq!(
+            request(
+                &app,
+                Request::get(format!("{base}/plugin-assets/ui/nested/asset.js")),
+                Some("owner@example.test")
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+    }
+}
+const MIME_TYPES: [(&str, &str); 7] = [
+    ("js", "text/javascript"),
+    ("mjs", "text/javascript"),
+    ("css", "text/css"),
+    ("json", "application/json"),
+    ("svg", "image/svg+xml"),
+    ("png", "image/png"),
+    ("woff2", "font/woff2"),
+];
+
+#[tokio::test]
+async fn plugin_deep_links_serve_spa_and_errors_stay_errors() {
+    for base in ["", "/aq/team"] {
+        let files = Packages::new();
+        let (_db, _state, app, _bundle) = files.app(base, false).await;
+        for path in [
+            "/plugins/ui",
+            "/plugins/ui/",
+            "/plugins/ui/page",
+            "/plugins/ui/page/",
+            "/plugins/ui/page/deep",
+            "/plugins/ui/refs/feature%2Fname",
+            "/plugins/ui/page%20title",
+            "/work/task_1",
+            "/settings",
+        ] {
+            let url = format!("{base}{path}");
+            assert_eq!(
+                request(&app, Request::get(&url), None).await.0,
+                StatusCode::UNAUTHORIZED
+            );
+            for email in ["owner@example.test", "viewer@example.test"] {
+                let (status, headers, body) = request(&app, Request::get(&url), Some(email)).await;
+                assert_eq!(status, StatusCode::OK, "{url}");
+                assert_eq!(headers["content-type"], "text/html; charset=utf-8");
+                assert!(body.starts_with(b"<!doctype html>"));
+            }
+        }
+        for path in [
+            "/api/missing",
+            "/plugin-assets",
+            "/plugin-assets/ui",
+            "/plugin-assets/ui/missing.js",
+        ] {
+            let (status, headers, _) = request(
+                &app,
+                Request::get(format!("{base}{path}")).header("accept", "text/html"),
+                Some("owner@example.test"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+            assert_eq!(headers["content-type"], "application/json");
+        }
+    }
+}
+
+mod commands;

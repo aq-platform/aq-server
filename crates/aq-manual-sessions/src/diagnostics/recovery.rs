@@ -34,7 +34,7 @@ pub struct Request {
 }
 
 pub async fn show(conn: &mut PgConnection, scope: Option<Uuid>, id: Uuid) -> Result<Value> {
-    let (project, observation): (Uuid, Value) = sqlx::query_as(
+    let (project, mut observation): (Uuid, Value) = sqlx::query_as(
         "SELECT project_id,jsonb_build_object(
             'operation_id',operation_id,'target',target,'project_id',project_id,'reason',reason,
             'requested_at_ms',requested_at_ms,'received_at_ms',received_at_ms,'result',result,
@@ -48,11 +48,48 @@ pub async fn show(conn: &mut PgConnection, scope: Option<Uuid>, id: Uuid) -> Res
     )
     .bind(id)
     .bind(now())
-    .fetch_optional(conn)
+    .fetch_optional(&mut *conn)
     .await?
     .ok_or_else(missing)?;
     held_slot::require_project(scope, Some(project))?;
+    // Keep the historical response intact even after ordinary settlement.
+    // Never borrow evidence from a newer occupant of this slot.
+    observation["current_attempt"] =
+        sqlx::query_scalar(include_str!("recovery/current_attempt.sql"))
+            .bind(id)
+            .bind(project)
+            .fetch_optional(conn)
+            .await?
+            .unwrap_or(Value::Null);
     Ok(observation)
+}
+
+/// A reason to review a draft dependency, never authorization to remove it.
+/// Use the same exact assignment check as the supervisor's status read.
+pub async fn reconciled_gate(
+    db: &mut PgConnection,
+    project: Uuid,
+    operation: Uuid,
+    gate: Uuid,
+) -> sqlx::Result<Option<String>> {
+    let current: Option<Value> = sqlx::query_scalar(include_str!("recovery/current_attempt.sql"))
+        .bind(operation)
+        .bind(project)
+        .fetch_optional(db)
+        .await?;
+    let Some(current) = current else {
+        return Ok(None);
+    };
+    if current["receipts_reconciled"] != true || current["holds_task"] != false {
+        return Ok(None);
+    }
+    let (Some(report), Some(head)) = (current["report_id"].as_str(), current["git_head"].as_str())
+    else {
+        return Ok(None);
+    };
+    Ok(Some(format!(
+        "draft dependency {gate}, historical receipt recovery {operation}, report {report}, retained Git head {head}, stop and quiescent effects verified, compute and claim released"
+    )))
 }
 
 pub async fn request(
@@ -285,4 +322,23 @@ pub(super) async fn save(conn: &mut PgConnection, node: Uuid, id: Uuid, body: Va
     .execute(conn)
     .await?;
     Ok(())
+}
+
+/// Classify a missed source handoff for a stopped claim. Only the caller
+/// knows whether the source is still missing after ordinary reconciliation.
+pub async fn source_handoff(
+    pool: &sqlx::PgPool,
+    attempt: Uuid,
+    project: Uuid,
+    now: i64,
+) -> sqlx::Result<String> {
+    Ok(
+        sqlx::query_scalar(include_str!("recovery/source_handoff.sql"))
+            .bind(attempt)
+            .bind(project)
+            .bind(now)
+            .fetch_optional(pool)
+            .await?
+            .unwrap_or_else(|| "no_matching_request".into()),
+    )
 }

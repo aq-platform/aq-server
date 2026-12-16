@@ -143,6 +143,8 @@ async fn a_project_default_holds_without_same_boot_postgres_capacity() {
         .execute(&c.env.env.pool)
         .await
         .unwrap();
+    let work = super::full_work(&c, c.env.lineage.task_id).await;
+    assert_eq!(work["readiness"]["reasons"][0]["code"], HOLD, "{work}");
     let reason = workspace_refused(&mut c, HOLD).await;
     assert!(
         reason["message"]

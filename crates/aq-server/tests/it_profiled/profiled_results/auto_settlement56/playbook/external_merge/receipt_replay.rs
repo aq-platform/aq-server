@@ -127,6 +127,10 @@ async fn forge(c: &mut Case) -> Arc<AtomicUsize> {
 }
 
 async fn setup() -> (Case, Service, String, Arc<AtomicUsize>) {
+    setup_with_dequeue(true).await
+}
+
+async fn setup_with_dequeue(dequeued: bool) -> (Case, Service, String, Arc<AtomicUsize>) {
     let (f, _, report) = Box::pin(prepare_with_policy_checks(
         true,
         true,
@@ -182,32 +186,33 @@ async fn setup() -> (Case, Service, String, Arc<AtomicUsize>) {
     service.installation_routing = true;
     service.initialize(c.env.f.actor).await.unwrap();
 
-    sqlx::query("INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms) VALUES($1,$2,'held','not_mergeable',$3)")
+    if dequeued {
+        sqlx::query("INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms) VALUES($1,$2,'held','not_mergeable',$3)")
         .bind(c.id.report_id).bind(c.id.task_id).bind(NOW as i64)
         .execute(&c.pool).await.unwrap();
-    use aq_delivery::pull_request_interventions::{self as interventions, Action, Receipt};
-    let mut tx = c.pool.begin().await.unwrap();
-    interventions::record(
-        &mut tx,
-        &Receipt {
-            operation_id: Uuid::new_v4(),
-            action: Action::Dequeue,
-            project_id: c.id.project_id,
-            repository: "aq/aq-git",
-            number: 32,
-            reason: "supervisor paused merge queue",
-            caller_kind: "supervisor",
-            caller_id: c.env.f.actor,
-            payload_digest: &"a".repeat(64),
-            tasks: &[c.id.task_id],
-            response: &json!({"forge":{"state":"removed"}}),
-            recorded_at_ms: NOW as i64,
-        },
-    )
-    .await
-    .unwrap();
-    tx.commit().await.unwrap();
-
+        use aq_delivery::pull_request_interventions::{self as interventions, Action, Receipt};
+        let mut tx = c.pool.begin().await.unwrap();
+        interventions::record(
+            &mut tx,
+            &Receipt {
+                operation_id: Uuid::new_v4(),
+                action: Action::Dequeue,
+                project_id: c.id.project_id,
+                repository: "aq/aq-git",
+                number: 32,
+                reason: "supervisor paused merge queue",
+                caller_kind: "supervisor",
+                caller_id: c.env.f.actor,
+                payload_digest: &"a".repeat(64),
+                tasks: &[c.id.task_id],
+                response: &json!({"forge":{"state":"removed"}}),
+                recorded_at_ms: NOW as i64,
+            },
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
     let mut url = reqwest::Url::parse(&std::env::var("DATABASE_URL").unwrap()).unwrap();
     url.set_path(c.env.f.db.options().get_database().unwrap());
     (c, service, url.to_string(), reads)
@@ -710,16 +715,7 @@ async fn replaying_a_legacy_receipt_repairs_only_its_original_result_and_preserv
     .unwrap();
     assert!(no_replay);
 
-    let subject = "d".repeat(64);
-    let decision_id = Uuid::new_v4();
-    sqlx::query("INSERT INTO review_subjects(subject_digest,report_id,project_id,workspace_id,task_id,sealed_version,key_id,nonce,ciphertext)
-                 VALUES($1,$2,$3,$4,$5,1,'fixture',decode(repeat('00',12),'hex'),decode(repeat('00',16),'hex'))")
-        .bind(&subject).bind(c.id.report_id).bind(c.id.project_id).bind(c.env.f.selection.lineage.workspace_id).bind(c.id.task_id)
-        .execute(&c.pool).await.unwrap();
-    sqlx::query("INSERT INTO human_decision_requests(decision_id,requester_id,operation_id,request_digest,subject_digest,decision_revision,state,expires_at_ms,sealed_version,key_id,nonce,ciphertext)
-                 VALUES($1,$2,$3,repeat('a',64),$4,1,'pending',$5,1,'fixture',decode(repeat('00',12),'hex'),decode(repeat('00',16),'hex'))")
-        .bind(decision_id).bind(c.env.f.actor).bind(Uuid::new_v4()).bind(subject).bind(NOW as i64 + 60_000)
-        .execute(&c.pool).await.unwrap();
+    let decision_id = pending_review(&c).await;
     let waiting = report(&c, original.clone()).await;
     assert_eq!(waiting["receipt"], legacy);
     assert_eq!(waiting["replay"]["state"], "held");
@@ -772,4 +768,120 @@ async fn replaying_a_legacy_receipt_repairs_only_its_original_result_and_preserv
         "the repair reused the immutable receipt"
     );
     driver.stop().await.unwrap();
+}
+
+#[cfg(feature = "scoped_playbooks")]
+#[tokio::test]
+async fn approved_queue_release_can_finish_an_already_waiting_child_with_a_lost_marker() {
+    let (c, service, url, _) = Box::pin(setup_with_dequeue(false)).await;
+    let driver = start_driver(service.clone(), &url).await;
+    activate(&c, &driver, true).await;
+    let hold = Uuid::new_v4();
+    let (status, saved) = command(
+        &c.env.f.state,
+        "task.delivery.hold",
+        json!({
+            "operation_id":hold,"project_id":c.id.project_id,"task_id":c.id.task_id,
+            "mode":"queue","reason":"review merge","release_condition":"approve exact head"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let operation = Uuid::new_v4();
+    let input = params(&c, operation);
+    let receipt = report(&c, input.clone()).await;
+    assert_eq!(receipt["replay"]["state"], "held", "{receipt}");
+    // The queue gate in the incident was opened on the published PR
+    // before it merged. Our fixture starts with an already closed PR.
+    sqlx::query("UPDATE delivery_admission_holds SET activation=$1 WHERE hold_id=$2")
+        .bind(json!({"result_id":c.id.report_id,"pull_request":32,"published_head":c.id.head}))
+        .bind(hold)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    let (status, released) = command(
+        &c.env.f.state,
+        "task.delivery.release",
+        json!({
+            "operation_id":Uuid::new_v4(),"project_id":c.id.project_id,"task_id":c.id.task_id,
+            "hold_id":hold,"result_id":c.id.report_id,"pull_request":32,
+            "published_head":c.id.head,"evidence":"Reviewed exact merge"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{released}");
+    sqlx::raw_sql(
+        "CREATE FUNCTION lose_waiting_origin() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+        IF NEW.command_name='pull_request.merge'
+        THEN NEW.request=NEW.request-'external_merge_replay'; END IF;
+        RETURN NEW; END $$;
+        CREATE TRIGGER lose_origin BEFORE INSERT ON playbook_host_operations
+        FOR EACH ROW EXECUTE FUNCTION lose_waiting_origin();",
+    )
+    .execute(&c.pool)
+    .await
+    .unwrap();
+    let mut waiting = None;
+    for _ in 0..32 {
+        driver.quantum().await.unwrap();
+        waiting=sqlx::query_scalar::<_,Uuid>("SELECT operation_id FROM playbook_host_operations WHERE command_name='pull_request.merge' AND status='running' AND request->>'delivery_admission_waited'='true' AND NOT request?'external_merge_replay'").fetch_optional(&c.pool).await.unwrap();
+        if waiting.is_some() {
+            break;
+        }
+    }
+    let waiting = waiting.expect("legacy child waits for the released queue hold");
+    let before = events(&c).await;
+    assert_eq!(before.len(), 1);
+    assert!(c.env.holds_task().await);
+    driver.stop().await.unwrap();
+    let driver = start_driver(service, &url).await;
+    driver.recover().await.unwrap();
+    let decision_id = pending_review(&c).await;
+    due_again(&c, waiting).await;
+    driver.quantum().await.unwrap();
+    let still_waiting:bool=sqlx::query_scalar("SELECT status='running' AND observed_at_ms IS NOT NULL FROM playbook_host_operations WHERE operation_id=$1").bind(waiting).fetch_one(&c.pool).await.unwrap();
+    assert!(still_waiting, "pending owner decision must prevent replay");
+    assert_eq!(c.env.writes.load(Ordering::SeqCst), 0);
+    sqlx::query("UPDATE human_decision_requests SET state='cancelled',decision_revision=2 WHERE decision_id=$1")
+        .bind(decision_id).execute(&c.pool).await.unwrap();
+
+    due_again(&c, waiting).await;
+    for _ in 0..32 {
+        driver.quantum().await.unwrap();
+        if !c.env.holds_task().await {
+            break;
+        }
+    }
+    let result:Vec<(Uuid,String,bool)>=sqlx::query_as("SELECT operation_id,status, request ?| array['queue_enqueue','delivery_admission_started'] FROM playbook_host_operations WHERE command_name='pull_request.merge'").fetch_all(&c.pool).await.unwrap();
+    assert_eq!(result, vec![(waiting, "merged".into(), false)]);
+    assert_eq!(events(&c).await, before);
+    assert_eq!(report(&c, input).await["receipt"], receipt["receipt"]);
+    assert_eq!(c.env.writes.load(Ordering::SeqCst), 1);
+    assert!(!c.env.holds_task().await);
+    driver.stop().await.unwrap();
+}
+
+async fn pending_review(c: &Case) -> Uuid {
+    let subject = "d".repeat(64);
+    let decision_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO review_subjects(subject_digest,report_id,project_id,workspace_id,task_id,sealed_version,key_id,nonce,ciphertext)
+                 VALUES($1,$2,$3,$4,$5,1,'fixture',decode(repeat('00',12),'hex'),decode(repeat('00',16),'hex'))")
+        .bind(&subject).bind(c.id.report_id).bind(c.id.project_id).bind(c.env.f.selection.lineage.workspace_id).bind(c.id.task_id)
+        .execute(&c.pool).await.unwrap();
+    sqlx::query("INSERT INTO human_decision_requests(decision_id,requester_id,operation_id,request_digest,subject_digest,decision_revision,state,expires_at_ms,sealed_version,key_id,nonce,ciphertext)
+                 VALUES($1,$2,$3,repeat('a',64),$4,1,'pending',$5,1,'fixture',decode(repeat('00',12),'hex'),decode(repeat('00',16),'hex'))")
+        .bind(decision_id).bind(c.env.f.actor).bind(Uuid::new_v4()).bind(subject).bind(NOW as i64 + 60_000)
+        .execute(&c.pool).await.unwrap();
+    decision_id
+}
+
+// The fixture clock is fixed. Make the same operation due at the next poll.
+#[cfg(feature = "scoped_playbooks")]
+async fn due_again(c: &Case, operation: Uuid) {
+    sqlx::query("UPDATE playbook_host_operations SET observed_at_ms=NULL WHERE operation_id=$1")
+        .bind(operation)
+        .execute(&c.pool)
+        .await
+        .unwrap();
 }
