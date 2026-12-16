@@ -366,6 +366,25 @@ pub async fn gather(
     .bind(ROWS)
     .fetch_all(&mut *db)
     .await?;
+    let retry_inputs = sqlx::query_as::<
+        _,
+        (
+            Uuid,
+            Uuid,
+            i64,
+            sqlx::types::Json<aq_role_settings::refusals::OfferRefusal>,
+        ),
+    >(
+        "SELECT project_id,task_id,recorded_at_ms,refusal FROM task_offer_refusals
+         WHERE refusal->>'code'='policy_retry_input_missing'
+         ORDER BY recorded_at_ms,task_id LIMIT $1",
+    )
+    .bind(ROWS)
+    .fetch_all(&mut *db)
+    .await?
+    .into_iter()
+    .map(|(project, task, since, refusal)| (project, task, since, refusal.0))
+    .collect();
     #[cfg(feature = "project_environments")]
     let environments = environment_observations(db, worker_scope, now).await?;
     #[cfg(not(feature = "project_environments"))]
@@ -473,6 +492,7 @@ pub async fn gather(
         environments,
         waiting,
         context_truncated,
+        retry_inputs,
         completions,
         supervisors,
         retries,

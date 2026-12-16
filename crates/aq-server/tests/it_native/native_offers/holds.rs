@@ -138,6 +138,7 @@ async fn a_task_past_its_policy_max_attempts_is_held_visibly_once_and_other_work
     // The decision, made by the actual poll, twice (a replay): no offer, one hold, one comment.
     for _ in 0..2 {
         let (status, body) = poll(&c).await;
+        native_offer::assembled(&c).await;
         assert_eq!(status, 200, "{body}");
         assert!(offered_tasks(&body).is_empty(), "{body}");
     }
@@ -1123,6 +1124,7 @@ async fn an_owner_retry_overrides_the_never_granted_bound_and_the_task_is_offere
     assert_eq!((counts.never_granted, counts.max_never_granted), (1, 1));
     // The poll holds the task at the bound.
     let (status, body) = poll(&c).await;
+    native_offer::assembled(&c).await;
     assert_eq!(status, 200, "{body}");
     assert!(offered_tasks(&body).is_empty(), "{body}");
     owner_actions(&mut c).await;

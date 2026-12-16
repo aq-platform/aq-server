@@ -237,8 +237,9 @@ pub async fn compile(
         let mut conn = state.store.pool.acquire().await.map_err(crate::error::db)?;
         super::super::local_integration::active(&mut conn, context.revision.task_id).await?
     };
-    let policy_retry = if let Some(predecessor) = predecessor {
+    let policy_retry = {
         let mut conn = state.store.pool.acquire().await.map_err(crate::error::db)?;
+        // No predecessor means no retry input, even with retained blocker results.
         let retry = policy_retry::active(&mut conn, context.revision.task_id, predecessor).await?;
         if let Some(retry) = &retry {
             retry.check_scope(
@@ -249,8 +250,6 @@ pub async fn compile(
             )?;
         }
         retry.map(|retry| (retry.input, retry.pin))
-    } else {
-        None
     };
     if let Some(plan) = &integration {
         let raw = &context.context;
