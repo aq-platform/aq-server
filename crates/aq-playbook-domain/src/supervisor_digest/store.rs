@@ -479,7 +479,7 @@ pub async fn gather(
     let mut escalated = Vec::new();
     if let Some((bytes, paused)) = sqlx::query_as::<_, (Vec<u8>, Vec<Uuid>)>(
         "SELECT convert_to(ledger::text,'UTF8'), ARRAY(SELECT task_id FROM question_decisions
-         WHERE state='pending' AND task_id IS NOT NULL
+         WHERE state='pending' AND attempt_id IS NOT NULL
          UNION SELECT task_id FROM human_decision_requests JOIN review_subjects USING(subject_digest)
          WHERE state='pending') FROM supervisor_followthrough WHERE singleton"
     ).fetch_optional(&mut *db).await?
