@@ -273,10 +273,9 @@ the paired browser scenario. The server integration tests use real discovery,
 authentication, PostgreSQL and children, with a synthetic dashboard app bundle:
 
 ```sh
-export CARGO_TARGET_DIR=/tmp/aq-target
 # DATABASE_URL must point only at disposable PostgreSQL 17.
 cargo nextest run -p aq-server --locked --test it_dashboard -E 'test(/^dashboard_plugins::/)'
-cargo nextest run -p aq-server --locked --test it_playbook -E 'test(/^playbook_plugins::/)'
+cargo nextest run -p aq-server --locked --test it_playbook -E 'test(/^playbook_bridge::plugins::/)'
 cargo nextest run -p aq-playbook-host --locked --test catalog -E 'test(/^plugins::/)'
 ```
 
