@@ -10,6 +10,8 @@ pub(crate) mod enqueue;
 pub(crate) mod graph_actions;
 pub mod offer_waits;
 mod overview;
+#[cfg(feature = "project_environments")]
+pub mod placement;
 mod source_waits;
 pub(crate) mod task_execution;
 pub(crate) mod task_references;

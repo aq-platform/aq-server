@@ -238,6 +238,31 @@ async fn work_and_supervisor_recheck_the_worker_that_returns_with_the_exact_envi
         .await
         .unwrap();
 
+    // No worker has asked for work. A direct Work read and the independent
+    // inventory sweep must agree, including after the sweep restarts.
+    let task = c.env.lineage.task_id;
+    let before = readiness(&c).await;
+    assert_eq!(
+        before["reasons"][0]["code"], "no_node_has_environment",
+        "{before}"
+    );
+    let mut timestamps = vec![];
+    for _ in 0..2 {
+        let mut scan = aq_server::agent_access::human::placement::Sweep::default();
+        scan.tick(&c.env.env.state).await.unwrap();
+        let observed: (String,i64) = sqlx::query_as("SELECT refusal->>'code',recorded_at_ms FROM task_offer_refusals WHERE task_id=$1 AND project_id=$2")
+            .bind(task).bind(project).fetch_one(&pool).await.unwrap();
+        assert_eq!(observed.0, "no_node_has_environment");
+        timestamps.push(observed.1);
+    }
+    assert_eq!(timestamps[0], timestamps[1]);
+    let attempts: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM execution_attempts WHERE task_id=$1")
+            .bind(task)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(attempts, 0);
     let (status, body) = poll(&c).await;
     assert_eq!(status, 200, "{body}");
     assert!(offered(&body).is_empty(), "{body}");
@@ -425,6 +450,33 @@ async fn work_and_supervisor_recheck_the_worker_that_returns_with_the_exact_envi
         "{mail}"
     );
     assert!(mail.contains("Machine draining: 1"), "{mail}");
+
+    // The eligibility change was missed by any earlier sweep. The new
+    // process must clear this same wait before another worker polls.
+    let mut restarted = aq_server::agent_access::human::placement::Sweep::default();
+    restarted.tick(&c.env.env.state).await.unwrap();
+    assert!(
+        aq_role_settings::refusals::shown(&pool, task)
+            .await
+            .is_none()
+    );
+    // A different owner can record a new reason while placement is healthy.
+    let refusal = aq_role_settings::refusals::OfferRefusal::RouteApprovalMissing;
+    aq_role_settings::refusals::record(
+        &pool,
+        aq_role_settings::refusals::RefusedTask { task, project },
+        &refusal,
+        expires,
+    )
+    .await;
+    restarted.tick(&c.env.env.state).await.unwrap();
+    assert_eq!(
+        aq_role_settings::refusals::shown(&pool, task)
+            .await
+            .unwrap()["code"],
+        refusal.code()
+    );
+    aq_role_settings::refusals::clear(&pool, task).await;
 
     // The clock advance also aged the fixture's independent provider observation.
     let registry: i64 =

@@ -192,6 +192,22 @@ pub async fn check_checkpoint_recovery(state: &AppState) -> Result<(), AppError>
 pub async fn run(state: AppState, stop: watch::Receiver<bool>) {
     // A slow source read must not delay expiry, retry or delivery for other tasks.
     // Keep one cursor and one in-flight page. Shutdown drops any outstanding read.
+    #[cfg(feature = "project_environments")]
+    let placement_state = state.clone();
+    #[cfg(feature = "project_environments")]
+    let placements = async move {
+        let mut scan = crate::agent_access::human::placement::Sweep::default();
+        let mut ticks = tokio::time::interval(Duration::from_secs(3));
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticks.tick().await;
+            if let Err(error) = scan.tick(&placement_state).await {
+                tracing::warn!(?error, "placement scan deferred");
+            }
+        }
+    };
+    #[cfg(not(feature = "project_environments"))]
+    let placements = std::future::pending::<()>();
     let offer_state = state.clone();
     let refresh_offer_waits = async {
         let mut sweep = crate::agent_access::human::offer_waits::Sweep::default();
@@ -219,6 +235,7 @@ pub async fn run(state: AppState, stop: watch::Receiver<bool>) {
     tokio::select! {
         _ = evaluate_checkpoints => {},
         _ = refresh_offer_waits => {},
+        _ = placements => {},
         _ = run_housekeeping(state, stop) => {},
     }
 }
