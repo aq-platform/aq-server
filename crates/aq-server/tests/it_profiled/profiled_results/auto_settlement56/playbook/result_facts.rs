@@ -22,6 +22,26 @@ async fn platform_retry_owns_only_verified_stopped_result_and_spends_no_budget()
         true,
     ))
     .await;
+    let pool = f.db.pool().await;
+    let operation = Uuid::new_v4();
+    let project = f.selection.lineage.project_id;
+    let attempt = report.binding.attempt_id;
+    sqlx::query("INSERT INTO execution_attempt_slots(attempt_id,node_id,slot) VALUES($1,$2,1)")
+        .bind(attempt)
+        .bind(f.node.node_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let target = serde_json::json!({
+        "node_id": f.node.node_id, "slot": 1, "machine_id": "fixture",
+        "boot_id": f.node.boot_id, "expected_attempt_id": attempt,
+        "expected_generation": report.binding.assignment_generation,
+    });
+    sqlx::query("INSERT INTO worker_receipt_recoveries(operation_id,actor_id,project_id,node_id,target,reason,requested_at_ms,expires_at_ms,unavailable_reason)
+        VALUES($1,$2,$3,$4,$5,'interrupted replay',1,2,'receiver_unavailable')")
+        .bind(operation).bind(f.actor).bind(project).bind(f.node.node_id).bind(target)
+        .execute(&pool).await.unwrap();
+    drop(pool);
     let mut stopped = super::super::super::native_started::stop_request(&start);
     stopped.evidence.reason = StopReason::GuardianFailure;
     let auth = context(&f).await;
@@ -119,11 +139,82 @@ async fn platform_retry_owns_only_verified_stopped_result_and_spends_no_budget()
         scheduled.retained_source_receipt.id.as_str(),
         format!("aq.git-task-ref/{result}")
     );
+    // The receiver failure survives for audit. The later push proves custody
+    // without a transfer receipt, even while the result still holds its task.
+    let shown = aq_manual_sessions::receipt_recovery::show(&mut db, Some(project), operation)
+        .await
+        .unwrap_or_else(|error| panic!("receipt read failed: {} ({})", error.0, error.1));
+    assert_eq!(shown["blocker"], "receiver_unavailable");
+    assert_eq!(shown["current_attempt"]["receipts_reconciled"], false);
+    assert_eq!(shown["current_attempt"]["compute_released"], false);
+    sqlx::query("UPDATE execution_attempt_compute SET released=true WHERE attempt_id=$1")
+        .bind(attempt)
+        .execute(&mut *db)
+        .await
+        .unwrap();
+    let shown = aq_manual_sessions::receipt_recovery::show(&mut db, Some(project), operation)
+        .await
+        .unwrap_or_else(|error| panic!("receipt read failed: {} ({})", error.0, error.1));
+    let facts = &shown["current_attempt"];
+    assert_eq!(facts["receipts_reconciled"], true, "{shown}");
+    assert_eq!(facts["holds_task"], true);
+    assert_eq!(facts["git_head"], head);
+    assert_eq!(facts["report_id"], serde_json::json!(result));
     assert!(
         aq_profiled_state::result_reads::reworked_without_facts(&pool, None, 10)
             .await
             .unwrap()
             .is_empty()
+    );
+    use aq_manual_sessions::receipt_recovery::reconciled_gate;
+    let gate = Uuid::new_v4();
+    assert!(
+        reconciled_gate(&mut db, project, operation, gate)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    drop(db);
+    let mut tx = pool.begin().await.unwrap();
+    aq_profiled_state::replacement_sql::record_release(&mut tx, task, scheduled, NOW + 1)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let mut db = pool.acquire().await.unwrap();
+    let candidates = sqlx::query(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/stall/followthrough/holds.sql"
+    )))
+    .bind(NOW as i64)
+    .fetch_all(&mut *db)
+    .await
+    .unwrap();
+    use sqlx::Row as _;
+    assert!(
+        candidates
+            .iter()
+            .any(|r| r.get::<Uuid, _>("identity") == operation
+                && r.get::<String, _>("reason")
+                    == aq_stall_ladder::followthrough::holds::DRAFT_REVIEW)
+    );
+    let evidence = reconciled_gate(&mut db, project, operation, gate)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(evidence.contains(&result.to_string()) && evidence.contains(&head));
+    assert!(
+        reconciled_gate(&mut db, Uuid::new_v4(), operation, gate)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    sqlx::query("UPDATE worker_receipt_recoveries SET target=jsonb_set(target,'{boot_id}',to_jsonb($1::uuid)) WHERE operation_id=$2")
+        .bind(Uuid::new_v4()).bind(operation).execute(&mut *db).await.unwrap();
+    assert!(
+        reconciled_gate(&mut db, project, operation, gate)
+            .await
+            .unwrap()
+            .is_none()
     );
 }
 

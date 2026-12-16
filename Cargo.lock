@@ -317,6 +317,7 @@ dependencies = [
  "aq-admission 0.1.13",
  "aq-delivery",
  "aq-environment-templates",
+ "aq-machine-control",
  "aq-project-policy",
  "aq-protocol",
  "aq-role-settings",

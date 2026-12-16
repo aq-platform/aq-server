@@ -153,6 +153,9 @@ pub struct Observation {
     pub transitions: Vec<Transition>,
     pub edges: Vec<Edge>,
     pub tasks: Vec<TaskView>,
+    /// Open, ungated tasks with a current claim but neither a start nor stop receipt.
+    #[serde(default)]
+    pub awaiting_start: BTreeSet<Uuid>,
     /// Projects with an enabled supervisor of their own.
     pub supervised: BTreeSet<Uuid>,
     pub grants: Vec<Grant>,
@@ -298,6 +301,9 @@ pub struct Finding {
     pub next_action: String,
     pub next_check_ms: u64,
     pub opened_at_ms: u64,
+    /// Completed review of the current hold. Never a pickup or progress receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reviewed_at_ms: Option<u64>,
     pub failed_mechanisms: BTreeSet<String>,
     pub actions: Vec<ActionRecord>,
     pub escalation: Option<Missing>,
@@ -627,6 +633,7 @@ fn open(t: &Transition, now: u64, owner: Actor) -> Finding {
         next_action: "choose a recovery path".into(),
         next_check_ms: now,
         opened_at_ms: now,
+        last_reviewed_at_ms: None,
         failed_mechanisms: BTreeSet::new(),
         actions: Vec::new(),
         escalation: None,
@@ -748,18 +755,23 @@ pub fn step(ledger: &mut Ledger, obs: &Observation, policy: &Policy) -> Vec<Effe
             match a.state {
                 Some(TaskState::Completed | TaskState::Canceled | TaskState::PickedUp) => false,
                 Some(TaskState::Ready) => true,
+                Some(TaskState::Waiting) if obs.awaiting_start.contains(task) => true,
                 _ => !pickup || !settled,
             }
         });
         for (&task, &project) in &f.tracked_waiters {
-            if states.get(&task) == Some(&TaskState::Ready) {
+            let state = states.get(&task).copied();
+            let preparing = state == Some(TaskState::Waiting) && obs.awaiting_start.contains(&task);
+            if state == Some(TaskState::Ready) || preparing {
                 let a = f.affected.entry(task).or_insert(Affected {
                     project,
-                    state: Some(TaskState::Ready),
+                    state,
                     ready_at_ms: None,
                     picked_up_at_ms: None,
                 });
-                a.ready_at_ms.get_or_insert(now);
+                if !preparing {
+                    a.ready_at_ms.get_or_insert(now);
+                }
                 a.picked_up_at_ms = None;
             }
         }
@@ -991,7 +1003,7 @@ fn verify(f: &mut Finding, obs: &Observation, policy: &Policy, out: &mut Vec<Eff
         return;
     }
     f.next_check_ms = now.saturating_add(policy.pickup_ms);
-    // Reconciliation retained only currently ready and unplaced waiters.
+    // Unplaced tasks and live offers without a start receipt both need follow-up.
     let late: Vec<(Uuid, Option<Uuid>)> = f
         .affected
         .iter()
@@ -999,7 +1011,13 @@ fn verify(f: &mut Finding, obs: &Observation, policy: &Policy, out: &mut Vec<Eff
         .collect();
     let names: Vec<String> = late
         .iter()
-        .map(|(task, _)| format!("{task} (Ready)"))
+        .map(|(task, _)| {
+            if obs.awaiting_start.contains(task) {
+                format!("{task} (claimed, awaiting start receipt)")
+            } else {
+                format!("{task} (Ready)")
+            }
+        })
         .collect();
     f.next_action = format!("check why tasks are not picked up: {}", names.join(", "));
     // Not picked up in time: tell whoever owns each newly late task's

@@ -9,13 +9,14 @@ description = "Spec 0017: environment versions in the database and the one catal
 # Spec 0017: the whole crate, off by default (aq-server's `project_environments`).
 # With spec 0016's `/v1/git` route: the builder's fetch-only job grant, and
 # `aq environment try`'s checkpoint, `refs/heads/aq-try/<attempt>`.
-project_environments = ["dep:aq-project-policy", "dep:aq-role-settings", "dep:aq-protocol", "dep:aq-selection", "dep:axum", "dep:aq-delivery", "aq-delivery/environment_try", "dep:tokio", "dep:async-trait"]
+project_environments = ["dep:aq-machine-control", "dep:aq-project-policy", "dep:aq-role-settings", "dep:aq-protocol", "dep:aq-selection", "dep:axum", "dep:aq-delivery", "aq-delivery/environment_try", "dep:tokio", "dep:async-trait"]
 
 [dependencies]
 async-trait = { workspace = true, optional = true }
 aq-admission = { path = "../aq-admission", version = "=0.1.13" }
 aq-delivery = { path = "../aq-delivery", optional = true }
 aq-environment-templates = { path = "../aq-environment-templates" }
+aq-machine-control = { path = "../aq-machine-control", optional = true }
 aq-project-policy = { path = "../aq-project-policy", optional = true, features = ["project_environments"] }
 aq-protocol = { workspace = true, optional = true }
 aq-selection = { path = "../aq-selection", optional = true, features = ["project_environments"] }
