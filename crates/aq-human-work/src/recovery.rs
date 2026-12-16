@@ -113,6 +113,9 @@ pub async fn read(
                 action("delivery_policy_held")
             });
         }
+        if let Some(status) = r.get::<Option<&str>, _>("source_handoff") {
+            value["source_handoff"] = json!(status);
+        }
         stamp(&mut value, "last_progress_at", r.get("progress"));
         stamp(&mut value, "last_checked_at", r.get("last_checked_at_ms"));
         stamp(&mut value, "blocked_since", r.get("blocked_since"));

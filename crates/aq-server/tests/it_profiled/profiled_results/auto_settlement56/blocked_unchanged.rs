@@ -403,10 +403,30 @@ async fn a_missing_source_handoff_reaches_a_supervisor_once_without_expiring_the
     assert!(escalated.2["source_disposition"].is_null());
     assert!(escalated.3);
     assert!(escalated.5 > initial.5);
+    let inspect = async || {
+        aq_human_work::recovery::read(
+            &pool,
+            project,
+            task,
+            now,
+            &serde_json::json!({"state":"held"}),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    };
+    let before = inspect().await;
+    assert_eq!(before["source_handoff"], "no_matching_request", "{before}");
+    assert_eq!(before["action"], "inspect_source_handoff");
     f.time.store(escalated.4, Ordering::SeqCst);
     check_attempt_recovery(&f.state.clone()).await.unwrap();
     let next = read().await;
     assert!(next.3 && next.4 > escalated.4);
     assert_eq!(next.5, escalated.5);
     assert_eq!(next.2, escalated.2);
+    let after = inspect().await;
+    assert_eq!(after["last_progress_at"], before["last_progress_at"]);
+    assert_ne!(after["last_checked_at"], before["last_checked_at"]);
+    sqlx::query("UPDATE task_attempt_recovery SET evidence_checked=evidence_checked||'{\"report_revision\":\"stale\"}'::jsonb WHERE attempt_id=$1").bind(attempt).execute(&pool).await.unwrap();
+    assert!(inspect().await.get("source_handoff").is_none());
 }
