@@ -2564,3 +2564,60 @@ async fn a_task_level_hold_is_rechecked_even_after_a_verified_claim_release() {
     );
     assert_eq!(attempts(&c).await, 1);
 }
+
+#[tokio::test]
+async fn grouped_review_only_exposes_the_waiting_tasks_schedule() {
+    use serde_json::json;
+    let (c, _, _) = binding_changed().await;
+    let pool = &c.env.env.pool;
+    let task = c.env.lineage.task_id;
+    let project = c.env.lineage.project_id;
+    let root = Uuid::new_v4();
+    let other = Uuid::new_v4();
+    let now = (c.env.env.state.clock)().timestamp_millis();
+    let finding = json!({
+        "cause":{"mechanism":"hold_review","task":root,"project":other,"state":"private_reason"},
+        "owner":{"kind":"project_supervisor","project":other},
+        "status":{"kind":"recovering"}, "next_check_ms":now+60000,
+        "affected":{(task.to_string()):{"project":project,"state":"waiting"}}
+    });
+    for (target, status, phase, action) in [
+        (other, "recovering", "waiting", None),
+        (project, "resolved", "waiting", None),
+        (project, "recovering", "picked_up", None),
+        (
+            project,
+            "recovering",
+            "waiting",
+            Some("review_prerequisite"),
+        ),
+        (project, "escalated", "waiting", Some("review_prerequisite")),
+    ] {
+        let mut row = finding.clone();
+        row["affected"][task.to_string()]["project"] = json!(target);
+        row["affected"][task.to_string()]["state"] = json!(phase);
+        row["status"]["kind"] = json!(status);
+        sqlx::query(
+            "INSERT INTO supervisor_followthrough(singleton,ledger) VALUES(true,$1)
+                     ON CONFLICT(singleton) DO UPDATE SET ledger=excluded.ledger",
+        )
+        .bind(json!({"findings":{(root.to_string()):row}}))
+        .execute(pool)
+        .await
+        .unwrap();
+        let view = work(&c, task).await;
+        assert_eq!(view["recovery"]["action"].as_str(), action, "{view}");
+        if action.is_some() {
+            let owner = if status == "escalated" {
+                "global_supervisor"
+            } else {
+                "project_supervisor"
+            };
+            assert_eq!(view["recovery"]["owner"], owner);
+            assert!(view["recovery"]["next_check_at"].is_string());
+        }
+        for private in [root.to_string(), other.to_string(), "private_reason".into()] {
+            assert!(!view.to_string().contains(&private));
+        }
+    }
+}

@@ -473,24 +473,16 @@ pub(crate) async fn review(
     project: Uuid,
     task: Uuid,
 ) -> Result<Option<Value>, AppError> {
-    let row: Option<(String, String, i64)> = sqlx::query_as(
-        "SELECT CASE WHEN value#>>'{status,kind}'='escalated' THEN 'global_supervisor'
-                     ELSE value#>>'{owner,kind}' END,
-                value#>>'{cause,state}', (value->>'next_check_ms')::bigint
-         FROM supervisor_followthrough, jsonb_each(ledger->'findings')
-         WHERE singleton AND value#>>'{cause,mechanism}'='hold_review'
-           AND value#>>'{cause,project}'=$1 AND value#>>'{cause,task}'=$2
-           AND value#>>'{status,kind}' IN ('recovering','escalated')
-         ORDER BY 3 LIMIT 1",
-    )
-    .bind(project.to_string())
-    .bind(task.to_string())
-    .fetch_optional(pool)
-    .await
-    .map_err(crate::error::db)?;
+    let row: Option<(String, String, i64)> = sqlx::query_as(include_str!("review_schedule.sql"))
+        .bind(project.to_string())
+        .bind(task.to_string())
+        .fetch_optional(pool)
+        .await
+        .map_err(crate::error::db)?;
     Ok(row.and_then(|(owner,reason,ms)| {
         let next=DateTime::<Utc>::from_timestamp_millis(ms)?;
         let action=match reason.as_str() {
+            "upstream"=>"review_prerequisite",
             "replacement_project_revision_changed"=>"review_project_revision",
             "policy"|"delivery_policy_held"=>"review_delivery_policy",
             "not_mergeable"=>"verify_pull_request_and_checks",

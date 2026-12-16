@@ -199,6 +199,18 @@ fn matches(admitted: &Admitted, environment: &str) -> bool {
     }
 }
 
+async fn inventory(pool: &PgPool, now_ms: i64) -> sqlx::Result<Vec<Value>> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT h->'environment'
+         FROM intelligence_node_snapshots s,
+              jsonb_array_elements(s.snapshot->'harnesses') h
+         WHERE (s.snapshot->>'expires_at_ms')::bigint > $1",
+    )
+    .bind(now_ms)
+    .fetch_all(pool)
+    .await
+}
+
 /// Capabilities provided by environments that an unexpired worker inventory
 /// lists and this project permits. Require the exact definition digest, as placement does.
 pub async fn live_services(
@@ -207,15 +219,7 @@ pub async fn live_services(
     binding: &ProjectBinding,
     now_ms: i64,
 ) -> sqlx::Result<std::collections::BTreeSet<String>> {
-    let environments: Vec<Value> = sqlx::query_scalar(
-        "SELECT DISTINCT h->'environment'
-         FROM intelligence_node_snapshots s,
-              jsonb_array_elements(s.snapshot->'harnesses') h
-         WHERE (s.snapshot->>'expires_at_ms')::bigint > $1",
-    )
-    .bind(now_ms)
-    .fetch_all(pool)
-    .await?;
+    let environments = inventory(pool, now_ms).await?;
     Ok(environments
         .into_iter()
         .filter_map(|value| serde_json::from_value::<ArtifactRef>(value).ok())
@@ -264,6 +268,25 @@ pub async fn served(
     })
 }
 
+async fn live_fits(
+    pool: &PgPool,
+    catalog: &Catalog<'_>,
+    required: &[String],
+    now_ms: i64,
+) -> sqlx::Result<std::collections::BTreeSet<String>> {
+    let mut fits = std::collections::BTreeSet::new();
+    for definition in inventory(pool, now_ms).await? {
+        if let Ok(listed) = serde_json::from_value::<ArtifactRef>(definition)
+            && catalog.serves(&listed, required)
+        {
+            let id = listed.id.as_str();
+            fits.insert(id.to_owned());
+            fits.insert(format!("{id}@{}", listed.version.as_str()));
+        }
+    }
+    Ok(fits)
+}
+
 /// Spec 0017 §5.4: the default rule of [`env::place`], fed the profile's pin,
 /// the environment the `predecessor` attempt ran in or else the one the
 /// router chose (`routed`), and what the catalog's definitions provide. `Err`
@@ -275,7 +298,7 @@ pub async fn place(
     binding: &ProjectBinding,
     pinned: Option<&str>,
     routed: Option<&str>,
-    metadata: &Value,
+    needs: &[String],
     predecessor: Option<Uuid>,
     services: &[String],
     now_ms: i64,
@@ -291,41 +314,34 @@ pub async fn place(
         },
         None => None,
     };
-    // An offline provider must not win over a live alternative just because
-    // both definitions provide the requested service. Live means a node lists
-    // the exact definition (digest included) that provides the services.
-    let mut live = std::collections::BTreeSet::new();
-    if !services.is_empty() {
-        for environment in &binding.allowed_environments {
-            if served(pool, catalog, environment, services, now_ms).await {
-                live.insert(environment.as_str());
-            }
-        }
-    }
+    let anchor = kept.as_deref().or(routed);
+    let fixed = || env::FixedEnvironments {
+        pinned,
+        kept: anchor,
+    };
+    let free = pinned.is_none() && anchor.is_none();
+    // Only a workspace service can justify changing a fixed environment.
+    // When placement is free, prefer a live definition covering every label.
+    // Use one inventory read across the project's allowed environments.
+    let required = if free { needs } else { services };
+    let live = if required.is_empty() {
+        None
+    } else {
+        live_fits(pool, catalog, required, now_ms).await.ok()
+    };
     let provides = |e: &str| {
         let mut labels = catalog.provides(e);
-        if !services.is_empty() && !live.contains(e) {
-            labels.retain(|label| !services.contains(label));
+        if live.as_ref().is_some_and(|set| !set.contains(e)) {
+            labels.retain(|label| !required.contains(label));
         }
         labels
     };
-    let needs = env::needs(metadata);
-    let fixed = || env::FixedEnvironments {
-        pinned,
-        kept: kept.as_deref().or(routed),
-    };
-    let placed = env::place_with_services(binding, fixed(), &needs, services, provides);
-    // With no live provider, the task is still placed in the environment that
-    // provides its services, so it waits for a node that runs it
-    // (`no_node_has_environment`) instead of running without them.
-    let placed = match placed {
-        Err(missing) if missing.missing.iter().any(|label| services.contains(label)) => {
-            let provides = |e: &str| catalog.provides(e);
-            env::place_with_services(binding, fixed(), &needs, services, provides)
-                .map_err(|_| missing)
-        }
-        placed => placed,
-    };
+    // No complete live match: retain the catalog's actual missing labels
+    // or wait for the selected definition to appear on a worker.
+    let placed =
+        env::place_with_services(binding, fixed(), needs, services, provides).or_else(|_| {
+            env::place_with_services(binding, fixed(), needs, services, |e| catalog.provides(e))
+        });
     placed.map_err(
         |env::Missing {
              environment,
