@@ -2,7 +2,9 @@
 mod commands;
 
 use crate::{AppState, authz::CurrentUser, config::Config};
-use aq_dashboard_contract::files::{open_at, plugin_mime as mime, read_path as read};
+use aq_dashboard_contract::files::{
+    plugin_directories, plugin_etag, plugin_mime as mime, read_path as read,
+};
 use aq_playbook_host::{model::Registry, plugins::Plugins};
 use axum::{
     Json, Router,
@@ -12,8 +14,7 @@ use axum::{
     response::IntoResponse,
     routing::get,
 };
-use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, fs::File, os::unix::fs::OpenOptionsExt, sync::Arc};
+use std::{collections::BTreeMap, fs::File, sync::Arc};
 
 #[derive(Clone, Debug)]
 pub(crate) struct Startup {
@@ -40,19 +41,8 @@ pub(crate) fn startup(
 }
 impl Startup {
     pub(crate) fn new(plugins_dir: &std::path::Path, plugins: Plugins, registry: Registry) -> Self {
-        let root = File::options()
-            .read(true)
-            .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
-            .open(plugins_dir)
-            .ok();
-        let directories = plugins
-            .dashboards()
-            .filter_map(|dashboard| {
-                let package = open_at(root.as_ref()?, &dashboard.name, true).ok()?;
-                let directory = open_at(&package, "dashboard", true).ok()?;
-                Some((dashboard.name.clone(), directory))
-            })
-            .collect();
+        let directories =
+            plugin_directories(plugins_dir, plugins.dashboards().map(|p| p.name.as_str()));
         Self {
             plugins: Arc::new(plugins),
             registry: Arc::new(registry),
@@ -119,16 +109,13 @@ pub(crate) fn routes(startup: &Startup) -> Router<AppState> {
                         let Some(bytes) = bytes else {
                             return not_found();
                         };
-                        let etag = format!("\"{}\"", hex::encode(Sha256::digest(&bytes)));
-                        let matched = parts
-                            .headers
-                            .get(header::IF_NONE_MATCH)
-                            .and_then(|h| h.to_str().ok())
-                            .is_some_and(|h| {
-                                h.split(',')
-                                    .map(str::trim)
-                                    .any(|v| v == "*" || v.strip_prefix("W/").unwrap_or(v) == etag)
-                            });
+                        let (etag, matched) = plugin_etag(
+                            &bytes,
+                            parts
+                                .headers
+                                .get(header::IF_NONE_MATCH)
+                                .and_then(|h| h.to_str().ok()),
+                        );
                         let mut response = if matched {
                             StatusCode::NOT_MODIFIED.into_response()
                         } else {
