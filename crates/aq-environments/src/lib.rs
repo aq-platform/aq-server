@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 mod agent;
 mod harnesses;
+pub mod hosted;
 pub use harnesses::{Running, boot_adapter, listed};
 pub mod commands;
 pub mod git;
@@ -209,15 +210,29 @@ pub struct WorkerScope<'a> {
     pub harnesses: Option<&'a [String]>,
 }
 
+struct Entry {
+    node: Uuid,
+    boot: Uuid,
+    harness: Value,
+}
+
 async fn inventory(pool: &PgPool, scope: WorkerScope<'_>, now_ms: i64) -> sqlx::Result<Vec<Value>> {
+    Ok(entries(pool, scope, now_ms)
+        .await?
+        .into_iter()
+        .map(|entry| entry.harness["environment"].clone())
+        .collect())
+}
+
+async fn entries(pool: &PgPool, scope: WorkerScope<'_>, now_ms: i64) -> sqlx::Result<Vec<Entry>> {
     let cutoff = now_ms.saturating_sub(
         i64::try_from(scope.offline_after_secs)
             .unwrap_or(i64::MAX)
             .saturating_mul(1000),
     );
     let mut db = pool.acquire().await?;
-    let rows: Vec<(Uuid, Value)> = sqlx::query_as(
-        "SELECT n.id, s.snapshot->'harnesses'
+    let rows: Vec<(Uuid, Uuid, Value)> = sqlx::query_as(
+        "SELECT n.id, s.boot_id, s.snapshot->'harnesses'
          FROM intelligence_node_snapshots s
          JOIN nodes n ON n.id=s.node_id
          JOIN execution_nodes e ON e.node_id=n.id AND e.state#>>'{identity,boot_id}'=s.boot_id::text
@@ -233,7 +248,7 @@ async fn inventory(pool: &PgPool, scope: WorkerScope<'_>, now_ms: i64) -> sqlx::
     .fetch_all(&mut *db)
     .await?;
     let mut listed = Vec::new();
-    for (node, harnesses) in rows {
+    for (node, boot, harnesses) in rows {
         if !scope.binding.eligible_node(scope.projects, node)
             || aq_machine_control::offer_hold(&mut db, node)
                 .await
@@ -247,7 +262,11 @@ async fn inventory(pool: &PgPool, scope: WorkerScope<'_>, now_ms: i64) -> sqlx::
                 .harnesses
                 .is_none_or(|allowed| allowed.iter().any(|name| h["harness"] == *name))
             {
-                listed.push(h["environment"].clone());
+                listed.push(Entry {
+                    node,
+                    boot,
+                    harness: h.clone(),
+                });
             }
         }
     }
