@@ -1,0 +1,11 @@
+name = "example"
+version = "1.0.0"
+protocol = "aq.plugin/1"
+exe = "bin/example"
+contracts = "contracts/registry.json"
+notes = "contracts/notes.json"
+
+[dashboard]
+entry = "dashboard/index.js"
+host_api = 1
+commands = ["ext.example.lookup"]

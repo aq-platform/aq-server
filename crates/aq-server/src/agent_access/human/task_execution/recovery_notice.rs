@@ -5,7 +5,8 @@ use crate::{
     error::AppError,
     profiled_execution::{replacement, settlement},
 };
-use aq_machine_control::{failed_checkpoint::Gap, holds};
+use aq_human_work::recovery::notice::{Action, action};
+use aq_machine_control::holds;
 use serde_json::{Value, json};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
@@ -20,86 +21,6 @@ pub(crate) fn available(_state: &AppState) -> bool {
     return _state.store.fixture_profile.is_none_or(|v| v >= FORMAT);
     #[cfg(not(feature = "test-support"))]
     true
-}
-
-#[derive(Clone, Copy)]
-struct Action {
-    owner: &'static str,
-    name: &'static str,
-    request: &'static str,
-}
-
-fn action(blocker: &str, delivery: bool) -> Option<Action> {
-    let (owner, name, request) = match blocker {
-        "replacement_effects_unreconciled" | "failed_checkpoint_effects_outstanding"
-            if !delivery =>
-        {
-            (
-                "aq_worker",
-                "reconcile_worker_effects",
-                "Ask the worker to inspect the original retained workspace and reconcile the attempt's outstanding operations against their receipts.",
-            )
-        }
-        "replacement_effects_unreconciled"
-        | "failed_checkpoint_effects_outstanding"
-        | "replacement_delivery_effects_pending"
-        | "failed_checkpoint_delivery_recorded" => (
-            "delivery_playbook",
-            "reconcile_delivery_effects",
-            "Ask delivery to reconcile the original publication and operation receipts for this result.",
-        ),
-        aq_machine_control::fresh::HOLD => (
-            "project_supervisor",
-            "review_project_revision",
-            "Check the current project binding against the original source and delivery evidence. Reconcile existing work first. A fresh start requires an explicit decision under the new binding. Never reuse old approval.",
-        ),
-        "source_unavailable" => (
-            "project_supervisor",
-            "inspect_unavailable_source",
-            "Source custody was not established within the reconcile window. Inspect the stopped result and resolve its protected effects or owner gates before explicitly abandoning the old lineage; do not reuse unproven partial work.",
-        ),
-        "replacement_prior_execution_uncertain" => (
-            "aq_worker",
-            "verify_stop",
-            "Ask the worker to verify the original execution and recover its stop receipt.",
-        ),
-        "replacement_source_retention_unknown" => (
-            "aq_worker",
-            "verify_retained_source",
-            "Ask the worker to locate the original retained workspace and verify its source receipt.",
-        ),
-        "replacement_lineage_history_unknown" => (
-            "aq_operator",
-            "recover_attempt_history",
-            "Recover the unavailable original attempt history.",
-        ),
-        "owner_retry_evidence_wait_expired" => (
-            "project_supervisor",
-            "inspect_retry_evidence",
-            "Inspect the stopped result, retained workspace and operation receipts to identify the missing proof.",
-        ),
-        // Task 0890c907-cb15-4970-91bc-20261210e734: the wait is the result's publication.
-        "replacement_publication_redispatch_pending" | "replacement_publication_unreachable" => (
-            "project_supervisor",
-            "inspect_publication",
-            "Inspect the result's publication with result.publication.show. When its target is reachable, result.publication.redispatch queues it again; an owner retry of this attempt starts a new one instead.",
-        ),
-        code if holds::is_budget_hold(code) => (
-            "project_supervisor",
-            "inspect_retry_exhaustion",
-            "Review the exhausted retry budget and the latest evidence for this attempt. If a further retry is warranted, obtain an explicit retry decision for this failure.",
-        ),
-        code => {
-            let gap = Gap::from_code(code)?;
-            let (owner, name, request) = gap.explain();
-            (owner, name, request)
-        }
-    };
-    Some(Action {
-        owner,
-        name,
-        request,
-    })
 }
 
 /// Called after the ordinary offer path has blocked an attempt. An active
@@ -283,8 +204,7 @@ pub(crate) async fn deliver(state: &AppState) -> Result<(), AppError> {
     } else {
         None
     };
-    let source_expired = still_current
-        && row.get::<bool, _>("source_interrupted")
+    let source_overdue = still_current
         && report.is_some()
         && row.get::<Option<String>, _>("stop_receipt").is_some()
         && row.get::<Option<String>, _>("source_receipt").is_none()
@@ -294,8 +214,9 @@ pub(crate) async fn deliver(state: &AppState) -> Result<(), AppError> {
                 now_ms.saturating_sub(at)
                     >= crate::profiled_execution::disposition::SOURCE_RECONCILE_MS
             });
+    let source_expired = source_overdue && row.get::<bool, _>("source_interrupted");
     let revision = row.get::<Option<String>, _>("report_revision");
-    let evidence = json!({
+    let mut evidence = json!({
         "report_id": report, "report_revision": revision,
         "source_disposition": source_expired.then_some("source_unavailable"),
         "authority_revision": row.get::<Option<i64>, _>("authority_revision"),
@@ -304,9 +225,27 @@ pub(crate) async fn deliver(state: &AppState) -> Result<(), AppError> {
         "effects_receipt": row.get::<Option<String>, _>("effects_receipt"),
         "delivery_pending": row.get::<bool, _>("delivery_pending"),
     });
+    // Escalate only the handoff. A timeout does not expire custody,
+    // settle the claim or grant any authority to retry.
+    let missed = source_overdue
+        && !source_expired
+        && blocker == Some("replacement_source_retention_unknown");
+    if missed {
+        let status = aq_manual_sessions::receipt_recovery::source_handoff(
+            pool,
+            check.attempt,
+            check.project,
+            now_ms,
+        )
+        .await
+        .map_err(crate::error::db)?;
+        evidence["source_handoff"] = json!(status);
+    }
     let plan = blocker.and_then(|code| {
         let owner_action = if source_expired {
             "source_unavailable"
+        } else if missed {
+            "missed_source_handoff"
         } else {
             code
         };
@@ -324,8 +263,13 @@ async fn finish(
 ) -> Result<(), AppError> {
     let db = crate::error::db;
     let changed = plan.is_some_and(|(blocker, action)| {
+        // Correct legacy policy advice in place. A wording migration alone
+        // must not send a second notice for the same evidence.
+        let renamed = blocker == "delivery_policy_held"
+            && check.action == "inspect_retry_exhaustion"
+            && action.name == "review_delivery_policy";
         check.blocker != blocker
-            || check.action != action.name
+            || (!renamed && check.action != action.name)
             || check.evidence.as_ref() != Some(&evidence)
     });
     let next = plan.map(|_| {

@@ -1316,9 +1316,15 @@ fn protected_holds_get_bounded_review_without_retry_or_notice_loops() {
             .contains("existing decision")
     );
     ledger.settle(initial[0].id(), Outcome::Done, obs.now_ms);
-    obs.now_ms += 5 * MIN;
+    let first = obs.now_ms;
+    obs.now_ms += MIN;
+    assert!(step(&mut ledger, &obs, &p).is_empty());
+    assert_eq!(ledger.findings[&id].last_reviewed_at_ms, Some(first));
+    obs.now_ms += 4 * MIN;
     assert!(step(&mut ledger, &obs, &p).is_empty());
     let mut ledger = Ledger::from_bytes(&ledger.to_bytes()).unwrap();
+    assert_eq!(ledger.findings[&id].last_reviewed_at_ms, Some(obs.now_ms));
+    assert_eq!(ledger.findings[&id].cause.since_ms, T0);
     obs.now_ms += 25 * MIN;
     let late = step(&mut ledger, &obs, &p);
     assert!(matches!(
@@ -1413,4 +1419,69 @@ fn a_verified_merge_with_a_new_graph_refusal_supersedes_the_old_review() {
     assert_eq!(ledger.findings[&old].notices, 1);
     assert_eq!(ledger.findings[&new].escalations, 1);
     assert!(ledger.findings[&new].actions.is_empty());
+}
+
+#[test]
+fn reconciled_receipt_draft_stays_visible_across_scans_and_restart_until_pickup() {
+    let mut ledger = Ledger::default();
+    let reason = holds::DRAFT_REVIEW;
+    let scans = (30..35).map(|n| T0 + n * MIN).collect::<Vec<_>>();
+    let selected: Vec<_> = scans
+        .iter()
+        .copied()
+        .filter(|&now| holds::inspect_candidate(&ledger, A1, reason, now))
+        .collect();
+    assert_eq!(selected.len(), 1);
+    assert!(
+        scans
+            .iter()
+            .all(|&now| holds::inspect_candidate(&ledger, A1, "policy", now))
+    );
+    let mut obs = Observation {
+        now_ms: selected[0],
+        ..Default::default()
+    };
+    obs.supervised.insert(SERVER);
+    obs.transitions.push(holds::review(
+        SERVER,
+        A1,
+        B,
+        reason.into(),
+        T0,
+        "draft B, retained head".into(),
+    ));
+    let id = finding_id(&obs.transitions[0]);
+    let p = Policy::v1();
+    let initial = step(&mut ledger, &obs, &p);
+    assert!(matches!(initial.as_slice(), [Effect::Notify { .. }]));
+    assert!(
+        ledger.findings[&id]
+            .next_action
+            .contains("worker.receipt_recovery.show")
+    );
+    ledger.settle(initial[0].id(), Outcome::Done, obs.now_ms);
+    let mut ledger = Ledger::from_bytes(&ledger.to_bytes()).unwrap();
+    for _ in 0..5 {
+        obs.now_ms += MIN;
+        assert!(holds::inspect_candidate(&ledger, A1, reason, obs.now_ms));
+        assert!(step(&mut ledger, &obs, &p).is_empty());
+    }
+    assert!(ledger.findings[&id].actions.is_empty());
+    obs.transitions.clear();
+    obs.tasks.push(TaskView {
+        project: SERVER,
+        task: A1,
+        state: TaskState::of(WaiterFacts::default()),
+    });
+    step(&mut ledger, &obs, &p);
+    assert!(matches!(
+        ledger.findings[&id].status,
+        Status::Verifying { .. }
+    ));
+    set(&mut obs, A1, TaskState::PickedUp);
+    step(&mut ledger, &obs, &p);
+    assert!(matches!(
+        ledger.findings[&id].status,
+        Status::Resolved { .. }
+    ));
 }

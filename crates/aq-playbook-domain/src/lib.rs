@@ -655,3 +655,7 @@ fn grant_actor_recognizes_only_canonical_enabled_project_scopes() {
         assert!(grant_actor(&grant).is_err());
     }
 }
+
+#[cfg(feature = "project_environments")]
+pub mod placement_preflight;
+pub mod workspace_scope;

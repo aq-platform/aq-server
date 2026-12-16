@@ -557,3 +557,5 @@ async fn plugin_deep_links_serve_spa_and_errors_stay_errors() {
         }
     }
 }
+
+mod commands;

@@ -1,4 +1,6 @@
 //! Work inspector recovery information. A verification time is not progress.
+pub mod notice;
+
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
 use sqlx::{PgPool, Row};
@@ -14,14 +16,41 @@ fn stamp(value: &mut Value, key: &str, ms: Option<i64>) {
     }
 }
 
+const DRAFT_REVIEW: &str = "reconciled_receipts_draft_dependency";
+
+fn review_subject(project: Uuid, identity: Uuid, reason: &str) -> String {
+    Uuid::new_v5(
+        &identity,
+        format!("aq.hold-review/{project}/{reason}").as_bytes(),
+    )
+    .to_string()
+}
+
+// Match the observer's first visible, unsatisfied local draft. A replacement
+// gate must never inherit an escalation against the old one.
+fn draft_subject(project: Uuid, readiness: &Value) -> Option<String> {
+    if readiness["state"] != "waiting" {
+        return None;
+    }
+    let gate = readiness["blockers"]
+        .as_array()?
+        .iter()
+        .filter(|b| b["satisfied"] == false && b["task_state"] == "draft")
+        .filter_map(|b| b["id"].as_str()?.parse::<Uuid>().ok())
+        .min()?;
+    Some(review_subject(project, gate, DRAFT_REVIEW))
+}
+
 fn action(reason: &str) -> &'static str {
     match reason {
+        DRAFT_REVIEW => "review_draft_after_receipt_reconciliation",
         "upstream" => "review_prerequisite",
         "merged_graph_version_conflict" => "review_merged_work_against_current_task_version",
         "merged_policy_review" => "review_policy_for_verified_merge",
         "replacement_project_revision_changed" => "review_project_revision",
         "policy" | "delivery_policy_held" => "review_delivery_policy",
         "not_mergeable" => "verify_pull_request_and_checks",
+        "stall_quarantined" => "verify_disposition_and_protected_delivery",
         "stopped_claim" => "reconcile_stopped_attempt",
         "route_tool_unavailable" | "hosted_workspace_capacity_unavailable" => {
             "verify_environment_and_worker"
@@ -31,14 +60,14 @@ fn action(reason: &str) -> &'static str {
     }
 }
 
-type Review = (String, String, i64, Option<i64>);
+type Review = (String, String, i64, Option<i64>, Option<i64>);
 
 pub async fn read(
     pool: &PgPool,
     project: Uuid,
     task: Uuid,
     now_ms: i64,
-    held: bool,
+    readiness: &Value,
 ) -> sqlx::Result<Option<Value>> {
     let row = sqlx::query(include_str!("recovery/attempt.sql"))
         .bind(project)
@@ -49,7 +78,18 @@ pub async fn read(
     let merged = row
         .as_ref()
         .and_then(|r| r.get::<Option<String>, _>("merged"));
-    let mut attempt = row.and_then(|r| {
+    // Match the same hold, report or stopped attempt as followthrough::holds::review.
+    // A previous escalation for this task alone conveys no current assignment.
+    let review_key = if readiness["state"] == "held" {
+        row.as_ref().map(|r| {
+            let identity: Uuid = r.get("identity");
+            let reason = merged.as_deref().unwrap_or_else(|| r.get("reason"));
+            (review_subject(project, identity, reason), reason)
+        })
+    } else {
+        draft_subject(project, readiness).map(|id| (id, DRAFT_REVIEW))
+    };
+    let mut attempt = row.as_ref().and_then(|r| {
         let next = time(r.get("next_check_at_ms"))?;
         let mut value = json!({
             "owner": r.get::<String, _>("owner"),
@@ -58,34 +98,57 @@ pub async fn read(
         });
         if let Some(id) = r.get::<Option<Uuid>, _>("decision_id") {
             value["owner_decision"] = json!(id);
+        } else if value["owner"] == "project_supervisor"
+            && r.get::<&str, _>("blocker") == "delivery_policy_held"
+            && matches!(
+                value["action"].as_str(),
+                Some("inspect_retry_exhaustion" | "review_delivery_policy")
+            )
+        {
+            // Existing schedules can still contain the old generic budget advice.
+            let reason = r.get::<Option<&str>, _>("delivery_reason");
+            value["action"] = json!(if reason == Some("not_mergeable") {
+                action("not_mergeable")
+            } else {
+                action("delivery_policy_held")
+            });
+        }
+        if let Some(status) = r.get::<Option<&str>, _>("source_handoff") {
+            value["source_handoff"] = json!(status);
         }
         stamp(&mut value, "last_progress_at", r.get("progress"));
         stamp(&mut value, "last_checked_at", r.get("last_checked_at_ms"));
         stamp(&mut value, "blocked_since", r.get("blocked_since"));
         Some(value)
     });
-    // Preserve actionable, current worker and owner handoffs. A verified
-    // merge can supersede generic retry advice when the ledger agrees.
-    if !held
-        || attempt
-            .as_ref()
-            .is_some_and(|v| merged.is_none() || v.get("owner_decision").is_some())
+    // Escalating a review does not replace a worker, delivery or owner handoff.
+    if (readiness["state"] != "held" && review_key.is_none())
+        || attempt.as_ref().is_some_and(|v| {
+            v["owner"] != "project_supervisor" || v.get("owner_decision").is_some()
+        })
     {
         return Ok(attempt);
     }
     let review: Option<Review> = sqlx::query_as(include_str!("recovery/review_schedule.sql"))
         .bind(project.to_string())
         .bind(task.to_string())
+        .bind(review_key.as_ref().map(|k| &k.0))
+        .bind(review_key.as_ref().map(|k| k.1))
         .fetch_optional(pool)
         .await?;
-    if let Some((owner, reason, ms, since)) = review
-        && (attempt.is_none() || merged.as_deref() == Some(reason.as_str()))
+    if let Some((owner, reason, ms, since, reviewed)) = review
+        && (attempt.is_none() || merged.is_some() || owner == "global_supervisor")
         && let Some(next) = time(ms)
     {
         let v = attempt.get_or_insert_with(|| json!({}));
         v["owner"] = json!(owner);
-        v["action"] = json!(action(&reason));
+        if merged.is_some() || v.get("action").is_none() {
+            v["action"] = json!(action(&reason));
+        }
         v["next_check_at"] = json!(next);
+        if v.get("last_checked_at").is_none() {
+            stamp(v, "last_checked_at", reviewed);
+        }
         if v.get("blocked_since").is_none() {
             stamp(v, "blocked_since", since);
         }

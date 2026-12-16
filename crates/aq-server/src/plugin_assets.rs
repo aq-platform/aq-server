@@ -1,4 +1,6 @@
-//! Read-only plugin routes over the single startup catalog decision.
+//! Plugin routes over the single startup catalog decision.
+mod commands;
+
 use crate::{AppState, authz::CurrentUser, config::Config};
 use aq_dashboard_contract::files::{open_at, plugin_mime as mime, read_path as read};
 use aq_playbook_host::{model::Registry, plugins::Plugins};
@@ -63,6 +65,7 @@ pub(crate) fn routes(startup: &Startup) -> Router<AppState> {
     let plugins = startup.plugins.clone();
     let directories = startup.directories.clone();
     Router::new()
+        .merge(commands::routes(startup.plugins.clone()))
         .route(
             "/api/plugins",
             get(move |_: CurrentUser, OriginalUri(uri): OriginalUri| {

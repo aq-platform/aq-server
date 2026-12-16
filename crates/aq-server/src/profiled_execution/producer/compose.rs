@@ -113,19 +113,23 @@ pub async fn compile(
     // A route cannot confer Git access or add a service to the reviewed
     // workspace. Verify the actual scope again when composing each offer.
     #[cfg(feature = "project_environments")]
-    let services = {
-        let mut needs = workspace.service_needs().to_vec();
-        if requirements.iter().any(|name| name == "browser")
-            && !needs.iter().any(|name| name == "browser")
-        {
-            needs.push("browser".into());
-        }
-        needs
-    };
+    let requested_environment = aq_playbook_domain::placement_preflight::requirements(
+        workspace,
+        metadata,
+        route,
+        &execution.harnesses,
+    );
     #[cfg(not(feature = "project_environments"))]
     let (environment, workspace_alternative) = {
         let _ = workspace;
         (execution.environment.clone(), false)
+    };
+    #[cfg(feature = "project_environments")]
+    let workers = aq_environments::WorkerScope {
+        binding,
+        projects: &state.config.projects,
+        offline_after_secs: state.config.workers.offline_after_secs,
+        harnesses: Some(&requested_environment.harnesses),
     };
     #[cfg(feature = "project_environments")]
     let postgres = crate::task_workspace_resume::hosted_environment(&binding.allowed_environments);
@@ -169,15 +173,12 @@ pub async fn compile(
             }
         }
         let routed = route.and_then(|r| r.e.as_deref());
-        let services = services.as_slice();
-        let mut needs = aq_project_policy::environments::needs(metadata);
-        needs.extend(services.iter().cloned());
-        needs.sort();
-        needs.dedup();
+        let services = requested_environment.services.as_slice();
+        let needs = requested_environment.needs;
         let placed = aq_environments::place(
             pool,
             &catalog,
-            binding,
+            workers,
             hosted.or(pinned),
             routed,
             &needs,
@@ -284,7 +285,10 @@ pub async fn compile(
                 && environment == postgres,
             // Placement checked the label. The digest check below filters
             // the selected worker's actual inventory, including on retries.
-            browser: services.iter().any(|s| s == "browser"),
+            browser: requested_environment
+                .services
+                .iter()
+                .any(|s| s == "browser"),
         };
         #[cfg(not(feature = "project_environments"))]
         let tools = RouteTools {
@@ -331,6 +335,8 @@ pub async fn compile(
     // The catalog may have advanced since the last worker inventory.
     // Check the selected harness against the whole task on one exact digest.
     #[cfg(feature = "project_environments")]
+    // Preserve candidates for the routing owner. Only that stage can
+    // distinguish a missing required harness from a provider quota wait.
     harnesses.retain(|h| needs.is_empty() || catalog.serves(&h.environment, &needs));
     #[cfg(feature = "project_environments")]
     if workspace.read_only_git || requirements.iter().any(|s| s == "postgres_17") {
@@ -352,14 +358,14 @@ pub async fn compile(
     harnesses.dedup_by(|a, b| a.harness == b.harness);
     #[cfg(feature = "project_environments")]
     if harnesses.is_empty() {
-        let (task, project) = (context.revision.task_id, binding.project_id);
+        let task = context.revision.task_id;
         let listed = (
             &catalog,
             environment.as_str(),
             needs.as_slice(),
             workspace.service_needs(),
         );
-        return Err(unlisted(state, task, project, listed).await);
+        return Err(unlisted(state, task, workers, listed).await);
     }
     if harnesses.is_empty() || harnesses.len() > 16 {
         return Err(refused("harness count outside 1..16"));
@@ -530,7 +536,7 @@ async fn hosted_unavailable(state: &AppState, task: Uuid, project: Uuid) -> AppE
 async fn unlisted(
     state: &AppState,
     task: Uuid,
-    project: Uuid,
+    workers: aq_environments::WorkerScope<'_>,
     (catalog, environment, needs, workspace): (
         &aq_environments::Catalog<'_>,
         &str,
@@ -539,10 +545,10 @@ async fn unlisted(
     ),
 ) -> AppError {
     let (pool, now) = (&state.store.pool, (state.clock)().timestamp_millis());
-    let listed = if needs.is_empty() {
-        aq_role_settings::environments::listed(pool, environment, now).await
-    } else {
-        aq_environments::served(pool, catalog, environment, needs, now).await
+    let project = workers.binding.project_id;
+    let Ok(listed) = aq_environments::served(pool, catalog, workers, environment, needs, now).await
+    else {
+        return AppError::Internal;
     };
     if listed {
         return AppError::Conflict(format!("{INELIGIBLE}environment_not_on_node"));
