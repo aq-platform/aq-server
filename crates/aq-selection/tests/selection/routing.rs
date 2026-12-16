@@ -104,6 +104,7 @@ fn owner(harnesses: &[&str], providers: &[&str]) -> Option<RouteLimits> {
         s: aq_routing::Source::Owner,
         n: 1,
         a: 0,
+        input_changed: false,
         e: None,
     };
     Some(route.limits())

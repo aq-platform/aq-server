@@ -310,6 +310,31 @@ async fn waiting(c: &Case) -> i64 {
         .unwrap()
 }
 
+#[tokio::test]
+async fn changed_router_inputs_refresh_once_before_the_first_attempt() {
+    let mut c = setup().await;
+    on_the_router(&mut c).await;
+    routing(&c, true).await;
+    route(&c, "standard-high", &[]);
+    let edit: aq_human_work::TaskEdit = serde_json::from_value(json!({
+        "operation_id":Uuid::new_v4(), "project_id":c.env.lineage.project_id,
+        "expected_version":"3", "body":"Use the current checkout alone"
+    }))
+    .unwrap();
+    let node =
+        json!({"body":"Compare earlier commits", "metadata":c.metadata.lock().unwrap().clone()});
+    let patch = edit.patch(&node).unwrap();
+    *c.metadata.lock().unwrap() = patch["metadata"].clone();
+    assert_eq!(not_offered(&c).await, 0);
+    assert_eq!(attempts(&c).await, 0);
+    assert_eq!(history(&c).await, [None]);
+    assert_eq!(waiting(&c).await, 1);
+    route(&c, "standard-high", &[]);
+    assert_eq!(offered_task(&c).await, c.env.lineage.task_id);
+    assert_eq!(attempts(&c).await, 1);
+    assert_eq!(history(&c).await, [None]);
+}
+
 /// A router route is for the attempts the task had when it was written. After a later
 /// attempt ended, the task is routed again: a failure may change the level.
 #[tokio::test]
