@@ -4,12 +4,15 @@
 use sqlx::PgPool;
 use uuid::Uuid;
 
-/// The environment `attempt` ran in, from its selection decision. A retry or
-/// continuation of it keeps that environment (its workspace and build cache).
+/// The environment `attempt` ran in while its project binding is still current.
+/// A settings edit invalidates inherited placement, so replacements choose
+/// their environment again under current policy and defaults.
 pub async fn ran_in(pool: &PgPool, attempt: Uuid) -> Option<String> {
     sqlx::query_scalar(
         "SELECT d.decision#>>'{project,environment}' FROM profiled_launches l \
-         JOIN intelligence_decisions d USING(decision_id) WHERE l.attempt_id=$1",
+         JOIN intelligence_decisions d USING(decision_id) \
+         JOIN project_execution_bindings b ON b.project_id=(l.execution_spec#>>'{lifecycle,project_id}')::uuid \
+         WHERE l.attempt_id=$1 AND b.revision=(l.execution_spec->>'project_revision')::bigint",
     )
     .bind(attempt)
     .fetch_optional(pool)

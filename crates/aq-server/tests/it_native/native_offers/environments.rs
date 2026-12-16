@@ -252,17 +252,19 @@ async fn a_routed_environment_is_used_when_the_profile_pins_none() {
     assert_eq!(reason["environment"], "web", "{reason}");
 }
 
-/// A retry keeps the environment of the attempt it continues, whatever the
-/// route says: routed to `web` (on no node) after the first attempt ran in
-/// `confined-worktree`, the replacement is offered there.
+/// Current routing takes precedence over predecessor placement, and current
+/// capacity wakes the replacement without an owner retry.
 #[tokio::test]
-async fn a_continuation_keeps_its_environment_over_the_route() {
+async fn a_continuation_follows_the_current_route_over_its_prior_environment() {
     let mut c = setup().await;
     environments(&mut c, roles::ENVIRONMENT).await;
     unpin(&c).await;
     let first = offer(&mut c).await;
     fail_and_release(&c, first).await;
     routed(&c, "web", &[]);
+    let reason = refused(&mut c, "no_node_has_environment").await;
+    assert_eq!(reason["environment"], "web");
+    routed(&c, roles::ENVIRONMENT, &[]);
     let second = offer(&mut c).await;
     assert_ne!(second, first);
     assert_eq!(placed(&c, second).await, roles::ENVIRONMENT);
@@ -837,10 +839,8 @@ async fn a_pruned_environment_is_no_longer_listed_or_offered() {
 /// and a worker that has pulled its image. The ticket keeps the exact branch
 /// checkpoint that its stopped attempt already pushed.
 #[tokio::test]
-async fn a_fresh_retry_in_a_newly_admitted_environment_keeps_the_task_branch_lease() {
+async fn a_settings_change_waits_for_current_environment_then_automatically_replaces() {
     use super::git_grant::granted_offer;
-    use super::holds::{owner_actions, retry_with};
-    use crate::common::native_offer::fail;
     use aq_delivery::git_grant::fake::{FakeGitHttp, git};
 
     let mut c = setup().await;
@@ -869,17 +869,9 @@ async fn a_fresh_retry_in_a_newly_admitted_environment_keeps_the_task_branch_lea
         &fake.repository,
         &["update-ref", &grant.task_ref, &checkpoint],
     );
-    fail(&c, original.attempt_id).await;
+    fail_and_release(&c, original.attempt_id).await;
 
     on_web(&mut c).await;
-    owner_actions(&mut c).await;
-    let (status, body) = retry_with(&c, Uuid::new_v4(), Some("qualified environment"), false).await;
-    assert_eq!(status, 422, "{body}");
-    assert_eq!(body["code"], "replacement_project_revision_changed");
-    let (status, body) = retry_with(&c, Uuid::new_v4(), Some("qualified environment"), true).await;
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(body["data"]["disposition"], "confirmed");
-
     refused(&mut c, "no_node_has_environment").await;
     ready(&c, json!([TEMPLATE])).await;
     republish(&c).await;
@@ -1024,4 +1016,25 @@ async fn unpinned_task_uses_live_fit_when_default_is_offline() {
     needs(&c, &["node"]);
     let attempt = offer(&mut c).await;
     assert_eq!(placed(&c, attempt).await, "example.web");
+}
+
+#[tokio::test]
+async fn removing_the_prior_environment_reports_current_capacity_and_settings_restore_wakes_it() {
+    let mut c = setup().await;
+    environments(&mut c, roles::ENVIRONMENT).await;
+    unpin(&c).await;
+    let predecessor = offer(&mut c).await;
+    fail_and_release(&c, predecessor).await;
+    for environment in ["web", roles::ENVIRONMENT] {
+        sqlx::query("UPDATE project_execution_bindings SET revision=revision+1,binding=jsonb_set(jsonb_set(binding,'{allowed_environments}',$2),'{default_environment}',$3) WHERE project_id=$1")
+            .bind(c.env.lineage.project_id).bind(json!([environment])).bind(json!(environment))
+            .execute(&c.env.env.pool).await.unwrap();
+        if environment == "web" {
+            let reason = refused(&mut c, "no_node_has_environment").await;
+            assert_eq!(reason["environment"], "web");
+        }
+    }
+    let next = offer(&mut c).await;
+    assert_ne!(next, predecessor);
+    assert_eq!(placed(&c, next).await, roles::ENVIRONMENT);
 }

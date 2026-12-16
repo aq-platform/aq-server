@@ -187,12 +187,18 @@ pub(super) async fn publish(
         let shared = retained.token().request_digest() == export.request_digest()
             && retained.fact().canonical_bytes()? == fact.canonical_bytes()?;
         // Spec 0007: a handoff successor's own export of the saved commit, or a re-pin; or an
-        // export of the moving ref, observed for a retained base out of date.
+        // export of the configured source for a changed repository or stale base.
         // A fresh research export is authorized by its batch base evidence.
         let predecessor = replacement.predecessor_attempt_id;
         let reselected = matches!(
             built.source.admission.selection,
             aq_admission::SourceSelection::NamedRef { .. }
+        ) || (
+            export.request().repository_id,
+            export.request().binding_generation,
+        ) != (
+            retained.token().request().repository_id,
+            retained.token().request().binding_generation,
         );
         #[cfg(feature = "research_loops")]
         let reselected = reselected

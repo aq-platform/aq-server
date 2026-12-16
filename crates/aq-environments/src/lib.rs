@@ -344,8 +344,8 @@ async fn live_fits(
 }
 
 /// Spec 0017 §5.4: the default rule of [`env::place`], fed the profile's pin,
-/// the environment the `predecessor` attempt ran in or else the one the
-/// router chose (`routed`), and what the catalog's definitions provide. `Err`
+/// the current route (`routed`), the predecessor's still-allowed environment,
+/// and what the catalog's definitions provide. `Err`
 /// is the hold the task's work read shows.
 #[allow(clippy::too_many_arguments)]
 pub async fn place(
@@ -366,12 +366,17 @@ pub async fn place(
     // can never run again, so the retry is placed afresh instead of waiting.
     let kept = match predecessor {
         Some(attempt) => match ran_in(pool, attempt).await {
-            Some(e) if listed(pool, &e, now_ms).await => Some(e),
+            Some(e)
+                if binding.allowed_environments.contains(&e) && listed(pool, &e, now_ms).await =>
+            {
+                Some(e)
+            }
             _ => None,
         },
         None => None,
     };
-    let anchor = kept.as_deref().or(routed);
+    // Current routing and policy take precedence over a predecessor's placement.
+    let anchor = routed.or(kept.as_deref());
     let fixed = || env::FixedEnvironments {
         pinned,
         kept: anchor,

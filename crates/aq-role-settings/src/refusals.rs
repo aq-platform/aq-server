@@ -519,6 +519,19 @@ pub async fn record_in(
     kept: u32,
 ) -> Result<()> {
     let RefusedTask { task, project } = subject;
+    if matches!(
+        refusal,
+        OfferRefusal::SourceObservation {
+            reason: SourceFailure::BindingChanged | SourceFailure::PolicyChanged,
+            ..
+        }
+    ) {
+        // A concurrent settings edit invalidates this observation. The next
+        // poll evaluates current policy; it must not become task readiness.
+        sqlx::query("DELETE FROM task_offer_refusals WHERE task_id=$1 AND project_id=$2 AND refusal->>'code'='source_observation' AND refusal->>'reason' IN ('binding_changed','policy_changed')")
+            .bind(task).bind(project).execute(&mut **tx).await?;
+        return Ok(());
+    }
     let value = serde_json::to_value(refusal).map_err(|_| crate::Error::Internal)?;
     sqlx::query(
         "INSERT INTO task_offer_refusals(task_id,project_id,refusal,recorded_at_ms) VALUES($1,$2,$3,$4)
