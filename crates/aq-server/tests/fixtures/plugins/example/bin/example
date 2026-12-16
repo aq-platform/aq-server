@@ -1,0 +1,22 @@
+#!/usr/bin/python3
+"""Disposable acceptance fixture. No network, secrets or external state."""
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+assert sys.argv[1:] == ["invoke"]
+call = json.load(sys.stdin)
+assert call["protocol"] == "aq.plugin/1"
+assert call["command"] == "ext.example.lookup"
+state = Path(call["state_dir"])
+assert Path.cwd() == state
+with (state / "calls").open("a") as log:
+    log.write(json.dumps(call) + "\n")
+# Replay is the plugin's responsibility; never interpret a key as a path.
+cached = state / (hashlib.sha256(call["idempotency_key"].encode()).hexdigest() + ".json")
+if not cached.exists():
+    reference = call["input"]["reference"]
+    result = {"outcome": "ok", "output": {"title": "Fixture " + reference}, "events": []}
+    cached.write_text(json.dumps(result, separators=(",", ":")))
+sys.stdout.write(cached.read_text())

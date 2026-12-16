@@ -45,6 +45,12 @@ result = {
     "output": {"environment": environment},
     "events": [event],
 }
+if mode == "refused":
+    result.update(outcome="refused", output={"reason": "fixture_refusal"})
+if mode == "invalid_shape":
+    result["unexpected"] = True
+if mode == "oversized":
+    result["output"] = {"environment": ["x" * 9000]}
 if mode == "wrong_outcome":
     result["outcome"] = "unregistered"
 if mode == "wrong_output":
