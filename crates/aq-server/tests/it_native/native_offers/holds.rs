@@ -2578,6 +2578,7 @@ async fn grouped_review_only_exposes_the_waiting_tasks_schedule() {
     let finding = json!({
         "cause":{"mechanism":"hold_review","task":root,"project":other,"state":"private_reason","since_ms":now-999999},
         "owner":{"kind":"project_supervisor","project":other},
+        "last_reviewed_at_ms":now-1000,
         "status":{"kind":"recovering"}, "next_check_ms":now+60000,
         "affected":{(task.to_string()):{"project":project,"state":"waiting"}}
     });
@@ -2623,4 +2624,26 @@ async fn grouped_review_only_exposes_the_waiting_tasks_schedule() {
             assert!(!view.to_string().contains(&private));
         }
     }
+
+    // A direct review can expose its own completed check even without a
+    // scheduled attempt. It carries no evidence of forward progress.
+    let mut direct = finding.clone();
+    direct["cause"] = json!({"mechanism":"hold_review","task":task,"project":project,
+        "state":"stall_quarantined","since_ms":now-999999});
+    direct["status"]["kind"] = json!("escalated");
+    direct["affected"] = json!({});
+    sqlx::query("UPDATE supervisor_followthrough SET ledger=$1 WHERE singleton")
+        .bind(json!({"findings":{(root.to_string()):direct}}))
+        .execute(pool)
+        .await
+        .unwrap();
+    let view = work(&c, task).await;
+    let recovery = &view["recovery"];
+    assert_eq!(recovery["owner"], "global_supervisor");
+    assert_eq!(
+        recovery["action"],
+        "verify_disposition_and_protected_delivery"
+    );
+    assert!(recovery["last_checked_at"].is_string());
+    assert!(recovery.get("last_progress_at").is_none());
 }
