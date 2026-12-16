@@ -154,7 +154,22 @@ async fn abandoning_without_a_source_receipt_allows_a_fresh_retry_and_grant() {
     set_max_agents(&c, 2).await;
     register(&c, 2, None).await;
     let first = offered(&c, 1).await;
+    let task = first.offered.offer.manifest.bindings.task_id;
+    let pool = c.env.env.pool.clone();
+    let pickup = || async {
+        sqlx::query_as::<_, (Uuid, bool, bool, Option<i64>)>(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/stall/followthrough/pickup.sql"
+        )))
+        .bind(vec![task])
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(pickup().await, (task, true, true, None));
     let start = super::lost::running_started(&mut c, &first).await;
+    let (_, held, awaiting_start, started) = pickup().await;
+    assert!(held && !awaiting_start && started.is_some());
     let previous = start.binding.attempt_id;
     aq_server::profiled_execution::stopped::record(
         &c.env.env.state,
@@ -163,6 +178,7 @@ async fn abandoning_without_a_source_receipt_allows_a_fresh_retry_and_grant() {
     )
     .await
     .unwrap();
+    assert_eq!(pickup().await, (task, true, false, None));
     assert!(authority_state(&c, previous).await["retention"]["receipt"].is_null());
 
     let source_of = |attempt| {
@@ -210,6 +226,7 @@ async fn abandoning_without_a_source_receipt_allows_a_fresh_retry_and_grant() {
     assert_eq!(new_revision, old_revision);
     assert_eq!(new_base, base);
     assert_ne!(new_export, old_export);
+    assert_eq!(pickup().await, (task, true, true, None));
     let next = super::lost::running_started(&mut c, &next).await;
     assert_eq!(next.binding.attempt_id, id);
     assert_eq!(*c.refused_retention.lock().unwrap(), Some((old_export, 0)));

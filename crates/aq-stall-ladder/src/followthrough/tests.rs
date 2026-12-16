@@ -128,6 +128,7 @@ fn incident(now: u64) -> Observation {
         supervised: [SERVER, WORKER].into(),
         grants: all,
         unsettled: BTreeSet::new(),
+        awaiting_start: BTreeSet::new(),
         terminal: BTreeSet::new(),
     }
 }
@@ -549,6 +550,7 @@ fn deployment(global_may_deploy: bool) -> Observation {
         supervised: [SERVER, WORKER].into(),
         grants,
         unsettled: BTreeSet::new(),
+        awaiting_start: BTreeSet::new(),
         terminal: BTreeSet::new(),
     }
 }
