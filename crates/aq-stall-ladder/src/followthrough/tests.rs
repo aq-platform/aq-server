@@ -1358,3 +1358,57 @@ fn protected_holds_get_bounded_review_without_retry_or_notice_loops() {
         Status::Resolved { .. }
     ));
 }
+
+#[test]
+fn a_verified_merge_with_a_new_graph_refusal_supersedes_the_old_review() {
+    let mut obs = Observation {
+        now_ms: T0 + 30 * MIN,
+        ..Default::default()
+    };
+    obs.supervised.insert(SERVER);
+    let gate = holds::review(
+        SERVER,
+        A1,
+        B,
+        "replacement_project_revision_changed".into(),
+        T0,
+        "report B".into(),
+    );
+    let old = finding_id(&gate);
+    obs.transitions.push(gate);
+    let p = Policy::v1();
+    let mut ledger = Ledger::default();
+    let notice = step(&mut ledger, &obs, &p);
+    ledger.settle(notice[0].id(), Outcome::Done, obs.now_ms);
+    obs.transitions[0] = holds::review(
+        SERVER,
+        A1,
+        B,
+        "merged_graph_version_conflict".into(),
+        T0,
+        "report B, verified PR #775, expected task v11".into(),
+    );
+    let new = finding_id(&obs.transitions[0]);
+    let notices = step(&mut ledger, &obs, &p);
+    assert_eq!(notices.len(), 1);
+    assert!(
+        matches!(&notices[0],Effect::Notify { body,.. } if body.contains("verified PR #775") && body.contains("dependencies"))
+    );
+    assert_eq!(ledger.findings[&old].status, Status::Grouped { into: new });
+    ledger.settle(notices[0].id(), Outcome::Done, obs.now_ms);
+    let mut ledger = Ledger::from_bytes(&ledger.to_bytes()).unwrap();
+    obs.now_ms += 31 * MIN;
+    let escalations = step(&mut ledger, &obs, &p);
+    assert!(matches!(
+        escalations.as_slice(),
+        [Effect::Notify {
+            to: Actor::GlobalSupervisor,
+            ..
+        }]
+    ));
+    obs.now_ms += 31 * MIN;
+    assert!(step(&mut ledger, &obs, &p).is_empty());
+    assert_eq!(ledger.findings[&old].notices, 1);
+    assert_eq!(ledger.findings[&new].escalations, 1);
+    assert!(ledger.findings[&new].actions.is_empty());
+}

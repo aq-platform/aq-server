@@ -493,10 +493,11 @@ pub(super) async fn read(
                 .map_or_else(|| "none".into(), |v| v.to_string())
         };
         let evidence = format!(
-            "project revision {}, attempt {}, report {}, current hold {reason}",
+            "project revision {}, attempt {}, report {}, {}",
             row.get::<i64, _>("revision"),
             id("attempt_id"),
-            id("report_id")
+            id("report_id"),
+            row.get::<String, _>("evidence")
         );
         obs.transitions
             .push(aq_stall_ladder::followthrough::holds::review(
