@@ -457,6 +457,60 @@ pub(super) async fn read(
         obs.transitions.push(t);
     }
 
+    // Extend coverage without admitting protected work to the repair commands.
+    // Existing result paths retain priority, including their actual CI deadlines.
+    let tracked: BTreeSet<_> = obs.transitions.iter().map(|t| t.task).collect();
+    for row in sqlx::query(include_str!("holds.sql"))
+        .bind((obs.now_ms as i64).saturating_sub(30 * 60_000))
+        .fetch_all(pool)
+        .await?
+    {
+        let task: Uuid = row.get("task_id");
+        let project: Uuid = row.get("project_id");
+        let Some(&workspace) = workspaces.get(&project) else {
+            continue;
+        };
+        if tracked.contains(&task) {
+            continue;
+        }
+        let Some(raw) = node(graph, workspace, task).await? else {
+            continue;
+        };
+        if raw["task_state"] != "active"
+            || raw["retired"] != false
+            || raw["deleted"] != false
+            || project_of(&raw).map_or_else(
+                || workspaces.values().filter(|&&id| id == workspace).count() != 1,
+                |p| p != project,
+            )
+        {
+            continue;
+        }
+        let reason: String = row.get("reason");
+        let since = row.get::<i64, _>("since_ms").max(0) as u64;
+        let id = |key: &str| {
+            row.get::<Option<Uuid>, _>(key)
+                .map_or_else(|| "none".into(), |v| v.to_string())
+        };
+        let evidence = format!(
+            "project revision {}, attempt {}, report {}, current hold {reason}",
+            row.get::<i64, _>("revision"),
+            id("attempt_id"),
+            id("report_id")
+        );
+        obs.transitions
+            .push(aq_stall_ladder::followthrough::holds::review(
+                project,
+                task,
+                row.get("identity"),
+                reason,
+                since,
+                evidence,
+            ));
+        nodes.insert((workspace, task), raw);
+        queue.push_back(((workspace, task), since));
+    }
+
     // Traverse from the overdue roots, also retaining the identities already
     // in verification after their cause leaves the pending-result read.
     let mut traversed = BTreeMap::<Task, u64>::new();
@@ -493,6 +547,12 @@ pub(super) async fn read(
         .values()
         .filter(|f| !matches!(f.status, Status::Grouped { .. }))
     {
+        if aq_stall_ladder::followthrough::holds::reviewing(finding)
+            && !matches!(finding.status, Status::Resolved { .. })
+            && let Some(&workspace) = workspaces.get(&finding.cause.project)
+        {
+            affected.insert((workspace, finding.cause.task), finding.cause.since_ms);
+        }
         for (task, project) in finding
             .tracked_waiters
             .iter()
@@ -530,7 +590,7 @@ pub(super) async fn read(
     let attempts = sqlx::query(
         "SELECT a.task_id, bool_or(a.holds_task) AS held,
                 max(performance_started_at(s.receipt_bytes))
-                    FILTER (WHERE a.holds_task) AS started
+                    FILTER (WHERE a.holds_task AND NOT EXISTS (SELECT FROM profiled_stopped_receipts stop WHERE stop.attempt_id=a.attempt_id)) AS started
          FROM execution_attempts a LEFT JOIN profiled_started_receipts s USING(attempt_id)
          WHERE a.task_id=ANY($1) GROUP BY a.task_id",
     )

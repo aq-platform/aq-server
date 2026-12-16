@@ -1150,6 +1150,15 @@ mod adapters {
     impl Host {
         /// A routing artifact is active: what the owner last activated on `aq.routing`.
         pub(super) async fn activated(&self, digest: &str) {
+            // Production looks up the project-scoped binding when the feature is enabled.
+            #[cfg(feature = "scoped_playbooks")]
+            sqlx::query("INSERT INTO playbook_engine_bindings(namespace_id,generation,binding,artifact,at_ms) VALUES($1,1,$2,$3,1) ON CONFLICT(namespace_id,generation,binding) DO UPDATE SET artifact=$3")
+                .bind(self.service.namespace.namespace_id)
+                .bind(aq_playbook_authoring::scoped_activations::binding(self.scope.project_id,"aq.routing"))
+                .bind(digest)
+                .execute(&self.f.db.pool().await)
+                .await
+                .unwrap();
             sqlx::query("INSERT INTO playbook_engine_bindings(namespace_id,generation,binding,artifact,at_ms) VALUES($1,1,'aq.routing',$2,1) ON CONFLICT(namespace_id,generation,binding) DO UPDATE SET artifact=$2")
                 .bind(self.service.namespace.namespace_id)
                 .bind(digest)
@@ -5921,6 +5930,43 @@ mod environments {
         assert!(words.contains("does not provide gpu"), "{words}");
         h.later(600_000, task, 3).await;
         assert_eq!(h.asked().await, 0);
+    }
+
+    #[tokio::test]
+    async fn implicit_environment_requires_one_compatible_definition_then_rechecks() {
+        let h = host12().await;
+        h.activated("sha256:routing-1").await;
+        let task = h
+            .graph
+            .task("Run browser tests", json!({"aq:needs":["node","browser"]}));
+        h.routing
+            .environments
+            .lock()
+            .unwrap()
+            .allowed
+            .push(("browser-only".into(), labels(&["browser"])));
+        h.wanted(task, 3, h.scope.project_id).await;
+        assert_eq!(h.asked().await, 1);
+        assert_eq!(
+            h.route(task, 3, json!({})).await.output["reason"],
+            "not_offered"
+        );
+        let words = h.raised(task).await.pop().unwrap().3;
+        assert!(
+            words.contains("browser") && words.contains("node"),
+            "{words}"
+        );
+        h.later(600_000, task, 3).await;
+        assert_eq!(h.asked().await, 0);
+        h.routing
+            .environments
+            .lock()
+            .unwrap()
+            .allowed
+            .push(("combined".into(), labels(&["node", "browser"])));
+        h.later(120_000, task, 3).await;
+        assert_eq!(h.asked().await, 1);
+        assert_eq!(h.route(task, 3, json!({})).await.outcome, "routed");
     }
 
     /// The host side of the published `route-to-environment` example: for each
