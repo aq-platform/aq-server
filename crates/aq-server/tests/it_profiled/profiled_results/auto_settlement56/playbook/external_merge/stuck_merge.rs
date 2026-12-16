@@ -185,10 +185,16 @@ async fn revision_review_includes_the_current_report_and_only_its_own_verified_m
     .await
     .unwrap();
     let read = || async {
-        aq_human_work::recovery::read(&c.pool, id.project_id, id.task_id, now, true)
-            .await
-            .unwrap()
-            .unwrap()
+        aq_human_work::recovery::read(
+            &c.pool,
+            id.project_id,
+            id.task_id,
+            now,
+            &serde_json::json!({"state":"held"}),
+        )
+        .await
+        .unwrap()
+        .unwrap()
     };
     let pending = read().await;
     assert_eq!(pending["action"], "review_project_revision");
@@ -244,10 +250,16 @@ async fn delivery_policy_preserves_the_result_and_tracks_only_its_own_escalation
         .bind(id.project_id).bind(id.task_id).bind(id.attempt_id).bind(now+1000).bind(now-1000)
         .execute(&c.pool).await.unwrap();
     let read = || async {
-        aq_human_work::recovery::read(&c.pool, id.project_id, id.task_id, now, true)
-            .await
-            .unwrap()
-            .unwrap()
+        aq_human_work::recovery::read(
+            &c.pool,
+            id.project_id,
+            id.task_id,
+            now,
+            &serde_json::json!({"state":"held"}),
+        )
+        .await
+        .unwrap()
+        .unwrap()
     };
     let prior = read().await;
     assert_eq!(prior["action"], "verify_pull_request_and_checks");

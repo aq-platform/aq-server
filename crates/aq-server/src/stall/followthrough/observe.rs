@@ -2,7 +2,7 @@ use super::{Result, admission, ancestry, app_error};
 use crate::{AppState, agent_access};
 use aq_stall_ladder::followthrough::{
     Actor, Edge, Ledger, Observation, Outcome, Stage, Status, TaskState, TaskView, Transition,
-    WaiterFacts, catalog,
+    WaiterFacts, catalog, holds,
 };
 use serde_json::{Value, json};
 use sqlx::{PgPool, Row};
@@ -470,7 +470,8 @@ pub(super) async fn read(
         let Some(&workspace) = workspaces.get(&project) else {
             continue;
         };
-        if tracked.contains(&task) {
+        let reason: String = row.get("reason");
+        if tracked.contains(&task) || !holds::inspect_candidate(ledger, task, &reason, obs.now_ms) {
             continue;
         }
         let Some(raw) = node(graph, workspace, task).await? else {
@@ -486,27 +487,64 @@ pub(super) async fn read(
         {
             continue;
         }
-        let reason: String = row.get("reason");
-        let since = row.get::<i64, _>("since_ms").max(0) as u64;
+        let mut since = row.get::<i64, _>("since_ms").max(0) as u64;
+        let mut identity = row.get("identity");
+        let mut proof = row.get::<String, _>("evidence");
+        if reason == holds::DRAFT_REVIEW {
+            let mut gates = graph
+                .block_relationships(workspace, task, false, &*state.clock)
+                .await?;
+            gates.sort_unstable();
+            let mut found = None;
+            for gate in gates {
+                let Some(draft) = node(graph, workspace, gate).await? else {
+                    continue;
+                };
+                if draft["task_state"] != "draft"
+                    || draft["retired"] != false
+                    || draft["deleted"] != false
+                    || project_of(&draft) != Some(project)
+                {
+                    continue;
+                }
+                let Some(created) = draft["created_at"]
+                    .as_str()
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                else {
+                    continue;
+                };
+                found = Some((gate, created.timestamp_millis().max(0) as u64));
+                break;
+            }
+            let Some((gate, created)) = found else {
+                continue;
+            };
+            let mut db = pool.acquire().await?;
+            let Some(evidence) = aq_manual_sessions::receipt_recovery::reconciled_gate(
+                &mut db, project, identity, gate,
+            )
+            .await?
+            else {
+                continue;
+            };
+            proof = evidence;
+            identity = gate;
+            since = since.max(created);
+        }
         let id = |key: &str| {
             row.get::<Option<Uuid>, _>(key)
                 .map_or_else(|| "none".into(), |v| v.to_string())
         };
         let evidence = format!(
-            "project revision {}, attempt {}, report {}, {}",
+            "project revision {}, attempt {}, current claim report {}, {}",
             row.get::<i64, _>("revision"),
             id("attempt_id"),
             id("report_id"),
-            row.get::<String, _>("evidence")
+            proof
         );
         obs.transitions
             .push(aq_stall_ladder::followthrough::holds::review(
-                project,
-                task,
-                row.get("identity"),
-                reason,
-                since,
-                evidence,
+                project, task, identity, reason, since, evidence,
             ));
         nodes.insert((workspace, task), raw);
         queue.push_back(((workspace, task), since));
