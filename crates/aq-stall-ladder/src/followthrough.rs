@@ -890,6 +890,10 @@ fn recover(
                         path_actor(*actor)
                     )
                 }
+                Missing::Decision { .. } if t.mechanism == "delivery_admission" => format!(
+                    "Review the current result with task.delivery.show and resolve the admission hold before queueing. {}",
+                    t.evidence.join(" ")
+                ),
                 Missing::Decision { .. } if t.stage == Stage::Merge => format!(
                     "inspect the merge queue and required checks: {}; follow delivery's merge outcome before retrying",
                     t.evidence.join("; ")
