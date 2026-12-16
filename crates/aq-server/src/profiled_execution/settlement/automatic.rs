@@ -272,7 +272,9 @@ async fn settle_after_record_at(
             let Some(observed) = observed else {
                 let original = rebase::retained_context(&mut tx, &r).await;
                 tx.rollback().await.map_err(db)?;
-                let task = rebase::expected_revision(state, &r.spec.task, original.as_ref()).await;
+                let task = rebase::expected_revision(state, &r.spec.task, original.as_ref(), false)
+                    .await
+                    .unwrap_or_else(|| r.spec.task.clone());
                 return Box::pin(settle_after_record_at(state, report_id, Some(task))).await;
             };
             let task = rebase::expected_for(&r, &observed).clone();
@@ -1271,8 +1273,22 @@ pub(super) async fn complete_at(
     let Some(observed) = observed else {
         // Read Graph without the locks, then decide again under them.
         let original = rebase::retained_context(&mut tx, &r).await;
+        let exact_merge = if review.is_none()
+            && recovery.is_none()
+            && !verified_squash
+            && let Some(merge) = deliverable::merged_locked(&mut tx, &r).await?
+            && let Some(head) = deliverable::source_locked(&mut tx, &r).await?
+        {
+            merge["expected_head_sha"] == head
+        } else {
+            false
+        };
         tx.rollback().await.map_err(db)?;
-        let task = rebase::expected_revision(state, &r.spec.task, original.as_ref()).await;
+        let Some(task) =
+            rebase::expected_revision(state, &r.spec.task, original.as_ref(), exact_merge).await
+        else {
+            return Ok(Settled::Pending);
+        };
         return Box::pin(complete_at(
             state,
             report_id,

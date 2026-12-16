@@ -361,7 +361,25 @@ pub(super) async fn read(
             }) else {
                 continue;
             };
-            if row.merge_operation.is_some() {
+            if let Some(operation) = row.merge_operation {
+                // A running merge can be waiting for admission before any Forge call.
+                // The original operation remains the only one allowed to dispatch.
+                let holds = crate::delivery_holds::inspect(state, row.project, row.task)
+                    .await
+                    .map_err(app_error)?;
+                if let Some(hold) = holds.iter().find(|h| h["active"] == true) {
+                    t.state = "delivery_admission_held".into();
+                    t.mechanism = "delivery_admission".into();
+                    t.evidence = vec![format!(
+                        "PR #{} merge operation {operation} waits on {} hold {} from {} {}. Release condition: {}",
+                        row.merge_pr.as_deref().unwrap_or("unknown"),
+                        hold["mode"],
+                        hold["hold_id"],
+                        hold["owner"]["kind"],
+                        hold["owner"]["id"],
+                        hold["release_condition"]
+                    )];
+                }
                 nodes.insert((row.workspace, row.task), raw);
                 queue.push_back(((row.workspace, row.task), t.since_ms));
                 obs.transitions.push(t);
