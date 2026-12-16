@@ -1,50 +1,14 @@
 //! Shared confined file walk for dashboard bundles and operator plugin assets.
 use crate::release_manifest::assets::MAX_TOTAL;
 use anyhow::{Result, ensure};
-use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
     fs::File,
     io::Read,
     os::{
         fd::{AsRawFd, FromRawFd},
-        unix::{
-            ffi::OsStrExt,
-            fs::{MetadataExt, OpenOptionsExt},
-        },
+        unix::{ffi::OsStrExt, fs::MetadataExt},
     },
-    path::Path,
 };
-
-/// Pin dashboard directories for the validated startup catalog.
-pub fn plugin_directories<'a>(
-    root: &Path,
-    names: impl Iterator<Item = &'a str>,
-) -> BTreeMap<String, File> {
-    let root = File::options()
-        .read(true)
-        .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
-        .open(root)
-        .ok();
-    names
-        .filter_map(|name| {
-            let package = open_at(root.as_ref()?, name, true).ok()?;
-            let directory = open_at(&package, "dashboard", true).ok()?;
-            Some((name.to_owned(), directory))
-        })
-        .collect()
-}
-
-/// Build a strong entity tag and check a conditional dashboard GET.
-pub fn plugin_etag(bytes: &[u8], condition: Option<&str>) -> (String, bool) {
-    let etag = format!("\"{}\"", hex::encode(Sha256::digest(bytes)));
-    let matched = condition.is_some_and(|h| {
-        h.split(',')
-            .map(str::trim)
-            .any(|v| v == "*" || v.strip_prefix("W/").unwrap_or(v) == etag)
-    });
-    (etag, matched)
-}
 
 pub fn open_at(directory: &File, name: &str, is_directory: bool) -> Result<File> {
     ensure!(
