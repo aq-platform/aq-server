@@ -50,3 +50,15 @@ pub async fn supervised(
     let bytes = to_bytes(response.into_body(), 262144).await.unwrap();
     (status, serde_json::from_slice(&bytes).unwrap())
 }
+
+/// Older releases rejected supervisor changes once 4096 receipts accumulated.
+pub async fn seed_control_history(pool: &sqlx::PgPool) {
+    sqlx::query(
+        "INSERT INTO supervisor_control_operations(operation_id,actor_id,request,receipt,created_at_ms)
+         SELECT gen_random_uuid(),c.actor_id,'{}','{}',i FROM supervisor_controls c
+         JOIN global_supervisor_conversation USING(conversation_id) CROSS JOIN generate_series(1,4097) i",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}

@@ -261,6 +261,7 @@ async fn the_global_supervisor_sets_a_project_supervisor_level_but_not_its_own()
         .expect("a level candidate a supervisor runs");
     let selection =
         json!({"profile_id": choice["profile_id"], "candidate_id": choice["candidate_id"]});
+    crate::common::supervisor::seed_control_history(&f.pool).await;
     let key = format!("global.supervisors.{conversation}");
     let field = format!("{key}.intelligence_profile");
     let read = f.get(Some(&token), &key).await;
