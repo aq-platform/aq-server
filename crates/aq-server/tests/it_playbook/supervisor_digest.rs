@@ -288,6 +288,69 @@ async fn digest_wake(
     (digest, body)
 }
 
+async fn acknowledge(pool: &PgPool, conversation: Uuid, sent: i64) {
+    sqlx::query("INSERT INTO supervisor_inbox_receipts(message_id,disposition,acknowledged_at_ms)
+        SELECT message_id,'read',$2+1 FROM supervisor_digests WHERE conversation_id=$1 AND composed_at_ms=$2")
+        .bind(conversation).bind(sent).execute(pool).await.unwrap();
+}
+
+#[tokio::test]
+async fn global_follows_up_only_after_escalation_and_receipt() {
+    use aq_stall_ladder::followthrough::{Ledger, Observation, Outcome, Policy, holds, step};
+    let db = TestDb::create().await;
+    let _store = db.store().await;
+    let pool = db.pool().await;
+    let (project, local) = supervised(&pool).await;
+    let global = enable_supervisor(&pool, None).await;
+    let task = Uuid::new_v4();
+    let mut obs = Observation {
+        now_ms: NOW as u64,
+        ..Default::default()
+    };
+    obs.supervised.insert(project);
+    obs.transitions.push(holds::review(
+        project,
+        task,
+        Uuid::new_v4(),
+        "policy".into(),
+        (NOW - 30 * MINUTE) as u64,
+        "retained result".into(),
+    ));
+    let mut ledger = Ledger::default();
+    let (mut cursor, mut local_cursor) = (0, 0);
+    for i in [0, 3, 6, 12, 13, 19, 20] {
+        let now = NOW + i * INTERVAL;
+        obs.now_ms = now as u64;
+        if i == 20 {
+            obs.transitions.clear();
+            obs.terminal.insert(task);
+        }
+        for notice in step(&mut ledger, &obs, &Policy::v1()) {
+            ledger.settle(notice.id(), Outcome::Done, obs.now_ms);
+        }
+        sqlx::query(
+            "INSERT INTO supervisor_followthrough(singleton,ledger) VALUES(true,$1)
+            ON CONFLICT(singleton) DO UPDATE SET ledger=excluded.ledger",
+        )
+        .bind(json!(ledger))
+        .execute(&pool)
+        .await
+        .unwrap();
+        tick(&pool, now).await;
+        let (_, mail) = digest_wake(&pool, global, now, &mut cursor).await;
+        assert_eq!(
+            mail.unwrap_or_default().contains(&task.to_string()),
+            matches!(i, 6 | 13),
+            "global interval {i}"
+        );
+        let (_, local_mail) = digest_wake(&pool, local, now, &mut local_cursor).await;
+        assert!(local_mail.is_none());
+        if i == 12 {
+            acknowledge(&pool, global, NOW + 6 * INTERVAL).await;
+        }
+    }
+}
+
 #[tokio::test]
 async fn project_digest_wakes_only_for_changes_across_reminder_and_retention() {
     let db = TestDb::create().await;
@@ -304,6 +367,8 @@ async fn project_digest_wakes_only_for_changes_across_reminder_and_retention() {
     assert!(first.unwrap().contains(&trouble.held.to_string()));
     let (global_digest, first) = digest_wake(&pool, global, NOW, &mut global_cursor).await;
     assert!(first.unwrap().contains(&global_trouble.held.to_string()));
+
+    acknowledge(&pool, global, NOW).await;
 
     // At the real reminder threshold, the global control still gets its
     // reminder. Every due project composition has the same identity.
