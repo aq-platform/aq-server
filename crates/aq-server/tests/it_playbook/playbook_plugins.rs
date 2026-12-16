@@ -443,6 +443,31 @@ async fn plugin_timeout_retries_and_trigger_delivery_replays_once() {
     assert_eq!(reason, "plugin_unavailable");
     assert_eq!(files.calls().len(), 4);
     restarted.stop().await.unwrap();
+    #[cfg(feature = "scoped_playbooks")]
+    {
+        files.update_registry(|registry| registry.events.get_mut(EVENT).unwrap().retention_ms -= 1);
+        let restored = Driver::start(
+            e.service.clone().with_plugins(files.discover()),
+            aq_playbook_host::Limits::default(),
+            protected_factory(source_url(&e)),
+        )
+        .await
+        .unwrap();
+        restored.quantum().await.unwrap();
+        let active: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM playbook_engine_bindings WHERE artifact=$1")
+                .bind(&consumer_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(active, 1, "the same saved assignment should recover");
+        assert_eq!(
+            files.calls().len(),
+            4,
+            "restoring a plugin must not replay the effect"
+        );
+        restored.stop().await.unwrap();
+    }
 }
 
 /// A saved, assigned trigger is specialized by the production driver before fanout.

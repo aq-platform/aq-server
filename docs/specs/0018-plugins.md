@@ -122,6 +122,17 @@ On success, stdout carries one JSON object of up to 1 MiB. It must include
 Schema string length limits count UTF-8 bytes. Strings bound for
 `message.send` may contain newline and tab among control characters.
 
+## Scoped playbooks after a plugin change
+
+When the server starts, it compares each saved playbook family with the
+installed plugin command and event contracts. If a contract has changed
+or disappeared, the driver omits that family from automatic activation
+and logs its project and source. The saved project assignment stays in
+place. Other compatible families and previously admitted runs can still
+make progress. A call pinned to an unavailable plugin contract receives
+`plugin_unavailable`. Restore the matching plugin package and restart the
+server to restore the saved assignment, or save a compatible playbook.
+
 ## Retention and replay
 
 For a repeated idempotency key, return a byte-identical response including
