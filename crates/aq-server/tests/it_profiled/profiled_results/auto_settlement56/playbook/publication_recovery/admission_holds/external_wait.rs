@@ -2,7 +2,7 @@ use super::*;
 use aq_delivery::external_merge::{self, Fit, Merged};
 use aq_playbook_domain::delivery_store::external_replays::schedule;
 
-async fn record(c: &Case, fit: Fit) -> Uuid {
+async fn record(c: &Case, fit: Fit) -> (Uuid, Value) {
     let onboarding = json!({"binding_generation":c.id.binding_generation,
         "request":{"github":c.target.github},"default_branch":c.target.default_branch});
     sqlx::query("INSERT INTO repository_onboardings(operation_id,actor_id,request_digest,project_id,
@@ -31,11 +31,8 @@ async fn record(c: &Case, fit: Fit) -> Uuid {
     .await
     .unwrap();
     let replay = schedule(&mut tx, operation, NOW as i64).await.unwrap();
-    if fit == Fit::Exact {
-        assert_eq!(replay["state"], "held");
-    }
     tx.commit().await.unwrap();
-    operation
+    (operation, replay)
 }
 
 // This host fixture supplies intents directly. Model only the public engine
@@ -98,7 +95,15 @@ async fn exact_receipt_ends_only_the_finishing_wait_and_replay_requires_owner_re
     .await
     .unwrap();
     let initial = show(&c).await;
-    let receipt = record(&c, Fit::Exact).await;
+    let (receipt, replay) = record(&c, Fit::Exact).await;
+    assert_eq!(replay["state"], "held");
+    let mut conn = c.pool.acquire().await.unwrap();
+    assert!(
+        publication::in_flight(&mut conn, c.id.report_id, None)
+            .await
+            .unwrap()
+    );
+    drop(conn);
     poll_again(&c);
     assert_eq!(host.pass().await, 0, "no engine projection");
     engine(&c, "running").await;
@@ -315,9 +320,95 @@ async fn exact_receipt_ends_only_the_finishing_wait_and_replay_requires_owner_re
 }
 
 #[tokio::test]
+async fn queue_release_survives_verified_merged_delivery_replay() {
+    let c = Box::pin(Case::new()).await;
+    c.journal.push_allowed.store(true, Ordering::SeqCst);
+    c.forge.green_queue.store(true, Ordering::SeqCst);
+    *c.forge.branch.lock().unwrap() = Some(None);
+    let scope = json!({"project_id":c.id.project_id,"task_id":c.id.task_id});
+    let queue = hold(c.id.project_id, c.id.task_id, "queue", "verify checks");
+    let activation = apply(&c, "task.delivery.hold", queue.clone()).await;
+    assert!(activation["activation"]["pull_request"].is_null());
+    let host = Host::new(&c).await;
+    let run = host.announce(c.id.report_id).await;
+    host.publish_and_check(&c, &run, &c.id.head).await;
+    let merge = host.intent(
+        &c,
+        &run,
+        "pull_request.merge",
+        json!({"method":"merge","expected_head_sha":c.id.head}),
+    );
+    let waiting: Uuid = serde_json::from_value(host.accept(&merge).await).unwrap();
+    assert_eq!(host.pass().await, 0);
+    let approved = release(&c, &queue, c.id.report_id, Some(&c.id.head));
+    let saved = apply(&c, "task.delivery.release", approved.clone()).await;
+    let released = show(&c).await;
+    assert_eq!(released["active"], false);
+    assert_eq!(released["release"], saved);
+
+    let (operation, _) = record(&c, Fit::Exact).await;
+    let params = json!({"project_id":c.id.project_id,"report_id":c.id.report_id,
+        "revision":c.id.revision,"repository_id":c.id.repository_id,"operation_id":operation,
+        "attempt_id":c.id.attempt_id,"assignment_generation":c.env.report.binding.assignment_generation,
+        "pull_request":1});
+    let replay = apply(&c, "result.delivery.merged", params.clone()).await;
+    assert_eq!(replay["receipt"]["operation_id"], json!(operation));
+    assert_eq!(replay["replay"]["state"], "queued");
+    assert_eq!(show(&c).await, released);
+    let work = apply(&c, "task.work", scope).await;
+    assert_eq!(work["data"]["delivery_holds"], json!([released]));
+    assert_eq!(apply(&c, "task.delivery.release", approved).await, saved);
+
+    // The old run is retained in history while its host row still says running.
+    engine(&c, "finishing").await;
+    sqlx::raw_sql("INSERT INTO aq_playbooks.run_history
+             SELECT namespace,kind,run_id,run_id FROM aq_playbooks.inspection_rows WHERE kind='runs';
+             DELETE FROM aq_playbooks.inspection_rows;")
+        .execute(&c.pool).await.unwrap();
+    let run = host.announce(c.id.report_id).await;
+    let merge = host.intent(&c, &run, "pull_request.merge", merge.input);
+    let replayed: Uuid = serde_json::from_value(host.accept(&merge).await).unwrap();
+    assert_eq!(host.pass().await, 1);
+    for (operation, expected) in [(waiting, "running"), (replayed, "merged")] {
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM playbook_host_operations WHERE operation_id=$1")
+                .bind(operation)
+                .fetch_one(&c.pool)
+                .await
+                .unwrap();
+        assert_eq!(status, expected);
+    }
+    assert_eq!(show(&c).await, released);
+    let repeated = apply(&c, "result.delivery.merged", params).await;
+    assert_eq!(repeated["receipt"], replay["receipt"]);
+    assert_eq!(repeated["replay"]["state"], "announced");
+    assert_no_enqueue(&c).await;
+    assert_eq!(c.pushes().len(), 1);
+    assert!(c.env.holds_task().await);
+
+    let mut conn = c.pool.acquire().await.unwrap();
+    assert_eq!(
+        publication::in_flight_operation(&mut conn, c.id.report_id, None)
+            .await
+            .unwrap(),
+        None
+    );
+    sqlx::query("UPDATE playbook_host_operations SET request=request || jsonb_build_object(
+        'pull_request_head',repeat('5',40),'delivery_admission_started',$2::bigint) WHERE operation_id=$1")
+        .bind(waiting).bind(NOW as i64).execute(&mut *conn).await.unwrap();
+    assert_eq!(
+        publication::in_flight_operation(&mut conn, c.id.report_id, None)
+            .await
+            .unwrap(),
+        Some(waiting),
+        "a possible dispatch for a different PR head still owns the fence"
+    );
+}
+
+#[tokio::test]
 async fn an_alternate_branch_receipt_even_with_the_same_head_cannot_retire_the_wait() {
     let (c, host) = Box::pin(held_merge()).await;
-    let receipt = record(&c, Fit::AlternateBranch).await;
+    let (receipt, _) = record(&c, Fit::AlternateBranch).await;
     engine(&c, "finishing").await;
     poll_again(&c);
     assert_eq!(host.pass().await, 0);

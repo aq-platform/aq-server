@@ -90,9 +90,10 @@ impl Task {
         Ok(revision)
     }
 
-    /// Only the original waiting operation can examine this proof until it
-    /// has been sealed. After that, owner inspection, release and read-only
-    /// replay use the same tuple, independent of host operation retention.
+    /// Use the exact external receipt for the held revision. A prior release
+    /// already identifies its tuple even if the hold predates publication or
+    /// an older merge operation still has a running host row. Each hold still
+    /// needs its own approval for that tuple.
     pub async fn external_revision(
         self,
         db: &mut PgConnection,
@@ -109,15 +110,24 @@ impl Task {
              JOIN project_execution_bindings b ON b.project_id=m.project_id
              WHERE b.deleted IS NULL AND b.paused IS NULL AND x.report_id=$1 AND x.task_id=$2 AND m.project_id=$3
                AND p.state='merged' AND p.number=m.pull_request AND p.checks_head=m.expected_head_sha
-               AND (SELECT bool_and(h.activation=jsonb_build_object(
+               AND (
+                 ($4::uuid IS NULL AND EXISTS (SELECT 1 FROM delivery_admission_holds h
+                   JOIN delivery_admission_releases r USING(hold_id)
+                   WHERE h.project_id=m.project_id AND h.task_id=x.task_id AND h.mode='queue'
+                     AND r.result_id=x.report_id AND r.pull_request=m.pull_request
+                     AND r.published_head=m.expected_head_sha))
+                 OR (
+                   (SELECT bool_and(h.activation=jsonb_build_object(
                         'result_id',x.report_id,'pull_request',m.pull_request,'published_head',m.expected_head_sha))
                     FROM delivery_admission_holds h
                     WHERE h.project_id=m.project_id AND h.task_id=x.task_id AND h.mode='queue')
-               AND NOT EXISTS (SELECT 1 FROM playbook_host_operations o
-                   WHERE o.subject_id=$2::uuid::text AND o.command_name='pull_request.merge'
-                     AND o.request#>>'{result_ready,result_id}'=$1::uuid::text
-                     AND o.status='running' AND NOT o.request?'external_merge_replay'
-                     AND o.operation_id IS DISTINCT FROM $4)
+                   AND NOT EXISTS (SELECT 1 FROM playbook_host_operations o
+                       WHERE o.subject_id=$2::uuid::text AND o.command_name='pull_request.merge'
+                         AND o.request#>>'{result_ready,result_id}'=$1::uuid::text
+                         AND o.status='running' AND NOT o.request?'external_merge_replay'
+                         AND o.operation_id IS DISTINCT FROM $4)
+                 )
+               )
              FOR SHARE OF b,p",
         )
         .bind(result).bind(self.task).bind(self.project).bind(waiting)
