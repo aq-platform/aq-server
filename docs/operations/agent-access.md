@@ -127,7 +127,8 @@ is recorded and no hold is released.
 
 ### Cross-project dependencies
 
-With an owner account, use the dashboard or `/api/human/projects/{project_id}/tasks/{task_id}/cross-project-dependencies`.
+With an owner account, use the dashboard, the CLI (`aqv2 tasks dependencies show|list|add|remove`; see
+[`crates/aqv2/README.md`](../../crates/aqv2/README.md#cross-project-dependencies)) or `/api/human/projects/{project_id}/tasks/{task_id}/cross-project-dependencies`.
 The endpoint requires a configured Graph server with migration 0013. Local project supervisors and task agents cannot read the other project's tasks through these routes.
 
 GET lists incoming blockers and outgoing dependents in `items`. The page also includes the current task `version` as a decimal string, `can_add`, and `next_cursor` (UUID or null).

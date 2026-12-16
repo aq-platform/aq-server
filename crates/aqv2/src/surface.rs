@@ -438,7 +438,17 @@ pub fn help(mode: Mode, tokens: &[String]) -> Option<Value> {
         .collect();
     let asked = args.iter().any(|t| *t == "--help" || *t == "-h");
     let text = match catalog::resolve(catalog::commands(), &words) {
-        Some((name, _)) if asked => flags::help(&name, mode.principal()),
+        Some((name, _)) if asked => flags::help(&name, mode.principal()).map(|mut text| {
+            if mode == Mode::Owner
+                && matches!(name.as_str(), "task.dependency.add" | "task.dependency.remove")
+            {
+                text.push_str(&format!(
+                    "\nAcross projects (owner): `{} tasks dependencies --help`, for example\n  tasks dependencies add TASK --project PROJECT --blocker-project-id BLOCKER_PROJECT --blocker-id BLOCKER\n",
+                    program()
+                ));
+            }
+            text
+        }),
         Some(_) => None,
         None => flags::group_help(&words),
     };
