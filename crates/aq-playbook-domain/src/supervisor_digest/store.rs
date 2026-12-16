@@ -493,7 +493,9 @@ async fn environment_observations(
     let rows: Vec<Wait> = sqlx::query_as(
         "SELECT r.project_id,r.task_id,r.refusal->>'environment',r.recorded_at_ms,p.binding,
                 ARRAY(SELECT service FROM task_workspace_services
-                      WHERE home_project_id=r.project_id AND task_id=r.task_id ORDER BY service)
+                      WHERE home_project_id=r.project_id AND task_id=r.task_id
+                      UNION SELECT jsonb_array_elements_text(r.refusal->'additional_needs')
+                      ORDER BY service)
          FROM task_offer_refusals r JOIN project_execution_bindings p USING (project_id)
          WHERE r.refusal->>'code'='no_node_has_environment'
            AND p.binding->'enabled' = 'true'::jsonb
