@@ -52,12 +52,12 @@ pub async fn supervised(
 }
 
 /// Older releases rejected supervisor changes once 4096 receipts accumulated.
-pub async fn seed_control_history(pool: &sqlx::PgPool) {
+pub async fn seed_control_history(pool: &sqlx::PgPool, owner: Uuid) {
     sqlx::query(
         "INSERT INTO supervisor_control_operations(operation_id,actor_id,request,receipt,created_at_ms)
-         SELECT gen_random_uuid(),c.actor_id,'{}','{}',i FROM supervisor_controls c
-         JOIN global_supervisor_conversation USING(conversation_id) CROSS JOIN generate_series(1,4097) i",
+         SELECT gen_random_uuid(),$1,'{}','{}',i FROM generate_series(1,4097) i",
     )
+    .bind(owner)
     .execute(pool)
     .await
     .unwrap();
