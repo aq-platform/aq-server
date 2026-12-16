@@ -333,3 +333,47 @@ fn stale_waiters_are_dropped_even_while_the_cause_is_still_overdue() {
         assert!(!matches!(l.findings[&id].status, Status::Resolved { .. }));
     }
 }
+
+#[test]
+fn a_grant_keeps_the_pickup_deadline_until_an_actual_start() {
+    let (mut ledger, mut obs, id) = cleared_with_waiter(TaskState::Ready);
+    let due = ledger.findings[&id].next_check_ms;
+    set(&mut obs, D, TaskState::Waiting);
+    obs.awaiting_start.insert(D);
+    obs.now_ms += MIN;
+    step(&mut ledger, &obs, &Policy::v1());
+    let f = &ledger.findings[&id];
+    assert!(matches!(f.status, Status::Verifying { .. }));
+    assert_eq!(f.next_check_ms, due);
+    assert_eq!(f.affected[&D].state, Some(TaskState::Waiting));
+    let late = cycles(&mut ledger, &mut obs, 3);
+    assert_eq!(late_notices(&late).len(), 1);
+    assert!(ledger.findings[&id].next_action.contains("start receipt"));
+    obs.awaiting_start.clear();
+    set(&mut obs, D, TaskState::PickedUp);
+    step(&mut ledger, &obs, &Policy::v1());
+    assert!(matches!(
+        ledger.findings[&id].status,
+        Status::Resolved { .. }
+    ));
+}
+
+#[test]
+fn a_legacy_resolved_waiter_with_an_unstarted_claim_reopens_after_restart() {
+    let (mut ledger, mut obs, id) = cleared_with_waiter(TaskState::Waiting);
+    obs.edges.clear();
+    obs.awaiting_start.insert(D);
+    let events = cycles(&mut ledger, &mut obs, 3);
+    assert_eq!(late_notices(&events).len(), 1);
+    assert!(matches!(
+        ledger.findings[&id].status,
+        Status::Verifying { .. }
+    ));
+    obs.awaiting_start.clear();
+    set(&mut obs, D, TaskState::Completed);
+    step(&mut ledger, &obs, &Policy::v1());
+    assert!(matches!(
+        ledger.findings[&id].status,
+        Status::Resolved { .. }
+    ));
+}

@@ -2,7 +2,7 @@ use super::{Result, admission, ancestry, app_error};
 use crate::{AppState, agent_access};
 use aq_stall_ladder::followthrough::{
     Actor, Edge, Ledger, Observation, Outcome, Stage, Status, TaskState, TaskView, Transition,
-    WaiterFacts, catalog,
+    WaiterFacts, catalog, holds,
 };
 use serde_json::{Value, json};
 use sqlx::{PgPool, Row};
@@ -470,7 +470,8 @@ pub(super) async fn read(
         let Some(&workspace) = workspaces.get(&project) else {
             continue;
         };
-        if tracked.contains(&task) {
+        let reason: String = row.get("reason");
+        if tracked.contains(&task) || !holds::inspect_candidate(ledger, task, &reason, obs.now_ms) {
             continue;
         }
         let Some(raw) = node(graph, workspace, task).await? else {
@@ -486,27 +487,64 @@ pub(super) async fn read(
         {
             continue;
         }
-        let reason: String = row.get("reason");
-        let since = row.get::<i64, _>("since_ms").max(0) as u64;
+        let mut since = row.get::<i64, _>("since_ms").max(0) as u64;
+        let mut identity = row.get("identity");
+        let mut proof = row.get::<String, _>("evidence");
+        if reason == holds::DRAFT_REVIEW {
+            let mut gates = graph
+                .block_relationships(workspace, task, false, &*state.clock)
+                .await?;
+            gates.sort_unstable();
+            let mut found = None;
+            for gate in gates {
+                let Some(draft) = node(graph, workspace, gate).await? else {
+                    continue;
+                };
+                if draft["task_state"] != "draft"
+                    || draft["retired"] != false
+                    || draft["deleted"] != false
+                    || project_of(&draft) != Some(project)
+                {
+                    continue;
+                }
+                let Some(created) = draft["created_at"]
+                    .as_str()
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                else {
+                    continue;
+                };
+                found = Some((gate, created.timestamp_millis().max(0) as u64));
+                break;
+            }
+            let Some((gate, created)) = found else {
+                continue;
+            };
+            let mut db = pool.acquire().await?;
+            let Some(evidence) = aq_manual_sessions::receipt_recovery::reconciled_gate(
+                &mut db, project, identity, gate,
+            )
+            .await?
+            else {
+                continue;
+            };
+            proof = evidence;
+            identity = gate;
+            since = since.max(created);
+        }
         let id = |key: &str| {
             row.get::<Option<Uuid>, _>(key)
                 .map_or_else(|| "none".into(), |v| v.to_string())
         };
         let evidence = format!(
-            "project revision {}, attempt {}, report {}, {}",
+            "project revision {}, attempt {}, current claim report {}, {}",
             row.get::<i64, _>("revision"),
             id("attempt_id"),
             id("report_id"),
-            row.get::<String, _>("evidence")
+            proof
         );
         obs.transitions
             .push(aq_stall_ladder::followthrough::holds::review(
-                project,
-                task,
-                row.get("identity"),
-                reason,
-                since,
-                evidence,
+                project, task, identity, reason, since, evidence,
             ));
         nodes.insert((workspace, task), raw);
         queue.push_back(((workspace, task), since));
@@ -588,23 +626,16 @@ pub(super) async fn read(
     .await?
     .into_iter()
     .collect();
-    let attempts = sqlx::query(
-        "SELECT a.task_id, bool_or(a.holds_task) AS held,
-                max(performance_started_at(s.receipt_bytes))
-                    FILTER (WHERE a.holds_task AND NOT EXISTS (SELECT FROM profiled_stopped_receipts stop WHERE stop.attempt_id=a.attempt_id)) AS started
-         FROM execution_attempts a LEFT JOIN profiled_started_receipts s USING(attempt_id)
-         WHERE a.task_id=ANY($1) GROUP BY a.task_id",
-    )
-    .bind(&ids)
-    .fetch_all(pool)
-    .await?;
-    let execution: BTreeMap<Uuid, (bool, Option<i64>)> = attempts
+    let execution = sqlx::query(include_str!("pickup.sql"))
+        .bind(&ids)
+        .fetch_all(pool)
+        .await?
         .into_iter()
-        .map(|r| (r.get("task_id"), (r.get("held"), r.get("started"))))
-        .collect();
+        .map(|r| (r.get::<Uuid, _>("task_id"), r))
+        .collect::<BTreeMap<_, _>>();
 
     for (workspace, task) in causes {
-        let held = execution.get(&task).is_some_and(|(held, _)| *held);
+        let held = execution.get(&task).is_some_and(|r| r.get("held"));
         let (open, terminal) = match node(graph, workspace, task).await? {
             Some(raw) => (
                 raw["task_state"] == "active" && raw["retired"] == false && raw["deleted"] == false,
@@ -637,7 +668,9 @@ pub(super) async fn read(
         let Some(project) = project.filter(|p| workspaces.get(p) == Some(&workspace)) else {
             continue;
         };
-        let (held, started) = execution.get(&task).copied().unwrap_or_default();
+        let claim = execution.get(&task);
+        let started = claim.and_then(|r| r.get::<Option<i64>, _>("started"));
+        let held = claim.is_some_and(|r| r.get("held"));
         let mut facts = WaiterFacts {
             completed: raw["task_state"] == "completed",
             canceled: raw["task_state"] == "canceled"
@@ -651,6 +684,9 @@ pub(super) async fn read(
             gated: gated.contains(&task),
             unblocked: false,
         };
+        if facts.open && !facts.gated && claim.is_some_and(|r| r.get("awaiting_start")) {
+            obs.awaiting_start.insert(task);
+        }
         if TaskState::needs_readiness(facts) {
             let revision = aq_admission::TaskRevision {
                 workspace_id: workspace,

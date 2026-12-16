@@ -128,6 +128,13 @@ pub async fn compile(
         (execution.environment.clone(), false)
     };
     #[cfg(feature = "project_environments")]
+    let workers = aq_environments::WorkerScope {
+        binding,
+        projects: &state.config.projects,
+        offline_after_secs: state.config.workers.offline_after_secs,
+        harnesses: Some(&execution.harnesses),
+    };
+    #[cfg(feature = "project_environments")]
     let postgres = crate::task_workspace_resume::hosted_environment(&binding.allowed_environments);
     #[cfg(feature = "project_environments")]
     let (catalog, environment, workspace_alternative, needs) = {
@@ -177,7 +184,7 @@ pub async fn compile(
         let placed = aq_environments::place(
             pool,
             &catalog,
-            binding,
+            workers,
             hosted.or(pinned),
             routed,
             &needs,
@@ -352,14 +359,14 @@ pub async fn compile(
     harnesses.dedup_by(|a, b| a.harness == b.harness);
     #[cfg(feature = "project_environments")]
     if harnesses.is_empty() {
-        let (task, project) = (context.revision.task_id, binding.project_id);
+        let task = context.revision.task_id;
         let listed = (
             &catalog,
             environment.as_str(),
             needs.as_slice(),
             workspace.service_needs(),
         );
-        return Err(unlisted(state, task, project, listed).await);
+        return Err(unlisted(state, task, workers, listed).await);
     }
     if harnesses.is_empty() || harnesses.len() > 16 {
         return Err(refused("harness count outside 1..16"));
@@ -530,7 +537,7 @@ async fn hosted_unavailable(state: &AppState, task: Uuid, project: Uuid) -> AppE
 async fn unlisted(
     state: &AppState,
     task: Uuid,
-    project: Uuid,
+    workers: aq_environments::WorkerScope<'_>,
     (catalog, environment, needs, workspace): (
         &aq_environments::Catalog<'_>,
         &str,
@@ -539,10 +546,10 @@ async fn unlisted(
     ),
 ) -> AppError {
     let (pool, now) = (&state.store.pool, (state.clock)().timestamp_millis());
-    let listed = if needs.is_empty() {
-        aq_role_settings::environments::listed(pool, environment, now).await
-    } else {
-        aq_environments::served(pool, catalog, environment, needs, now).await
+    let project = workers.binding.project_id;
+    let Ok(listed) = aq_environments::served(pool, catalog, workers, environment, needs, now).await
+    else {
+        return AppError::Internal;
     };
     if listed {
         return AppError::Conflict(format!("{INELIGIBLE}environment_not_on_node"));

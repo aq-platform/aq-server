@@ -1,6 +1,9 @@
 -- Use the current binding and current claim only. Status reads and periodic
 -- evidence checks must never make a long-stalled task look newly productive.
-SELECT r.owner,r.action,r.next_check_at_ms,r.last_checked_at_ms,
+SELECT r.owner,r.action,r.blocker,d.reason AS delivery_reason,
+       COALESCE(h.comment_id,head.report_id,r.attempt_id) AS identity,
+       COALESCE(h.reason,d.reason,'stopped_claim') AS reason,
+       r.next_check_at_ms,r.last_checked_at_ms,
        COALESCE((extract(epoch FROM h.held_at)*1000)::bigint,d.decided_at_ms) AS blocked_since,
        greatest((convert_from(stop.receipt_bytes,'UTF8')::jsonb->>'recorded_at_ms')::bigint,
                 (convert_from(rep.receipt_bytes,'UTF8')::jsonb->>'recorded_at_ms')::bigint,

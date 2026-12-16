@@ -84,6 +84,11 @@ fn action(blocker: &str, delivery: bool) -> Option<Action> {
             "inspect_publication",
             "Inspect the result's publication with result.publication.show. When its target is reachable, result.publication.redispatch queues it again; an owner retry of this attempt starts a new one instead.",
         ),
+        "delivery_policy_held" => (
+            "project_supervisor",
+            "review_delivery_policy",
+            "Check the retained result, pull request, required checks and delivery decision. Reconcile the existing publication or identify the exact outstanding policy decision. Preserve the claim and approvals. Do not start a new attempt.",
+        ),
         code if holds::is_budget_hold(code) => (
             "project_supervisor",
             "inspect_retry_exhaustion",
@@ -324,8 +329,13 @@ async fn finish(
 ) -> Result<(), AppError> {
     let db = crate::error::db;
     let changed = plan.is_some_and(|(blocker, action)| {
+        // Correct legacy policy advice in place. A wording migration alone
+        // must not send a second notice for the same evidence.
+        let renamed = blocker == "delivery_policy_held"
+            && check.action == "inspect_retry_exhaustion"
+            && action.name == "review_delivery_policy";
         check.blocker != blocker
-            || check.action != action.name
+            || (!renamed && check.action != action.name)
             || check.evidence.as_ref() != Some(&evidence)
     });
     let next = plan.map(|_| {

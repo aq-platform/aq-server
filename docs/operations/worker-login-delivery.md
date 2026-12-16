@@ -385,6 +385,16 @@ claim, or a recorded stop with released compute and a retained task claim.
 Migration 254 keeps these operations in `worker_receipt_recoveries`, apart from
 the read-only diagnosis queue. The reason stays in the server audit.
 
+Re-read `worker.receipt_recovery.show` before acting on a failure. The status
+and blocker describe the original request. The separate `current_attempt`
+field checks the exact original assignment. When `receipts_reconciled` is true,
+the server has a stop, a result, released compute, retained source and
+quiescent effects. A recorded Git push can establish source custody even
+when the report has no transfer receipt IDs. Check the report and delivery
+decision. An earlier receiver failure alone gives no reason to restart the
+worker or cancel a successor. A null observation means the assignment could
+not be matched. This read grants no permission to release or retry work.
+
 The job goes out on the diagnostics poll only to a receiver that sends
 `X-AQ-Receiver-Version: 2` and names `receipt_recovery_v1` in
 `X-AQ-Receiver-Features`. It has the held-slot job's shape: `operation_id`,

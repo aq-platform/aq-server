@@ -416,10 +416,9 @@ impl TaskWork<'_> {
         }
         if open
             && supervised_recovery_available
-            && let Some(recovery) =
-                aq_human_work::recovery::read(pool, p, id, now_ms, readiness["state"] == "held")
-                    .await
-                    .map_err(crate::error::db)?
+            && let Some(recovery) = aq_human_work::recovery::read(pool, p, id, now_ms, &readiness)
+                .await
+                .map_err(crate::error::db)?
         {
             readiness["recovery"] = recovery;
         }
