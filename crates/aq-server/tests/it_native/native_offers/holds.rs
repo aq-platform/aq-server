@@ -2534,6 +2534,8 @@ async fn binding_change_recovers_a_missing_check_without_inheriting_retry_author
 #[tokio::test]
 async fn overdue_revision_hold_reaches_supervisor_and_work_without_another_poll() {
     let (mut c, predecessor, _) = binding_changed().await;
+    c.mode
+        .store(native_offer::READY_WITHOUT_BLOCKERS, Ordering::SeqCst);
     let now = (c.env.env.state.clock)() + chrono::Duration::minutes(31);
     c.env.env.state.clock = std::sync::Arc::new(move || now);
     let state = &c.env.env.state;
