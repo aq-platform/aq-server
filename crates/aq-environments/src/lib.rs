@@ -199,16 +199,59 @@ fn matches(admitted: &Admitted, environment: &str) -> bool {
     }
 }
 
-async fn inventory(pool: &PgPool, now_ms: i64) -> sqlx::Result<Vec<Value>> {
-    sqlx::query_scalar(
-        "SELECT DISTINCT h->'environment'
-         FROM intelligence_node_snapshots s,
-              jsonb_array_elements(s.snapshot->'harnesses') h
-         WHERE (s.snapshot->>'expires_at_ms')::bigint > $1",
+/// Eligibility for choosing a live environment. A busy worker may serve the
+/// task later. Registration, boot, project access and offer holds matter now.
+#[derive(Clone, Copy)]
+pub struct WorkerScope<'a> {
+    pub binding: &'a ProjectBinding,
+    pub projects: &'a aq_project_policy::ProjectConfig,
+    pub offline_after_secs: u64,
+    pub harnesses: Option<&'a [String]>,
+}
+
+async fn inventory(pool: &PgPool, scope: WorkerScope<'_>, now_ms: i64) -> sqlx::Result<Vec<Value>> {
+    let cutoff = now_ms.saturating_sub(
+        i64::try_from(scope.offline_after_secs)
+            .unwrap_or(i64::MAX)
+            .saturating_mul(1000),
+    );
+    let mut db = pool.acquire().await?;
+    let rows: Vec<(Uuid, Value)> = sqlx::query_as(
+        "SELECT n.id, s.snapshot->'harnesses'
+         FROM intelligence_node_snapshots s
+         JOIN nodes n ON n.id=s.node_id
+         JOIN execution_nodes e ON e.node_id=n.id AND e.state#>>'{identity,boot_id}'=s.boot_id::text
+         WHERE n.revoked_at IS NULL AND n.last_seen_at >= to_timestamp($2::bigint / 1000.0)
+           AND s.snapshot#>>'{target,kind}'='worker'
+           AND s.snapshot#>>'{target,node_id}'=n.id::text
+           AND s.snapshot#>>'{target,boot_id}'=s.boot_id::text
+           AND (s.snapshot->>'observed_at_ms')::bigint <= $1
+           AND (s.snapshot->>'expires_at_ms')::bigint > $1",
     )
     .bind(now_ms)
-    .fetch_all(pool)
-    .await
+    .bind(cutoff)
+    .fetch_all(&mut *db)
+    .await?;
+    let mut listed = Vec::new();
+    for (node, harnesses) in rows {
+        if !scope.binding.eligible_node(scope.projects, node)
+            || aq_machine_control::offer_hold(&mut db, node)
+                .await
+                .map_err(|_| sqlx::Error::Protocol("cannot verify worker eligibility".into()))?
+                .is_some()
+        {
+            continue;
+        }
+        for h in harnesses.as_array().into_iter().flatten() {
+            if scope
+                .harnesses
+                .is_none_or(|allowed| allowed.iter().any(|name| h["harness"] == *name))
+            {
+                listed.push(h["environment"].clone());
+            }
+        }
+    }
+    Ok(listed)
 }
 
 /// Capabilities provided by environments that an unexpired worker inventory
@@ -216,10 +259,11 @@ async fn inventory(pool: &PgPool, now_ms: i64) -> sqlx::Result<Vec<Value>> {
 pub async fn live_services(
     pool: &PgPool,
     catalog: &Catalog<'_>,
-    binding: &ProjectBinding,
+    scope: WorkerScope<'_>,
     now_ms: i64,
 ) -> sqlx::Result<std::collections::BTreeSet<String>> {
-    let environments = inventory(pool, now_ms).await?;
+    let binding = scope.binding;
+    let environments = inventory(pool, scope, now_ms).await?;
     Ok(environments
         .into_iter()
         .filter_map(|value| serde_json::from_value::<ArtifactRef>(value).ok())
@@ -237,45 +281,38 @@ pub async fn live_services(
         .collect())
 }
 
-/// Whether some node with an unexpired inventory lists a definition of
-/// `environment` (`name` or `name@version`) whose exact digest the catalog
-/// holds and which provides every one of `services`.
+/// Whether another eligible worker carries the requested definition and a
+/// compatible harness together. The polling worker is checked again at offer.
 pub async fn served(
     pool: &PgPool,
     catalog: &Catalog<'_>,
+    scope: WorkerScope<'_>,
     environment: &str,
     services: &[String],
     now_ms: i64,
-) -> bool {
-    let listed: Vec<Value> = match sqlx::query_scalar(
-        "SELECT DISTINCT h->'environment'
-         FROM intelligence_node_snapshots s, jsonb_array_elements(s.snapshot->'harnesses') h
-         WHERE (s.snapshot->>'expires_at_ms')::bigint > $2
-           AND $1 IN (h#>>'{environment,id}',
-                      (h#>>'{environment,id}')||'@'||(h#>>'{environment,version}'))",
-    )
-    .bind(environment)
-    .bind(now_ms)
-    .fetch_all(pool)
-    .await
-    {
-        Ok(listed) => listed,
-        Err(_) => return false,
-    };
-    listed.into_iter().any(|reference| {
-        serde_json::from_value::<ArtifactRef>(reference)
-            .is_ok_and(|reference| catalog.serves(&reference, services))
-    })
+) -> sqlx::Result<bool> {
+    Ok(inventory(pool, scope, now_ms)
+        .await?
+        .into_iter()
+        .any(|value| {
+            serde_json::from_value::<ArtifactRef>(value).is_ok_and(|reference| {
+                (reference.id.as_str() == environment
+                    || format!("{}@{}", reference.id.as_str(), reference.version.as_str())
+                        == environment)
+                    && (services.is_empty() || catalog.serves(&reference, services))
+            })
+        }))
 }
 
 async fn live_fits(
     pool: &PgPool,
     catalog: &Catalog<'_>,
+    scope: WorkerScope<'_>,
     required: &[String],
     now_ms: i64,
 ) -> sqlx::Result<std::collections::BTreeSet<String>> {
     let mut fits = std::collections::BTreeSet::new();
-    for definition in inventory(pool, now_ms).await? {
+    for definition in inventory(pool, scope, now_ms).await? {
         if let Ok(listed) = serde_json::from_value::<ArtifactRef>(definition)
             && catalog.serves(&listed, required)
         {
@@ -295,7 +332,7 @@ async fn live_fits(
 pub async fn place(
     pool: &PgPool,
     catalog: &Catalog<'_>,
-    binding: &ProjectBinding,
+    scope: WorkerScope<'_>,
     pinned: Option<&str>,
     routed: Option<&str>,
     needs: &[String],
@@ -304,6 +341,7 @@ pub async fn place(
     now_ms: i64,
 ) -> Result<(String, bool), OfferRefusal> {
     use aq_role_settings::environments::{listed, ran_in};
+    let binding = scope.binding;
     // A retry keeps its predecessor's environment while a node still lists it.
     // A version every node has moved past (`name@1` after `name@2` replaced it)
     // can never run again, so the retry is placed afresh instead of waiting.
@@ -327,7 +365,7 @@ pub async fn place(
     let live = if required.is_empty() {
         None
     } else {
-        live_fits(pool, catalog, required, now_ms).await.ok()
+        live_fits(pool, catalog, scope, required, now_ms).await.ok()
     };
     let provides = |e: &str| {
         let mut labels = catalog.provides(e);
