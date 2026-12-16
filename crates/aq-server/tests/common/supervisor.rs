@@ -8,6 +8,18 @@ use serde_json::json;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+/// Older releases rejected supervisor changes once 4096 receipts accumulated.
+pub async fn seed_control_history(pool: &sqlx::PgPool, owner: Uuid) {
+    sqlx::query(
+        "INSERT INTO supervisor_control_operations(operation_id,actor_id,request,receipt,created_at_ms)
+         SELECT gen_random_uuid(),$1,'{}','{}',i FROM generate_series(1,4097) i",
+    )
+    .bind(owner)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
 /// Issue a real supervisor credential for a synthetic started turn.
 pub async fn supervisor_token(
     state: &AppState,
@@ -49,16 +61,4 @@ pub async fn supervised(
     let status = response.status();
     let bytes = to_bytes(response.into_body(), 262144).await.unwrap();
     (status, serde_json::from_slice(&bytes).unwrap())
-}
-
-/// Older releases rejected supervisor changes once 4096 receipts accumulated.
-pub async fn seed_control_history(pool: &sqlx::PgPool, owner: Uuid) {
-    sqlx::query(
-        "INSERT INTO supervisor_control_operations(operation_id,actor_id,request,receipt,created_at_ms)
-         SELECT gen_random_uuid(),$1,'{}','{}',i FROM generate_series(1,4097) i",
-    )
-    .bind(owner)
-    .execute(pool)
-    .await
-    .unwrap();
 }
