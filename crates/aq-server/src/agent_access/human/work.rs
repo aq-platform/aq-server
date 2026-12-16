@@ -143,22 +143,7 @@ impl TaskWork<'_> {
         {
             tracing::debug!(task = %self.id, ?error, "offer prerequisite wait refresh deferred");
         }
-        let reason = aq_role_settings::refusals::shown(self.pool, self.id).await?;
-        #[cfg(feature = "project_environments")]
-        if matches!(
-            reason["code"].as_str(),
-            Some(
-                "no_node_has_environment"
-                    | "environment_missing_capability"
-                    | "hosted_workspace_capacity_unavailable"
-                    | "hosted_environment_identity_conflict"
-            )
-        ) {
-            return self
-                .current_placement(&raw["node"]["metadata"], Some(reason))
-                .await;
-        }
-        Some(reason)
+        aq_role_settings::refusals::shown(self.pool, self.id).await
     }
     #[cfg(feature = "project_environments")]
     async fn current_placement(&self, metadata: &Value, previous: Option<Value>) -> Option<Value> {
@@ -167,7 +152,7 @@ impl TaskWork<'_> {
         let mut reason = match inspected {
             Ok(Some(observation)) if !observation.missing_harnesses.is_empty() => {
                 let route = aq_routing::CompactRoute::from_metadata(metadata).ok()??;
-                return previous.is_none().then(||json!({
+                return Some(json!({
                     "code":aq_swarm_settings::admission::HARNESS_UNAVAILABLE,
                     "harnesses": observation.missing_harnesses,
                     "intelligence_class":route.c.to_string(),
@@ -351,6 +336,23 @@ impl TaskWork<'_> {
         };
         let role_hold = task.role_hold(&raw["node"]).await?;
         let offer_hold = task.offer_hold(open, &execution, &raw).await;
+        #[cfg(feature = "project_environments")]
+        let (offer_hold, previous) = match offer_hold {
+            Some(reason)
+                if matches!(
+                    reason["code"].as_str(),
+                    Some(
+                        "no_node_has_environment"
+                            | "environment_missing_capability"
+                            | "hosted_workspace_capacity_unavailable"
+                            | "hosted_environment_identity_conflict"
+                    )
+                ) =>
+            {
+                (None, Some(reason))
+            }
+            other => (other, None),
+        };
         let graph_wait = match (&hold, open) {
             (Some(h), true) if h.stopped => aq_human_work::graph_completion_wait(pool, h).await,
             _ => None,
@@ -474,7 +476,9 @@ impl TaskWork<'_> {
         #[cfg(feature = "project_environments")]
         if readiness["state"] == "ready"
             && crate::role_settings::tables(s)
-            && let Some(reason) = self.current_placement(&raw["node"]["metadata"], None).await
+            && let Some(reason) = self
+                .current_placement(&raw["node"]["metadata"], previous)
+                .await
         {
             readiness["state"] =
                 if reason["code"] == aq_swarm_settings::admission::HARNESS_UNAVAILABLE {

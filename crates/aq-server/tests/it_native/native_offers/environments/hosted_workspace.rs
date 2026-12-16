@@ -331,3 +331,38 @@ async fn repair_skips_unaffected_and_preexisting_versions() {
     sqlx::raw_sql(REPAIR).execute(pool).await.unwrap();
     assert_eq!(definition_of(&c).await, prior);
 }
+
+#[tokio::test]
+async fn a_ready_postgres_template_does_not_supply_missing_route_tools_or_harnesses() {
+    let c = setup().await;
+    ready(&c, json!([TEMPLATE])).await;
+    republish(&c).await;
+    sqlx::query("UPDATE routing_state SET enabled=true WHERE singleton")
+        .execute(&c.env.env.pool)
+        .await
+        .unwrap();
+    for (defaults, harness, expected) in [
+        (false, roles::HARNESS, "route_tool_unavailable"),
+        (true, "codex", "harness_unavailable"),
+    ] {
+        *c.metadata.lock().unwrap() = json!({
+            USE_WORKSPACE_DEFAULTS: defaults,
+            "aq:route":{"c":"standard-high","s":"owner","i":"any","n":1,"l":null,"d":null,
+                "h":[harness],"balancing":{"required_harnesses":[harness],
+                "qualification":{"risk":"low","locality":"balanced","capabilities":["postgres_17"]}}}
+        });
+        let work = super::full_work(&c, c.env.lineage.task_id).await;
+        assert_eq!(
+            work["readiness"]["reasons"][0]["code"], expected,
+            "{}",
+            work["readiness"]
+        );
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM profiled_launches")
+            .fetch_one(&c.env.env.pool)
+            .await
+            .unwrap(),
+        0
+    );
+}
