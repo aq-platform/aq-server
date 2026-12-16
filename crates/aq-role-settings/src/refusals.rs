@@ -335,7 +335,6 @@ impl OfferRefusal {
     }
     pub fn message(&self) -> String {
         match self {
-<<<<<<< HEAD
             Self::PolicyRetryInputMissing {
                 input_key,
                 policy_id,
@@ -343,7 +342,6 @@ impl OfferRefusal {
             } => format!(
                 "Missing retry input `{input_key}` required by check `{policy_id}` (digest {policy_digest}). Use task.retry to prepare retained failed-result evidence."
             ),
-=======
             Self::NodeHarnessBundleUnavailable {
                 machine,
                 cli,
@@ -357,7 +355,6 @@ impl OfferRefusal {
                 let source = if aq_profiles::roles::magnitude::reserved(model) { "Magnitude" } else { provider };
                 format!("AQ skipped node {node_id} because the node does not advertise OpenCode on {source} for model `{model}`.")
             }
->>>>>>> refs/remotes/central/main
             Self::ContextTruncated => "Graph Context is truncated; readiness is unknown.".into(),
             Self::StartupOverLimit {
                 bytes,

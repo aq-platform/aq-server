@@ -542,23 +542,18 @@ pub(super) async fn record(
 pub(super) async fn active(
     conn: &mut PgConnection,
     task: Uuid,
-<<<<<<< HEAD
     predecessor: Option<Uuid>,
-) -> Result<Option<(Input, Digest)>, AppError> {
+) -> Result<Option<Active>, AppError> {
     let Some(predecessor) = predecessor else {
         return Ok(None);
     };
-=======
-    predecessor: Uuid,
-) -> Result<Option<Active>, AppError> {
->>>>>>> refs/remotes/central/main
     let Some(report) = report_of(conn, task, predecessor).await? else {
         return Ok(None);
     };
     stored(conn, task, predecessor, report)
         .await?
         .map(Some)
-        .ok_or_else(|| refused(NEEDS_RETRY))
+        .ok_or_else(|| missing("retained_local_integrations.plan"))
 }
 
 async fn stored(
@@ -589,19 +584,6 @@ async fn stored(
     .bind(POLICY_APPROVAL_KEY)
     .fetch_optional(conn)
     .await
-<<<<<<< HEAD
-    .map_err(db)?
-    .map(|(body, digest)| {
-        let actual = Digest::of(&local_integration::canonical(&body)?);
-        if actual.as_str() != digest {
-            return Err(refused(MISMATCH));
-        }
-        Ok((body, actual))
-    })
-    .transpose()?
-    .ok_or_else(|| missing("retained_local_integrations.plan"))?;
-    let input: Input = serde_json::from_value(body).map_err(|_| refused(MISMATCH))?;
-=======
     .map_err(db)?;
     let Some(row) = row else {
         return Ok(None);
@@ -617,7 +599,6 @@ async fn stored(
         .try_get::<Option<sqlx::types::Json<Approval>>, _>("approval")
         .map_err(db)?
         .map(|approval| approval.0);
->>>>>>> refs/remotes/central/main
     if input.evidence.report != report
         || input.evidence.predecessor != predecessor
         || input.evidence.task.task_id != task
@@ -706,15 +687,9 @@ pub(super) async fn fence(
     generation: u64,
     pin: Option<&Digest>,
 ) -> Result<(), AppError> {
-<<<<<<< HEAD
     let active = active(conn, task, Some(predecessor)).await?;
-    if active.as_ref().map(|(_, digest)| digest) != pin
-        || active.is_some_and(|(input, _)| input.evidence.attempt_generation >= generation)
-=======
-    let active = active(conn, task, predecessor).await?;
     if active.as_ref().map(|retry| &retry.pin) != pin
         || active.is_some_and(|retry| retry.input.evidence.attempt_generation >= generation)
->>>>>>> refs/remotes/central/main
     {
         return Err(refused(MISMATCH));
     }

@@ -133,10 +133,8 @@ impl Fixture {
         let context_reads = Arc::new(AtomicUsize::new(0));
         let late_blockers = Arc::new(AtomicBool::new(false));
         let (peer_reads, peer_late) = (context_reads.clone(), late_blockers.clone());
-<<<<<<< HEAD
         let single_blocker = Arc::new(AtomicBool::new(false));
         let peer_single = single_blocker.clone();
-=======
         let root = Arc::new(Mutex::new(root));
         let edit_root = root.clone();
         let mutations = axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
@@ -155,7 +153,6 @@ impl Fixture {
             let reply = json!({"change_set_id":Uuid::new_v4(),"results":[*root]});
             std::future::ready(([("X-AQ-Graph-API-Version", "1")], axum::Json(reply)))
         });
->>>>>>> refs/remotes/central/main
         let graph =
             axum::Router::new().route("/v1/workspaces/{workspace}/mutations", mutations).fallback(axum::routing::get(move |uri: axum::http::Uri| {
                 let root = root.lock().unwrap().clone();
@@ -176,7 +173,6 @@ impl Fixture {
                 } else if uri.path().ends_with(&format!("/nodes/{task}/context")) {
                     let mut context = match peer_reads.fetch_add(1, Ordering::SeqCst) {
                         0 if peer_late.load(Ordering::SeqCst) => initial_context.clone(),
-<<<<<<< HEAD
                         _ => {
                             let mut context = full_context.clone();
                             if peer_single.load(Ordering::SeqCst) {
@@ -185,13 +181,9 @@ impl Fixture {
                             }
                             context
                         },
-                    }
-=======
-                        _ => full_context.clone(),
                     };
                     context["node"] = root;
                     context
->>>>>>> refs/remotes/central/main
                 } else if uri.path().ends_with(&format!("/nodes/{sibling}/context")) {
                     sibling_context.clone()
                 } else if let Some(node) = extras.iter().find(|node| {
@@ -1665,7 +1657,6 @@ async fn a_fresh_retry_is_accepted_when_the_last_base_lacks_a_blocker_merge() {
     assert_eq!(f.granted_base(&second).await.as_deref(), Some(NEW));
 }
 
-<<<<<<< HEAD
 /// The e2f7ae48 shape: ready, no own attempts, completed blockers with retained results.
 /// The built-in retry custody check is enabled; blockers must never become predecessors.
 #[tokio::test]
@@ -1817,11 +1808,7 @@ async fn policy_retry_missing_input_names_the_key_and_check_in_refusal_work_and_
     }
 }
 
-#[tokio::test]
-async fn policy_hold_retry_carries_the_exact_failed_patch_to_one_successor() {
-=======
 async fn pushed_result_fixture() -> (Fixture, NativeOffer) {
->>>>>>> refs/remotes/central/main
     let mut f = Fixture::new(true, false).await;
     super::holds::owner_actions(&mut f.case).await;
     let task = f.case.env.lineage.task_id;
