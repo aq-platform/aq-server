@@ -29,8 +29,7 @@ impl Kind {
     }
 }
 
-/// Why a command was refused or an operation did not succeed. The first six
-/// refuse a command before anything is written; the rest end an operation.
+/// Why a command was refused or an operation did not succeed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
@@ -46,6 +45,8 @@ pub enum ErrorCode {
     InvalidCommit,
     /// The commit is not an ancestor of `origin/main` (or is not known).
     NotOnMain,
+    /// The server could not refresh the deploy branch from `origin`.
+    FetchFailed,
     /// The host could not build or fetch the commit. Nothing was changed.
     BuildFailed,
     /// The host's migration step failed. Nothing was changed.
@@ -70,6 +71,7 @@ impl ErrorCode {
             Self::CoolingDown => "cooling_down",
             Self::InvalidCommit => "invalid_commit",
             Self::NotOnMain => "not_on_main",
+            Self::FetchFailed => "fetch_failed",
             Self::BuildFailed => "build_failed",
             Self::MigrationFailed => "migration_failed",
             Self::ActivationFailed => "activation_failed",
@@ -88,6 +90,7 @@ impl ErrorCode {
             CoolingDown,
             InvalidCommit,
             NotOnMain,
+            FetchFailed,
             BuildFailed,
             MigrationFailed,
             ActivationFailed,
@@ -236,6 +239,7 @@ mod tests {
             ErrorCode::CoolingDown,
             ErrorCode::InvalidCommit,
             ErrorCode::NotOnMain,
+            ErrorCode::FetchFailed,
             ErrorCode::BuildFailed,
             ErrorCode::MigrationFailed,
             ErrorCode::ActivationFailed,
@@ -252,6 +256,7 @@ mod tests {
         }
         assert_eq!(ErrorCode::InProgress.status(), 409);
         assert_eq!(ErrorCode::Disabled.status(), 403);
+        assert_eq!(ErrorCode::FetchFailed.status(), 503);
     }
 
     #[test]

@@ -275,6 +275,7 @@ async fn owner_mail_bypasses_exhausted_budget_and_system_mail_waits_across_adopt
     f.limits(|l| {
         l.inputs_per_hour = 1;
         l.digest_interval_ms = 100;
+        l.event_wake_interval_ms = 100;
         l.redeliver_after_idle_count = 1000;
     })
     .await;

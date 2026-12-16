@@ -99,7 +99,19 @@ fn generated_definitions_pass_result_startup_and_inventory_for_every_harness() {
             harnesses: &harnesses,
             sources: &[],
         };
-        let generated = aq_provider_records::generate(&records, &base).unwrap();
+        let original = aq_provider_records::generate(&records, &base).unwrap();
+        let prior = original
+            .harnesses
+            .iter()
+            .find(|h| h.harness == "antigravity")
+            .unwrap();
+        let generated = aq_provider_records::generate_with_native_terminal(
+            &records,
+            &base,
+            Some(&prior.qualification),
+        )
+        .unwrap();
+        assert_eq!(generated.harnesses.len(), original.harnesses.len() + 1);
         let composed = aq_provider_records::compose(None, &records, &generated)
             .unwrap()
             .unwrap();
@@ -190,16 +202,49 @@ async fn provider_add_applies_at_the_next_fence_without_a_restart() {
     let (status, again) = call(&app, "/api/provider-records", Some(body), Session::Owner).await;
     assert_eq!((status, &again), (StatusCode::OK, &added));
     assert_eq!(added["generated"]["harnesses"][0]["harness"], "antigravity");
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM provider_generated_definitions")
-        .fetch_one(&db.pool().await)
-        .await
-        .unwrap();
-    assert_eq!(count, 2, "adapter and qualification are stored");
+    let stored: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT artifact_id,version,digest,body FROM provider_generated_definitions",
+    )
+    .fetch_all(&db.pool().await)
+    .await
+    .unwrap();
+    assert_eq!(stored.len(), 3, "replay keeps exactly three definitions");
+    let adapter: ArtifactRef =
+        serde_json::from_value(added["generated"]["harnesses"][0]["adapter"].clone()).unwrap();
+    let qualification: ArtifactRef =
+        serde_json::from_value(added["generated"]["harnesses"][0]["qualification"].clone())
+            .unwrap();
+    let profile: ArtifactRef = serde_json::from_value(added["credential_profile"].clone()).unwrap();
+    for artifact in [&adapter, &qualification, &profile] {
+        let rows: Vec<_> = stored
+            .iter()
+            .filter(|(id, version, _, _)| {
+                id == artifact.id.as_str() && version == artifact.version.as_str()
+            })
+            .collect();
+        assert_eq!(rows.len(), 1, "one row per intended definition");
+        let (_, _, digest, body) = rows[0];
+        assert_eq!(digest, artifact.digest.as_str());
+        assert_eq!(Digest::of(body.as_bytes()), artifact.digest);
+    }
+    let mut expected_profile = json!({
+        "schema_version": 1, "record": added["record_id"], "provider": "google",
+        "credential_kind": "antigravity_oauth_token", "account_reference": "google-owner",
+        "endpoint_reference": "google-endpoint",
+    });
+    expected_profile.sort_all_objects();
+    let profile_body = &stored
+        .iter()
+        .find(|(id, _, _, _)| id == profile.id.as_str())
+        .unwrap()
+        .3;
+    assert_eq!(profile_body, &expected_profile.to_string());
     let live = state.intelligence().unwrap();
     let google = (live.credentials.iter())
         .find(|c| c.provider == "google")
         .expect("record credential in the live registry");
     assert_eq!(google.kind, aq_selection::CredentialKind::SubscriptionLogin);
+    assert_eq!(google.profile, profile);
     assert!(
         live.config
             .accounting
@@ -229,14 +274,14 @@ async fn provider_add_applies_at_the_next_fence_without_a_restart() {
     let node =
         enrollment::Node::enroll(&db, &other, "provider-records-node", "provider-records").await;
     node.identify(&other).await;
-    let qualification = live
+    let harness = live
         .config
         .qualified_harnesses
         .iter()
         .find(|h| h.harness == "antigravity")
-        .unwrap()
-        .qualification
-        .clone();
+        .unwrap();
+    assert_eq!(harness.adapter, adapter);
+    assert_eq!(harness.qualification, qualification);
     let mut report = node.inventory_body();
     report["qualifications"] = json!([qualification]);
     report["credentials"] = json!([{"profile": google.profile, "credential_revision": google.revision, "available": false}]);
@@ -249,6 +294,17 @@ async fn provider_add_applies_at_the_next_fence_without_a_restart() {
         other.intelligence().unwrap().digest().unwrap(),
         live.digest().unwrap()
     );
+    let definitions = aq_server::provider_records::generated_definitions(&other);
+    assert_eq!(definitions.len(), stored.len());
+    for definition in definitions.iter() {
+        let artifact = definition.artifact();
+        assert!(stored.contains(&(
+            artifact.id.as_str().to_owned(),
+            artifact.version.as_str().to_owned(),
+            artifact.digest.as_str().to_owned(),
+            definition.body().to_owned(),
+        )));
+    }
 
     let (status, listed) = call(&other_app, "/api/provider-records", None, Session::Owner).await;
     assert_eq!(status, StatusCode::OK, "{listed}");

@@ -35,6 +35,7 @@ struct Journal {
     /// One field of an `intent` journal that names something else.
     forged: Mutex<Option<(&'static str, Value)>>,
     checkpoint: Mutex<Option<(Uuid, Uuid)>>,
+    publish_barriers: Mutex<Option<(Arc<tokio::sync::Barrier>, Arc<tokio::sync::Barrier>)>>,
 }
 impl Journal {
     fn set(&self, operation: Uuid, journal: &'static str) {
@@ -192,6 +193,11 @@ impl GitPort for Journal {
                 "recovery must never publish or force"
             );
         }
+        let barriers = self.publish_barriers.lock().unwrap().clone();
+        if let Some((entered, resume)) = barriers {
+            entered.wait().await;
+            resume.wait().await;
+        }
         self.pushes.lock().unwrap().push((
             operation,
             expected_old.map(str::to_owned),
@@ -229,6 +235,10 @@ struct Forge {
     ancestry: Mutex<Option<(String, String)>>,
     /// The head branch of each pull request the forge created.
     opened: Mutex<Vec<String>>,
+    green_queue: AtomicBool,
+    merge_observation: Mutex<Option<aq_delivery::TaskPullRequest>>,
+    merge_reads: AtomicUsize,
+    enqueues: Mutex<Vec<String>>,
 }
 impl Forge {
     fn pull_request(number: u64, head: &str) -> PullRequest {
@@ -248,6 +258,15 @@ fn unread<T>() -> GitHubResult<T> {
 }
 #[async_trait::async_trait]
 impl GitHubAdapter for Forge {
+    async fn delivery_pull_request(
+        &self,
+        _: &GitHubRepository,
+        _: u64,
+    ) -> GitHubResult<Option<aq_delivery::TaskPullRequest>> {
+        self.merge_reads.fetch_add(1, Ordering::SeqCst);
+        Ok(self.merge_observation.lock().unwrap().clone())
+    }
+
     async fn branch_has_draft(&self, _: &GitHubRepository, _: &str) -> GitHubResult<bool> {
         Ok(false)
     }
@@ -285,22 +304,39 @@ impl GitHubAdapter for Forge {
     }
     async fn checks(
         &self,
-        _: &GitHubRepository,
-        _: u64,
+        repo: &GitHubRepository,
+        number: u64,
         _: Option<&[String]>,
     ) -> GitHubResult<Checks> {
-        unread()
+        if !self.green_queue.load(Ordering::SeqCst) {
+            return unread();
+        }
+        let mut pull = self.pull_request(repo, number).await?;
+        pull.mergeability = aq_delivery::Mergeability::Clean;
+        Ok(Checks {
+            state: aq_delivery::ChecksState::Passed,
+            failed: vec![],
+            required: vec!["checks".into()],
+            pull_request: pull,
+            merge_queue: true,
+            required_progress: None,
+        })
     }
     async fn merge(
         &self,
-        _: &GitHubRepository,
-        _: u64,
+        repo: &GitHubRepository,
+        number: u64,
         _: MergeMethod,
-        _: &str,
+        head: &str,
         _: &str,
         _: QueueWait<'_>,
     ) -> GitHubResult<MergeOutcome> {
-        unread()
+        let checks = self.checks(repo, number, None).await?;
+        assert_eq!(checks.pull_request.head_sha, head);
+        self.enqueues.lock().unwrap().push(head.into());
+        Ok(MergeOutcome::Enqueued {
+            enqueued_at_ms: NOW as i64,
+        })
     }
     async fn close(&self, _: &GitHubRepository, _: u64) -> GitHubResult<PullRequest> {
         unread()
@@ -404,6 +440,7 @@ impl Case {
             absent_by_default: AtomicBool::new(false),
             forged: Mutex::new(None),
             checkpoint: Mutex::new(None),
+            publish_barriers: Mutex::default(),
         });
         let forge = Arc::new(Forge::default());
         let delivery = Delivery::new(journal.clone(), forge.clone());
@@ -1617,3 +1654,6 @@ async fn project_supervisor_publication_recovery_is_scoped_to_its_own_result() {
     }
     assert!(c.pushes().is_empty());
 }
+
+#[path = "publication_recovery/admission_holds.rs"]
+mod admission_holds;

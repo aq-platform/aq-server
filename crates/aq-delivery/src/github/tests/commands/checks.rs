@@ -254,3 +254,39 @@ async fn a_missing_required_check_waits_until_the_deadline() {
     let c = step(&delivery, 5_000, 5_000).await.unwrap();
     assert_eq!(c.outcome, "timeout");
 }
+
+#[tokio::test]
+async fn private_pull_without_ci_gets_a_visible_reason_and_a_finite_wait() {
+    let git = FakeGit::start(healthy);
+    let (mut app, mock) = app().await;
+    app.client.dotcom = true;
+    mock.token("ghs_cmd", Utc::now() + Span::hours(1));
+    let delivery = Delivery::new(git.git(), Arc::new(app));
+    for now in [4_999, 5_000] {
+        mock.reply(200, vec![], pull(7, json!({})));
+        super::super::pulls::private::no_ci(&mock);
+        let poll = poll_of(&delivery, now, 5_000).await;
+        let seen = poll.observed.unwrap();
+        assert!(
+            seen.checks_log
+                .unwrap()
+                .tail
+                .contains("pull_request workflow")
+        );
+        if now < 5_000 {
+            assert_eq!(seen.checks_state, "pending");
+            assert!(poll.completion.is_none());
+        } else {
+            assert_eq!(seen.checks_state, "failed");
+            let c = poll.completion.unwrap();
+            assert_eq!(c.outcome, "failed");
+            assert_eq!(c.diagnostic, Some("github_checks_unavailable"));
+            assert!(
+                c.output["names"][0]
+                    .as_str()
+                    .unwrap()
+                    .contains("Enable Actions")
+            );
+        }
+    }
+}

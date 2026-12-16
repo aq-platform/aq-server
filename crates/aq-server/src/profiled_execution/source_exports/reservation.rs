@@ -56,6 +56,7 @@ impl FreshReservation {
             return Ok(row.reserved_bytes);
         }
         let request = &encoded.request;
+<<<<<<< HEAD
         // Offers already hold FIFO bulk capacity. Each permit can serve a different
         // task, even on the same base. Other reservations have only a capacity sample.
         if !self.owns_bulk_slot {
@@ -72,6 +73,9 @@ impl FreshReservation {
                 return Err(super::in_flight(other));
             }
         }
+=======
+        check_flight(tx, request).await?;
+>>>>>>> refs/remotes/central/main
         self.admission.check_fresh(now)?;
         let staging = &self.staging;
         let project = encoded.request.project_id;
@@ -89,6 +93,33 @@ impl FreshReservation {
         Ok(staging.reserved)
     }
 }
+
+async fn check_flight(conn: &mut sqlx::PgConnection, request: &Request) -> Result<(), AppError> {
+    let source = storage::pressure::Source {
+        project: request.project_id,
+        repository: request.repository_id,
+        binding_generation: request.binding_generation,
+        base: &request.base.hex,
+    };
+    if let Some(other) = storage::pressure::in_flight(conn, &source, request.operation_id)
+        .await
+        .map_err(database)?
+    {
+        return Err(super::in_flight(other));
+    }
+    Ok(())
+}
+
+/// Another poll may have started exporting while the original intent had no
+/// owner. The caller now owns the original operation before resuming its I/O.
+pub(in crate::profiled_execution) async fn check_replay_flight(
+    state: &AppState,
+    token: &ReservedExport,
+) -> Result<(), AppError> {
+    let mut conn = state.store.pool.acquire().await.map_err(database)?;
+    check_flight(&mut conn, token.request()).await
+}
+
 pub async fn reserve(state: &AppState, request: Request) -> Result<Reservation, AppError> {
     reserve_inner(state, request, None).await
 }
@@ -131,8 +162,12 @@ async fn reserve_inner(
     // A fresh reservation is only useful when its export can start now: one
     // made while every bulk slot is busy stays pending, charged, until it is
     // reconciled (2026-12-07: 15 such reservations held a project).
+<<<<<<< HEAD
     let owns_bulk_slot = observation.is_some();
     if !owns_bulk_slot && runtime.bulk().available_permits() == 0 {
+=======
+    if observation.is_none() && runtime.bulk().available_permits() == 0 {
+>>>>>>> refs/remotes/central/main
         return Err(AppError::SourceObservation(
             aq_role_settings::refusals::SourceFailure::ExportCapacityBusy,
         ));

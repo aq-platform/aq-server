@@ -14,7 +14,7 @@ const MAX_BLOCKERS: u64 = 10_000;
 impl Runtime {
     /// The task's blockers, aggregated by Graph regardless of Context bounds.
     pub async fn scheduling_readiness(&self, task: &TaskRevision) -> Result<BlockerSummary> {
-        self.scheduling_readiness_clock(task, &now).await
+        self.scheduling_readiness_clock(task, &now, false).await
     }
     /// As [`Self::scheduling_readiness`], timed by the daemon's clock.
     pub(crate) async fn scheduling_readiness_current(
@@ -23,20 +23,26 @@ impl Runtime {
         clock: &(dyn Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync),
     ) -> Result<BlockerSummary> {
         let observed_now = || observed_now(clock);
-        self.scheduling_readiness_clock(task, &observed_now).await
+        self.scheduling_readiness_clock(task, &observed_now, false)
+            .await
     }
     async fn scheduling_readiness_clock(
         &self,
         task: &TaskRevision,
         clock: &(dyn Fn() -> Result<u64> + Sync),
+        local_counts: bool,
     ) -> Result<BlockerSummary> {
+        let mut query = vec![("limit".into(), NAMED_LIMIT.to_string())];
+        if local_counts {
+            query.push(("local_counts".into(), "true".into()));
+        }
         let (value, ..) = self
             .scheduling_get_clock(
                 &format!(
                     "/v1/workspaces/{}/nodes/{}/readiness",
                     task.workspace_id, task.task_id
                 ),
-                &[("limit".into(), NAMED_LIMIT.to_string())],
+                &query,
                 65_536,
                 clock,
                 false,
@@ -59,8 +65,15 @@ impl Runtime {
         let blockers = self
             .block_relationships(task.workspace_id, task.task_id, false, clock)
             .await?;
-        let summary = self.scheduling_readiness_current(task, clock).await?;
+        let mut summary = self.scheduling_readiness_current(task, clock).await?;
         let listed = blockers.len() as u64;
+        // A remote completion gates execution, but its commits belong to a
+        // different repository. Require an exact local count for ancestry.
+        if summary.ready && summary.total > listed {
+            summary = self
+                .scheduling_readiness_clock(task, &|| observed_now(clock), true)
+                .await?;
+        }
         if !summary.ready || summary.total != listed {
             return Err(SchedulingReadError::InvalidResponse);
         }

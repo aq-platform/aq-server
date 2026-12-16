@@ -94,9 +94,9 @@ async fn post(app: &axum::Router, id: &str, revision: &str) -> (StatusCode, Valu
     )
 }
 
-/// Nothing in the list is dismissible any more, but the dismissal endpoint keeps
+/// The dismissal endpoint keeps
 /// working for older clients: a dismissal is recorded per principal and pinned
-/// to the revision, replays, and is refused for decisions, questions and
+/// to the revision, replays, and is refused for decisions and
 /// review gates. It never resolves the run.
 #[tokio::test]
 async fn the_dismissal_endpoint_still_records_dismissals_for_older_clients() {
@@ -153,7 +153,7 @@ async fn the_dismissal_endpoint_still_records_dismissals_for_older_clients() {
     let (status, replay) = post(&app, &cleared, &pin).await;
     assert_eq!(status, StatusCode::OK, "{replay}");
     assert_eq!(first, replay);
-    for kind in ["decision", "question", "blocked"] {
+    for kind in ["decision", "blocked"] {
         let (status, body) = post(&app, &format!("{kind}:{}", Uuid::new_v4()), "1").await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(body["code"], "attention_not_dismissible");

@@ -779,6 +779,64 @@ async fn poll_status(c: &Case, slot: u32) -> (u16, Vec<NativeOffer>) {
     }
 }
 
+/// Slot 2 assesses the head task before slot 1 publishes it, but reaches
+/// claim_task after slot 1 drops its assembler. The new attempt count must
+/// make the stale poll skip that task even if it finishes in the background.
+#[tokio::test]
+async fn a_slot_resuming_after_sibling_publication_skips_the_stale_first_attempt() {
+    use aq_server::test_support::{ClaimPause, scheduling_decisions};
+    use common::native_offer::assembled_in_slot;
+
+    let mut c = setup().await;
+    let mut decisions = scheduling_decisions(&mut c.env.env.state);
+    let pause = ClaimPause::install(&mut c.env.env.state);
+    set_max_agents(&c, 2).await;
+    register(&c, 2, None).await;
+    c.mode.store(7, Ordering::SeqCst);
+
+    let winner = async {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            pause.assessed.notified(),
+        )
+        .await
+        .unwrap();
+        let first = offered(&c, 1).await;
+        assembled_in_slot(&c, 1).await;
+        pause.resume.notify_one();
+        first.offered.offer.manifest.bindings.task_id
+    };
+    let (initial, first) = tokio::join!(poll_slot(&c, 2), winner);
+    assembled_in_slot(&c, 2).await;
+    assert_ne!(first, c.second_task);
+    assert!(
+        decisions()
+            .iter()
+            .any(|(task, reason)| *task == Some(first) && reason == "task_assembly_contention")
+    );
+    // Both publications must precede the next poll, even on a slow runner.
+    let held: Vec<(i32, Uuid)> = sqlx::query_as(
+        "SELECT s.slot,a.task_id FROM execution_attempts a
+         JOIN execution_attempt_slots s USING (attempt_id)
+         WHERE a.node_id=$1 AND a.holds_task ORDER BY s.slot",
+    )
+    .bind(c.env.env.node)
+    .fetch_all(&c.env.env.pool)
+    .await
+    .unwrap();
+    assert_eq!(held, [(1, first), (2, c.second_task)]);
+    let second = offered(&c, 2).await;
+    assert_eq!(
+        second.offered.offer.manifest.bindings.task_id,
+        c.second_task
+    );
+    assert!(initial.len() <= 1);
+    if let Some(offer) = initial.first() {
+        assert_eq!(offer.offered.offer.binding, second.offered.offer.binding);
+    }
+    assert_recorded_slot(&c, &second, 2).await;
+}
+
 /// The live fault of 2026-11-17: the slots of one node poll at the same time.
 /// No poll is refused (409) or told the node row is contended (503), each ready
 /// task is offered to exactly one slot, and each slot is redelivered its own.

@@ -16,6 +16,7 @@ use uuid::Uuid;
 const MAX_MANIFEST: usize = 1_048_576;
 const MAX_RETENTION: usize = 16_384;
 pub const MAX_VERIFIED_BYTES: usize = 4_194_304;
+const PROFILED_EXPORT_OWNER: &str = "aq.profiled-base-v1";
 fn file_slot() -> Result<tokio::sync::OwnedSemaphorePermit> {
     (aq_machine_control::limits::EXPORT_FILES.enter()).ok_or_else(pending)
 }
@@ -37,7 +38,7 @@ fn stamp(state: &AppState) -> Result<u64> {
         .ok_or_else(refused)
 }
 fn correlation(request: &Request) -> Value {
-    json!({"owner":"aq.profiled-base-v1","project_id":request.project_id,"project_revision":request.project_revision,"source_observation":request.source_observation})
+    json!({"owner":PROFILED_EXPORT_OWNER,"project_id":request.project_id,"project_revision":request.project_revision,"source_observation":request.source_observation})
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -214,18 +215,41 @@ async fn exchange(rt: &Runtime, request: &Value, cap: usize, timeout: Duration) 
             return Err(pending());
         }
         let response: Value = serde_json::from_slice(&frame).map_err(|_| pending())?;
-        if !successful_reply(&response, &request["request_id"])
-            || request
+        let correlated = response["protocol_version"] == 1
+            && response["request_id"] == request["request_id"]
+            && request
                 .get("operation_id")
-                .is_some_and(|id| response.get("operation_id") != Some(id))
-        {
+                .is_none_or(|id| response.get("operation_id") == Some(id));
+        if !correlated {
+            return Err(pending());
+        }
+        if !successful_reply(&response, &request["request_id"]) {
+            let code = response["error"]["code"].as_str();
+            tracing::warn!(
+                git_method = %request["operation"], git_operation = ?request.get("operation_id"),
+                handle = ?request["params"].get("handle_id"),
+                git_code = code, git_operation_state = response["operation_state"].as_str(),
+                "source export Git request refused"
+            );
+            if request["params"]["caller_correlation"]["owner"] == PROFILED_EXPORT_OWNER
+                && response["ok"] == false
+                && response["operation_state"] == "failed"
+                && code.is_some_and(|code| code != "idempotency_conflict")
+            {
+                return Err(refused());
+            }
             return Err(pending());
         }
         response.get("result").cloned().ok_or_else(pending)
     };
-    tokio::time::timeout(timeout, call)
-        .await
-        .map_err(|_| pending())?
+    tokio::time::timeout(timeout, call).await.map_err(|_| {
+        tracing::warn!(
+            git_method = %request["operation"], git_operation = ?request.get("operation_id"),
+            handle = ?request["params"].get("handle_id"),
+            timeout_ms = timeout.as_millis(), "source export Git response timed out"
+        );
+        pending()
+    })?
 }
 async fn inspect(rt: &Runtime, request: &Request) -> Result<Value> {
     let body = json!({"protocol_version":1,"request_id":format!("profiled-retention-{}",Uuid::new_v4()),"operation":"retention.inspect","repository_id":request.repository_id,"expected_binding_generation":request.binding_generation,"params":{"handle_id":request.operation_id,"limit":1},"deadline_ms":5000});
@@ -262,8 +286,8 @@ pub(crate) async fn verify_export_with_slot(
     if token.reserved_bytes() < max.checked_add(MAX_MANIFEST as u64).ok_or_else(refused)? {
         return Err(refused());
     }
-    let body = json!({"protocol_version":1,"request_id":format!("profiled-base-export-{}",request.operation_id),"operation":"artifact.export","repository_id":request.repository_id,"operation_id":request.operation_id,"expected_binding_generation":request.binding_generation,"params":{"source":request.base,"base":request.base,"retention_handle":request.source_retention_handle,"confirmed_prerequisites":[],"reference_only":false,"caller_correlation":correlation(request)},"deadline_ms":30000});
-    let response = exchange(&rt, &body, MAX_MANIFEST, Duration::from_secs(35)).await?;
+    let body = json!({"protocol_version":1,"request_id":format!("profiled-base-export-{}",request.operation_id),"operation":"artifact.export","repository_id":request.repository_id,"operation_id":request.operation_id,"expected_binding_generation":request.binding_generation,"params":{"source":request.base,"base":request.base,"retention_handle":request.source_retention_handle,"confirmed_prerequisites":[],"reference_only":false,"caller_correlation":correlation(request)},"deadline_ms":rt.config.git_deadline_ms});
+    let response = exchange(&rt, &body, MAX_MANIFEST, rt.git_wait()).await?;
     let observed_at_ms = stamp(state)?;
     let root = rt.config.git_root.clone();
     let request_for_read = request.clone();
@@ -272,14 +296,18 @@ pub(crate) async fn verify_export_with_slot(
         let _slot = slot;
         read_files(&root, &request_for_read, &response_for_read, max)
     });
-    let verified = tokio::time::timeout(Duration::from_secs(25), read)
-        .await
-        .map_err(|_| pending())?
-        .map_err(|_| pending())??;
+    let operation = request.operation_id;
+    let verified = tokio::time::timeout(Duration::from_secs(25), read).await.map_err(|_| {
+        tracing::warn!(%operation, timeout_ms = 25_000, "source export file verification timed out");
+        pending()
+    })?.map_err(|_| pending())?.inspect_err(|error| {
+        tracing::warn!(%operation, ?error, "source export file verification failed");
+    })?;
     let retention = inspect(&rt, request).await?;
     let now = stamp(state)?;
     let expires = observed_at_ms.checked_add(30_000).ok_or_else(refused)?;
     if now < observed_at_ms || now >= expires {
+        tracing::warn!(%operation, "source export verification observation expired");
         return Err(pending());
     }
     let fact = VerifiedExport {
@@ -478,7 +506,10 @@ async fn inspect_retained_inner(
     let end = stamp(state)?;
     let expires = start.checked_add(30_000).ok_or_else(refused)?;
     if end < start || end >= expires {
+<<<<<<< HEAD
         // The observation expired. Retry the read using the same verified export.
+=======
+>>>>>>> refs/remotes/central/main
         return Err(pending());
     }
     let observation = RetentionObservation {

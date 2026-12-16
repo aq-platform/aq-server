@@ -20,18 +20,21 @@ fn advertises_required(name: &str, harness: &InstalledHarness) -> bool {
             .any(|c| c.id.as_str() == required.id && c.version == required.version)
     })
 }
-/// The catalog transport `harness` uses for `provider` with a server
+/// The catalog route `harness` uses for `provider` with a server
 /// credential of `kind`. A catalog `api_key` route, and the credential-free
 /// (`none`) local endpoint route, is an API-key credential on the server;
 /// every other catalog credential kind is a subscription login.
-fn catalog_transport(harness: &str, provider: &str, kind: CredentialKind) -> Option<Transport> {
+fn catalog_route(
+    harness: &str,
+    provider: &str,
+    kind: CredentialKind,
+) -> Option<&'static aq_harness_catalog::Route> {
     let server_kind = |catalog_kind: &str| match catalog_kind {
         "api_key" | "none" => CredentialKind::ApiKey,
         _ => CredentialKind::SubscriptionLogin,
     };
     (entry(harness).routes.iter())
         .find(|r| r.provider == provider && server_kind(&r.credential_kind) == kind)
-        .map(|r| r.transport)
 }
 /// The provider of the catalog route of `harness` that uses `transport`.
 fn route_provider(harness: &str, transport: Transport) -> &'static str {
@@ -87,7 +90,7 @@ impl OpenCodeRoute {
     /// The catalog routes come first. The Responses proxy, the server's route
     /// for an API key of the subscription route's provider, has no catalog row.
     pub fn resolve(provider: &str, kind: CredentialKind) -> Result<Self, HarnessCatalogError> {
-        match catalog_transport("opencode", provider, kind) {
+        match catalog_route("opencode", provider, kind).map(|r| r.transport) {
             Some(Transport::OpenaiSubscription) => Ok(Self::Subscription),
             Some(Transport::LocalOpenaiCompatible) => Ok(Self::Ollama),
             None if kind == CredentialKind::ApiKey
@@ -139,17 +142,41 @@ pub enum AntigravityRoute {
     GeminiApiProxy,
 }
 impl AntigravityRoute {
+    fn catalog_route(
+        provider: &str,
+        kind: CredentialKind,
+    ) -> Result<(Self, &'static aq_harness_catalog::Route), AntigravityError> {
+        let route = catalog_route("antigravity", provider, kind).ok_or(AntigravityError::Route)?;
+        let transport = match route.transport {
+            Transport::GoogleLoginEgress => Self::Subscription,
+            Transport::GeminiApiProxy => Self::GeminiApiProxy,
+            _ => return Err(AntigravityError::Route),
+        };
+        Ok((transport, route))
+    }
+
     pub fn resolve(provider: &str, kind: CredentialKind) -> Result<Self, AntigravityError> {
-        match catalog_transport("antigravity", provider, kind) {
-            Some(Transport::GoogleLoginEgress) => Ok(Self::Subscription),
-            Some(Transport::GeminiApiProxy) => Ok(Self::GeminiApiProxy),
-            _ => Err(AntigravityError::Route),
-        }
+        Self::catalog_route(provider, kind).map(|(transport, _)| transport)
     }
 }
 pub fn validate_antigravity_model(model: &str) -> Result<(), AntigravityError> {
-    if ANTIGRAVITY_MODELS.contains(&model) {
+    if aq_profiles::roles::model_allowed("antigravity", model) {
         Ok(())
+    } else {
+        Err(AntigravityError::Model)
+    }
+}
+/// Node inventory advertises a union. Only the selected credential's route can run the model.
+pub fn validate_antigravity_model_on_route(
+    provider: &str,
+    kind: CredentialKind,
+    model: &str,
+) -> Result<(), AntigravityError> {
+    let (_, route) = AntigravityRoute::catalog_route(provider, kind)?;
+    let harness = entry("antigravity");
+    if harness.supports_model_on_route(ANTIGRAVITY_VERSION, provider, &route.credential_kind, model)
+    {
+        validate_antigravity_model(model)
     } else {
         Err(AntigravityError::Model)
     }
@@ -159,20 +186,34 @@ pub fn validate_antigravity_model(model: &str) -> Result<(), AntigravityError> {
 pub const OPENCODE_OLLAMA: &str = "opencode-ollama";
 pub const OPENCODE_OLLAMA_BODY: &str =
     r#"{"harness":"opencode","provider":"ollama","cli_version":"1.18.35","credentials":[]}"#;
-pub fn opencode_ollama_qualification() -> crate::ArtifactRef {
+pub const OPENCODE_MAGNITUDE: &str = "opencode-magnitude";
+pub const OPENCODE_MAGNITUDE_BODY: &str =
+    r#"{"harness":"opencode","provider":"magnitude","cli_version":"1.18.35","credentials":[]}"#;
+fn local_qualification(id: &str, body: &str) -> crate::ArtifactRef {
     crate::ArtifactRef {
-        id: crate::Text::new(OPENCODE_OLLAMA).expect("static id"),
+        id: crate::Text::new(id).expect("static id"),
         version: crate::Text::new("1").expect("static version"),
-        digest: crate::Digest::of(OPENCODE_OLLAMA_BODY.as_bytes()),
+        digest: crate::Digest::of(body.as_bytes()),
     }
+}
+pub fn opencode_ollama_qualification() -> crate::ArtifactRef {
+    local_qualification(OPENCODE_OLLAMA, OPENCODE_OLLAMA_BODY)
+}
+pub fn opencode_magnitude_qualification() -> crate::ArtifactRef {
+    local_qualification(OPENCODE_MAGNITUDE, OPENCODE_MAGNITUDE_BODY)
 }
 
 /// Unknown keys and non-exact references fail closed, including digest drift.
 pub fn resolve_template_qualifications(
     entries: &std::collections::BTreeMap<String, crate::ArtifactRef>,
 ) -> Result<(), HarnessCatalogError> {
-    if entries.iter().all(|(key, reference)| {
-        key == OPENCODE_OLLAMA && *reference == opencode_ollama_qualification()
+    if entries.iter().all(|(key, reference)| match key.as_str() {
+        OPENCODE_OLLAMA => *reference == opencode_ollama_qualification(),
+        OPENCODE_MAGNITUDE => {
+            entries.contains_key(OPENCODE_OLLAMA)
+                && *reference == opencode_magnitude_qualification()
+        }
+        _ => false,
     }) {
         Ok(())
     } else {
@@ -180,13 +221,50 @@ pub fn resolve_template_qualifications(
     }
 }
 
+pub(crate) fn advertises_ollama(harness: &InstalledHarness) -> bool {
+    harness.template_harness_qualifications.get(OPENCODE_OLLAMA)
+        == Some(&opencode_ollama_qualification())
+}
+
+/// An Ollama tag with a reserved name is never evidence of a Magnitude
+/// endpoint. Require the engine qualification on the same worker snapshot.
+fn qualified_magnitude(harness: &InstalledHarness, model: &str) -> bool {
+    aq_profiles::roles::magnitude::valid(model)
+        && harness
+            .template_harness_qualifications
+            .get(OPENCODE_MAGNITUDE)
+            == Some(&opencode_magnitude_qualification())
+}
+
+/// Apply the same local routing rules to suggestions as to placement.
+pub fn opencode_local_models(mut harness: InstalledHarness) -> Vec<String> {
+    if harness.harness != "opencode" || !advertises_ollama(&harness) {
+        return Vec::new();
+    }
+    let mut models = std::mem::take(&mut harness.ollama_models);
+    models.retain(|model| {
+        !aq_profiles::roles::magnitude::reserved(model) || qualified_magnitude(&harness, model)
+    });
+    models
+}
+
 pub fn check_opencode_provider(
     harness: &InstalledHarness,
     provider: &str,
     model: &str,
 ) -> Result<(), &'static str> {
-    let ollama = harness.template_harness_qualifications.get(OPENCODE_OLLAMA)
-        == Some(&opencode_ollama_qualification());
+    let ollama = advertises_ollama(harness);
+    if aq_profiles::roles::magnitude::reserved(model) {
+        return if provider == "ollama"
+            && ollama
+            && qualified_magnitude(harness, model)
+            && harness.ollama_models.iter().any(|m| m == model)
+        {
+            Ok(())
+        } else {
+            Err("node_does_not_advertise_magnitude_model")
+        };
+    }
     match provider {
         "ollama" if !ollama => Err("node_does_not_advertise_opencode_on_ollama"),
         "ollama" if !harness.ollama_models.iter().any(|m| m == model) => {
@@ -216,7 +294,9 @@ pub fn check_model(harness: &InstalledHarness, model: &str) -> Result<(), &'stat
     let Some(catalog) = aq_harness_catalog::catalog().harness(&harness.harness) else {
         return Ok(());
     };
-    if !catalog.supports_model(&harness.cli_version, model) {
+    if !catalog.supports_model(&harness.cli_version, model)
+        || (harness.harness == "antigravity" && validate_antigravity_model(model).is_err())
+    {
         return Err("harness_model_unsupported");
     }
     if catalog.adapter_id != harness.adapter.id.as_str() && harness.bundle.is_none() {

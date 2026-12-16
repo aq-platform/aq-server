@@ -159,6 +159,54 @@ async fn stops_its_empty_server_and_reaps_the_zombie_and_a_repeated_stop_finishe
 }
 
 #[tokio::test]
+async fn a_replacement_can_reuse_the_socket_and_survives_a_stale_cleanup_retry() {
+    adopt_orphans();
+    let fixture = empty_server_with_zombie();
+    let old = fixture.natives();
+    let socket = &fixture.socket;
+    let outcome = release(Path::new(TMUX), socket, &old).await.unwrap();
+    assert_eq!(
+        outcome,
+        Release::Released {
+            server: fixture.server.id() as i32
+        }
+    );
+    reap(fixture.zombie).unwrap();
+    assert_eq!(process(fixture.zombie).unwrap(), None);
+
+    let started = tmux(
+        socket,
+        &[
+            "-f",
+            "/dev/null",
+            "new-session",
+            "-d",
+            "-s",
+            "aq-supervisor",
+            "sleep 60",
+        ],
+    );
+    assert!(started.status.success());
+    let pid = tmux(socket, &["display-message", "-p", "#{pid}"]);
+    let replacement: i32 = std::str::from_utf8(&pid.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let outcome = release(Path::new(TMUX), socket, &old).await.unwrap();
+    let alive = tmux(socket, &["has-session", "-t", "aq-supervisor"])
+        .status
+        .success();
+    tmux(socket, &["kill-server"]);
+    until("replacement exit", || {
+        reap(replacement).unwrap();
+        process(replacement).unwrap().is_none()
+    });
+    assert!(matches!(outcome, Release::Blocked(_)));
+    assert!(alive);
+}
+
+#[tokio::test]
 async fn never_tears_down_a_live_session() {
     adopt_orphans();
     let dir = tempfile::tempdir().unwrap();

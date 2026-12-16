@@ -189,7 +189,7 @@ fn valid_delivery_window(observed: u64, expires: u64) -> bool {
 }
 impl crate::CredentialConfig {
     fn permits_delivery(&self, node: Uuid, backend: Option<aq_selection::BackendKind>) -> bool {
-        self.delivery_mode.is_some()
+        self.prepares_material()
             && self.allows(node)
             && aq_selection::credential_backend_policy(&self.allowed_backends, backend).is_ok()
     }
@@ -211,7 +211,7 @@ impl LoadedRegistry {
         if !cfg.permits_delivery(node, backend_kind) {
             return None;
         }
-        if !cfg.stored_login() {
+        if !cfg.stored_login() && !cfg.ollama_endpoint() {
             read_configured(self, index).ok()?;
         }
         Some(owner.clone())

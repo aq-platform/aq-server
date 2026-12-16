@@ -269,6 +269,15 @@ impl Backend for Settings<'_> {
     }
 }
 
+pub async fn read_facts(
+    conn: &mut PgConnection,
+    project: Uuid,
+    contract: &aq_playbook_host::model::CommandContract,
+) -> Result<Value, Error> {
+    let facts = project_facts(conn, project).await?;
+    Ok(aq_playbook_host::project_facts::for_read(contract, facts))
+}
+
 /// Project facts use the project resolved from the observed task/event, never
 /// the playbook namespace's home project. Repository is the onboarded owner/name.
 pub async fn project_facts(conn: &mut PgConnection, project: Uuid) -> Result<Value, Error> {

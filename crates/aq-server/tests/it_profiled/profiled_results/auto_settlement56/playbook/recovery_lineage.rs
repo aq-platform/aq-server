@@ -2,7 +2,8 @@
 //! `task.retry` authorizes the lineage it starts. Delivery's automatic
 //! recovery of a failed check (`work.return`, then a replacement without an
 //! action of its own) carries that authorization, so the recovery's result is
-//! not held as `actorless_lineage`. A chain without any action still is.
+//! not held as `actorless_lineage`. Legacy rework without any authorization
+//! still is; recorded automatic policy retries also authorize a launch.
 use super::*;
 use aq_delivery::result_guard::ACTORLESS_LINEAGE;
 
@@ -53,6 +54,16 @@ async fn released_retry(tx: &mut sqlx::PgConnection, env: &AutoEnv, predecessor:
 /// result failed a check and was returned), then the fixture's attempt, the
 /// automatic recovery that finished. Answers the recovery result's hold.
 async fn recovery_after_failed_check(retry: bool) -> (AutoEnv, Settled, Option<String>) {
+    recovery_after_failure(retry, false, false).await
+}
+
+/// An execution failure may never reach settlement. Its B4 release is the
+/// durable proof of recovery, rather than a `rework_required` result (#661).
+async fn recovery_after_failure(
+    retry: bool,
+    execution_failure: bool,
+    retained_result: bool,
+) -> (AutoEnv, Settled, Option<String>) {
     let env = auto_env("not_required", axum::http::StatusCode::OK).await;
     let pool = env.f.db.pool().await;
     let (released, retried) = (Uuid::new_v4(), Uuid::new_v4());
@@ -70,9 +81,64 @@ async fn recovery_after_failed_check(retry: bool) -> (AutoEnv, Settled, Option<S
         // The scheduler's first attempt also failed a check and was returned.
         returned_for_checks(&mut tx, released).await;
     }
-    returned_for_checks(&mut tx, retried).await;
+    if retained_result {
+        // Execution recovery may have retained a report without ever settling it.
+        // Preserve that distinction: a no-result release is itself authorized
+        // by current policy, while this edge must inherit earlier authorization.
+        let report = Uuid::new_v4();
+        // Copy writable columns only; PostgreSQL derives the phase attempt ID.
+        sqlx::query(
+            "INSERT INTO profiled_result_reports(
+                report_id,attempt_id,node_id,operation_id,supersedes,report_bytes,
+                report_digest,receipt_bytes,outcome_artifact_id,result_origin_kind,
+                origin_execution_receipt_digest,origin_stopped_ack_bytes_digest)
+            SELECT $3,$2,r.node_id,$4,r.supersedes,r.report_bytes,
+                r.report_digest,r.receipt_bytes,r.outcome_artifact_id,r.result_origin_kind,
+                r.origin_execution_receipt_digest,r.origin_stopped_ack_bytes_digest
+            FROM profiled_result_reports r WHERE r.report_id=$1",
+        )
+        .bind(env.report.report_id)
+        .bind(retried)
+        .bind(report)
+        .bind(Uuid::new_v4())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO profiled_result_heads(attempt_id,report_id) VALUES($1,$2)")
+            .bind(retried)
+            .bind(report)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    if execution_failure {
+        sqlx::query("INSERT INTO profiled_replacement_releases(attempt_id,task_id,reason,
+            stop_receipt_digest,retained_source_receipt_digest,effect_reconciliation_receipt_digest,
+            attempts_started,recorded_at_ms)
+            VALUES($1,$2,'failed_attempt_replacement',repeat('a',64),repeat('b',64),repeat('c',64),2,1)")
+            .bind(retried).bind(env.f.selection.lineage.task_id)
+            .execute(&mut *tx).await.unwrap();
+    } else {
+        returned_for_checks(&mut tx, retried).await;
+    }
     tx.commit().await.unwrap();
 
+    if execution_failure {
+        // The recovery published a result, but its required CI shard failed.
+        // Delivery consequently invokes work.return(checks_failed).
+        sqlx::query(
+            "INSERT INTO delivery_pull_requests(task_id,number,url,state,mergeable,
+            checks_state,checks_failed,checks_log_head,checks_log_tail,updated_at_ms)
+            VALUES($1,228,'https://example.test/pr/228','open','mergeable','failed',
+            '[\"tests (shard 3/6)\"]',$2,'tests (shard 3/6): failed', $3)",
+        )
+        .bind(env.f.selection.lineage.task_id)
+        .bind(&env.checkpoint)
+        .bind(NOW as i64)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
     let settled = send_back(&env, "checks_failed").await;
     let reason: Option<Option<String>> = sqlx::query_scalar(
         "SELECT reason FROM delivery_decisions WHERE result_id=$1 AND decision='held'",
@@ -82,6 +148,40 @@ async fn recovery_after_failed_check(retry: bool) -> (AutoEnv, Settled, Option<S
     .await
     .unwrap();
     (env, settled, reason.flatten())
+}
+
+#[tokio::test]
+async fn a_recovery_of_a_retried_execution_failure_can_return_after_its_required_check_fails() {
+    let (env, settled, reason) = recovery_after_failure(true, true, true).await;
+    assert_ne!(reason.as_deref(), Some(ACTORLESS_LINEAGE));
+    assert_eq!(settled, Settled::Returned);
+    assert_eq!(
+        settlement_row(&env.f, env.report.report_id).await.0,
+        "rework_required",
+        "checks_failed returns automatically without another supervisor retry"
+    );
+    let mut db = env.f.db.pool().await.acquire().await.unwrap();
+    assert!(
+        aq_playbook_domain::delivery_store::result_wait(&mut db, env.report.binding.attempt_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "no owner_retry_authorized wait blocks normal budgeted replacement"
+    );
+}
+
+#[tokio::test]
+async fn a_recorded_no_result_recovery_can_return_without_an_owner_retry() {
+    let (_, settled, reason) = recovery_after_failure(false, true, false).await;
+    assert_ne!(reason.as_deref(), Some(ACTORLESS_LINEAGE));
+    assert_eq!(settled, Settled::Returned);
+}
+
+#[tokio::test]
+async fn an_execution_recovery_with_a_result_but_no_authorization_is_still_held_actorless() {
+    let (_, settled, reason) = recovery_after_failure(false, true, true).await;
+    assert_eq!(reason.as_deref(), Some(ACTORLESS_LINEAGE));
+    assert_eq!(settled, Settled::Stale);
 }
 
 #[tokio::test]

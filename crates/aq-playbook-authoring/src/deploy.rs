@@ -48,6 +48,19 @@ pub trait Deployer: Send + Sync {
 
 /// Everything the runs need, on one value: the server's state.
 pub trait Server: Host + Deployer {
+    /// Only the machine listener's authenticated, in-process delegation.
+    #[cfg(feature = "scoped_playbooks")]
+    fn supervisor(&self, extensions: &axum::http::Extensions) -> Option<(Uuid, Option<Uuid>)>;
+
+    /// Send and acknowledge under the same transaction as the notice claim.
+    #[cfg(feature = "scoped_playbooks")]
+    fn compile_notice(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        project: Option<Uuid>,
+        body: &str,
+    ) -> impl Future<Output = Result<()>> + Send;
+
     /// The authoring limits in force now: read when a run starts or is
     /// checked, so a change applies to the next one.
     fn config(&self) -> impl Future<Output = Result<Config>> + Send;

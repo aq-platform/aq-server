@@ -104,9 +104,14 @@ impl Release {
             .ok_or("parser derivation changed")?;
         let body: String = normalize[start..].chars().take(4096).collect();
         let formats: BTreeMap<_, _> =
-            regex(r#""([a-z0-9.-]+)",\s*include_bytes!\("formats/([a-z0-9_]+)\.rs"\)"#)
+            regex(r#"(?:"([a-z0-9.-]+)"|aq_harness_catalog::ANTIGRAVITY_PARSER_ID),\s*include_bytes!\("formats/([a-z0-9_]+)\.rs"\)"#)
                 .captures_iter(&body)
-                .map(|c| (c[1].to_owned(), c[2].to_owned()))
+                // The worker names the Antigravity parser by its catalog constant; a
+                // worker whose catalog names another id fails the capability lookup below.
+                .map(|c| {
+                    let id = c.get(1).map_or(aq_harness_catalog::ANTIGRAVITY_PARSER_ID, |m| m.as_str());
+                    (id.to_owned(), c[2].to_owned())
+                })
                 .collect();
         let version = regex(r#"version:\s*Text::new\("([^"]+)"\)"#)
             .captures(&body)
@@ -182,6 +187,42 @@ pub fn status(
         Some(_) => "authorized",
     })
 }
+
+fn codex_sample(value: &Value) -> Option<[u64; 6]> {
+    let input = value["input_tokens"].as_u64()?;
+    let output = value["output_tokens"].as_u64()?;
+    let cached = value["cached_input_tokens"].as_u64()?;
+    let write = value["cache_write_input_tokens"].as_u64()?;
+    let reasoning = value["reasoning_output_tokens"].as_u64()?;
+    let total = value["total_tokens"].as_u64()?;
+    (input.checked_add(output)? == total && total > 0 && cached <= input && reasoning <= output)
+        .then_some([input, output, cached, write, reasoning, total])
+}
+
+/// Mirror the selected worker's per-call proof. Only an unchanged endpoint
+/// may repeat without new evidence. A broken chain invalidates the transcript.
+fn codex_call(info: &Value, previous: Option<[u64; 6]>) -> Result<[u64; 6]> {
+    let total =
+        codex_sample(&info["total_token_usage"]).ok_or("invalid Codex cumulative counters")?;
+    if previous == Some(total) {
+        return Ok(total);
+    }
+    let last = codex_sample(&info["last_token_usage"]).ok_or("invalid Codex last call counters")?;
+    let consistent = match previous {
+        None => total == last,
+        Some(old) => old
+            .into_iter()
+            .zip(last)
+            .zip(total)
+            .all(|((prior, increment), next)| prior.checked_add(increment) == Some(next)),
+    };
+    need(
+        info["last_usage_includes_reasoning"] == true && consistent,
+        "Codex last call does not prove the cumulative change",
+    )?;
+    Ok(total)
+}
+
 /// Validate the JSON qualification against the verified release, selected CLI
 /// versions, and submitted transcript bytes. No caller-supplied path is read.
 pub fn qualify(
@@ -233,26 +274,65 @@ pub fn qualify(
     )?;
     let text = std::str::from_utf8(transcript).map_err(|_| "invalid transcript encoding")?;
     let (mut versions, mut models, mut usage) = (BTreeSet::new(), BTreeSet::new(), 0);
+    let per_call = match (harness, cap.counter_basis.as_str()) {
+        ("codex", "native_message_call") => true,
+        ("codex", "native_cumulative") | ("claude", "native_message_call") => false,
+        _ => return Err("unsupported parser counter basis".into()),
+    };
+    let mut previous = None;
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         let row: Value = serde_json::from_str(line).map_err(|_| "invalid transcript JSON")?;
         if harness == "codex" {
+            let payload = &row["payload"];
+            if per_call {
+                need(row.is_object(), "invalid Codex row")?;
+                if row["type"] == "session_meta" {
+                    need(
+                        versions.is_empty()
+                            && payload["id"].as_str().is_some_and(|k| !k.trim().is_empty())
+                            && payload["cli_version"]
+                                .as_str()
+                                .is_some_and(|v| !v.is_empty())
+                            && payload["forked_from_id"].is_null()
+                            && payload["forked_from"].is_null(),
+                        "a single non-forked Codex session is required",
+                    )?;
+                } else {
+                    need(!versions.is_empty(), "missing Codex session metadata")?;
+                }
+            }
             if row["type"] == "session_meta"
-                && let Some(v) = row["payload"]["cli_version"].as_str()
+                && let Some(v) = payload["cli_version"].as_str()
             {
                 versions.insert(v.to_owned());
             }
-            if row["type"] == "turn_context"
-                && let Some(v) = row["payload"]["model"].as_str()
-            {
-                models.insert(v.to_owned());
+            if row["type"] == "turn_context" && !payload["model"].is_null() {
+                let model = payload["model"].as_str();
+                if per_call {
+                    need(
+                        model.is_some_and(|v| {
+                            !v.trim().is_empty() && (models.is_empty() || models.contains(v))
+                        }),
+                        "a single Codex model is required",
+                    )?;
+                }
+                if let Some(v) = model {
+                    models.insert(v.to_owned());
+                }
             }
-            if row["type"] == "event_msg"
-                && row["payload"]["type"] == "token_count"
-                && row["payload"]["info"]["total_token_usage"]
+            if row["type"] == "event_msg" && payload["type"] == "token_count" {
+                let info = &payload["info"];
+                if per_call && !info.is_null() {
+                    need(!models.is_empty(), "unattributed Codex call")?;
+                    let current = codex_call(info, previous)?;
+                    usage += usize::from(previous != Some(current));
+                    previous = Some(current);
+                } else if info["total_token_usage"]
                     .as_object()
                     .is_some_and(|v| !v.is_empty())
-            {
-                usage += 1;
+                {
+                    usage += 1;
+                }
             }
         } else {
             if let Some(v) = row["version"].as_str() {
@@ -340,6 +420,9 @@ pub fn verify_events(events: &[Value], cap: &Capability, after_ms: u64) -> Value
             continue;
         }
         fresh += 1;
+        if body["kind"]["kind"] == "gap" {
+            problems.push("fresh observations include a source gap");
+        }
         if body["kind"]["kind"] != "usage" {
             continue;
         }

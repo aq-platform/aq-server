@@ -578,3 +578,84 @@ mod external_merge;
 mod not_deliverable;
 #[path = "playbook/publication_recovery.rs"]
 mod publication_recovery;
+
+#[path = "playbook/return_harness.rs"]
+mod return_harness;
+
+/// 385fa29d / worker PR 261: approved evidence was merged while criteria
+/// 1, 2 and 4 remained open. Publication must never imply Graph completion.
+#[tokio::test]
+async fn merged_evidence_only_result_is_retained_without_completing_the_task() {
+    let body = r#"{"schema_version":1,"kind":"aq.default-completion.v1","delivery":"required","disposition":"evidence_only"}"#;
+    let definition = aq_server::profiled_execution::definitions::Definition::new(
+        artifact("default-completion-policy", body.as_bytes()),
+        ArtifactKind::Definition,
+        body.to_owned(),
+    )
+    .unwrap();
+    let (f, _, mut report) = Box::pin(prepare_with_policy_checks(
+        true,
+        true,
+        None,
+        false,
+        Some(definition),
+        true,
+    ))
+    .await;
+    report.conclusion =
+        Label::new("Evidence-only integration result; criteria 1, 2 and 4 remain open.").unwrap();
+    let env = finish_auto_env(
+        f,
+        report,
+        axum::http::StatusCode::OK,
+        ReportSource::Pushed { changed: true },
+    )
+    .await;
+    record_merge(&env).await;
+    let port = aq_server::playbooks::host_adapters::ServerSettlement(env.f.state.clone());
+    let decision = aq_playbook_domain::delivery_decisions::settle_recorded_merge(
+        &port,
+        &env.f.db.pool().await,
+        NOW as i64,
+        (env.f.selection.lineage.task_id, env.report.report_id),
+    )
+    .await
+    .unwrap();
+    assert_eq!(decision.as_deref(), Some("evidence_only"));
+    for _ in 0..2 {
+        assert_eq!(complete(&env).await, Settled::EvidenceOnly);
+        assert_eq!(env.writes.load(Ordering::SeqCst), 0);
+        assert!(env.holds_task().await);
+        let row = settlement_row(&env.f, env.report.report_id).await;
+        assert_eq!(row.0, "evidence_only");
+        let (evidence, operation, receipt): (Value, Option<Uuid>, Option<Value>) =
+            sqlx::query_as("SELECT evidence,operation_id,receipt FROM profiled_auto_settlements WHERE report_id=$1")
+                .bind(env.report.report_id).fetch_one(&env.f.db.pool().await).await.unwrap();
+        assert_eq!(evidence["source_retained"], true);
+        assert_eq!(
+            evidence["publication"]["result_id"],
+            json!(env.report.report_id)
+        );
+        let mut db = env.f.db.pool().await.acquire().await.unwrap();
+        assert_eq!(
+            aq_playbook_domain::delivery_decisions::decision(&mut db, env.report.report_id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("evidence_only")
+        );
+        assert!(
+            aq_playbook_domain::delivery_store::result_wait(&mut db, env.report.binding.attempt_id)
+                .await
+                .unwrap()
+                .is_none(),
+            "publication is settled"
+        );
+        assert!(operation.is_none());
+        assert!(receipt.is_none());
+        results::record(&env.f.state, &context(&env.f).await, &env.report)
+            .await
+            .unwrap();
+    }
+    assert_eq!(send_back(&env, "policy").await, Settled::Stale);
+}

@@ -107,7 +107,8 @@ async fn receipt_inventory_reads_real_phase_wire_and_separate_release_facts() {
     assert_eq!(missing["started"]["ack_digest"], json!(Digest::of(&ack)));
     assert_eq!(missing["started"]["ack_body_b64"], STANDARD.encode(&ack));
     assert_eq!(missing["release"]["state"], "held");
-    post(
+    assert!(missing["stopped"].is_null());
+    let stop_ack = post(
         &app,
         &env.credential,
         "/v1/worker/profiled-v2/stopped",
@@ -115,6 +116,11 @@ async fn receipt_inventory_reads_real_phase_wire_and_separate_release_facts() {
     )
     .await;
     let stopped = inventory(&app, &env.credential, &req).await;
+    assert_eq!(
+        stopped["stopped"],
+        json!({"request_digest":stop_digest,"ack_digest":Digest::of(&stop_ack),
+            "ack_body_b64":STANDARD.encode(&stop_ack)})
+    );
     assert_eq!(stopped["missing"]["outbox_local_seqs"], json!([530]));
     assert_eq!(stopped["release"]["state"], "released");
     let task_id: Uuid =
@@ -169,6 +175,7 @@ async fn receipt_inventory_reads_real_phase_wire_and_separate_release_facts() {
         let refused = inventory(&app, &env.credential, &bad).await;
         assert_eq!(refused["refusal"], reason);
         assert!(refused["started"].is_null());
+        assert!(refused.get("stopped").is_none());
     }
     let (mut tx, free) = aq_server::test_support::slot_poll_open(&env.state, &auth, slot as u32)
         .await
@@ -188,6 +195,7 @@ async fn receipt_inventory_reads_real_phase_wire_and_separate_release_facts() {
     let reused = inventory(&app, &env.credential, &req).await;
     assert_eq!(reused["refusal"], "slot_reassigned");
     assert!(reused["started"].is_null());
+    assert!(reused.get("stopped").is_none());
     assert!(
         sqlx::query_scalar::<_, bool>(
             "SELECT stopped_at_ms IS NULL FROM manual_agent_sessions WHERE id=$1"

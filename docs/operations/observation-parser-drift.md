@@ -12,6 +12,24 @@ records only when its accounting catalog lists that exact reference
 generation's records. The session then has an enrolled source and no accepted
 event. That silence does not show whether the job stopped.
 
+## Compare the effective catalog to a deployed worker
+
+Save only the `observation_catalog` object from the owner read
+`GET /api/intelligence/registry`. The full registry contains unrelated
+private data. Use the manifest of the exact deployed source revision.
+
+```sh
+python3 scripts/check-observation-parsers.py --manifest worker.json check --catalog observation_catalog.json
+```
+
+The check compares parser ID, version, digest and category claim. It also
+checks Google/Antigravity and Ollama/OpenCode when present. To diagnose a
+missing local OpenCode source explicitly, add `--harness opencode`.
+A match establishes parser authority only. Verify collection separately
+with a fresh source and accepted events. The qualification and fresh-usage
+commands still require Codex or Claude evidence. An OpenCode public session
+record and an Antigravity stream each require their own counter validation.
+
 ## AQ command path (owner or global supervisor)
 
 Use `observation.parser.check`, `observation.parser.upload`, `observation.parser.release`,
@@ -112,6 +130,26 @@ The release's `artifacts/capabilities.json` lists the same digest. Its
 parser, but it does not qualify the parser against a real CLI. A digest is
 added to the catalog only after the qualification below.
 
+## The 2026-12-12 Codex drift on worker 05b2ca9a
+
+Worker `05b2ca9af3b95f723471131e47a7b1be6e66d89f` stamps Codex parser
+`codex-rollout-67f0994`, version `0.0.1-engine`, digest
+`a6855e88540d36fff894720f6ee66abd805689fdd7b4823f5ae4d272e343e901`.
+The digest changes because the Codex format now skips auxiliary
+`world_state` and `token_usage_record` rows, and the shared normalizer adds
+the Antigravity format. The worker's test against its recorded Codex 0.166.0
+rollout verifies model attribution and cumulative deltas. Its normalizer tests
+also verify missing counters and suppress repeated totals.
+
+The production example lists this exact reference and category claim beside
+the historical entry with the same priority. For the AQ command workflow
+above, use the release evidence and Codex qualification for this worker
+revision. For the host-only workflow below, pass this revision's manifest
+to `authorize` and apply the printed change to the effective catalog. Run
+`check --harness codex` and the full check for all harnesses deployed from
+that revision. After restart, use a fresh attempt with `verify-fresh`. Roll
+back the host configuration by removing the added entry.
+
 ## 1. Check before deploying a worker or changing the catalog
 
 Run this on the operator host, against the server's effective `config.toml`.
@@ -148,7 +186,9 @@ out steps 2 to 4 first.
 
 ## 2. Qualify the new parser against the selected real CLI
 
-Record a qualification as a JSON file on the operator host:
+Record the qualification on the operator host. Copy the parser digest and
+counter basis from the exact worker release. This example uses a legacy
+cumulative parser.
 
 ```json
 {
@@ -169,13 +209,21 @@ Record a qualification as a JSON file on the operator host:
 
 The transcript is a rollout file that the selected Codex CLI wrote. Run that
 CLI with a disposable prompt and keep the file only on the host. Before
-recording `verified: true`, run the release's engine over the transcript and
-compare its events with the transcript:
+recording `verified: true`, run the release's engine over the transcript.
+Check each event's model and verify that unchanged totals are suppressed.
+Use the counter basis advertised for Codex by that release.
 
-- Model attribution: each usage event names the model of its turn.
-- Counter semantics: the totals are cumulative, unchanged totals are
-  suppressed, and the deltas match `token_count`.
-- Missing values: absent fields are `unknown`, never `0`.
+- For `native_cumulative`, compare cumulative snapshots with the native
+  totals. Actual accounting still requires an independently verified baseline.
+- For `native_message_call`, start a fresh session with one model. Each
+  distinct `token_count` must supply complete `last_token_usage` and
+  `total_token_usage` values with `last_usage_includes_reasoning` set to true.
+  The first pair must agree. Each subsequent call must account for the entire
+  increase in every category and the aggregate. A reset, forked history or
+  incomplete chain fails qualification.
+
+Missing values must remain unknown or produce a gap. Never replace them with
+zero. A fresh run with any source gap under the selected parser fails verification.
 
 Then run:
 
@@ -277,9 +325,9 @@ The supervisor digest reports an attempt whose newest source generation has a
 refusal as an **observation gap**, with the cause
 `observation_refused: <reason>`. The finding names the node sequence and the
 time of the refusal, and says that whether the session still runs is unknown.
-The digest does not list the attempt under "Tasks without progress". A
-`parser` refusal also points to this page. The stall ladder already treats a
-refused source as "observations unavailable" and does not stop the session.
+The digest lists the attempt under "Observation gaps". A `parser` refusal
+also points to this page. The stall ladder treats a refused source as
+"observations unavailable", including when a terminal peer still has contact.
 This finding uses the same no-progress threshold as the stall finding it
 replaces. Check the session's own result or terminal for whether it is still
 working.
@@ -294,7 +342,7 @@ Check the selected offer and the server's effective catalog for each attempt.
 
 | Harness | Offer and enrollment lookup | Repository config evidence |
 | --- | --- | --- |
-| Codex 0.166.0 | `openai` / `codex` | The production example's commented source lists `feadbbde…`. The pinned worker 0.5.1 emits `cc889347…`. The hosted worker reported `a6855e88…` in task a4c7e2b9. |
+| Codex 0.166.0 | `openai` / `codex` | The production example's commented source lists `feadbbde…` and `a6855e88…`. The hosted worker reported `a6855e88…` in task a4c7e2b9. Worker 0.5.1 emits `cc889347…`. |
 | Claude 2.1.318 | `anthropic` / `claude` | The production example's commented source lists `9288a673…`, which matches worker 0.5.1. The historical AQ credential-only example has no accounting source. |
 
 Offer assembly uses `observations::catalog::offer_module`. Enrollment uses

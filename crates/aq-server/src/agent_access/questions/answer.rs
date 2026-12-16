@@ -384,11 +384,12 @@ impl Answer<'_> {
         );
         let operation = Uuid::new_v5(&decision_id, b"aq.supervisor-question-answer");
         let scope = (asker == "project_supervisor").then_some(project);
-        let message = crate::agent_access::supervisor_conversation::system_message_with_operation(
-            tx, scope, &body, at, operation,
-        )
-        .await
-        .map_err(|_| QuestionError("internal"))?;
+        let message =
+            crate::agent_access::supervisor_conversation::supervisor_answer_with_operation(
+                tx, scope, &body, at, operation,
+            )
+            .await
+            .map_err(|_| QuestionError("internal"))?;
         Ok(json!({"kind":"supervisor_inbox","message_id":message}))
     }
     async fn write(

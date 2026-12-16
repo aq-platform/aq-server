@@ -5,7 +5,7 @@
 //! `delivery_notifications`). The server's intent rows, settlement and
 //! supervisor message are in aq-server.
 //!
-//! Decisions are per result. `completed` and `returned` are final. A `held`
+//! Decisions are per result. `completed`, `returned` and `evidence_only` are final. A `held`
 //! result can rejoin delivery when the host verifies its publication lease.
 //! `returns` counts each charged result sent back once.
 use crate::{
@@ -37,6 +37,8 @@ pub use stopped_hold::stopped_hold_expires;
 pub enum Settled {
     /// A validated Graph receipt completed the task and released the claim.
     Completed,
+    /// Publication is settled; retained evidence does not complete the task.
+    EvidenceOnly,
     /// The result is refused for rework: the task goes to a new attempt.
     Returned,
     /// Nothing changed: the attempt moved past the result (it is not the
@@ -66,6 +68,10 @@ pub trait DeliverySettlement: Send + Sync {
     /// `owner`'s name, with the hold removed, so the playbook completes it.
     async fn merged_elsewhere(&self, _result: Uuid, _owner: Uuid) -> Result<bool> {
         Ok(false)
+    }
+    /// End interrupted results whose source custody could not be established in time.
+    async fn release_unavailable_source(&self, _owner: Uuid) -> Result<Vec<Uuid>> {
+        Ok(Vec::new())
     }
     /// For hold expiry outside delivery: release, in `owner`'s name, the tasks of attempts
     /// that stopped at or before `cutoff_ms` and that nothing can settle. Returns the tasks.
@@ -185,15 +191,28 @@ pub async fn settle(
     };
     let (answer, decision) = settled(command, resolution).ok_or(Error::Unknown)?;
     if let Some(decision) = decision {
+        let mut tx = crate::bridge_tx(pool).await?;
+        // The native settlement owns the fallback reason; replay projects the
+        // same durable detail even if the current harness pins change again.
+        let fallback: Option<String> = if decision == "returned" {
+            sqlx::query_scalar("SELECT evidence->>'detail' FROM profiled_auto_settlements WHERE report_id=$1 AND reason=$2")
+                .bind(result).bind("return_harness_ineligible")
+                .fetch_optional(&mut *tx).await?.flatten()
+        } else {
+            None
+        };
         let d = Decision {
             task,
             result,
             decision,
-            reason,
-            detail: input["detail"].as_str(),
+            reason: if fallback.is_some() {
+                Some("return_harness_ineligible")
+            } else {
+                reason
+            },
+            detail: fallback.as_deref().or_else(|| input["detail"].as_str()),
             update_from_main: input["update_from_main"].as_bool(),
         };
-        let mut tx = crate::bridge_tx(pool).await?;
         let at = now()?;
         let recorded = record(&mut tx, &d, at).await?;
         if recorded && decision == "returned" && reason != Some(HOLD_EXPIRED) {
@@ -363,10 +382,10 @@ pub async fn expire_hold(
 }
 
 /// The task and result a decision command names.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Named {
     /// The task's latest result.
-    Latest { task: Uuid, result: Uuid },
+    Latest { task: Uuid, latest: Latest },
     /// A task of a served project that has no result: `unknown_result` if
     /// the task exists, `unknown_task` otherwise (the caller reads the
     /// Graph, in the namespace's workspace).
@@ -390,7 +409,7 @@ pub async fn named(
         return Ok(Named::Refused("unknown_task"));
     };
     let (latest, at, bound) = locate(port, task, own).await?;
-    if !bound || (at.1 != own.1 && !installation_routing) {
+    if !bound || (at.1 != own.1 && !(installation_routing || cfg!(feature = "scoped_playbooks"))) {
         return Ok(Named::Refused("unknown_task"));
     }
     let Some(latest) = latest else {
@@ -400,7 +419,7 @@ pub async fn named(
         return Ok(Named::Refused("unknown_result"));
     };
     if latest.result_id == result {
-        return Ok(Named::Latest { task, result });
+        return Ok(Named::Latest { task, latest });
     }
     Ok(Named::Refused(
         match port.has_result(task, result).await? {
@@ -432,7 +451,7 @@ pub fn already(command: &str, decision: Option<&str>) -> Option<HostResult> {
     let own = outcome_of(command);
     match decision {
         Some(d @ ("completed" | "returned")) if d == own => Some(answer(own)),
-        Some("completed" | "returned") => Some(refused("stale_result")),
+        Some("completed" | "returned" | "evidence_only") => Some(refused("stale_result")),
         _ => None,
     }
 }
@@ -445,7 +464,9 @@ pub fn settled(command: &str, settled: Settled) -> Option<(HostResult, Option<&'
         Settled::Completed | Settled::Returned if decision_of(settled) == own => {
             Some((answer(own), Some(own)))
         }
-        Settled::Stale => Some((refused("stale_result"), None)),
+        Settled::Stale | Settled::EvidenceOnly => Some((refused("stale_result"), None)),
+        // Catalog 2.3.0 has no evidence-only success outcome. Publication is
+        // durably settled already; refuse completion using its existing reason.
         // The catalog's refusal reasons are fixed; the hold the settlement
         // recorded names the cause (`delivery_decisions.reason`).
         Settled::NotDeliverable => Some((refused("stale_result"), None)),
@@ -483,7 +504,7 @@ pub async fn decision(db: &mut PgConnection, result: Uuid) -> Result<Option<Stri
     )
 }
 
-/// A decision on one result. `detail` can explain a return.
+/// A decision on one result. `detail` can explain a return or a host refusal.
 #[derive(Clone, Copy, Debug)]
 pub struct Decision<'a> {
     pub task: Uuid,
@@ -562,36 +583,17 @@ pub async fn record_platform_return(
     .await
 }
 
-/// Fence a hold before looking up its named result or writing its receipt.
-pub async fn fence_hold(
-    db: &mut PgConnection,
-    port: &dyn DeliveryPort,
-    origin: Option<ResultReady>,
-    input: &Value,
-) -> Result<()> {
-    if let Some(origin) = origin
-        && (!origin.names_result(input) || !port.lock_current(db, &origin).await?)
-    {
-        return Err(Error::Conflict);
-    }
-    Ok(())
-}
-
-/// Records a hold while keeping a stale run from receiving a held receipt.
+/// Record a hold after locking the named result.
 pub async fn hold(
     db: &mut PgConnection,
-    named: std::result::Result<(Uuid, Uuid), &str>,
+    (task, result): (Uuid, Uuid),
     input: &Value,
+    detail: Option<&str>,
     now: i64,
 ) -> Result<()> {
-    let (task, result) = match named {
-        Ok(named) => named,
-        Err("stale_result") => return Err(Error::Conflict),
-        Err(_) => return Err(Error::Invalid),
-    };
     if matches!(
         decision(db, result).await?.as_deref(),
-        Some("completed" | "returned")
+        Some("completed" | "returned" | "evidence_only")
     ) {
         return Err(Error::Conflict);
     }
@@ -602,13 +604,33 @@ pub async fn hold(
             result,
             decision: "held",
             reason: Some(text(input, "reason")?),
-            detail: None,
+            detail,
             update_from_main: None,
         },
         now,
     )
     .await?;
     Ok(())
+}
+
+/// Whether a validated delivery notice calls for a supervisor decision.
+/// Non-delivery notifications retain their existing wake behavior.
+pub async fn notification_wakes(
+    db: &mut PgConnection,
+    origin: Option<ResultReady>,
+) -> Result<bool> {
+    let Some(origin) = origin else {
+        return Ok(true);
+    };
+    let reason: Option<String> = sqlx::query_scalar(
+        "SELECT reason FROM delivery_decisions WHERE result_id=$1 AND task_id=$2 AND decision='held'",
+    )
+    .bind(origin.result_id)
+    .bind(origin.task_id)
+    .fetch_optional(db)
+    .await?
+    .flatten();
+    Ok(reason.as_deref().is_none_or(crate::hold_notice::actionable))
 }
 
 /// The notification for a delivery event is tied to a recorded hold on its current result.
@@ -904,6 +926,14 @@ mod tests {
 
     #[test]
     fn a_settlement_answers_once_it_is_known_and_stays_pending_otherwise() {
+        assert_eq!(
+            already("work.complete", Some("evidence_only")),
+            Some(refused("stale_result"))
+        );
+        assert_eq!(
+            settled("work.complete", Settled::EvidenceOnly),
+            Some((refused("stale_result"), None))
+        );
         let completed = settled("work.complete", Settled::Completed);
         assert_eq!(completed, Some((answer("completed"), Some("completed"))));
         let returned = settled("work.return", Settled::Returned);

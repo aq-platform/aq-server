@@ -1147,6 +1147,22 @@ async fn an_owner_retry_overrides_the_never_granted_bound_and_the_task_is_offere
     let (status, body) = poll_offered(&c).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(offered_tasks(&body), [task], "{body}");
+    let successor = super::handoff::sole_offer(&body)
+        .offered
+        .lifecycle_binding
+        .attempt_id;
+    let mut conn = pool.acquire().await.unwrap();
+    assert!(
+        aq_machine_control::owner_retry::single_start_lineage(&mut conn, task, successor)
+            .await
+            .unwrap(),
+        "an override-only retry also grants just one start"
+    );
+    drop(conn);
+    native_offer::fail(&c, successor).await;
+    second_slot(&c).await;
+    nothing_offered(&c).await;
+    assert_eq!(attempts(&c).await, 2);
 }
 
 /// A selector can finish after a retry but before a replacement is offered. Only a
@@ -1300,7 +1316,7 @@ async fn binding_changed() -> (Case, Uuid, i64) {
 #[tokio::test]
 async fn a_fresh_owner_retry_starts_a_task_held_by_a_binding_change_from_the_current_pin() {
     use aq_server::profiled_execution::replacement::{self, Assessment};
-    let (c, predecessor, revision) = binding_changed().await;
+    let (mut c, predecessor, revision) = binding_changed().await;
     let (task, pool) = (c.env.lineage.task_id, c.env.env.pool.clone());
     let code = "replacement_project_revision_changed";
     let readiness = work(&c, task).await;
@@ -1419,6 +1435,30 @@ async fn a_fresh_owner_retry_starts_a_task_held_by_a_binding_change_from_the_cur
             .await
             .unwrap();
     assert_eq!(releases, 1, "only the held attempt was released");
+    expire_retry_offer(&mut c, &page.offers[0]).await;
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role=replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    // Place the new offer before the ended lineage on the publication clock.
+    sqlx::query(
+        "UPDATE profiled_launches SET graph_task_observation=jsonb_set(
+                 graph_task_observation,'{native_offer,offered,clock,server_time_ms}','1')
+                 WHERE attempt_id=$1",
+    )
+    .bind(next)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(
+        aq_machine_control::owner_retry::predecessor(&mut tx, task)
+            .await
+            .unwrap(),
+        Some(next),
+        "a closed first offer must not reach back across a fresh start"
+    );
+    tx.rollback().await.unwrap();
 }
 
 /// The option is for the binding-change hold alone: a task held by anything else, or not held
@@ -1830,7 +1870,9 @@ async fn record_delivery_return_settlement(pool: &sqlx::PgPool, predecessor: Uui
         "INSERT INTO profiled_auto_settlements
          (report_id,attempt_id,policy_actor,disposition,reason,evidence,created_at_ms,updated_at_ms)
          VALUES($1,$2,'aq.settlement.default-policy@1','rework_required','checks_failed',
-                '{\"decided_by\":\"playbook\",\"decision\":\"work.return\"}',1000,1000)",
+                '{\"decided_by\":\"playbook\",\"decision\":\"work.return\"}',1000,1000)
+         ON CONFLICT(report_id) DO UPDATE SET disposition=EXCLUDED.disposition,
+           reason=EXCLUDED.reason,evidence=EXCLUDED.evidence,updated_at_ms=EXCLUDED.updated_at_ms",
     )
     .bind(report)
     .bind(predecessor)
@@ -2094,4 +2136,333 @@ async fn owner_gates_survive_server_restart_and_worker_reconnect_after_claim_rel
             assert_eq!(holds::owner_gate(&mut conn, task).await.unwrap(), None);
         }
     }
+}
+
+/// Expire the offer, then keep inventory fresh and the next offer strictly later.
+async fn expire_retry_offer(c: &mut Case, offer: &aq_admission::startup::NativeOffer) {
+    let attempt = offer.offered.lifecycle_binding.attempt_id;
+    let state = &mut c.env.env.state;
+    let now = (state.clock)();
+    state.clock = std::sync::Arc::new(move || now + chrono::Duration::seconds(30));
+    aq_server::profiled_execution::no_grant::close_expired(state, c.env.env.node, attempt)
+        .await
+        .unwrap()
+        .unwrap();
+    state.clock = std::sync::Arc::new(move || now + chrono::Duration::milliseconds(1));
+    let mut tx = c.env.env.pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role=replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE profiled_never_granted_closures SET closed_at_ms=closed_at_ms-30000 WHERE attempt_id=$1")
+        .bind(attempt).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn owner_budget_override_after_closed_offers_names_the_released_attempt() {
+    let (mut c, predecessor) = failed_once(None).await;
+    let task = c.env.lineage.task_id;
+    let pool = c.env.env.pool.clone();
+    second_slot(&c).await;
+    for _ in 0..2 {
+        let offer = super::node_slots::offered(&c, 2).await;
+        expire_retry_offer(&mut c, &offer).await;
+    }
+    let code = "never_granted_retry_bound_exhausted";
+    holds::hold(&pool, decision(&c, code, 3), (c.env.env.state.clock)()).await;
+    assert_eq!(
+        holds::current(&pool, c.env.lineage.project_id, task)
+            .await
+            .unwrap()
+            .unwrap()
+            .reason,
+        code
+    );
+    owner_actions(&mut c).await;
+    let op = Uuid::new_v4();
+    let (_, receipt) = retry(&c, op, Some("worker recovered")).await;
+    assert_eq!(receipt["data"]["disposition"], "confirmed", "{receipt}");
+    let anchor = aq_machine_control::owner_retry::anchor(&pool, op)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(anchor.overridden && anchor.released);
+    assert_eq!(anchor.predecessor, Some(predecessor));
+    assert_eq!(attempts(&c).await, 3);
+}
+
+/// An old expiry return lacks the evidence required for automatic retry today.
+/// Its last offer closed without a grant after the result's claim was released.
+#[tokio::test]
+async fn retry_after_a_closed_offer_names_the_result_and_requires_a_new_owner_action() {
+    use aq_machine_control::owner_retry;
+
+    let (mut c, _git, predecessor, report) = delivery_retry_case("checks_failed").await;
+    let pool = c.env.env.pool.clone();
+    let task = c.env.lineage.task_id;
+    record_delivery_return_settlement(&pool, predecessor, report).await;
+    sqlx::query(
+        "UPDATE delivery_decisions SET decision='returned',update_from_main=false WHERE result_id=$1",
+    )
+    .bind(report)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let offer = super::node_slots::offered(&c, 2).await;
+    let closed = offer.offered.lifecycle_binding.attempt_id;
+    assert!(!holds_claim(&c, predecessor).await);
+    owner_actions(&mut c).await;
+
+    // A live offer keeps its claim. A stale operation cannot later
+    // authorize work on a different attempt when this offer expires.
+    let refused = Uuid::new_v4();
+    let (_, original) = retry(&c, refused, Some("pending")).await;
+    assert_eq!(original["data"]["disposition"], "pending", "{original}");
+    let anchor = owner_retry::anchor(&pool, refused).await.unwrap().unwrap();
+    assert_eq!(anchor.predecessor, Some(closed));
+    assert!(holds_claim(&c, closed).await);
+    expire_retry_offer(&mut c, &offer).await;
+
+    // Reproduce the historical return without an expired_hold_reason.
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SELECT set_config('aq.settlement_owner','aq.settlement-owner.auto.1',true)")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE profiled_auto_settlements SET reason='hold_expired' WHERE report_id=$1")
+        .bind(report)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE delivery_decisions SET reason='hold_expired' WHERE result_id=$1")
+        .bind(report)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    // Preserve the terminal operation recorded against the expired offer.
+    sqlx::query("UPDATE dashboard_operations SET disposition='conflict',
+                 response=response||jsonb_build_object('disposition','conflict','recovery','refresh_and_review')
+                 WHERE operation_id=$1")
+        .bind(refused)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let (_, replay) = retry(&c, refused, Some("pending")).await;
+    assert_eq!(replay["data"]["disposition"], "conflict", "{replay}");
+    assert!(
+        !owner_retry::anchor(&pool, refused)
+            .await
+            .unwrap()
+            .unwrap()
+            .released
+    );
+    nothing_offered(&c).await;
+    assert_eq!(attempts(&c).await, 2);
+
+    let operation = Uuid::new_v4();
+    let (_, receipt) = retry(&c, operation, Some("one start")).await;
+    assert_eq!(receipt["data"]["disposition"], "confirmed", "{receipt}");
+    assert_eq!(
+        receipt["data"]["receipt_refs"],
+        serde_json::json!([
+            {"type":"existing_replacement_release", "id":predecessor}
+        ])
+    );
+    let approved = owner_retry::anchor(&pool, operation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(approved.released);
+    assert_eq!(approved.predecessor, Some(predecessor));
+    assert!(
+        !anchor
+            .matches(&pool, task, anchor.project_revision as u64)
+            .await
+            .unwrap()
+    );
+    assert_eq!(attempts(&c).await, 2, "the retry itself starts nothing");
+    let next = super::node_slots::offered(&c, 2).await;
+    let successor = next.offered.lifecycle_binding.attempt_id;
+    let starts = aq_human_work::history::starts(&pool, &[successor])
+        .await
+        .unwrap();
+    assert_eq!(starts[&successor].view()["mechanism"], "task_retry");
+    assert_eq!(
+        starts[&successor].view()["predecessor_attempt_id"],
+        serde_json::json!(predecessor)
+    );
+    let grant = super::handoff::granted(&mut c, &next).await;
+    super::handoff::start(&c, &grant).await;
+    native_offer::fail(&c, successor).await;
+    let (_, replay) = retry(&c, operation, Some("one start")).await;
+    assert_eq!(
+        replay["data"]["receipt_refs"],
+        receipt["data"]["receipt_refs"]
+    );
+    nothing_offered(&c).await;
+    assert_eq!(attempts(&c).await, 3);
+}
+
+/// The first two attempts here both started and were released. A clock tie
+/// or reversal cannot move a retry back across the intervening real start.
+async fn assert_retry_ordering(c: &Case, first: Uuid, started: Uuid, closed: Uuid) {
+    use aq_machine_control::owner_retry;
+    let task = c.env.lineage.task_id;
+    let mut tx = c.env.env.pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role=replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    for offset in [0, 1] {
+        sqlx::query(
+            "UPDATE profiled_launches l SET graph_task_observation=jsonb_set(
+               graph_task_observation,'{native_offer,offered,clock,server_time_ms}',
+               to_jsonb(1000+CASE WHEN l.attempt_id=$1 THEN $2::int ELSE 0 END))
+             FROM execution_attempts a WHERE l.attempt_id=a.attempt_id AND a.task_id=$3",
+        )
+        .bind(first)
+        .bind(offset)
+        .bind(task)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        assert_eq!(
+            owner_retry::predecessor(&mut tx, task).await.unwrap(),
+            Some(started)
+        );
+    }
+    sqlx::query("DELETE FROM profiled_never_granted_closures WHERE attempt_id=$1")
+        .bind(closed)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(
+        owner_retry::predecessor(&mut tx, task).await.unwrap(),
+        Some(closed)
+    );
+    tx.rollback().await.unwrap();
+}
+
+/// The incident's gen8 owner retry must not admit the gen9 delivery return.
+/// Repeated retries can acknowledge one pending release; only the next explicit
+/// retry may start the later (gen11 in the incident) run.
+#[tokio::test]
+async fn owner_retry_delivery_return_requires_another_single_start_authorization() {
+    use aq_playbook_domain::delivery_decisions::Settled;
+    use aq_server::profiled_execution::settlement;
+
+    let (mut c, git, predecessor, _) = delivery_retry_case("returns_exhausted").await;
+    owner_actions(&mut c).await;
+    let first_operation = Uuid::new_v4();
+    let (_, first) = retry(&c, first_operation, Some("one start")).await;
+    assert_eq!(first["data"]["disposition"], "confirmed", "{first}");
+    assert_eq!(
+        first["data"]["receipt_refs"],
+        serde_json::json!([
+            {"type":"replacement_release", "id":predecessor}
+        ])
+    );
+    assert_eq!(first["data"]["affected_entities"], serde_json::json!([]));
+    let (_, duplicate) = retry(&c, Uuid::new_v4(), Some("same pending retry")).await;
+    assert_eq!(duplicate["data"]["disposition"], "confirmed", "{duplicate}");
+    assert_eq!(
+        duplicate["data"]["receipt_refs"],
+        serde_json::json!([
+            {"type":"existing_replacement_release", "id":predecessor}
+        ])
+    );
+    let stale = aq_server::profiled_execution::replacement::assess_task(
+        &c.env.env.state,
+        c.env.lineage.task_id,
+        (c.env.env.state.clock)().timestamp_millis() as u64,
+    )
+    .await
+    .unwrap()
+    .replacement()
+    .unwrap()
+    .clone();
+    let gen7 = super::node_slots::offered(&c, 2).await;
+    expire_retry_offer(&mut c, &gen7).await;
+    let gen8 = super::node_slots::offered(&c, 2).await;
+    assert_eq!(
+        gen8.offered.offer.binding.assignment_generation,
+        gen7.offered.offer.binding.assignment_generation + 1
+    );
+    let attempt = gen8.offered.lifecycle_binding.attempt_id;
+    assert!(super::node_slots::poll_slot(&c, 1).await.is_empty());
+    let task_ref = aq_delivery::commands::task_branch(c.env.lineage.task_id);
+    aq_delivery::git_grant::fake::git(&git.repository, &["update-ref", &task_ref, &git.base]);
+    let report = super::handoff::failed_with_push(&mut c, &gen8, &git.base).await;
+    assert!(
+        aq_server::profiled_execution::replacement::release(
+            &c.env.env.state,
+            c.env.lineage.task_id,
+            &stale,
+        )
+        .await
+        .is_err(),
+        "a stale prepared offer cannot reuse the consumed release"
+    );
+    record_delivery_return_settlement(&c.env.env.pool, attempt, report).await;
+    let mut tx = c.env.env.pool.begin().await.unwrap();
+    sqlx::query("SELECT set_config('aq.settlement_owner','aq.settlement-owner.auto.1',true)")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE profiled_auto_settlements SET disposition='held',reason='checks_failed',evidence='{}' WHERE report_id=$1")
+        .bind(report).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms) VALUES($1,$2,'held','checks_failed',1000) ON CONFLICT(result_id) DO UPDATE SET decision='held',reason='checks_failed'")
+        .bind(report).bind(c.env.lineage.task_id).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(
+        settlement::return_by_playbook(&c.env.env.state, report, "checks_failed")
+            .await
+            .unwrap(),
+        Settled::Stale,
+        "delivery cannot authorize an extra start after the owner's one start",
+    );
+    // Retained decisions from before this fix must be fenced at admission too.
+    record_delivery_return_settlement(&c.env.env.pool, attempt, report).await;
+    sqlx::query("UPDATE delivery_decisions SET decision='returned',reason='checks_failed',update_from_main=false WHERE result_id=$1 RETURNING result_id")
+        .bind(report).fetch_one(&c.env.env.pool).await.unwrap();
+    let facts = settlement::record_replacement_facts(&c.env.env.state, report)
+        .await
+        .unwrap();
+    assert!(facts.source_retained && facts.effects_quiescent);
+    nothing_offered(&c).await;
+    assert_eq!(attempts(&c).await, 3, "no unauthorized gen9");
+    let (_, explicit) = retry(&c, Uuid::new_v4(), Some("one more start")).await;
+    assert_eq!(explicit["data"]["disposition"], "confirmed", "{explicit}");
+    let gen10 = super::node_slots::offered(&c, 2).await;
+    expire_retry_offer(&mut c, &gen10).await;
+    assert_retry_ordering(
+        &c,
+        predecessor,
+        attempt,
+        gen10.offered.lifecycle_binding.attempt_id,
+    )
+    .await;
+    let (_, duplicate) = retry(&c, Uuid::new_v4(), Some("same pending retry")).await;
+    assert_eq!(duplicate["data"]["disposition"], "confirmed", "{duplicate}");
+    assert_eq!(
+        duplicate["data"]["receipt_refs"],
+        serde_json::json!([
+            {"type":"existing_replacement_release", "id":attempt}
+        ])
+    );
+    let gen11 = super::node_slots::offered(&c, 2).await;
+    assert_ne!(gen11.offered.lifecycle_binding.attempt_id, attempt);
+    let grant = super::handoff::granted(&mut c, &gen11).await;
+    super::handoff::start(&c, &grant).await;
+    nothing_offered(&c).await;
+    native_offer::fail(&c, gen11.offered.lifecycle_binding.attempt_id).await;
+    nothing_offered(&c).await;
+    assert_eq!(attempts(&c).await, 5);
+    let (_, replay) = retry(&c, first_operation, Some("one start")).await;
+    assert_eq!(
+        replay["data"]["receipt_refs"],
+        first["data"]["receipt_refs"]
+    );
 }

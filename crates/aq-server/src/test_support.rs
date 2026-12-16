@@ -414,6 +414,30 @@ pub async fn slot_poll_open(
     Ok((tx, free))
 }
 
+/// Park one synthetic poll after it chose a task but before claiming it.
+#[cfg(feature = "test-support")]
+#[derive(Default)]
+pub struct ClaimPause {
+    taken: AtomicBool,
+    pub assessed: tokio::sync::Notify,
+    pub resume: tokio::sync::Notify,
+}
+
+#[cfg(feature = "test-support")]
+impl ClaimPause {
+    pub fn install(state: &mut crate::AppState) -> std::sync::Arc<Self> {
+        let pause = std::sync::Arc::new(Self::default());
+        state.store.pause_before_claim = Some(pause.clone());
+        pause
+    }
+    pub(crate) async fn once(&self) {
+        if !self.taken.swap(true, Ordering::Relaxed) {
+            self.assessed.notify_one();
+            self.resume.notified().await;
+        }
+    }
+}
+
 /// Capture poll decisions synchronously in a fixture, without a timed SQL flush.
 pub fn scheduling_reasons(state: &mut crate::AppState) -> impl FnMut() -> Vec<String> + use<> {
     use crate::scheduling_diagnostics::{Capture, Observation};

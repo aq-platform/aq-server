@@ -103,7 +103,7 @@ impl Service {
                 .bind(attempt)
                 .fetch_optional(&mut *db)
                 .await?;
-            return Ok((project == Some(self.namespace.project_id)).then_some(attempt));
+            return Ok((project == Some(self.project_id())).then_some(attempt));
         }
         let Some(task) = handle
             .strip_prefix(WORK_REF)
