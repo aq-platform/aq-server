@@ -234,11 +234,14 @@ dependencies = [
  "aq-admission 0.1.13",
  "aq-lifecycle-api",
  "aq-review-protocol",
- "nix 0.29.0",
+ "bytes",
+ "hex",
+ "nix",
  "schemars",
  "semver",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "uuid",
 ]
 

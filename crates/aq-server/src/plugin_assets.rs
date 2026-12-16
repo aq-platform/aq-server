@@ -1,6 +1,6 @@
 //! Read-only plugin routes over the single startup catalog decision.
-use crate::{AppState, authz::CurrentUser, config::Config, dashboard_assets};
-use aq_dashboard_contract::files::{plugin_mime as mime, read_path as read};
+use crate::{AppState, authz::CurrentUser, config::Config};
+use aq_dashboard_contract::files::{open_at, plugin_mime as mime, read_path as read};
 use aq_playbook_host::{model::Registry, plugins::Plugins};
 use axum::{
     Json, Router,
@@ -46,9 +46,8 @@ impl Startup {
         let directories = plugins
             .dashboards()
             .filter_map(|dashboard| {
-                let package =
-                    dashboard_assets::open_at(root.as_ref()?, &dashboard.name, true).ok()?;
-                let directory = dashboard_assets::open_at(&package, "dashboard", true).ok()?;
+                let package = open_at(root.as_ref()?, &dashboard.name, true).ok()?;
+                let directory = open_at(&package, "dashboard", true).ok()?;
                 Some((dashboard.name.clone(), directory))
             })
             .collect();
