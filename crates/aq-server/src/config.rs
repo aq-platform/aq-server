@@ -129,6 +129,9 @@ pub enum Environment {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
+    /// One discovery and catalog overlay, shared by human routes and the bridge.
+    #[serde(skip)]
+    pub(crate) plugins: std::sync::OnceLock<crate::plugin_assets::Startup>,
     #[serde(default = "default_plugins_dir")]
     pub plugins_dir: PathBuf,
     #[serde(default = "default_state_root")]
@@ -549,6 +552,7 @@ mod tests {
             format_version: 1,
             environment: env,
             server: ServerConfig {
+                plugins: Default::default(),
                 plugins_dir: default_plugins_dir(),
                 state_root: default_state_root(),
                 vault_dir: PathBuf::new(),

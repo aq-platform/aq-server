@@ -480,3 +480,23 @@ pub use crate::owner_gates::{
     discord_fixture_dispatch, discord_fixture_prompt, discord_fixture_publish,
     owner_gate_fixture_startup,
 };
+
+/// Inject an already composed startup result, including deliberately refused overlays.
+#[cfg(feature = "test-support")]
+pub fn install_plugin_discovery(
+    config: &crate::config::Config,
+    (plugins, registry): (
+        aq_playbook_host::plugins::Plugins,
+        aq_playbook_host::model::Registry,
+    ),
+) {
+    config
+        .server
+        .plugins
+        .set(crate::plugin_assets::Startup::new(
+            &config.server.plugins_dir,
+            plugins,
+            registry,
+        ))
+        .expect("plugin discovery installed once");
+}
