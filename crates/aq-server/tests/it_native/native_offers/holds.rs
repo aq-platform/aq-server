@@ -2466,3 +2466,88 @@ async fn owner_retry_delivery_return_requires_another_single_start_authorization
         first["data"]["receipt_refs"]
     );
 }
+
+#[tokio::test]
+async fn binding_change_recovers_a_missing_check_without_inheriting_retry_authority() {
+    use aq_server::profiled_execution::expiry::check_attempt_recovery;
+    let (c, predecessor, revision) = binding_changed().await;
+    let (pool, state) = (&c.env.env.pool, &c.env.env.state);
+    let task = c.env.lineage.task_id;
+    for current in [revision, revision + 1] {
+        if current != revision {
+            sqlx::query("UPDATE project_execution_bindings SET revision=$2 WHERE project_id=$1")
+                .bind(c.env.lineage.project_id)
+                .bind(current)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        for _ in 0..2 {
+            check_attempt_recovery(state).await.unwrap();
+        }
+        let r = work(&c, task).await;
+        assert_eq!(r["state"], "held");
+        assert_eq!(r["recovery"]["action"], "review_project_revision", "{r}");
+        assert!(r["recovery"]["next_check_at"].is_string());
+        assert!(holds_claim(&c, predecessor).await);
+        let jobs: Vec<(i64, bool, bool)> = sqlx::query_as(
+            "SELECT project_revision,retry_operation_id IS NULL,last_checked_at_ms IS NOT NULL
+             FROM task_attempt_recovery WHERE attempt_id=$1 AND next_check_at_ms IS NOT NULL",
+        )
+        .bind(predecessor)
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        assert_eq!(jobs, vec![(current, true, true)]);
+    }
+    // A task-level hold survives some legacy claim releases. Continue
+    // review while the current gate still identifies this attempt.
+    sqlx::query("UPDATE execution_attempts SET holds_task=false WHERE attempt_id=$1")
+        .bind(predecessor)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE project_execution_bindings SET revision=revision+1 WHERE project_id=$1")
+        .bind(c.env.lineage.project_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    check_attempt_recovery(state).await.unwrap();
+    assert!(!holds_claim(&c, predecessor).await);
+    assert_eq!(
+        work(&c, task).await["recovery"]["action"],
+        "review_project_revision"
+    );
+    let launches: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM execution_attempts WHERE task_id=$1")
+            .bind(task)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(launches, 1);
+    assert_eq!(
+        held_reason(&work(&c, task).await).as_deref(),
+        Some("replacement_project_revision_changed")
+    );
+}
+
+#[tokio::test]
+async fn overdue_revision_hold_reaches_supervisor_and_work_without_another_poll() {
+    let (mut c, predecessor, _) = binding_changed().await;
+    let now = (c.env.env.state.clock)() + chrono::Duration::minutes(31);
+    c.env.env.state.clock = std::sync::Arc::new(move || now);
+    let state = &c.env.env.state;
+    let pool = &c.env.env.pool;
+    crate::common::supervisor::session_token(pool, None, now.timestamp_millis() as u64 - 1).await;
+    let task = c.env.lineage.task_id;
+    for _ in 0..2 {
+        aq_server::stall::followthrough::sweep(state, &axum::Router::new())
+            .await
+            .unwrap();
+        let r = work(&c, task).await;
+        assert_eq!(r["recovery"]["owner"], "global_supervisor", "{r}");
+        assert_eq!(r["recovery"]["action"], "review_project_revision");
+        assert!(r["recovery"]["next_check_at"].is_string());
+        assert!(holds_claim(&c, predecessor).await);
+    }
+}
