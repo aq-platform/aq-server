@@ -199,7 +199,7 @@ pub fn native(path: &Path) -> Result<()> {
         )?;
         overrides.push(format!(
             "notify={}",
-            json!(["/usr/local/libexec/aq-supervisor-idle"])
+            json!([std::env::current_exe()?, "codex-idle", launch.home])
         ));
         for value in overrides {
             args.extend(["--config".into(), value]);
@@ -209,17 +209,6 @@ pub fn native(path: &Path) -> Result<()> {
         }
     }
     args.push(launch.prompt);
-    let marker_dir = format!("'{}'", launch.home.to_string_lossy().replace('\'', "'\\''"));
-    let hook = if claude {
-        aq_manual_session::provider::IDLE_HOOK
-    } else {
-        aq_manual_session::provider::CODEX_NOTIFY
-    };
-    write_private(
-        &launch.home.join("idle.sh"),
-        hook.replace("/aq/out", &marker_dir).as_bytes(),
-        Some(identity.run_as),
-    )?;
     let mut command = subscription::interactive_command(
         &executable,
         args,
@@ -240,10 +229,18 @@ pub fn native(path: &Path) -> Result<()> {
             "AQ_SUPERVISOR_ACTIONS_FILE",
             launch.home.join("action-receipts"),
         )
-        .env("AQ_SUPERVISOR_IDLE_SCRIPT", launch.home.join("idle.sh"))
         .env("AQ_SUPERVISOR_STOP_FILE", launch.home.join("stop.json"));
     if claude {
+        let marker_dir = format!("'{}'", launch.home.to_string_lossy().replace('\'', "'\\''"));
+        write_private(
+            &launch.home.join("idle.sh"),
+            aq_manual_session::provider::IDLE_HOOK
+                .replace("/aq/out", &marker_dir)
+                .as_bytes(),
+            Some(identity.run_as),
+        )?;
         command
+            .env("AQ_SUPERVISOR_IDLE_SCRIPT", launch.home.join("idle.sh"))
             .env_remove("CODEX_HOME")
             .env("CLAUDE_CONFIG_DIR", &launch.home)
             .env("IS_SANDBOX", "1")
@@ -254,4 +251,16 @@ pub fn native(path: &Path) -> Result<()> {
         }
     }
     Err(command.exec().into())
+}
+
+/// Codex also notifies about generating a thread title. The reader rejects
+/// those events. Apply its predicate *before* replacing the last real stop,
+/// otherwise a late title can strand an idle supervisor indefinitely.
+pub fn codex_idle(home: &Path, payload: &[u8]) -> Result<()> {
+    if serde_json::from_slice::<Value>(payload).is_ok_and(|v| v["type"] == "agent-turn-complete")
+        && aq_handoff_note::harness::stop_stream(payload).is_some()
+    {
+        write_private(&home.join("stop.json"), payload, None)?;
+    }
+    Ok(())
 }
