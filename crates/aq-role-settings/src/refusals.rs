@@ -4,6 +4,7 @@
 //! read lists it as a readiness reason, the way a missing level is listed.
 //! One row per task, removed when a later offer of the task composes; the
 //! table is a rolling set of the newest `refusals_kept` tasks.
+pub mod policy_retry;
 use crate::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

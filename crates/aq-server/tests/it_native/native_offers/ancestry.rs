@@ -1770,6 +1770,8 @@ async fn policy_retry_missing_input_names_the_key_and_check_in_refusal_work_and_
         now,
         &Default::default(),
         WorkerScope {
+            #[cfg(feature = "project_environments")]
+            boot: None,
             projects: &f.case.env.env.state.config.projects,
             offline_after_secs: f.case.env.env.state.config.workers.offline_after_secs,
         },

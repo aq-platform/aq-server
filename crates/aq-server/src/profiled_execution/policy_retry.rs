@@ -17,12 +17,10 @@ use sqlx::{PgConnection, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 pub(super) const PROVENANCE: &str = "aq.policy-retry-partial-result";
-pub(super) const MISSING: &str = "policy_retry_custody_missing";
-pub(super) const MISMATCH: &str = "policy_retry_custody_mismatch";
-pub(super) const NEEDS_RETRY: &str = "policy_retry_input_missing";
-const EFFECTS: &str = "policy_retry_effects_outstanding";
-const TOO_LARGE: &str = "policy_retry_patch_exceeds_budget";
-const PATCH_UNAVAILABLE: &str = "policy_retry_patch_unavailable";
+use aq_role_settings::refusals::policy_retry::{EFFECTS, PATCH_UNAVAILABLE, TOO_LARGE};
+pub(crate) use aq_role_settings::refusals::policy_retry::{
+    MISMATCH, MISSING, NEEDS_RETRY, refusal_code,
+};
 
 // This is the built-in failed-result custody check, not a route-authored policy.
 const RETRY_CHECK: &str = "aq.policy-retry-partial-result.v1";
@@ -59,43 +57,14 @@ fn refused(code: &'static str) -> AppError {
     AppError::Conflict(code.into())
 }
 
-pub(crate) fn refusal_code(reason: &str) -> Option<&'static str> {
-    if let Ok(aq_role_settings::refusals::OfferRefusal::PolicyRetryInputMissing { .. }) =
-        serde_json::from_str(reason)
-    {
-        return Some(NEEDS_RETRY);
-    }
-    [
-        MISSING,
-        MISMATCH,
-        NEEDS_RETRY,
-        EFFECTS,
-        TOO_LARGE,
-        PATCH_UNAVAILABLE,
-    ]
-    .into_iter()
-    .find(|code| *code == reason)
-}
-
 pub(super) async fn report_of(
     conn: &mut PgConnection,
     task: Uuid,
     predecessor: Uuid,
 ) -> Result<Option<Uuid>, AppError> {
-    sqlx::query_scalar(concat!(
-        "SELECT h.report_id FROM execution_attempts a JOIN profiled_result_heads h USING(attempt_id)
-         JOIN profiled_result_reports r USING(attempt_id,report_id)
-         JOIN delivery_decisions d ON d.result_id=h.report_id AND d.task_id=a.task_id
-         WHERE a.task_id=$1 AND a.attempt_id=$2 AND d.decision='held' AND d.reason='policy'
-         AND convert_from(r.report_bytes,'UTF8')::jsonb->>'outcome'='failed' AND NOT ",
-        aq_machine_control::platform_interruption_sql!("r.report_bytes"),
-        " FOR SHARE OF h,d"
-    ))
-    .bind(task)
-    .bind(predecessor)
-    .fetch_optional(conn)
-    .await
-    .map_err(db)
+    aq_profiled_state::result_reads::policy_held_report(conn, task, predecessor)
+        .await
+        .map_err(db)
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -562,29 +531,14 @@ async fn stored(
     predecessor: Uuid,
     report: Uuid,
 ) -> Result<Option<Active>, AppError> {
-    let row = sqlx::query(
-        "SELECT p.plan,p.plan_digest,a.operation_id,a.approval FROM retained_local_integrations p
-         JOIN owner_task_retry_intents i USING(operation_id,task_id,predecessor)
-         JOIN profiled_replacement_releases r ON r.attempt_id=p.predecessor AND r.task_id=p.task_id
-         LEFT JOIN LATERAL (
-           SELECT j.operation_id,j.request->$4::text AS approval FROM owner_task_retry_intents j
-           WHERE j.task_id=i.task_id AND j.predecessor=i.predecessor AND j.released_at IS NOT NULL
-             AND j.project_id=i.project_id AND j.project_revision=i.project_revision
-             AND j.request ? $4::text
-           ORDER BY ((j.request->$4::text)#>>'{task,version}')::bigint DESC,
-                    j.released_at DESC,j.operation_id DESC LIMIT 1
-         ) a ON TRUE
-         WHERE p.task_id=$1 AND p.predecessor=$2 AND p.report_id=$3 AND i.released_at IS NOT NULL
-           AND i.project_id::text=p.plan#>>'{evidence,project}'
-           AND i.project_revision::text=p.plan#>>'{evidence,project_revision}'",
-    )
-    .bind(task)
-    .bind(predecessor)
-    .bind(report)
-    .bind(POLICY_APPROVAL_KEY)
-    .fetch_optional(conn)
-    .await
-    .map_err(db)?;
+    let row = sqlx::query(include_str!("policy_retry_plan.sql"))
+        .bind(task)
+        .bind(predecessor)
+        .bind(report)
+        .bind(POLICY_APPROVAL_KEY)
+        .fetch_optional(conn)
+        .await
+        .map_err(db)?;
     let Some(row) = row else {
         return Ok(None);
     };
