@@ -14,7 +14,7 @@ cargo nextest run --locked -p aq-server \
 cargo nextest run --locked -p aq-playbook-host --test catalog -E 'test(/^plugins::/)'
 python3 crates/aq-server/tests/fixtures/plugins/example/test_fixture.py
 node crates/aq-server/tests/fixtures/plugins/example/test_module.mjs
-python3 scripts/build-budget.py
+python3 scripts/check-test-targets.py
 python3 scripts/renumber-migrations.py --check
 cargo fmt --all --check
 ```
