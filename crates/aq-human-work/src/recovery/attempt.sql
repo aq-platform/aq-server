@@ -1,6 +1,13 @@
 -- Use the current binding and current claim only. Status reads and periodic
 -- evidence checks must never make a long-stalled task look newly productive.
 SELECT r.owner,r.action,r.blocker,d.reason AS delivery_reason,
+       CASE WHEN r.action='inspect_source_handoff'
+                 AND r.evidence_checked->>'report_id'=head.report_id::text
+                 AND r.evidence_checked->>'report_revision' IS NOT DISTINCT FROM pin.report_revision
+                 AND r.evidence_checked->>'source_handoff' IN
+                    ('no_matching_request','receiver_unavailable','digest_mismatch','receipt_refused',
+                     'receipt_still_missing','request_expired','awaiting_receiver')
+            THEN r.evidence_checked->>'source_handoff' END AS source_handoff,
        COALESCE(h.comment_id,head.report_id,r.attempt_id) AS identity,
        COALESCE(h.reason,d.reason,'stopped_claim') AS reason,
        r.next_check_at_ms,r.last_checked_at_ms,
@@ -23,6 +30,7 @@ JOIN execution_attempts a ON (a.attempt_id,a.task_id)=(r.attempt_id,r.task_id)
 LEFT JOIN task_holds_current h ON (h.project_id,h.task_id,h.attempt_id)=(r.project_id,r.task_id,r.attempt_id)
 LEFT JOIN profiled_stopped_receipts stop ON stop.attempt_id=r.attempt_id
 LEFT JOIN profiled_result_heads head ON head.attempt_id=r.attempt_id
+LEFT JOIN result_revision_pins pin ON pin.report_id=head.report_id
 LEFT JOIN profiled_result_reports rep ON (rep.attempt_id,rep.report_id)=(r.attempt_id,head.report_id)
 LEFT JOIN delivery_decisions d ON d.result_id=head.report_id AND d.task_id=r.task_id AND d.decision='held'
 LEFT JOIN profiled_auto_settlements s ON (s.report_id,s.attempt_id,s.task_id)=(head.report_id,r.attempt_id,r.task_id)

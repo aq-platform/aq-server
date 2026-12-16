@@ -360,3 +360,73 @@ async fn recording_custody_preserves_the_owner_budget_gate() {
     .unwrap();
     assert!(preserved);
 }
+
+#[tokio::test]
+async fn a_missing_source_handoff_reaches_a_supervisor_once_without_expiring_the_claim() {
+    use aq_server::profiled_execution::{
+        disposition::SOURCE_RECONCILE_MS, expiry::check_attempt_recovery,
+    };
+    use std::sync::atomic::Ordering;
+    let (f, report, _peer) =
+        Box::pin(blocked("Changes: none (copy-back refused); Codex exit 0")).await;
+    let pool = f.db.pool().await;
+    let attempt = report.binding.attempt_id;
+    let task = f.selection.lineage.task_id;
+    let project = f.selection.lineage.project_id;
+    let now = NOW as i64;
+    sqlx::query("INSERT INTO task_attempt_recovery(project_id,project_revision,task_id,attempt_id,blocker,owner,action,next_check_at_ms)
+        VALUES($1,1,$2,$3,'replacement_source_retention_unknown','aq_worker','verify_retained_source',$4)")
+        .bind(project).bind(task).bind(attempt).bind(now).execute(&pool).await.unwrap();
+    let read = async || {
+        sqlx::query_as::<_, (String, String, Value, bool, i64, i64)>(
+            "SELECT owner,action,evidence_checked,a.holds_task,r.next_check_at_ms,
+            (SELECT count(*) FROM mailbox_operations)
+         FROM task_attempt_recovery r JOIN execution_attempts a USING(attempt_id)
+         WHERE r.attempt_id=$1 AND r.project_revision=1",
+        )
+        .bind(attempt)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    check_attempt_recovery(&f.state).await.unwrap();
+    let initial = read().await;
+    assert_eq!(initial.0, "aq_worker");
+    assert!(initial.2.get("source_handoff").is_none());
+    f.time
+        .store(now + SOURCE_RECONCILE_MS + 1, Ordering::SeqCst);
+    check_attempt_recovery(&f.state).await.unwrap();
+    let escalated = read().await;
+    assert_eq!(escalated.0, "project_supervisor", "{escalated:?}");
+    assert_eq!(escalated.1, "inspect_source_handoff");
+    assert_eq!(escalated.2["source_handoff"], "no_matching_request");
+    assert!(escalated.2["source_disposition"].is_null());
+    assert!(escalated.3);
+    assert!(escalated.5 > initial.5);
+    let inspect = async || {
+        aq_human_work::recovery::read(
+            &pool,
+            project,
+            task,
+            now,
+            &serde_json::json!({"state":"held"}),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    };
+    let before = inspect().await;
+    assert_eq!(before["source_handoff"], "no_matching_request", "{before}");
+    assert_eq!(before["action"], "inspect_source_handoff");
+    f.time.store(escalated.4, Ordering::SeqCst);
+    check_attempt_recovery(&f.state.clone()).await.unwrap();
+    let next = read().await;
+    assert!(next.3 && next.4 > escalated.4);
+    assert_eq!(next.5, escalated.5);
+    assert_eq!(next.2, escalated.2);
+    let after = inspect().await;
+    assert_eq!(after["last_progress_at"], before["last_progress_at"]);
+    assert_ne!(after["last_checked_at"], before["last_checked_at"]);
+    sqlx::query("UPDATE task_attempt_recovery SET evidence_checked=evidence_checked||'{\"report_revision\":\"stale\"}'::jsonb WHERE attempt_id=$1").bind(attempt).execute(&pool).await.unwrap();
+    assert!(inspect().await.get("source_handoff").is_none());
+}

@@ -1,4 +1,6 @@
 //! Work inspector recovery information. A verification time is not progress.
+pub mod notice;
+
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
 use sqlx::{PgPool, Row};
@@ -110,6 +112,9 @@ pub async fn read(
             } else {
                 action("delivery_policy_held")
             });
+        }
+        if let Some(status) = r.get::<Option<&str>, _>("source_handoff") {
+            value["source_handoff"] = json!(status);
         }
         stamp(&mut value, "last_progress_at", r.get("progress"));
         stamp(&mut value, "last_checked_at", r.get("last_checked_at_ms"));
