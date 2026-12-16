@@ -34,7 +34,7 @@ pub struct Request {
 }
 
 pub async fn show(conn: &mut PgConnection, scope: Option<Uuid>, id: Uuid) -> Result<Value> {
-    let (project, observation): (Uuid, Value) = sqlx::query_as(
+    let (project, mut observation): (Uuid, Value) = sqlx::query_as(
         "SELECT project_id,jsonb_build_object(
             'operation_id',operation_id,'target',target,'project_id',project_id,'reason',reason,
             'requested_at_ms',requested_at_ms,'received_at_ms',received_at_ms,'result',result,
@@ -48,10 +48,19 @@ pub async fn show(conn: &mut PgConnection, scope: Option<Uuid>, id: Uuid) -> Res
     )
     .bind(id)
     .bind(now())
-    .fetch_optional(conn)
+    .fetch_optional(&mut *conn)
     .await?
     .ok_or_else(missing)?;
     held_slot::require_project(scope, Some(project))?;
+    // Keep the historical response intact even after ordinary settlement.
+    // Never borrow evidence from a newer occupant of this slot.
+    observation["current_attempt"] =
+        sqlx::query_scalar(include_str!("recovery/current_attempt.sql"))
+            .bind(id)
+            .bind(project)
+            .fetch_optional(conn)
+            .await?
+            .unwrap_or(Value::Null);
     Ok(observation)
 }
 
