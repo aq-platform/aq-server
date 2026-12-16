@@ -936,7 +936,14 @@ fn action_text(action: &ActionRecord, path: &catalog::Path) -> String {
 fn holding<'a>(f: &Finding, obs: &'a Observation) -> Option<&'a Transition> {
     obs.transitions
         .iter()
-        .filter(|t| t.task == f.cause.task && t.subject == f.cause.subject)
+        .filter(|t| {
+            t.task == f.cause.task
+                && (t.subject == f.cause.subject
+                    // A new verified refusal on the same gate replaces the generic
+                    // review. Only the current review should monitor pickup.
+                    || (holds::reviewing(f) && holds::applies(t)
+                        && t.project == f.cause.project && t.expected_by_ms <= obs.now_ms))
+        })
         .min_by_key(|t| (t.expected_by_ms, finding_id(t)))
 }
 

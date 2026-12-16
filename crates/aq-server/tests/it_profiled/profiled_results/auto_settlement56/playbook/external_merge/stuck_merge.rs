@@ -111,3 +111,65 @@ async fn a013e310_the_owner_repair_settles_a_recorded_merge_and_nothing_else() {
     assert!(c.merge_settled(operation).await);
     assert_eq!(c.env.writes.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn revision_review_includes_the_current_report_and_only_its_own_verified_merge() {
+    use sqlx::Row;
+    let c = Box::pin(Case::new()).await;
+    let id = &c.id;
+    sqlx::query("INSERT INTO task_holds(comment_id,project_id,task_id,attempt_id,attempts,reason,comment_body,held_at)
+        VALUES($1,$2,$3,$4,1,'replacement_project_revision_changed','test',to_timestamp(1))")
+        .bind(Uuid::new_v4()).bind(id.project_id).bind(id.task_id).bind(id.attempt_id).execute(&c.pool).await.unwrap();
+    let gate = || async {
+        sqlx::query(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/stall/followthrough/holds.sql"
+        )))
+        .bind(NOW as i64)
+        .fetch_all(&c.pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.get::<Uuid, _>("task_id") == id.task_id)
+        .unwrap()
+    };
+    let before = gate().await;
+    assert_eq!(
+        before.get::<Option<Uuid>, _>("report_id"),
+        Some(id.report_id)
+    );
+    assert_eq!(
+        before.get::<String, _>("reason"),
+        "replacement_project_revision_changed"
+    );
+    let mut tx = c.pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL aq.settlement_owner='aq.settlement-owner.auto.1'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO profiled_auto_settlements(report_id,attempt_id,policy_actor,disposition,reason,evidence,operation_id,workspace_id,task_id,expected_version,expected_content_revision,payload_bytes,created_at_ms,updated_at_ms)
+        VALUES($1,$2,'aq.settlement.default-policy@1','held','graph_version_conflict','{}',$3,$4,$5,11,11,$6,1,1)")
+        .bind(id.report_id).bind(id.attempt_id).bind(Uuid::new_v4()).bind(Uuid::new_v4()).bind(id.task_id).bind(b"{}".as_slice()).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    sqlx::query("INSERT INTO delivery_merge_evidence(operation_id,project_id,task_id,attempt_id,result_id,pull_request,target,target_ref,expected_head_sha,merge_sha,observed_at_ms)
+        VALUES($1,$2,$3,$4,$5,999,'{}','refs/heads/main',$6,$7,$8)")
+        .bind(Uuid::new_v4()).bind(Uuid::new_v4()).bind(id.task_id).bind(id.attempt_id).bind(id.report_id)
+        .bind(&id.head).bind("a".repeat(40)).bind(MERGED_AT).execute(&c.pool).await.unwrap();
+    assert!(!gate().await.get::<String, _>("evidence").contains("#999"));
+    c.running_playbook_merge().await;
+    let after = gate().await;
+    assert_eq!(
+        after.get::<String, _>("reason"),
+        "merged_graph_version_conflict"
+    );
+    let proof = after.get::<String, _>("evidence");
+    for expected in [
+        "verified PR #233",
+        "expected task v11",
+        "replacement_project_revision_changed",
+    ] {
+        assert!(proof.contains(expected), "{proof}");
+    }
+    assert!(c.env.holds_task().await);
+    assert_eq!(c.env.writes.load(Ordering::SeqCst), 0);
+}

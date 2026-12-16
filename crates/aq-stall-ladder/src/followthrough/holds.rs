@@ -37,6 +37,12 @@ pub(super) fn applies(t: &Transition) -> bool {
 
 fn action(reason: &str) -> &'static str {
     match reason {
+        "merged_graph_version_conflict" => {
+            "The merge is verified. Compare the approved task, current content and dependencies, and review the refused Graph completion with the project owner. Preserve the original operation. Do not retry the implementation or overwrite the new revision."
+        }
+        "merged_policy_review" => {
+            "The merge is verified. Reconcile the existing decision and outstanding policy requirement against the exact merged revision. Preserve the claim and any owner gate. Do not enqueue or retry the implementation."
+        }
         "replacement_project_revision_changed" => {
             "Compare the old and current project binding and reconcile the retained change. A fresh start needs a current decision."
         }
