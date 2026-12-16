@@ -68,7 +68,13 @@ pub(super) async fn exercise(
         (&value["status"], &value["blocker"]),
         (&json!("unavailable"), &json!("receiver_unsupported"))
     );
-    assert!(poll(app, token, FEATURES, &json!({})).await.1["operation_id"].is_null());
+    // The installed desktop receiver advertises recovery after probing its pinned worker.
+    assert!(
+        receiver_poll(app, token, "local_diagnosis", FEATURES, json!({}))
+            .await
+            .1["operation_id"]
+            .is_null()
+    );
     let (s, queued) = supervised(app, owner, QUEUE, req.clone()).await;
     assert_eq!(s, StatusCode::OK, "{queued}");
     assert_eq!(queued["status"], "queued");
@@ -90,7 +96,14 @@ pub(super) async fn exercise(
     assert!(compatible_poll(app, token).await["operation_id"].is_null());
     let empty = (StatusCode::OK, json!({"operation_id":null}));
     assert_eq!(
-        receiver_poll(app, token, "local_diagnosis", FEATURES, json!({})).await,
+        receiver_poll(
+            app,
+            token,
+            "local_diagnosis",
+            "held_slot_diagnosis_v1",
+            json!({})
+        )
+        .await,
         empty
     );
     let (status, job) = receiver_poll(app, token, "hosted", FEATURES, json!({})).await;
@@ -101,6 +114,12 @@ pub(super) async fn exercise(
     expected["kind"] = json!("receipt_recovery_v1");
     // Same shape as the held-slot job: no machine_id and no reason on the wire.
     assert_eq!(job, expected);
+    assert_eq!(
+        receiver_poll(app, token, "local_diagnosis", FEATURES, json!({}))
+            .await
+            .1,
+        job
+    );
     assert_eq!(poll(app, token, FEATURES, &json!({})).await.1, job);
     let read = json!({"operation_id":id});
     assert_eq!(
@@ -186,7 +205,7 @@ pub(super) async fn cleared_hold(
         }
     };
     record(false).await;
-    let (_, again) = poll(app, token, cached, &json!({})).await;
+    let (_, again) = receiver_poll(app, token, "local_diagnosis", cached, json!({})).await;
     let mut expected = job.clone();
     expected["kind"] = json!("receipt_recovery_cached_v1");
     assert_eq!(again, expected);
