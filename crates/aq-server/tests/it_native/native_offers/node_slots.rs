@@ -118,18 +118,30 @@ async fn both_ready_tasks_start_after_waiting_for_one_export_slot_on_the_same_ba
     let busy = source.bulk().try_acquire().unwrap();
     let (first, second) = tokio::join!(poll_slot(&c, 1), poll_slot(&c, 2));
     assert!(first.is_empty() && second.is_empty());
+    // An empty poll may return while selection still runs. Keep the export
+    // permit occupied and observe each claim reaching the reservation wait.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     for task in [c.env.lineage.task_id, c.second_task] {
-        let readiness = super::holds::work(&c, task).await;
-        let refusal = readiness["reasons"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|reason| reason["source_code"] == "source_export_capacity_busy")
-            .unwrap_or_else(|| panic!("{readiness}"));
-        let claim = &readiness["offer_assembly"]["claim_id"];
-        assert!(claim.is_string());
-        assert_eq!(&refusal["claim_id"], claim);
-        assert_eq!(refusal["stage"], "source export reservation");
+        loop {
+            let readiness = super::holds::work(&c, task).await;
+            if let Some(refusal) = readiness["reasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|reason| reason["source_code"] == "source_export_capacity_busy")
+            {
+                let claim = &readiness["offer_assembly"]["claim_id"];
+                assert!(claim.is_string());
+                assert_eq!(&refusal["claim_id"], claim);
+                assert_eq!(refusal["stage"], "source export reservation");
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{task}: {readiness}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
     }
     drop(busy);
     let (first, second) = tokio::join!(offered(&c, 1), offered(&c, 2));
