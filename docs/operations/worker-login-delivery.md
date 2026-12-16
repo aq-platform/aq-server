@@ -225,6 +225,37 @@ observations keyed by `node_id` and `receiver_id`, with `features` (a JSON array
 the last poll time `seen_at_ms`, `version` and `held_slot_boot_id`. These routes
 require the owner role.
 
+### Releasing a held slot
+
+Only the owner or a global supervisor can order a release. Migration 0297
+adds a private `slot_release_target` to new orders. It records the boot ID,
+hold start time and code from the worker's fresh report for that slot. A
+repeat submission with the same operation ID keeps its original target.
+
+At an eligible poll, the server checks the latest report for the current
+boot again. Stale, missing, superseded or ambiguous reports defer delivery.
+A fresh report showing the hold gone or replaced completes an unclaimed
+order with `ok: false`, phase `dispatch`, and error `slot_not_reported_held`
+or `hold_changed`. No receiver was assigned and no release ran. Check the
+current hold before ordering another release with a new operation ID.
+
+Orders queued before migration 0297 have no target. If the slot is still
+held, the server leaves the order queued. Have the operator inspect and
+resolve that hold on the worker. Once a fresh report shows the slot clear,
+a release-capable poll closes the obsolete order. A running order stays
+assigned to its original receiver. That receiver can replay a cached
+receipt when the slot clears. If a new hold replaces the old one, inspect
+the receiver's saved receipt and reconcile the original operation before
+requesting any further releases. A changed hold never causes automatic
+completion of a running order.
+
+Roll out the server before submitting releases. Older servers lack these
+dispatch checks. The receiver wire format is unchanged and carries only
+the slot number as the target. The server can compare reported holds up
+to dispatch. It cannot detect a change on the worker after its last report.
+
+### Receiver polling
+
 The enrolled receiver polls `/v1/worker/diagnostics`, executes its built-in check,
 and returns a bounded typed receipt. A missing/offline receiver leaves the job
 queued. Results include rootless/cgroup settings, image presence, recent-session
@@ -248,7 +279,8 @@ Hosted receivers may advertise all four owner job kinds,
 `held_slot_diagnosis_v1`, `receipt_recovery_v1` and `receipt_recovery_cached_v1`.
 A receiver that compares new terminal acknowledgments to the exact sealed
 request also advertises `receipt_recovery_ack_v1` as a capability.
-The server accepts only `held_slot_diagnosis_v1` for `local_diagnosis`.
+A `local_diagnosis` receiver can advertise `held_slot_diagnosis_v1` and
+`slot_release_v1`. The server ignores all other features from that receiver.
 Each scoped job requires the matching feature. An ineligible poll returns HTTP 200 with
 `{"operation_id":null}` and the job stays queued until an eligible receiver
 polls. Owner jobs and held-slot diagnoses are assigned to the claiming
