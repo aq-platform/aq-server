@@ -588,23 +588,16 @@ pub(super) async fn read(
     .await?
     .into_iter()
     .collect();
-    let attempts = sqlx::query(
-        "SELECT a.task_id, bool_or(a.holds_task) AS held,
-                max(performance_started_at(s.receipt_bytes))
-                    FILTER (WHERE a.holds_task AND NOT EXISTS (SELECT FROM profiled_stopped_receipts stop WHERE stop.attempt_id=a.attempt_id)) AS started
-         FROM execution_attempts a LEFT JOIN profiled_started_receipts s USING(attempt_id)
-         WHERE a.task_id=ANY($1) GROUP BY a.task_id",
-    )
-    .bind(&ids)
-    .fetch_all(pool)
-    .await?;
-    let execution: BTreeMap<Uuid, (bool, Option<i64>)> = attempts
+    let execution = sqlx::query(include_str!("pickup.sql"))
+        .bind(&ids)
+        .fetch_all(pool)
+        .await?
         .into_iter()
-        .map(|r| (r.get("task_id"), (r.get("held"), r.get("started"))))
-        .collect();
+        .map(|r| (r.get::<Uuid, _>("task_id"), r))
+        .collect::<BTreeMap<_, _>>();
 
     for (workspace, task) in causes {
-        let held = execution.get(&task).is_some_and(|(held, _)| *held);
+        let held = execution.get(&task).is_some_and(|r| r.get("held"));
         let (open, terminal) = match node(graph, workspace, task).await? {
             Some(raw) => (
                 raw["task_state"] == "active" && raw["retired"] == false && raw["deleted"] == false,
@@ -637,7 +630,9 @@ pub(super) async fn read(
         let Some(project) = project.filter(|p| workspaces.get(p) == Some(&workspace)) else {
             continue;
         };
-        let (held, started) = execution.get(&task).copied().unwrap_or_default();
+        let claim = execution.get(&task);
+        let started = claim.and_then(|r| r.get::<Option<i64>, _>("started"));
+        let held = claim.is_some_and(|r| r.get("held"));
         let mut facts = WaiterFacts {
             completed: raw["task_state"] == "completed",
             canceled: raw["task_state"] == "canceled"
@@ -651,6 +646,9 @@ pub(super) async fn read(
             gated: gated.contains(&task),
             unblocked: false,
         };
+        if facts.open && !facts.gated && claim.is_some_and(|r| r.get("awaiting_start")) {
+            obs.awaiting_start.insert(task);
+        }
         if TaskState::needs_readiness(facts) {
             let revision = aq_admission::TaskRevision {
                 workspace_id: workspace,
