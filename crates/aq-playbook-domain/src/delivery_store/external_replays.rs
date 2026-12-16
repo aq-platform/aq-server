@@ -73,9 +73,9 @@ pub(super) async fn plan(
     timing: (i64, i64),
     planned: &mut Planned,
 ) -> Result<()> {
-    let candidates = sqlx::query_as::<_, (Uuid, Uuid, Uuid, Uuid, Uuid, Uuid)>(concat!(
+    let candidates = sqlx::query_as::<_, (Uuid, Uuid, Uuid, Uuid, Uuid, Uuid, Option<Uuid>)>(concat!(
         "SELECT q.operation_id,x.task_id,x.attempt_id,x.report_id,m.project_id,
-                (l.execution_spec#>>'{task,workspace_id}')::uuid
+                (l.execution_spec#>>'{task,workspace_id}')::uuid,q.event_id
          FROM delivery_external_merge_replays q JOIN delivery_external_merges x USING(operation_id)
          JOIN delivery_merge_evidence m USING(operation_id)
          JOIN execution_attempts a ON a.attempt_id=x.attempt_id AND a.task_id=x.task_id
@@ -88,7 +88,7 @@ pub(super) async fn plan(
          JOIN delivery_pushed_results p ON p.report_id=h.report_id AND p.attempt_id=a.attempt_id
          LEFT JOIN delivery_tasks t ON t.task_id=x.task_id
          LEFT JOIN delivery_decisions d ON d.result_id=x.report_id
-         WHERE q.event_id IS NULL AND ($1::uuid[] IS NULL OR m.project_id=ANY($1))
+         WHERE (q.event_id IS NULL OR ",include_str!("lost_replay.sql"),") AND ($1::uuid[] IS NULL OR m.project_id=ANY($1))
            AND l.execution_spec#>>'{lifecycle,project_id}'=m.project_id::text
            AND x.receipt#>>'{identity,revision}'=r.report_digest
            AND x.receipt#>>'{identity,repository_id}'=g.repository_id::text
@@ -106,9 +106,14 @@ pub(super) async fn plan(
     .bind(projects)
     .bind(i64::from(limit))
     .bind(&MERGE_RESOLVES[..])
+    .bind(namespace.0)
+    .bind(namespace.1)
+    .bind(cfg!(feature = "scoped_playbooks"))
     .fetch_all(&mut *db)
     .await?;
-    for (operation, task_id, attempt_id, result_id, project_id, workspace_id) in candidates {
+    for (operation, task_id, attempt_id, result_id, project_id, workspace_id, repair_of) in
+        candidates
+    {
         let pending = Pending {
             task_id,
             attempt_id,
@@ -124,9 +129,13 @@ pub(super) async fn plan(
                 savepoint.commit().await?;
                 planned.due.push(Due {
                     pending,
-                    facts: format!("external_merge/{operation}"),
+                    facts: match repair_of {
+                        Some(old) => format!("external_merge/{operation}/repair/{old}"),
+                        None => format!("external_merge/{operation}"),
+                    },
                     redispatch: None,
                     external_merge: Some(operation),
+                    repair_of,
                 });
                 continue;
             }

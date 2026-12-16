@@ -213,7 +213,12 @@ async fn setup() -> (Case, Service, String, Arc<AtomicUsize>) {
     (c, service, url.to_string(), reads)
 }
 
-fn artifact() -> aq_playbook_host::model::Artifact {
+fn family(
+    nested: bool,
+) -> (
+    aq_playbook_host::model::Artifact,
+    Option<aq_playbook_host::model::Artifact>,
+) {
     let source = builtin::delivery(false);
     let catalog = request::pinned_catalog(&source).unwrap();
     let mut playbook: Value = serde_json::from_str(include_str!(concat!(
@@ -260,14 +265,44 @@ fn artifact() -> aq_playbook_host::model::Artifact {
     }
     steps.get_mut("await_checks").unwrap()["op"]["accepted_outcomes"] = json!(["passed"]);
     steps.get_mut("await_checks").unwrap()["edges"]["completed"] = json!("merge");
-    draft::seal(&draft::Workspace {
-        markdown: "Replay the verified merge and settle the original result.".into(),
-        record: request::engine_record(&source, "external-merge-replay"),
-        catalog: request::catalog_for(&source, &catalog).unwrap(),
-        facts: BTreeMap::new(),
-        draft: serde_json::from_value(playbook).unwrap(),
-    })
-    .unwrap()
+    let mut record = request::engine_record(&source, "external-merge-replay");
+    let seal = |record, value| {
+        draft::seal(&draft::Workspace {
+            markdown: "Replay the verified merge and settle the original result.".into(),
+            record,
+            catalog: request::catalog_for(&source, &catalog).unwrap(),
+            facts: BTreeMap::new(),
+            draft: serde_json::from_value(value).unwrap(),
+        })
+        .unwrap()
+    };
+    if !nested {
+        return (seal(record, playbook), None);
+    }
+    let mut leaf = playbook.clone();
+    leaf["triggers"] = json!([]);
+    let child = seal(draft::child_record(&record, "publish"), leaf);
+    record
+        .callables
+        .insert("publish".into(), draft::callable(&child));
+    playbook["entries"]["main"]["start"] = json!("delegate");
+    let mut edges = json!({"cancelled":"failed","failed":"failed"});
+    for name in playbook["entries"]["main"]["outcomes"]
+        .as_object()
+        .unwrap()
+        .keys()
+    {
+        edges[name] = json!(if name == "delivered" {
+            "delivered"
+        } else {
+            "failed"
+        });
+    }
+    playbook["steps"] = json!({
+        "delegate":{"op":{"kind":"call","dependency":"publish","entry":"main","mode":"wait","bind":"answer","input":{"op":"ref","root":"input","path":[]}},
+                    "edges":edges,"on_error":"failed"},
+        "delivered":playbook["steps"]["delivered"],"failed":playbook["steps"]["failed"]});
+    (seal(record, playbook), Some(child))
 }
 
 async fn start_driver(service: Service, url: &str) -> Driver {
@@ -286,8 +321,8 @@ fn params(c: &Case, op: Uuid) -> Value {
         "assignment_generation":c.env.report.binding.assignment_generation,"pull_request":32})
 }
 
-async fn activate(c: &Case, driver: &Driver) {
-    let artifact = artifact();
+async fn activate(c: &Case, driver: &Driver, nested: bool) {
+    let (artifact, child) = family(nested);
     if cfg!(feature = "scoped_playbooks") {
         // Use the actual driver reconciliation on the first quantum and
         // after restart. A legacy binding cannot receive project events.
@@ -298,6 +333,14 @@ async fn activate(c: &Case, driver: &Driver) {
                      VALUES('replay',1,$1,$1,$1,'saved',true,$2,$3,1,2)")
             .bind(&artifact.content.source.digest).bind(&artifact.digest).bind(json!(artifact))
             .execute(&c.pool).await.unwrap();
+        if let Some(child) = child {
+            sqlx::query("INSERT INTO playbook_sources(id,kind,binding,scope,purpose,judgment_purpose,commands,events,capabilities,facts,revision,updated_at_ms,parent_source_id,child_name)
+                VALUES('replay.publish','registered','aq.delivery.publish','project','Deliver a result','coding','[]','[]','[]','[]',1,1,'replay','publish')")
+                .execute(&c.pool).await.unwrap();
+            sqlx::query("INSERT INTO playbook_authoring_runs(source_id,source_revision,source_digest,facts_digest,record_digest,status,active,artifact_digest,artifact,created_at_ms,finished_at_ms,parent_run_id)
+                SELECT 'replay.publish',1,$1,$1,$1,'saved',true,$2,$3,1,2,id FROM playbook_authoring_runs WHERE source_id='replay' AND active")
+                .bind(&child.content.source.digest).bind(&child.digest).bind(json!(child)).execute(&c.pool).await.unwrap();
+        }
         sqlx::query(
             "INSERT INTO scoped_playbook_settings(key,value) VALUES($1,to_jsonb('replay'::text))",
         )
@@ -354,7 +397,7 @@ async fn events(c: &Case) -> Vec<(Uuid, Value)> {
 }
 
 async fn drive_delivery(c: &Case, driver: &Driver) {
-    for _ in 0..16 {
+    for _ in 0..32 {
         driver.quantum().await.unwrap();
         if !c.env.holds_task().await {
             break;
@@ -420,9 +463,95 @@ async fn drive_delivery(c: &Case, driver: &Driver) {
 
 #[tokio::test]
 async fn a_verified_exact_merge_reannounces_the_dequeued_result() {
+    Box::pin(verified_replay(false)).await;
+}
+
+#[cfg(feature = "scoped_playbooks")]
+#[tokio::test]
+async fn replay_in_a_delivery_child_keeps_the_verified_root_and_never_enqueues() {
+    Box::pin(verified_replay(true)).await;
+}
+
+#[cfg(feature = "scoped_playbooks")]
+#[tokio::test]
+async fn a_finished_child_that_lost_the_replay_marker_is_repaired_only_once() {
     let (c, service, url, reads) = Box::pin(setup()).await;
     let driver = start_driver(service.clone(), &url).await;
-    activate(&c, &driver).await;
+    activate(&c, &driver, true).await;
+    let operation = Uuid::new_v4();
+    let input = params(&c, operation);
+    let first = report(&c, input.clone()).await;
+    // Model the old server. Its child kept the task identity while losing the
+    // scheduled replay marker between the parent's event and the frozen intent.
+    sqlx::raw_sql(
+        "CREATE FUNCTION lose_origin_once() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+        IF NEW.command_name='pull_request.merge' AND NOT EXISTS (
+            SELECT FROM playbook_host_operations WHERE command_name='pull_request.merge')
+        THEN NEW.request=NEW.request-'external_merge_replay'; END IF;
+        RETURN NEW; END $$;
+        CREATE TRIGGER lose_origin BEFORE INSERT ON playbook_host_operations
+        FOR EACH ROW EXECUTE FUNCTION lose_origin_once();",
+    )
+    .execute(&c.pool)
+    .await
+    .unwrap();
+    for _ in 0..32 {
+        driver.quantum().await.unwrap();
+        let lost:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM playbook_host_operations WHERE command_name='pull_request.merge' AND status='not_mergeable')").fetch_one(&c.pool).await.unwrap();
+        if lost {
+            break;
+        }
+    }
+    let prior = events(&c).await;
+    assert_eq!(prior.len(), 1);
+    assert!(c.env.holds_task().await);
+    assert_eq!(c.env.writes.load(Ordering::SeqCst), 0);
+    driver.stop().await.unwrap();
+    let driver = start_driver(service, &url).await;
+    driver.recover().await.unwrap();
+    // Recovery never issues a real merge. Only the missing child reply
+    // is repaired, then the ordinary work.complete path releases the claim.
+    for _ in 0..40 {
+        driver.quantum().await.unwrap();
+        if !c.env.holds_task().await {
+            break;
+        }
+    }
+    for _ in 0..3 {
+        driver.quantum().await.unwrap();
+    }
+    let after = events(&c).await;
+    if after.len() != 2 {
+        let rows: Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_array(
+            o.command_name,o.status,o.request->>'answer_note',o.request->>'external_merge_replay',
+            o.request->>'expected_head_sha',o.request->>'pull_request',e.run_id,o.operation_id=e.operation_id,
+            playbook_run_finished(o.namespace_id,o.generation,e.run_id),
+            o.created_at_ms, o.completed_at_ms, t.emitted_at_ms, d.decided_at_ms, d.reason, q.queued_at_ms,
+            o.request ?| array['queue_enqueue','delivery_admission_started'])
+            FROM playbook_host_operations o JOIN playbook_effects e USING(namespace_id,generation,intent_id)
+            CROSS JOIN delivery_tasks t CROSS JOIN delivery_decisions d CROSS JOIN delivery_external_merge_replays q
+            ORDER BY o.created_at_ms").fetch_all(&c.pool).await.unwrap();
+        panic!("unexpected replay count: {after:?}, commands: {rows:?}");
+    }
+    let old = after.iter().find(|(id, _)| *id == prior[0].0).unwrap();
+    let new = after.iter().find(|(id, _)| *id != prior[0].0).unwrap();
+    assert_eq!(old.1["recovered_by"], json!(new.0));
+    assert_eq!(old.1["recovered_external_merge"], json!(operation));
+    assert_eq!(report(&c, input).await["receipt"], first["receipt"]);
+    assert!(!c.env.holds_task().await);
+    assert_eq!(c.evidence().await, 1);
+    assert_eq!(c.env.writes.load(Ordering::SeqCst), 1);
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+    let commands:Vec<String>=sqlx::query_scalar("SELECT status FROM playbook_host_operations WHERE command_name='pull_request.merge' ORDER BY status").fetch_all(&c.pool).await.unwrap();
+    assert_eq!(commands, ["merged", "not_mergeable"]);
+    driver.stop().await.unwrap();
+}
+
+async fn verified_replay(nested: bool) {
+    let (c, service, url, reads) = Box::pin(setup()).await;
+    let driver = start_driver(service.clone(), &url).await;
+    activate(&c, &driver, nested).await;
 
     let operation = Uuid::new_v4();
     let input = params(&c, operation);
@@ -549,7 +678,7 @@ async fn replaying_a_legacy_receipt_repairs_only_its_original_result_and_preserv
             .await
             .unwrap();
     let driver = start_driver(service, &url).await;
-    activate(&c, &driver).await;
+    activate(&c, &driver, false).await;
     driver.quantum().await.unwrap();
     assert!(
         events(&c).await.is_empty(),

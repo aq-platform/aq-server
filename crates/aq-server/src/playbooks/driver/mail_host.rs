@@ -26,11 +26,13 @@ impl DomainHost for MailHost {
         });
         match context {
             Ok(namespace) => {
+                self.service.execution_root = Some(root.to_owned());
                 self.service.execution_project = Some(namespace.project_id);
                 self.service.execution_workspace = Some(namespace.workspace_id);
                 true
             }
             Err(_) => {
+                self.service.execution_root = None;
                 self.service.execution_project = None;
                 self.service.execution_workspace = None;
                 false
