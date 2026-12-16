@@ -84,6 +84,10 @@ pub trait DeliveryPort: Send + Sync {
     /// unannounced first. `projects` restricts the eligible projects. Results with a
     /// decision on them, or revoked/cancelled attempts, are not returned.
     async fn pending(&self, projects: Option<&[Uuid]>, limit: u32) -> Result<Vec<Pending>>;
+    /// Fence an emission against the result's attempt losing its task claim.
+    async fn lock_pending(&self, _db: &mut PgConnection, _result: &Pending) -> Result<bool> {
+        Ok(true)
+    }
     /// Recheck dispatch authority at enqueue time, after the Graph read.
     async fn lock_announcement(&self, _db: &mut PgConnection, _pending: &Pending) -> Result<bool> {
         Ok(true)
@@ -130,6 +134,7 @@ impl DeliveryPort for PgDelivery {
              LEFT JOIN delivery_tasks t ON t.task_id=a.task_id \
              WHERE a.kind='profiled_v1' AND a.holds_task AND n.revoked_at IS NULL \
              AND ah.state#>>'{stop,kind}'='stopped' \
+             AND NOT EXISTS(SELECT 1 FROM profiled_stopped_dispositions d WHERE d.attempt_id=a.attempt_id) \
              AND ah.state->'revoked'='false'::jsonb AND ah.state->>'cancellation_id' IS NULL \
              AND ($1::uuid[] IS NULL OR (l.execution_spec#>>'{lifecycle,project_id}')::uuid=ANY($1)) \
              AND NOT EXISTS(SELECT 1 FROM project_execution_bindings b \
@@ -158,6 +163,21 @@ impl DeliveryPort for PgDelivery {
                 result_id: r.get("report_id"),
             })
             .collect())
+    }
+
+    async fn lock_pending(&self, db: &mut PgConnection, result: &Pending) -> Result<bool> {
+        let held: Option<bool> = sqlx::query_scalar(
+            "SELECT a.holds_task FROM execution_attempts a JOIN profiled_result_heads h USING(attempt_id)
+             WHERE a.attempt_id=$1 AND a.task_id=$2 AND h.report_id=$3 AND a.holds_task
+             AND NOT EXISTS(SELECT 1 FROM profiled_stopped_dispositions d WHERE d.attempt_id=a.attempt_id)
+             FOR UPDATE OF a SKIP LOCKED",
+        )
+        .bind(result.attempt_id)
+        .bind(result.task_id)
+        .bind(result.result_id)
+        .fetch_optional(db)
+        .await?;
+        Ok(held == Some(true))
     }
 
     async fn lock_announcement(&self, db: &mut PgConnection, pending: &Pending) -> Result<bool> {
@@ -681,6 +701,7 @@ async fn recover_held_delivery(
          AND NOT EXISTS(SELECT 1 FROM delivery_external_merge_replays q
                  JOIN delivery_external_merges x USING(operation_id) WHERE x.report_id=h.report_id)
          AND ah.state->'revoked'='false'::jsonb AND ah.state->>'cancellation_id' IS NULL
+         AND NOT EXISTS(SELECT 1 FROM profiled_stopped_dispositions x WHERE x.attempt_id=a.attempt_id)
          AND (s.reason IS NULL OR d.reannounced_refusal IS DISTINCT FROM s.reason)
          AND (d.reason='publish_conflict' OR (d.reason='not_mergeable' AND check_run.status='passed')
               OR (d.reason=$3 AND check_run.status IS NOT NULL)
@@ -1539,6 +1560,7 @@ async fn due(
                 planned.waiting += 1;
                 planned.wakes.push((p.task_id, wake));
             }
+            Ok(Looked::Unavailable) => savepoint.commit().await?,
             Err(error) => {
                 savepoint.rollback().await?;
                 checked(db, p.task_id, now_ms).await?;
@@ -1559,6 +1581,8 @@ enum Looked {
     Due(String, Option<Uuid>),
     /// Not due now: what makes it due.
     Waits(Wake),
+    /// The dispatch fence could not acquire the current attempt claim.
+    Unavailable,
 }
 
 /// Whether `p` is due to be announced now ([`Looked::Due`]) or what it waits
@@ -1614,6 +1638,9 @@ async fn due_one(
         if now_ms < at_ms {
             return Ok(Looked::Waits(Wake::RejectionBackoff { at_ms }));
         }
+    }
+    if !port.lock_pending(db, p).await? {
+        return Ok(Looked::Unavailable);
     }
     Ok(Looked::Due(facts, first_request))
 }

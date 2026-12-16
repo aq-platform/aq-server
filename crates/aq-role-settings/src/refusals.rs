@@ -51,6 +51,10 @@ pub enum OfferRefusal {
     },
     SourceObservation {
         reason: SourceFailure,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        claim_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stage: Option<String>,
     },
     HostedWorkspaceCapacityUnavailable,
     HostedEnvironmentIdentityConflict {
@@ -369,7 +373,7 @@ impl OfferRefusal {
                 "AQ is waiting to offer this task because {}.",
                 wait.message()
             ),
-            Self::SourceObservation { reason } => reason.message().into(),
+            Self::SourceObservation { reason, .. } => reason.message().into(),
             Self::RouteApprovalMissing => "Check that the level allows automatic routing and a candidate is approved for this route's risk and capabilities in Settings.".into(),
             Self::RouteToolUnavailable { tool } => format!(
                 "This route requires {tool}. Check the task's workspace, execution environment and role permissions."
@@ -403,6 +407,9 @@ impl OfferRefusal {
         let mut shown = serde_json::to_value(self).unwrap_or_else(|_| json!({}));
         shown["message"] = json!(self.message());
         shown["recorded_at_ms"] = json!(recorded_at_ms);
+        if let Self::SourceObservation { reason, .. } = self {
+            shown["source_code"] = json!(reason.code());
+        }
         if matches!(self, Self::StartupOverLimit { .. }) {
             shown["limiting"] = json!(self.limiting());
         }
@@ -677,6 +684,8 @@ mod tests {
         assert!(legacy.message().contains("source.exports.show"));
         let busy = OfferRefusal::SourceObservation {
             reason: SourceFailure::ExportCapacityBusy,
+            claim_id: None,
+            stage: None,
         };
         assert_eq!(busy.shown(7)["reason"], "export_capacity_busy");
         assert!(busy.message().contains("No new reservation"));

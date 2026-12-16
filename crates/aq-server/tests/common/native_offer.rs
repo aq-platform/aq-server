@@ -26,6 +26,7 @@ use uuid::Uuid;
 /// The commit the synthetic aq-git peer creates for every `candidate.create`.
 pub const HANDOFF_CANDIDATE: &str = "6666666666666666666666666666666666666666";
 pub const GIT_BUSY_AFTER_EXPORT: u8 = 19;
+pub const EXPIRE_EXPORT_INSPECTION: u8 = 21;
 #[derive(Default)]
 pub struct ExportJournal {
     pub deadlines: AtomicU8,
@@ -130,6 +131,7 @@ pub struct Case {
     pub controlled_clock: Option<Arc<std::sync::atomic::AtomicI64>>,
     pub observation_entered: Arc<tokio::sync::Semaphore>,
     pub observation_resume: Arc<tokio::sync::Semaphore>,
+    pub refused_retention: Arc<std::sync::Mutex<Option<(Uuid, u32)>>>,
     pub export_journal: Arc<ExportJournal>,
     source_pins: Arc<Mutex<BTreeMap<Uuid, String>>>,
     /// A second ready task of lower priority, listed in modes 7 and 13 (and on a second page in mode 11). Mode 8 closes the task; mode 10 completes it.
@@ -642,6 +644,8 @@ async fn setup_with(
     let retention_inspections = Arc::new(AtomicU8::new(0));
     let inspection_entered = observation_entered.clone();
     let inspection_resume = observation_resume.clone();
+    let refused_retention = Arc::new(std::sync::Mutex::new(None::<(Uuid, u32)>));
+    let refused_by_peer = refused_retention.clone();
     let export_journal = Arc::new(ExportJournal::default());
     let peer_journal = export_journal.clone();
     let source_pins = Arc::new(Mutex::new(BTreeMap::from([(handle, "a".repeat(40))])));
@@ -650,6 +654,7 @@ async fn setup_with(
         let retention_inspections = retention_inspections.clone();
         let inspection_entered = inspection_entered.clone();
         let inspection_resume = inspection_resume.clone();
+        let refused_by_peer = refused_by_peer.clone();
         let journal = peer_journal.clone();
         let pins = peer_pins.clone();
         tokio::spawn(async move{
@@ -662,18 +667,29 @@ async fn setup_with(
             return;
         }
         let r: Value = serde_json::from_slice(&line).unwrap();
+        let refused_handle = r["operation"] == "retention.inspect"
+            && refused_by_peer.lock().unwrap().as_mut().is_some_and(|(id, count)| {
+                let matches = r["params"]["handle_id"] == json!(id);
+                *count += u32::from(matches);
+                matches
+            });
+        let export_inspection = r["operation"] == "retention.inspect"
+            && r["request_id"].as_str().is_some_and(|id| id.starts_with("profiled-retention-"));
         // Fail every linked-export inspection in mode 17, or just the first in mode 18.
-        let fail_inspection = r["operation"] == "retention.inspect"
-            && r["request_id"].as_str().is_some_and(|id| id.starts_with("profiled-retention-"))
+        let fail_inspection = export_inspection
             && (journal.fail_inspection_after
                 .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)) == Ok(1)
                 || export_mode.load(Ordering::SeqCst) == 17
                 || export_mode.compare_exchange(18, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok());
+        if export_inspection
+            && export_mode.compare_exchange(EXPIRE_EXPORT_INSPECTION, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+        {
+            export_clock.fetch_add(30_000, Ordering::SeqCst);
+        }
         // The first observation verifies the export; the second fences the
         // assembled offer after its final selection and before publication.
         if export_mode.load(Ordering::SeqCst) == 13
-            && r["operation"] == "retention.inspect"
-            && r["request_id"].as_str().is_some_and(|id| id.starts_with("profiled-retention-"))
+            && export_inspection
             && retention_inspections.fetch_add(1, Ordering::SeqCst) == 1
         {
             inspection_entered.add_permits(1);
@@ -698,6 +714,7 @@ async fn setup_with(
             },
             "retention.inspect" if fail_inspection => json!({"refused":{"code":"overloaded",
                 "message":"private peer reply detail","details":{},"retry":"safe_same_operation"}}),
+            "retention.inspect" if refused_handle => json!({"refused":{"code":"unavailable","message":"private peer reply detail","retry":"same_operation"}}),
             "retention.inspect"=>{let id=r["params"]["handle_id"].as_str().unwrap();if let Some(oid)=id.parse::<Uuid>().ok().and_then(|id| pins.lock().unwrap().get(&id).cloned()){json!({"version":1,"id":id,"repository_id":repository,"binding_generation":1,"generation":1,"state":"active","refs":[{"name":"refs/aq-git/checkpoints/synthetic","oid":oid}],"release_operation":null,"release_reason":null})}else if let Some((true,oid))=retained.lock().unwrap().get(id).cloned(){json!({"version":1,"id":id,"repository_id":repository,"binding_generation":1,"generation":1,"state":"active","refs":[{"name":format!("refs/aq-git/candidates/{id}/prefix/0"),"oid":oid}],"release_operation":null,"release_reason":null})}else{let oid=retained.lock().unwrap().get(id).map_or_else(||"a".repeat(40),|(_,oid)|oid.clone());json!({"version":1,"id":id,"repository_id":repository,"binding_generation":1,"generation":1,"resource":"transfer","refs":[{"name":format!("refs/aq-git/transfers/{id}"),"oid":oid}],"state":"active","dependencies":[],"release_operation":null,"release_reason":null})}},
             "artifact.export" => {
                 let id = serde_json::from_value(r["operation_id"].clone()).unwrap();
@@ -777,6 +794,7 @@ async fn setup_with(
         controlled_clock: None,
         observation_entered,
         observation_resume,
+        refused_retention,
         export_journal,
         source_pins,
         second_task,
