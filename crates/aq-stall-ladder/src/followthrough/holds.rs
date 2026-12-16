@@ -63,6 +63,9 @@ fn action(reason: &str) -> &'static str {
         | "owner_question_pending" => {
             "Review the current report and any existing decision. Apply a matching answer, or surface the exact outstanding review or missing evidence once."
         }
+        "stall_quarantined" => {
+            "Check the stopped attempt, terminal disposition, retained Git head and protected delivery evidence. Reconcile independently delivered work against the task criteria. Keep missing receipts explicit. A new attempt requires an owner decision."
+        }
         "stopped_claim" => {
             "Recover stop, source and effect receipts from the original attempt. Verify delivery or the existing disposition before replacing it."
         }
@@ -80,6 +83,7 @@ pub(super) fn advance(f: &mut Finding, t: &Transition, now: u64, out: &mut Vec<E
         "{} Preserve approval and retry limits. Confirm the task actually advances.",
         action(&t.state)
     );
+    f.last_reviewed_at_ms = Some(now);
     f.next_check_ms = now.saturating_add(5 * MINUTE);
     // Give the project a review window even on first boot with old incidents.
     // Repeated polls, replayed timestamps and restarts never renew this window.

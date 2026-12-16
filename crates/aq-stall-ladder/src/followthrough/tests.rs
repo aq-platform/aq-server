@@ -1316,9 +1316,15 @@ fn protected_holds_get_bounded_review_without_retry_or_notice_loops() {
             .contains("existing decision")
     );
     ledger.settle(initial[0].id(), Outcome::Done, obs.now_ms);
-    obs.now_ms += 5 * MIN;
+    let first = obs.now_ms;
+    obs.now_ms += MIN;
+    assert!(step(&mut ledger, &obs, &p).is_empty());
+    assert_eq!(ledger.findings[&id].last_reviewed_at_ms, Some(first));
+    obs.now_ms += 4 * MIN;
     assert!(step(&mut ledger, &obs, &p).is_empty());
     let mut ledger = Ledger::from_bytes(&ledger.to_bytes()).unwrap();
+    assert_eq!(ledger.findings[&id].last_reviewed_at_ms, Some(obs.now_ms));
+    assert_eq!(ledger.findings[&id].cause.since_ms, T0);
     obs.now_ms += 25 * MIN;
     let late = step(&mut ledger, &obs, &p);
     assert!(matches!(

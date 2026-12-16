@@ -301,6 +301,9 @@ pub struct Finding {
     pub next_action: String,
     pub next_check_ms: u64,
     pub opened_at_ms: u64,
+    /// Completed review of the current hold. Never a pickup or progress receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reviewed_at_ms: Option<u64>,
     pub failed_mechanisms: BTreeSet<String>,
     pub actions: Vec<ActionRecord>,
     pub escalation: Option<Missing>,
@@ -630,6 +633,7 @@ fn open(t: &Transition, now: u64, owner: Actor) -> Finding {
         next_action: "choose a recovery path".into(),
         next_check_ms: now,
         opened_at_ms: now,
+        last_reviewed_at_ms: None,
         failed_mechanisms: BTreeSet::new(),
         actions: Vec::new(),
         escalation: None,
