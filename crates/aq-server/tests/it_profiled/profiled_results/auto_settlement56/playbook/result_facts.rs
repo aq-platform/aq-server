@@ -62,6 +62,24 @@ async fn platform_retry_owns_only_verified_stopped_result_and_spends_no_budget()
         source_handoff(&pool, attempt, project, 10).await.unwrap(),
         "digest_mismatch"
     );
+    // A later poll can persist expiry. It must not change the reported cause.
+    for reason in [None, Some("recovery_expired")] {
+        sqlx::query(
+            "UPDATE worker_receipt_recoveries SET received_at_ms=NULL,result=NULL,unavailable_reason=$1 WHERE operation_id=$2",
+        )
+        .bind(reason)
+        .bind(later)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            source_handoff(&pool, attempt, project, 10).await.unwrap(),
+            "request_expired"
+        );
+    }
+    sqlx::query("UPDATE worker_receipt_recoveries SET received_at_ms=5,result=$1,unavailable_reason=NULL WHERE operation_id=$2")
+        .bind(serde_json::json!({"ok":false,"details":{"refusal":"digest_mismatch"}}))
+        .bind(later).execute(&pool).await.unwrap();
     sqlx::query("UPDATE worker_receipt_recoveries SET target=jsonb_set(target,'{boot_id}',to_jsonb($1::uuid)) WHERE operation_id=$2")
         .bind(Uuid::new_v4()).bind(later).execute(&pool).await.unwrap();
     assert_eq!(

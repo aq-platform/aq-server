@@ -50,3 +50,21 @@ pub async fn supervised(
     let bytes = to_bytes(response.into_body(), 262144).await.unwrap();
     (status, serde_json::from_slice(&bytes).unwrap())
 }
+
+/// Supervisor questions can name a task without requesting a worker wait.
+pub async fn pending_chat(pool: &sqlx::PgPool, project: Uuid, task: Uuid) {
+    sqlx::query(
+        "INSERT INTO question_decisions(decision_id,operation_id,project_id,workspace_id,task_id,
+          question,question_digest,subject_revision,decision_revision,state,expires_at_ms,
+          created_at_ms,options,asked_by,recommended_option_id)
+         SELECT gen_random_uuid(),gen_random_uuid(),$1,gen_random_uuid(),$2,
+          'Which format?','fixture','1',1,'pending',2000000000000,1,
+          '[{\"id\":\"text\"},{\"id\":\"table\"}]',who,'text'
+         FROM unnest(ARRAY['global_supervisor','project_supervisor']) who",
+    )
+    .bind(project)
+    .bind(task)
+    .execute(pool)
+    .await
+    .unwrap();
+}
