@@ -8,7 +8,6 @@ type Tx<'a> = Transaction<'a, Postgres>;
 struct FreshReservation {
     admission: Admission,
     staging: Staging,
-    owns_bulk_slot: bool,
 }
 fn replay(encoded: EncodedRequest, row: StoredExport) -> Result<Reservation, AppError> {
     if !row.matches(&encoded.bytes, encoded.digest.as_str()) {
@@ -55,27 +54,10 @@ impl FreshReservation {
             }
             return Ok(row.reserved_bytes);
         }
+        // Exactly this source is already being exported or reconciled by a live
+        // owner: one more full bundle reservation would only add pressure.
         let request = &encoded.request;
-<<<<<<< HEAD
-        // Offers already hold FIFO bulk capacity. Each permit can serve a different
-        // task, even on the same base. Other reservations have only a capacity sample.
-        if !self.owns_bulk_slot {
-            let source = storage::pressure::Source {
-                project: request.project_id,
-                repository: request.repository_id,
-                binding_generation: request.binding_generation,
-                base: &request.base.hex,
-            };
-            if let Some(other) = storage::pressure::in_flight(tx, &source, request.operation_id)
-                .await
-                .map_err(database)?
-            {
-                return Err(super::in_flight(other));
-            }
-        }
-=======
         check_flight(tx, request).await?;
->>>>>>> refs/remotes/central/main
         self.admission.check_fresh(now)?;
         let staging = &self.staging;
         let project = encoded.request.project_id;
@@ -162,12 +144,7 @@ async fn reserve_inner(
     // A fresh reservation is only useful when its export can start now: one
     // made while every bulk slot is busy stays pending, charged, until it is
     // reconciled (2026-12-07: 15 such reservations held a project).
-<<<<<<< HEAD
-    let owns_bulk_slot = observation.is_some();
-    if !owns_bulk_slot && runtime.bulk().available_permits() == 0 {
-=======
     if observation.is_none() && runtime.bulk().available_permits() == 0 {
->>>>>>> refs/remotes/central/main
         return Err(AppError::SourceObservation(
             aq_role_settings::refusals::SourceFailure::ExportCapacityBusy,
         ));
@@ -192,13 +169,9 @@ async fn reserve_inner(
         .as_deref()
         .ok_or_else(unavailable)?;
     let admission = Admission::load(&mut tx, state, config, &encoded.request).await?;
-    let charged = FreshReservation {
-        admission,
-        staging,
-        owns_bulk_slot,
-    }
-    .charge(&mut tx, state, &encoded)
-    .await?;
+    let charged = FreshReservation { admission, staging }
+        .charge(&mut tx, state, &encoded)
+        .await?;
     tx.commit().await.map_err(database)?;
     Ok(Reservation::Pending(ReservedExport::from_encoded(
         encoded, charged,

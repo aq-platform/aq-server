@@ -26,9 +26,7 @@ use uuid::Uuid;
 /// The commit the synthetic aq-git peer creates for every `candidate.create`.
 pub const HANDOFF_CANDIDATE: &str = "6666666666666666666666666666666666666666";
 pub const GIT_BUSY_AFTER_EXPORT: u8 = 19;
-<<<<<<< HEAD
-pub const EXPIRE_EXPORT_INSPECTION: u8 = 20;
-=======
+pub const EXPIRE_EXPORT_INSPECTION: u8 = 21;
 #[derive(Default)]
 pub struct ExportJournal {
     pub deadlines: AtomicU8,
@@ -126,7 +124,6 @@ fn take_fault(counter: &AtomicU8) -> bool {
 
 /// Graph reports a complete context and an empty, ready blocker aggregate.
 pub const READY_WITHOUT_BLOCKERS: u8 = 20;
->>>>>>> refs/remotes/central/main
 pub struct Case {
     pub env: SelectionFixture,
     pub request: Poll,
@@ -134,12 +131,9 @@ pub struct Case {
     pub controlled_clock: Option<Arc<std::sync::atomic::AtomicI64>>,
     pub observation_entered: Arc<tokio::sync::Semaphore>,
     pub observation_resume: Arc<tokio::sync::Semaphore>,
-<<<<<<< HEAD
     pub refused_retention: Arc<std::sync::Mutex<Option<(Uuid, u32)>>>,
-=======
     pub export_journal: Arc<ExportJournal>,
     source_pins: Arc<Mutex<BTreeMap<Uuid, String>>>,
->>>>>>> refs/remotes/central/main
     /// A second ready task of lower priority, listed in modes 7 and 13 (and on a second page in mode 11). Mode 8 closes the task; mode 10 completes it.
     /// Modes 14-16 truncate the task's Context, which omits its 120 or more
     /// blockers: Graph's aggregate says all are complete (14), that
@@ -650,25 +644,19 @@ async fn setup_with(
     let retention_inspections = Arc::new(AtomicU8::new(0));
     let inspection_entered = observation_entered.clone();
     let inspection_resume = observation_resume.clone();
-<<<<<<< HEAD
     let refused_retention = Arc::new(std::sync::Mutex::new(None::<(Uuid, u32)>));
     let refused_by_peer = refused_retention.clone();
-=======
     let export_journal = Arc::new(ExportJournal::default());
     let peer_journal = export_journal.clone();
     let source_pins = Arc::new(Mutex::new(BTreeMap::from([(handle, "a".repeat(40))])));
     let peer_pins = source_pins.clone();
->>>>>>> refs/remotes/central/main
     tasks.push(tokio::spawn(async move{use tokio::io::{AsyncBufReadExt,AsyncWriteExt,BufReader};loop{let (stream,_)=listener.accept().await.unwrap();let root=root.clone();let retained=retained.clone();let export_clock=export_clock.clone();let export_mode=export_mode.clone();
         let retention_inspections = retention_inspections.clone();
         let inspection_entered = inspection_entered.clone();
         let inspection_resume = inspection_resume.clone();
-<<<<<<< HEAD
         let refused_by_peer = refused_by_peer.clone();
-=======
         let journal = peer_journal.clone();
         let pins = peer_pins.clone();
->>>>>>> refs/remotes/central/main
         tokio::spawn(async move{
         let mut reader = BufReader::new(stream);
         let mut line = Vec::new();
@@ -688,16 +676,10 @@ async fn setup_with(
         let export_inspection = r["operation"] == "retention.inspect"
             && r["request_id"].as_str().is_some_and(|id| id.starts_with("profiled-retention-"));
         // Fail every linked-export inspection in mode 17, or just the first in mode 18.
-<<<<<<< HEAD
         let fail_inspection = export_inspection
-            && (export_mode.load(Ordering::SeqCst) == 17
-=======
-        let fail_inspection = r["operation"] == "retention.inspect"
-            && r["request_id"].as_str().is_some_and(|id| id.starts_with("profiled-retention-"))
             && (journal.fail_inspection_after
                 .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)) == Ok(1)
                 || export_mode.load(Ordering::SeqCst) == 17
->>>>>>> refs/remotes/central/main
                 || export_mode.compare_exchange(18, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok());
         if export_inspection
             && export_mode.compare_exchange(EXPIRE_EXPORT_INSPECTION, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok()
@@ -721,14 +703,6 @@ async fn setup_with(
             "inspect" if export_mode.load(Ordering::SeqCst) == GIT_BUSY_AFTER_EXPORT
                 && !retained.lock().unwrap().is_empty() =>
                 json!({"refused":{"code":"overloaded","message":"Git reads busy","details":{},"retry":"safe_same_operation"}}),
-<<<<<<< HEAD
-            "inspect"=>{let hex=if r["params"]["oid"]["hex"]==HANDOFF_CANDIDATE{HANDOFF_CANDIDATE.to_owned()}else{"a".repeat(40)};json!({"oid":{"algorithm":"sha1","hex":hex},"tree":{"algorithm":"sha1","hex":"b".repeat(40)}})},
-            "retention.inspect" if fail_inspection || refused_handle => json!({"refused":{"code":"unavailable","message":"private peer reply detail","retry":"same_operation"}}),
-            "retention.inspect"=>{let id=r["params"]["handle_id"].as_str().unwrap();if id==handle.to_string(){json!({"version":1,"id":handle,"repository_id":repository,"binding_generation":1,"generation":1,"state":"active","refs":[{"name":"refs/aq-git/checkpoints/synthetic","oid":"a".repeat(40)}],"release_operation":null,"release_reason":null})}else if let Some((true,oid))=retained.lock().unwrap().get(id).cloned(){json!({"version":1,"id":id,"repository_id":repository,"binding_generation":1,"generation":1,"state":"active","refs":[{"name":format!("refs/aq-git/candidates/{id}/prefix/0"),"oid":oid}],"release_operation":null,"release_reason":null})}else{let oid=retained.lock().unwrap().get(id).map_or_else(||"a".repeat(40),|(_,oid)|oid.clone());json!({"version":1,"id":id,"repository_id":repository,"binding_generation":1,"generation":1,"resource":"transfer","refs":[{"name":format!("refs/aq-git/transfers/{id}"),"oid":oid}],"state":"active","dependencies":[],"release_operation":null,"release_reason":null})}},
-            "artifact.export"=>{if export_mode.load(Ordering::SeqCst)==9 {export_clock.fetch_add(16000,Ordering::SeqCst);}let op=r["operation_id"].as_str().unwrap();retained.lock().unwrap().insert(op.to_owned(),(false,r["params"]["base"]["hex"].as_str().unwrap().to_owned()));let dir=root.join("artifacts").join(op);create_git_directory(&dir);let bundle=b"synthetic bytes, not a qualified Git bundle";let manifest=json!({"format_version":1,"repository_id":repository,"repository_identity":"synthetic-native-repository","binding_generation":1,"transfer_id":op,"object_format":"sha1","base":r["params"]["base"],"source":r["params"]["source"],"prerequisites":[],"bundle_size":bundle.len(),"bundle_sha256":Digest::of(bundle),"producer_installation_id":producer,"reference_only":false,"caller_correlation":r["params"]["caller_correlation"]});write_git_file(dir.join("objects.bundle"),bundle);write_git_file(dir.join("manifest.json"),serde_json::to_vec_pretty(&manifest).unwrap());json!({"artifact_handle":op,"retention_handle":op,"manifest":manifest})},
-            // The journal of an export this peer performed; any other operation is not journaled.
-            "operation.show"=>{let op=r["params"]["target_operation_id"].as_str().unwrap().to_owned();match retained.lock().unwrap().get(&op){Some((false,_))=>json!({"version":1,"id":op,"status":"complete","phase":"complete","error":null,"payload":{"operation":"artifact.export"}}),_=>json!({"refused":{"code":"operation_not_found"}})}},
-=======
             "inspect" => {
                 let oid = r["params"]["oid"]["hex"].as_str().unwrap();
                 let hex = if oid == HANDOFF_CANDIDATE || pins.lock().unwrap().values().any(|pin| pin == oid) {
@@ -740,6 +714,7 @@ async fn setup_with(
             },
             "retention.inspect" if fail_inspection => json!({"refused":{"code":"overloaded",
                 "message":"private peer reply detail","details":{},"retry":"safe_same_operation"}}),
+            "retention.inspect" if refused_handle => json!({"refused":{"code":"unavailable","message":"private peer reply detail","retry":"same_operation"}}),
             "retention.inspect"=>{let id=r["params"]["handle_id"].as_str().unwrap();if let Some(oid)=id.parse::<Uuid>().ok().and_then(|id| pins.lock().unwrap().get(&id).cloned()){json!({"version":1,"id":id,"repository_id":repository,"binding_generation":1,"generation":1,"state":"active","refs":[{"name":"refs/aq-git/checkpoints/synthetic","oid":oid}],"release_operation":null,"release_reason":null})}else if let Some((true,oid))=retained.lock().unwrap().get(id).cloned(){json!({"version":1,"id":id,"repository_id":repository,"binding_generation":1,"generation":1,"state":"active","refs":[{"name":format!("refs/aq-git/candidates/{id}/prefix/0"),"oid":oid}],"release_operation":null,"release_reason":null})}else{let oid=retained.lock().unwrap().get(id).map_or_else(||"a".repeat(40),|(_,oid)|oid.clone());json!({"version":1,"id":id,"repository_id":repository,"binding_generation":1,"generation":1,"resource":"transfer","refs":[{"name":format!("refs/aq-git/transfers/{id}"),"oid":oid}],"state":"active","dependencies":[],"release_operation":null,"release_reason":null})}},
             "artifact.export" => {
                 let id = serde_json::from_value(r["operation_id"].clone()).unwrap();
@@ -763,7 +738,6 @@ async fn setup_with(
             },
             "operation.show" => journal.show(serde_json::from_value(
                 r["params"]["target_operation_id"].clone()).unwrap()),
->>>>>>> refs/remotes/central/main
             // Spec 0007 S7: the predecessor's saved checkpoint becomes a ready candidate.
             "candidate.create"=>{let op=r["operation_id"].clone();retained.lock().unwrap().insert(op.as_str().unwrap().to_owned(),(true,HANDOFF_CANDIDATE.to_owned()));json!({"candidate_id":op,"state":"ready","candidate":{"algorithm":"sha1","hex":HANDOFF_CANDIDATE},"clean_prefix":{"algorithm":"sha1","hex":HANDOFF_CANDIDATE},"retention_handle":op,"conflict_step":null,"conflicting_paths":[],"conflict_path_count":0,"conflict_paths_truncated":false})},
             // Spec 0016 §5.1: a branch of the fake git-HTTP repository
@@ -820,12 +794,9 @@ async fn setup_with(
         controlled_clock: None,
         observation_entered,
         observation_resume,
-<<<<<<< HEAD
         refused_retention,
-=======
         export_journal,
         source_pins,
->>>>>>> refs/remotes/central/main
         second_task,
         metadata,
         graph_url: format!("http://{addr}"),

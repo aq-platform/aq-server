@@ -506,10 +506,7 @@ async fn inspect_retained_inner(
     let end = stamp(state)?;
     let expires = start.checked_add(30_000).ok_or_else(refused)?;
     if end < start || end >= expires {
-<<<<<<< HEAD
         // The observation expired. Retry the read using the same verified export.
-=======
->>>>>>> refs/remotes/central/main
         return Err(pending());
     }
     let observation = RetentionObservation {

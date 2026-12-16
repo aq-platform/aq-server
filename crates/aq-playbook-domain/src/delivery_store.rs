@@ -81,19 +81,15 @@ impl Latest {
 #[async_trait::async_trait]
 pub trait DeliveryPort: Send + Sync {
     /// Results waiting for a decision, at most `limit`, the longest
-<<<<<<< HEAD
-    /// unannounced first. `project` limits them to one project. Results with a
-    /// decision on them are not returned.
-    async fn pending(&self, project: Option<Uuid>, limit: u32) -> Result<Vec<Pending>>;
-    /// Fence an emission against the result's attempt losing its task claim.
-    async fn lock_pending(&self, _db: &mut PgConnection, _result: &Pending) -> Result<bool> {
-=======
     /// unannounced first. `projects` restricts the eligible projects. Results with a
     /// decision on them, or revoked/cancelled attempts, are not returned.
     async fn pending(&self, projects: Option<&[Uuid]>, limit: u32) -> Result<Vec<Pending>>;
+    /// Fence an emission against the result's attempt losing its task claim.
+    async fn lock_pending(&self, _db: &mut PgConnection, _result: &Pending) -> Result<bool> {
+        Ok(true)
+    }
     /// Recheck dispatch authority at enqueue time, after the Graph read.
     async fn lock_announcement(&self, _db: &mut PgConnection, _pending: &Pending) -> Result<bool> {
->>>>>>> refs/remotes/central/main
         Ok(true)
     }
     /// The latest result of `task`, if it has one.
@@ -136,18 +132,13 @@ impl DeliveryPort for PgDelivery {
              JOIN profiled_result_reports r ON (r.attempt_id,r.report_id)=(h.attempt_id,h.report_id) \
              JOIN profiled_launches l ON l.attempt_id=a.attempt_id \
              LEFT JOIN delivery_tasks t ON t.task_id=a.task_id \
-<<<<<<< HEAD
-             WHERE a.kind='profiled_v1' AND a.holds_task AND ah.state#>>'{stop,kind}'='stopped' \
-             AND NOT EXISTS(SELECT 1 FROM profiled_stopped_dispositions d WHERE d.attempt_id=a.attempt_id) \
-             AND ($1::uuid IS NULL OR (l.execution_spec#>>'{lifecycle,project_id}')::uuid=$1) \
-=======
              WHERE a.kind='profiled_v1' AND a.holds_task AND n.revoked_at IS NULL \
              AND ah.state#>>'{stop,kind}'='stopped' \
+             AND NOT EXISTS(SELECT 1 FROM profiled_stopped_dispositions d WHERE d.attempt_id=a.attempt_id) \
              AND ah.state->'revoked'='false'::jsonb AND ah.state->>'cancellation_id' IS NULL \
              AND ($1::uuid[] IS NULL OR (l.execution_spec#>>'{lifecycle,project_id}')::uuid=ANY($1)) \
              AND NOT EXISTS(SELECT 1 FROM project_execution_bindings b \
                  WHERE b.project_id=(l.execution_spec#>>'{lifecycle,project_id}')::uuid AND b.binding->'enabled'='false'::jsonb) \
->>>>>>> refs/remotes/central/main
              AND NOT EXISTS(SELECT 1 FROM delivery_decisions d WHERE d.result_id=h.report_id) \
              AND NOT EXISTS(SELECT 1 FROM delivery_external_merge_replays q \
                  JOIN delivery_external_merges x USING(operation_id) WHERE x.report_id=h.report_id) \
@@ -174,7 +165,6 @@ impl DeliveryPort for PgDelivery {
             .collect())
     }
 
-<<<<<<< HEAD
     async fn lock_pending(&self, db: &mut PgConnection, result: &Pending) -> Result<bool> {
         let held: Option<bool> = sqlx::query_scalar(
             "SELECT a.holds_task FROM execution_attempts a JOIN profiled_result_heads h USING(attempt_id)
@@ -188,7 +178,8 @@ impl DeliveryPort for PgDelivery {
         .fetch_optional(db)
         .await?;
         Ok(held == Some(true))
-=======
+    }
+
     async fn lock_announcement(&self, db: &mut PgConnection, pending: &Pending) -> Result<bool> {
         let eligible: Option<bool> = sqlx::query_scalar(
             "SELECT true FROM execution_attempts a
@@ -206,7 +197,6 @@ impl DeliveryPort for PgDelivery {
         .fetch_optional(db)
         .await?;
         Ok(eligible.is_some())
->>>>>>> refs/remotes/central/main
     }
 
     async fn latest(&self, task: Uuid) -> Result<Option<Latest>> {
@@ -706,17 +696,12 @@ async fn recover_held_delivery(
              AND jsonb_typeof(o.request->'check_target')='object' AND o.request?'required'
              AND convert_from(r.report_bytes,'UTF8')::jsonb->>'outcome'='success'
              ORDER BY o.completed_at_ms DESC,o.operation_id DESC LIMIT 1
-<<<<<<< HEAD
-         ) check_run ON d.reason IN ('returns_exhausted','not_mergeable','checks_timed_out',$3)
-         WHERE d.decision='held' AND a.holds_task
-         AND NOT EXISTS(SELECT 1 FROM profiled_stopped_dispositions x WHERE x.attempt_id=a.attempt_id)
-=======
          ) check_run ON d.reason IN ('returns_exhausted','not_mergeable','checks_timed_out','pull_request_closed',$3)
          WHERE d.decision='held' AND a.holds_task AND n.revoked_at IS NULL
          AND NOT EXISTS(SELECT 1 FROM delivery_external_merge_replays q
                  JOIN delivery_external_merges x USING(operation_id) WHERE x.report_id=h.report_id)
          AND ah.state->'revoked'='false'::jsonb AND ah.state->>'cancellation_id' IS NULL
->>>>>>> refs/remotes/central/main
+         AND NOT EXISTS(SELECT 1 FROM profiled_stopped_dispositions x WHERE x.attempt_id=a.attempt_id)
          AND (s.reason IS NULL OR d.reannounced_refusal IS DISTINCT FROM s.reason)
          AND (d.reason='publish_conflict' OR (d.reason='not_mergeable' AND check_run.status='passed')
               OR (d.reason=$3 AND check_run.status IS NOT NULL)

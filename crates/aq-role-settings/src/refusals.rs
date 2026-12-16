@@ -42,9 +42,13 @@ pub enum OfferRefusal {
         sources: Vec<SourceBytes>,
     },
     /// The server ships no platform text for `environment`.
-    PlatformTextMissing { environment: String },
+    PlatformTextMissing {
+        environment: String,
+    },
     #[serde(rename = "delivery_ancestry_wait")]
-    DeliveryAncestry { wait: DeliveryAncestryWait },
+    DeliveryAncestry {
+        wait: DeliveryAncestryWait,
+    },
     SourceObservation {
         reason: SourceFailure,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -70,7 +74,9 @@ pub enum OfferRefusal {
     },
     /// Spec 0017 §5.4: no node's inventory lists `environment`.
     #[cfg(feature = "project_environments")]
-    NoNodeHasEnvironment { environment: String },
+    NoNodeHasEnvironment {
+        environment: String,
+    },
     /// The offer needs more than one slot of node `node_id` provides.
     SlotResourcesShort {
         node_id: Uuid,
@@ -367,17 +373,13 @@ impl OfferRefusal {
                 "AQ is waiting to offer this task because {}.",
                 wait.message()
             ),
-<<<<<<< HEAD
             Self::SourceObservation { reason, .. } => reason.message().into(),
-=======
-            Self::SourceObservation { reason } => reason.message().into(),
             Self::RouteApprovalMissing => "Check that the level allows automatic routing and a candidate is approved for this route's risk and capabilities in Settings.".into(),
             Self::RouteToolUnavailable { tool } => format!(
                 "This route requires {tool}. Check the task's workspace, execution environment and role permissions."
             ),
             Self::HostedEnvironmentIdentityConflict { environment } => format!("AQ has already used {environment} for a different environment definition. An owner must approve a new, unused version of the admitted PostgreSQL 17 image in the project settings."),
             Self::HostedWorkspaceCapacityUnavailable => "AQ is waiting for a Git Home worktree and a qualified multi-UID rootless DockerLocal worker with workspace bind paths and the admitted PostgreSQL 17 template ready on its current boot.".into(),
->>>>>>> refs/remotes/central/main
             #[cfg(feature = "project_environments")]
             Self::EnvironmentMissingCapability {
                 environment,

@@ -647,7 +647,10 @@ async fn execute(
         if held == Some(replacement::OWNER_QUESTION_PENDING) {
             return Ok(Outcome::refused(replacement::OWNER_QUESTION_PENDING));
         }
-<<<<<<< HEAD
+        let quarantine = held == Some("stall_quarantined");
+        if quarantine && !explicit_reason(request) {
+            return Ok(Outcome::refused("stall_quarantined"));
+        }
         let predecessor = anchor.as_ref().and_then(|a| a.predecessor);
         let abandoned =
             if matches!(assessment, replacement::Assessment::Fresh) && predecessor.is_some() {
@@ -658,13 +661,6 @@ async fn execute(
             };
         let fresh =
             p.fresh && abandoned.is_none() && !stale_base(state, p.project_id, task, held).await?;
-=======
-        let quarantine = held == Some("stall_quarantined");
-        if quarantine && !explicit_reason(request) {
-            return Ok(Outcome::refused("stall_quarantined"));
-        }
-        let fresh = p.fresh && !stale_base(state, p.project_id, task, held).await?;
->>>>>>> refs/remotes/central/main
         // The exact proof a failed checkpoint's recovery still misses, if that is the case.
         let mut missing = None;
         // Quarantine masks these same proof gaps. Recover before the override,
@@ -772,51 +768,20 @@ async fn execute(
                 }
                 // Abandonment ends the old lineage. Retry acknowledges the fresh
                 // start without releasing anything or manufacturing an attempt.
-<<<<<<< HEAD
                 if let (Some(predecessor), Some(expired_result)) = (predecessor, abandoned) {
                     if expired_result && let Some(operation) = owner_operation {
                         let mut tx = state.store.pool.begin().await.map_err(crate::error::db)?;
-                        owner_retry::released(
+                        let created = record_retry_release(
                             &mut tx,
                             operation,
                             task,
                             predecessor,
+                            false,
                             (state.clock)(),
                         )
-                        .await
-                        .map_err(crate::error::db)?;
+                        .await?;
                         tx.commit().await.map_err(crate::error::db)?;
-                        return Ok(released(predecessor));
-=======
-                if let Some(predecessor) = anchor.as_ref().and_then(|a| a.predecessor) {
-                    let abandoned: Option<bool> = sqlx::query_scalar(
-                        "SELECT receipt->>'reason'='hold_expired'
-                           AND EXISTS(SELECT 1 FROM profiled_result_heads WHERE attempt_id=$1)
-                         FROM profiled_stopped_dispositions WHERE attempt_id=$1 AND task_id=$2",
-                    )
-                    .bind(predecessor)
-                    .bind(task)
-                    .fetch_optional(&state.store.pool)
-                    .await
-                    .map_err(crate::error::db)?;
-                    if let Some(expired_result) = abandoned {
-                        if expired_result && let Some(operation) = owner_operation {
-                            let mut tx =
-                                state.store.pool.begin().await.map_err(crate::error::db)?;
-                            let created = record_retry_release(
-                                &mut tx,
-                                operation,
-                                task,
-                                predecessor,
-                                false,
-                                (state.clock)(),
-                            )
-                            .await?;
-                            tx.commit().await.map_err(crate::error::db)?;
-                            return Ok(released(predecessor, created));
-                        }
-                        return Ok(override_confirmed(task));
->>>>>>> refs/remotes/central/main
+                        return Ok(released(predecessor, created));
                     }
                     return Ok(override_confirmed(task));
                 }

@@ -516,7 +516,6 @@ async fn refused_export_does_not_leave_an_unattached_source_observation() {
 }
 
 #[tokio::test]
-<<<<<<< HEAD
 async fn a_verified_export_survives_assembly_refusals_and_an_ungranted_offer() {
     use std::sync::atomic::Ordering;
 
@@ -554,54 +553,6 @@ async fn a_verified_export_survives_assembly_refusals_and_an_ungranted_offer() {
             // Restore the inventory's fixture clock for the next offer.
             assert_eq!(clock.swap(started, Ordering::SeqCst), started + 30_000);
         }
-=======
-async fn a_failed_source_recheck_releases_staging_before_fallback() {
-    use aq_role_settings::refusals::{self, SourceFailure};
-    use std::sync::atomic::Ordering;
-
-    let c = setup().await;
-    let (state, pool) = (&c.env.env.state, &c.env.env.pool);
-    let path = format!("/api/projects/{}/source-exports", c.env.lineage.project_id);
-    let (_, before) = owner(&c, "GET", &path).await;
-    assert_eq!(before["staging"]["used_bytes"], 0, "{before}");
-
-    c.mode
-        .store(native_offer::GIT_BUSY_AFTER_EXPORT, Ordering::SeqCst);
-    let (status, body) = poll(&c).await;
-    assert_eq!(status, 200, "{body}");
-    assert!(offers(&body).is_empty(), "{body}");
-    native_offer::assembled(&c).await;
-    let refusal = refusals::shown(pool, c.env.lineage.task_id).await.unwrap();
-    assert_eq!(
-        refusal["reason"],
-        json!(SourceFailure::GitReadBusy),
-        "{refusal}"
-    );
-
-    let (status, after) = owner(&c, "GET", &path).await;
-    assert_eq!(status, 200, "{after}");
-    assert_eq!(
-        after["staging"]["used_bytes"],
-        before["staging"]["used_bytes"]
-    );
-    assert_eq!(after["operations"], json!([]), "{after}");
-    let settled = after["settled_operations"].as_array().unwrap();
-    assert_eq!(settled.len(), 1, "{after}");
-    let export = &settled[0];
-    assert_eq!(export["state"], "released");
-    assert_eq!(export["release_actor"], "offer_assembly");
-    assert_eq!(export["charged_bytes"], 0);
-    assert!(export["reserved_bytes"].as_i64().unwrap() > 0);
-    let attempts: i64 = sqlx::query_scalar("SELECT count(*) FROM execution_attempts")
-        .fetch_one(pool)
-        .await
-        .unwrap();
-    assert_eq!(attempts, 0);
-    c.mode.store(0, Ordering::SeqCst);
-    let (status, body) = poll_offered(&c).await;
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(offers(&body).len(), 1, "{body}");
->>>>>>> refs/remotes/central/main
 
         let readiness = super::holds::work(&c, task).await;
         let refusal = readiness["reasons"]
@@ -659,6 +610,22 @@ async fn a_failed_source_recheck_releases_staging_before_fallback() {
         .await
         .unwrap();
     assert_eq!(exports, 1);
+
+    // The running attempt protects its linked export from settled-export cleanup.
+    c.env.env.time.fetch_add(3_600_000, Ordering::SeqCst);
+    let reaped = aq_server::profiled_execution::source_exports::orphans::reconcile(
+        &c.env.env.state,
+        false,
+        "reaper",
+    )
+    .await
+    .unwrap();
+    assert_eq!(reaped["items"], json!([]), "{reaped}");
+    let state: String = sqlx::query_scalar("SELECT state FROM profiled_source_exports")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(state, "verified");
 }
 
 /// a206 was held at 22:09:23Z; 6bb00370 hit the same failure on creation at
