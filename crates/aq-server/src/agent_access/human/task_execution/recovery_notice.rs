@@ -6,7 +6,6 @@ use crate::{
     profiled_execution::{replacement, settlement},
 };
 use aq_machine_control::{failed_checkpoint::Gap, holds};
-use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
@@ -427,69 +426,4 @@ async fn finish(
         }
     }
     tx.commit().await.map_err(db)
-}
-
-pub(crate) async fn readiness(
-    pool: &PgPool,
-    project: Uuid,
-    task: Uuid,
-    now_ms: i64,
-) -> Result<Option<Value>, AppError> {
-    let row = sqlx::query(
-        "SELECT r.owner, r.action, r.next_check_at_ms, (
-            SELECT d.decision_id FROM question_decisions d JOIN question_checkpoints c USING (decision_id)
-            JOIN profiled_result_heads h ON (h.attempt_id,h.report_id)=(r.attempt_id,c.report_id)
-            WHERE (d.project_id,d.task_id,d.attempt_id)=(r.project_id,r.task_id,r.attempt_id)
-              AND d.state='pending' AND d.expires_at_ms>$3
-            ORDER BY d.created_at_ms DESC,d.decision_id LIMIT 1
-         ) AS decision_id
-         FROM task_attempt_recovery r JOIN project_execution_bindings b
-            ON (b.project_id,b.revision)=(r.project_id,r.project_revision)
-         JOIN execution_attempts a USING (attempt_id)
-         WHERE r.project_id=$1 AND r.task_id=$2 AND r.next_check_at_ms IS NOT NULL
-            AND (a.holds_task OR EXISTS (
-                SELECT FROM task_holds_current t WHERE t.project_id=r.project_id AND t.task_id=r.task_id
-                    AND t.attempt_id=r.attempt_id AND t.reason=r.blocker))
-         ORDER BY a.holds_task DESC, r.next_check_at_ms, r.attempt_id LIMIT 1",
-    ).bind(project).bind(task).bind(now_ms).fetch_optional(pool).await.map_err(crate::error::db)?;
-    Ok(row.and_then(|row| {
-        let next = DateTime::<Utc>::from_timestamp_millis(row.get("next_check_at_ms"))?;
-        let mut recovery = json!({
-            "owner": row.get::<String, _>("owner"),
-            "action": row.get::<String, _>("action"),
-            "next_check_at": next.to_rfc3339_opts(SecondsFormat::Millis, true),
-        });
-        if let Some(decision) = row.get::<Option<Uuid>, _>("decision_id") {
-            recovery["owner_decision"] = json!(decision);
-        }
-        Some(recovery)
-    }))
-}
-
-/// A supervised hold can predate an attempt or outlive the worker. Only
-/// expose the current task's review schedule, never the cross-project ledger.
-pub(crate) async fn review(
-    pool: &PgPool,
-    project: Uuid,
-    task: Uuid,
-) -> Result<Option<Value>, AppError> {
-    let row: Option<(String, String, i64)> = sqlx::query_as(include_str!("review_schedule.sql"))
-        .bind(project.to_string())
-        .bind(task.to_string())
-        .fetch_optional(pool)
-        .await
-        .map_err(crate::error::db)?;
-    Ok(row.and_then(|(owner,reason,ms)| {
-        let next=DateTime::<Utc>::from_timestamp_millis(ms)?;
-        let action=match reason.as_str() {
-            "upstream"=>"review_prerequisite",
-            "replacement_project_revision_changed"=>"review_project_revision",
-            "policy"|"delivery_policy_held"=>"review_delivery_policy",
-            "not_mergeable"=>"verify_pull_request_and_checks",
-            "stopped_claim"=>"reconcile_stopped_attempt",
-            _ if reason.contains("environment")=>"verify_environment_and_worker",
-            _=>"review_current_hold",
-        };
-        Some(json!({"owner":owner,"action":action,"next_check_at":next.to_rfc3339_opts(SecondsFormat::Millis,true)}))
-    }))
 }
