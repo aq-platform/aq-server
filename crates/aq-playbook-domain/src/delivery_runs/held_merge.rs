@@ -68,7 +68,45 @@ fn waiting(request: &Value) -> Option<(ResultReady, u64, &str)> {
     .then_some((origin, number, head))
 }
 
+// A separate engine database or inaccessible projection is inconclusive.
+async fn can_inspect(db: &mut PgConnection) -> sqlx::Result<bool> {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_class c
+                JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+                WHERE n.nspname='aq_playbooks' AND c.relname='inspection_rows'
+                  AND has_schema_privilege(n.oid,'USAGE') AND has_table_privilege(c.oid,'SELECT'))",
+    )
+    .fetch_one(db)
+    .await
+}
+
 impl DeliveryRuns<'_> {
+    /// Before scoped children inherited the root replay, an approved merge
+    /// could remain at the queue gate forever. Reconstruct only the marker
+    /// for this read. Keep the frozen operation and all admission checks.
+    pub(super) async fn waiting_child_replay(
+        &self,
+        db: &mut PgConnection,
+        operation: Uuid,
+        request: &Value,
+        target: Option<&DeliveryTarget>,
+    ) -> Result<Option<String>> {
+        if waiting(request).is_none()
+            || target.is_none_or(|target| request["merge_target"] != json!(target))
+            || !can_inspect(db).await?
+        {
+            return Ok(None);
+        }
+        let id = sqlx::query_scalar::<_, Uuid>(include_str!("waiting_child.sql"))
+            .bind(operation)
+            .bind(request)
+            .bind(self.namespace.namespace_id)
+            .bind(self.namespace.generation)
+            .fetch_optional(db)
+            .await?;
+        Ok(id.map(|id| id.to_string()))
+    }
+
     /// Called before the driver opens its task, PR and attempt transaction.
     /// Claim one infrequent read even if the forge is unavailable. A restart
     /// or a failed read leaves the admission gate unchanged.
@@ -163,17 +201,7 @@ impl DeliveryRuns<'_> {
         {
             return Ok(None);
         }
-        // A separate engine database, an inaccessible schema or a missing
-        // inspection projection is inconclusive. Never guess a run's state.
-        if !sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_class c
-                JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
-                WHERE n.nspname='aq_playbooks' AND c.relname='inspection_rows'
-                  AND has_schema_privilege(n.oid,'USAGE') AND has_table_privilege(c.oid,'SELECT'))",
-        )
-        .fetch_one(&mut *db)
-        .await?
-        {
+        if !can_inspect(db).await? {
             return Ok(None);
         }
         let detail = format!(
