@@ -681,6 +681,26 @@ async fn actual_engine_commit_lost_aq_ack_recovers_same_run_after_owner_restart_
     driver.stop().await.unwrap();
 }
 
+/// Register the same scoped event contracts the live activation catalog supplies.
+#[cfg(feature = "scoped_playbooks")]
+async fn install_event_contracts(
+    driver: &aq_server::playbooks::driver::Driver,
+    e: &Env,
+    artifact: &aq_playbook_host::model::Artifact,
+) {
+    let mut catalog = aq_playbook_authoring::scoped_activations::Catalog::default();
+    catalog
+        .artifacts
+        .insert(artifact.digest.clone(), artifact.clone());
+    let derived = catalog
+        .specialize(e.service.namespace.project_id, &artifact.digest)
+        .unwrap();
+    driver
+        .install(derived[&artifact.digest].clone())
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn actual_protected_engine_host_queues_one_message_and_replays_fixed_event_outbox() {
     use aq_playbook_host::model::*;
@@ -721,6 +741,8 @@ async fn actual_protected_engine_host_queues_one_message_and_replays_fixed_event
     );
     let a = Artifact::seal(a.content).unwrap();
     let hash = a.digest.clone();
+    #[cfg(feature = "scoped_playbooks")]
+    install_event_contracts(&driver, &e, &a).await;
     driver.install(a).await.unwrap();
     let binding = driver
         .activate("mail-policy".into(), hash, e.grant, 1)
@@ -1316,10 +1338,10 @@ async fn outbox_replay_delivers_each_event_once() {
     let mut a = pure_artifact();
     a.content.registry =
         aq_server::playbooks::review_domain::CatalogProfile::GraphEvents3.registry();
-    driver
-        .install(aq_playbook_host::model::Artifact::seal(a.content).unwrap())
-        .await
-        .unwrap();
+    let installed = aq_playbook_host::model::Artifact::seal(a.content).unwrap();
+    #[cfg(feature = "scoped_playbooks")]
+    install_event_contracts(&driver, &e, &installed).await;
+    driver.install(installed).await.unwrap();
     assert_eq!(driver.test_collect_graph_events().await.unwrap(), 1);
     assert_eq!(driver.test_collect_graph_events().await.unwrap(), 0);
     let first = driver.test_commit_event_without_aq_ack().await.unwrap();

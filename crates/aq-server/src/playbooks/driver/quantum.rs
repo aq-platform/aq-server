@@ -308,32 +308,35 @@ impl Driver {
             }
         }
     }
+    // A replay must use the same project scope as the original event, even
+    // when the engine committed it before AQ recorded the acknowledgement.
+    pub(super) async fn event_request(&self, id: Uuid, event: &EventEnvelope) -> Result<Request> {
+        #[cfg(feature = "scoped_playbooks")]
+        let event = {
+            self.reconcile_projects(None, &[], &[]).await?;
+            self.service.scoped_event(&self.runtime, id, event).await?
+        };
+        #[cfg(not(feature = "scoped_playbooks"))]
+        let event = {
+            let _ = id;
+            event.clone()
+        };
+        Ok(Request::Event {
+            authenticated_producer: event.producer.clone(),
+            epoch: 0,
+            event: Box::new(event),
+            requested_at_ms: None,
+            now_ms: self.service.current_time(),
+        })
+    }
+
     /// One outbox row. A row the engine has accepted is never sent as a new
     /// event again; it only continues its fan-out. An accepted event the
     /// engine no longer remembers has nothing queued that holds it (what is
     /// left is blocked by its input), so its row is complete.
     async fn deliver(&self, id: Uuid, event: &EventEnvelope, accepted: bool) -> Result<()> {
         if !accepted {
-            #[cfg(feature = "scoped_playbooks")]
-            self.reconcile_projects(None, &[], &[]).await?;
-            #[cfg(feature = "scoped_playbooks")]
-            let scoped_event = self.service.scoped_event(&self.runtime, id, event).await?;
-            let request = Request::Event {
-                authenticated_producer: event.producer.clone(),
-                epoch: 0,
-                event: Box::new({
-                    #[cfg(feature = "scoped_playbooks")]
-                    {
-                        scoped_event
-                    }
-                    #[cfg(not(feature = "scoped_playbooks"))]
-                    {
-                        event.clone()
-                    }
-                }),
-                requested_at_ms: None,
-                now_ms: self.service.current_time(),
-            };
+            let request = self.event_request(id, event).await?;
             let receipt = match self.owner.call(request, self.deadline).await {
                 Err(aq_playbook_host::Error::Stale(_)) => {
                     return self
