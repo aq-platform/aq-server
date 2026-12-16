@@ -36,6 +36,32 @@ impl DeliverySettlement for ServerSettlement {
             .await
             .map_err(|e| pending("hold expiry", result, e))
     }
+    async fn unsettled_merge(&self, task: Uuid, result: Uuid, now_ms: i64) -> Result<()> {
+        let mut tx = self.0.store.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,224))")
+            .bind(result.to_string())
+            .execute(&mut *tx)
+            .await?;
+        let (project, merge, reason): (Uuid, Uuid, String) = sqlx::query_as("SELECT m.project_id,m.operation_id,COALESCE(d.reason,'settlement pending') FROM delivery_merge_evidence m LEFT JOIN delivery_decisions d ON d.result_id=m.result_id WHERE m.result_id=$1 ORDER BY m.observed_at_ms LIMIT 1")
+            .bind(result).fetch_one(&mut *tx).await?;
+        let key = decisions::notify_key(&format!("verified_merge_unsettled/{result}"))?;
+        if !decisions::told(&mut tx, project, &key).await? {
+            let body = format!(
+                "Verified merge receipt {merge} could not settle task {task}, result {result} (current delivery reason: {reason}). Inspect the current owner, scope or settlement gate; delivery reconciliation will retry."
+            );
+            let message = crate::agent_access::supervisor_conversation::system_message_in(
+                &mut tx,
+                Some(project),
+                &body,
+                now_ms as u64,
+            )
+            .await
+            .map_err(|_| Error::Unknown)?;
+            decisions::record_told(&mut tx, project, &key, message, now_ms).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
     async fn release_unavailable_source(&self, owner: Uuid) -> Result<Vec<Uuid>> {
         crate::profiled_execution::disposition::expire_unavailable(&self.0, owner)
             .await
