@@ -20,6 +20,8 @@
     {"path": "/api/playbooks/{id}/graph", "class": "owner_admin", "note": "Inspect a scoped library entry's graph through the owner router."}
   ],
   "routes": [
+    {"path": "/api/plugins", "class": "owner_admin", "note": "Authenticated dashboard GET listing validated plugin manifests and their dashboard entry URLs. Requires CurrentUser."},
+    {"path": "/plugin-assets/{name}/{*path}", "class": "owner_admin", "note": "Authenticated dashboard GET for assets from a validated plugin dashboard directory. Requires CurrentUser before serving files."},
     {"path": "/api/manual-agents/workers/{node}/projects/{project}/slots", "class": "owner_admin", "note": "Retained dashboard REST route after S8 removed its legacy settings command."},
     {"path": "/api/settings/authoring-limits", "class": "owner_admin", "note": "Retained dashboard REST route after S8 removed its legacy settings command."},
     {"path": "/api/settings/delivery-document", "class": "owner_admin", "note": "Retained dashboard REST route after S8 removed its legacy settings command."},
