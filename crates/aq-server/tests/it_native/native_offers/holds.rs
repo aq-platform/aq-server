@@ -2500,24 +2500,6 @@ async fn binding_change_recovers_a_missing_check_without_inheriting_retry_author
         .unwrap();
         assert_eq!(jobs, vec![(current, true, true)]);
     }
-    // A task-level hold survives some legacy claim releases. Continue
-    // review while the current gate still identifies this attempt.
-    sqlx::query("UPDATE execution_attempts SET holds_task=false WHERE attempt_id=$1")
-        .bind(predecessor)
-        .execute(pool)
-        .await
-        .unwrap();
-    sqlx::query("UPDATE project_execution_bindings SET revision=revision+1 WHERE project_id=$1")
-        .bind(c.env.lineage.project_id)
-        .execute(pool)
-        .await
-        .unwrap();
-    check_attempt_recovery(state).await.unwrap();
-    assert!(!holds_claim(&c, predecessor).await);
-    assert_eq!(
-        work(&c, task).await["recovery"]["action"],
-        "review_project_revision"
-    );
     let launches: i64 =
         sqlx::query_scalar("SELECT count(*) FROM execution_attempts WHERE task_id=$1")
             .bind(task)
@@ -2552,4 +2534,31 @@ async fn overdue_revision_hold_reaches_supervisor_and_work_without_another_poll(
         assert!(r["recovery"]["next_check_at"].is_string());
         assert!(holds_claim(&c, predecessor).await);
     }
+}
+
+#[tokio::test]
+async fn a_task_level_hold_is_rechecked_even_after_a_verified_claim_release() {
+    use aq_server::profiled_execution::expiry::check_attempt_recovery;
+    let (c, predecessor) = failed_once(None).await;
+    let (pool, state) = (&c.env.env.pool, &c.env.env.state);
+    let task = c.env.lineage.task_id;
+    assert!(!holds_claim(&c, predecessor).await);
+    sqlx::query("UPDATE project_execution_bindings SET revision=revision+1 WHERE project_id=$1")
+        .bind(c.env.lineage.project_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    holds::hold(
+        pool,
+        decision(&c, "replacement_project_revision_changed", 1),
+        (state.clock)(),
+    )
+    .await;
+    check_attempt_recovery(state).await.unwrap();
+    assert!(!holds_claim(&c, predecessor).await);
+    assert_eq!(
+        work(&c, task).await["recovery"]["action"],
+        "review_project_revision"
+    );
+    assert_eq!(attempts(&c).await, 1);
 }
