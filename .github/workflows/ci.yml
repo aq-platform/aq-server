@@ -35,7 +35,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-          # build-budget.py compares this tree with origin/main.
+          # The command contract check compares HEAD with the pull request base.
           fetch-depth: 0
       - name: Check integrated workflow YAML for duplicate keys
         run: |
@@ -55,8 +55,8 @@ jobs:
           if [[ -n "$changed" ]]; then
             cargo test --locked -p aq-command-registry --lib --features supervisor_full_access
           fi
-      - name: Build budgets (test binaries and lib size ratchets)
-        run: python3 scripts/build-budget.py
+      - name: Verify Cargo discovers integration test entry points
+        run: python3 scripts/check-test-targets.py
       - name: Verify migration numbering and parallel additions
         run: |
           python3 scripts/test-migration-catalog.py
