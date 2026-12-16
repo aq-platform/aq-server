@@ -272,7 +272,12 @@ pub(crate) async fn available_services(
     aq_environments::live_services(
         &state.store.pool,
         &catalog,
-        binding,
+        aq_environments::WorkerScope {
+            binding,
+            projects: &state.config.projects,
+            offline_after_secs: state.config.workers.offline_after_secs,
+            harnesses: None,
+        },
         (state.clock)().timestamp_millis(),
     )
     .await

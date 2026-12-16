@@ -155,6 +155,40 @@ async fn digest(c: &Case, delivered: usize) -> String {
     ).bind(c.env.lineage.project_id).fetch_one(&env.pool).await.unwrap()
 }
 
+// Placement and Work must agree even when the raw inventory has a long TTL.
+async fn serves_project(c: &Case, harness: &str) -> bool {
+    let env = &c.env.env;
+    let binding: Value =
+        sqlx::query_scalar("SELECT binding FROM project_execution_bindings WHERE project_id=$1")
+            .bind(c.env.lineage.project_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    let binding = serde_json::from_value(binding).unwrap();
+    let catalog = aq_environments::Catalog::load(
+        &env.pool,
+        &aq_environments::BootEnvironments::new([], None),
+    )
+    .await
+    .unwrap();
+    let scope = aq_environments::WorkerScope {
+        binding: &binding,
+        projects: &env.state.config.projects,
+        offline_after_secs: env.state.config.workers.offline_after_secs,
+        harnesses: Some(&[harness.to_owned()]),
+    };
+    aq_environments::served(
+        &env.pool,
+        &catalog,
+        scope,
+        ENVIRONMENT,
+        &[],
+        (env.state.clock)().timestamp_millis(),
+    )
+    .await
+    .unwrap()
+}
+
 async fn readiness(c: &Case) -> Value {
     full_work(c, c.env.lineage.task_id).await["readiness"].clone()
 }
@@ -325,6 +359,10 @@ async fn work_and_supervisor_recheck_the_worker_that_returns_with_the_exact_envi
 
     time.fetch_add(1000, Ordering::SeqCst);
     control(&c, "worker.start", 2).await;
+    assert!(
+        !serves_project(&c, &boot.harness).await,
+        "unauthorized worker"
+    );
     let held = readiness(&c).await["reasons"][0].clone();
     assert_eq!(held["capacity"]["draining_nodes"], 0, "{held}");
     assert_eq!(held["capacity"]["unauthorized_nodes"], 1, "{held}");
@@ -336,6 +374,8 @@ async fn work_and_supervisor_recheck_the_worker_that_returns_with_the_exact_envi
 
     time.fetch_add(1000, Ordering::SeqCst);
     bind(&c, 3, &[original, node]).await;
+    assert!(serves_project(&c, &boot.harness).await);
+    assert!(!serves_project(&c, "not-installed").await);
     // An open Graph prerequisite still prevents this task from being runnable.
     c.mode.store(15, Ordering::SeqCst);
     let waiting = readiness(&c).await;
@@ -350,6 +390,10 @@ async fn work_and_supervisor_recheck_the_worker_that_returns_with_the_exact_envi
     c.mode.store(0, Ordering::SeqCst);
 
     time.store(expires, Ordering::SeqCst);
+    assert!(
+        !serves_project(&c, &boot.harness).await,
+        "expired inventory"
+    );
     worker(
         &state,
         &credential,
@@ -363,6 +407,7 @@ async fn work_and_supervisor_recheck_the_worker_that_returns_with_the_exact_envi
     time.fetch_add(1000, Ordering::SeqCst);
     control(&c, "worker.drain", 3).await;
     publish(&state, &credential, &mut arriving).await;
+    assert!(!serves_project(&c, &boot.harness).await, "draining worker");
     let original_credential = c.env.env.credential.clone();
     worker(
         &state,
