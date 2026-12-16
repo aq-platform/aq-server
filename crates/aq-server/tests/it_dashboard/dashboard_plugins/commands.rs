@@ -38,7 +38,7 @@ async fn post(
 fn body(project: Uuid, mode: &str, key: &str) -> Value {
     json!({"project_id":project,"idempotency_key":key,"input":{"mode":mode}})
 }
-async fn bind(state: &AppState, adapter: &str) -> Uuid {
+async fn bind(pool: &sqlx::PgPool, adapter: &str) -> Uuid {
     let project = Uuid::new_v4();
     let workspace = Uuid::new_v4();
     let repository = Uuid::new_v4();
@@ -62,7 +62,7 @@ async fn bind(state: &AppState, adapter: &str) -> Uuid {
     let observation: aq_server::project_bindings::domain::BindingObservation =
         serde_json::from_value(observation).unwrap();
     sqlx::query("INSERT INTO project_execution_bindings(project_id,revision,binding,validated_at_ms,binding_observation) VALUES($1,1,$2,1,$3)")
-        .bind(project).bind(json!(typed)).bind(json!(observation)).execute(&state.store.pool).await.unwrap();
+        .bind(project).bind(json!(typed)).bind(json!(observation)).execute(pool).await.unwrap();
     project
 }
 fn calls(files: &Packages, plugin: &str) -> Vec<Value> {
@@ -79,13 +79,14 @@ async fn authorization_precedes_allowlist_and_never_starts_refused_children() {
         for refused in [false, true] {
             let files = Packages::new();
             files.combined();
-            let (_db, state, app, _bundle) = files.app(base, refused).await;
+            let (db, _state, app, _bundle) = files.app(base, refused).await;
+            let pool = db.pool().await;
             let executable = files.root().join("plugins/test/bin/test");
             let original = fs::read(&executable).unwrap();
             let marker = files.root().join("child-started");
             fs::write(&executable, format!("#!/bin/sh\ntouch {:?}\n", marker)).unwrap();
-            let project = bind(&state, "aq.graph.configured").await;
-            let unbound = bind(&state, "other.graph.adapter").await;
+            let project = bind(&pool, "aq.graph.configured").await;
+            let unbound = bind(&pool, "other.graph.adapter").await;
             let cross_origin = Request::post(format!("{base}/api/plugins/test/commands/{COMMAND}"))
                 .header("x-test-verified-email", OWNER)
                 .header("content-type", "application/json")
@@ -201,7 +202,7 @@ async fn authorization_precedes_allowlist_and_never_starts_refused_children() {
             );
             assert_eq!(calls(&files, "test").len(), usize::from(!refused));
             let grants: i64 = sqlx::query_scalar("SELECT count(*) FROM playbook_grants")
-                .fetch_one(&state.store.pool)
+                .fetch_one(&pool)
                 .await
                 .unwrap();
             assert_eq!(grants, 0, "Owner calls need no playbook grant");
@@ -234,9 +235,10 @@ async fn exact_response_table_replay_keys_deadline_and_dropped_events() {
                 .replace("['ext.test.ping']", "['ext.test.ping', 'ext.test.second']"),
         )
         .unwrap();
-        let (_db, state, app, _bundle) = files.app(base, false).await;
-        let first = bind(&state, "aq.graph.configured").await;
-        let second = bind(&state, "aq.graph.configured").await;
+        let (db, _state, app, _bundle) = files.app(base, false).await;
+        let pool = db.pool().await;
+        let first = bind(&pool, "aq.graph.configured").await;
+        let second = bind(&pool, "aq.graph.configured").await;
         let mut responses = Vec::new();
         for (project, command) in [
             (first, COMMAND),
@@ -341,7 +343,7 @@ async fn exact_response_table_replay_keys_deadline_and_dropped_events() {
             );
         }
         let events: i64 = sqlx::query_scalar("SELECT count(*) FROM playbook_outbox")
-            .fetch_one(&state.store.pool)
+            .fetch_one(&pool)
             .await
             .unwrap();
         assert_eq!(events, 0);
@@ -380,8 +382,9 @@ async fn real_example_discovery_module_and_child_match_shared_acceptance_fixture
             fs::create_dir_all(dest.join(file).parent().unwrap()).unwrap();
             fs::copy(source.join(file), dest.join(file)).unwrap();
         }
-        let (_db, state, app, _bundle) = files.app(base, false).await;
-        let project = bind(&state, "aq.graph.configured").await;
+        let (db, _state, app, _bundle) = files.app(base, false).await;
+        let pool = db.pool().await;
+        let project = bind(&pool, "aq.graph.configured").await;
         let (status, _, listing) = request(
             &app,
             Request::get(format!("{base}/api/plugins")),
