@@ -1,6 +1,7 @@
 -- A completed receiver request is useful only for the original assignment.
 -- Never copy free-form worker output, reason text or an earlier boot's response.
 SELECT CASE
+    WHEN w.unavailable_reason='recovery_expired' THEN 'request_expired'
     WHEN w.unavailable_reason IS NOT NULL THEN 'receiver_unavailable'
     WHEN w.result->>'ok'='false' AND w.result#>>'{details,refusal}'='digest_mismatch'
         THEN 'digest_mismatch'
