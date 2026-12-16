@@ -285,7 +285,9 @@ pub async fn enqueue_blocked(
                AND (approved.at IS NULL
                     OR approved.at<=to_timestamp(i.recorded_at_ms::double precision/1000))
                AND COALESCE((
-                 SELECT COALESCE(o.request->>'expected_head_sha',o.request->>'result_head')
+                 SELECT COALESCE(o.request#>>'{queue_enqueue,head}',o.request->>'pull_request_head',
+                                 o.request->>'expected_head_sha',o.request#>>'{head_evidence,head}',
+                                 o.request->>'result_head')
                  FROM playbook_host_operations o
                  WHERE o.command_name=ANY($5) AND o.request->>'project'=$1::text
                    AND o.request->>'pull_request'=$2::text

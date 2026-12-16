@@ -8,17 +8,37 @@ pub(super) struct EvaluatedRow {
 
 pub(super) fn rank(
     mut rows: Vec<EvaluatedRow>,
-    route: Option<&RouteLimits>,
-    snapshot: Option<&BalancingSnapshot>,
-    now: u64,
+    input: &CoreInputs<'_>,
     unavailable: &std::collections::BTreeMap<String, &'static str>,
 ) -> Result<CoreOutcome> {
     let default = BalancingPolicy::default();
-    let policy = route
-        .and_then(|r| r.balancing.as_ref())
-        .or_else(|| snapshot.map(|s| &s.policy))
-        .unwrap_or(&default);
-    ensure(policy.valid(), "invalid routing balancing policy")?;
+    let policy = input.balancing_policy().unwrap_or(&default);
+    let route = input.route;
+    let snapshot = input.balancing;
+    let now = input.now_ms;
+    // Task qualification adds to the owner's requirements. Empty or
+    // disjoint lists must never widen the installation allowlist.
+    let installation = snapshot
+        .filter(|_| policy.qualification.is_some())
+        .map(|s| &s.policy);
+    let scoring = installation
+        .filter(|_| policy.uses_default_scoring())
+        .unwrap_or(policy);
+    let locality = policy.qualification.as_ref().map(|q| q.locality);
+    let prefer_local = policy.qualification.as_ref().is_some_and(|q| {
+        q.risk == aq_routing::Risk::Low && q.locality == aq_routing::Locality::PreferLocal
+    });
+    let local = |row: &EvaluatedRow| {
+        prefer_local
+            && row
+                .choice
+                .as_ref()
+                .is_some_and(ConcreteChoice::is_local_ollama)
+    };
+    ensure(
+        policy.valid() && scoring.valid(),
+        "invalid routing balancing policy",
+    )?;
     for row in &mut rows {
         let measurement = snapshot
             .and_then(|s| {
@@ -40,15 +60,26 @@ pub(super) fn rank(
                     .unwrap_or_default(),
                 ..Default::default()
             });
-        let trace = measurement.trace(policy, now);
-        let required = (policy.required_harnesses.is_empty()
-            || policy.required_harnesses.contains(&row.trace.harness))
-            && (policy.required_providers.is_empty()
-                || policy.required_providers.contains(&row.trace.provider));
+        let trace = measurement.trace(scoring, now);
+        let permits = |p: &BalancingPolicy| {
+            (p.required_harnesses.is_empty() || p.required_harnesses.contains(&row.trace.harness))
+                && (p.required_providers.is_empty()
+                    || p.required_providers.contains(&row.trace.provider))
+        };
+        let required = permits(policy) && installation.is_none_or(permits);
         if row.choice.is_some() && !required {
             row.choice = None;
             row.trace.state = CandidateState::PolicyDenied;
             row.trace.reason_codes = vec!["route_excludes_required_composition".into()];
+        }
+        // Only a resolved composition has passed the authenticated worker's
+        // exact model, endpoint delivery, placement and qualification checks.
+        if locality == Some(aq_routing::Locality::LocalOnly)
+            && row.choice.as_ref().is_some_and(|c| !c.is_local_ollama())
+        {
+            row.choice = None;
+            row.trace.state = CandidateState::PolicyDenied;
+            row.trace.reason_codes = vec!["route_requires_local_inference".into()];
         }
         let busy = trace.provider_headroom == Some(0) || trace.cell_headroom == Some(0);
         let refusal = unavailable
@@ -61,6 +92,11 @@ pub(super) fn rank(
             row.choice = None;
             row.trace.state = CandidateState::Unavailable;
             row.trace.reason_codes = vec![reason.into()];
+        }
+        if local(row) {
+            row.trace
+                .reason_codes
+                .push("route_prefers_local_inference".into());
         }
         row.trace.balancing = Some(trace);
     }
@@ -89,11 +125,11 @@ pub(super) fn rank(
         };
         let availability = fraction(t.provider_headroom, t.measurement.provider_limit)
             .min(fraction(t.cell_headroom, t.measurement.cell_limit));
-        let weight = f64::from(policy.availability_weight + policy.usage_weight);
+        let weight = f64::from(scoring.availability_weight + scoring.usage_weight);
         let weighted = match t.remaining_percent_per_hour {
             Some(rate) => {
-                (f64::from(policy.availability_weight) * availability
-                    + f64::from(policy.usage_weight) * rate / mean)
+                (f64::from(scoring.availability_weight) * availability
+                    + f64::from(scoring.usage_weight) * rate / mean)
                     / weight
             }
             None => availability,
@@ -115,6 +151,7 @@ pub(super) fn rank(
             .cmp(&bt.over_hard_ceiling)
             .then_with(|| harness_order(a).cmp(&harness_order(b)))
             .then_with(|| bt.credit_preferred().cmp(&at.credit_preferred()))
+            .then_with(|| local(b).cmp(&local(a)))
             .then_with(|| bt.score.total_cmp(&at.score))
         // Stable profile/harness order breaks exact ties deterministically.
     });

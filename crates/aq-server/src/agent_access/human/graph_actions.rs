@@ -171,12 +171,20 @@ pub(super) use aq_human_work::{
 /// Sets (or, with `None`, removes) one key of the task's Graph metadata. A
 /// metadata patch replaces the object, so every other key is kept.
 fn metadata_patch(c: &Current<'_>, key: &str, value: Option<Value>) -> ApiResult<Vec<Value>> {
+    metadata_patches(c, [(key, value)])
+}
+fn metadata_patches<'a>(
+    c: &Current<'_>,
+    changes: impl IntoIterator<Item = (&'a str, Option<Value>)>,
+) -> ApiResult<Vec<Value>> {
     let metadata = c.node.get("metadata").and_then(Value::as_object);
     let mut metadata = metadata.cloned().ok_or_else(ApiError::unavailable)?;
-    match value {
-        Some(value) => metadata.insert(key.into(), value),
-        None => metadata.remove(key),
-    };
+    for (key, value) in changes {
+        match value {
+            Some(value) => metadata.insert(key.into(), value),
+            None => metadata.remove(key),
+        };
+    }
     let mut patch = serde_json::Map::new();
     patch.insert("metadata".into(), Value::Object(metadata));
     Ok(update(c, patch))
@@ -197,6 +205,9 @@ pub(crate) struct TaskNeedsSet {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(max = 32))]
     needs: Option<Vec<TaskNeed>>,
+    /// False opts out of the project workspace default. True restores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    use_workspace_defaults: Option<bool>,
 }
 
 #[cfg(feature = "project_environments")]

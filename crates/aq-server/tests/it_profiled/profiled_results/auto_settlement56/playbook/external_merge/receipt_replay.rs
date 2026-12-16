@@ -1,0 +1,646 @@
+use super::*;
+use aq_playbook_authoring::{builtin, request};
+use aq_playbooks_compiler::draft;
+use aq_server::{
+    AppState,
+    playbooks::{
+        domain::GrantScope,
+        driver::Driver,
+        host_adapters::GatewayGraph,
+        review_domain::{CatalogProfile, HOST10_CAPABILITIES, HOST10_DELIVERY_CAPABILITIES},
+        service::{Namespace, Service},
+    },
+    protected_storage::{KeyFile, Keyring, ProtectionConfig},
+};
+use axum::{
+    body::{Body, to_bytes},
+    http::{Request, StatusCode},
+    routing::get,
+};
+use std::{collections::BTreeMap, os::unix::fs::PermissionsExt};
+use tower::ServiceExt;
+
+async fn command(state: &AppState, name: &str, params: Value) -> (StatusCode, Value) {
+    let response = aq_server::build_admin_router(state.clone())
+        .oneshot(
+            Request::post(format!("/api/v1/commands/{name}"))
+                .header("x-aq-dev-email", "owner@localhost")
+                .header("x-aq-request", "1")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"params":params}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = to_bytes(response.into_body(), 262144).await.unwrap();
+    (status, serde_json::from_slice(&body).unwrap())
+}
+
+async fn forge(c: &mut Case) -> Arc<AtomicUsize> {
+    use aq_delivery::github::{DeliveryConfig, GitHubAppConfig, Installation};
+    use rsa::{pkcs1::EncodeRsaPrivateKey, pkcs8::LineEnding};
+
+    let onboarding = json!({"binding_generation":c.id.binding_generation,
+        "request":{"github":{"owner":"aq","name":"aq-git"}},"default_branch":"main"});
+    sqlx::query("INSERT INTO repository_onboardings(operation_id,actor_id,request_digest,project_id,repository_id,step,state,created_at_ms,updated_at_ms) VALUES($1,$2,repeat('b',64),$3,$4,'bound',$5,$6,$6)")
+        .bind(Uuid::new_v4()).bind(c.env.f.actor).bind(c.id.project_id).bind(c.id.repository_id)
+        .bind(onboarding).bind(NOW as i64).execute(&c.pool).await.unwrap();
+
+    let pull = c.task_pull(&c.id.head);
+    let pr = json!({"number":32,"html_url":pull.pull_request.url,
+        "state":"closed","merged":true,"merge_commit_sha":pull.merge_sha,
+        "head":{"ref":pull.head_branch,"sha":c.id.head,"repo":{"full_name":"aq/aq-git"}},
+        "base":{"ref":"main","sha":pull.pull_request.base_sha,"repo":{"full_name":"aq/aq-git"}}});
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counter = reads.clone();
+    let listed = pr.clone();
+    let app = Router::new()
+        .route(
+            "/app/installations/42/access_tokens",
+            post(|| async {
+                (
+                    StatusCode::CREATED,
+                    Json(json!({"token":Uuid::new_v4().to_string(),
+                "expires_at":(chrono::Utc::now()+chrono::Duration::hours(1)).to_rfc3339()})),
+                )
+            }),
+        )
+        .route(
+            "/repos/aq/aq-git/pulls",
+            get(move || {
+                let listed = listed.clone();
+                async move { Json(json!([listed])) }
+            }),
+        )
+        .route(
+            "/repos/aq/aq-git/pulls/32",
+            get(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let pr = pr.clone();
+                async move { Json(pr) }
+            }),
+        )
+        .route(
+            "/repos/aq/aq-git/rules/branches/main",
+            get(|| async {
+                Json(json!([{"type":"required_status_checks","parameters":{
+                "required_status_checks":[{"context":"tests","integration_id":7}]}}]))
+            }),
+        )
+        .route(
+            "/repos/aq/aq-git/branches/main",
+            get(|| async { Json(json!({"protected":true})) }),
+        )
+        .fallback(|method: axum::http::Method| async move {
+            assert_eq!(
+                method,
+                axum::http::Method::GET,
+                "receipt replay attempted a forge write"
+            );
+            StatusCode::NOT_FOUND
+        });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let key = c.env._directory.path().join("replay-app.pem");
+    let private = rsa::RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap();
+    std::fs::write(
+        &key,
+        private.to_pkcs1_pem(LineEnding::LF).unwrap().as_bytes(),
+    )
+    .unwrap();
+    Arc::make_mut(&mut c.env.f.state.config).delivery = Some(DeliveryConfig {
+        github: Some(GitHubAppConfig {
+            app_id: 7,
+            private_key_file: key,
+            installations: vec![Installation {
+                owner: "aq".into(),
+                installation_id: 42,
+            }],
+            api_base: format!("http://{addr}"),
+            request_timeout_secs: 3,
+        }),
+        ..Default::default()
+    });
+    reads
+}
+
+async fn setup() -> (Case, Service, String, Arc<AtomicUsize>) {
+    let (f, _, report) = Box::pin(prepare_with_policy_checks(
+        true,
+        true,
+        None,
+        false,
+        Some(default_policy("required")),
+        true,
+    ))
+    .await;
+    let env = Box::pin(finish_auto_env(
+        f,
+        report,
+        StatusCode::OK,
+        ReportSource::Pushed { changed: true },
+    ))
+    .await;
+    let mut c = Box::pin(Case::from_env(env)).await;
+    let reads = forge(&mut c).await;
+
+    let path = c.env._directory.path().join("replay-key");
+    std::fs::write(&path, [9_u8; 32]).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let keys = Keyring::load(&ProtectionConfig {
+        active_key_id: "test".into(),
+        keys: vec![KeyFile {
+            id: "test".into(),
+            file: path,
+        }],
+    })
+    .unwrap();
+    let state = &c.env.f.state;
+    let namespace = Namespace {
+        namespace_id: Uuid::new_v4(),
+        generation: 1,
+        name: "external-merge-replay".into(),
+        workspace_id: c.env.f.selection.lineage.workspace_id,
+        project_id: c.id.project_id,
+        owner_user_id: c.env.f.actor,
+    };
+    let graph = Arc::new(GatewayGraph(state.agent_access.clone().unwrap()));
+    let mut service = Service::new_host2(
+        state,
+        namespace,
+        Arc::new(keys),
+        CatalogProfile::Host10,
+        graph,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    service.installation_routing = true;
+    service.initialize(c.env.f.actor).await.unwrap();
+
+    sqlx::query("INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms) VALUES($1,$2,'held','not_mergeable',$3)")
+        .bind(c.id.report_id).bind(c.id.task_id).bind(NOW as i64)
+        .execute(&c.pool).await.unwrap();
+    use aq_delivery::pull_request_interventions::{self as interventions, Action, Receipt};
+    let mut tx = c.pool.begin().await.unwrap();
+    interventions::record(
+        &mut tx,
+        &Receipt {
+            operation_id: Uuid::new_v4(),
+            action: Action::Dequeue,
+            project_id: c.id.project_id,
+            repository: "aq/aq-git",
+            number: 32,
+            reason: "supervisor paused merge queue",
+            caller_kind: "supervisor",
+            caller_id: c.env.f.actor,
+            payload_digest: &"a".repeat(64),
+            tasks: &[c.id.task_id],
+            response: &json!({"forge":{"state":"removed"}}),
+            recorded_at_ms: NOW as i64,
+        },
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let mut url = reqwest::Url::parse(&std::env::var("DATABASE_URL").unwrap()).unwrap();
+    url.set_path(c.env.f.db.options().get_database().unwrap());
+    (c, service, url.to_string(), reads)
+}
+
+fn artifact() -> aq_playbook_host::model::Artifact {
+    let source = builtin::delivery(false);
+    let catalog = request::pinned_catalog(&source).unwrap();
+    let mut playbook: Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../vendor/aq-playbooks-e8b8241f/contracts/aq-host-2.3.0/examples/deliver-by-playbook/draft.json",
+    ))).unwrap();
+    // Keep the fixture's ordinary publish, open, check, merge and complete
+    // sequence. Any refusal should fail this run and leave the claim held.
+    let steps = playbook["steps"].as_object_mut().unwrap();
+    for name in [
+        "passed",
+        "may_return",
+        "send_back",
+        "hold",
+        "notify",
+        "park",
+        "held",
+        "returned",
+        "ended",
+    ] {
+        steps.remove(name);
+    }
+    for step in steps.values_mut() {
+        for dest in step["edges"].as_object_mut().unwrap().values_mut() {
+            if matches!(dest.as_str(), Some("ended" | "park" | "may_return")) {
+                *dest = json!("failed");
+            }
+        }
+        if let Some(command) = step["op"]["command"].as_str() {
+            step["edges"] = catalog.commands[command]
+                .outcomes
+                .keys()
+                .map(|outcome| {
+                    (
+                        outcome.clone(),
+                        step["edges"]
+                            .get(outcome)
+                            .cloned()
+                            .unwrap_or(json!("failed")),
+                    )
+                })
+                .collect();
+        }
+    }
+    steps.get_mut("await_checks").unwrap()["op"]["accepted_outcomes"] = json!(["passed"]);
+    steps.get_mut("await_checks").unwrap()["edges"]["completed"] = json!("merge");
+    draft::seal(&draft::Workspace {
+        markdown: "Replay the verified merge and settle the original result.".into(),
+        record: request::engine_record(&source, "external-merge-replay"),
+        catalog: request::catalog_for(&source, &catalog).unwrap(),
+        facts: BTreeMap::new(),
+        draft: serde_json::from_value(playbook).unwrap(),
+    })
+    .unwrap()
+}
+
+async fn start_driver(service: Service, url: &str) -> Driver {
+    Driver::start(
+        service,
+        Default::default(),
+        super::super::super::super::review_engine_factory(url.into()),
+    )
+    .await
+    .unwrap()
+}
+
+fn params(c: &Case, op: Uuid) -> Value {
+    json!({"project_id":c.id.project_id,"report_id":c.id.report_id,"revision":c.id.revision,
+        "repository_id":c.id.repository_id,"operation_id":op,"attempt_id":c.id.attempt_id,
+        "assignment_generation":c.env.report.binding.assignment_generation,"pull_request":32})
+}
+
+async fn activate(c: &Case, driver: &Driver) {
+    let artifact = artifact();
+    if cfg!(feature = "scoped_playbooks") {
+        // Use the actual driver reconciliation on the first quantum and
+        // after restart. A legacy binding cannot receive project events.
+        sqlx::query("INSERT INTO playbook_sources(id,kind,binding,scope,purpose,judgment_purpose,commands,events,capabilities,facts,markdown,revision,updated_at_ms)
+                     VALUES('replay','registered','aq.delivery','project','Replay an exact merge','coding','[]','[]','[]','[]','Replay the verified merge and settle the original result.',1,1)")
+            .execute(&c.pool).await.unwrap();
+        sqlx::query("INSERT INTO playbook_authoring_runs(source_id,source_revision,source_digest,facts_digest,record_digest,status,active,artifact_digest,artifact,created_at_ms,finished_at_ms)
+                     VALUES('replay',1,$1,$1,$1,'saved',true,$2,$3,1,2)")
+            .bind(&artifact.content.source.digest).bind(&artifact.digest).bind(json!(artifact))
+            .execute(&c.pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO scoped_playbook_settings(key,value) VALUES($1,to_jsonb('replay'::text))",
+        )
+        .bind(format!("project.{}.playbooks.delivery", c.id.project_id))
+        .execute(&c.pool)
+        .await
+        .unwrap();
+        return;
+    }
+    let service = &driver.service;
+    let namespace = &service.namespace;
+    let grant = Uuid::new_v4();
+    service
+        .grant(
+            c.env.f.actor,
+            grant,
+            GrantScope {
+                workspace_id: namespace.workspace_id,
+                project_id: namespace.project_id,
+                recipients: vec![],
+                capabilities: HOST10_CAPABILITIES
+                    .iter()
+                    .chain(&HOST10_DELIVERY_CAPABILITIES)
+                    .map(|name| name.to_string())
+                    .collect(),
+            },
+            NOW as i64 + 86_400_000,
+        )
+        .await
+        .unwrap();
+
+    driver.install(artifact.clone()).await.unwrap();
+    driver
+        .activate("aq.delivery".into(), artifact.digest, grant, 1)
+        .await
+        .unwrap();
+}
+
+async fn report(c: &Case, params: Value) -> Value {
+    let (status, answer) = command(&c.env.f.state, "result.delivery.merged", params).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    answer
+}
+
+async fn events(c: &Case) -> Vec<(Uuid, Value)> {
+    sqlx::query_as(
+        "SELECT event_id,engine_receipt FROM playbook_outbox
+        WHERE producer='aq.host.bridge@1' AND engine_receipt#>>'{result_ready,result_id}'=$1",
+    )
+    .bind(c.id.report_id.to_string())
+    .fetch_all(&c.pool)
+    .await
+    .unwrap()
+}
+
+async fn drive_delivery(c: &Case, driver: &Driver) {
+    for _ in 0..16 {
+        driver.quantum().await.unwrap();
+        if !c.env.holds_task().await {
+            break;
+        }
+    }
+    assert!(
+        !c.env.holds_task().await,
+        "the original claim is released by work.complete"
+    );
+    let ended: String =
+        sqlx::query_scalar("SELECT decision FROM delivery_decisions WHERE result_id=$1")
+            .bind(c.id.report_id)
+            .fetch_one(&c.pool)
+            .await
+            .unwrap();
+    assert_eq!(ended, "completed");
+    assert_eq!(c.env.writes.load(Ordering::SeqCst), 1);
+    check_graph_completion(&c.env);
+    let operations: Vec<(String, String, Value)> = sqlx::query_as(
+        "SELECT command_name,status,request FROM playbook_host_operations
+         WHERE request#>>'{result_ready,result_id}'=$1 AND request?'external_merge_replay'
+         ORDER BY command_name",
+    )
+    .bind(c.id.report_id.to_string())
+    .fetch_all(&c.pool)
+    .await
+    .unwrap();
+    assert_eq!(operations.len(), 4, "{operations:?}");
+    for ((command, status, request), (want_command, want_status)) in operations.iter().zip([
+        ("branch.publish", "published"),
+        ("pull_request.await_checks", "passed"),
+        ("pull_request.merge", "merged"),
+        ("pull_request.open", "opened"),
+    ]) {
+        assert_eq!(
+            (command.as_str(), status.as_str()),
+            (want_command, want_status)
+        );
+        let origin = &request["result_ready"];
+        assert_eq!(origin["project_id"], json!(c.id.project_id));
+        assert_eq!(origin["task_id"], json!(c.id.task_id));
+        assert_eq!(origin["attempt_id"], json!(c.id.attempt_id));
+        assert_eq!(origin["result_id"], json!(c.id.report_id));
+        assert!(
+            request["delivery_admission_started"].is_null(),
+            "replay crossed a forge write boundary"
+        );
+    }
+    let mut tx = c.pool.begin().await.unwrap();
+    assert!(
+        aq_delivery::pull_request_interventions::enqueue_blocked(
+            &mut tx,
+            c.id.project_id,
+            32,
+            c.id.task_id,
+            Some(&c.id.head),
+        )
+        .await
+        .unwrap(),
+        "the audited dequeue still fences an actual enqueue"
+    );
+}
+
+#[tokio::test]
+async fn a_verified_exact_merge_reannounces_the_dequeued_result() {
+    let (c, service, url, reads) = Box::pin(setup()).await;
+    let driver = start_driver(service.clone(), &url).await;
+    activate(&c, &driver).await;
+
+    let operation = Uuid::new_v4();
+    let input = params(&c, operation);
+    let receipt = report(&c, input.clone()).await;
+    assert_eq!(receipt["receipt"]["kind"], "aq.external-merge.v1");
+    assert_eq!(receipt["receipt"]["identity"], json!(c.id));
+    assert_eq!(receipt["receipt"]["merged"]["fit"], "exact");
+    assert_eq!(
+        receipt["receipt"]["merged"]["required_checks"],
+        json!(["tests"])
+    );
+    assert_eq!(receipt["replay"]["state"], "queued");
+    assert_eq!(c.evidence().await, 1);
+    assert!(c.env.holds_task().await);
+
+    let (same, fresh) = tokio::join!(
+        report(&c, input.clone()),
+        report(&c, params(&c, Uuid::new_v4()))
+    );
+    assert_eq!(same, receipt);
+    assert_eq!(fresh["replayed_from"], json!(operation));
+    assert_eq!(fresh["receipt"], receipt["receipt"]);
+
+    #[cfg(feature = "scoped_playbooks")]
+    {
+        use aq_playbook_authoring::scoped_activations::binding;
+        // A listener on another project cannot consume this receipt. Leave
+        // it installed to check that restoring our assignment starts one run.
+        let other = Uuid::new_v4();
+        sqlx::query("INSERT INTO project_execution_bindings(project_id,revision,binding,validated_at_ms,binding_observation)
+                     VALUES($1,1,$2,1,'{}')")
+            .bind(other).bind(json!({"graph_workspace_id":Uuid::new_v4()}))
+            .execute(&c.pool).await.unwrap();
+        let key = format!("project.{}.playbooks.delivery", c.id.project_id);
+        sqlx::query("UPDATE scoped_playbook_settings SET key=$2 WHERE key=$1")
+            .bind(&key)
+            .bind(format!("project.{other}.playbooks.delivery"))
+            .execute(&c.pool)
+            .await
+            .unwrap();
+        driver.quantum().await.unwrap();
+        driver
+            .inspect_binding(binding(other, "aq.delivery"))
+            .await
+            .unwrap();
+        assert!(
+            driver
+                .inspect_binding(binding(c.id.project_id, "aq.delivery"))
+                .await
+                .is_err()
+        );
+        assert_eq!(report(&c, input.clone()).await["replay"]["state"], "queued");
+        assert!(events(&c).await.is_empty());
+        sqlx::query(
+            "INSERT INTO scoped_playbook_settings(key,value) VALUES($1,to_jsonb('replay'::text))",
+        )
+        .bind(key)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    }
+    // The first eligible quantum durably fans out the event. Recover that same run
+    // after restarting the protected engine, with the result still held.
+    driver.quantum().await.unwrap();
+    let announced = events(&c).await;
+    assert_eq!(
+        announced.len(),
+        1,
+        "accepted exact receipt must re-announce the original result"
+    );
+    assert_eq!(announced[0].1["runs"].as_array().unwrap().len(), 1);
+    if cfg!(feature = "scoped_playbooks") {
+        assert_eq!(announced[0].1["project_id"], json!(c.id.project_id));
+    }
+    let status = report(&c, input.clone()).await;
+    assert_eq!(
+        status["replay"],
+        json!({"state":"announced","event_id":announced[0].0})
+    );
+    assert!(c.env.holds_task().await);
+    driver.stop().await.unwrap();
+    let driver = start_driver(service, &url).await;
+    driver.recover().await.unwrap();
+    drive_delivery(&c, &driver).await;
+
+    let finished = report(&c, input).await;
+    assert_eq!(finished["receipt"], receipt["receipt"]);
+    assert_eq!(
+        finished["replay"],
+        json!({"state":"completed","event_id":announced[0].0})
+    );
+    for _ in 0..3 {
+        driver.quantum().await.unwrap();
+    }
+    assert_eq!(events(&c).await, announced);
+    assert_eq!(c.evidence().await, 1);
+    assert_eq!(c.env.writes.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        2,
+        "the repeated requests and Delivery use the receipt"
+    );
+    driver.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn replaying_a_legacy_receipt_repairs_only_its_original_result_and_preserves_owner_holds() {
+    let (c, service, url, reads) = Box::pin(setup()).await;
+    let operation = Uuid::new_v4();
+    let Verdict::Merged(verified) = c.verify(&c.id.head, &NoLineage).await else {
+        panic!("fixture must provide an exact protected merge");
+    };
+    let hold_id = Uuid::new_v4();
+    let (status, saved) = command(&c.env.f.state, "task.delivery.hold", json!({
+        "project_id":c.id.project_id,"task_id":c.id.task_id,"operation_id":hold_id,"mode":"publish",
+        "reason":"Independent owner approval","release_condition":"Owner confirms acceptance",
+    })).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let legacy = c.record(operation, &verified).await.unwrap();
+    let source: Value =
+        sqlx::query_scalar("SELECT to_jsonb(s) FROM source_transfers s WHERE attempt_id=$1")
+            .bind(c.id.attempt_id)
+            .fetch_one(&c.pool)
+            .await
+            .unwrap();
+    let driver = start_driver(service, &url).await;
+    activate(&c, &driver).await;
+    driver.quantum().await.unwrap();
+    assert!(
+        events(&c).await.is_empty(),
+        "the pre-upgrade receipt has no replay"
+    );
+    assert!(c.env.holds_task().await);
+
+    let original = params(&c, operation);
+    for (field, value) in [
+        ("attempt_id", json!(Uuid::new_v4())),
+        (
+            "assignment_generation",
+            json!(c.env.report.binding.assignment_generation + 1),
+        ),
+        ("revision", json!("1".repeat(64))),
+        ("project_id", json!(Uuid::new_v4())),
+    ] {
+        let mut wrong = original.clone();
+        wrong[field] = value;
+        let (status, answer) = command(&c.env.f.state, "result.delivery.merged", wrong).await;
+        assert!(status.is_client_error(), "{field}: {answer}");
+    }
+    let no_replay: bool = sqlx::query_scalar(
+        "SELECT NOT EXISTS(SELECT 1 FROM delivery_external_merge_replays WHERE operation_id=$1)",
+    )
+    .bind(operation)
+    .fetch_one(&c.pool)
+    .await
+    .unwrap();
+    assert!(no_replay);
+
+    let subject = "d".repeat(64);
+    let decision_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO review_subjects(subject_digest,report_id,project_id,workspace_id,task_id,sealed_version,key_id,nonce,ciphertext)
+                 VALUES($1,$2,$3,$4,$5,1,'fixture',decode(repeat('00',12),'hex'),decode(repeat('00',16),'hex'))")
+        .bind(&subject).bind(c.id.report_id).bind(c.id.project_id).bind(c.env.f.selection.lineage.workspace_id).bind(c.id.task_id)
+        .execute(&c.pool).await.unwrap();
+    sqlx::query("INSERT INTO human_decision_requests(decision_id,requester_id,operation_id,request_digest,subject_digest,decision_revision,state,expires_at_ms,sealed_version,key_id,nonce,ciphertext)
+                 VALUES($1,$2,$3,repeat('a',64),$4,1,'pending',$5,1,'fixture',decode(repeat('00',12),'hex'),decode(repeat('00',16),'hex'))")
+        .bind(decision_id).bind(c.env.f.actor).bind(Uuid::new_v4()).bind(subject).bind(NOW as i64 + 60_000)
+        .execute(&c.pool).await.unwrap();
+    let waiting = report(&c, original.clone()).await;
+    assert_eq!(waiting["receipt"], legacy);
+    assert_eq!(waiting["replay"]["state"], "held");
+    driver.quantum().await.unwrap();
+    assert!(
+        events(&c).await.is_empty(),
+        "an outstanding owner decision gates re-announcement"
+    );
+    sqlx::query("UPDATE human_decision_requests SET state='cancelled',decision_revision=2 WHERE decision_id=$1")
+        .bind(decision_id).execute(&c.pool).await.unwrap();
+
+    let repaired = report(&c, original.clone()).await;
+    assert_eq!(repaired["receipt"], legacy);
+    assert_eq!(repaired["replay"]["state"], "queued");
+    for _ in 0..4 {
+        driver.quantum().await.unwrap();
+    }
+    assert_eq!(events(&c).await.len(), 1);
+    assert!(c.env.holds_task().await);
+    assert_eq!(c.env.writes.load(Ordering::SeqCst), 0);
+    let status: String = sqlx::query_scalar(
+        "SELECT status FROM playbook_host_operations WHERE command_name='branch.publish'",
+    )
+    .fetch_one(&c.pool)
+    .await
+    .unwrap();
+    assert_eq!(status, "running", "owner hold still gates replay");
+    assert_eq!(
+        sqlx::query_scalar::<_, Value>(
+            "SELECT to_jsonb(s) FROM source_transfers s WHERE attempt_id=$1"
+        )
+        .bind(c.id.attempt_id)
+        .fetch_one(&c.pool)
+        .await
+        .unwrap(),
+        source
+    );
+    let (status, released) = command(&c.env.f.state, "task.delivery.release", json!({
+        "project_id":c.id.project_id,"task_id":c.id.task_id,"operation_id":Uuid::new_v4(),
+        "hold_id":hold_id,"result_id":c.id.report_id,"evidence":"Owner verified the original result",
+    })).await;
+    assert_eq!(status, StatusCode::OK, "{released}");
+    c.env.f.time.fetch_add(30_000, Ordering::SeqCst);
+    drive_delivery(&c, &driver).await;
+    assert_eq!(report(&c, original).await["receipt"], legacy);
+    assert_eq!(events(&c).await.len(), 1);
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        0,
+        "the repair reused the immutable receipt"
+    );
+    driver.stop().await.unwrap();
+}

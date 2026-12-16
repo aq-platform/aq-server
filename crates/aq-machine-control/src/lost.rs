@@ -1,8 +1,10 @@
 //! Swarm phase 1, D2 ruling C: a restarted node releases an attempt whose host was lost. The
 //! SQL facts behind the release: ownership, the uncertain hold, the outside proof checked
 //! against the attempt's own Started record, and the release record.
-use crate::Error;
+mod candidate;
+use crate::{Error, holds};
 use aq_protocol::{LostAttemptRelease, LostReason, StopProof};
+pub use candidate::{Receiver, candidate};
 use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
@@ -257,4 +259,89 @@ pub struct ReleaseReceipt<'a> {
     pub node: Uuid,
     pub digest: &'a str,
     pub recorded_at: DateTime<Utc>,
+}
+
+/// Facts for the retry decision, read with the releasing attempt locked.
+pub struct Claim {
+    pub task: Uuid,
+    pub holding: bool,
+    project: Option<Uuid>,
+    seen: i32,
+    attempt: Uuid,
+}
+
+pub async fn claim(conn: &mut PgConnection, attempt: Uuid) -> Result<Claim, Error> {
+    let (task, holding, project): (Uuid, bool, Option<String>) = sqlx::query_as(
+        "SELECT task_id,holds_task,state#>>'{offer,manifest,bindings,project_id}' FROM execution_attempts WHERE attempt_id=$1",
+    )
+    .bind(attempt)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(Claim {
+        task,
+        holding,
+        project: project.and_then(|p| p.parse().ok()),
+        seen: holds::lost_attempts(conn, task).await?,
+        attempt,
+    })
+}
+
+impl Claim {
+    /// A hold belongs to the task as well as its release record.
+    pub async fn note(
+        &self,
+        conn: &mut PgConnection,
+        reason: LostReason,
+        held: Option<&str>,
+        at: DateTime<Utc>,
+    ) -> Result<Option<(Uuid, holds::Noted)>, Error> {
+        record_held(conn, self.attempt, held).await?;
+        let (Some(why), Some(project)) = (held, self.project) else {
+            return Ok(None);
+        };
+        let d = holds::Decision {
+            project,
+            task: self.task,
+            reason: why,
+            seen: self.seen,
+            attempt: Some(self.attempt),
+        };
+        let body = hold_comment_body(self.attempt, reason, why);
+        let comment = Some((hold_comment_id(self.attempt), body));
+        Ok(holds::note(conn, &d, comment, at)
+            .await?
+            .map(|n| (project, n)))
+    }
+
+    /// Post the hold only after commit. The reply describes the task claim,
+    /// independently of the (already settled) compute reservation.
+    pub async fn finish(
+        self,
+        pool: &sqlx::PgPool,
+        noted: Option<(Uuid, holds::Noted)>,
+        at: DateTime<Utc>,
+        reason: LostReason,
+        charged: bool,
+        held: Option<&str>,
+    ) -> aq_protocol::LostAttemptReleased {
+        let Self { task, attempt, .. } = self;
+        if let Some((project_id, noted)) = noted {
+            if noted.new {
+                tracing::info!(%attempt, %task, held = noted.reason, "lost attempt failed; its task stays held");
+            }
+            let thread = aq_task_comments::Thread {
+                project_id,
+                task_id: task,
+            };
+            holds::post(pool, &noted, thread, at).await;
+        }
+        aq_protocol::LostAttemptReleased {
+            schema_version: 1,
+            attempt_id: attempt,
+            reason,
+            charged,
+            released: held.is_none(),
+            held: held.map(str::to_owned),
+        }
+    }
 }

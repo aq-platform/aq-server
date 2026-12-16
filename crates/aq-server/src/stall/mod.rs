@@ -8,6 +8,7 @@ pub mod engine;
 pub mod followthrough;
 pub mod ports;
 pub mod runtime;
+pub mod settings;
 pub(crate) mod silence;
 pub mod store;
 pub mod xact_lock;

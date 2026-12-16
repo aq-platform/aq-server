@@ -10,20 +10,22 @@ pub struct HostControlConfig {
     /// The spool shared with `aq-host-control`: the server writes `requests/`
     /// and reads `receipts/`. An absolute path.
     pub spool_dir: PathBuf,
-    /// A git checkout the server can read, for the main-ancestry check of a
+    /// A git checkout the server can fetch into, for the main-ancestry check of a
     /// deploy. Without it `server.deploy` answers `not_configured`.
     #[serde(default)]
     pub repository: Option<PathBuf>,
-    /// The reference a deploy commit must be an ancestor of.
+    /// The branch on `origin` a deploy commit must be an ancestor of.
     #[serde(default = "main_ref")]
     pub main_ref: String,
-    /// Whether the check first runs `git fetch origin`.
-    #[serde(default = "yes")]
-    pub fetch: bool,
+    /// Legacy config key. Deploys always refresh the branch before checking it.
+    #[serde(default, rename = "fetch")]
+    _fetch: Option<bool>,
     /// The release whose GitHub receipts `server.release_checks` reads.
     /// Absent: that read answers `not_configured`. Deploys are unaffected.
     #[serde(default)]
     pub release_checks: Option<ReleaseChecksConfig>,
+    /// Socket exposed by the host's optional exec service.
+    pub exec_socket: Option<PathBuf>,
 }
 
 /// `[host_control.release_checks]`: the repository, branch and workflow files
@@ -98,12 +100,12 @@ impl ReleaseChecksConfig {
 fn main_ref() -> String {
     "origin/main".into()
 }
-fn yes() -> bool {
-    true
-}
 impl HostControlConfig {
     /// The first problem, as `(key, message)`.
     pub fn validate(&self) -> Result<(), (&'static str, &'static str)> {
+        if self.exec_socket.as_ref().is_some_and(|p| !p.is_absolute()) {
+            return Err(("host_control.exec_socket", "must be an absolute path"));
+        }
         if !self.spool_dir.is_absolute() {
             return Err(("host_control.spool_dir", "must be an absolute path"));
         }
@@ -134,7 +136,8 @@ mod tests {
     fn defaults_and_validation() {
         let config = parse("spool_dir='/var/lib/aq/host'").unwrap();
         assert_eq!(config.main_ref, "origin/main");
-        assert!(config.fetch && config.repository.is_none());
+        assert!(config.repository.is_none());
+        assert!(parse("spool_dir='/x'\nfetch=false").is_ok());
         assert!(config.release_checks.is_none());
         let config =
             parse("spool_dir='/x'\n[release_checks]\nrepository='aq-platform/aq-server'").unwrap();

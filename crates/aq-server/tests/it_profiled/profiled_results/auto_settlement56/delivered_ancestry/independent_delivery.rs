@@ -129,6 +129,55 @@ impl Case {
             .unwrap()
     }
 
+    async fn main(&self) -> MainSync {
+        let admitted = admitted(&self.held.env).await;
+        let scope = main_sync::Scope::new(
+            admitted.project_id,
+            admitted.repository_id,
+            admitted.repository_binding_generation,
+            "refs/heads/main",
+        );
+        main_sync::latest(&self.pool, &scope)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn accept_with_change(
+        &self,
+        decision: Value,
+        pause_read: &Mutex<Option<Arc<GitPause>>>,
+        change: impl Future<Output = ()>,
+    ) -> (StatusCode, Value) {
+        let pause = Arc::new(GitPause::default());
+        *pause_read.lock().unwrap() = Some(pause.clone());
+        let acceptance = self.call(Some(decision));
+        tokio::pin!(acceptance);
+        tokio::select! {
+            () = pause.entered.notified() => {}
+            early = &mut acceptance => panic!("acceptance finished before the read: {early:?}"),
+        }
+        change.await;
+        pause.resume.notify_one();
+        acceptance.await
+    }
+
+    async fn refuses_with_change(
+        &self,
+        decision: Value,
+        pause_read: &Mutex<Option<Arc<GitPause>>>,
+        change: impl Future<Output = ()>,
+        reason: &str,
+    ) {
+        let (status, out) = self.accept_with_change(decision, pause_read, change).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{reason}: {out}");
+        assert!(out.to_string().contains(reason), "{reason}: {out}");
+        assert_eq!(self.decisions().await, 0);
+        let env = &self.held.env;
+        assert_eq!(settlement_rows(&env.f, env.report.report_id).await, 0);
+        assert_eq!(env.writes.load(Ordering::SeqCst), 0);
+    }
+
     async fn hold(&self) {
         let env = &self.held.env;
         sqlx::query("INSERT INTO task_holds(comment_id,task_id,attempts,project_id,reason,attempt_id,comment_body,held_at) VALUES($1,$2,1,$3,'lineage_retry_budget_exhausted',$4,'held for the owner',to_timestamp($5))")
@@ -174,6 +223,214 @@ impl Case {
         assert_eq!(self.held.env.writes.load(Ordering::SeqCst), 0);
         assert!(self.held.env.holds_task().await);
     }
+}
+
+#[tokio::test]
+async fn same_head_sync_refresh_during_independent_accept_settles_once() {
+    let c = Box::pin(Case::new()).await;
+    let env = &c.held.env;
+    super::super::replacement::seed_agent_binding(env, &read_only_profile()).await;
+    env.recovery.cas.store(true, Ordering::SeqCst);
+    let shown = c.show().await;
+    assert_eq!(shown["basis"]["effects_quiescent"], true);
+    let decision = c.decision(&shown["basis"]);
+    let main = c.main().await;
+    let refreshed = MainSync {
+        synced_at_ms: main.synced_at_ms + 1,
+        ..main.clone()
+    };
+
+    let (status, accepted) = c
+        .accept_with_change(decision.clone(), &c.held.git.pause_contains, async {
+            main_sync::record(&c.pool, &refreshed, refreshed.synced_at_ms)
+                .await
+                .unwrap();
+            // Only the timestamp in the latest receipt has changed.
+            assert_eq!(c.main().await, refreshed);
+            assert_ne!(main.synced_at_ms, refreshed.synced_at_ms);
+            assert_eq!(c.show().await, shown);
+        })
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "same-head refresh of synced_at_ms from {} to {}: {accepted}",
+        main.synced_at_ms,
+        refreshed.synced_at_ms
+    );
+    let receipt = &accepted["receipt"];
+    assert_eq!(c.forge.check_reads.load(Ordering::SeqCst), 1);
+    assert_eq!(receipt["operation_id"], decision["operation_id"]);
+    assert_eq!(accepted["settlement"]["dispatch_count"], 1);
+    assert_eq!(
+        accepted["settlement"]["evidence"]["independent_delivery"],
+        decision["operation_id"]
+    );
+    assert_eq!(receipt["provenance"]["published_head"], main.head);
+    assert_eq!(
+        receipt["provenance"]["main_retention_handle"],
+        json!(main.retention_handle)
+    );
+    assert_eq!(
+        receipt["provenance"]["required_ci"],
+        json!({"kind":"github_required_checks","checks":["tests"]})
+    );
+    let recorded = c.show().await;
+    assert_eq!(recorded["receipt"], *receipt);
+    assert_eq!(recorded["settlement"]["disposition"], "confirmed");
+    assert!(recorded["settlement"]["graph_receipt"].is_object());
+    assert!(!env.holds_task().await);
+
+    // A later observation of the same retained commit cannot reopen settlement.
+    let latest = MainSync {
+        synced_at_ms: refreshed.synced_at_ms + 1,
+        ..refreshed
+    };
+    main_sync::record(&c.pool, &latest, latest.synced_at_ms)
+        .await
+        .unwrap();
+    let reads = c.held.git.operations();
+    let (status, replayed) = c.call(Some(decision.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{replayed}");
+    assert_eq!(replayed, accepted);
+    assert_eq!(c.held.git.operations(), reads);
+    assert_eq!(c.forge.check_reads.load(Ordering::SeqCst), 1);
+    assert_eq!(c.decisions().await, 1);
+    assert_eq!(settlement_rows(&env.f, env.report.report_id).await, 1);
+    let bodies = env.bodies.lock().unwrap();
+    assert_eq!(env.writes.load(Ordering::SeqCst), 1);
+    assert_eq!(bodies.len(), 1);
+    assert_eq!(
+        bodies[0]["operations"],
+        json!([{"op":"update_node","id":c.task,"expected_version":decision["task_version"],
+            "patch":{"task_state":"completed"}}])
+    );
+}
+
+#[tokio::test]
+async fn independent_accept_rechecks_main_binding_target_and_claim_after_ci() {
+    let c = Box::pin(Case::new()).await;
+    let env = &c.held.env;
+    super::super::replacement::seed_agent_binding(env, &read_only_profile()).await;
+    let decision = c.decision(&c.show().await["basis"]);
+    let mut main = c.main().await;
+    let changed_basis = "the delivery target, project binding or synced main changed";
+    // Change authority after the command has resolved the target for exact CI.
+    let pause_ci = &c.forge.pause_status;
+    c.refuses_with_change(
+        decision.clone(),
+        pause_ci,
+        c.hold(),
+        "the task has an owner hold",
+    )
+    .await;
+    assert!(env.holds_task().await);
+    c.clear_hold().await;
+
+    // A different head requires a new handle. A new handle alone also fences acceptance.
+    for head in ["6".repeat(40), main.head.clone()] {
+        let moved = MainSync {
+            head,
+            retention_handle: Uuid::new_v4(),
+            synced_at_ms: main.synced_at_ms + 1,
+            ..main.clone()
+        };
+        c.refuses_with_change(
+            decision.clone(),
+            pause_ci,
+            async {
+                main_sync::record(&c.pool, &moved, moved.synced_at_ms)
+                    .await
+                    .unwrap();
+            },
+            changed_basis,
+        )
+        .await;
+        assert!(env.holds_task().await);
+        main.synced_at_ms = moved.synced_at_ms + 1;
+        main_sync::record(&c.pool, &main, main.synced_at_ms)
+            .await
+            .unwrap();
+    }
+
+    c.refuses_with_change(
+        decision.clone(),
+        pause_ci,
+        async {
+            sqlx::query(
+                "UPDATE project_execution_bindings SET revision=revision+1 WHERE project_id=$1",
+            )
+            .bind(main.project_id)
+            .execute(&c.pool)
+            .await
+            .unwrap();
+        },
+        changed_basis,
+    )
+    .await;
+
+    let other = MainSync {
+        reference: "refs/heads/other".into(),
+        ..main.clone()
+    };
+    main_sync::record(&c.pool, &other, other.synced_at_ms)
+        .await
+        .unwrap();
+    for (field, changed, original, reason) in [
+        (
+            vec!["publication", "target"],
+            json!(other.reference),
+            json!(main.reference),
+            changed_basis,
+        ),
+        (
+            vec!["repository_binding_generation"],
+            json!(main.binding_generation + 1),
+            json!(main.binding_generation),
+            "repository binding changed",
+        ),
+    ] {
+        let update = |value| {
+            sqlx::query("UPDATE project_execution_bindings SET binding=jsonb_set(binding,$2,$3) WHERE project_id=$1")
+                .bind(main.project_id)
+                .bind(&field)
+                .bind(value)
+                .execute(&c.pool)
+        };
+        c.refuses_with_change(
+            decision.clone(),
+            pause_ci,
+            async {
+                update(changed).await.unwrap();
+            },
+            reason,
+        )
+        .await;
+        assert!(env.holds_task().await);
+        update(original).await.unwrap();
+    }
+
+    c.refuses_with_change(
+        decision,
+        pause_ci,
+        async {
+            let (status, receipt) = common::supervisor::supervised(
+                &c.machine,
+                &c.token,
+                "attempt.abandon",
+                json!({
+                    "attempt_id": env.report.binding.attempt_id,
+                    "operation_id": Uuid::new_v4(),
+                    "reason": "Retire the stopped attempt during acceptance."
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{receipt}");
+        },
+        "the attempt no longer holds its task",
+    )
+    .await;
+    assert!(!env.holds_task().await);
 }
 
 #[tokio::test]
@@ -404,6 +661,10 @@ async fn independent_delivery_refuses_stale_unrelated_or_gated_evidence() {
     let env = &c.held.env;
     let basis = c.show().await["basis"].clone();
     let decision = c.decision(&basis);
+    *c.forge.head.lock().unwrap() = "6".repeat(40);
+    c.refuses(decision.clone(), "the protected branch head changed")
+        .await;
+    *c.forge.head.lock().unwrap() = MAIN.into();
     // The forge reports CI for another commit despite the submitted head and commands.
     *c.forge.status_head.lock().unwrap() = "6".repeat(40);
     c.refuses(decision.clone(), "required CI evidence is unavailable")
@@ -486,10 +747,18 @@ async fn independent_delivery_refuses_stale_unrelated_or_gated_evidence() {
     c.refuses(decision.clone(), "the task has an owner hold")
         .await;
     c.clear_hold().await;
-    // A content edit of the task after the attempt pinned it is stale evidence.
-    env.recovery.edit_task(|node| {
-        node["acceptance_criteria"] = json!("A newly required behavior");
-        node["content_revision"] = json!(node["content_revision"].as_u64().unwrap() + 1);
-    });
-    c.refuses(decision, "pinned acceptance basis changed").await;
+    // A content edit while acceptance reads Git invalidates the pinned evidence.
+    c.refuses_with_change(
+        decision,
+        &c.held.git.pause_contains,
+        async {
+            env.recovery.edit_task(|node| {
+                node["acceptance_criteria"] = json!("A newly required behavior");
+                node["content_revision"] = json!(node["content_revision"].as_u64().unwrap() + 1);
+            });
+        },
+        "pinned acceptance basis changed",
+    )
+    .await;
+    assert!(env.holds_task().await);
 }

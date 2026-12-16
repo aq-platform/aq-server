@@ -167,7 +167,16 @@ impl Target<'_> {
         let existing = self
             .call(&client, reqwest::Method::GET, &path, None)
             .await?;
-        let mut created = false;
+        // Host creation returns an exact repository id. Never fall back to a
+        // second create or seed a public repository with the App profile.
+        let host_created = self.plan.credential_profile == super::app::PROFILE;
+        if host_created && (existing.status != 200 || existing.body["private"] != true) {
+            return Err(Transition::retry(
+                "private_repository_unavailable",
+                "The new private repository is unavailable to the GitHub App",
+            ));
+        }
+        let mut created = host_created;
         let existing = match existing.status {
             200 => existing.body,
             404 => {

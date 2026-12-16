@@ -96,9 +96,7 @@ impl Transcript {
     }
 }
 
-// An operator takes the example source layout and authorizes the exact parser
-// in the deployed release's capability artifact. Keep the historical pins.
-fn catalog_for(transcript: &Transcript, authorize: bool) -> AccountingCatalog {
+fn example_catalog() -> AccountingCatalog {
     let example = include_str!("../../../../../../vault.production.example/config.toml");
     let block = &example[example
         .find("# [[intelligence.accounting.sources]]")
@@ -108,8 +106,12 @@ fn catalog_for(transcript: &Transcript, authorize: bool) -> AccountingCatalog {
         .map(|line| line.strip_prefix('#').unwrap().trim_start().to_owned() + "\n")
         .collect();
     let root: Value = toml::from_str(&text).unwrap();
-    let mut catalog: AccountingCatalog =
-        serde_json::from_value(root["intelligence"]["accounting"].clone()).unwrap();
+    serde_json::from_value(root["intelligence"]["accounting"].clone()).unwrap()
+}
+
+// Keep the historical pins while testing the pinned candidate's exact parser.
+fn catalog_for(transcript: &Transcript, authorize: bool) -> AccountingCatalog {
+    let mut catalog = example_catalog();
     let (provider, _, _, _) = transcript.target();
     let source = catalog
         .sources
@@ -203,8 +205,8 @@ async fn facts(f: &Fixture) -> freshness::Facts {
         .unwrap()[&session_id]
 }
 
-async fn accepted(transcript: &Transcript) {
-    let f = transcript_fixture(transcript, catalog_for(transcript, true)).await;
+async fn accepted(transcript: &Transcript, accounting: AccountingCatalog) {
+    let f = transcript_fixture(transcript, accounting).await;
     let s = source(&f).await;
     let (source_id, session_key) =
         worker_identity(&f.profiled.offer.manifest.modules, s.binding.attempt_id);
@@ -237,6 +239,13 @@ async fn accepted(transcript: &Transcript) {
     );
     assert_eq!(reply.receipt.through_sequence, Some(total));
     assert_eq!(counts(&f).await, (total as i64, total as i64));
+    let refusals: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM observation_source_refusals WHERE source_id=$1")
+            .bind(s.source_id)
+            .fetch_one(&f.db.pool().await)
+            .await
+            .unwrap();
+    assert_eq!(refusals, 0);
     let facts = facts(&f).await;
     assert!(facts.enrolled);
     assert_eq!(
@@ -247,24 +256,44 @@ async fn accepted(transcript: &Transcript) {
 
 #[tokio::test]
 async fn codex_rollout_is_accepted_from_a_catalog_offer() {
-    accepted(
-        &transcripts()
-            .into_iter()
-            .find(|t| t.harness == "codex")
-            .unwrap(),
-    )
-    .await;
+    let transcript = transcripts()
+        .into_iter()
+        .find(|t| t.harness == "codex")
+        .unwrap();
+    accepted(&transcript, catalog_for(&transcript, true)).await;
+}
+
+#[tokio::test]
+async fn codex_worker_05b2ca9a_is_accepted_by_the_example_catalog() {
+    let mut transcript = transcripts()
+        .into_iter()
+        .find(|t| t.harness == "codex")
+        .unwrap();
+    // The release's capabilities artifact and source hash agree. The shared
+    // fixture's rows retain the same wire semantics on this release.
+    let digest: Digest = serde_json::from_value(json!(
+        "a6855e88540d36fff894720f6ee66abd805689fdd7b4823f5ae4d272e343e901"
+    ))
+    .unwrap();
+    for event in &mut transcript.events {
+        event.provenance.parser.digest = digest.clone();
+        if let ObservationKind::Usage { usage } = &mut event.kind {
+            let CategorySemantics::MayOverlap { policy } = &mut usage.category_semantics else {
+                panic!("Codex fixture must carry the parser's category claim");
+            };
+            policy.digest = digest.clone();
+        }
+    }
+    accepted(&transcript, example_catalog()).await;
 }
 
 #[tokio::test]
 async fn claude_transcript_is_accepted_from_a_catalog_offer() {
-    accepted(
-        &transcripts()
-            .into_iter()
-            .find(|t| t.harness == "claude")
-            .unwrap(),
-    )
-    .await;
+    let transcript = transcripts()
+        .into_iter()
+        .find(|t| t.harness == "claude")
+        .unwrap();
+    accepted(&transcript, catalog_for(&transcript, true)).await;
 }
 
 #[tokio::test]

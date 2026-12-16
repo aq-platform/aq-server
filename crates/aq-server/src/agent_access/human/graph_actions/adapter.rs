@@ -14,6 +14,25 @@ impl<P: GraphPayload> GraphAction<P> {
         }
         Ok(())
     }
+<<<<<<< HEAD
+=======
+    fn task_scope_error(error: ApiError) -> ApiError {
+        if P::KIND == "task.dependency.add"
+            && matches!(
+                error.status(),
+                StatusCode::NOT_FOUND | StatusCode::FORBIDDEN
+            )
+        {
+            ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "blocker_not_in_project",
+                "This action adds a local dependency. For a blocker in another project, use the cross-project dependencies endpoint.",
+            )
+        } else {
+            error
+        }
+    }
+>>>>>>> refs/remotes/central/main
     async fn verify_task_scope(&self, state: &AppState, user: &User, payload: &P) -> ApiResult<()> {
         let needs_fences = self.machine() || P::KIND == "task.graph.create";
         if !needs_fences || !self.guards.is_empty() {

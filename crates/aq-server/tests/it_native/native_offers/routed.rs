@@ -5,7 +5,9 @@
 //! again, and a class with no level document holds the task. The actual mounted poll,
 //! selection and publication run; the Graph peer and the routing switch are synthetic owner
 //! facts (no routing policy is compiled and no provider is called).
-use crate::common::native_offer::{Case, assembled, fail_and_release, poll, poll_offered, setup};
+use crate::common::native_offer::{
+    Case, READY_WITHOUT_BLOCKERS, assembled, fail_and_release, poll, poll_offered, setup,
+};
 use crate::common::roles;
 use aq_admission::control::{ControlReply, decode_reply};
 use aq_profiles::roles::Kind;
@@ -753,6 +755,7 @@ async fn provider_capacity_honors_a_current_owner_harness_route() {
     let (project, task) = (c.env.lineage.project_id, c.env.lineage.task_id);
     let pool = &c.env.env.pool;
     let work = format!("/api/human/projects/{project}/tasks/{task}/work");
+    let admission = format!("/api/human/projects/{project}/tasks/{task}/admission");
     let capacity = format!("/api/projects/{project}/admission-capacity");
     let read = async |path: &str| {
         let (status, body) =
@@ -786,6 +789,40 @@ async fn provider_capacity_honors_a_current_owner_harness_route() {
     assert_eq!(reason["harnesses"], json!(["antigravity", "opencode"]));
     assert_eq!(read(&capacity).await["candidate_count"], 0);
     assert!(decisions().contains(&(Some(task), "route_all_excluded".into())));
+    c.mode.store(READY_WITHOUT_BLOCKERS, Ordering::SeqCst);
+    let inspection = read(&admission).await;
+    let schema: Value = serde_json::from_str(include_str!(
+        "../../../../../protocol/human-graph/v1/schema.json"
+    ))
+    .unwrap();
+    assert!(
+        aq_agent_api::check(&schema, &schema, &inspection),
+        "{inspection}"
+    );
+    assert_eq!(inspection["data"]["graph_ready"], true, "{inspection}");
+    assert_eq!(
+        inspection["data"]["admission"],
+        json!({"state":"excluded","reason":{"code":HARNESS_UNAVAILABLE,
+            "harnesses":["antigravity","opencode"]}}),
+    );
+    let machine = aq_server::build_worker_router_with_owner_app(
+        c.env.env.state.clone(),
+        c.env.env.app.clone(),
+    );
+    use crate::common::supervisor::{supervised, supervisor_token};
+    for scope in [Some(project), None] {
+        let token = supervisor_token(&c.env.env.state, pool, scope).await;
+        let (status, view) = supervised(
+            &machine,
+            &token,
+            "task.admission.inspect",
+            json!({"project_id":project,"task_id":task}),
+        )
+        .await;
+        assert_eq!(status, 200, "{view}");
+        assert_eq!(view["data"]["admission"], inspection["data"]["admission"]);
+    }
+    c.mode.store(0, Ordering::SeqCst);
 
     let wait = async || {
         sqlx::query_as::<_, (i64, i64)>(
@@ -805,9 +842,7 @@ async fn provider_capacity_honors_a_current_owner_harness_route() {
         assert!(offered(&body).is_empty(), "{body}");
         assembled(&c).await;
         assert_eq!(wait().await, parked);
-        let polled = decisions();
-        assert!(!polled.is_empty(), "the scheduler ran");
-        assert!(polled.iter().all(|(id, _)| *id != Some(task)), "{polled:?}");
+        assert_eq!(decisions(), [(Some(task), HARNESS_UNAVAILABLE.into())]);
     }
 
     *c.metadata.lock().unwrap() = json!({"aq:route": owner(&[roles::HARNESS])});
@@ -977,4 +1012,51 @@ async fn provider_capacity_lost_at_publication_leaves_the_rest_of_the_poll_eligi
     assert_eq!(claimed, [c.second_task]);
     assert_eq!(holds(&c).await, 0);
     assert_eq!(skips(&c).await, 0);
+}
+
+/// The saved automatic route predates the opt-out. An owner can explicitly
+/// choose the same class while the automatic router remains enabled.
+#[tokio::test]
+async fn automatic_opt_out_rejects_an_old_router_route_and_allows_an_owner_route() {
+    let mut c = setup().await;
+    let level = roles::open_level("standard-high", &[("fixture-a", CLASS_MODEL, "high")]).replace(
+        "---\n## Candidates",
+        "automatic_routing: false\n---\n## Candidates",
+    );
+    let pool = &c.env.env.pool;
+    roles::save(
+        pool,
+        c.env.actor,
+        Kind::Intelligence,
+        "standard-high",
+        &level,
+    )
+    .await;
+    c.env.snapshot = roles::active(pool).await;
+    routing(&c, true).await;
+    let state = &c.env.env.state;
+    let class = "standard-high".parse().unwrap();
+    assert!(
+        aq_server::routing::class_assigned(state, class)
+            .await
+            .unwrap()
+    );
+    let options = aq_server::routing::options(state).await.unwrap();
+    assert!(!options.classes.contains_key(&class));
+    assert!(!options.described.contains_key(&class));
+    route(&c, "standard-high", &[]);
+    not_offered(&c).await;
+    let refusal: String =
+        sqlx::query_scalar("SELECT refusal->>'code' FROM task_offer_refusals WHERE task_id=$1")
+            .bind(c.env.lineage.task_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(refusal, "route_approval_missing");
+    c.metadata.lock().unwrap()["aq:route"]["s"] = json!("owner");
+    c.request.operation_id = Uuid::new_v4();
+    let offered = tokio::time::timeout(std::time::Duration::from_secs(30), offered_on(&c))
+        .await
+        .expect("the explicit owner route must be admitted");
+    assert_eq!(offered, LEVEL);
 }

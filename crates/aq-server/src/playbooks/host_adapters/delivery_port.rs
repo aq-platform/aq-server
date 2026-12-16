@@ -52,7 +52,8 @@ impl DeliveryIntegration {
         }
     }
     fn own(&self, workspace: Uuid, project: Uuid) -> bool {
-        workspace == self.workspace && project == self.project
+        workspace == self.workspace
+            && (cfg!(feature = "scoped_playbooks") || project == self.project)
     }
 }
 fn context(operation: Uuid, repository: Uuid, generation: u64) -> OperationContext {

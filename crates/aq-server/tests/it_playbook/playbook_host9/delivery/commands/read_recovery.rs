@@ -28,6 +28,7 @@ use aq_server::playbooks::{
 /// for the publication; a rejected read ends the run as `failed`.
 const DRAFT: &str = include_str!("../../../fixtures/delivery_publishes_the_result.draft.json");
 
+mod calls;
 mod dispatch;
 mod published;
 mod refusal;
@@ -90,12 +91,38 @@ async fn install_draft(
     })
     .unwrap();
     let digest = artifact.digest.clone();
+    if cfg!(feature = "scoped_playbooks") {
+        save(h, source, &artifact).await;
+        return digest;
+    }
     driver.install(artifact).await.unwrap();
     driver
         .activate(source.binding, digest.clone(), h.grant, 1)
         .await
         .unwrap();
     digest
+}
+
+// Reconcile the actual saved catalog on the first quantum. Installing a
+// literal namespace binding would leave scoped events without a listener.
+async fn save(
+    h: &D,
+    source: aq_playbook_authoring::SourceRecord,
+    artifact: &aq_playbook_host::model::Artifact,
+) {
+    let pool = h.pool().await;
+    aq_playbook_authoring::ensure_builtin(&pool, &source)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE playbook_authoring_runs SET active=false WHERE source_id=$1 AND active")
+        .bind(&source.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO playbook_authoring_runs(source_id,source_revision,source_digest,facts_digest,record_digest,status,active,artifact_digest,artifact,created_at_ms,finished_at_ms)
+                 VALUES($1,1,$2,$2,$2,'saved',true,$3,$4,1,2)")
+        .bind(&source.id).bind(&artifact.content.source.digest).bind(&artifact.digest)
+        .bind(sqlx::types::Json(artifact)).execute(&pool).await.unwrap();
 }
 
 async fn open_driver(h: &D) -> Driver {

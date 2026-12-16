@@ -164,6 +164,8 @@ async fn supervisor_telemetry_global_and_owner_read_any_conversation_with_window
         .await;
     assert_eq!(status, StatusCode::OK, "{bounded}");
     assert_eq!(bounded["events"].as_array().unwrap().len(), 2);
+    assert_eq!(bounded["events"][0]["kind"], "wake_ready");
+    assert_eq!(bounded["events"][0].get("cause_at_ms"), Some(&Value::Null));
 
     let (status, owner_page) = call(
         &o.owner,
@@ -205,4 +207,101 @@ async fn supervisor_telemetry_project_reads_only_its_own_conversations() {
             );
         }
     }
+}
+
+/// The registered command must preserve recorded epoch milliseconds, including
+/// the distinction between a missing timestamp and the event's own time.
+#[tokio::test]
+async fn supervisor_telemetry_exports_recorded_cause_time_without_message_bodies() {
+    let o = project_owner().await;
+    let conversation = supervisor_conversation(&o, Some(o.project)).await;
+    let wake = Uuid::new_v4();
+    let cause = 1_797_000_000_123_u64;
+    let ready = cause + 700;
+    let delivered = ready + 30;
+    let events = [
+        (
+            "wake_ready",
+            ready,
+            json!({"wake_id":wake,"messages":[
+                {"message_id":Uuid::new_v4(),"cause":"inbox_mail","cause_at_ms":cause - 100},
+                {"message_id":wake,"cause":"owner_mail","cause_at_ms":cause}
+            ]}),
+        ),
+        ("wake_delivered", delivered, json!({"wake_id":wake})),
+        (
+            "wake_ready",
+            delivered + 10,
+            json!({"wake_id":Uuid::new_v4(),"messages":[]}),
+        ),
+        (
+            "wake_throttled",
+            delivered + 20,
+            json!({"wake_id":wake,"cause_at_ms":cause}),
+        ),
+        (
+            "wake_ready",
+            delivered + 30,
+            json!({"wake_id":wake,"messages":[
+                {"message_id":wake,"cause":"owner_mail"}
+            ]}),
+        ),
+        ("turn_started", delivered + 40, json!({"wake_id":wake})),
+    ]
+    .map(
+        |(kind, at_ms, detail)| aq_supervisor_control::telemetry::Event {
+            key: format!("{kind}:{at_ms}"),
+            at_ms,
+            kind,
+            detail,
+        },
+    );
+    let mut tx = o.f.pool.begin().await.unwrap();
+    aq_supervisor_control::telemetry::append(&mut tx, conversation, Uuid::new_v4(), &events)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let name = "session.supervisor.telemetry";
+    let (status, first) = o
+        .command(
+            name,
+            json!({"params":{
+                "conversation_id":conversation,"limit":1
+            }}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["events"][0]["cause_at_ms"], cause);
+    assert_eq!(first["events"][0]["detail"], events[0].detail);
+    assert_eq!(first["has_more"], true);
+
+    let (status, rest) = o
+        .command(
+            name,
+            json!({"params":{
+                "conversation_id":conversation,"session_id":first["session_id"],
+                "after_sequence":first["next_after_sequence"]
+            }}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{rest}");
+    assert_eq!(rest["has_more"], false);
+    let rows = rest["events"].as_array().unwrap();
+    assert_eq!(rows.len(), 5);
+    assert_eq!(
+        rows[0]["at_ms"].as_u64().unwrap() - first["events"][0]["cause_at_ms"].as_u64().unwrap(),
+        730
+    );
+    assert_eq!(
+        rows[0]["at_ms"].as_u64().unwrap() - first["events"][0]["at_ms"].as_u64().unwrap(),
+        30
+    );
+    for (row, event) in rows.iter().zip(&events[1..]) {
+        assert_eq!(row["detail"], event.detail);
+    }
+    for i in [0, 1, 3, 4] {
+        assert_eq!(rows[i].get("cause_at_ms"), Some(&Value::Null));
+    }
+    assert_eq!(rows[2]["cause_at_ms"], cause);
 }

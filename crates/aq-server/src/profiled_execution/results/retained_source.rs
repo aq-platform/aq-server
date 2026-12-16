@@ -2,18 +2,7 @@ use super::*;
 use aq_admission::{execution_spec::ProfiledExecutionSpec, transport::ProcessOutcome};
 use sqlx::{Postgres, Transaction};
 
-/// The sandbox driver can push its prepared HEAD even if the harness changed
-/// nothing. Its bounded summary puts the copy-back evidence before free text.
-pub(super) fn reports_no_changes(report: &ResultReport) -> bool {
-    let mut fields = report.conclusion.as_str().split("; ");
-    match fields.next() {
-        Some("Changes: none" | "Changes: none (copy-back refused)") => true,
-        Some(outcome) if outcome.starts_with("Outcome: ") => {
-            fields.next() == Some("Changes: none") && fields.next() == Some("Copied: none")
-        }
-        _ => false,
-    }
-}
+use aq_delivery::git_grant::reports_no_changes;
 
 /// The report and its exact launch have been checked under the attempt lock.
 /// Preserve a confirmed push (including a recorded push conflict).
@@ -96,7 +85,17 @@ pub(crate) async fn repair(
     {
         return Err(conflict());
     }
-    if bind_locked(&mut tx, &result.report, &result.spec).await? {
+    let mut bound = bind_locked(&mut tx, &result.report, &result.spec).await?;
+    if !bound
+        && reports_no_changes(&result.report)
+        && let Some(retention) = &state.source_retention
+    {
+        let git = aq_delivery::commands::SocketGit::new(&retention.config.git_socket);
+        bound = aq_delivery::git_grant::recover_unchanged(&mut tx, &git, &result.report)
+            .await
+            .map_err(|_| conflict())?;
+    }
+    if bound {
         crate::profiled_execution::settlement::record_facts_locked(state, &mut tx, &result).await?;
     }
     tx.commit().await.map_err(db)

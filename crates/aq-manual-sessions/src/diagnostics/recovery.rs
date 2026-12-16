@@ -11,10 +11,13 @@ use super::{
 use aq_machine_control::allocation;
 use sqlx::{PgConnection, types::Json as DbJson};
 mod report;
+pub(super) mod restart;
 use report::Report;
 pub(super) const KIND: &str = "receipt_recovery_v1";
 /// A receiver naming this kind can return its saved report for a job whose hold has cleared.
 pub(super) const CACHED: &str = "receipt_recovery_cached_v1";
+/// Supports checking the newly issued Stopped acknowledgement against the sealed outbox.
+pub(super) const ACK: &str = "receipt_recovery_ack_v1";
 pub(super) const PHASE: &str = "receipt_recovery";
 // A claimed receiver command can run for 100 seconds before reporting.
 const CLAIMED_WINDOW_MS: i64 = 300_000;
@@ -103,7 +106,7 @@ pub async fn request(
     let at = now();
     let (boot, since, blocker) = match req
         .target
-        .current_hold(conn, None, false, at, Purpose::ReceiptRecovery)
+        .current_hold(conn, None, false, at, Purpose::ReceiptRecovery(id))
         .await?
     {
         Hold::Missing(why) => (None, None, Some(why)),
@@ -149,6 +152,7 @@ pub(super) async fn dispatch(
     conn: &mut PgConnection,
     node: Uuid,
     reads_cache: bool,
+    compares_ack: bool,
 ) -> Result<Option<Value>> {
     let at = now();
     let job = sqlx::query(
@@ -165,11 +169,21 @@ pub(super) async fn dispatch(
     let id: Uuid = job.try_get("operation_id")?;
     let target: Target = job.try_get::<DbJson<Target>, _>("target")?.0;
     let boot: Option<Uuid> = job.try_get("receiver_boot_id")?;
+    // An older poll must not consume or invalidate the capable receiver's continuation.
+    if !compares_ack
+        && let Some(boot) = boot
+        && restart::continuation(conn, node, boot, id)
+            .await?
+            .as_deref()
+            == Some(&target)
+    {
+        return Ok(None);
+    }
     let why = if target.project(conn).await? != Some(job.try_get("project_id")?) {
         Some("assignment_changed")
     } else {
         match target
-            .current_hold(conn, boot, false, at, Purpose::ReceiptRecovery)
+            .current_hold(conn, boot, false, at, Purpose::ReceiptRecovery(id))
             .await?
         {
             Hold::Missing(why) => Some(why),

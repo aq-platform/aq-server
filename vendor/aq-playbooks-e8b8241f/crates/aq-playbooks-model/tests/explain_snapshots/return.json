@@ -1,0 +1,211 @@
+{
+  "artifact": "sha256:708241ae03a3b61dc9cb73c4f65e84dc461ce5cce2e0ea1bc437335a6ec67802",
+  "entries": {
+    "main": {
+      "input": {
+        "type": "null"
+      },
+      "outcomes": {
+        "escalated": {
+          "type": "null"
+        },
+        "success": {
+          "type": "null"
+        }
+      },
+      "start": "implementation"
+    }
+  },
+  "steps": [
+    {
+      "id": "body",
+      "kind": "return",
+      "title": "Return ok",
+      "raw": {
+        "op": {
+          "kind": "return",
+          "outcome": "ok",
+          "output": {
+            "op": "literal",
+            "value": null
+          }
+        },
+        "edges": {},
+        "on_error": null
+      },
+      "exits": [
+        {
+          "label": "ok",
+          "when": "Return ok",
+          "to": null,
+          "ends_run": true
+        }
+      ],
+      "error_exit": null,
+      "source": null,
+      "reference": {
+        "summary_markdown": "",
+        "url": ""
+      },
+      "detail": {
+        "outcome": "ok",
+        "output": {
+          "expr": {
+            "op": "literal",
+            "value": null
+          },
+          "names": [],
+          "refs": [],
+          "text": "null"
+        }
+      }
+    },
+    {
+      "id": "end",
+      "kind": "return",
+      "title": "Return ok",
+      "raw": {
+        "op": {
+          "kind": "return",
+          "outcome": "ok",
+          "output": {
+            "op": "literal",
+            "value": null
+          }
+        },
+        "edges": {},
+        "on_error": null
+      },
+      "exits": [
+        {
+          "label": "ok",
+          "when": "Return ok",
+          "to": null,
+          "ends_run": true
+        }
+      ],
+      "error_exit": null,
+      "source": null,
+      "reference": {
+        "summary_markdown": "",
+        "url": ""
+      },
+      "detail": {
+        "outcome": "ok",
+        "output": {
+          "expr": {
+            "op": "literal",
+            "value": null
+          },
+          "names": [],
+          "refs": [],
+          "text": "null"
+        }
+      }
+    },
+    {
+      "id": "subject",
+      "kind": "return",
+      "title": "Return ok",
+      "raw": {
+        "op": {
+          "kind": "return",
+          "outcome": "ok",
+          "output": {
+            "op": "ref",
+            "root": "input",
+            "path": []
+          }
+        },
+        "edges": {
+          "false": "end",
+          "true": "body",
+          "unknown": "end"
+        },
+        "on_error": "end"
+      },
+      "exits": [
+        {
+          "label": "false",
+          "when": "The step reports false",
+          "to": "end",
+          "ends_run": false
+        },
+        {
+          "label": "true",
+          "when": "The step reports true",
+          "to": "body",
+          "ends_run": false
+        },
+        {
+          "label": "unknown",
+          "when": "The step reports unknown",
+          "to": "end",
+          "ends_run": false
+        },
+        {
+          "label": "ok",
+          "when": "Return ok",
+          "to": null,
+          "ends_run": true
+        }
+      ],
+      "error_exit": {
+        "to": "end"
+      },
+      "source": {
+        "line": 12,
+        "column": 4,
+        "text": null
+      },
+      "reference": {
+        "summary_markdown": "",
+        "url": ""
+      },
+      "detail": {
+        "outcome": "ok",
+        "output": {
+          "expr": {
+            "op": "ref",
+            "path": [],
+            "root": "input"
+          },
+          "names": [],
+          "refs": [
+            {
+              "name": "input",
+              "written_by": null
+            }
+          ],
+          "text": "input"
+        }
+      }
+    }
+  ],
+  "values": [
+    {
+      "name": "definitions",
+      "written_by": [],
+      "read_by": [],
+      "shape": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      }
+    },
+    {
+      "name": "input",
+      "written_by": [],
+      "read_by": [
+        {
+          "step_id": "subject",
+          "path": "output"
+        }
+      ],
+      "shape": {
+        "type": "null"
+      }
+    }
+  ],
+  "chains": []
+}

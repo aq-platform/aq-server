@@ -1,6 +1,6 @@
 [package]
 name = "aq-dashboard-contract"
-version = "0.1.0"
+version = "0.1.1"
 edition.workspace = true
 publish = false
 description = "dashboard-read-1 projection types (moved out of the aq-server lib)"

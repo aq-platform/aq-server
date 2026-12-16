@@ -367,6 +367,46 @@ pub(crate) async fn system_message_with_operation(
     at_ms: u64,
     operation: Uuid,
 ) -> Result<Uuid> {
+    system_message_from(tx, project, body, at_ms, operation, "internal_work").await
+}
+
+/// Owner escalation answers bypass event batching, using authenticated metadata.
+pub(crate) async fn supervisor_answer_with_operation(
+    tx: &mut Transaction<'_, Postgres>,
+    project: Option<Uuid>,
+    body: &str,
+    at_ms: u64,
+    operation: Uuid,
+) -> Result<Uuid> {
+    system_message_from(
+        tx,
+        project,
+        body,
+        at_ms,
+        operation,
+        "supervisor_question_answer",
+    )
+    .await
+}
+
+/// Keep an AQ-managed wait readable without waking the supervisor.
+pub(crate) async fn system_wait_in(
+    tx: &mut Transaction<'_, Postgres>,
+    project: Option<Uuid>,
+    body: &str,
+    at_ms: u64,
+) -> Result<Uuid> {
+    system_message_from(tx, project, body, at_ms, Uuid::new_v4(), "delivery_wait").await
+}
+
+async fn system_message_from(
+    tx: &mut Transaction<'_, Postgres>,
+    project: Option<Uuid>,
+    body: &str,
+    at_ms: u64,
+    operation: Uuid,
+    component: &str,
+) -> Result<Uuid> {
     if body.trim().is_empty() || body.len() > 16384 || body.contains('\0') || at_ms == 0 {
         return Err(invalid());
     }
@@ -381,7 +421,7 @@ pub(crate) async fn system_message_with_operation(
         None => None,
     };
     let conversation = definition(tx, scoped, true).await?.id;
-    let sender = json!({"kind":"system","component":"internal_work"});
+    let sender = json!({"kind":"system","component":component});
     let sender_key = sender_key(&sender).map_err(|_| unavailable())?;
     let message = Uuid::new_v4();
     let payload = digest(&json!({"kind":"internal_work_supervisor_notice","conversation_id":conversation,"operation_id":operation,"body":body}))

@@ -298,6 +298,7 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         digest: serde_json::from_value(json!(project.policy.digest))
             .map_err(|_| refused("project policy digest"))?,
     };
+    let validation_only = !needed.contains(&validation);
     needed.push(validation.clone());
     let mut unique = Vec::new();
     let mut keys = BTreeSet::new();
@@ -372,6 +373,29 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         let mut bodies = all.iter();
         bodies.find(|d| d.artifact() == r).map(|d| d.body())
     };
+    // Dashboard v1 pins its validation policy to the exact public ceilings.
+    // Resolve it only for the current delivery enrollment, never for any
+    // other required artifact or for non-delivery settlement.
+    let dashboard = if enrolled
+        && validation_only
+        && body(&validation).is_none()
+        && let Some(bytes) = aq_delivery::repository_onboarding::projects::validation_body(
+            project.project_id,
+            project.repository_id,
+            &validation,
+            &project.ceilings,
+        )
+        && aq_delivery::project_execution::enrolled(&state.store.pool, Some(project.project_id))
+            .await
+            .map_err(crate::error::db)?
+            .contains(&project.project_id)
+    {
+        Some(bytes)
+    } else {
+        None
+    };
+    let body =
+        |r: &ArtifactRef| body(r).or_else(|| dashboard.as_deref().filter(|_| *r == validation));
     let review = if enrolled {
         aq_admission::outcome::ReviewRequirement::PolicyActor
     } else {

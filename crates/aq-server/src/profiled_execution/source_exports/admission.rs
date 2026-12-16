@@ -64,7 +64,6 @@ async fn installed_policy(
     config: &ProfiledConfig,
     project: uuid::Uuid,
 ) -> Result<ProjectPolicyRecord, AppError> {
-    #[cfg(feature = "research_loops")]
     if let Some(stored) =
         crate::profiled_execution::config::effective::stored_record_locked(_state, tx, project)
             .await?

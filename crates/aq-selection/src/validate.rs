@@ -62,7 +62,12 @@ impl AvailabilityObservation {
         )?;
         self.validate_scope()?;
         self.validate_timing()?;
-        self.validate_source()
+        self.validate_source()?;
+        ensure(
+            self.antigravity_quota
+                .is_none_or(|reading| reading.valid_for(self)),
+            "invalid Antigravity quota reading",
+        )
     }
 
     fn validate_scope(&self) -> Result<()> {
@@ -79,10 +84,13 @@ impl AvailabilityObservation {
     }
 
     fn validate_timing(&self) -> Result<()> {
+        let max_ttl = self
+            .antigravity_quota
+            .map_or(3_600_000, |reading| reading.window.duration_ms());
         ensure(
             self.received_at_ms > 0
                 && self.expires_at_ms > self.received_at_ms
-                && self.expires_at_ms - self.received_at_ms <= 3_600_000
+                && self.expires_at_ms - self.received_at_ms <= max_ttl
                 && self.cooldown_until_ms <= self.expires_at_ms,
             "observation timing",
         )

@@ -44,4 +44,7 @@ for c in commands['commands']:
             assert entry['params_digest'] == digest(entry['params_schema']), c['name']
 routes = json.loads((root / 'routes.json').read_text())
 assert {r['class'] for r in routes['routes']} <= set(routes['classes'])
+assert {r['class'] for r in routes['scoped_playbooks']} == {'owner_admin'}
+paths = [r['path'] for r in routes['routes'] + routes['scoped_playbooks']]
+assert len(paths) == len(set(paths)), 'reviewed paths must be unique across builds'
 print('commands-1 commands.json and routes.json OK')

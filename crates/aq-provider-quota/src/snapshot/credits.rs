@@ -178,6 +178,7 @@ mod tests {
             windows: vec![],
             preferred_window_id: None,
             availability_ref: None,
+            antigravity_quota_pools: Vec::new(),
             reset_credits: None,
             prepaid_credits: Some(positive),
             credit_preference: None,

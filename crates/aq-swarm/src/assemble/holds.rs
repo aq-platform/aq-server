@@ -8,6 +8,95 @@ pub fn hold(code: HoldCode) -> HoldReason {
         remedy: remedy.map(Into::into),
     }
 }
+/// Keep the Swarm reason and the delayed Overview reminder consistent.
+/// Use only the fresh deferral attached to the actual scheduling decision.
+pub fn sandbox_hold(code: &str, free: Option<u64>, required: Option<u64>) -> HoldReason {
+    let (message, remedy) = match code {
+        "sandbox_disk_headroom_unavailable" | "native_journal_disk_headroom_unavailable" => {
+            let disk = if code.starts_with("native_journal") {
+                "worker journal"
+            } else {
+                "sandbox"
+            };
+            let message = match (free, required) {
+                (Some(free), Some(required)) if free < required => format!(
+                    "Low disk space · {} free · {} required",
+                    disk_size(free, false),
+                    disk_size(required, true)
+                ),
+                _ => "Low disk space".into(),
+            };
+            return HoldReason {
+                code: HoldCode::SandboxAdmissionDeferred,
+                message,
+                remedy: Some(format!(
+                    "Free space on the {disk} disk. AQ resumes automatically."
+                )),
+            };
+        }
+        "sandbox_daemon_info_timeout" => (
+            "Sandbox service timed out",
+            "Check the sandbox service and its load. AQ retries automatically.",
+        ),
+        "sandbox_daemon_unavailable" => (
+            "Sandbox service unavailable",
+            "Check that the sandbox service is running and accessible to the worker.",
+        ),
+        "sandbox_daemon_unqualified" => (
+            "Sandbox service does not meet requirements",
+            "Check the worker’s sandbox service configuration.",
+        ),
+        "sandbox_storage_unmeasurable" => (
+            "Sandbox disk space unknown",
+            "Check access to the sandbox storage directory.",
+        ),
+        "native_journal_storage_unmeasurable" => (
+            "Worker journal disk space unknown",
+            "Check access to the worker journal directory.",
+        ),
+        "sandbox_headroom_unreported" => (
+            "Waiting for the disk space setting",
+            "Check the worker connection. AQ retries automatically.",
+        ),
+        "server_transport_degraded" => (
+            "Unstable server connection",
+            "Check connectivity between the worker and AQ. AQ retries automatically.",
+        ),
+        _ => return hold(HoldCode::SandboxAdmissionDeferred),
+    };
+    HoldReason {
+        code: HoldCode::SandboxAdmissionDeferred,
+        message: message.into(),
+        remedy: Some(remedy.into()),
+    }
+}
+
+/// Round free space down and requirements up so a shortfall never appears
+/// to meet the threshold, even one byte below it. The capacity API retains bytes.
+fn disk_size(bytes: u64, minimum: bool) -> String {
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let (unit, name) = if bytes >= 1 << 30 {
+        (1 << 30, "GiB")
+    } else if bytes >= 1 << 20 {
+        (1 << 20, "MiB")
+    } else {
+        (1 << 10, "KiB")
+    };
+    let scaled = u128::from(bytes) * 10;
+    let tenths = if minimum {
+        scaled.div_ceil(unit)
+    } else {
+        scaled / unit
+    };
+    if tenths.is_multiple_of(10) {
+        format!("{} {name}", tenths / 10)
+    } else {
+        format!("{}.{} {name}", tenths / 10, tenths % 10)
+    }
+}
+
 fn hold_text(code: HoldCode) -> (&'static str, Option<&'static str>) {
     use HoldCode::*;
     match code {

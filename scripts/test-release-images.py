@@ -147,6 +147,22 @@ class ImagePairTests(unittest.TestCase):
         self.assertFalse(any(command[0] == "run" for command in self.commands))
         self.assertEqual(self.published(), [])
 
+    def test_scoped_playbooks_requires_both_image_labels_and_the_host_to_agree(self):
+        scoped = FEATURES + ",scoped_playbooks"
+        for image in (SERVER, SUPERVISOR):
+            self.images[image]["Config"]["Labels"][release.FEATURES] = scoped
+        release.resolve(COMMIT, scoped, SERVER)
+        self.assertEqual(self.stdout.getvalue(), SUPERVISOR + "\n")
+        with self.assertRaises(ValueError):
+            self.resolve()
+        for image in (SERVER, SUPERVISOR):
+            with self.subTest(image=image):
+                labels = self.images[image]["Config"]["Labels"]
+                labels[release.FEATURES] = FEATURES
+                with self.assertRaises(ValueError):
+                    release.resolve(COMMIT, scoped, SERVER)
+                labels[release.FEATURES] = scoped
+
     def test_unverified_signature_stops_preparation_before_any_pull(self):
         self.signature_valid = False
         with self.assertRaises(subprocess.CalledProcessError):

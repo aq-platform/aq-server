@@ -91,6 +91,7 @@ pub fn derive_worker_observation(
         cooldown_until_ms: now_ms
             .checked_add(cooldown_ms)
             .ok_or_else(|| SelectionError::Invalid("cooldown overflow".into()))?,
+        antigravity_quota: None,
     };
     result.validate()?;
     Ok(result)

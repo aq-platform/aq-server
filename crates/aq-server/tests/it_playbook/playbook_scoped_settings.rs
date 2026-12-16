@@ -174,3 +174,173 @@ async fn postgres_assignments_states_and_project_facts() {
         json!("shared")
     );
 }
+
+/// All migrations below run in the connection's temporary schema.
+#[tokio::test]
+async fn postgres_fresh_compiled_defaults() {
+    use aq_playbook_authoring::complete::defaults::install;
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&std::env::var("DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    sqlx::raw_sql("SET search_path TO pg_temp;
+        CREATE TEMP TABLE meta(key TEXT PRIMARY KEY, value TEXT);
+        CREATE TEMP TABLE role_settings(singleton BOOLEAN,revision BIGINT,active_digest TEXT,routing_markdown TEXT,delivery_markdown TEXT);
+        INSERT INTO role_settings VALUES(TRUE,0,NULL,NULL,NULL);
+        CREATE TEMP TABLE role_default_installs(id TEXT);
+        CREATE TEMP TABLE project_execution_bindings(project_id UUID);
+        CREATE TEMP TABLE scheduler_projects(project_id UUID);
+        CREATE TEMP TABLE settings_journal(id BIGINT);
+        CREATE TEMP TABLE internal_tasks(escalation TEXT,affected_kind TEXT, affected_id TEXT,purpose TEXT,status TEXT);
+        CREATE TEMP TABLE internal_work_settings(singleton BOOLEAN,document JSONB);").execute(&mut *conn).await.unwrap();
+    for migration in [
+        include_str!("../../migrations/0122_playbook_authoring.sql"),
+        include_str!("../../migrations/0130_playbook_authoring_saves.sql"),
+        include_str!("../../migrations/0131_playbook_authoring_deployed.sql"),
+        include_str!("../../migrations/0234_playbook_source_callees.sql"),
+        include_str!("../../migrations/0266_playbook_source_children.sql"),
+        include_str!("../../migrations/0277_scoped_playbook_settings.sql"),
+        include_str!("../../migrations/0284_scoped_playbooks.sql"),
+        include_str!("../../migrations/0293_playbook_compile_starter.sql"),
+        include_str!("../../migrations/0295_playbook_supervisor_fixes.sql"),
+    ] {
+        sqlx::raw_sql(migration).execute(&mut *conn).await.unwrap();
+    }
+    drop(conn);
+    // A previous installation without a playbook must stay that way.
+    sqlx::query("INSERT INTO role_default_installs VALUES ('role')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(!install(&pool).await.unwrap());
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM scoped_playbook_settings")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        14
+    );
+    sqlx::query("DELETE FROM role_default_installs")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(install(&pool).await.unwrap());
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM scoped_playbook_settings")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+    let installed:(i64,i64,i64,i64) = sqlx::query_as(
+        "SELECT count(*), count(*) FILTER (WHERE s.parent_source_id IS NULL AND s.project_id IS NULL
+              AND s.description_markdown=r.markdown AND r.description=r.markdown),
+         count(*) FILTER (WHERE r.active AND r.deployed AND r.status='saved' AND r.artifact IS NOT NULL
+              AND r.description IS NOT NULL AND r.started_by->>'name'='Installed default' AND NOT r.compile_notice_pending),
+         count(r.internal_task_id)
+         FROM playbook_sources s JOIN playbook_authoring_runs r ON s.id=r.source_id"
+    ).fetch_one(&pool).await.unwrap();
+    assert_eq!(installed, (9, 2, 9, 0));
+    for role in ["delivery", "routing"] {
+        let key = format!("global.playbooks.{role}");
+        let member = aq_settings::resolve(PATTERNS, &key).unwrap();
+        assert_eq!(
+            Settings(&pool).read(member).await.unwrap().unwrap().value,
+            role
+        );
+        assert!(
+            aq_playbook_authoring::active(&pool, role)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+    check_delivery_visibility(&pool).await;
+    sqlx::query("UPDATE playbook_sources SET description_markdown='My edited policy',revision=2 WHERE id='delivery'")
+        .execute(&pool).await.unwrap();
+    sqlx::query("UPDATE playbook_sources SET deleted_at_ms=1 WHERE id='routing'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(!install(&pool).await.unwrap());
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT description_markdown FROM playbook_sources WHERE id='delivery'"
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        "My edited policy"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT deleted_at_ms FROM playbook_sources WHERE id='routing'"
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        1
+    );
+}
+
+// A delivery listener in another project does not make this attempt deliverable.
+// Exercise the exact shipped triggers and specialization, including routing-only.
+async fn check_delivery_visibility(pool: &sqlx::PgPool) {
+    use aq_playbook_authoring::scoped_activations::Catalog;
+    use aq_playbook_domain::delivery_store::active_for_attempt;
+
+    let catalog = Catalog::read(pool).await.unwrap();
+    let mut db = pool.acquire().await.unwrap();
+    sqlx::raw_sql("ALTER TABLE project_execution_bindings ADD COLUMN deleted JSONB;
+        CREATE TEMP TABLE profiled_launches(attempt_id UUID,execution_spec JSONB);
+        CREATE TEMP TABLE playbook_scoped_artifacts(digest TEXT,original_digest TEXT);
+        CREATE TEMP TABLE playbook_engine_bindings(namespace_id UUID,generation BIGINT,binding TEXT,artifact TEXT);")
+        .execute(&mut *db).await.unwrap();
+    let ns = (Uuid::new_v4(), 1);
+    let enabled = Uuid::new_v4();
+    let blocked = Uuid::new_v4();
+    let attempt = Uuid::new_v4();
+    let other = Uuid::new_v4();
+    for (project, id) in [(enabled, attempt), (blocked, other)] {
+        sqlx::query("INSERT INTO project_execution_bindings(project_id) VALUES($1)")
+            .bind(project)
+            .execute(&mut *db)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO profiled_launches VALUES($1,$2)")
+            .bind(id)
+            .bind(json!({"lifecycle":{"project_id":project}}))
+            .execute(&mut *db)
+            .await
+            .unwrap();
+    }
+    assert!(!active_for_attempt(&mut db, ns, attempt).await.unwrap());
+    sqlx::query("INSERT INTO playbook_engine_bindings VALUES($1,1,'aq.delivery','legacy')")
+        .bind(ns.0)
+        .execute(&mut *db)
+        .await
+        .unwrap();
+    assert!(active_for_attempt(&mut db, ns, attempt).await.unwrap());
+    for (project, role) in [(enabled, "aq.delivery"), (blocked, "aq.routing")] {
+        let original = &catalog.active[role];
+        let derived = catalog.specialize(project, original).unwrap();
+        let artifact = &derived[original];
+        sqlx::query("INSERT INTO playbook_scoped_artifacts VALUES($1,$2)")
+            .bind(&artifact.digest)
+            .bind(original)
+            .execute(&mut *db)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO playbook_engine_bindings VALUES($1,1,$2,$3)")
+            .bind(ns.0)
+            .bind(&artifact.content.playbook.id)
+            .bind(&artifact.digest)
+            .execute(&mut *db)
+            .await
+            .unwrap();
+        assert!(active_for_attempt(&mut db, ns, attempt).await.unwrap());
+        assert!(!active_for_attempt(&mut db, ns, other).await.unwrap());
+    }
+}

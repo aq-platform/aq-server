@@ -111,17 +111,17 @@ pub fn admit_confinement(
     if harness.harness == "antigravity" {
         crate::harness_catalog::validate_antigravity(harness)
             .map_err(|e| (CandidateState::Unsupported, antigravity_reason(e)))?;
-        let placement = placement.ok_or((
-            CandidateState::Unsupported,
-            "antigravity_placement_not_advertised",
-        ))?;
-        if !container_only(placement.backend) {
-            return Err((
-                CandidateState::Unsupported,
-                "antigravity_confinement_unqualified",
-            ));
+        // A node-owned sandbox registers no placement: like Claude and Codex, its
+        // authenticated snapshot (capability and installed bundle) qualifies the container.
+        if let Some(placement) = placement {
+            if !container_only(placement.backend) {
+                return Err((
+                    CandidateState::Unsupported,
+                    "antigravity_confinement_unqualified",
+                ));
+            }
+            check(placement, harness)?;
         }
-        check(placement, harness)?;
         return require_container(profile, harness);
     }
     if harness.harness == "opencode" {
@@ -134,13 +134,19 @@ pub fn admit_confinement(
             };
             (CandidateState::Unsupported, reason)
         })?;
-        let Some(placement) = placement else {
+        // Node-owned desktop sandboxes do not register a delegated backend.
+        // Their authenticated local route, bundle and model inventory qualify
+        // Ollama. OpenAI still requires delegated placement.
+        if let Some(placement) = placement {
+            check(placement, harness)?;
+        } else if !crate::harness_catalog::advertises_ollama(harness)
+            || harness.ollama_models.is_empty()
+        {
             return Err((
                 CandidateState::Unsupported,
                 "opencode_placement_not_advertised",
             ));
-        };
-        check(placement, harness)?;
+        }
         return require_container(profile, harness);
     }
     if profile.require_container {

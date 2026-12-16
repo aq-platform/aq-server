@@ -2,24 +2,36 @@
 //! the retained default completion policy. The AQ row is evidence, never task
 //! state; aq-graph owns completion and only its validated receipt confirms it.
 //! Attempts with a Git grant are settled by the delivery playbook.
-use super::facts;
+use super::{super::has_delivery_grant, facts};
 use super::{completion, owner::*};
-use crate::execution::authority::{self, Policy};
+use crate::execution::{
+    authority::{self, Policy, hot::HotState},
+    profiled::{Effects, Retention},
+};
 use crate::profiled_execution::managed_review;
 use crate::{AppState, error::AppError, profiled_execution::results};
-use aq_playbook_domain::delivery_decisions::Settled;
+use aq_admission::transport::ProcessOutcome;
+use aq_delivery::git_grant::{cancelled_retry_report, held_report, is_retry_report};
+use aq_machine_control::failed_checkpoint::Gap;
+use aq_playbook_domain::delivery_decisions::{Settled, record_platform_return};
 use aq_profiled_state::default_policy::{self as policy, Acceptance, Delivery, Verdict};
 use aq_profiled_state::graph_completion::{
     self, GRAPH_PERMISSION, RECEIPT_CONFLICT, VERSION_CONFLICT, terminal_conflict,
 };
 pub use aq_profiled_state::graph_completion::{AutoDisposition, AutoSettlement};
 pub use aq_profiled_state::result_reads::ReplacementFacts;
+use aq_profiled_state::result_reads::{
+    lock_hot_state, lock_settlement, owner_settled, save_hot_state,
+};
 use serde_json::{Value, json};
 use sqlx::{PgConnection, Postgres, Row, Transaction};
 use uuid::Uuid;
 
+pub(super) mod blocked_unchanged;
+pub(super) mod cancelled_retry;
 pub(super) mod checkpoint;
 pub(super) mod deliverable;
+mod evidence_only;
 pub(super) mod failed_checkpoint;
 pub(crate) mod independent;
 pub(super) mod publication_retry;
@@ -71,8 +83,8 @@ pub(crate) async fn settle_workspace_checkpoint_locked(
 /// Only a Success report is acceptable (AQ review B1). A native worker reports
 /// Success only for a harness exit it proved (exit 0 plus an explicit claim);
 /// Unknown, Failed, Expired and Cancelled go to rework, never to completion.
-fn outcome_acceptable(outcome: aq_admission::transport::ProcessOutcome) -> bool {
-    matches!(outcome, aq_admission::transport::ProcessOutcome::Success)
+fn outcome_acceptable(outcome: ProcessOutcome) -> bool {
+    matches!(outcome, ProcessOutcome::Success)
 }
 /// The retained default-completion policy, or None (no rows are written).
 fn applicable(state: &AppState, r: &results::RecordedResult) -> Option<Delivery> {
@@ -114,12 +126,10 @@ async fn settle_after_record_at(
             .await
             .map(Some);
     }
-    if super::super::has_delivery_grant(&mut *tx, r.report.binding.attempt_id).await? {
+    if has_delivery_grant(&mut *tx, r.report.binding.attempt_id).await? {
         return Ok(None);
     }
-    aq_profiled_state::result_reads::lock_settlement(&mut tx, report_id)
-        .await
-        .map_err(db)?;
+    lock_settlement(&mut tx, report_id).await.map_err(db)?;
     if let Some(receipt) = reviewed_revision::receipt(&mut tx, report_id).await?
         && managed_review::is_managed(&receipt)
     {
@@ -157,7 +167,7 @@ async fn settle_after_record_at(
     if let Some(row) = &existing {
         let s = status(row)?;
         match s.disposition {
-            AutoDisposition::Confirmed => {
+            AutoDisposition::Confirmed | AutoDisposition::EvidenceOnly => {
                 tx.commit().await.map_err(db)?;
                 return Ok(Some(s));
             }
@@ -244,6 +254,11 @@ async fn settle_after_record_at(
         Box::pin(replacement_facts_after_rework(state, report_id)).await;
         return Ok(Some(s));
     }
+    if verdict == Verdict::Complete && evidence_only::designated(state, &r) {
+        let settlement = evidence_only::record(state, &mut tx, &r, "default_policy").await?;
+        tx.commit().await.map_err(db)?;
+        return Ok(Some(settlement));
+    }
     let time = now(state)?;
     let (disposition, reason) = match verdict {
         Verdict::Rework(reason) => ("rework_required", reason),
@@ -302,6 +317,15 @@ async fn replacement_facts_after_rework(state: &AppState, report_id: Uuid) {
     }
 }
 
+async fn locked_identity(
+    state: &AppState,
+    tx: &mut Transaction<'_, Postgres>,
+    result: &results::RecordedResult,
+) -> std::result::Result<authority::AuthorityView, authority::AuthorityError> {
+    let session = &result.report.binding.session;
+    authority::load_locked(state, tx, session, Policy::IdentityOnly).await
+}
+
 /// Prove retained source and quiescent effects before replacement can release
 /// the claim, including after a verified platform interruption or a delivery hold.
 pub async fn record_replacement_facts(
@@ -321,19 +345,10 @@ pub(crate) async fn record_delivered_facts(
     state: &AppState,
     report_id: Uuid,
 ) -> Result<ReplacementFacts> {
-    use crate::execution::profiled::{Effects, Retention};
     let mut tx = begin(state).await?;
     let r = results::load_locked(state, &mut tx, report_id).await?;
-    aq_profiled_state::result_reads::lock_settlement(&mut tx, report_id)
-        .await
-        .map_err(db)?;
-    authority::load_locked(
-        state,
-        &mut tx,
-        &r.report.binding.session,
-        Policy::IdentityOnly,
-    )
-    .await?;
+    lock_settlement(&mut tx, report_id).await.map_err(db)?;
+    locked_identity(state, &mut tx, &r).await?;
     let confirmed: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM profiled_auto_settlements WHERE report_id=$1 AND disposition='confirmed')",
     )
@@ -342,35 +357,21 @@ pub(crate) async fn record_delivered_facts(
     .await
     .map_err(db)?;
     let attempt = r.report.binding.attempt_id;
-    let hot = aq_profiled_state::result_reads::lock_hot_state(&mut tx, attempt)
-        .await
-        .map_err(db)?;
+    let hot = lock_hot_state(&mut tx, attempt).await.map_err(db)?;
     let facts = if confirmed && r.is_current_report_head && hot.stop.known_stopped() {
         let mut facts = refresh_stopped_facts_locked(&mut tx, &r).await?;
         if !facts.source_retained
             && let Some(merge) = deliverable::merged_locked(&mut tx, &r).await?
         {
-            let mut hot = aq_profiled_state::result_reads::lock_hot_state(&mut tx, attempt)
-                .await
-                .map_err(db)?;
+            let mut hot = lock_hot_state(&mut tx, attempt).await.map_err(db)?;
             hot.retention = Retention::Retained {
                 receipt: reference(format!("aq.delivery-merge/{report_id}"), &merge)?,
             };
-            hot.validate_against(&r.report.binding)
-                .map_err(|_| AppError::Internal)?;
-            aq_profiled_state::result_reads::save_hot_state(&mut tx, attempt, &hot)
-                .await
-                .map_err(db)?;
-            facts.source_retained = true;
-            facts.changed = true;
+            facts = save_facts(&mut tx, &r, &hot, true).await?;
         }
         facts
     } else {
-        ReplacementFacts {
-            source_retained: matches!(hot.retention, Retention::Retained { .. }),
-            effects_quiescent: matches!(hot.effects, Effects::Quiescent { .. }),
-            changed: false,
-        }
+        current_facts(&hot, false)
     };
     tx.commit().await.map_err(db)?;
     Ok(facts)
@@ -398,15 +399,12 @@ pub(crate) async fn delivered_without_facts(
     .map_err(db)
 }
 
-pub(super) async fn refresh_stopped_facts_locked(
+pub(crate) async fn refresh_stopped_facts_locked(
     tx: &mut Transaction<'_, Postgres>,
     r: &results::RecordedResult,
 ) -> Result<ReplacementFacts> {
-    use crate::execution::profiled::{Effects, Retention};
     let attempt = r.report.binding.attempt_id;
-    let mut hot = aq_profiled_state::result_reads::lock_hot_state(tx, attempt)
-        .await
-        .map_err(db)?;
+    let mut hot = lock_hot_state(tx, attempt).await.map_err(db)?;
     let mut changed = retain_replacement_source_locked(tx, r, &mut hot).await?;
     // An unreadable effect ledger leaves the effects unknown without undoing
     // the retained source: its reads run under their own savepoint.
@@ -423,18 +421,31 @@ pub(super) async fn refresh_stopped_facts_locked(
             }
         }
     }
-    if changed {
-        hot.validate_against(&r.report.binding)
-            .map_err(|_| AppError::Internal)?;
-        aq_profiled_state::result_reads::save_hot_state(tx, attempt, &hot)
-            .await
-            .map_err(db)?;
-    }
-    Ok(ReplacementFacts {
+    save_facts(tx, r, &hot, changed).await
+}
+
+fn current_facts(hot: &HotState, changed: bool) -> ReplacementFacts {
+    ReplacementFacts {
         source_retained: matches!(hot.retention, Retention::Retained { .. }),
         effects_quiescent: matches!(hot.effects, Effects::Quiescent { .. }),
         changed,
-    })
+    }
+}
+
+async fn save_facts(
+    tx: &mut PgConnection,
+    r: &results::RecordedResult,
+    hot: &HotState,
+    changed: bool,
+) -> Result<ReplacementFacts> {
+    if changed {
+        hot.validate_against(&r.report.binding)
+            .map_err(|_| AppError::Internal)?;
+        save_hot_state(tx, r.report.binding.attempt_id, hot)
+            .await
+            .map_err(db)?;
+    }
+    Ok(current_facts(hot, changed))
 }
 
 /// Reconcile the current delivery hold supported by its recorded worker and PR outcomes.
@@ -444,22 +455,18 @@ pub async fn recover_held_for_retry(state: &AppState, task: Uuid) -> Result<()> 
         .await
         .map(drop)
 }
-/// The owner's retry also recovers a stopped failed result with a confirmed partial checkpoint
-/// and no delivery decision; the returned code names the proof that retry still misses.
+/// Owner retry also reconciles confirmed pushed source after cancellation and
+/// failed checkpoints without a delivery decision. The code names missing proof.
 pub(crate) async fn recover_held_for_retry_exact(
     state: &AppState,
     task: Uuid,
     predecessor: Option<Uuid>,
     owner_operation: Option<Uuid>,
 ) -> Result<Option<&'static str>> {
-    let report = aq_delivery::git_grant::held_report(&state.store.pool, task)
-        .await
-        .map_err(db)?;
-    let report = match report {
-        Some(_) => report,
-        None => aq_delivery::git_grant::cancelled_failed_report(&state.store.pool, task)
-            .await
-            .map_err(db)?,
+    let pool = &state.store.pool;
+    let report = match held_report(pool, task).await.map_err(db)? {
+        Some(report) => Some(report),
+        None => cancelled_retry_report(pool, task).await.map_err(db)?,
     };
     let report = match (report, predecessor, owner_operation) {
         (None, Some(attempt), Some(_)) => sqlx::query_scalar(
@@ -468,7 +475,7 @@ pub(crate) async fn recover_held_for_retry_exact(
         )
         .bind(attempt)
         .bind(task)
-        .fetch_optional(&state.store.pool)
+        .fetch_optional(pool)
         .await
         .map_err(db)?,
         _ => report,
@@ -481,17 +488,17 @@ pub(crate) async fn recover_held_for_retry_exact(
              WHERE a.task_id=$1 AND a.holds_task AND s.disposition='held' AND s.reason='graph_version_conflict'",
         )
         .bind(task)
-        .fetch_optional(&state.store.pool)
+        .fetch_optional(pool)
         .await
         .map_err(db)?,
     };
     if let Some(report) = report
-        && aq_delivery::git_grant::is_retry_report(&state.store.pool, report, predecessor)
+        && is_retry_report(pool, report, predecessor)
             .await
             .map_err(db)?
     {
         let (_, gap) = Box::pin(replacement_facts(state, report, true, owner_operation)).await?;
-        return Ok(gap.map(aq_machine_control::failed_checkpoint::Gap::code));
+        return Ok(gap.map(Gap::code));
     }
     Ok(None)
 }
@@ -500,37 +507,21 @@ async fn replacement_facts(
     state: &AppState,
     report_id: Uuid,
     owner_retry: bool,
-    _owner_operation: Option<Uuid>,
-) -> Result<(
-    ReplacementFacts,
-    Option<aq_machine_control::failed_checkpoint::Gap>,
-)> {
-    use crate::execution::{
-        authority::{self, hot::HotState},
-        profiled::{Effects, Retention},
-    };
-    use aq_machine_control::failed_checkpoint::Gap;
-    let shown = failed_checkpoint::shown_head(state, report_id, _owner_operation).await?;
+    owner_operation: Option<Uuid>,
+) -> Result<(ReplacementFacts, Option<Gap>)> {
+    let shown = failed_checkpoint::shown_head(state, report_id, owner_operation).await?;
     let mut tx = begin(state).await?;
     let r = results::load_locked(state, &mut tx, report_id).await?;
-    aq_profiled_state::result_reads::lock_settlement(&mut tx, report_id)
-        .await
-        .map_err(db)?;
-    let view = authority::load_locked(
-        state,
-        &mut tx,
-        &r.report.binding.session,
-        authority::Policy::IdentityOnly,
-    )
-    .await?;
-    // An owner can request a replacement of a proven stopped cancellation with
-    // a pinned failed result. Recheck the exact eligible report under the attempt locks.
+    lock_settlement(&mut tx, report_id).await.map_err(db)?;
+    let view = locked_identity(state, &mut tx, &r).await?;
+    let task = r.spec.task.task_id;
+    let attempt = r.report.binding.attempt_id;
+    // A cancelled head may have no publication. Recheck the pushed report or the
+    // owner's exact failed attempt under lock before reconciling its ledgers.
     let cancelled_retry = owner_retry
         && view.cancellation_id.is_some()
-        && aq_delivery::git_grant::cancelled_failed_report(&mut *tx, r.spec.task.task_id)
-            .await
-            .map_err(db)?
-            == Some(report_id);
+        && (cancelled_retry_report(&mut *tx, task).await.map_err(db)? == Some(report_id)
+            || (view.stopped && cancelled_retry::authorized(&mut tx, &r, owner_operation).await?));
     let settlement = graph_completion::lock_row(&mut tx, report_id)
         .await
         .map_err(db)?
@@ -543,7 +534,7 @@ async fn replacement_facts(
         && settlement
             .as_ref()
             .is_none_or(|s| s.disposition == AutoDisposition::Held && s.operation_id.is_none())
-        && crate::hibernation::suspended_hold(&mut tx, r.report.binding.attempt_id)
+        && crate::hibernation::suspended_hold(&mut tx, attempt)
             .await?
             .is_none();
     let reworked = match settlement {
@@ -553,137 +544,98 @@ async fn replacement_facts(
                     && s.reason.as_deref() == Some(VERSION_CONFLICT))
         }
         None if owner_retry || (!view.revoked && view.cancellation_id.is_none()) => {
-            cancelled_retry
-                || aq_delivery::git_grant::held_report(&mut *tx, r.spec.task.task_id)
-                    .await
-                    .map_err(db)?
-                    == Some(report_id)
+            cancelled_retry || held_report(&mut *tx, task).await.map_err(db)? == Some(report_id)
         }
         None => false,
     };
-    let publication_retry = match _owner_operation {
-        Some(operation) if !reworked && !platform_retry && settlement.is_none() => {
-            publication_retry::evidence(&mut tx, &r, operation).await?
+    // Only a retry without an existing settlement can introduce new rework evidence.
+    let operation =
+        owner_operation.filter(|_| !reworked && !platform_retry && settlement.is_none());
+    let publication_retry = match operation {
+        Some(op) => publication_retry::evidence(&mut tx, &r, op).await?,
+        None => None,
+    };
+    // A failed checkpoint requires a confirmed task ref head before recording any facts.
+    let checkpoint_retry = match operation {
+        Some(op) if publication_retry.is_none() && !view.revoked => {
+            failed_checkpoint::evidence(&mut tx, &r, op, shown).await?
         }
         _ => None,
     };
-    // An owner's retry of a stopped failed result that no delivery decision reached: its
-    // partial checkpoint must be the confirmed task ref head before any fact is recorded.
-    let checkpoint_retry = match _owner_operation {
-        Some(operation)
-            if !reworked
-                && !platform_retry
-                && settlement.is_none()
-                && publication_retry.is_none()
-                && !view.revoked =>
-        {
-            failed_checkpoint::evidence(&mut tx, &r, operation, shown).await?
-        }
-        _ => None,
-    };
-    let attempt = r.report.binding.attempt_id;
-    let owner_settled = aq_profiled_state::result_reads::owner_settled(&mut tx, attempt)
-        .await
-        .map_err(db)?;
-    let mut hot = aq_profiled_state::result_reads::lock_hot_state(&mut tx, attempt)
-        .await
-        .map_err(db)?;
-    let current = |hot: &HotState| ReplacementFacts {
-        source_retained: matches!(hot.retention, Retention::Retained { .. }),
-        effects_quiescent: matches!(hot.effects, Effects::Quiescent { .. }),
-        changed: false,
-    };
+    let settled_by_owner = owner_settled(&mut tx, attempt).await.map_err(db)?;
+    let mut hot = lock_hot_state(&mut tx, attempt).await.map_err(db)?;
     let (checkpoint_retry, gap) = match checkpoint_retry {
         Some(Ok(evidence)) => (Some(evidence), None),
         Some(Err(gap)) => (None, Some(gap)),
         None => (None, None),
     };
-    if !(reworked || platform_retry || publication_retry.is_some() || checkpoint_retry.is_some())
+    let cancelled_report = view.cancellation_id.is_some() && view.stopped;
+    if !(reworked
+        || platform_retry
+        || cancelled_report
+        || publication_retry.is_some()
+        || checkpoint_retry.is_some())
         || !r.is_current_report_head
         || !view.holds_task
         || !view.stopped
         || (owner_retry && (view.revoked || view.cancellation_id.is_some()) && !cancelled_retry)
         || !hot.stop.known_stopped()
-        || owner_settled
+        || settled_by_owner
     {
-        let facts = current(&hot);
+        let facts = current_facts(&hot, false);
         tx.commit().await.map_err(db)?;
         return Ok((facts, gap));
     }
     let mut changed = retain_replacement_source_locked(&mut tx, &r, &mut hot).await?;
     changed |= settle_replacement_effects_locked(&mut tx, &r, &mut hot).await?;
-    if changed {
-        hot.validate_against(&r.report.binding)
-            .map_err(|_| crate::error::AppError::Internal)?;
-        aq_profiled_state::result_reads::save_hot_state(&mut tx, attempt, &hot)
+    // A periodic evidence check can repair custody alone. Never turn this
+    // proof into an owner override, rework decision or delivery publication.
+    if !owner_retry
+        && reworked
+        && settlement.is_none()
+        && !platform_retry
+        && !view.revoked
+        && view.cancellation_id.is_none()
+        && matches!(hot.retention, Retention::Pending)
+        && matches!(hot.effects, Effects::Quiescent { .. })
+        && let Some(receipt) = blocked_unchanged::receipt(state, &mut tx, &r, &view).await?
+    {
+        hot.retention = Retention::Retained { receipt };
+        changed = true;
+    }
+    let facts = save_facts(&mut tx, &r, &hot, changed).await?;
+    // Only a checkpoint retry reports which replacement proof is still missing.
+    let gap = match checkpoint_retry {
+        Some(_) if !facts.source_retained => Some(Gap::SourceMissing),
+        Some(_) if !facts.effects_quiescent => Some(Gap::EffectsOutstanding),
+        _ => gap,
+    };
+    if facts.source_retained && facts.effects_quiescent {
+        // These proofs are mutually exclusive. Only platform retries also return
+        // the report to delivery, including when the rework was already recorded.
+        let retry = if platform_retry {
+            let evidence = json!({"policy_actor":ACTOR,"decided_by":"platform_retry","report":r.receipt_artifact});
+            Some((aq_machine_control::platform_retry::REASON, evidence))
+        } else if let Some(evidence) = publication_retry {
+            Some((publication_retry::REASON, evidence))
+        } else {
+            checkpoint_retry.map(|e| (failed_checkpoint::REASON, e))
+        };
+        if let Some((reason, evidence)) = retry {
+            let time = now(state)?;
+            let decision = (ACTOR, "rework_required", reason);
+            let recorded = graph_completion::record_noncompletion(
+                &mut tx, report_id, attempt, decision, &evidence, time,
+            )
             .await
             .map_err(db)?;
-    }
-    let facts = ReplacementFacts {
-        changed,
-        ..current(&hot)
-    };
-    if let Some(evidence) = publication_retry
-        && facts.source_retained
-        && facts.effects_quiescent
-    {
-        graph_completion::record_noncompletion(
-            &mut tx,
-            report_id,
-            attempt,
-            (ACTOR, "rework_required", publication_retry::REASON),
-            &evidence,
-            now(state)?,
-        )
-        .await
-        .map_err(db)?
-        .ok_or(AppError::Internal)?;
-    }
-    // Recorded only with the source retained and the complete effect ledger final, so the
-    // successor receives exactly the confirmed checkpoint; nothing is published or completed.
-    let gap = match checkpoint_retry {
-        Some(evidence) if facts.source_retained && facts.effects_quiescent => {
-            graph_completion::record_noncompletion(
-                &mut tx,
-                report_id,
-                attempt,
-                (ACTOR, "rework_required", failed_checkpoint::REASON),
-                &evidence,
-                now(state)?,
-            )
-            .await
-            .map_err(db)?
-            .ok_or(AppError::Internal)?;
-            None
-        }
-        Some(_) if !facts.source_retained => Some(Gap::SourceMissing),
-        Some(_) => Some(Gap::EffectsOutstanding),
-        None => gap,
-    };
-    if platform_retry && facts.source_retained && facts.effects_quiescent {
-        let reason = aq_machine_control::platform_retry::REASON;
-        let evidence =
-            json!({"policy_actor":ACTOR,"decided_by":"platform_retry","report":r.receipt_artifact});
-        let time = now(state)?;
-        let _ = graph_completion::record_noncompletion(
-            &mut tx,
-            report_id,
-            attempt,
-            (ACTOR, "rework_required", reason),
-            &evidence,
-            time,
-        )
-        .await
-        .map_err(db)?;
-        if super::super::has_delivery_grant(&mut *tx, attempt).await? {
-            aq_playbook_domain::delivery_decisions::record_platform_return(
-                &mut tx,
-                r.spec.task.task_id,
-                report_id,
-                time,
-            )
-            .await
-            .map_err(|_| crate::error::AppError::Internal)?;
+            if !platform_retry {
+                recorded.ok_or(AppError::Internal)?;
+            } else if has_delivery_grant(&mut *tx, attempt).await? {
+                record_platform_return(&mut tx, task, report_id, time)
+                    .await
+                    .map_err(|_| AppError::Internal)?;
+            }
         }
     }
     tx.commit().await.map_err(db)?;
@@ -693,15 +645,14 @@ async fn replacement_facts(
 async fn retain_replacement_source_locked(
     tx: &mut Transaction<'_, Postgres>,
     r: &results::RecordedResult,
-    hot: &mut crate::execution::authority::hot::HotState,
+    hot: &mut HotState,
 ) -> Result<bool> {
-    use crate::execution::profiled::Retention;
     let attempt = r.report.binding.attempt_id;
     let report_id = r.report.report_id;
     if matches!(hot.retention, Retention::Retained { .. }) {
         return Ok(false);
     }
-    let enrolled = super::super::has_delivery_grant(&mut **tx, attempt).await?;
+    let enrolled = has_delivery_grant(&mut **tx, attempt).await?;
     if enrolled
         && let Some(pushed) = aq_delivery::git_grant::pushed_of(&mut **tx, report_id)
             .await
@@ -743,9 +694,8 @@ async fn retain_replacement_source_locked(
 async fn settle_replacement_effects_locked(
     tx: &mut Transaction<'_, Postgres>,
     r: &results::RecordedResult,
-    hot: &mut crate::execution::authority::hot::HotState,
+    hot: &mut HotState,
 ) -> Result<bool> {
-    use crate::execution::profiled::Effects;
     let report_id = r.report.report_id;
     if matches!(hot.effects, Effects::Quiescent { .. }) {
         return Ok(false);
@@ -794,10 +744,7 @@ async fn evaluate_locked(
     let unchanged = matches!(source, Some((_, _, false)));
     let conclusion = r.report.conclusion.as_str();
     let claimed = aq_profiled_state::claim::claims_changes(conclusion);
-    let failed = matches!(
-        r.report.outcome,
-        aq_admission::transport::ProcessOutcome::Failed
-    );
+    let failed = matches!(r.report.outcome, ProcessOutcome::Failed);
     let attributable = r.is_current_report_head && v.cancellation_id.is_none() && !v.revoked;
     let agent_blocked = failed && attributable && aq_profiled_state::claim::blocked(conclusion);
     let mut verdict = policy::evaluate(&policy::Gate {
@@ -1028,13 +975,7 @@ async fn dispatch(
     }
     let mut tx = begin(state).await?;
     // The result admission path also takes these locks before the settlement row.
-    authority::load_locked(
-        state,
-        &mut tx,
-        &result.report.binding.session,
-        Policy::IdentityOnly,
-    )
-    .await?;
+    locked_identity(state, &mut tx, result).await?;
     let current = graph_completion::lock_row(&mut tx, report_id)
         .await
         .map_err(db)?
@@ -1126,25 +1067,15 @@ async fn playbook_locked<'a>(
 )> {
     let mut tx = begin(state).await?;
     let r = results::load_locked(state, &mut tx, report_id).await?;
-    if require_grant
-        && !super::super::has_delivery_grant(&mut *tx, r.report.binding.attempt_id).await?
-    {
+    if require_grant && !has_delivery_grant(&mut *tx, r.report.binding.attempt_id).await? {
         return Err(conflict());
     }
-    aq_profiled_state::result_reads::lock_settlement(&mut tx, report_id)
-        .await
-        .map_err(db)?;
+    lock_settlement(&mut tx, report_id).await.map_err(db)?;
     let existing = graph_completion::lock_row(&mut tx, report_id)
         .await
         .map_err(db)?;
-    let v = authority::load_locked(
-        state,
-        &mut tx,
-        &r.report.binding.session,
-        Policy::IdentityOnly,
-    )
-    .await?;
-    let hot = aq_profiled_state::result_reads::lock_hot_state(&mut tx, r.report.binding.attempt_id)
+    let v = locked_identity(state, &mut tx, &r).await?;
+    let hot = lock_hot_state(&mut tx, r.report.binding.attempt_id)
         .await
         .map_err(db)?;
     let fenced = r.is_current_report_head
@@ -1227,6 +1158,7 @@ pub(super) async fn complete_at(
 ) -> Result<Settled> {
     let settled = |s: &AutoSettlement| match s.disposition {
         AutoDisposition::Confirmed => Settled::Completed,
+        AutoDisposition::EvidenceOnly => Settled::EvidenceOnly,
         AutoDisposition::Prepared | AutoDisposition::Possible => Settled::Pending,
         AutoDisposition::Held | AutoDisposition::ReworkRequired => Settled::Stale,
     };
@@ -1278,7 +1210,7 @@ pub(super) async fn complete_at(
             }) {
                 return Err(conflict());
             }
-        } else if !super::super::has_delivery_grant(&mut *tx, r.report.binding.attempt_id).await? {
+        } else if !has_delivery_grant(&mut *tx, r.report.binding.attempt_id).await? {
             return Err(conflict());
         }
     }
@@ -1322,6 +1254,11 @@ pub(super) async fn complete_at(
     }
     if let Some(receipt) = &correction {
         reviewed_revision::check_basis(state, &mut tx, &r, receipt).await?;
+    }
+    if evidence_only::designated(state, &r) {
+        evidence_only::record(state, &mut tx, &r, "playbook").await?;
+        tx.commit().await.map_err(db)?;
+        return Ok(Settled::EvidenceOnly);
     }
     let overlap = correction
         .as_ref()
@@ -1408,6 +1345,17 @@ async fn return_once(state: &AppState, report_id: Uuid, reason: &str) -> Result<
         .as_ref()
         .is_none_or(|s| s.disposition == AutoDisposition::Held);
     let reworked = existing.is_some_and(|s| s.disposition == AutoDisposition::ReworkRequired);
+    if !reworked
+        && aq_machine_control::owner_retry::single_start_lineage(
+            &mut tx,
+            r.spec.task.task_id,
+            r.report.binding.attempt_id,
+        )
+        .await
+        .map_err(db)?
+    {
+        return Ok(Settled::Stale);
+    }
     let expired = reason == aq_playbook_domain::delivery_decisions::HOLD_EXPIRED;
     if expired
         && aq_machine_control::holds::owner_gate(&mut tx, r.spec.task.task_id)
@@ -1482,9 +1430,23 @@ async fn return_once(state: &AppState, report_id: Uuid, reason: &str) -> Result<
         {
             return Ok(Settled::Stale);
         }
-        let evidence = json!({"policy_actor": ACTOR, "decided_by": "playbook", "decision": "work.return", "reason": reason, "report": r.receipt_artifact, "expired_hold_reason": if expired { held_as.as_deref() } else { None }});
+        // Read current eligibility only after the historical result and custody
+        // fences. An obsolete harness is final rework, never a pending error.
+        let manifest: Option<sqlx::types::Json<aq_session_protocol::LaunchManifest>> = sqlx::query_scalar(
+            "SELECT l.launch_manifest FROM profiled_launches l JOIN profiled_v2_proposals p USING(attempt_id) WHERE l.attempt_id=$1 AND p.proposal#>>'{policy,schema_version}'='3'",
+        ).bind(r.report.binding.attempt_id).fetch_optional(&mut *tx).await.map_err(db)?;
+        let refusal = manifest
+            .as_ref()
+            .and_then(|m| aq_admission::long_return_refusal(&m.0));
+        let settlement_reason = refusal.as_ref().map_or(reason, |r| r.code);
+        let mut evidence = json!({"policy_actor": ACTOR, "decided_by": "playbook", "decision": "work.return", "reason": settlement_reason, "report": r.receipt_artifact, "expired_hold_reason": if expired { held_as.as_deref() } else { None }});
+        if let Some(refusal) = refusal {
+            evidence["requested_reason"] = json!(reason);
+            evidence["return_fallback"] = json!(refusal);
+            evidence["detail"] = json!(refusal.detail());
+        }
         sqlx::query("INSERT INTO profiled_auto_settlements(report_id,attempt_id,policy_actor,disposition,reason,evidence,created_at_ms,updated_at_ms) VALUES($1,$2,$3,'rework_required',$4,$5,$6,$6) ON CONFLICT(report_id) DO UPDATE SET disposition=EXCLUDED.disposition,reason=EXCLUDED.reason,evidence=EXCLUDED.evidence,updated_at_ms=EXCLUDED.updated_at_ms")
-            .bind(report_id).bind(r.report.binding.attempt_id).bind(ACTOR).bind(reason).bind(evidence).bind(now(state)?)
+            .bind(report_id).bind(r.report.binding.attempt_id).bind(ACTOR).bind(settlement_reason).bind(evidence).bind(now(state)?)
             .execute(&mut *tx).await.map_err(db)?;
     }
     tx.commit().await.map_err(db)?;

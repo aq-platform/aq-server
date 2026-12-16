@@ -2,6 +2,8 @@
 //! execution registration; no legacy/native execution grant is manufactured.
 use super::*;
 use aq_observation_admission::{self as contract, Access, Owner, Receipt, Reply, Request, Status};
+
+pub(super) mod recovery;
 fn digest<T: Serialize>(body: &T) -> Result<Digest> {
     Ok(Digest::of(
         &serde_json::to_vec(body).map_err(|_| Error::Invalid)?,

@@ -802,6 +802,7 @@ mod tests {
         let project = project(project_id, repository, 7, workspace).unwrap();
         let config = aq_server::project_bindings::domain::ProjectConfig {
             worker_groups: BTreeMap::from([(GROUP.into(), vec![Uuid::new_v4()])]),
+            ..Default::default()
         };
         project.validate(&config).unwrap();
         let mut invalid = project.clone();

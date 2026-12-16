@@ -14,7 +14,8 @@ pub const ACTORLESS_LINEAGE: &str = "actorless_lineage";
 pub const RECORDED_POLICY_RETRY_SQL: &str =
     "(s.disposition='rework_required' AND s.evidence->>'owner_operation_id' IS NULL
       AND NULLIF(btrim(s.reason),'') IS NOT NULL
-      AND (s.reason<>'hold_expired' OR s.evidence->>'expired_hold_reason' IS NOT NULL)
+      AND (COALESCE(s.evidence->>'requested_reason',s.reason)<>'hold_expired'
+           OR s.evidence->>'expired_hold_reason' IS NOT NULL)
       AND CASE WHEN s.evidence->>'decision'='work.return' THEN
         d.decision='returned' AND d.reason=s.reason
       ELSE s.policy_actor='aq.settlement.default-policy@1' END)";
@@ -43,7 +44,8 @@ enum RunStart {
     Unattended,
     /// An owner action or a recorded retry policy authorized this launch.
     Authorized,
-    /// Delivery or settlement returned the predecessor's result for rework
+    /// Delivery or settlement returned the predecessor's result for rework,
+    /// or the replacement owner released a failed execution,
     /// and the replacement started without an action of its own: the run
     /// carries whatever authorized the predecessor.
     Recovered(Uuid),
@@ -54,6 +56,9 @@ enum RunStart {
 /// A wait handoff continues the same run. Every other successor needs an
 /// owner action or a recorded automatic policy decision. Legacy rework rows
 /// without the policy's full evidence continue the predecessor's lineage.
+/// Execution recovery can leave a replacement release without a settlement;
+/// when a result exists, that release also continues the predecessor's
+/// authorization instead of granting a new action or resetting its budget.
 async fn actorless(db: &mut PgConnection, task: Uuid, attempt: Uuid) -> sqlx::Result<bool> {
     let mut seen = std::collections::HashSet::new();
     let mut current = attempt;
@@ -106,7 +111,8 @@ async fn run_start(db: &mut PgConnection, task: Uuid, attempt: Uuid) -> sqlx::Re
                AND (s.receipt->>'recorded_at_ms')::bigint < l.offer_expires_at_ms
            ) OR EXISTS(
              SELECT 1 FROM profiled_replacement_releases r
-             WHERE r.attempt_id=pr.attempt_id AND r.recorded_at_ms<l.offer_expires_at_ms
+             WHERE r.attempt_id=pr.attempt_id AND r.task_id=$1
+               AND r.recorded_at_ms<l.offer_expires_at_ms
                AND NOT EXISTS(SELECT 1 FROM profiled_result_heads h WHERE h.attempt_id=pr.attempt_id)
            ) OR EXISTS(
              SELECT 1 FROM checkpoint_continuation_requests c WHERE c.predecessor=pr.attempt_id
@@ -117,11 +123,15 @@ async fn run_start(db: &mut PgConnection, task: Uuid, attempt: Uuid) -> sqlx::Re
              LEFT JOIN delivery_decisions d ON d.result_id=s.report_id AND d.task_id=$1
              WHERE h.attempt_id=pr.attempt_id AND s.updated_at_ms<l.offer_expires_at_ms
                AND {RECORDED_POLICY_RETRY_SQL}
-           )), EXISTS(
+           )), (EXISTS(
              SELECT 1 FROM profiled_auto_settlements s
              WHERE s.attempt_id=pr.attempt_id AND s.disposition='rework_required'
                AND s.updated_at_ms < l.offer_expires_at_ms
-           )
+           ) OR EXISTS(
+             SELECT 1 FROM profiled_replacement_releases r
+             WHERE r.attempt_id=pr.attempt_id AND r.task_id=$1
+               AND r.recorded_at_ms < l.offer_expires_at_ms
+           ))
            FROM lineage JOIN profiled_launches l USING(attempt_id)
            JOIN execution_attempts a USING(attempt_id)
            LEFT JOIN LATERAL (
