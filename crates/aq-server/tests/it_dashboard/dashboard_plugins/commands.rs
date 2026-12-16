@@ -9,6 +9,18 @@ const OWNER: &str = "owner@example.test";
 const VIEWER: &str = "viewer@example.test";
 const COMMAND: &str = "ext.test.ping";
 
+#[derive(Clone, Default)]
+struct LogWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+impl std::io::Write for LogWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 async fn post(
     app: &Router,
     base: &str,
@@ -212,6 +224,14 @@ async fn authorization_precedes_allowlist_and_never_starts_refused_children() {
 
 #[tokio::test]
 async fn exact_response_table_replay_keys_deadline_and_dropped_events() {
+    let log = LogWriter::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .without_time()
+        .with_writer(move || writer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
     for base in ["", "/aq/team"] {
         let files = Packages::new();
         files.combined();
@@ -316,6 +336,7 @@ async fn exact_response_table_replay_keys_deadline_and_dropped_events() {
             ("invalid_event", StatusCode::OK, ok.clone()),
             ("host_event", StatusCode::OK, ok.clone()),
         ] {
+            log.0.lock().unwrap().clear();
             let result = post(
                 &app,
                 base,
@@ -326,6 +347,23 @@ async fn exact_response_table_replay_keys_deadline_and_dropped_events() {
             )
             .await;
             assert_eq!(result, (status, expected), "mode {mode}");
+            // Even contract-invalid output must log its discarded events.
+            let count = match mode {
+                "invalid_event" | "host_event" => 2,
+                "ok" | "refused" | "wrong_outcome" | "wrong_output" | "oversized" => 1,
+                _ => 0,
+            };
+            let logs = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+            let dropped: Vec<_> = logs
+                .lines()
+                .filter(|line| line.contains("dashboard plugin events dropped"))
+                .collect();
+            assert_eq!(dropped.len(), usize::from(count > 0), "{mode}: {logs}");
+            if count > 0 {
+                assert!(dropped[0].contains("plugin=test"), "{logs}");
+                assert!(dropped[0].contains("command=ext.test.ping"), "{logs}");
+                assert!(dropped[0].contains(&format!("count={count}")), "{logs}");
+            }
         }
         for mode in ["crash", "timeout"] {
             assert_eq!(

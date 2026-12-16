@@ -22,7 +22,10 @@ cargo fmt --all --check
 The command tests check authentication, Owner and project authorization, CSRF,
 the startup allowlist and the absence of a child process on refusal. They also
 check the command deadline, replay and separation of keys, failure responses
-and the absence of dashboard events in the playbook outbox.
+and the absence of dashboard events in the playbook outbox. Check that
+discarded events produce a warning naming the plugin, command and count
+even for contract-invalid output. A malformed transport response has no
+events to discard.
 
 The playbook tests exercise trigger replay after the engine commits an event
 before AQ acknowledges it. With project assignments enabled, the driver must
