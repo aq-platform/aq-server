@@ -9,7 +9,8 @@ WITH candidates AS (
 SELECT CASE WHEN value#>>'{status,kind}'='escalated' THEN 'global_supervisor'
             ELSE value#>>'{owner,kind}' END,
        CASE WHEN direct THEN value#>>'{cause,state}' ELSE 'upstream' END,
-       (value->>'next_check_ms')::bigint
+       (value->>'next_check_ms')::bigint,
+       CASE WHEN direct THEN (value#>>'{cause,since_ms}')::bigint END
 FROM candidates
 WHERE direct OR (value->'affected'->($2::text)->>'project'=$1
                  AND value->'affected'->($2::text)->>'state'='waiting')

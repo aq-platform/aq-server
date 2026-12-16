@@ -2119,6 +2119,21 @@
                     "minLength": 1,
                     "maxLength": 96
                   },
+                  "last_checked_at": {
+                    "type": "string",
+                    "format": "date-time",
+                    "description": "Last completed evidence check for the current attempt."
+                  },
+                  "last_progress_at": {
+                    "type": "string",
+                    "format": "date-time",
+                    "description": "Latest recorded stop, current result or verified merge for this attempt. Polls do not advance it."
+                  },
+                  "blocked_since": {
+                    "type": "string",
+                    "format": "date-time",
+                    "description": "Recorded start of the current hold, when available."
+                  },
                   "next_check_at": {
                     "type": "string",
                     "format": "date-time"

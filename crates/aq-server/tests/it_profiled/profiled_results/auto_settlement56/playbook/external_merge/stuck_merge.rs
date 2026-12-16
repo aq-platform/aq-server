@@ -156,7 +156,55 @@ async fn revision_review_includes_the_current_report_and_only_its_own_verified_m
         .bind(Uuid::new_v4()).bind(Uuid::new_v4()).bind(id.task_id).bind(id.attempt_id).bind(id.report_id)
         .bind(&id.head).bind("a".repeat(40)).bind(MERGED_AT).execute(&c.pool).await.unwrap();
     assert!(!gate().await.get::<String, _>("evidence").contains("#999"));
+    use serde_json::json;
+    let now = NOW as i64;
+    sqlx::query("INSERT INTO task_attempt_recovery(project_id,project_revision,task_id,attempt_id,blocker,owner,action,next_check_at_ms,last_checked_at_ms)
+        SELECT project_id,revision,$2,$3,'replacement_project_revision_changed','project_supervisor','review_project_revision',$4,$5
+        FROM project_execution_bindings WHERE project_id=$1")
+        .bind(id.project_id).bind(id.task_id).bind(id.attempt_id).bind(now+1000).bind(now-1000)
+        .execute(&c.pool).await.unwrap();
+    let finding = json!({
+        "cause":{"mechanism":"hold_review","project":id.project_id,"task":id.task_id,
+                 "state":"merged_graph_version_conflict","since_ms":100},
+        "owner":{"kind":"project_supervisor"}, "status":{"kind":"escalated"},
+        "next_check_ms":now+5000
+    });
+    sqlx::query(
+        "INSERT INTO supervisor_followthrough(singleton,ledger) VALUES(true,$1)
+        ON CONFLICT(singleton) DO UPDATE SET ledger=excluded.ledger",
+    )
+    .bind(json!({"findings":{"review":finding}}))
+    .execute(&c.pool)
+    .await
+    .unwrap();
+    let read = || async {
+        aq_human_work::recovery::read(&c.pool, id.project_id, id.task_id, now, true)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let pending = read().await;
+    assert_eq!(pending["action"], "review_project_revision");
+    assert_eq!(pending["blocked_since"], "1970-01-01T00:00:01.000Z");
+    assert!(pending["last_checked_at"].is_string());
     c.running_playbook_merge().await;
+    let merged = read().await;
+    assert_eq!(
+        merged["action"],
+        "review_merged_work_against_current_task_version"
+    );
+    assert_eq!(merged["owner"], "global_supervisor");
+    assert_ne!(merged["next_check_at"], pending["next_check_at"]);
+    assert!(merged["last_progress_at"].is_string());
+    sqlx::query("UPDATE task_attempt_recovery SET last_checked_at_ms=$2 WHERE attempt_id=$1")
+        .bind(id.attempt_id)
+        .bind(now)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    let polled = read().await;
+    assert_eq!(polled["last_progress_at"], merged["last_progress_at"]);
+    assert_ne!(polled["last_checked_at"], merged["last_checked_at"]);
     let after = gate().await;
     assert_eq!(
         after.get::<String, _>("reason"),
