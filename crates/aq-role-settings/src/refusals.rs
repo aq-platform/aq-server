@@ -1,4 +1,4 @@
-//! Why the last offer of a task was refused before any attempt existed
+//! Why the last offer of a task was refused
 //! (spec 0014 §6.1): the startup text is over its byte limit, or the
 //! environment has no platform text. The offer path records it; the work
 //! read lists it as a readiness reason, the way a missing level is listed.
@@ -13,6 +13,12 @@ use uuid::Uuid;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "code", rename_all = "snake_case", deny_unknown_fields)]
 pub enum OfferRefusal {
+    /// A failed result held by delivery policy needs its retained retry evidence.
+    PolicyRetryInputMissing {
+        input_key: String,
+        policy_id: String,
+        policy_digest: String,
+    },
     /// A bounded Graph Context omitted relationships; no offer can be composed.
     ContextTruncated,
     /// A schema-3 node cannot serve the selected CLI from a verified bundle.
@@ -299,6 +305,7 @@ impl SourceFailure {
 impl OfferRefusal {
     pub fn code(&self) -> &'static str {
         match self {
+            Self::PolicyRetryInputMissing { .. } => "policy_retry_input_missing",
             Self::ContextTruncated => "context_truncated",
             Self::NodeHarnessBundleUnavailable { .. } => "node_harness_bundle_unavailable",
             Self::NodeOpenCodeRouteUnavailable { .. } => "node_opencode_route_unavailable",
@@ -332,6 +339,13 @@ impl OfferRefusal {
     }
     pub fn message(&self) -> String {
         match self {
+            Self::PolicyRetryInputMissing {
+                input_key,
+                policy_id,
+                policy_digest,
+            } => format!(
+                "Missing retry input `{input_key}` required by check `{policy_id}` (digest {policy_digest}). Use task.retry to prepare retained failed-result evidence."
+            ),
             Self::NodeHarnessBundleUnavailable {
                 machine,
                 cli,

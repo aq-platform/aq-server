@@ -131,8 +131,12 @@ impl TaskWork<'_> {
         }
     }
     async fn offer_hold(&self, open: bool, execution: &Value, raw: &Value) -> Option<Value> {
-        if !open || !execution.is_null() || !crate::role_settings::tables(self.state) {
+        if !open || !crate::role_settings::tables(self.state) {
             return None;
+        }
+        if !execution.is_null() {
+            let reason = aq_role_settings::refusals::shown(self.pool, self.id).await?;
+            return (reason["code"] == "policy_retry_input_missing").then_some(reason);
         }
         if let Err(error) =
             super::offer_waits::refresh(self.state, &self.record.binding, self.id, raw).await

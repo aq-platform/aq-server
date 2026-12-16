@@ -24,11 +24,47 @@ const EFFECTS: &str = "policy_retry_effects_outstanding";
 const TOO_LARGE: &str = "policy_retry_patch_exceeds_budget";
 const PATCH_UNAVAILABLE: &str = "policy_retry_patch_unavailable";
 
+// This is the built-in failed-result custody check, not a route-authored policy.
+const RETRY_CHECK: &str = "aq.policy-retry-partial-result.v1";
+const RETRY_RULE: &[u8] = b"own prior failed attempt held by delivery policy requires retained context, original task content, and approved retained_local_integrations.plan";
+
+pub(super) fn missing_reason(input_key: &str) -> String {
+    let refusal = aq_role_settings::refusals::OfferRefusal::PolicyRetryInputMissing {
+        input_key: input_key.into(),
+        policy_id: RETRY_CHECK.into(),
+        policy_digest: Digest::of(RETRY_RULE).as_str().into(),
+    };
+    serde_json::to_string(&refusal).expect("retry refusal serializes")
+}
+
+fn missing(input_key: &str) -> AppError {
+    AppError::Conflict(missing_reason(input_key))
+}
+
+pub(super) async fn record_refusal(state: &AppState, project: Uuid, task: Uuid, reason: &str) {
+    if let Ok(refusal @ aq_role_settings::refusals::OfferRefusal::PolicyRetryInputMissing { .. }) =
+        serde_json::from_str(reason)
+    {
+        aq_role_settings::refusals::record(
+            &state.store.pool,
+            aq_role_settings::refusals::RefusedTask { project, task },
+            &refusal,
+            (state.clock)().timestamp_millis(),
+        )
+        .await;
+    }
+}
+
 fn refused(code: &'static str) -> AppError {
     AppError::Conflict(code.into())
 }
 
 pub(crate) fn refusal_code(reason: &str) -> Option<&'static str> {
+    if let Ok(aq_role_settings::refusals::OfferRefusal::PolicyRetryInputMissing { .. }) =
+        serde_json::from_str(reason)
+    {
+        return Some(NEEDS_RETRY);
+    }
     [
         MISSING,
         MISMATCH,
@@ -316,9 +352,9 @@ async fn evidence(
     };
     let context = settlement::retained_context(tx, result)
         .await
-        .ok_or_else(|| refused(NEEDS_RETRY))?;
+        .ok_or_else(|| missing("task_context"))?;
     let original_content = aq_profiled_state::task_content::of_snapshot(&context, &spec.task)
-        .ok_or_else(|| refused(NEEDS_RETRY))?;
+        .ok_or_else(|| missing("evidence.original_content"))?;
     Ok(Evidence {
         project: spec.source.project_id,
         project_revision: spec.source.project_revision,
@@ -439,7 +475,7 @@ pub(super) async fn record(
             Err(refused(MISMATCH))
         };
     };
-    let input = input.ok_or_else(|| refused(NEEDS_RETRY))?;
+    let input = input.ok_or_else(|| missing("retained_local_integrations.plan"))?;
     if input.evidence.report != report || owner_operation != Some(input.operation) {
         return Err(refused(MISMATCH));
     }
@@ -506,15 +542,18 @@ pub(super) async fn record(
 pub(super) async fn active(
     conn: &mut PgConnection,
     task: Uuid,
-    predecessor: Uuid,
+    predecessor: Option<Uuid>,
 ) -> Result<Option<Active>, AppError> {
+    let Some(predecessor) = predecessor else {
+        return Ok(None);
+    };
     let Some(report) = report_of(conn, task, predecessor).await? else {
         return Ok(None);
     };
     stored(conn, task, predecessor, report)
         .await?
         .map(Some)
-        .ok_or_else(|| refused(NEEDS_RETRY))
+        .ok_or_else(|| missing("retained_local_integrations.plan"))
 }
 
 async fn stored(
@@ -648,7 +687,7 @@ pub(super) async fn fence(
     generation: u64,
     pin: Option<&Digest>,
 ) -> Result<(), AppError> {
-    let active = active(conn, task, predecessor).await?;
+    let active = active(conn, task, Some(predecessor)).await?;
     if active.as_ref().map(|retry| &retry.pin) != pin
         || active.is_some_and(|retry| retry.input.evidence.attempt_generation >= generation)
     {
