@@ -422,7 +422,24 @@ async fn real_example_discovery_module_and_child_match_shared_acceptance_fixture
                 expected
             );
         }
-        assert_eq!(calls(&files, "example").len(), 2);
+        let observed = calls(&files, "example");
+        assert_eq!(observed.len(), 2, "replay still invokes the real child");
+        let key = aq_playbook_host::model::digest(&(
+            "dashboard",
+            project,
+            "ext.example.lookup",
+            "example-lookup-1",
+        ))
+        .unwrap();
+        for call in observed {
+            assert_eq!(call["protocol"], "aq.plugin/1");
+            assert_eq!(call["command"], "ext.example.lookup");
+            assert_eq!(call["project_id"], json!(project));
+            assert_eq!(call["input"], json!({"reference":"AQ-23"}));
+            assert_eq!(call["deadline_ms"], 1000);
+            assert_eq!(call["idempotency_key"], key);
+            assert_ne!(call["idempotency_key"], "example-lookup-1");
+        }
         assert_eq!(
             request(
                 &app,
