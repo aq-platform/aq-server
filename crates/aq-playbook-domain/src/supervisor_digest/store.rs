@@ -475,8 +475,32 @@ pub async fn gather(
             .map_err(|_| Error::Unknown)?;
         worker_slots.push((node, view.observation_key(), view.observation_detail()));
     }
+    use aq_stall_ladder::followthrough::{Ledger, Status, holds};
+    let mut escalated = Vec::new();
+    if let Some((bytes, paused)) = sqlx::query_as::<_, (Vec<u8>, Vec<Uuid>)>(
+        "SELECT convert_to(ledger::text,'UTF8'), ARRAY(SELECT task_id FROM question_decisions
+         WHERE state='pending' AND task_id IS NOT NULL
+         UNION SELECT task_id FROM human_decision_requests JOIN review_subjects USING(subject_digest)
+         WHERE state='pending') FROM supervisor_followthrough WHERE singleton"
+    ).fetch_optional(&mut *db).await?
+        && let Ok(ledger) = Ledger::from_bytes(&bytes).inspect_err(|e| tracing::warn!(%e, "hold reviews unavailable for digest"))
+    {
+        for f in ledger.findings.values() {
+            let c = &f.cause;
+            if holds::reviewing(f) && f.status == Status::Escalated
+                && reached(now, bound(f.opened_at_ms), limits.digest_stale_finding_ms)
+                && !reached(now, bound(f.next_check_ms), limits.digest_stale_finding_ms)
+                && !paused.contains(&c.task) && crate::hold_notice::actionable(&c.state)
+            {
+                escalated.push(finding(Signal::Hold, clean(&c.state), Some(c.project), f.id.to_string(),
+                    (1, bound(c.since_ms)), format!("project {}, task {}, review {}, {} affected. {}",
+                    c.project, c.task, f.id, f.affected.len(), f.next_action)));
+            }
+        }
+    }
     tx.commit().await?;
     Ok(Sources {
+        escalated,
         worker_slots,
         default_branch_checks,
         active,
@@ -640,20 +664,22 @@ async fn compose_one<E: Debug>(
         return Ok(None);
     }
     let global = scope == Scope::Global;
-    // Changed project digests commit with their inbox mail. Later silent
-    // compositions preserve that identity after retention drops the delivery row.
+    // Compositions track changes even after retention. Only an acknowledged
+    // Global delivery can be due for a reminder. Never pile up unread copies.
     let (last, previous_digest, sent_at): (Option<i64>, Option<String>, Option<i64>) =
         sqlx::query_as(
-            "SELECT (SELECT max(composed_at_ms) FROM supervisor_digests WHERE conversation_id=$1), \
-         (SELECT findings_digest FROM supervisor_digests WHERE conversation_id=$1 \
-          AND (NOT $2 OR message_id IS NOT NULL) ORDER BY composed_at_ms DESC LIMIT 1), \
-         (SELECT max(composed_at_ms) FROM supervisor_digests WHERE conversation_id=$1 \
-          AND $2 AND message_id IS NOT NULL)",
+            "SELECT d.composed_at_ms, d.findings_digest,
+              (SELECT CASE WHEN r.message_id IS NOT NULL THEN m.created_at_ms END
+               FROM supervisor_conversation_ids i JOIN mailbox_messages m ON m.thread_id=i.inbox_id
+               LEFT JOIN supervisor_inbox_receipts r USING(message_id)
+               WHERE $2 AND i.conversation_id=$1 AND m.sender='{\"kind\":\"system\",\"component\":\"digest\"}'::jsonb
+               ORDER BY m.created_at_ms DESC, m.cursor DESC LIMIT 1)
+             FROM supervisor_digests d WHERE d.conversation_id=$1 ORDER BY d.composed_at_ms DESC LIMIT 1",
         )
         .bind(conversation)
         .bind(global)
-        .fetch_one(&mut *tx)
-        .await?;
+        .fetch_optional(&mut *tx)
+        .await?.unwrap_or_default();
     if last.is_some_and(|last| now.saturating_sub(last) < bound(settings.limits.digest_interval_ms))
     {
         return Ok(None);

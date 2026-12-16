@@ -209,6 +209,7 @@ pub struct Sources {
     pub failures: Vec<StepFailures>,
     pub running: Vec<RunningOperation>,
     pub holds: Vec<Hold>,
+    pub escalated: Vec<Finding>,
     pub unstarted: Vec<UnstartedOffer>,
     /// Oldest first.
     pub capacity: Vec<CapacityMinute>,
@@ -385,6 +386,15 @@ pub fn compose(scope: Scope, now: i64, settings: &Settings, sources: &Sources) -
     if scope == Scope::Global {
         // Keep the missing input visible globally even for a supervised project.
         retry_input_findings(&mut out, sources, &|project| supervised.contains(&project));
+        // The project already received the original hold. Once Global owns
+        // its review, a project count alone cannot identify the stuck task.
+        out.extend(
+            sources
+                .escalated
+                .iter()
+                .filter(|f| f.project.is_some_and(|p| supervised.contains(&p)))
+                .cloned(),
+        );
         fleet_findings(&mut out, now, settings, sources);
         supervisor_findings(&mut out, now, &settings.limits, sources);
         project_counts(&mut out, now, settings, sources);
