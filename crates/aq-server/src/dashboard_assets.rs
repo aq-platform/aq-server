@@ -2,9 +2,8 @@
 mod manifest;
 use crate::{AppState, authz::CurrentUser, error::AppError};
 use anyhow::{Context, Result, ensure};
-use aq_dashboard_contract::release_manifest::assets::{
-    self, Files, MAX_TOTAL, asset_cache_control, mime,
-};
+pub(crate) use aq_dashboard_contract::files::{open_at, read_file};
+use aq_dashboard_contract::release_manifest::assets::{self, Files, asset_cache_control, mime};
 use axum::{
     Router,
     body::{Body, Bytes},
@@ -18,14 +17,7 @@ use sha2::{Digest as _, Sha256};
 use std::{
     collections::BTreeMap,
     fs::{File, OpenOptions},
-    io::Read,
-    os::{
-        fd::{AsRawFd, FromRawFd},
-        unix::{
-            ffi::OsStrExt,
-            fs::{MetadataExt, OpenOptionsExt},
-        },
-    },
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
     sync::Arc,
 };
@@ -123,48 +115,6 @@ fn load_assets(root: &File, declaration: Files) -> Result<BTreeMap<String, Asset
     }
     Ok(files)
 }
-fn open_at(directory: &File, name: &str, is_directory: bool) -> Result<File> {
-    ensure!(
-        !name.is_empty()
-            && !name.contains('/')
-            && !name.contains('\0')
-            && name != "."
-            && name != "..",
-        "dashboard member name"
-    );
-    let name = std::ffi::CString::new(std::ffi::OsStr::new(name).as_bytes())?;
-    let flags = nix::libc::O_RDONLY
-        | nix::libc::O_NOFOLLOW
-        | nix::libc::O_NONBLOCK
-        | nix::libc::O_CLOEXEC
-        | if is_directory {
-            nix::libc::O_DIRECTORY
-        } else {
-            0
-        };
-    let fd = unsafe { nix::libc::openat(directory.as_raw_fd(), name.as_ptr(), flags) };
-    ensure!(fd >= 0, "dashboard member unavailable");
-    Ok(unsafe { File::from_raw_fd(fd) })
-}
-fn read_file(directory: &File, name: &str, limit: u64, exact: Option<u64>) -> Result<Vec<u8>> {
-    ensure!(limit <= MAX_TOTAL, "dashboard file bound");
-    let file = open_at(directory, name, false)?;
-    let before = file.metadata()?;
-    ensure!(
-        before.is_file()
-            && before.nlink() == 1
-            && before.len() <= limit
-            && exact.is_none_or(|n| n == before.len()),
-        "dashboard member must be a bounded regular single-link file"
-    );
-    let mut bytes = Vec::with_capacity(before.len() as usize);
-    file.take(limit + 1).read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() as u64 <= limit && exact.is_none_or(|n| n == bytes.len() as u64),
-        "dashboard file changed size"
-    );
-    Ok(bytes)
-}
 fn spa(path: &str) -> bool {
     if path.len() > 512 {
         return false;
@@ -172,6 +122,9 @@ fn spa(path: &str) -> bool {
     let Some(path) = path.strip_prefix('/') else {
         return false;
     };
+    if path.starts_with("plugins/") {
+        return true;
+    }
     match path.split('/').collect::<Vec<_>>().as_slice() {
         [""]
         | [
@@ -215,10 +168,12 @@ fn accepts_dashboard_navigation(request: &Request) -> bool {
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.contains("text/html"));
     let browser_method = matches!(*request.method(), Method::GET | Method::HEAD);
-    let reserved = ["/api", "/v1", "/assets"].iter().any(|p| {
-        path.strip_prefix(p)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-    });
+    let reserved = ["/api", "/v1", "/assets", "/plugin-assets"]
+        .iter()
+        .any(|p| {
+            path.strip_prefix(p)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        });
     browser_method && accepts_html && !reserved
 }
 async fn serve(asset: &Asset, state: &AppState, request: Request) -> Result<Response, AppError> {
@@ -278,6 +233,7 @@ pub(crate) fn routes(assets: Arc<DashboardAssets>) -> Router<AppState> {
         "/knowledge/{nodeId}",
         "/settings",
         "/settings/intelligence",
+        "/plugins/{*path}",
     ] {
         router = router.route(path, handler(index.clone(), true));
     }
@@ -296,8 +252,12 @@ mod test_bundle;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aq_dashboard_contract::release_manifest::assets::MAX_TOTAL;
     use serde_json::json;
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::{
+        ffi::OsStrExt,
+        fs::{PermissionsExt, symlink},
+    };
     pub(super) fn bundle() -> tempfile::TempDir {
         let root = tempfile::tempdir().unwrap();
         std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o755)).unwrap();

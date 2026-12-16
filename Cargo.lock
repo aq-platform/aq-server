@@ -234,6 +234,7 @@ dependencies = [
  "aq-admission 0.1.13",
  "aq-lifecycle-api",
  "aq-review-protocol",
+ "nix 0.29.0",
  "schemars",
  "semver",
  "serde",
