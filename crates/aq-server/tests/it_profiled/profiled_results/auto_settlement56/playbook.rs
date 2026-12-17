@@ -19,11 +19,22 @@ async fn auto_env(delivery: &str, status: axum::http::StatusCode) -> AutoEnv {
 
 async fn record_merge(env: &AutoEnv) {
     let lineage = &env.f.selection.lineage;
+    let target: Value = sqlx::query_scalar(
+        "SELECT jsonb_build_object(
+        'git',jsonb_build_object('repository_id',execution_spec#>'{source,repository_id}',
+            'binding_generation',execution_spec#>'{source,repository_binding_generation}'),
+        'github',jsonb_build_object('owner','test','name','repo'),'default_branch','main')
+        FROM profiled_launches WHERE attempt_id=$1",
+    )
+    .bind(env.report.binding.attempt_id)
+    .fetch_one(&env.f.db.pool().await)
+    .await
+    .unwrap();
     sqlx::query("INSERT INTO delivery_merge_evidence(operation_id,project_id,task_id,attempt_id,result_id,pull_request,target,target_ref,expected_head_sha,merge_sha,observed_at_ms)
-                 VALUES($1,$2,$3,$4,$5,1,'{}','refs/heads/main',$6,repeat('8',40),$7)")
+                 VALUES($1,$2,$3,$4,$5,1,$8,'refs/heads/main',$6,repeat('8',40),$7)")
         .bind(Uuid::new_v4()).bind(lineage.project_id).bind(lineage.task_id)
         .bind(env.report.binding.attempt_id).bind(env.report.report_id).bind(&env.checkpoint)
-        .bind(NOW as i64).execute(&env.f.db.pool().await).await.unwrap();
+        .bind(NOW as i64).bind(target).execute(&env.f.db.pool().await).await.unwrap();
 }
 
 async fn complete(env: &AutoEnv) -> Settled {

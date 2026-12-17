@@ -299,3 +299,192 @@ async fn delivery_policy_preserves_the_result_and_tracks_only_its_own_escalation
     assert!(c.env.holds_task().await);
     assert_eq!(c.env.writes.load(Ordering::SeqCst), 0);
 }
+
+async fn hold_result(c: &Case, reason: &str) {
+    sqlx::query("INSERT INTO delivery_decisions(result_id,task_id,decision,reason,detail,decided_at_ms) VALUES($1,$2,'held',$3,'pre-merge conflict finding',1)")
+        .bind(c.id.report_id).bind(c.id.task_id).bind(reason).execute(&c.pool).await.unwrap();
+}
+
+#[tokio::test]
+async fn verified_external_merge_supersedes_policy_hold_with_audit() {
+    let c = Box::pin(Case::new()).await;
+    hold_result(&c, "policy").await;
+    sqlx::query("INSERT INTO task_holds(comment_id,project_id,task_id,attempt_id,attempts,reason,comment_body,held_at)
+        VALUES($1,$2,$3,$4,1,'delivery_policy_held','pre-merge conflict',to_timestamp(1))")
+        .bind(Uuid::new_v4()).bind(c.id.project_id).bind(c.id.task_id).bind(c.id.attempt_id)
+        .execute(&c.pool).await.unwrap();
+
+    let Verdict::Merged(merged) = c.verify(&c.id.head.clone(), &NoLineage).await else {
+        panic!("expected exact merge")
+    };
+    let operation = Uuid::new_v4();
+    c.record(operation, &merged).await.unwrap();
+    let port = ServerSettlement(c.env.f.state.clone());
+    for _ in 0..2 {
+        assert_eq!(
+            decisions::settle_recorded_merge(
+                &port,
+                &c.pool,
+                NOW as i64,
+                (c.id.task_id, c.id.report_id)
+            )
+            .await
+            .unwrap()
+            .as_deref(),
+            Some("completed")
+        );
+    }
+    assert!(!c.env.holds_task().await);
+    assert_eq!(c.env.writes.load(Ordering::SeqCst), 1);
+    let audit: Value = sqlx::query_scalar(
+        "SELECT to_jsonb(r) FROM delivery_merge_resolutions r WHERE result_id=$1",
+    )
+    .bind(c.id.report_id)
+    .fetch_one(&c.pool)
+    .await
+    .unwrap();
+    assert_eq!(audit["original_hold"]["reason"], "policy");
+    assert_eq!(
+        audit["original_task_hold"]["reason"],
+        "delivery_policy_held"
+    );
+    let active: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM task_holds_current WHERE task_id=$1)")
+            .bind(c.id.task_id)
+            .fetch_one(&c.pool)
+            .await
+            .unwrap();
+    assert!(!active);
+    assert_eq!(
+        audit["original_hold"]["detail"],
+        "pre-merge conflict finding"
+    );
+    assert_eq!(audit["merge_evidence"]["operation_id"], json!(operation));
+    assert!(
+        audit["reason"]
+            .as_str()
+            .unwrap()
+            .contains(&operation.to_string())
+    );
+}
+
+#[tokio::test]
+async fn published_verified_merge_accepts_external_settlement_and_replay() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use tower::ServiceExt;
+    let c = Box::pin(Case::new()).await;
+    hold_result(&c, "policy").await;
+    c.running_playbook_merge().await;
+    let request = json!({"operation_id":Uuid::new_v4(),"published_head":"2ca3bbfa".repeat(5),"reason":"Verified PR merge"});
+    let mut first = None;
+    for _ in 0..2 {
+        let response = aq_server::build_admin_router(c.env.f.state.clone())
+            .oneshot(
+                Request::post(format!(
+                    "/api/execution/attempts/{}/external-settlement",
+                    c.id.attempt_id
+                ))
+                .header("content-type", "application/json")
+                .header("x-aq-dev-email", "owner@localhost")
+                .header("x-aq-request", "1")
+                .body(Body::from(request.to_string()))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 262144).await.unwrap()).unwrap();
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        assert_eq!(body["delivery_decision"], "completed");
+        if let Some(prior) = &first {
+            assert_eq!(prior, &body);
+        } else {
+            first = Some(body);
+        }
+    }
+    assert!(!c.env.holds_task().await);
+    assert_eq!(c.env.writes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn reconcile_settles_delivery_hold_and_reports_owner_gate_once() {
+    let c = Box::pin(Case::new()).await;
+    hold_result(&c, "policy").await;
+    c.running_playbook_merge().await;
+    let port = ServerSettlement(c.env.f.state.clone());
+    assert_eq!(
+        decisions::settle_recorded_merges(&port, &c.pool, NOW as i64, MERGED_AT)
+            .await
+            .unwrap(),
+        vec![c.id.task_id]
+    );
+    drop(port);
+    drop(c);
+    let gated = Box::pin(Case::new()).await;
+    hold_result(&gated, "policy").await;
+    sqlx::query("INSERT INTO task_holds(comment_id,project_id,task_id,attempt_id,attempts,reason,comment_body,held_at)
+        VALUES($1,$2,$3,$4,1,'replacement_project_revision_changed','owner scope review',to_timestamp(1))")
+        .bind(Uuid::new_v4()).bind(gated.id.project_id).bind(gated.id.task_id).bind(gated.id.attempt_id)
+        .execute(&gated.pool).await.unwrap();
+    gated.running_playbook_merge().await;
+    let port = ServerSettlement(gated.env.f.state.clone());
+    for _ in 0..2 {
+        assert!(
+            decisions::settle_recorded_merges(&port, &gated.pool, NOW as i64, MERGED_AT)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+    let findings: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM delivery_notifications WHERE project_id=$1 AND identity_digest=$2",
+    )
+    .bind(gated.id.project_id)
+    .bind(
+        decisions::notify_key(&format!("verified_merge_unsettled/{}", gated.id.report_id)).unwrap(),
+    )
+    .fetch_one(&gated.pool)
+    .await
+    .unwrap();
+    assert_eq!(findings, 1);
+    let scope_held: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM task_holds_current WHERE task_id=$1 AND reason='replacement_project_revision_changed')")
+        .bind(gated.id.task_id).fetch_one(&gated.pool).await.unwrap();
+    assert!(scope_held);
+    assert!(gated.env.holds_task().await);
+    assert_eq!(gated.decision().await.as_deref(), Some("held"));
+}
+
+#[tokio::test]
+async fn recorded_merge_of_different_head_does_not_complete() {
+    let wrong = Box::pin(Case::new()).await;
+    let forge = Forge {
+        merged: wrong.task_pull(&"9".repeat(40)),
+        alternate: None,
+    };
+    let delivery = Delivery::new(Arc::new(NoGit), Arc::new(forge));
+    let Verdict::Merged(merged) = merge::task_branch_merge(&delivery, &wrong.target, &wrong.id)
+        .await
+        .unwrap()
+    else {
+        panic!("expected legacy task-branch evidence")
+    };
+    wrong.record(Uuid::new_v4(), &merged).await.unwrap();
+    let port = ServerSettlement(wrong.env.f.state.clone());
+    assert_eq!(
+        decisions::settle_recorded_merge(
+            &port,
+            &wrong.pool,
+            NOW as i64,
+            (wrong.id.task_id, wrong.id.report_id)
+        )
+        .await
+        .unwrap(),
+        None
+    );
+    assert!(wrong.env.holds_task().await);
+    assert_eq!(wrong.env.writes.load(Ordering::SeqCst), 0);
+}
