@@ -1,9 +1,9 @@
 {
   "component": "aq-git",
   "version": "0.2.0",
-  "source_revision": "e75f7b4bc36a83ae5001fefa0d5f87618e87ad4a",
+  "source_revision": "9c013565e331ad4e9c596b623afe2dfb8653c035",
   "archive": "aq-git-source.tar.gz",
-  "archive_sha256": "f64891f03e2d28263cf3af20b38123935ae08d6917699becb9d77e76af2fd3c6",
+  "archive_sha256": "db9b35ccb32599f0d253b187058b1ae9c534b258e2fa1267aef4db2031047c12",
   "builder": "rust:1.96.1-bookworm@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663",
   "runtime": "debian:bookworm-slim",
   "protocol_version": 1,
@@ -14,14 +14,15 @@
     "url": "https://www.kernel.org/pub/software/scm/git/git-2.56.0.tar.xz",
     "release_source": "https://git-scm.com/install/"
   },
-  "bundle_sha256": "217d925d105b12a1fcd40b02a4a0a24b0c3cfc31a98cdc46d72918a94debd084",
-  "binary": "aq-git-v0.2.0-linux-x86_64",
-  "binary_sha256": "3feca63cffa5065566f2c604fd00d4ad92e1bc367c62ec69bedd42c2b37f35d2",
+  "bundle_sha256": "5f44ad9c7dd2a5fc75d48c17a4af5bebe1782284805171a17ace4927718bd26f",
+  "binary": "aq-git-9c013565-linux-x86_64",
+  "binary_sha256": "fd29bc13586c215e6d467ce01c742e60174e0af971858c7817bd71ebbc189e75",
   "build_record": "aq-git-0.2.0/build-record.json",
-  "build_record_sha256": "94e318a2285369002c1df8ea9844ca0295ce3b867fa35691d201cc77f1c7852f",
+  "build_record_sha256": "e49052d709081d0bc08612472971f28c61b4378ef9bde2d5780d3bfcffdfe8ef",
   "inventory": "aq-git-0.2.0/source-inventory.json",
   "archive_prefix": "aq-git-v0.2.0/",
   "target_triple": "x86_64-unknown-linux-gnu",
-  "release_tag": "v0.2.0",
-  "release_url": "https://github.com/ElectricJack/aq-git/releases/tag/v0.2.0"
+  "release_tag": null,
+  "release_url": null,
+  "source_url": "https://github.com/aq-platform/aq-git/commit/9c013565e331ad4e9c596b623afe2dfb8653c035"
 }

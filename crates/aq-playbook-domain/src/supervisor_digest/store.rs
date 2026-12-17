@@ -102,7 +102,13 @@ LEFT JOIN profiled_result_reports r ON r.attempt_id=w.attempt_id AND r.report_id
 LEFT JOIN result_revision_pins p ON w.reason='policy' AND p.report_id=r.report_id
  AND p.task_id=w.task_id AND p.project_id=w.project_id AND p.report_revision=r.report_digest
 WHERE w.project_id IS NOT NULL
-ORDER BY w.since_ms,w.task_id LIMIT $1";
+UNION ALL
+SELECT f.project_id,f.task_id,(f.refusal->>'predecessor')::uuid,
+       f.refusal->>'code',f.recorded_at_ms,NULL,NULL,NULL,NULL,NULL
+FROM task_offer_refusals f
+WHERE f.refusal->>'code'='retry_patch_exceeds_budget'
+ AND NOT EXISTS(SELECT 1 FROM execution_attempts a WHERE a.task_id=f.task_id AND a.holds_task)
+ORDER BY since_ms,task_id LIMIT $1";
 
 /// Attempts whose offer expired by `$1` without a start or a launch closure.
 const UNSTARTED: &str = "
@@ -506,12 +512,14 @@ pub async fn gather(
                 && !paused.contains(&c.task) && crate::hold_notice::actionable(&c.state)
             {
                 // Replace generic advice with the exact read. Keep excerpts local.
-                let action = holds.iter().find(|h| h.project == c.project && h.task == c.task)
-                    .and_then(|h| h.report.as_ref()).filter(|r| r.subject == c.subject)
-                    .map_or(f.next_action.as_str(), |r| r.read.as_str());
-                escalated.push(finding(Signal::Hold, clean(&c.state), Some(c.project), f.id.to_string(),
+                let report = holds.iter().find(|h| h.project == c.project && h.task == c.task)
+                    .and_then(|h| h.report.as_ref()).filter(|r| r.subject == c.subject);
+                let action = report.map_or(f.next_action.as_str(), |r| r.read.as_str());
+                let mut item = finding(Signal::Hold, clean(&c.state), Some(c.project), f.id.to_string(),
                     (1, bound(c.since_ms)), format!("project {}, task {}, review {}, {} affected. {}",
-                    c.project, c.task, f.id, f.affected.len(), action.trim_end_matches('.'))));
+                    c.project, c.task, f.id, f.affected.len(), action.trim_end_matches('.')));
+                item.pinned_result_read = report.is_some();
+                escalated.push(item);
             }
         }
     }

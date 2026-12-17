@@ -1339,8 +1339,8 @@ async fn a_legacy_revision_hold_allows_an_ordinary_retry_under_current_settings(
     assert_eq!(fresh, 0, "an ordinary replacement preserves its lineage");
 }
 
-/// The option is for the binding-change hold alone: a task held by anything else, or not held
-/// at all, is refused with a clear reason and nothing is admitted or recorded.
+/// Fresh retry accepts only holds requiring new source: unrelated budget and quarantine
+/// holds are refused with a clear reason and nothing is admitted or recorded.
 #[tokio::test]
 async fn a_fresh_owner_retry_is_refused_for_any_other_hold() {
     let (mut c, predecessor) = budget_held("lineage_retry_budget_exhausted").await;
@@ -1350,8 +1350,9 @@ async fn a_fresh_owner_retry_is_refused_for_any_other_hold() {
     assert_eq!(status, 422, "{body}");
     assert_eq!(body["code"], "lineage_retry_budget_exhausted");
     let message = body["message"].as_str().unwrap();
-    assert!(message.starts_with("Fresh retry refused"), "{message}");
-    assert!(message.contains("project binding changed"), "{message}");
+    assert!(message.starts_with("Fresh retry needs"), "{message}");
+    assert!(message.contains("changed binding"), "{message}");
+    assert!(message.contains("oversized retry patch"), "{message}");
     // A quarantine is refused the same way.
     sqlx::query("INSERT INTO stall_quarantines(attempt_id,lineage_id,reason,escalation,held,action_id,created_at_ms) VALUES($1,$2,'test quarantine','owner','{}',$3,1)")
         .bind(predecessor)
@@ -2295,9 +2296,73 @@ async fn owner_retry_delivery_return_requires_another_single_start_authorization
         .unwrap();
     assert!(facts.source_retained && facts.effects_quiescent);
     nothing_offered(&c).await;
+    // Legacy scheduling already released this exact claim before the
+    // authorization check. Neither its return nor the release grants a run.
+    let task = c.env.lineage.task_id;
+    let now = (c.env.env.state.clock)().timestamp_millis() as u64;
+    let assessment =
+        aq_server::profiled_execution::replacement::assess_task(&c.env.env.state, task, now)
+            .await
+            .unwrap();
+    let prior = assessment.replacement().unwrap();
+    assert_eq!(prior.predecessor, attempt);
+    assert!(prior.needs_release);
+    let mut tx = c.env.env.pool.begin().await.unwrap();
+    aq_profiled_state::replacement_sql::record_release(&mut tx, task, prior, now)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert!(!holds_claim(&c, attempt).await);
+    let blocked = work(&c, task).await;
+    assert_eq!(blocked["state"], "held", "{blocked}");
+    assert_eq!(
+        held_reason(&blocked).as_deref(),
+        Some("replacement_result_retry_required")
+    );
+    assert_eq!(
+        blocked["reasons"][0]["result_id"],
+        serde_json::json!(report)
+    );
+    assert_eq!(
+        blocked["reasons"][0]["attempt_id"],
+        serde_json::json!(attempt)
+    );
+    let clock = c.env.env.state.clock.clone();
+    let mode = c
+        .mode
+        .swap(native_offer::READY_WITHOUT_BLOCKERS, Ordering::SeqCst);
+    // Cover one full candidate rotation without a worker poll. A second
+    // pass off the discovery bucket must keep the same review alive.
+    let mut later = clock() + chrono::Duration::minutes(31);
+    while later.timestamp_millis() / 60_000 % 5 != (task.as_u128() % 5) as i64 {
+        later += chrono::Duration::minutes(1);
+    }
+    crate::common::supervisor::session_token(
+        &c.env.env.pool,
+        None,
+        later.timestamp_millis() as u64 - 1,
+    )
+    .await;
+    for at in [later, later + chrono::Duration::minutes(1)] {
+        c.env.env.state.clock = std::sync::Arc::new(move || at);
+        aq_server::stall::followthrough::sweep(&c.env.env.state, &axum::Router::new())
+            .await
+            .unwrap();
+        let view = work(&c, task).await;
+        assert_eq!(
+            view["recovery"]["action"], "review_retained_result_before_retry",
+            "{view}"
+        );
+        assert!(view["recovery"]["last_progress_at"].is_string());
+        assert!(view["recovery"]["next_check_at"].is_string());
+    }
+    c.env.env.state.clock = clock;
+    c.mode.store(mode, Ordering::SeqCst);
+    nothing_offered(&c).await;
     assert_eq!(attempts(&c).await, 3, "no unauthorized gen9");
     let (_, explicit) = retry(&c, Uuid::new_v4(), Some("one more start")).await;
     assert_eq!(explicit["data"]["disposition"], "confirmed", "{explicit}");
+    assert_eq!(held_reason(&work(&c, task).await), None);
     let gen10 = super::node_slots::offered(&c, 2).await;
     expire_retry_offer(&mut c, &gen10).await;
     assert_retry_ordering(

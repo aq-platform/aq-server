@@ -335,7 +335,12 @@ impl TaskWork<'_> {
             None
         };
         let role_hold = task.role_hold(&raw["node"]).await?;
-        let offer_hold = task.offer_hold(open, &execution, &raw).await;
+        let (offer_hold, node_refusal) = match task.offer_hold(open, &execution, &raw).await {
+            Some(reason) if reason["code"] == "node_opencode_route_unavailable" => {
+                (None, Some(reason))
+            }
+            other => (other, None),
+        };
         #[cfg(feature = "project_environments")]
         let (offer_hold, previous) = match offer_hold {
             Some(reason)
@@ -457,6 +462,25 @@ impl TaskWork<'_> {
             }
             readiness["blocker_counts"] = summary.counts();
         }
+        if readiness["state"] == "ready"
+            && let Some((attempt, report)) = crate::profiled_execution::replacement::retry_review(
+                pool,
+                p,
+                id,
+                now_ms.max(0) as u64,
+            )
+            .await?
+        {
+            readiness["state"] = json!("held");
+            readiness["reasons"] = json!([{
+                "code": "task_held",
+                "hold_reason": crate::profiled_execution::replacement::RETRY_REQUIRED,
+                "attempt_id": attempt,
+                "result_id": report,
+                "status": "stopped",
+                "message": "Review the retained result and any existing pull request. Starting another attempt requires a new retry authorization."
+            }]);
+        }
         let route_policy = aq_routing::CompactRoute::from_metadata(&raw["node"]["metadata"])
             .ok()
             .flatten()
@@ -473,6 +497,13 @@ impl TaskWork<'_> {
         )
         .await
         .map_err(|_| unavailable())?;
+        // A prior poll on one node cannot override live admission for the task.
+        if readiness["state"] == "ready"
+            && let Some(reason) = node_refusal
+        {
+            readiness["state"] = json!("held");
+            readiness["reasons"] = json!([reason]);
+        }
         #[cfg(feature = "project_environments")]
         if readiness["state"] == "ready"
             && crate::role_settings::tables(s)

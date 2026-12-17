@@ -14,10 +14,11 @@ pub const FORMAT: u32 = 157;
 /// A binding change requires a new source admission.
 pub const HOLD: &str = "replacement_project_revision_changed";
 pub const UNPUBLISHED_HOLD: &str = "replacement_after_unpublished_delivery_needs_new_source";
+pub const RETRY_PATCH_HOLD: &str = "retry_patch_exceeds_budget";
 pub const UNRETAINED_COMPLETION: &str = "unretained_completion";
 
 pub fn supports(code: &str) -> bool {
-    matches!(code, HOLD | UNPUBLISHED_HOLD)
+    matches!(code, HOLD | UNPUBLISHED_HOLD | RETRY_PATCH_HOLD)
 }
 
 /// An owner's fresh start, as recorded.
@@ -55,7 +56,7 @@ pub fn refusal(fresh: bool, held: Option<&'static str>) -> Option<(&'static str,
         (true, held) if !held.is_some_and(supports) => {
             let why = held.map_or_else(|| "it is not held".into(), holds::phrase);
             let message = format!(
-                "Fresh retry refused: it applies only to a task held because its project binding changed, its delivery was not published, or its last base is out of date; {why}."
+                "Fresh retry needs a changed binding, unpublished delivery, oversized retry patch, or outdated base; {why}."
             );
             Some((held.unwrap_or("fresh_retry_not_applicable"), message))
         }
@@ -200,6 +201,10 @@ mod tests {
         assert_eq!(code, UNPUBLISHED_HOLD);
         assert!(text.contains("fresh=true"), "{text}");
         assert_eq!(refusal(true, Some(UNPUBLISHED_HOLD)), None);
+        assert_eq!(refusal(true, Some(RETRY_PATCH_HOLD)), None);
+        let (code, text) = refusal(false, Some(RETRY_PATCH_HOLD)).unwrap();
+        assert_eq!(code, RETRY_PATCH_HOLD);
+        assert!(text.contains("fresh=true"));
         // Other safety holds still refuse a fresh retry.
         assert_eq!(refusal(true, Some(HOLD)), None);
         let (code, text) = refusal(true, Some("stall_quarantined")).unwrap();

@@ -45,6 +45,7 @@ fn action(reason: &str) -> &'static str {
     match reason {
         DRAFT_REVIEW => "review_draft_after_receipt_reconciliation",
         "upstream" => "review_prerequisite",
+        "replacement_result_retry_required" => "review_retained_result_before_retry",
         "pickup" => "verify_pickup",
         "merged_graph_version_conflict" => "review_merged_work_against_current_task_version",
         "merged_policy_review" => "review_policy_for_verified_merge",
@@ -122,9 +123,14 @@ pub async fn read(
     let unscheduled = held && attempt.is_none();
     let ready_for_pickup = readiness["state"] == "ready" && attempt.is_none();
     let hold: Option<(Uuid, String, Option<i64>)> = if unscheduled {
+        let reason = &readiness["reasons"][0];
+        let retained = (reason["hold_reason"] == "replacement_result_retry_required")
+            .then(|| reason["result_id"].as_str()?.parse::<Uuid>().ok())
+            .flatten();
         sqlx::query_as(include_str!("recovery/hold.sql"))
             .bind(project)
             .bind(task)
+            .bind(retained)
             .fetch_optional(pool)
             .await?
     } else {

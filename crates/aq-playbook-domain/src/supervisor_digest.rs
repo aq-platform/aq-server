@@ -286,7 +286,7 @@ impl Signal {
             Self::ObservationQuota => "Observation quota",
             Self::MergeQueue => "Merge queue and CI",
             Self::WorkerAvailability => "Worker slot availability",
-            Self::IdleSlots => "Idle slots while work is ready",
+            Self::IdleSlots => "Idle fleet slots and Graph-ready candidates",
             Self::ThroughputDrop => "Throughput dropping",
             Self::RepeatedOverride => "Repeated supervisor overrides",
             Self::Project => "Project digests",
@@ -318,7 +318,7 @@ impl Signal {
             Self::MergeQueue if one => "result waiting to merge",
             Self::MergeQueue => "results waiting to merge",
             Self::WorkerAvailability => "worker slot availability",
-            Self::IdleSlots => "idle slots while work is ready",
+            Self::IdleSlots => "idle fleet slots and Graph-ready candidates",
             Self::ThroughputDrop => "throughput drop",
             Self::RepeatedOverride if one => "repeated override",
             Self::RepeatedOverride => "repeated overrides",
@@ -342,6 +342,9 @@ pub struct Finding {
     pub since_ms: i64,
     /// The fact as the digest prints it.
     pub detail: String,
+    /// Whether the detail includes a pinned result read. Used only when rendering.
+    #[serde(skip)]
+    pinned_result_read: bool,
 }
 
 /// Untrusted or free text, short and on one line.
@@ -383,6 +386,7 @@ fn finding(
         count,
         since_ms,
         detail,
+        pinned_result_read: false,
     }
 }
 
@@ -561,14 +565,16 @@ fn project_findings(
                 None => (Signal::Hold, reason),
             }
         };
-        out.push(finding(
+        let mut item = finding(
             signal,
             cause,
             Some(h.project),
             h.task.to_string(),
             (1, h.since_ms),
             detail,
-        ));
+        );
+        item.pinned_result_read = h.report.is_some();
+        out.push(item);
     }
     for o in sources.unstarted.iter().filter(|o| mine(o.project)) {
         if reached(now, o.expired_at_ms, limits.digest_no_progress_ms) {
@@ -854,7 +860,7 @@ fn fleet_findings(out: &mut Vec<Finding>, now: i64, settings: &Settings, sources
         let reasons = match reasons.is_empty() {
             true => String::new(),
             false => format!(
-                "; scheduling observations in the latest recorded minute (repeated polls, not ready-task counts; independent of the capacity sample): {}",
+                ". Poll decisions from the latest recorded minute are sampled separately from fleet capacity. {}",
                 reasons.join(", ")
             ),
         };
@@ -865,7 +871,7 @@ fn fleet_findings(out: &mut Vec<Finding>, now: i64, settings: &Settings, sources
             "fleet",
             (u64::try_from(newest.free_slots).unwrap_or(0), start),
             format!(
-                "platform-wide: {} free slots on {} machines while {} tasks are ready, for {}{reasons}",
+                "The latest fleet sample counted {} free slots on {} machines and {} Graph-ready candidates. Both counts were nonzero in consecutive samples spanning {}. The Graph count precedes full AQ admission. Check task.work and task.admission.inspect for current holds and admission decisions{reasons}",
                 newest.free_slots,
                 newest.idle_machines,
                 newest.ready.unwrap_or(0),
@@ -1064,12 +1070,18 @@ pub fn render(scope: Scope, now: i64, findings: &[Finding]) -> String {
             "AQ digest for {whom} at {at}: no findings. What the last digest reported has cleared."
         );
     }
-    // Prioritize live holds in the bounded message without changing finding_set.
+    // Put one exact read before the inline mail is clipped. Keep the existing
+    // group and member order after selecting its place at the front.
+    let first = findings
+        .iter()
+        .filter(|f| scope == Scope::Global && f.pinned_result_read)
+        .min_by_key(|f| (f.signal, f.since_ms, &f.subject));
     let mut groups = BTreeMap::<_, Vec<&Finding>>::new();
     for f in findings {
         let hold = matches!(f.signal, Signal::Hold | Signal::NeverStarted);
+        let leading = first.is_some_and(|read| read.signal == f.signal && read.cause == f.cause);
         groups
-            .entry((!hold, f.signal, &f.cause))
+            .entry((!leading, !hold, f.signal, &f.cause))
             .or_default()
             .push(f);
     }
@@ -1098,13 +1110,18 @@ pub fn render(scope: Scope, now: i64, findings: &[Finding]) -> String {
     const MORE: usize = 64;
     let mut cut = 0;
     let mut title = None;
-    for ((_, signal, cause), mut members) in groups {
-        members.sort_by_key(|f| (f.since_ms, f.subject.clone()));
+    for ((_, _, signal, cause), mut members) in groups {
+        members.sort_by_key(|f| (first != Some(*f), f.since_ms, &f.subject));
         let mut lines = String::new();
         if title != Some(signal) {
             lines.push_str(&format!("\n\n{}:", signal.title()));
         }
-        lines.push_str(&format!("\n{cause} ({}):", members.len()));
+        // Render a clearer label without changing the retained finding identity.
+        let label = match signal {
+            Signal::IdleSlots => "fleet capacity and Graph-ready candidates",
+            _ => cause.as_str(),
+        };
+        lines.push_str(&format!("\n{label} ({}):", members.len()));
         if body.len() + lines.len() + MORE > SUPERVISOR_MESSAGE_BYTES {
             cut += members.len();
             continue;

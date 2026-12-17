@@ -13,7 +13,7 @@
 //!
 //! After a restart, [`stranded`] lists runs stopped before step 2 and
 //! [`in_flight`] lists runs between steps 2 and 4.
-use crate::{Error, Host, Result, facts_digest, now_ms, record_digest, source_digest, store};
+use crate::{Error, Host, Result, facts_digest, now_ms, source_digest, store};
 use aq_internal_work::Purpose;
 use serde_json::Value;
 use sqlx::{
@@ -101,7 +101,7 @@ pub struct Finished {
     pub question: Option<Value>,
     pub unable: Option<Value>,
     pub refusal: Option<String>,
-    pub refusal_code: Option<&'static str>,
+    pub refusal_code: Option<String>,
     /// The document a saved run was authored from.
     pub markdown: Option<String>,
     /// The cases a saved run was saved with, as the agent wrote them.
@@ -183,6 +183,8 @@ pub(crate) async fn requested_by<H: Host>(
         // The first save adds this binding to its own callable catalog.
         // Compare against the pre-save catalog only for deduplication of an
         // active save. Running and explicit compiles retain the full record.
+        let owner_tests = crate::owner_tests::list(pool, source).await?;
+        let owner_tests_revision = crate::owner_tests::revision(pool, source).await?;
         let before_self_activation = (cfg!(feature = "scoped_playbooks")
             && record.callees.contains(&record.binding))
         .then(|| {
@@ -190,7 +192,7 @@ pub(crate) async fn requested_by<H: Host>(
             previous
                 .callees
                 .retain(|binding| binding != &record.binding);
-            record_digest(&previous)
+            crate::owner_tests::record_digest(&previous, &owner_tests, owner_tests_revision)
         });
         let read = Read {
             before_self_activation,
@@ -198,7 +200,7 @@ pub(crate) async fn requested_by<H: Host>(
                 .map_err(|_| Error::Host(format!("{source} has an out-of-range revision")))?,
             source: source_digest(&markdown),
             facts: facts_digest(&facts),
-            record: record_digest(&record),
+            record: crate::owner_tests::record_digest(&record, &owner_tests, owner_tests_revision),
         };
         if let Some(run) = record_read(
             pool,
@@ -445,7 +447,7 @@ pub(crate) async fn finish_in(
     {
         crate::library::supervision::exhausted(conn, &source, now_ms()).await?;
     }
-    if let Some(code) = finished.refusal_code {
+    if let Some(code) = &finished.refusal_code {
         sqlx::query("UPDATE playbook_authoring_runs SET refusal_code=$2 WHERE id=$1")
             .bind(run)
             .bind(code)

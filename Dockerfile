@@ -1,11 +1,11 @@
 # BEGIN PINNED AQ-GIT BUILD STAGES
-# Verified release executable and pinned Git runtime for all consumer images.
+# Verified aq-git executable and pinned Git runtime for all consumer images.
 FROM rust:1.96.1-bookworm@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663 AS aq-git-build
 WORKDIR /src
 COPY vendor/aq-git-source.tar.gz /tmp/source.tar.gz
-RUN echo 'f64891f03e2d28263cf3af20b38123935ae08d6917699becb9d77e76af2fd3c6  /tmp/source.tar.gz' | sha256sum -c -
-COPY vendor/aq-git-v0.2.0-linux-x86_64 /src/target/release/aq-git
-RUN echo '3feca63cffa5065566f2c604fd00d4ad92e1bc367c62ec69bedd42c2b37f35d2  /src/target/release/aq-git' | sha256sum -c - && chmod 755 /src/target/release/aq-git
+RUN echo 'db9b35ccb32599f0d253b187058b1ae9c534b258e2fa1267aef4db2031047c12  /tmp/source.tar.gz' | sha256sum -c -
+COPY vendor/aq-git-9c013565-linux-x86_64 /src/target/release/aq-git
+RUN echo 'fd29bc13586c215e6d467ce01c742e60174e0af971858c7817bd71ebbc189e75  /src/target/release/aq-git' | sha256sum -c - && chmod 755 /src/target/release/aq-git
 FROM rust:1.96.1-bookworm@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663 AS git-build
 RUN apt-get update && apt-get install -y --no-install-recommends libssl-dev libcurl4-openssl-dev libexpat1-dev gettext zlib1g-dev && rm -rf /var/lib/apt/lists/*
 COPY vendor/aq-git-0.2.0/git-2.56.0.tar.xz /tmp/git.tar.xz

@@ -597,7 +597,7 @@ pub(super) async fn save(
         ));
     }
     if let Some(previous) = job.result {
-        return if details == previous {
+        return if details.replays(previous) {
             Ok(())
         } else {
             Err(conflict("Held-slot diagnostic receipt changed"))

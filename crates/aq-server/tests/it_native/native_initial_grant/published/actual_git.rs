@@ -209,6 +209,9 @@ async fn unchanged_main_refreshes_at_completion_and_publishes_an_offer() {
         .unwrap();
     assert_eq!(first.head, f.base);
     tokio::time::sleep(std::time::Duration::from_millis(limits.main_freshness_ms)).await;
+    // The initial provider sample predates real Git setup and the switch to
+    // wall time. Refresh only that sample, leaving the old main pin stale.
+    worker_assembly::record_operator_availability(&f.case).await;
     let poll_started_at_ms = now();
     assert!(!first.fresh(poll_started_at_ms, limits.main_freshness_ms));
 

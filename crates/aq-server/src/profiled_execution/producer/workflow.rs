@@ -554,6 +554,47 @@ fn not_offered(reason: &str) -> bool {
 fn skips_spent(skipped: &std::collections::BTreeSet<Uuid>) -> bool {
     skipped.len() >= MAX_SKIPPED
 }
+
+// A node can skip a poll because its OpenCode candidates are unavailable.
+// Only a failure within the task's route belongs in its stored refusal.
+fn node_opencode_refusal(
+    decision: &resolver::Decision,
+) -> (bool, Option<&aq_selection::CandidateTrace>) {
+    let installation = decision.inputs.balancing.as_ref().map(|s| &s.policy);
+    let policy = decision
+        .inputs
+        .route
+        .as_ref()
+        .and_then(|route| route.balancing.as_ref())
+        .or(installation);
+    let installation = installation.filter(|_| policy.is_some_and(|p| p.qualification.is_some()));
+    let mut failures = decision
+        .outcome
+        .traces
+        .iter()
+        .filter(|trace| {
+            trace.reason_codes.iter().any(|code| {
+                matches!(
+                    code.as_str(),
+                    "node_does_not_advertise_opencode_on_ollama"
+                        | "node_does_not_advertise_opencode_on_openai"
+                        | "node_does_not_advertise_ollama_model"
+                        | "node_does_not_advertise_magnitude_model"
+                )
+            })
+        })
+        .peekable();
+    let observed = failures.peek().is_some();
+    // These codes describe OpenCode even before an installed harness is resolved.
+    let relevant = failures.find(|trace| {
+        policy
+            .into_iter()
+            .chain(installation)
+            .all(|p| p.allows_composition("opencode", &trace.provider))
+    });
+    (observed, relevant)
+}
+
 /// Spec 0007 Q1 backstop: selection refused a successor. That is no offer this
 /// poll; first-attempt capacity waits also skip, while other refusals are retained.
 /// A refused replacement joins `skipped`: the poll goes on without it, its hold or skip
@@ -565,6 +606,8 @@ async fn refused_successor(
     successor: Option<holds::Successor>,
     skipped: &mut std::collections::BTreeSet<Uuid>,
 ) -> bool {
+    use aq_swarm_settings::admission;
+
     #[cfg(feature = "provider_records")]
     if decision.outcome.resolved.is_none() {
         let harnesses: Vec<_> = decision
@@ -592,35 +635,30 @@ async fn refused_successor(
             return true;
         }
     }
-    if decision.outcome.resolved.is_none()
-        && let Some(trace) = decision.outcome.traces.iter().find(|trace| {
-            trace.reason_codes.iter().any(|code| {
-                matches!(
-                    code.as_str(),
-                    "node_does_not_advertise_opencode_on_ollama"
-                        | "node_does_not_advertise_opencode_on_openai"
-                        | "node_does_not_advertise_ollama_model"
-                        | "node_does_not_advertise_magnitude_model"
-                )
-            })
-        })
+    let codes = &decision.outcome.reason_codes;
+    let waiting = admission::is_wait(codes);
+    if !waiting
+        && decision.outcome.resolved.is_none()
         && let ExecutionTarget::Worker { node_id, .. } = decision.inputs.node.target
+        && let (true, refusal) = node_opencode_refusal(decision)
     {
-        aq_role_settings::refusals::record(
-            &state.store.pool,
-            RefusedTask {
-                task: decision.inputs.project.lineage.task_id,
-                project: decision.inputs.project.lineage.project_id,
-            },
-            &OfferRefusal::NodeOpenCodeRouteUnavailable {
-                node_id,
-                provider: trace.provider.clone(),
-                model: trace.model.clone(),
-            },
-            (state.clock)().timestamp_millis(),
-        )
-        .await;
         let task = decision.inputs.project.lineage.task_id;
+        if let Some(trace) = refusal {
+            aq_role_settings::refusals::record(
+                &state.store.pool,
+                RefusedTask {
+                    task,
+                    project: decision.inputs.project.lineage.project_id,
+                },
+                &OfferRefusal::NodeOpenCodeRouteUnavailable {
+                    node_id,
+                    provider: trace.provider.clone(),
+                    model: trace.model.clone(),
+                },
+                (state.clock)().timestamp_millis(),
+            )
+            .await;
+        }
         diagnostics.record(Some(task), "node_opencode_route_unavailable");
         skipped.insert(task);
         return true;
@@ -633,12 +671,9 @@ async fn refused_successor(
     if unservable {
         tracing::warn!(task_id = %decision.inputs.project.lineage.task_id, reasons = ?decision.outcome.reason_codes, "no candidate serves this routed task on the polling node; skipped");
     }
-    use aq_swarm_settings::admission;
-    let codes = &decision.outcome.reason_codes;
     let harness_unavailable = codes
         .iter()
         .any(|code| code == admission::HARNESS_UNAVAILABLE);
-    let waiting = admission::is_wait(codes);
     if harness_unavailable || waiting || unservable {
         let task = decision.inputs.project.lineage.task_id;
         if harness_unavailable {
@@ -1437,16 +1472,17 @@ async fn offers(
                 continue;
             }
         }
+        let hosted_workspace_enabled = cfg!(feature = "project_environments")
+            && enrolled
+            && state.source_retention.is_some()
+            && state
+                .config
+                .delivery
+                .as_ref()
+                .is_some_and(|d| d.git_http_socket.is_some());
         if workspace.read_only_git
-            && (!cfg!(feature = "project_environments")
+            && (!hosted_workspace_enabled
                 || !supports_workspace
-                || !enrolled
-                || state.source_retention.is_none()
-                || state
-                    .config
-                    .delivery
-                    .as_ref()
-                    .is_none_or(|d| d.git_http_socket.is_none())
                 || runtime.backend_kind != Some(aq_selection::BackendKind::DockerLocal)
                 || !modes.contains(&aq_selection::ConfinementMode::Container.capability())
                 || state
@@ -1457,8 +1493,17 @@ async fn offers(
                     != Some(&request.identity.boot_id))
         {
             let refusal = OfferRefusal::HostedWorkspaceCapacityUnavailable;
-            crate::role_settings::offer_refused(state, task.task_id, policy.project_id, &refusal)
+            if !hosted_workspace_enabled {
+                crate::role_settings::offer_refused(
+                    state,
+                    task.task_id,
+                    policy.project_id,
+                    &refusal,
+                )
                 .await;
+            } else {
+                compose::hosted_unavailable(state, task.task_id, policy.project_id).await;
+            }
             diagnostics.record(Some(task.task_id), refusal.code());
             skipped.insert(task.task_id);
             continue;
@@ -2103,15 +2148,11 @@ async fn offers(
                 }
                 #[cfg(feature = "project_environments")]
                 publication::Outcome::HostedWorkspaceUnavailable => {
-                    let refusal = OfferRefusal::HostedWorkspaceCapacityUnavailable;
-                    crate::role_settings::offer_refused(
-                        state,
-                        task.task_id,
-                        policy.project_id,
-                        &refusal,
-                    )
-                    .await;
-                    diagnostics.record(Some(task.task_id), refusal.code());
+                    compose::hosted_unavailable(state, task.task_id, policy.project_id).await;
+                    diagnostics.record(
+                        Some(task.task_id),
+                        OfferRefusal::HostedWorkspaceCapacityUnavailable.code(),
+                    );
                     skipped.insert(task.task_id);
                     return Ok(false);
                 }

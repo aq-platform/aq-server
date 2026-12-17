@@ -1,5 +1,5 @@
 use super::{Result, admission, ancestry, app_error};
-use crate::{AppState, agent_access};
+use crate::{AppState, agent_access, profiled_execution::replacement};
 use aq_stall_ladder::followthrough::{
     Actor, Edge, Ledger, Observation, Outcome, Stage, Status, TaskState, TaskView, Transition,
     WaiterFacts, catalog, holds,
@@ -477,7 +477,8 @@ pub(super) async fn read(
 
     // Extend coverage without admitting protected work to the repair commands.
     // Existing result paths retain priority, including their actual CI deadlines.
-    let tracked: BTreeSet<_> = obs.transitions.iter().map(|t| t.task).collect();
+    let mut tracked: BTreeSet<_> = obs.transitions.iter().map(|t| t.task).collect();
+    let mut retry_gates = BTreeSet::new();
     for row in sqlx::query(include_str!("holds.sql"))
         .bind((obs.now_ms as i64).saturating_sub(30 * 60_000))
         .fetch_all(pool)
@@ -508,6 +509,20 @@ pub(super) async fn read(
         let mut since = row.get::<i64, _>("since_ms").max(0) as u64;
         let mut identity = row.get("identity");
         let mut proof = row.get::<String, _>("evidence");
+        if reason == holds::RETRY_REVIEW {
+            let Some((attempt, report)) =
+                replacement::retry_review(pool, project, task, obs.now_ms)
+                    .await
+                    .map_err(app_error)?
+            else {
+                continue;
+            };
+            if report != identity || Some(attempt) != row.get::<Option<Uuid>, _>("attempt_id") {
+                continue;
+            }
+            retry_gates.insert(task);
+            proof = format!("retained report {report} requires authorization for another start");
+        }
         if reason == holds::DRAFT_REVIEW {
             let mut gates = graph
                 .block_relationships(workspace, task, false, &*state.clock)
@@ -560,6 +575,7 @@ pub(super) async fn read(
             id("report_id"),
             proof
         );
+        tracked.insert(task);
         obs.transitions
             .push(aq_stall_ladder::followthrough::holds::review(
                 project, task, identity, reason, since, evidence,
@@ -636,7 +652,7 @@ pub(super) async fn read(
     ids.extend(causes.iter().map(|(_, task)| *task));
     // Graph readiness alone does not clear a task hold, even after the
     // attempt releases its claim. Keep watching the waiter across sweeps.
-    let gated: BTreeSet<Uuid> = sqlx::query_scalar(
+    let mut gated: BTreeSet<Uuid> = sqlx::query_scalar(
         "SELECT task_id FROM task_offer_refusals WHERE task_id=ANY($1)
          AND (owner_gate_decision IS NOT NULL OR refusal->>'code'='startup_over_limit')
          UNION ALL SELECT task_id FROM task_holds_current WHERE task_id=ANY($1)",
@@ -646,6 +662,7 @@ pub(super) async fn read(
     .await?
     .into_iter()
     .collect();
+    gated.extend(retry_gates);
     let execution = sqlx::query(include_str!("pickup.sql"))
         .bind(&ids)
         .fetch_all(pool)
@@ -722,6 +739,14 @@ pub(super) async fn read(
                 .scheduling_readiness_current(&revision, &*state.clock)
                 .await?
                 .ready;
+            // A cleared hold is not a pickup. Recheck the current admission
+            // even between sweeps of the historical candidate bucket.
+            if facts.unblocked && claim.is_some_and(|r| r.get("has_report")) {
+                facts.gated = replacement::retry_review(pool, project, task, obs.now_ms)
+                    .await
+                    .map_err(app_error)?
+                    .is_some();
+            }
         }
         let state = TaskState::of(facts);
         obs.tasks.push(TaskView {
