@@ -4109,6 +4109,19 @@
           },
           {
             "type": "object",
+            "properties": {
+              "code": { "const": "node_opencode_route_unavailable" },
+              "node_id": { "type": "string", "format": "uuid" },
+              "provider": { "type": "string", "minLength": 1 },
+              "model": { "type": "string", "minLength": 1 },
+              "message": { "type": "string" },
+              "recorded_at_ms": { "type": "integer" }
+            },
+            "required": ["code", "node_id", "provider", "model", "message", "recorded_at_ms"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
             "description": "The hosted workspace needs Git Home and a qualified worker with the PostgreSQL 17 template ready on its current boot.",
             "properties": {
               "code": {

@@ -667,6 +667,126 @@ async fn provider_capacity_keeps_the_preferred_choice_when_both_cells_are_open()
 }
 
 #[tokio::test]
+async fn provider_capacity_wait_ignores_an_excluded_opencode_refusal() {
+    use aq_role_settings::refusals::{self, OfferRefusal, RefusedTask};
+
+    let mut c = two_provider_capacity_case().await;
+    let mut decisions = aq_server::test_support::scheduling_decisions(&mut c.env.env.state);
+    let (project, task) = (c.env.lineage.project_id, c.env.lineage.task_id);
+    let pool = &c.env.env.pool;
+    let execution = roles::execution(8192).replace(
+        &format!("harnesses: [claude, {}]", roles::HARNESS),
+        &format!("harnesses: [claude, {}, opencode]", roles::HARNESS),
+    );
+    roles::save(pool, c.env.actor, Kind::Execution, "sandbox", &execution).await;
+    let owner_route = json!({"aq:route":{
+        "c":"standard-high","h":[roles::HARNESS],"p":["fixture-a"],"pf":[],
+        "l":null,"i":"any","d":null,"s":"owner","n":1
+    }});
+    *c.metadata.lock().unwrap() = owner_route.clone();
+    let level = |candidates: &[(&str, &str, &str)]| {
+        format!(
+            "{}| ollama | local-model | default | opencode |\n",
+            roles::level("standard-high", candidates)
+        )
+    };
+    // With no capacity wait, the excluded candidate still explains the node's
+    // skip. Its missing inventory cannot establish a refusal for this route.
+    roles::save(
+        pool,
+        c.env.actor,
+        Kind::Intelligence,
+        "standard-high",
+        &level(&[("fixture-a", "unobserved-model", "high")]),
+    )
+    .await;
+    limits(&c, 1, 1).await;
+    let (status, body) = poll(&c).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(offered(&body).is_empty(), "{body}");
+    assembled(&c).await;
+    assert!(decisions().contains(&(Some(task), "node_opencode_route_unavailable".into())));
+    let waiting: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM swarm_waiting WHERE task_id=$1)")
+            .bind(task)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert!(!waiting);
+    let refusal = refusals::shown(pool, task).await;
+    assert!(
+        refusal.is_none(),
+        "excluded candidate persisted a refusal: {refusal:?}"
+    );
+
+    roles::save(
+        pool,
+        c.env.actor,
+        Kind::Intelligence,
+        "standard-high",
+        &level(&[("fixture-a", "model-a", "high")]),
+    )
+    .await;
+    c.request.operation_id = Uuid::new_v4();
+    limits(&c, 0, 1).await;
+    assert_capacity_wait(&c).await;
+    let refusal = refusals::shown(pool, task).await;
+    assert!(
+        refusal.is_none(),
+        "excluded candidate persisted a refusal: {refusal:?}"
+    );
+    let work = format!("/api/human/projects/{project}/tasks/{task}/work");
+    let read = async || {
+        let (status, body) =
+            crate::common::selection::call(&c.env.env.app, &work, None, "owner@localhost").await;
+        assert_eq!(status, 200, "{body}");
+        body["data"]["readiness"].clone()
+    };
+    let first = read().await;
+    assert_eq!(first["state"], "waiting", "{first}");
+    assert_eq!(
+        first["reasons"][0]["code"],
+        aq_swarm_settings::admission::CEILING
+    );
+
+    // A refusal recorded before the fix may outlive the poll that wrote it.
+    refusals::record(
+        pool,
+        RefusedTask { task, project },
+        &OfferRefusal::NodeOpenCodeRouteUnavailable {
+            node_id: c.env.env.node,
+            provider: "ollama".into(),
+            model: "local-model".into(),
+        },
+        (c.env.env.state.clock)().timestamp_millis(),
+    )
+    .await;
+    let stored = refusals::shown(pool, task).await.unwrap();
+    assert_eq!(stored["code"], "node_opencode_route_unavailable");
+    let with_legacy_refusal = read().await;
+    assert_eq!(with_legacy_refusal, first);
+
+    sqlx::query("DELETE FROM swarm_waiting WHERE task_id=$1")
+        .bind(task)
+        .execute(pool)
+        .await
+        .unwrap();
+    {
+        let mut metadata = c.metadata.lock().unwrap();
+        metadata["aq:route"]["h"] = json!(["opencode"]);
+        metadata["aq:route"]["p"] = json!(["ollama"]);
+    }
+    let opencode_only = super::holds::work(&c, task).await;
+    assert_eq!(opencode_only["state"], "held", "{opencode_only}");
+    assert_eq!(opencode_only["reasons"], json!([stored]));
+    *c.metadata.lock().unwrap() = owner_route;
+    limits(&c, 1, 1).await;
+    c.request.operation_id = Uuid::new_v4();
+    provider_offer(&c, "fixture-a", "model-a").await;
+    assert!(refusals::shown(&c.env.env.pool, task).await.is_none());
+}
+
+#[tokio::test]
 async fn provider_capacity_waits_for_the_secondary_without_consuming_attempts() {
     use crate::common::native_offer::prepare_request;
     use aq_server::{profiled_execution::initial_grant, worker_api};
