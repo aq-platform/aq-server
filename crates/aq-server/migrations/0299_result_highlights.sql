@@ -41,4 +41,4 @@ CREATE TABLE result_feed_settings (
 );
 INSERT INTO result_feed_settings(value) VALUES ('{"progress_window_ms":604800000,"sync_interval_ms":60000,"sync_page_size":50,"review_scan_limit":1000}');
 
-UPDATE meta SET value='298' WHERE key='state_format_version';
+UPDATE meta SET value='299' WHERE key='state_format_version';
