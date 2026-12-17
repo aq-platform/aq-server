@@ -24,7 +24,10 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 mod hold_observation;
+mod labels;
+mod list_states;
 mod offer_waits;
+mod routing_decisions;
 
 #[derive(Clone, Default)]
 struct Graph {
@@ -73,10 +76,20 @@ async fn read_readiness(State(g): State<Graph>, Path((_, id)): Path<(Uuid, Uuid)
 async fn read_tree(State(g): State<Graph>, Path((_, id)): Path<(Uuid, Uuid)>) -> Response {
     found(g.trees.lock().unwrap().get(&id))
 }
-async fn list_nodes(State(g): State<Graph>) -> Response {
+async fn list_nodes(State(g): State<Graph>, Query(q): Query<HashMap<String, String>>) -> Response {
     let mut items: Vec<Value> = g.nodes.lock().unwrap().values().cloned().collect();
     items.sort_by_key(|n| n["id"].as_str().unwrap().to_owned());
-    reply(200, &json!({"items":items,"next_cursor":null}))
+    let offset = q
+        .get("cursor")
+        .map(|c| c.parse::<usize>().unwrap())
+        .unwrap_or(0);
+    let limit = q
+        .get("limit")
+        .map(|n| n.parse::<usize>().unwrap())
+        .unwrap_or(25);
+    let next = (items.len() > offset + limit).then(|| (offset + limit).to_string());
+    let items: Vec<_> = items.into_iter().skip(offset).take(limit).collect();
+    reply(200, &json!({"items":items,"next_cursor":next}))
 }
 async fn read_history(
     State(g): State<Graph>,
@@ -220,6 +233,13 @@ impl Drop for Fixture {
     }
 }
 fn fake_graph(graph: &Graph) -> Router {
+    graph_routes(graph).merge(
+        Router::new()
+            .route("/v1/task-list", axum::routing::post(list_states::task_list))
+            .with_state(graph.clone()),
+    )
+}
+fn graph_routes(graph: &Graph) -> Router {
     Router::new()
         .route("/v1/workspaces/{w}/nodes", get(list_nodes))
         .route("/v1/workspaces/{w}/nodes/{id}", get(read_node))
@@ -958,7 +978,7 @@ async fn summary_counts_descendant_completion_and_marks_truncation() {
 
 #[tokio::test]
 async fn work_reports_a_stopped_holding_attempt_as_held_with_its_reason() {
-    // QA P1-01: the MS1 cancel drill's attempt was cancelled and stopped, but
+    // QA P1-01: the AQ cancel drill's attempt was cancelled and stopped, but
     // keeps the task claim; readiness said `running`.
     let x = setup().await;
     let held = x.held();
@@ -1087,6 +1107,49 @@ fn work_and_history_examples_match_the_schema() {
     assert!(aq_agent_api::check(&schema, &schema, &work), "{work}");
 }
 
+#[test]
+fn work_schema_accepts_milestone_capture_policy() {
+    let schema: Value = serde_json::from_str(include_str!(
+        "../../../../protocol/human-graph/v1/schema.json"
+    ))
+    .unwrap();
+    let mut work: Value = serde_json::from_str(include_str!(
+        "../../../../protocol/human-graph/v1/examples/work.json"
+    ))
+    .unwrap();
+    // The endpoint emits these fields even on ordinary tasks.
+    work["data"]["milestone"] = json!(false);
+    work["data"]["capture_policy"] = Value::Null;
+    assert!(aq_agent_api::check(&schema, &schema, &work), "{work}");
+    work["data"]["milestone"] = json!(true);
+    work["data"]["capture_policy"] = json!({"revision":"1","requirements":[]});
+    assert!(aq_agent_api::check(&schema, &schema, &work), "{work}");
+    let feedback: Value = serde_json::from_str(include_str!(
+        "../../../../protocol/results-feedback/v1/schema.json"
+    ))
+    .unwrap();
+    // Reuse the result policy contract, including its nested closed objects.
+    for name in ["CapturePolicy", "CaptureRequirement", "Viewport"] {
+        assert_eq!(schema["$defs"][name], feedback["$defs"][name]);
+    }
+    for kind in ["image", "video"] {
+        work["data"]["capture_policy"]["requirements"] = json!([{
+            "id":"capture-1", "policy_revision":"1", "kind":kind,
+            "scenario":"Show checkout", "steps":[],
+            "viewport":{"width_css":1280,"height_css":720,"dpr_milli":1000},
+            "environment":"milestone:capture-1", "count":1,"required":true,
+            "applicability":"always","gate_binding":"delivery_playbook"
+        }]);
+        assert!(aq_agent_api::check(&schema, &schema, &work), "{work}");
+    }
+    let valid = work.clone();
+    work["data"]["capture_policy"]["requirements"][0]["count"] = json!("1");
+    assert!(!aq_agent_api::check(&schema, &schema, &work));
+    work = valid;
+    work["data"]["capture_policy"]["requirements"][0]["unexpected"] = json!(true);
+    assert!(!aq_agent_api::check(&schema, &schema, &work));
+}
+
 async fn set_routing(pool: &sqlx::PgPool, enabled: bool) {
     sqlx::query("UPDATE routing_state SET enabled=$1 WHERE singleton")
         .bind(enabled)
@@ -1133,6 +1196,7 @@ async fn work_read_reports_waiting_then_routed() {
         json!({"state":"routed","since_ms":1790000000000_i64,"route":{"class":"standard-high",
             "harnesses":["codex"],"providers":["openai"],"prefer":[],"lane":"backend",
             "prefer_providers":["openai"],"prefer_harnesses":["codex"],
+            "sequence":1,"required_harnesses":["codex"],"required_providers":["openai"],
             "provider_intent":"any","source":"owner","policy_digest":null}})
     );
     swarm_ceiling_holds_a_routed_task_until_it_expires(&x, id).await;
@@ -1247,6 +1311,8 @@ async fn routes_history_lists_reasons_newest_first() {
     effective["provider_intent"] = json!("any");
     effective["prefer_providers"] = json!([]);
     effective["prefer_harnesses"] = json!(["codex"]);
+    effective["required_harnesses"] = json!([]);
+    effective["required_providers"] = json!([]);
     assert_eq!(
         body,
         json!({"items":[{"sequence":2,"at_ms":2000,"route":null},

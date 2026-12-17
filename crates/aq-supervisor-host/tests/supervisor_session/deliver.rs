@@ -139,6 +139,39 @@ async fn owner_mail_is_inline(harness: &str) {
     c.step(1000).await.unwrap();
     f.wait_idle().await;
     let pid = c.pane_pid().await.unwrap();
+    if harness == "codex" {
+        // Replay the real notify argv, including a late thread title, before the next delivery.
+        let args = std::fs::read_to_string(f.home().join("argv.log")).unwrap();
+        let notify = args.split_once("notify=").unwrap().1;
+        let argv = serde_json::Deserializer::from_str(notify)
+            .into_iter::<Vec<String>>()
+            .next()
+            .unwrap()
+            .unwrap();
+        let send = |event: &str| {
+            assert!(
+                std::process::Command::new(&argv[0])
+                    .args(&argv[1..])
+                    .arg(event)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        let marker = f.home().join("stop.json");
+        std::fs::remove_file(&marker).unwrap();
+        let title = r#"{"type":"agent-turn-complete","last-assistant-message":"{\"title\":\"List unread mail\"}"}"#;
+        send(title);
+        assert!(!marker.exists());
+        for text in ["Finished", "Next turn"] {
+            let stop =
+                json!({"type":"agent-turn-complete","last-assistant-message":text}).to_string();
+            send(&stop);
+            send(title);
+            send("{");
+            assert_eq!(std::fs::read_to_string(&marker).unwrap(), stop);
+        }
+    }
     let id = f.mail(true).await;
     c.step(1001).await.unwrap();
     f.wait_input(&f.mail_input(&[id]).await).await;
@@ -275,6 +308,7 @@ async fn owner_mail_bypasses_exhausted_budget_and_system_mail_waits_across_adopt
     f.limits(|l| {
         l.inputs_per_hour = 1;
         l.digest_interval_ms = 100;
+        l.event_wake_interval_ms = 100;
         l.redeliver_after_idle_count = 1000;
     })
     .await;

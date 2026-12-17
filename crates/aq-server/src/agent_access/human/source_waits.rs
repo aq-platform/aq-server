@@ -29,11 +29,17 @@ pub(super) async fn refresh(
     let Some((value, recorded)) = row else {
         return Ok(false);
     };
-    if !matches!(
-        serde_json::from_value::<OfferRefusal>(value.clone()),
-        Ok(OfferRefusal::SourceObservation { .. })
-    ) {
+    let Ok(OfferRefusal::SourceObservation {
+        reason: previous,
+        claim_id,
+        stage,
+    }) = serde_json::from_value(value.clone())
+    else {
         return Ok(false);
+    };
+    // Reading the configured ref cannot prove that the selected export is retained.
+    if stage.as_deref() == Some("retained source inspection") {
+        return Ok(true);
     }
     let now = (state.clock)().timestamp_millis();
     if !force && now.saturating_sub(recorded) < RECHECK_MS {
@@ -53,7 +59,8 @@ pub(super) async fn refresh(
         Ok(Err(_)) => Some(SourceFailure::InvalidObservation),
         Err(_) => Some(SourceFailure::GitReadBusy),
     };
-    // Do not clear a failure for a different binding or a concurrent offer.
+    // A concurrent settings edit invalidates this observation. Let the next
+    // poll evaluate current settings without retaining a revision-change hold.
     let current = crate::project_bindings::current(state, binding.project_id).await?;
     let failure = if serde_json::to_value(&current.binding).map_err(|_| unavailable())?
         != serde_json::to_value(binding).map_err(|_| unavailable())?
@@ -62,9 +69,19 @@ pub(super) async fn refresh(
     } else {
         failure
     };
-    if let Some(reason) = failure {
-        let next = serde_json::to_value(OfferRefusal::SourceObservation { reason })
-            .map_err(|_| unavailable())?;
+    if let Some(reason) = failure.filter(|r| {
+        !matches!(
+            r,
+            SourceFailure::BindingChanged | SourceFailure::PolicyChanged
+        )
+    }) {
+        let same_reason = reason == previous;
+        let next = serde_json::to_value(OfferRefusal::SourceObservation {
+            reason,
+            claim_id: claim_id.filter(|_| same_reason),
+            stage: stage.filter(|_| same_reason),
+        })
+        .map_err(|_| unavailable())?;
         sqlx::query("UPDATE task_offer_refusals SET refusal=$5,recorded_at_ms=$6 WHERE task_id=$1 AND project_id=$2 AND refusal=$3 AND recorded_at_ms=$4")
             .bind(task).bind(binding.project_id).bind(value).bind(recorded)
             .bind(next).bind((state.clock)().timestamp_millis())

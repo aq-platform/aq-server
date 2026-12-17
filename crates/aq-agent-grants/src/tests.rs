@@ -235,8 +235,12 @@ fn every_route_grant_is_grantable() {
             Target::OwnAttempt
         );
     }
-    // Workspace discovery and requests always target the caller's own task.
-    for path in ["/v1/agent/workspace/targets", "/v1/agent/workspace/request"] {
+    // Workspace commands always target the caller's own task.
+    for path in [
+        "/v1/agent/workspace/targets",
+        "/v1/agent/workspace/request",
+        "/v1/agent/workspace/withdraw",
+    ] {
         let target = route_grant(path, h, Relation::Other).unwrap().target;
         assert_eq!(target, Target::AttemptTask(h.project));
         for (scope, allowed) in [
@@ -288,6 +292,12 @@ fn vocabulary_matches_published_contract() {
     // The published vocabulary is the default build's (spec 0017 adds one).
     #[cfg(feature = "project_environments")]
     let ops = [ops, vec![op::ENVIRONMENT_TRY]].concat();
+    #[cfg(feature = "scoped_playbooks")]
+    let ops = [
+        ops,
+        vec![op::PLAYBOOK_START, op::PLAYBOOK_SHOW, op::PLAYBOOK_WAIT],
+    ]
+    .concat();
     assert_eq!(ops, op::ALL);
     let codes = schema["$defs"]["RefusalCode"]["enum"].as_array().unwrap();
     for code in CODES {

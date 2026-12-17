@@ -24,7 +24,40 @@ pub struct Case {
 pub fn case() -> Case {
     // Reuse original transport/spec/material input data, never convert an old
     // profile receipt/fact or change its tag to stand in for the new profile.
-    let base = legacy_data::case();
+    with_base(legacy_data::case())
+}
+
+pub fn ollama_case() -> Case {
+    let mut base = legacy_data::case();
+    let offer = &mut base.proposal.original.offered.offer;
+    offer.manifest.credentials.clear();
+    offer.manifest.harness.harness = Text::new("opencode").unwrap();
+    offer.manifest.model.provider = Text::new("ollama").unwrap();
+    offer.binding.launch_manifest_digest =
+        aq_session_protocol::canonical_digest(&offer.manifest).unwrap();
+    let choice = &mut base.proposal.choice;
+    choice.harness = offer.manifest.harness.clone();
+    choice.model = offer.manifest.model.clone();
+    choice.credential_profile =
+        reference("aq.provider-record/00000000-0000-0000-0000-000000000007");
+    let binding = &offer.binding;
+    base.accept.original.acceptance.binding = binding.clone();
+    base.accepted.lease.binding = binding.clone();
+    let lease = &mut base.accepted.lease.materials[0];
+    lease.binding = binding.clone();
+    lease.credential_profile = choice.credential_profile.clone();
+    lease.provider = Label::new("ollama").unwrap();
+    lease.purpose = Label::new(LOCAL_ENDPOINT_PURPOSE).unwrap();
+    lease.material_digest = Digest::of(EMPTY_OPENCODE_STORE);
+    lease.material_bytes = EMPTY_OPENCODE_STORE.len() as u64;
+    base.prepare.original.binding = binding.clone();
+    base.prepare.original.materials[0].binding = binding.clone();
+    base.prepare.original.materials[0].material_digest = lease.material_digest.clone();
+    base.execution.grant.binding = binding.clone();
+    with_base(base)
+}
+
+fn with_base(base: legacy_data::Case) -> Case {
     let proposal = fixture_proposal(&base);
     let accept = accept_request(&base, &proposal);
     let accepted = accepted_receipt(&base, &proposal, &accept);

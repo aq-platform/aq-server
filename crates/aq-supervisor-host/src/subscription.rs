@@ -15,6 +15,14 @@ use std::{
 use zeroize::Zeroizing;
 
 pub(crate) mod claude;
+mod codex_login;
+
+pub(crate) const CODEX_SECRETS: [&str; 4] = [
+    "id_token",
+    "access_token",
+    "refresh_token",
+    "login_owner_id",
+];
 
 /// The uid and gid agent work runs as; ordinary runs use [`Identity::NATIVE`]'s.
 pub(crate) const AGENT_UID: u32 = 10002;
@@ -139,7 +147,7 @@ pub(crate) fn stage_login(
 ) -> Result<Zeroizing<Vec<u8>>> {
     let _lock = lock_login(secret_file)?;
     let auth = Zeroizing::new(protected_read(secret_file, 65536)?);
-    aq_session_host::PrivateLaunchInput::validate_chatgpt_auth_json(&auth)?;
+    codex_login::validate(&auth)?;
     let auth_path = home.join("auth.json");
     std::fs::OpenOptions::new()
         .write(true)
@@ -169,14 +177,12 @@ pub(crate) fn copy_back(
     let Ok(refreshed) = protected_read_native(auth_path, identity.run_as) else {
         return Ok(None);
     };
-    if aq_session_host::PrivateLaunchInput::validate_chatgpt_auth_json(&refreshed).is_err() {
+    if codex_login::validate(&refreshed).is_err() {
         return Ok(None);
     }
     let before: Value = serde_json::from_slice(original)?;
     let after: Value = serde_json::from_slice(&refreshed)?;
-    if before["tokens"]["account_id"] == after["tokens"]["account_id"]
-        && refreshed.as_slice() != original
-    {
+    if codex_login::same_login(&before, &after) && refreshed.as_slice() != original {
         let _lock = lock_login(secret_file)?;
         let current = Zeroizing::new(protected_read(secret_file, 65536)?);
         if Digest::of(&current) != Digest::of(original) {
@@ -213,19 +219,20 @@ pub(crate) fn recover_login(secret_file: &Path, leftover: &Path, identity: Ident
     let Ok(candidate) = protected_read_native(leftover, identity.run_as) else {
         return true;
     };
-    if aq_session_host::PrivateLaunchInput::validate_chatgpt_auth_json(&candidate).is_err() {
+    if codex_login::validate(&candidate).is_err() {
         return true;
     }
     let offer = || -> Result<()> {
         let _lock = lock_login(secret_file)?;
         let current = Zeroizing::new(protected_read(secret_file, 65536)?);
+        codex_login::validate(&current)?;
         let before: Value = serde_json::from_slice(&current)?;
         let after: Value = serde_json::from_slice(&candidate)?;
         let refreshed = |login: &Value| {
             let at = login["last_refresh"].as_str()?;
             chrono::DateTime::parse_from_rfc3339(at).ok()
         };
-        let same_account = before["tokens"]["account_id"] == after["tokens"]["account_id"];
+        let same_account = codex_login::same_login(&before, &after);
         let changed = candidate.as_slice() != current.as_slice();
         if !same_account || !changed {
             return Ok(());
@@ -443,7 +450,7 @@ fn drop_to(uid: u32) -> std::io::Result<()> {
 pub(crate) fn redact_login(mut text: String, documents: &[&[u8]]) -> Result<String> {
     for doc in documents {
         let value: Value = serde_json::from_slice(doc)?;
-        for key in ["id_token", "access_token", "refresh_token"] {
+        for key in CODEX_SECRETS {
             if let Some(secret) = value["tokens"][key].as_str()
                 && !secret.is_empty()
             {

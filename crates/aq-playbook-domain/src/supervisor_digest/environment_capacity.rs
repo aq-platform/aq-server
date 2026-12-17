@@ -5,6 +5,7 @@ use aq_machine_control::{self as machine, DesiredState};
 use aq_project_policy::ProjectBinding;
 use aq_role_settings::environments::LISTS_ENVIRONMENT;
 use serde::Serialize;
+use serde_json::{Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
@@ -59,6 +60,30 @@ pub struct EnvironmentCapacity {
 }
 
 impl EnvironmentCapacity {
+    /// Preserve the original wait until a worker reports a usable definition.
+    /// A reporting worker can still be held by a drain or project policy.
+    pub fn hold(&self, mut previous: Value, services: &[String], now: i64) -> Option<Value> {
+        let environment = previous["environment"].as_str()?;
+        if self.reporting_nodes == 0 {
+            if !services.is_empty() {
+                previous["message"] = json!(format!(
+                    "No worker lists a definition of `{environment}` that provides {}.",
+                    services.join(", ")
+                ));
+            }
+            return Some(previous);
+        }
+        (self.eligible_nodes == 0).then(|| {
+            json!({
+                "code": "environment_workers_ineligible",
+                "environment": environment,
+                "capacity": self,
+                "message": format!("Workers report environment `{environment}`. {}.", self.message()),
+                "observed_at_ms": now,
+            })
+        })
+    }
+
     pub fn message(&self) -> String {
         format!(
             "{} reporting workers, {} project-eligible workers with {} project-eligible idle slots. \
@@ -79,12 +104,16 @@ pub async fn read(
     binding: &ProjectBinding,
     scope: WorkerScope<'_>,
     environment: &str,
+    services: &[String],
     now_ms: i64,
 ) -> Result<EnvironmentCapacity> {
     let now = chrono::DateTime::from_timestamp_millis(now_ms).ok_or(Error::Invalid)?;
     let live_since = now - chrono::Duration::seconds(scope.offline_after_secs as i64);
-    let nodes: Vec<(Uuid, i32)> = sqlx::query_as(&format!(
-        "SELECT n.id, COALESCE((e.state->>'slots')::integer, 1)
+    type Worker = (Uuid, i32, sqlx::types::Json<Vec<Value>>);
+    let mut nodes: Vec<Worker> = sqlx::query_as(&format!(
+        "SELECT n.id, COALESCE((e.state->>'slots')::integer, 1),
+                CASE WHEN $4 THEN jsonb_path_query_array(s.snapshot,'$.harnesses[*].environment')
+                     ELSE '[]'::jsonb END
          FROM intelligence_node_snapshots s
          JOIN nodes n ON n.id=s.node_id
          JOIN execution_nodes e ON e.node_id=n.id AND e.state#>>'{{identity,boot_id}}'=s.boot_id::text
@@ -99,13 +128,31 @@ pub async fn read(
     .bind(environment)
     .bind(now_ms)
     .bind(live_since)
+    .bind(!services.is_empty())
     .fetch_all(&mut *db)
     .await?;
+    // A name match alone can be an older version or a different digest that
+    // cannot provide the requested workspace. Use the same catalog as placement.
+    if !services.is_empty() {
+        let empty = aq_environments::BootEnvironments::new([], None);
+        let catalog =
+            aq_environments::Catalog::load(&mut *db, scope.boot.unwrap_or(&empty)).await?;
+        nodes.retain(|(_, _, references)| {
+            references.iter().any(|r| {
+                serde_json::from_value(r.clone()).is_ok_and(|reference| {
+                    catalog.serves(&reference, services)
+                        && (reference.id.as_str() == environment
+                            || format!("{}@{}", reference.id.as_str(), reference.version.as_str())
+                                == environment)
+                })
+            })
+        });
+    }
     let mut result = EnvironmentCapacity {
         reporting_nodes: nodes.len(),
         ..Default::default()
     };
-    for (node, registered_slots) in nodes {
+    for (node, registered_slots, _) in nodes {
         let desired = machine::desired_for_node(db, node)
             .await
             .map_err(|_| Error::Unknown)?;

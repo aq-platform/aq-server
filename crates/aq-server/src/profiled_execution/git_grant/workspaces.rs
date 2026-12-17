@@ -38,6 +38,8 @@ pub(crate) struct WorkspaceGrant {
 #[derive(Serialize)]
 struct GrantList {
     workspaces: Vec<WorkspaceGrant>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    read_only_git: bool,
     services: Vec<Service>,
 }
 
@@ -178,11 +180,11 @@ async fn checked_scope(
     db: &mut PgConnection,
     id: Uuid,
     attempt: &Attempt,
-) -> Result<(Vec<Source>, Vec<String>), AppError> {
+) -> Result<(Vec<Source>, Vec<String>, bool), AppError> {
     let sources = sources_locked(db, id, attempt)
         .await
         .map_err(crate::error::db)?;
-    let services: Vec<String> = sqlx::query_scalar(
+    let mut services: Vec<String> = sqlx::query_scalar(
         "SELECT s.service FROM task_workspace_services s
          JOIN task_workspace_offer_fences f ON f.attempt_id=$3
          WHERE s.home_project_id=$1 AND s.task_id=$2 AND s.requested_attempt_id IS DISTINCT FROM $3
@@ -201,11 +203,25 @@ async fn checked_scope(
             .fetch_optional(&mut *db)
             .await
             .map_err(crate::error::db)?;
+    let mut read_only_git = false;
     if let Some(scope) = scope {
         if scope["sources"].as_array().map(Vec::len) != Some(sources.len())
             || scope["services"].as_array().map(Vec::len) != Some(services.len())
         {
             return Err(stale());
+        }
+        read_only_git = scope["read_only_git"] == true;
+        let available = scope["available_services"].as_array();
+        if let Some(available) = available {
+            services.retain(|service| available.iter().any(|a| a.as_str() == Some(service)));
+        }
+        if read_only_git {
+            if !available.is_some_and(|services| services.iter().any(|s| s == "postgres")) {
+                return Err(stale());
+            }
+            if !services.iter().any(|service| service == "postgres") {
+                services.push("postgres".into());
+            }
         }
     } else {
         let workspace_required: bool = sqlx::query_scalar(
@@ -220,7 +236,7 @@ async fn checked_scope(
             return Err(stale());
         }
     }
-    Ok((sources, services))
+    Ok((sources, services, read_only_git))
 }
 
 async fn list(
@@ -236,7 +252,7 @@ async fn list(
         .await
         .map_err(crate::error::db)?
         .ok_or_else(unauthorized)?;
-    let (sources, services) = checked_scope(&mut tx, id, &a).await?;
+    let (sources, services, read_only_git) = checked_scope(&mut tx, id, &a).await?;
     let frozen = frozen_locked(&mut tx, id).await.map_err(crate::error::db)?;
     tx.commit().await.map_err(crate::error::db)?;
 
@@ -285,7 +301,7 @@ async fn list(
         .await
         .map_err(crate::error::db)?
         .ok_or_else(unauthorized)?;
-    if checked_scope(&mut tx, id, &a).await? != (sources.clone(), services.clone()) {
+    if checked_scope(&mut tx, id, &a).await? != (sources.clone(), services.clone(), read_only_git) {
         return Err(stale());
     }
     for g in enrollments {
@@ -305,6 +321,7 @@ async fn list(
     tx.commit().await.map_err(crate::error::db)?;
     Ok(Json(GrantList {
         workspaces,
+        read_only_git,
         services: services
             .into_iter()
             .map(|service| Service { service })

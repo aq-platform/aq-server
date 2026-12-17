@@ -154,7 +154,7 @@ async fn codex_phase_started_enrolls_the_catalog_source_and_reports_progress() {
     let mut config = (*state.config).clone();
     let mut intelligence = config.intelligence.as_ref().unwrap().config.clone();
     intelligence.accounting = codex_catalog();
-    config.intelligence = Some(Arc::new(intelligence.load().unwrap()));
+    crate::common::selection::replace_startup_registry(&mut config, intelligence.load().unwrap());
     state.config = Arc::new(config);
     // The worker's observation store is Active on the session's boot.
     activate_transport(&state, node_id, boot_id).await;

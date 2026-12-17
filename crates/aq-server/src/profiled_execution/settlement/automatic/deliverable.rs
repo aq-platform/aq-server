@@ -55,7 +55,7 @@ pub(super) async fn refusal(
     Ok(None)
 }
 
-pub(in super::super) async fn source_locked(
+pub(crate) async fn source_locked(
     tx: &mut Transaction<'_, Postgres>,
     r: &results::RecordedResult,
 ) -> Result<Option<String>> {

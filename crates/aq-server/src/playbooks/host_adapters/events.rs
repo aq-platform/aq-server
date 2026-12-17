@@ -122,6 +122,13 @@ impl Service {
             .bind(retention)
             .execute(&mut **tx)
             .await?;
+        if cfg!(feature = "scoped_playbooks") {
+            let retained = self.operation_project(tx, event).await?;
+            if let Some(project) = retained.or(self.execution_project) {
+                sqlx::query("UPDATE playbook_outbox SET engine_receipt=$4 WHERE namespace_id=$1 AND generation=$2 AND event_id=$3")
+                    .bind(self.namespace.namespace_id).bind(self.namespace.generation).bind(row_id).bind(json!({"project_id":project})).execute(&mut **tx).await?;
+            }
+        }
         Ok(())
     }
 }

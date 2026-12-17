@@ -10,7 +10,7 @@ impl Service {
         let id = command.grant;
         let intent = command.intent;
         let ports = self.ports()?;
-        let workspace = self.namespace.workspace_id;
+        let workspace = self.workspace_id();
         let (mut tx, stage, identity) = self.begin(Some(owner), command).await?;
         let (body, fresh) = match stage.ok_or(Error::Unknown)? {
             Stage::Retained(result) => {

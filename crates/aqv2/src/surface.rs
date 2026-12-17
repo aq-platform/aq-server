@@ -195,6 +195,24 @@ impl Invocation {
             }
             return Err(r);
         }
+        if self.name == "task.workspace.request"
+            && let Some(code) = raw.body["error"].as_str()
+            && matches!(
+                (raw.status, code),
+                (400 | 422, "bad_request" | "invalid_request")
+                    | (403, "forbidden" | "target_share_not_granted")
+                    | (404, "not_found")
+                    | (409, "conflict")
+                    | (503, "maintenance" | "overloaded")
+            )
+            && let Some(message) = raw.body["message"]
+                .as_str()
+                .filter(|message| !message.is_empty() && message.len() <= 4096)
+        {
+            let mut refusal = error(code, message);
+            refusal["http_status"] = json!(raw.status);
+            return Err(self.failure(mode, refusal));
+        }
         Err(self.failure(
             mode,
             client::response(raw)
@@ -420,7 +438,17 @@ pub fn help(mode: Mode, tokens: &[String]) -> Option<Value> {
         .collect();
     let asked = args.iter().any(|t| *t == "--help" || *t == "-h");
     let text = match catalog::resolve(catalog::commands(), &words) {
-        Some((name, _)) if asked => flags::help(&name, mode.principal()),
+        Some((name, _)) if asked => flags::help(&name, mode.principal()).map(|mut text| {
+            if mode == Mode::Owner
+                && matches!(name.as_str(), "task.dependency.add" | "task.dependency.remove")
+            {
+                text.push_str(&format!(
+                    "\nAcross projects (owner): `{} tasks dependencies --help`, for example\n  tasks dependencies add TASK --project PROJECT --blocker-project-id BLOCKER_PROJECT --blocker-id BLOCKER\n",
+                    program()
+                ));
+            }
+            text
+        }),
         Some(_) => None,
         None => flags::group_help(&words),
     };

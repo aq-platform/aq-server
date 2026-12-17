@@ -290,6 +290,28 @@ run ends without requesting the publication and its end is never on record
 (an engine restart), the result is announced again after Settings
 `delivery-limits.longest_check_wait_ms` plus `decision_repeat_ms`.
 
+Only an announcement of a result whose attempt holds the task, with no
+delivery decision, carries a queued request. While the request is queued, the
+attempt keeps its claim: the task waits as
+`replacement_publication_redispatch_pending` and is not replaced. When no
+announcement can carry the request any more, `result.publication.show` lists it
+as `state: "refused"`, with `refusal_reason` and `refusal_detail`:
+
+- `refused_before_dispatch`: the latest publication of the result since the
+  request was refused before it reached aq-git. The detail names that
+  operation and its reason. A later publication can still carry the request.
+- `delivery_decision`: delivery recorded a decision on the result since the
+  request. The detail is the decision.
+- `attempt_released`: the result's attempt no longer holds the task.
+
+A result with no delivery decision whose latest publication was refused before
+dispatch as `unreachable` also keeps its attempt's claim
+(`replacement_publication_unreachable`). A new attempt publishes to the same
+place, so AQ does not start one by itself. Fix the target, then run
+`result.publication.redispatch`, or retry the task as owner; a retry records an
+override for the attempt and replaces it (task
+0890c907-cb15-4970-91bc-20261210e734).
+
 The dispatcher (the `aq.work.result_ready` emitter of each driver quantum and
 the delivery operation runner) logs under the target `aq_delivery_dispatch`:
 one tick per pass (`aq_delivery_dispatch::tick`, DEBUG, counts of due, waiting,
@@ -310,6 +332,40 @@ same dispatch it stops: it records a delivery hold with reason
 project supervisor (`supervisor_hold_waits`) with the redispatch command named.
 Automatic `not_landed` re-dispatches since the last authorized one are bounded
 by the same Setting.
+
+## Recover from a permanent playbook host refusal
+
+Use `result.publication.show` for the exact report and revision. The
+`host_refusal` field gives the host's class and code, for example
+`permanent` and `identity_conflict`. When delivery can retry the result,
+a permanent refusal records `delivery_decision.reason = publication_host_refused`
+and stops result-ready announcements. The decision also gates new attempts
+after a claim release until an explicit operator disposition. The
+`waiting_events` field lists any current result-ready outbox event that is
+queued or that the engine has accepted but still needs to fan out. Use its
+`event_id` with the existing playbook event controls where authorized.
+
+For `identity_conflict`, check the active delivery artifact's
+`branch.publish` contract against the namespace catalog. The checked-in
+catalogs 2.3.0 (`8ec04dff…`), 2.10.0 and 2.11.0 have the same contract.
+The playbook runner derives the intent key from the run, step,
+visit, loop positions and retry attempt. The server's request digest also
+binds the command contract, input digest, authority and absolute deadline.
+The runner's clock rebase can cap an existing intent's deadline while
+preserving its key. If the host has retained a request under that key, a
+different deadline alone is enough to produce `identity_conflict`. The server
+checks the digest before it freezes the retained head and Git lease
+(`expected_old`).
+
+If the active artifact has a different contract, the global supervisor can run
+`aq run playbook.source.author --param source_id=delivery --json` and verify
+the new active artifact's contract against the host catalog. Check the
+original publisher journal when a publication operation exists. Once the
+cause is resolved, use `result.publication.redispatch` with the same report,
+revision, and repository and a fresh operation UUID. An operator redispatch
+lifts the host-refusal hold and uses the normal publication fence. For a
+result with no previous dispatch, it queues a new result-ready event and
+therefore a new playbook intent.
 
 ## Resume a dispatch that stopped at its pre-dispatch intent
 
@@ -378,6 +434,27 @@ operation and commit. The operation runner logs each answer under
 outcome and diagnostic code), and a reused publication logs
 `reason=published_by_host_operation`; `platform.diagnostics` returns both under
 `delivery_dispatch`.
+
+## A project stops during a pull request check
+
+Stopping a project disables its delivery target. A check already tracking a
+specific pull request waits for the same target to return. AQ makes no
+forge calls for that check while the target is absent. The original deadline
+still applies. If it expires, the wait answers `timeout`.
+
+Older hosts sometimes answered `closed` when a project stopped. If the task
+shows `pull_request_closed` while GitHub still shows the original pull
+request open, check the App's access to branch rules, checks and commit
+statuses. Restore access and enable the same project with its original
+repository binding. Keep the original branch, pull request and result.
+
+AQ checks the project history for a stop between the last open, pending
+observation and the premature closure. Recovery requires the same repository
+generation, target, pull request and published commit, a successful retained
+result, fresh passing checks and an open mergeable pull request. A changed
+head, a previous merge command or an independent task hold prevents this
+recovery. The normal delivery playbook reuses the publication receipt and
+finds the existing pull request. All merge checks and approvals still apply.
 
 ## A new result on a branch whose earlier pull request already finished
 
@@ -472,23 +549,62 @@ number to identify a merge from another branch in the same repository
 A verified merge is recorded once per result: the same
 `delivery_merge_evidence` the playbook's own merge records (with the retained
 head as its expected head), the task's merged pull request for `work.read`,
-and an immutable receipt in `delivery_external_merges`. Repeating the request
-returns that receipt; a fresh operation ID for the same result (for example
-after a supervisor restart) also returns the first receipt and records
-nothing. A `publication_stuck` hold on the result ends, as a redispatch ends
-it. Other holds stay with their owners.
+and an immutable receipt in `delivery_external_merges`. The same transaction
+schedules one replay of the original result. A `publication_stuck` hold on the
+result ends, as a redispatch ends it. Other holds stay with their owners.
 
-The command pushes, merges, settles and approves nothing. The result's new
-pull request facts announce it again to the delivery playbook. Its
-`branch.publish`, `pull_request.open`, `pull_request.await_checks` and
-`pull_request.merge` then answer from the recorded merge (`published` at the
-retained head, `opened` with the merged pull request, `passed`, `merged`)
-without any forge write, at the project's current target only. The playbook
-still makes its own decisions, and `work.complete` settles the task through
-the ordinary settlement, which completes it in Graph and readies its
-dependents. If no run picks the result up, re-send `aq.work.result_ready`
-with `playbook.event.retry`. A squash or rebase merge of an updated branch
-cannot be judged (`delivery_unverifiable`) and needs an owner decision.
+The response includes `replay.state`. A `queued` replay waits for the delivery
+driver. An `announced` replay has a durable `event_id` for
+`aq.work.result_ready`. `held` identifies a pending review or admission hold.
+`completed` or `inactive` identifies a result that no longer needs delivery.
+
+For an older receipt with no replay, repeat the exact
+`result.delivery.merged` command. AQ returns the first receipt and schedules at
+most one replay for the still-current result. A fresh operation ID also returns
+that receipt. If the event exists and the outbox lists it as held, retry that
+event with `playbook.event.retry`.
+
+Delivery uses the recorded merge to answer `branch.publish`,
+`pull_request.open`, `pull_request.await_checks` and `pull_request.merge` at the
+project's current delivery target. The replay issues no forge writes, and an
+audited dequeue still fences any actual enqueue. The playbook makes its own
+decisions and uses `work.complete` to finish the task in Graph, release the
+claim and ready its dependents. A squash or rebase merge of an updated branch
+can still require an owner decision (`delivery_unverifiable`).
+
+## The exact held head merged outside AQ
+
+A verified external receipt for the same PR, retained head and delivery
+target can end an obsolete queue wait. AQ must have stopped before dispatch
+and the original root run must already be finishing with only its merge
+answer outstanding. AQ records `not_mergeable` with diagnostic
+`obsolete_merge_wait` for that operation. The result, claim, external
+receipt and admission hold remain intact. The replay waits for review.
+
+Use `task.delivery.show` with the project and task IDs. Check the hold's
+release condition against the actual merged revision and the external
+receipt. If the condition is satisfied, an owner or authorized supervisor
+can call `task.delivery.release` with the project and task IDs, `hold_id`,
+a fresh `operation_id`, supporting `evidence` and the exact `result_id`,
+`pull_request` and `published_head` from `current_revision`. A missing or
+different head requires investigation. After all required approvals and
+the original run's completion, the replay uses the receipt without another
+forge write. If the evidence does not satisfy the condition, keep the hold.
+
+## An amended pull request merged while queue approval was pending
+
+For a queue hold that stopped AQ before dispatch, AQ checks the numbered
+pull request at most once every five minutes. If the same task branch merged
+into the configured default branch at a different head, AQ ends the obsolete
+merge wait with `not_mergeable` and diagnostic `obsolete_merge_wait`.
+The original result stays on an owner-gated `policy` hold. The task claim and
+the queue hold remain in place. No approval or delivery receipt is issued.
+
+Read `task.delivery.show` and the recorded decision before reviewing the
+changed head with `result.delivery.correction.show`. Verify the review
+conditions and CI on the exact amended revision and synced main. Only an
+explicit, authorized review can accept the correction. A merge elsewhere
+does not prove that the conditions on the old revision were satisfied.
 
 ## Review overlapping edits on fast-forward main
 
@@ -539,6 +655,13 @@ checks on that exact commit through GitHub branch protection or an authenticated
 host CI watcher for an AQ-managed repository. A supervisor cannot decide a
 task whose policy requires the owner's review. AQ confirms the original
 source retention and reconciles the attempt's effects before recording a decision.
+
+If later text edits overlap the delivered change, the refusal lists the
+reviewable paths. Compare each edit with the criteria on the named main.
+If the work survives, repeat the independent acceptance with a fresh operation
+ID and `reviewed_paths` mapping each listed path to the evidence. Keep the
+actual delivery range. AQ records both patch hashes and the path evidence.
+Reverts, removed files and unreadable changes cannot use this review.
 
 The accepted decision records the attempt's disposition
 (`superseded_by_independent_delivery`) together with the task's guarded Graph

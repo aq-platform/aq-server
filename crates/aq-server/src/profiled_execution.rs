@@ -12,16 +12,32 @@ pub mod expiry;
 pub mod git_grant;
 /// Enrollment applies when assembling a new offer. The persisted grant is
 /// authoritative once the offer is published.
-pub(crate) fn delivery_enrolled(
+pub(crate) async fn delivery_enrolled(
     state: &crate::AppState,
     project: uuid::Uuid,
     task: uuid::Uuid,
-) -> bool {
-    state
-        .config
-        .delivery
-        .as_ref()
-        .is_some_and(|d| d.enrolls(project, task))
+) -> Result<bool, crate::error::AppError> {
+    let Some(config) = state.config.delivery.as_ref() else {
+        return Ok(false);
+    };
+    if config.enrolls(project, task) {
+        return Ok(true);
+    }
+    if config.git_http_socket.is_none()
+        || !config::effective::tables(state)
+        || config
+            .task_allowlist
+            .as_ref()
+            .is_some_and(|tasks| !tasks.contains(&task))
+    {
+        return Ok(false);
+    }
+    Ok(
+        aq_delivery::project_execution::enrolled(&state.store.pool, Some(project))
+            .await
+            .map_err(crate::error::db)?
+            .contains(&project),
+    )
 }
 
 pub(crate) async fn has_delivery_grant<'e>(
@@ -45,11 +61,13 @@ pub mod no_grant;
 pub mod placement;
 pub mod policies;
 pub(crate) mod policy_retry;
+pub(crate) mod project_execution;
 pub mod replacement;
 
 pub mod phase_terminal;
 mod receipt_inventory;
 pub mod registration;
+pub(crate) mod service_provisioning;
 pub mod source;
 pub mod started;
 

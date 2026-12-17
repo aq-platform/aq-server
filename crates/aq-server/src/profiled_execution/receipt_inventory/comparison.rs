@@ -15,29 +15,48 @@ type Verdict = Result<Value, &'static str>;
 fn encode<T: serde::Serialize>(v: &T) -> Result<Vec<u8>, AppError> {
     serde_json::to_vec(v).map_err(|_| AppError::Internal)
 }
+fn evidence<T: serde::Serialize, A: serde::Serialize>(
+    request: &T,
+    ack: Option<&A>,
+) -> Result<(Digest, Value), AppError> {
+    let digest = Digest::of(&encode(request)?);
+    let bytes = ack.map(encode).transpose()?;
+    let view = json!({"request_digest":digest,"ack_digest":bytes.as_deref().map(Digest::of),
+        "ack_body_b64":bytes.as_deref().map(|b|STANDARD.encode(b))});
+    Ok((digest, view))
+}
+
 fn started_wire(request: &[u8], ack: Option<&[u8]>) -> Result<(Digest, Value), AppError> {
     macro_rules! profile {
         ($p:ident) => {
-            if let Ok(q)=$p::decode_started_request(request){
-                let digest=Digest::of(&encode(&q)?);
-                let bytes=ack.map(|b| $p::decode_started_receipt(b,&q)
-                    .map_err(|_|AppError::Internal).and_then(|r| encode(&r))).transpose()?;
-                let view=json!({"request_digest":digest,"ack_digest":bytes.as_deref().map(Digest::of),
-                    "ack_body_b64":bytes.as_deref().map(|b|STANDARD.encode(b))});
-                return Ok((digest,view))
+            if let Ok(q) = $p::decode_started_request(request) {
+                let r = ack
+                    .map(|b| $p::decode_started_receipt(b, &q))
+                    .transpose()
+                    .map_err(|_| AppError::Internal)?;
+                return evidence(&q, r.as_ref());
             }
-        }
+        };
     }
     profile!(frozen);
     profile!(refresh_v1);
     Err(AppError::Internal)
 }
-fn stopped_digest(bytes: &[u8]) -> Result<Digest, AppError> {
-    if let Ok(q) = frozen::decode_stopped_request(bytes) {
-        return Ok(Digest::of(&encode(&q)?));
+
+// A replay after a lost central write can mint a new server timestamp and
+// revision. Show the exact acknowledged bytes for this same request only.
+fn stopped_wire(request: &[u8], ack: &[u8]) -> Result<(Digest, Value), AppError> {
+    macro_rules! profile {
+        ($p:ident) => {
+            if let Ok(q) = $p::decode_stopped_request(request) {
+                let r = $p::decode_stopped_receipt(ack, &q).map_err(|_| AppError::Internal)?;
+                return evidence(&q, Some(&r));
+            }
+        };
     }
-    let q = refresh_v1::decode_stopped_request(bytes).map_err(|_| AppError::Internal)?;
-    Ok(Digest::of(&encode(&q)?))
+    profile!(frozen);
+    profile!(refresh_v1);
+    Err(AppError::Internal)
 }
 
 pub(super) fn inspect(
@@ -89,33 +108,47 @@ pub(super) fn inspect(
             )
         })
         .transpose()?;
-    let stop = row
+    let stopped = row
         .get::<Option<Vec<u8>>, _>("stopped_request")
         .as_deref()
-        .map(stopped_digest)
+        .map(|q| {
+            let ack = row
+                .get::<Option<Vec<u8>>, _>("stopped_receipt")
+                .ok_or(AppError::Internal)?;
+            stopped_wire(q, &ack)
+        })
         .transpose()?;
+    let stop = stopped.as_ref().map(|(digest, _)| digest);
     let result = row
         .get::<Option<Vec<u8>>, _>("report_bytes")
         .as_deref()
         .map(|b| {
             let r =
                 aq_admission::result_record::decode_report(b).map_err(|_| AppError::Internal)?;
-            Ok::<_, AppError>(Digest::of(&encode(&r)?))
+            Ok::<_, AppError>((
+                Digest::of(&encode(&r)?),
+                aq_delivery::git_grant::reports_no_changes(&r),
+            ))
         })
         .transpose()?;
     let report_id = row.get::<Option<Uuid>, _>("report_id");
-    if stop.as_ref().is_some_and(|d| d != &item.stopped_digest) {
+    if stop.is_some_and(|d| d != &item.stopped_digest) {
         return Ok(Err("digest_mismatch"));
     }
-    if let Some(digest) = &result {
+    if let Some((digest, unchanged)) = &result {
         let Some(r) = &item.result else {
             return Ok(Err("digest_mismatch"));
         };
-        if Some(r.report_id) != report_id
-            || &r.body_digest != digest
-            || r.pushed_ref != row.get::<Option<String>, _>("task_ref")
-            || r.pushed_head != row.get::<Option<String>, _>("pushed_head")
-        {
+        // confirm_headers deliberately omits the push when a no-change
+        // attempt sends its prepared HEAD. Compare the exact grant pair
+        // only in that case. This never creates delivery evidence.
+        let prepared = *unchanged
+            && r.pushed_ref.is_some()
+            && r.pushed_ref == row.get::<Option<String>, _>("prepared_ref")
+            && r.pushed_head == row.get::<Option<String>, _>("prepared_head");
+        let recorded = r.pushed_ref == row.get::<Option<String>, _>("task_ref")
+            && r.pushed_head == row.get::<Option<String>, _>("pushed_head");
+        if Some(r.report_id) != report_id || &r.body_digest != digest || !(recorded || prepared) {
             return Ok(Err("digest_mismatch"));
         }
     }
@@ -130,14 +163,14 @@ pub(super) fn inspect(
         }
         let central = match e.kind {
             Kind::Started => started.as_ref().map(|(digest, _)| digest),
-            Kind::Stopped if e.digest == item.stopped_digest => stop.as_ref(),
+            Kind::Stopped if e.digest == item.stopped_digest => stop,
             Kind::Result
                 if item
                     .result
                     .as_ref()
                     .is_some_and(|r| r.body_digest == e.digest) =>
             {
-                result.as_ref()
+                result.as_ref().map(|(digest, _)| digest)
             }
             Kind::Event => return Ok(Err("outbox_entry_unknown")),
             _ => return Ok(Err("digest_mismatch")),
@@ -162,6 +195,7 @@ pub(super) fn inspect(
     Ok(Ok(
         json!({"status":if missing_stop || missing_result || !missing_seq.is_empty() {"missing"}else{"complete"},
         "refusal":null,"missing":{"stopped":missing_stop,"result":missing_result,"outbox_local_seqs":missing_seq},
-        "started":started.map(|(_,view)|view),"release":{"state":release,"at_ms":null},"handoff":{"state":handoff,"report_id":report_id}}),
+        "started":started.map(|(_,view)|view),"stopped":stopped.map(|(_,view)|view),
+        "release":{"state":release,"at_ms":null},"handoff":{"state":handoff,"report_id":report_id}}),
     ))
 }

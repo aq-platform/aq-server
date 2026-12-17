@@ -44,7 +44,7 @@ pub fn evaluate(
     let mut latest: BTreeMap<Digest, &AvailabilityObservation> = BTreeMap::new();
     for observation in observations {
         observation.validate().map_err(|_| invalid())?;
-        if !subject.matches(&observation.scope) {
+        if observation.antigravity_quota.is_some() || !subject.matches(&observation.scope) {
             continue;
         }
         if observation.received_at_ms > now {
@@ -143,6 +143,7 @@ mod tests {
             received_at_ms: 100,
             expires_at_ms: 1000,
             cooldown_until_ms: 100,
+            antigravity_quota: None,
         }
     }
     fn subject(scope: &ObservationScope) -> Subject<'_> {

@@ -4,8 +4,10 @@ SELECT n.machine_key, s.slot, l.launch_binding,
        started.phase_envelope_bytes AS started_request,
        started.phase_ack_bytes AS started_receipt,
        stopped.phase_envelope_bytes AS stopped_request,
+       stopped.phase_ack_bytes AS stopped_receipt,
        report.report_id, report.report_bytes,
        pushed.task_ref, pushed.head AS pushed_head,
+       g.task_ref AS prepared_ref, COALESCE(g.lease,g.base) AS prepared_head,
        compute.released AS compute_released,
        facts.report_id IS NOT NULL AS delivery_facts_recorded,
        EXISTS (
@@ -31,5 +33,6 @@ LEFT JOIN execution_attempt_compute compute ON compute.attempt_id = a.attempt_id
 LEFT JOIN profiled_result_heads h ON h.attempt_id = a.attempt_id
 LEFT JOIN profiled_result_reports report ON report.report_id = h.report_id AND report.attempt_id = a.attempt_id AND report.node_id = a.node_id
 LEFT JOIN delivery_pushed_results pushed ON pushed.report_id = report.report_id AND pushed.attempt_id = a.attempt_id
+LEFT JOIN delivery_git_grants g ON g.attempt_id=a.attempt_id AND pushed.report_id IS NULL
 LEFT JOIN delivery_result_facts facts ON facts.report_id = report.report_id AND facts.attempt_id = a.attempt_id
 WHERE a.node_id = $1 AND a.attempt_id = $2

@@ -242,6 +242,10 @@ impl Operations<'_> {
         request: &Value,
         now: i64,
     ) -> Result<()> {
+        let mut request = request.clone();
+        if cfg!(feature = "scoped_playbooks") {
+            request["_aq_project_id"] = json!(self.0.project_id);
+        }
         sqlx::query("INSERT INTO playbook_host_operations(operation_id,namespace_id,generation,intent_id,command_name,subject_id,subject_revision,check_id,request,status,created_at_ms) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'running',$10)")
             .bind(operation)
             .bind(self.0.namespace_id)

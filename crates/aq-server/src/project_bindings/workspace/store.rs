@@ -82,7 +82,7 @@ pub(super) async fn request(
     sqlx::query("INSERT INTO task_workspace_sources(home_project_id,task_id,target_project_id,project_revision,repository_id,binding_generation,commit_oid,access,state,requested_attempt_id)
         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT(home_project_id,task_id,target_project_id) DO UPDATE SET
         project_revision=EXCLUDED.project_revision,repository_id=EXCLUDED.repository_id,binding_generation=EXCLUDED.binding_generation,commit_oid=EXCLUDED.commit_oid,
-        access=EXCLUDED.access,state=EXCLUDED.state,requested_attempt_id=EXCLUDED.requested_attempt_id,approved_by=NULL")
+        access=EXCLUDED.access,state=EXCLUDED.state,requested_attempt_id=EXCLUDED.requested_attempt_id,approved_by=NULL,request_id=EXCLUDED.request_id")
         .bind(home).bind(task).bind(p.project_id).bind(p.project_revision as i64).bind(p.repository_id)
         .bind(p.binding_generation as i64).bind(&p.commit).bind(permission(p.access)).bind(state).bind(attempt)
         .execute(&mut **tx).await.map_err(db)?;
@@ -107,8 +107,8 @@ pub(super) async fn decision(
     }
     Ok(())
 }
-async fn sources(
-    s: &AppState,
+async fn sources<'e>(
+    conn: impl sqlx::Executor<'e, Database = Postgres>,
     home: Option<Uuid>,
     task: Option<Uuid>,
     target: Option<Uuid>,
@@ -117,13 +117,18 @@ async fn sources(
     sqlx::query_scalar("SELECT to_jsonb(w) FROM task_workspace_sources w WHERE ($1::uuid IS NULL OR home_project_id=$1)
         AND ($2::uuid IS NULL OR task_id=$2) AND ($3::uuid IS NULL OR target_project_id=$3) AND (NOT $4 OR state IN ('pending','denied'))
         ORDER BY CASE WHEN $4 AND state='pending' THEN 0 ELSE 1 END,home_project_id,task_id,target_project_id LIMIT 257")
-        .bind(home).bind(task).bind(target).bind(pending).fetch_all(&s.store.pool).await.map_err(db)
+        .bind(home).bind(task).bind(target).bind(pending).fetch_all(conn).await.map_err(db)
 }
 pub(super) async fn inbox(s: &AppState, target: Uuid) -> Result<Value> {
-    let mut rows = sources(s, None, None, Some(target), true).await?;
+    let mut rows = sources(&s.store.pool, None, None, Some(target), true).await?;
     let has_more = rows.len() > 256;
     rows.truncate(256);
     Ok(json!({"sources":rows,"has_more":has_more}))
+}
+pub(super) async fn review(s: &AppState, target: Uuid, request: Uuid) -> Result<Value> {
+    sqlx::query_scalar("SELECT to_jsonb(w) FROM task_workspace_sources w WHERE target_project_id=$1 AND request_id=$2")
+        .bind(target).bind(request).fetch_optional(&s.store.pool).await.map_err(db)?
+        .ok_or_else(|| AppError::NotFound("Workspace request not found for this target".into()))
 }
 pub(super) async fn target_view(
     s: &AppState,
@@ -131,11 +136,21 @@ pub(super) async fn target_view(
     task: Uuid,
     target: Uuid,
 ) -> Result<Value> {
-    Ok(json!({"sources":sources(s,Some(home),Some(task),Some(target),false).await?,"services":[]}))
+    Ok(
+        json!({"sources":sources(&s.store.pool,Some(home),Some(task),Some(target),false).await?,"services":[]}),
+    )
 }
 pub(crate) async fn view(s: &AppState, home: Uuid, task: Uuid) -> Result<Value> {
-    let sources = sources(s, Some(home), Some(task), None, false).await?;
+    let mut conn = s.store.pool.acquire().await.map_err(db)?;
+    view_on(&mut conn, home, task).await
+}
+pub(super) async fn view_on(
+    conn: &mut sqlx::PgConnection,
+    home: Uuid,
+    task: Uuid,
+) -> Result<Value> {
+    let sources = sources(&mut *conn, Some(home), Some(task), None, false).await?;
     let services:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('service',service) FROM task_workspace_services WHERE home_project_id=$1 AND task_id=$2 ORDER BY service")
-        .bind(home).bind(task).fetch_all(&s.store.pool).await.map_err(db)?;
+        .bind(home).bind(task).fetch_all(conn).await.map_err(db)?;
     Ok(json!({"sources":sources,"services":services}))
 }

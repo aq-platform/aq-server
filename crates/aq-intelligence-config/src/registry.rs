@@ -61,6 +61,21 @@ impl LoadedRegistry {
                 kind => Placement::Kinded(&c.credential, &c.allowed_node_ids, kind),
             })
             .collect();
+        // Existing endpoint records already commit the profile, revision,
+        // account, provider and placement. Exclude only the newly derived
+        // owner for the constant empty store so rollback keeps the same digest.
+        let mut normalized;
+        let credentials = if self.config.credentials.iter().any(|c| c.ollama_endpoint()) {
+            normalized = credentials.to_vec();
+            for (cfg, c) in self.config.credentials.iter().zip(&mut normalized) {
+                if cfg.ollama_endpoint() {
+                    c.material_owner = None;
+                }
+            }
+            normalized.as_slice()
+        } else {
+            credentials
+        };
         aq_selection::digest(&(
             self.config.revision,
             placements,

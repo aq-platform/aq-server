@@ -14,7 +14,6 @@ use aq_profiles::{
     GraphAccessPolicy, GraphAccessPolicyKind,
     roles::{self, Snapshot, StartupInput, StartupText},
 };
-#[cfg(feature = "project_environments")]
 use aq_role_settings::refusals;
 use aq_selection::{CapabilitySnapshot, PreparedLaunch};
 use aq_session_api::Permission;
@@ -92,30 +91,107 @@ pub async fn compile(
         return Err(refused("role disabled"));
     }
     let execution = launch.execution;
+    let qualification = route
+        .and_then(|r| r.balancing.as_ref())
+        .and_then(|p| p.qualification.as_ref());
+    // A stored automatic route can predate a change to the level.
+    if (!launch.intelligence.automatic_routing
+        && route.is_some_and(|r| r.s == aq_routing::Source::Router))
+        || qualification
+            .is_some_and(|required| !aq_selection::has_approved_candidate(&launch, required))
+    {
+        let reason = refusals::OfferRefusal::RouteApprovalMissing;
+        return Err(crate::role_settings::offer_refused(
+            state,
+            context.revision.task_id,
+            binding.project_id,
+            &reason,
+        )
+        .await);
+    }
+    let requirements = qualification.map_or(&[][..], |q| q.capabilities.as_slice());
+    // A route cannot confer Git access or add a service to the reviewed
+    // workspace. Verify the actual scope again when composing each offer.
+    #[cfg(feature = "project_environments")]
+    let requested_environment = aq_playbook_domain::placement_preflight::requirements(
+        workspace,
+        metadata,
+        route,
+        &execution.harnesses,
+    );
     #[cfg(not(feature = "project_environments"))]
     let (environment, workspace_alternative) = {
         let _ = workspace;
         (execution.environment.clone(), false)
     };
     #[cfg(feature = "project_environments")]
-    let (catalog, environment, workspace_alternative) = {
+    let workers = aq_environments::WorkerScope {
+        binding,
+        projects: &state.config.projects,
+        offline_after_secs: state.config.workers.offline_after_secs,
+        harnesses: Some(&requested_environment.harnesses),
+    };
+    #[cfg(feature = "project_environments")]
+    let postgres = crate::task_workspace_resume::hosted_environment(&binding.allowed_environments);
+    #[cfg(feature = "project_environments")]
+    let (catalog, environment, workspace_alternative, needs) = {
         let catalog = super::super::definitions::catalog(state, &state.store.pool).await?;
         let (pool, pinned) = (&state.store.pool, execution.environment.as_deref());
+        let hosted = workspace.read_only_git.then_some(postgres);
+        let needs_pg17 = requirements.iter().any(|c| c == "postgres_17")
+            && workspace.service_needs().iter().any(|s| s == "postgres");
+        if hosted.is_some() || needs_pg17 {
+            let listed = snapshot
+                .harnesses
+                .iter()
+                .find(|h| catalog.is_admitted(postgres, &h.environment));
+            let ready = execution
+                .confinement
+                .execution_confinement()
+                .require_container
+                && binding.allowed_environments.iter().any(|e| e == postgres)
+                && match (&snapshot.target, listed) {
+                    (aq_selection::ExecutionTarget::Worker { boot_id, .. }, Some(h)) => {
+                        crate::task_workspace_resume::hosted_template_ready(
+                            pool,
+                            node,
+                            *boot_id,
+                            binding.project_id,
+                            &h.environment,
+                        )
+                        .await?
+                    }
+                    _ => false,
+                };
+            if !ready {
+                return Err(hosted_unavailable(
+                    state,
+                    context.revision.task_id,
+                    binding.project_id,
+                )
+                .await);
+            }
+        }
         let routed = route.and_then(|r| r.e.as_deref());
-        let services: Vec<_> = workspace.service_needs().map(str::to_owned).collect();
+        let services = requested_environment.services.as_slice();
+        let needs = requested_environment.needs;
         let placed = aq_environments::place(
             pool,
             &catalog,
-            binding,
-            pinned,
+            workers,
+            hosted.or(pinned),
             routed,
-            metadata,
+            &needs,
             predecessor,
-            &services,
+            services,
             (state.clock)().timestamp_millis(),
         );
         match placed.await {
-            Ok((environment, alternative)) => (catalog, environment, alternative),
+            Ok((environment, alternative)) => {
+                let alternative =
+                    alternative || hosted.is_some() && pinned.is_some_and(|e| e != environment);
+                (catalog, environment, alternative, needs)
+            }
             Err(hold) => {
                 let (task, project) = (context.revision.task_id, binding.project_id);
                 return Err(crate::role_settings::offer_refused(state, task, project, &hold).await);
@@ -162,15 +238,20 @@ pub async fn compile(
         let mut conn = state.store.pool.acquire().await.map_err(crate::error::db)?;
         super::super::local_integration::active(&mut conn, context.revision.task_id).await?
     };
-    let policy_retry = if let Some(predecessor) = predecessor {
+    let policy_retry = {
         let mut conn = state.store.pool.acquire().await.map_err(crate::error::db)?;
-        policy_retry::active(&mut conn, context.revision.task_id, predecessor).await?
-    } else {
-        None
+        // No predecessor means no retry input, even with retained blocker results.
+        let retry = policy_retry::active(&mut conn, context.revision.task_id, predecessor).await?;
+        if let Some(retry) = &retry {
+            retry.check_scope(
+                binding,
+                record.revision,
+                &context.revision,
+                &context.context,
+            )?;
+        }
+        retry.map(|retry| (retry.input, retry.pin))
     };
-    if let Some((input, _)) = &policy_retry {
-        input.check_scope(binding, record.revision, context)?;
-    }
     if let Some(plan) = &integration {
         let raw = &context.context;
         let content = aq_profiled_state::task_content::of(
@@ -193,6 +274,38 @@ pub async fn compile(
     let requested = roles::requested_permissions(launch.role, project, repository);
     let effective = requested.effective(&ceilings, &ceilings);
     let requested = requested.into_permissions();
+    if !requirements.is_empty() {
+        #[cfg(feature = "project_environments")]
+        let tools = RouteTools {
+            writable: effective.iter().any(|p| p.operation == roles::SOURCE_WRITE),
+            git: workspace.read_only_git,
+            // The admitted hosted template is the one qualified for v17.
+            // A generic postgres service alone proves no specific version.
+            pg17: workspace.service_needs().iter().any(|s| s == "postgres")
+                && environment == postgres,
+            // Placement checked the label. The digest check below filters
+            // the selected worker's actual inventory, including on retries.
+            browser: requested_environment
+                .services
+                .iter()
+                .any(|s| s == "browser"),
+        };
+        #[cfg(not(feature = "project_environments"))]
+        let tools = RouteTools {
+            writable: effective.iter().any(|p| p.operation == roles::SOURCE_WRITE),
+            ..Default::default()
+        };
+        if let Some(tool) = tools.missing(requirements) {
+            let reason = refusals::OfferRefusal::RouteToolUnavailable { tool };
+            return Err(crate::role_settings::offer_refused(
+                state,
+                context.revision.task_id,
+                project,
+                &reason,
+            )
+            .await);
+        }
+    }
     let projection = context_projection::project(
         context,
         project,
@@ -219,6 +332,24 @@ pub async fn compile(
                     ) == environment)
         })
         .collect::<Vec<_>>();
+    // The catalog may have advanced since the last worker inventory.
+    // Check the selected harness against the whole task on one exact digest.
+    #[cfg(feature = "project_environments")]
+    // Preserve candidates for the routing owner. Only that stage can
+    // distinguish a missing required harness from a provider quota wait.
+    harnesses.retain(|h| needs.is_empty() || catalog.serves(&h.environment, &needs));
+    #[cfg(feature = "project_environments")]
+    if workspace.read_only_git || requirements.iter().any(|s| s == "postgres_17") {
+        harnesses.retain(|h| {
+            h.capabilities.iter().any(|c| {
+                c.version == 1
+                    && c.id.as_str() == aq_selection::ConfinementMode::Container.capability()
+            }) && catalog.is_admitted(postgres, &h.environment)
+        });
+        if harnesses.is_empty() {
+            return Err(hosted_unavailable(state, context.revision.task_id, project).await);
+        }
+    }
     harnesses.sort_by(|a, b| {
         a.harness
             .cmp(&b.harness)
@@ -227,8 +358,14 @@ pub async fn compile(
     harnesses.dedup_by(|a, b| a.harness == b.harness);
     #[cfg(feature = "project_environments")]
     if harnesses.is_empty() {
-        let (task, project) = (context.revision.task_id, binding.project_id);
-        return Err(unlisted(state, task, project, &environment).await);
+        let task = context.revision.task_id;
+        let listed = (
+            &catalog,
+            environment.as_str(),
+            needs.as_slice(),
+            workspace.service_needs(),
+        );
+        return Err(unlisted(state, task, workers, listed).await);
     }
     if harnesses.is_empty() || harnesses.len() > 16 {
         return Err(refused("harness count outside 1..16"));
@@ -245,6 +382,15 @@ pub async fn compile(
         .map_err(crate::role_settings::error)?
         .limits
         .startup;
+    let capture_policy =
+        crate::milestones::policy(&state.store.pool, project, context.revision.task_id).await?;
+    let milestone = crate::milestones::startup(capture_policy.as_ref());
+    let project_notes = binding.role_notes.get(&role).cloned();
+    let project_notes = if milestone.is_empty() {
+        project_notes
+    } else {
+        Some(format!("{}{milestone}", project_notes.unwrap_or_default()))
+    };
     let thread = crate::agent_access::task_thread::startup_input(
         state,
         project,
@@ -297,7 +443,7 @@ pub async fn compile(
             &StartupInput {
                 platform,
                 role: launch.role,
-                project_notes: binding.role_notes.get(&role).map(String::as_str),
+                project_notes: project_notes.as_deref(),
                 // The platform text directs agents to the repository's notes.
                 repository_notes: None,
                 task: &task,
@@ -392,19 +538,98 @@ pub async fn compile(
         policy_retry,
     })
 }
+#[cfg(feature = "project_environments")]
+async fn hosted_unavailable(state: &AppState, task: Uuid, project: Uuid) -> AppError {
+    crate::role_settings::offer_refused(
+        state,
+        task,
+        project,
+        &refusals::OfferRefusal::HostedWorkspaceCapacityUnavailable,
+    )
+    .await
+}
 /// This node does not list `environment`: another node may take the task, or,
 /// when no node lists it, the task waits with that reason (spec 0017 §5.4).
 #[cfg(feature = "project_environments")]
-async fn unlisted(state: &AppState, task: Uuid, project: Uuid, environment: &str) -> AppError {
-    let now = (state.clock)().timestamp_millis();
-    if aq_role_settings::environments::listed(&state.store.pool, environment, now).await {
+async fn unlisted(
+    state: &AppState,
+    task: Uuid,
+    workers: aq_environments::WorkerScope<'_>,
+    (catalog, environment, needs, workspace): (
+        &aq_environments::Catalog<'_>,
+        &str,
+        &[String],
+        &[String],
+    ),
+) -> AppError {
+    let (pool, now) = (&state.store.pool, (state.clock)().timestamp_millis());
+    let project = workers.binding.project_id;
+    let Ok(listed) = aq_environments::served(pool, catalog, workers, environment, needs, now).await
+    else {
+        return AppError::Internal;
+    };
+    if listed {
         return AppError::Conflict(format!("{INELIGIBLE}environment_not_on_node"));
     }
     let refusal = refusals::OfferRefusal::NoNodeHasEnvironment {
+        additional_needs: needs
+            .iter()
+            .filter(|label| !workspace.contains(label))
+            .cloned()
+            .collect(),
         environment: environment.into(),
     };
     crate::role_settings::offer_refused(state, task, project, &refusal).await
 }
 fn digest<T: serde::Serialize>(value: &T) -> Result<String, AppError> {
     aq_profiles::digest(value).map_err(|_| AppError::Internal)
+}
+
+#[derive(Default)]
+struct RouteTools {
+    writable: bool,
+    git: bool,
+    pg17: bool,
+    browser: bool,
+}
+
+impl RouteTools {
+    fn missing(&self, required: &[String]) -> Option<String> {
+        required
+            .iter()
+            .find(|name| match name.as_str() {
+                "checkout_write" => !self.writable,
+                "git_history" => !self.git,
+                "postgres_17" => !self.pg17,
+                "browser" => !self.browser,
+                // Other tags qualify the candidate, e.g. broad_scope.
+                _ => false,
+            })
+            .cloned()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn route_tools_need_independent_evidence() {
+    let needs = [
+        "broad_scope",
+        "checkout_write",
+        "git_history",
+        "postgres_17",
+        "browser",
+    ]
+    .map(String::from);
+    let mut tools = RouteTools::default();
+    assert_eq!(tools.missing(&[]), None);
+    for (i, tool) in needs.iter().enumerate().skip(1) {
+        assert_eq!(tools.missing(&needs).as_ref(), Some(tool));
+        match i {
+            1 => tools.writable = true,
+            2 => tools.git = true,
+            3 => tools.pg17 = true,
+            _ => tools.browser = true,
+        }
+    }
+    assert_eq!(tools.missing(&needs), None);
 }

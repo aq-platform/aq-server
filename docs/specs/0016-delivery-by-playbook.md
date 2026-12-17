@@ -30,7 +30,7 @@ Owner decisions of 2026-11-17:
 
 | Today | Where | Why it goes |
 |---|---|---|
-| A project is pinned to one commit and re-pinned by hand after each merge | vault `[profiled_execution] projects`, `scripts/ms1-repin-project.py` | Tasks must start from current main. A named ref exists (`SourceSelection::NamedRef`), but it follows only AQ's own publications (`profiled_execution/source.rs:179-206`) and never fetches from GitHub. `repo.sync` is called only at onboarding. |
+| A project is pinned to one commit and re-pinned by hand after each merge | vault `[profiled_execution] projects`, `scripts/repin-project.py` | Tasks must start from current main. A named ref exists (`SourceSelection::NamedRef`), but it follows only AQ's own publications (`profiled_execution/source.rs:179-206`) and never fetches from GitHub. `repo.sync` is called only at onboarding. |
 | Each result is uploaded as a git bundle through `/v1/execution/sources` and imported by aq-git | `aq-worker/src/source.rs`, `transfer_client.rs`, `aq-server/src/source_retention.rs:171-188` | The owner wants plain push and fetch. Starting a task downloads a whole-history bundle (`source_retention/profiled_base.rs:250`). |
 | The server decides a result's fate in a fixed order: acceptance, retained source, required checks, delivery | `settlement/default_policy.rs:78-112`, `settlement/automatic.rs` | This is policy in code. |
 | `delivery: required \| not_required`, a policy body in server TOML | `definition_bodies`, `default_policy::parse` | This is policy in configuration. |
@@ -82,7 +82,7 @@ example `refs/heads/aq/`) may be created and replaced under a lease
   ref, so moving `main` needs no config revision and no restart.
 - The recorded publication head no longer outranks what is observed on GitHub.
   `main` is whatever the last sync saw.
-- Deleted: `scripts/ms1-repin-project.py`, `SourceSelection::Immutable` for
+- Deleted: `scripts/repin-project.py`, `SourceSelection::Immutable` for
   bound projects, and the precedence branch at `source.rs:195-206`.
 
 ## 5. Push and fetch through central aq-git (E0.2–E0.4)
@@ -322,7 +322,7 @@ Deleted, behind the epic flag until step 11:
 - the `delivery_unpublished` replacement block (`replacement.rs:120-142`) and
   the heuristics on the conclusion text (`claimed_changes_missing`,
   `agent_blocked`);
-- `scripts/ms1-profiled.py`'s policy generator.
+- `scripts/profiled.py`'s policy generator.
 
 Kept as mechanism: the locks, idempotent dispatch before the Graph write,
 receipt validation, the report-head, revoked and cancelled fences, claim

@@ -7,6 +7,7 @@ pub mod effects;
 pub mod eligibility;
 
 mod automatic;
+pub(crate) use automatic::blocked_unchanged::retry_export;
 pub(crate) use automatic::rebase::retained_context;
 mod completion;
 use aq_profiled_state::default_policy;
@@ -15,8 +16,9 @@ pub(crate) use facts::retained_bundle_head;
 mod owner;
 pub mod publication;
 mod reopen;
+pub(crate) use automatic::checkpoint::complete as complete_checkpoint;
+pub(crate) use automatic::deliverable::source_locked as checkpoint_source;
 pub(crate) use automatic::independent;
-pub(crate) use automatic::recover_held_for_retry_exact;
 pub(crate) use automatic::require_squash_eligible;
 pub use automatic::settle_after_record;
 pub use automatic::{
@@ -25,10 +27,11 @@ pub use automatic::{
 };
 pub use automatic::{complete_by_playbook, recover_held_for_retry, return_by_playbook};
 pub(crate) use automatic::{
-    complete_reviewed_revision, delivered_without_facts, observe_reviewed_overlap_task,
-    record_delivered_facts, reviewed_overlap_owner_gates, reviewed_revision_owner_gates,
-    settle_workspace_checkpoint_locked,
+    complete_reviewed_revision, complete_workspace_target, delivered_without_facts,
+    observe_reviewed_overlap_task, record_delivered_facts, reviewed_overlap_owner_gates,
+    reviewed_revision_owner_gates, settle_workspace_checkpoint_locked,
 };
+pub(crate) use automatic::{recover_held_for_retry_exact, refresh_stopped_facts_locked};
 pub use facts::record_facts;
 pub(super) use facts::record_facts_locked;
 pub(crate) use reopen::recover_unretained_completion;
@@ -37,7 +40,7 @@ pub(crate) use reopen::recover_unretained_completion;
 /// D3's default completion policy is settled by the policy actor, every other
 /// policy by the human owner. Naming the policy actor removes the human review
 /// fallback for default-policy tasks: a held or reworked result has no human
-/// approval path (MS1 review; a later follow-up, no code change now).
+/// approval path (AQ review; a later follow-up, no code change now).
 pub(crate) fn review_requirement(policy_body: &str) -> aq_admission::outcome::ReviewRequirement {
     if default_policy::parse(policy_body).is_some() {
         aq_admission::outcome::ReviewRequirement::PolicyActor

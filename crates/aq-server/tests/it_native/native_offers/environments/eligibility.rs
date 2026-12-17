@@ -131,10 +131,13 @@ async fn digest(c: &Case, delivered: usize) -> String {
         &env.pool,
         (env.state.clock)().timestamp_millis(),
         WorkerScope {
+            #[cfg(feature = "project_environments")]
+            boot: None,
             projects: &env.state.config.projects,
             offline_after_secs: env.state.config.workers.offline_after_secs,
         },
         false,
+        std::collections::BTreeSet::new(),
         digest_in,
     )
     .await
@@ -150,6 +153,40 @@ async fn digest(c: &Case, delivered: usize) -> String {
         "SELECT m.body FROM mailbox_messages m JOIN supervisor_conversation_ids i ON m.thread_id=i.inbox_id
          WHERE i.project_id=$1 ORDER BY m.cursor DESC LIMIT 1",
     ).bind(c.env.lineage.project_id).fetch_one(&env.pool).await.unwrap()
+}
+
+// Placement and Work must agree even when the raw inventory has a long TTL.
+async fn serves_project(c: &Case, harness: &str) -> bool {
+    let env = &c.env.env;
+    let binding: Value =
+        sqlx::query_scalar("SELECT binding FROM project_execution_bindings WHERE project_id=$1")
+            .bind(c.env.lineage.project_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    let binding = serde_json::from_value(binding).unwrap();
+    let catalog = aq_environments::Catalog::load(
+        &env.pool,
+        &aq_environments::BootEnvironments::new([], None),
+    )
+    .await
+    .unwrap();
+    let scope = aq_environments::WorkerScope {
+        binding: &binding,
+        projects: &env.state.config.projects,
+        offline_after_secs: env.state.config.workers.offline_after_secs,
+        harnesses: Some(&[harness.to_owned()]),
+    };
+    aq_environments::served(
+        &env.pool,
+        &catalog,
+        scope,
+        ENVIRONMENT,
+        &[],
+        (env.state.clock)().timestamp_millis(),
+    )
+    .await
+    .unwrap()
 }
 
 async fn readiness(c: &Case) -> Value {
@@ -201,6 +238,31 @@ async fn work_and_supervisor_recheck_the_worker_that_returns_with_the_exact_envi
         .await
         .unwrap();
 
+    // No worker has asked for work. A direct Work read and the independent
+    // inventory sweep must agree, including after the sweep restarts.
+    let task = c.env.lineage.task_id;
+    let before = readiness(&c).await;
+    assert_eq!(
+        before["reasons"][0]["code"], "no_node_has_environment",
+        "{before}"
+    );
+    let mut timestamps = vec![];
+    for _ in 0..2 {
+        let mut scan = aq_server::agent_access::human::placement::Sweep::default();
+        scan.tick(&c.env.env.state).await.unwrap();
+        let observed: (String,i64) = sqlx::query_as("SELECT refusal->>'code',recorded_at_ms FROM task_offer_refusals WHERE task_id=$1 AND project_id=$2")
+            .bind(task).bind(project).fetch_one(&pool).await.unwrap();
+        assert_eq!(observed.0, "no_node_has_environment");
+        timestamps.push(observed.1);
+    }
+    assert_eq!(timestamps[0], timestamps[1]);
+    let attempts: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM execution_attempts WHERE task_id=$1")
+            .bind(task)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(attempts, 0);
     let (status, body) = poll(&c).await;
     assert_eq!(status, 200, "{body}");
     assert!(offered(&body).is_empty(), "{body}");
@@ -218,7 +280,7 @@ async fn work_and_supervisor_recheck_the_worker_that_returns_with_the_exact_envi
     let mut intelligence = config.intelligence.as_ref().unwrap().config.clone();
     intelligence.revision += 1;
     intelligence.credentials[0].allowed_node_ids.push(node);
-    config.intelligence = Some(Arc::new(intelligence.load().unwrap()));
+    selection::replace_startup_registry(&mut config, intelligence.load().unwrap());
     env.state.config = Arc::new(config);
     env.app = aq_server::build_admin_router(env.state.clone());
     let (status, body) = selection::call(
@@ -322,6 +384,10 @@ async fn work_and_supervisor_recheck_the_worker_that_returns_with_the_exact_envi
 
     time.fetch_add(1000, Ordering::SeqCst);
     control(&c, "worker.start", 2).await;
+    assert!(
+        !serves_project(&c, &boot.harness).await,
+        "unauthorized worker"
+    );
     let held = readiness(&c).await["reasons"][0].clone();
     assert_eq!(held["capacity"]["draining_nodes"], 0, "{held}");
     assert_eq!(held["capacity"]["unauthorized_nodes"], 1, "{held}");
@@ -333,6 +399,8 @@ async fn work_and_supervisor_recheck_the_worker_that_returns_with_the_exact_envi
 
     time.fetch_add(1000, Ordering::SeqCst);
     bind(&c, 3, &[original, node]).await;
+    assert!(serves_project(&c, &boot.harness).await);
+    assert!(!serves_project(&c, "not-installed").await);
     // An open Graph prerequisite still prevents this task from being runnable.
     c.mode.store(15, Ordering::SeqCst);
     let waiting = readiness(&c).await;
@@ -347,6 +415,10 @@ async fn work_and_supervisor_recheck_the_worker_that_returns_with_the_exact_envi
     c.mode.store(0, Ordering::SeqCst);
 
     time.store(expires, Ordering::SeqCst);
+    assert!(
+        !serves_project(&c, &boot.harness).await,
+        "expired inventory"
+    );
     worker(
         &state,
         &credential,
@@ -360,6 +432,7 @@ async fn work_and_supervisor_recheck_the_worker_that_returns_with_the_exact_envi
     time.fetch_add(1000, Ordering::SeqCst);
     control(&c, "worker.drain", 3).await;
     publish(&state, &credential, &mut arriving).await;
+    assert!(!serves_project(&c, &boot.harness).await, "draining worker");
     let original_credential = c.env.env.credential.clone();
     worker(
         &state,
@@ -377,6 +450,33 @@ async fn work_and_supervisor_recheck_the_worker_that_returns_with_the_exact_envi
         "{mail}"
     );
     assert!(mail.contains("Machine draining: 1"), "{mail}");
+
+    // The eligibility change was missed by any earlier sweep. The new
+    // process must clear this same wait before another worker polls.
+    let mut restarted = aq_server::agent_access::human::placement::Sweep::default();
+    restarted.tick(&c.env.env.state).await.unwrap();
+    assert!(
+        aq_role_settings::refusals::shown(&pool, task)
+            .await
+            .is_none()
+    );
+    // A different owner can record a new reason while placement is healthy.
+    let refusal = aq_role_settings::refusals::OfferRefusal::RouteApprovalMissing;
+    aq_role_settings::refusals::record(
+        &pool,
+        aq_role_settings::refusals::RefusedTask { task, project },
+        &refusal,
+        expires,
+    )
+    .await;
+    restarted.tick(&c.env.env.state).await.unwrap();
+    assert_eq!(
+        aq_role_settings::refusals::shown(&pool, task)
+            .await
+            .unwrap()["code"],
+        refusal.code()
+    );
+    aq_role_settings::refusals::clear(&pool, task).await;
 
     // The clock advance also aged the fixture's independent provider observation.
     let registry: i64 =

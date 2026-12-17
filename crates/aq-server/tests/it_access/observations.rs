@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
 mod cumulative;
+mod recovery;
 fn text(s: &str) -> Text {
     Text::new(s).unwrap()
 }
@@ -814,12 +815,14 @@ async fn worker_route_requires_node_credentials_and_rejects_wrong_packet_scope()
         .unwrap();
     assert_eq!(r.status(), StatusCode::FORBIDDEN);
     assert_eq!(counts(&f).await, (0, 0));
+    let reports = f.state.store.hold_report_connections_for_testing().await;
     let r = router
         .clone()
         .oneshot(request(&f.credential, bytes.clone()))
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
+    drop(reports);
     assert_eq!(r.headers()["cache-control"], "no-store");
     let got: Receipt =
         serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 2048).await.unwrap()).unwrap();
@@ -1531,6 +1534,7 @@ mod accounting {
                     allow_enrolled_nodes: false,
                     secret_file: None,
                     delivery_mode: None,
+                    local_endpoint: false,
                 }],
                 accounting,
                 ..Default::default()
@@ -2492,6 +2496,172 @@ mod state_limits_and_release {
             panic!("the node is over its byte limit")
         };
         assert!(refusal.contains("max_retained_bytes_per_node"), "{refusal}");
+    }
+
+    /// The laptop of the incident: its quota was full of the history of
+    /// attempts that had ended, so every batch was refused until an owner
+    /// raised the limit. The share of an ended attempt now stops counting.
+    #[tokio::test]
+    async fn an_exhausted_node_recovers_when_its_attempts_end_without_operator_action() {
+        let (mut f, s) = setup().await;
+        let pool = f.db.pool().await;
+        save(&f, |limits| limits.max_events_per_node = 2).await;
+        send(&f, vec![progress(&s, 1)]).await.unwrap();
+        send(&f, vec![progress(&s, 2)]).await.unwrap();
+        // Exhausted while the attempt runs: its history counts.
+        let Err(observations::Error::Limit(refusal)) = send(&f, vec![progress(&s, 3)]).await else {
+            panic!("the live attempt fills the limit of 2")
+        };
+        assert!(refusal.contains("2 events in use"), "{refusal}");
+        assert_eq!(counts(&f).await, (2, 2));
+        // The attempt ends and nothing has released it yet. The retried batch
+        // (its final drain) releases the ended attempt and is admitted.
+        let next = unenrolled_successor(&mut f, &s).await;
+        send(&f, vec![progress(&s, 3)]).await.unwrap();
+        assert_eq!(counts(&f).await, (3, 3));
+        let share: (i64, i64) = sqlx::query_as(
+            "SELECT event_count,charged_bytes FROM observation_attempt_usage WHERE node_id=$1 AND attempt_id=$2",
+        )
+        .bind(f.node.node_id)
+        .bind(s.binding.attempt_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(share.0, 3);
+        assert!(share.1 > 0, "a one-attempt packet charges its attempt");
+        // The successor gets the whole limit: the ended attempt's retained
+        // history no longer counts, including final-drain records in the
+        // same packet as a live event.
+        observations::register_source(&f.state, &next)
+            .await
+            .unwrap();
+        send(
+            &f,
+            vec![progress(&s, 4), progress(&s, 5), progress(&next, 6)],
+        )
+        .await
+        .unwrap();
+        assert_eq!(counts(&f).await, (6, 6));
+        let live: Vec<i64> =
+            sqlx::query_scalar("SELECT sequence FROM observation_events WHERE attempt_id=$1")
+                .bind(next.binding.attempt_id)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(live, [6]);
+        let mut conn = pool.acquire().await.unwrap();
+        let pressure = aq_row_retention::observation_quota::pressure(&mut conn, &[f.node.node_id])
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                pressure[&f.node.node_id].used,
+                pressure[&f.node.node_id].retained
+            ),
+            (1, 6)
+        );
+        use aq_playbook_domain::supervisor_digest::{
+            self as digest, ActiveAttempt, Scope, Settings, Signal, Sources,
+        };
+        let project = next.binding.project_id;
+        let findings = digest::compose(
+            Scope::Project(project),
+            NOW as i64,
+            &Settings {
+                limits: Default::default(),
+                longest_merge_queue_wait_ms: 0,
+            },
+            &Sources {
+                active: vec![ActiveAttempt {
+                    project,
+                    task: next.binding.task_id,
+                    attempt: next.binding.attempt_id,
+                    node: f.node.node_id,
+                    active_at_ms: NOW as i64,
+                    stall_rung: None,
+                    observation_enrolled: true,
+                    worker_heartbeating: true,
+                    observation_refusal: None,
+                }],
+                observation_quota: pressure,
+                ..Sources::default()
+            },
+        );
+        assert!(findings.iter().any(|f| f.signal == Signal::ObservationQuota
+            && f.cause == "observation_quota_released"
+            && f.detail.contains("1 events in use, 6 retained, limit 2")));
+        drop(conn);
+        send(&f, vec![progress(&next, 7)]).await.unwrap();
+        assert_eq!(counts(&f).await, (7, 7));
+        let Err(observations::Error::Limit(refusal)) = send(&f, vec![progress(&next, 8)]).await
+        else {
+            panic!("the live successor fills the limit of 2")
+        };
+        assert!(refusal.contains("2 events in use"), "{refusal}");
+        let kept: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM observation_events WHERE attempt_id=$1")
+                .bind(s.binding.attempt_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(kept, 5);
+    }
+
+    #[tokio::test]
+    async fn worker_list_shows_the_node_quota_use_limit_and_next_release() {
+        use http_body_util::BodyExt;
+        let (mut f, s) = setup().await;
+        save(&f, |limits| limits.max_events_per_node = 10).await;
+        send(&f, vec![progress(&s, 1)]).await.unwrap();
+        send(&f, vec![progress(&s, 2)]).await.unwrap();
+        let next = successor(&mut f, &s).await;
+        send(&f, vec![progress(&next, 3)]).await.unwrap();
+        let (state, node_id) = (f.state.clone(), f.node.node_id);
+        let read = || async {
+            let response = aq_server::build_admin_router(state.clone())
+                .oneshot(
+                    Request::get("/api/workers")
+                        .header("x-aq-dev-email", "owner@localhost")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let rows: Value =
+                serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            rows.as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == json!(node_id))
+                .unwrap()["observation_quota"]
+                .clone()
+        };
+        let quota = read().await;
+        // Three events retained; the ended attempt's two no longer count.
+        assert_eq!(
+            quota["events"],
+            json!({"used": 1, "retained": 3, "limit": 10})
+        );
+        assert_eq!(quota["sources"], json!({"used": 1, "limit": 256}));
+        let bytes = &quota["retained_bytes"];
+        assert!(bytes["used"].as_i64().unwrap() > 0);
+        assert!(bytes["retained"].as_i64().unwrap() > bytes["used"].as_i64().unwrap());
+        assert_eq!(bytes["limit"], 134_217_728);
+        assert_eq!(
+            quota["next_release"]["attempt_id"],
+            json!(next.binding.attempt_id)
+        );
+        assert_eq!(quota["next_release"]["events"], 1);
+        assert_eq!(quota["next_release"]["when"], "attempt_end");
+        // When the last attempt ends and is released, nothing is held.
+        unenrolled_successor(&mut f, &next).await;
+        observations::release_ended(&f.state).await.unwrap();
+        let quota = read().await;
+        assert_eq!(quota["events"]["used"], 0);
+        assert_eq!(quota["sources"]["used"], 0);
+        assert_eq!(quota["next_release"], Value::Null);
     }
 
     #[tokio::test]

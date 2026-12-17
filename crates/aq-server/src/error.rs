@@ -32,8 +32,11 @@ pub enum AppError {
     InputDeadline,
     Conflict(String),
     ExternalSettlementRefused(&'static str, String),
+    PullRequestInterventionRefused(&'static str, String),
     SourceObservation(aq_role_settings::refusals::SourceFailure),
     DefinitionIdentityConflict,
+    WorkspaceServiceUnavailable,
+    WorkspaceServicesUnsupported,
     RepositoryAdoptionUnavailable(&'static str),
     /// Fixed endpoint diagnostic; never includes database or terminal payloads.
     TerminalRelayFailure(&'static str),
@@ -74,8 +77,10 @@ impl AppError {
             AppError::InputDeadline => StatusCode::UNPROCESSABLE_ENTITY,
             AppError::Conflict(_)
             | AppError::ExternalSettlementRefused(..)
+            | AppError::PullRequestInterventionRefused(..)
             | AppError::SourceObservation(_)
             | AppError::ExecutionCancelled
+            | AppError::WorkspaceServiceUnavailable
             | AppError::DefinitionIdentityConflict => StatusCode::CONFLICT,
             AppError::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             AppError::UnsupportedProtocol(_) => StatusCode::UPGRADE_REQUIRED,
@@ -85,6 +90,7 @@ impl AppError {
             AppError::EnrollmentInvalid => StatusCode::BAD_REQUEST,
             AppError::UpdateInProgress(_) => StatusCode::CONFLICT,
             AppError::Maintenance(_)
+            | AppError::WorkspaceServicesUnsupported
             | AppError::ObservationQuota(_)
             | AppError::UpdatesUnavailable(_)
             | AppError::PhasePrepareUnavailable { .. }
@@ -110,11 +116,20 @@ impl AppError {
                 aq_terminal_relay::Error::InputDeadline.to_string(),
             ),
             AppError::Conflict(m) => (CONFLICT, m.clone()),
-            AppError::ExternalSettlementRefused(code, detail) => (*code, detail.clone()),
+            AppError::ExternalSettlementRefused(code, detail)
+            | AppError::PullRequestInterventionRefused(code, detail) => (*code, detail.clone()),
             AppError::SourceObservation(reason) => (reason.code(), reason.message().into()),
             AppError::DefinitionIdentityConflict => (
                 "admission_definition_identity_conflict",
                 "Definition identity/version already retains different bytes; publish a new definition version".into(),
+            ),
+            AppError::WorkspaceServiceUnavailable => (
+                CONFLICT,
+                "Workspace service postgres is unavailable: no live worker lists an allowed environment that provides it. Continue without this service; no request was recorded.".into(),
+            ),
+            AppError::WorkspaceServicesUnsupported => (
+                MAINTENANCE,
+                "Task workspace services require an AQ server built with project_environments".into(),
             ),
             AppError::TerminalRelayFailure(code) => (
                 *code,

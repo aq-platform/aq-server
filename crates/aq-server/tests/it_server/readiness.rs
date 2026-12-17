@@ -243,3 +243,72 @@ async fn ping_times_out_instead_of_hanging() {
     drop(held);
     assert!(store.ping(std::time::Duration::from_secs(5)).await);
 }
+
+/// Task d71e4a92: `/readyz` reported `database: error` while PostgreSQL
+/// answered, because its ping waited behind the worker control pool. Here
+/// every general, report and control connection is held (the control ones
+/// idle in transaction, as source-export owners hold them): readiness stays
+/// ok. Once the database refuses every session, it reports the failure.
+#[tokio::test]
+async fn readiness_survives_held_request_pools_and_fails_without_the_database() {
+    let db = TestDb::create().await;
+    let st = state(&db).await;
+    let general = aq_server::test_support::store_pool(&st.store).clone();
+    let mut held = Vec::new();
+    for _ in 0..general.options().get_max_connections() {
+        held.push(general.acquire().await.unwrap());
+    }
+    let reports = st.store.hold_report_connections_for_testing().await;
+    let control = st.store.control_pool_for_testing();
+    let mut owners = Vec::new();
+    for _ in 0..control.options().get_max_connections() {
+        let mut owner = control.begin().await.unwrap();
+        sqlx::query("SELECT 1").execute(&mut *owner).await.unwrap();
+        owners.push(owner);
+    }
+    assert!(control.try_acquire().is_none(), "the control pool is held");
+    for router in [
+        build_admin_router(st.clone()),
+        build_worker_router(st.clone()),
+    ] {
+        let (status, body) = get(router.clone(), Some("127.0.0.1:4000")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["database"], "ok");
+        let (status, body) = get_path(router, Some("127.0.0.1:4000"), "/dependency-readyz").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["database"], "ok");
+    }
+    drop((owners, reports, held));
+
+    // Really unavailable: no new session is allowed and every open one ends.
+    let name = db.options().get_database().unwrap().to_owned();
+    let admin_url = std::env::var("DATABASE_URL").unwrap();
+    let mut admin = <sqlx::PgConnection as sqlx::Connection>::connect(&admin_url)
+        .await
+        .unwrap();
+    let allow = |on: bool| format!("ALTER DATABASE {name} WITH ALLOW_CONNECTIONS {on}");
+    sqlx::query(&allow(false))
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    sqlx::query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=$1")
+        .bind(&name)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let (status, body) = get(build_admin_router(st.clone()), Some("127.0.0.1:4000")).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["database"], "error");
+    let (status, body) = get_path(
+        build_admin_router(st.clone()),
+        Some("127.0.0.1:4000"),
+        "/dependency-readyz",
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["database"], "error");
+    // Back again: the probe opens a new session.
+    sqlx::query(&allow(true)).execute(&mut admin).await.unwrap();
+    let (status, body) = get(build_admin_router(st), Some("127.0.0.1:4000")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}

@@ -2,7 +2,7 @@ use super::{Result, admission, ancestry, app_error};
 use crate::{AppState, agent_access};
 use aq_stall_ladder::followthrough::{
     Actor, Edge, Ledger, Observation, Outcome, Stage, Status, TaskState, TaskView, Transition,
-    WaiterFacts, catalog,
+    WaiterFacts, catalog, holds,
 };
 use serde_json::{Value, json};
 use sqlx::{PgPool, Row};
@@ -43,6 +43,10 @@ pub(super) struct Pending {
     publication_at: Option<i64>,
     publication_note: Option<String>,
     pub held_event: Option<Uuid>,
+    merge_operation: Option<Uuid>,
+    merge_at: Option<i64>,
+    merge_deadline: Option<i64>,
+    merge_pr: Option<String>,
     /// A result waiting for a publication destination another operation holds.
     destination: Option<Waiting>,
 }
@@ -72,6 +76,28 @@ impl Pending {
     }
 
     fn transition(&self, limits: &aq_role_settings::supervisor::SupervisorLimits) -> Transition {
+        if let Some(operation) = self.merge_operation {
+            let since = self.merge_at.unwrap_or(self.result_at).max(0) as u64;
+            return Transition {
+                project: self.project,
+                task: self.task,
+                stage: Stage::Merge,
+                subject: self.report,
+                state: "merge_in_flight".into(),
+                mechanism: "merge_queue".into(),
+                since_ms: since,
+                expected_by_ms: self
+                    .merge_deadline
+                    .map(|at| at.max(0) as u64)
+                    .unwrap_or_else(|| since.saturating_add(limits.digest_operation_running_ms)),
+                evidence: vec![format!(
+                    "delivery/CI owns merge operation {operation} for PR #{}; retained result {}; waiting for the merge queue and required checks",
+                    self.merge_pr.as_deref().unwrap_or("unknown"),
+                    self.report
+                )],
+                facts: BTreeSet::new(),
+            };
+        }
         let (stage, state, mechanism, since, window) = match (
             self.publication_status.as_deref(),
             self.delivery_hold.as_deref(),
@@ -208,6 +234,10 @@ pub(super) async fn pending(pool: &PgPool, report: Option<Uuid>) -> Result<Vec<P
                 publication_at: row.try_get("publication_at")?,
                 publication_note: row.try_get("publication_note")?,
                 held_event: row.try_get("held_event")?,
+                merge_operation: row.try_get("merge_operation")?,
+                merge_at: row.try_get("merge_at")?,
+                merge_deadline: row.try_get("merge_deadline")?,
+                merge_pr: row.try_get("merge_pr")?,
                 destination: row
                     .try_get::<bool, _>("destination_waiting")?
                     .then(|| -> std::result::Result<_, sqlx::Error> {
@@ -297,7 +327,8 @@ pub(super) async fn read(
         let mut t = row.transition(&limits);
         let overdue = t.expected_by_ms <= obs.now_ms;
         let early = capacity.get(&row.attempt).filter(|(_, candidate)| {
-            !overdue
+            row.merge_operation.is_none()
+                && !overdue
                 && !admission_selected
                 && early_checks > 0
                 && candidate.report_id == Some(row.report)
@@ -330,6 +361,30 @@ pub(super) async fn read(
             }) else {
                 continue;
             };
+            if let Some(operation) = row.merge_operation {
+                // A running merge can be waiting for admission before any Forge call.
+                // The original operation remains the only one allowed to dispatch.
+                let holds = crate::delivery_holds::inspect(state, row.project, row.task)
+                    .await
+                    .map_err(app_error)?;
+                if let Some(hold) = holds.iter().find(|h| h["active"] == true) {
+                    t.state = "delivery_admission_held".into();
+                    t.mechanism = "delivery_admission".into();
+                    t.evidence = vec![format!(
+                        "PR #{} merge operation {operation} waits on {} hold {} from {} {}. Release condition: {}",
+                        row.merge_pr.as_deref().unwrap_or("unknown"),
+                        hold["mode"],
+                        hold["hold_id"],
+                        hold["owner"]["kind"],
+                        hold["owner"]["id"],
+                        hold["release_condition"]
+                    )];
+                }
+                nodes.insert((row.workspace, row.task), raw);
+                queue.push_back(((row.workspace, row.task), t.since_ms));
+                obs.transitions.push(t);
+                continue;
+            }
             let granted = |command: &str| {
                 obs.grants.iter().any(|g| {
                     g.command == command
@@ -420,6 +475,99 @@ pub(super) async fn read(
         obs.transitions.push(t);
     }
 
+    // Extend coverage without admitting protected work to the repair commands.
+    // Existing result paths retain priority, including their actual CI deadlines.
+    let tracked: BTreeSet<_> = obs.transitions.iter().map(|t| t.task).collect();
+    for row in sqlx::query(include_str!("holds.sql"))
+        .bind((obs.now_ms as i64).saturating_sub(30 * 60_000))
+        .fetch_all(pool)
+        .await?
+    {
+        let task: Uuid = row.get("task_id");
+        let project: Uuid = row.get("project_id");
+        let Some(&workspace) = workspaces.get(&project) else {
+            continue;
+        };
+        let reason: String = row.get("reason");
+        if tracked.contains(&task) || !holds::inspect_candidate(ledger, task, &reason, obs.now_ms) {
+            continue;
+        }
+        let Some(raw) = node(graph, workspace, task).await? else {
+            continue;
+        };
+        if raw["task_state"] != "active"
+            || raw["retired"] != false
+            || raw["deleted"] != false
+            || project_of(&raw).map_or_else(
+                || workspaces.values().filter(|&&id| id == workspace).count() != 1,
+                |p| p != project,
+            )
+        {
+            continue;
+        }
+        let mut since = row.get::<i64, _>("since_ms").max(0) as u64;
+        let mut identity = row.get("identity");
+        let mut proof = row.get::<String, _>("evidence");
+        if reason == holds::DRAFT_REVIEW {
+            let mut gates = graph
+                .block_relationships(workspace, task, false, &*state.clock)
+                .await?;
+            gates.sort_unstable();
+            let mut found = None;
+            for gate in gates {
+                let Some(draft) = node(graph, workspace, gate).await? else {
+                    continue;
+                };
+                if draft["task_state"] != "draft"
+                    || draft["retired"] != false
+                    || draft["deleted"] != false
+                    || project_of(&draft) != Some(project)
+                {
+                    continue;
+                }
+                let Some(created) = draft["created_at"]
+                    .as_str()
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                else {
+                    continue;
+                };
+                found = Some((gate, created.timestamp_millis().max(0) as u64));
+                break;
+            }
+            let Some((gate, created)) = found else {
+                continue;
+            };
+            let mut db = pool.acquire().await?;
+            let Some(evidence) = aq_manual_sessions::receipt_recovery::reconciled_gate(
+                &mut db, project, identity, gate,
+            )
+            .await?
+            else {
+                continue;
+            };
+            proof = evidence;
+            identity = gate;
+            since = since.max(created);
+        }
+        let id = |key: &str| {
+            row.get::<Option<Uuid>, _>(key)
+                .map_or_else(|| "none".into(), |v| v.to_string())
+        };
+        let evidence = format!(
+            "project revision {}, attempt {}, current claim report {}, {}",
+            row.get::<i64, _>("revision"),
+            id("attempt_id"),
+            id("report_id"),
+            proof
+        );
+        obs.transitions
+            .push(aq_stall_ladder::followthrough::holds::review(
+                project, task, identity, reason, since, evidence,
+            ));
+        nodes.insert((workspace, task), raw);
+        queue.push_back(((workspace, task), since));
+    }
+
     // Traverse from the overdue roots, also retaining the identities already
     // in verification after their cause leaves the pending-result read.
     let mut traversed = BTreeMap::<Task, u64>::new();
@@ -456,6 +604,12 @@ pub(super) async fn read(
         .values()
         .filter(|f| !matches!(f.status, Status::Grouped { .. }))
     {
+        if aq_stall_ladder::followthrough::holds::reviewing(finding)
+            && !matches!(finding.status, Status::Resolved { .. })
+            && let Some(&workspace) = workspaces.get(&finding.cause.project)
+        {
+            affected.insert((workspace, finding.cause.task), finding.cause.since_ms);
+        }
         for (task, project) in finding
             .tracked_waiters
             .iter()
@@ -480,33 +634,28 @@ pub(super) async fn read(
         .collect();
     let mut ids: Vec<_> = affected.keys().map(|(_, task)| *task).collect();
     ids.extend(causes.iter().map(|(_, task)| *task));
-    // An open owner gate or decision on a waiting task keeps it waiting.
+    // Graph readiness alone does not clear a task hold, even after the
+    // attempt releases its claim. Keep watching the waiter across sweeps.
     let gated: BTreeSet<Uuid> = sqlx::query_scalar(
         "SELECT task_id FROM task_offer_refusals WHERE task_id=ANY($1)
-         AND (owner_gate_decision IS NOT NULL OR refusal->>'code'='startup_over_limit')",
+         AND (owner_gate_decision IS NOT NULL OR refusal->>'code'='startup_over_limit')
+         UNION ALL SELECT task_id FROM task_holds_current WHERE task_id=ANY($1)",
     )
     .bind(&ids)
     .fetch_all(pool)
     .await?
     .into_iter()
     .collect();
-    let attempts = sqlx::query(
-        "SELECT a.task_id, bool_or(a.holds_task) AS held,
-                max(performance_started_at(s.receipt_bytes))
-                    FILTER (WHERE a.holds_task) AS started
-         FROM execution_attempts a LEFT JOIN profiled_started_receipts s USING(attempt_id)
-         WHERE a.task_id=ANY($1) GROUP BY a.task_id",
-    )
-    .bind(&ids)
-    .fetch_all(pool)
-    .await?;
-    let execution: BTreeMap<Uuid, (bool, Option<i64>)> = attempts
+    let execution = sqlx::query(include_str!("pickup.sql"))
+        .bind(&ids)
+        .fetch_all(pool)
+        .await?
         .into_iter()
-        .map(|r| (r.get("task_id"), (r.get("held"), r.get("started"))))
-        .collect();
+        .map(|r| (r.get::<Uuid, _>("task_id"), r))
+        .collect::<BTreeMap<_, _>>();
 
     for (workspace, task) in causes {
-        let held = execution.get(&task).is_some_and(|(held, _)| *held);
+        let held = execution.get(&task).is_some_and(|r| r.get("held"));
         let (open, terminal) = match node(graph, workspace, task).await? {
             Some(raw) => (
                 raw["task_state"] == "active" && raw["retired"] == false && raw["deleted"] == false,
@@ -539,7 +688,9 @@ pub(super) async fn read(
         let Some(project) = project.filter(|p| workspaces.get(p) == Some(&workspace)) else {
             continue;
         };
-        let (held, started) = execution.get(&task).copied().unwrap_or_default();
+        let claim = execution.get(&task);
+        let started = claim.and_then(|r| r.get::<Option<i64>, _>("started"));
+        let held = claim.is_some_and(|r| r.get("held"));
         let mut facts = WaiterFacts {
             completed: raw["task_state"] == "completed",
             canceled: raw["task_state"] == "canceled"
@@ -553,6 +704,9 @@ pub(super) async fn read(
             gated: gated.contains(&task),
             unblocked: false,
         };
+        if facts.open && !facts.gated && claim.is_some_and(|r| r.get("awaiting_start")) {
+            obs.awaiting_start.insert(task);
+        }
         if TaskState::needs_readiness(facts) {
             let revision = aq_admission::TaskRevision {
                 workspace_id: workspace,

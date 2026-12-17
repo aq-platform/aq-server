@@ -76,6 +76,7 @@ Use the worker result claim for assigned execution work as described in
 retry after a settled attempt, and reopening a task that never had an attempt
 have different preconditions. Inspect each command's live help before use.
 
+<<<<<<< HEAD
 ## Recover an oversized retained retry patch
 
 For a ready task that is routed but receives no attempt, read `task.work` and
@@ -86,3 +87,26 @@ input. The next attempt checks out the published task branch head (merging the
 current source as required), without applying the retained patch. Earlier
 results and retained evidence remain on record. Verify a new Started receipt.
 Alternatively, raise the startup budget in Settings and let admission try again.
+=======
+## Milestones and capture requirements
+
+Mark a task as a milestone when it delivers a user-visible step forward worth
+showing in the Results feed. Routine fixes, refactors and maintenance normally
+do not need one. Owners and supervisors use `task.milestone.set` after reading
+the task's current version:
+
+```sh
+aq task milestone set --project-id "$project_id" --task-id "$task_id" \
+  --expected-version "$task_version" \
+  --param 'requirements:=[{"kind":"image","description":"Show the completed checkout","count":1},{"kind":"video","description":"Demonstrate placing an order","count":1}]'
+aq task work --project-id "$project_id" --task-id "$task_id"
+```
+
+Each requirement has kind `image` or `video`, a one-line description within
+the configured limit (128 bytes by default), and a positive count. AQ assigns IDs (`capture-1`, `capture-2`, …)
+and fills the capture metadata defaults. The work read reports `milestone`
+and `capture_policy`, including these IDs. Set `requirements` to `[]` for a
+summary-only milestone, or JSON `null` to clear it. Configure admission limits
+under the Settings key `global.results.presentation`. A video-only milestone
+also reserves one media slot for its automatically generated PNG poster.
+>>>>>>> refs/remotes/central/main

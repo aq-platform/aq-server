@@ -42,6 +42,7 @@ struct Fixture {
     requests: Arc<Mutex<Vec<Value>>>,
     // Reveal the blockers after the first context read to exercise the final fence.
     late_blockers: Arc<AtomicBool>,
+    single_blocker: Arc<AtomicBool>,
     context_reads: Arc<AtomicUsize>,
     unavailable_on_old_base: Arc<AtomicBool>,
     blockers: [Uuid; 6],
@@ -133,8 +134,29 @@ impl Fixture {
         let context_reads = Arc::new(AtomicUsize::new(0));
         let late_blockers = Arc::new(AtomicBool::new(false));
         let (peer_reads, peer_late) = (context_reads.clone(), late_blockers.clone());
+        let single_blocker = Arc::new(AtomicBool::new(false));
+        let peer_single = single_blocker.clone();
+        let root = Arc::new(Mutex::new(root));
+        let edit_root = root.clone();
+        let mutations = axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+            let op = &body["operations"][0];
+            let mut root = edit_root.lock().unwrap();
+            assert_eq!(op["op"], "update_node");
+            assert_eq!(op["id"], json!(task));
+            assert_eq!(op["expected_version"], root["version"]);
+            let version = root["version"].as_u64().unwrap() + 1;
+            let revision = root["content_revision"].as_u64().unwrap() + 1;
+            root.as_object_mut()
+                .unwrap()
+                .extend(op["patch"].as_object().unwrap().clone());
+            root["version"] = json!(version);
+            root["content_revision"] = json!(revision);
+            let reply = json!({"change_set_id":Uuid::new_v4(),"results":[*root]});
+            std::future::ready(([("X-AQ-Graph-API-Version", "1")], axum::Json(reply)))
+        });
         let graph =
-            axum::Router::new().fallback(axum::routing::get(move |uri: axum::http::Uri| {
+            axum::Router::new().route("/v1/workspaces/{workspace}/mutations", mutations).fallback(axum::routing::get(move |uri: axum::http::Uri| {
+                let root = root.lock().unwrap().clone();
                 let reply = if uri.path().ends_with("/ready") {
                     let mut items = vec![&root];
                     items.extend(sibling_ready.then_some(&sibling_node));
@@ -150,10 +172,19 @@ impl Fixture {
                         sibling_ready.then_some(&sibling_node).into_iter().collect();
                     json!({"items":items,"next_cursor":null})
                 } else if uri.path().ends_with(&format!("/nodes/{task}/context")) {
-                    match peer_reads.fetch_add(1, Ordering::SeqCst) {
+                    let mut context = match peer_reads.fetch_add(1, Ordering::SeqCst) {
                         0 if peer_late.load(Ordering::SeqCst) => initial_context.clone(),
-                        _ => full_context.clone(),
-                    }
+                        _ => {
+                            let mut context = full_context.clone();
+                            if peer_single.load(Ordering::SeqCst) {
+                                context["nodes"] = json!([context["nodes"][0]]);
+                                context["edges"] = json!([context["edges"][0]]);
+                            }
+                            context
+                        },
+                    };
+                    context["node"] = root;
+                    context
                 } else if uri.path().ends_with(&format!("/nodes/{sibling}/context")) {
                     sibling_context.clone()
                 } else if let Some(node) = extras.iter().find(|node| {
@@ -408,6 +439,7 @@ impl Fixture {
             remote,
             requests,
             late_blockers,
+            single_blocker,
             context_reads,
             unavailable_on_old_base,
             blockers,
@@ -1040,13 +1072,11 @@ async fn delayed_main_retain(race: RetainRace) {
             "{relevant:?}"
         );
     }
-    let refusal = match race {
-        RetainRace::Unchanged | RetainRace::ExpiredObservation => None,
-        RetainRace::BindingChanged => Some("binding_changed"),
-        RetainRace::PolicyChanged => Some("policy_changed"),
-    };
-    if let Some(reason) = refusal {
-        f.check_source_refusal(reason).await;
+    if matches!(race, RetainRace::BindingChanged | RetainRace::PolicyChanged) {
+        assert!(
+            f.refusal().await.is_none(),
+            "settings races never become readiness holds"
+        );
         assert_eq!(f.affected_attempts().await, 0);
         assert!(f.operations("artifact.export").is_empty());
     } else {
@@ -1164,7 +1194,7 @@ async fn missing_merge_refreshes_fresh_cache_and_an_independent_sibling_can_offe
 }
 
 #[tokio::test]
-async fn a_new_blocker_releases_the_unlinked_export_and_replay_keeps_the_published_offer() {
+async fn a_new_blocker_preserves_the_unlinked_export_and_replay_keeps_the_published_offer() {
     let mut f = Fixture::new(true, false).await;
     f.insert_merges(true).await;
     f.late_blockers.store(true, Ordering::SeqCst);
@@ -1183,28 +1213,36 @@ async fn a_new_blocker_releases_the_unlinked_export_and_replay_keeps_the_publish
         assert_eq!(refusal["wait"]["reason"], expected_wait);
         assert_eq!(refusal["wait"]["base"], OLD);
     }
-    // Retry on the same head after release. The final Graph read introduces the
-    // blocker again, and the new reservation is also released.
+    let exports = || async {
+        sqlx::query_as::<_, (Uuid, String, String, i64)>(
+            "SELECT operation_id, state, convert_from(request_bytes,'UTF8')::jsonb #>> '{base,hex}' AS base,
+                    charged_bytes
+             FROM profiled_source_exports ORDER BY base",
+        )
+        .fetch_all(&f.case.env.env.pool)
+        .await
+        .unwrap()
+    };
+    let initial_exports = exports().await;
+    let [(_, state, base, charged)] = initial_exports.as_slice() else {
+        panic!("expected one export, got {initial_exports:?}");
+    };
+    assert_eq!(state, "verified");
+    assert_eq!(base, OLD);
+    assert!(*charged > 0);
+
+    // The same head can reuse the export even if the blocker reappears at the final Graph read.
     f.context_reads.store(0, Ordering::SeqCst);
     let (status, body) = poll(&f.case).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["body"]["offers"], json!([]));
     assembled(&f.case).await;
-    assert_eq!(f.operations("artifact.export").len(), 2);
-    let retained = || async {
-        sqlx::query_as::<_, (String, String)>("SELECT state, convert_from(request_bytes,'UTF8')::jsonb #>> '{base,hex}' FROM profiled_source_exports ORDER BY 2")
-            .fetch_all(&f.case.env.env.pool).await.unwrap()
-    };
-    assert_eq!(
-        retained().await,
-        [
-            ("released".into(), OLD.into()),
-            ("released".into(), OLD.into())
-        ]
-    );
+    assert_eq!(f.context_reads.load(Ordering::SeqCst), 2);
+    assert_eq!(f.affected_attempts().await, 0);
+    assert_eq!(f.operations("artifact.export").len(), 1);
+    assert_eq!(exports().await, initial_exports);
 
     // aq-git may not know the prerequisite object until it syncs from origin.
-    f.unavailable_on_old_base.store(true, Ordering::SeqCst);
     *f.remote.lock().unwrap() = NEW;
     let offered = f.offer().await;
     assert_eq!(
@@ -1216,26 +1254,24 @@ async fn a_new_blocker_releases_the_unlinked_export_and_replay_keeps_the_publish
             .iter()
             .map(|params| &params["base"]["hex"])
             .collect::<Vec<_>>(),
-        vec![&json!(OLD), &json!(OLD), &json!(NEW)]
+        vec![&json!(OLD), &json!(NEW)]
     );
-    assert_eq!(
-        retained().await,
-        [
-            ("released".into(), OLD.into()),
-            ("released".into(), OLD.into()),
-            ("verified".into(), NEW.into())
-        ]
-    );
-    let offered_base: String = sqlx::query_scalar(
-        "SELECT convert_from(e.request_bytes,'UTF8')::jsonb #>> '{base,hex}'
-         FROM profiled_launch_source_exports l JOIN profiled_source_exports e USING(operation_id)
-         WHERE l.attempt_id=$1",
+    let current_exports = exports().await;
+    let [old, (operation, state, base, charged)] = current_exports.as_slice() else {
+        panic!("expected two exports, got {current_exports:?}");
+    };
+    assert_eq!(old, &initial_exports[0]);
+    assert_eq!(state, "verified");
+    assert_eq!(base, NEW);
+    assert!(*charged > 0);
+    let linked_operation: Uuid = sqlx::query_scalar(
+        "SELECT operation_id FROM profiled_launch_source_exports WHERE attempt_id=$1",
     )
     .bind(offered.offered.lifecycle_binding.attempt_id)
     .fetch_one(&f.case.env.env.pool)
     .await
     .unwrap();
-    assert_eq!(offered_base, NEW);
+    assert_eq!(linked_operation, *operation);
     assert_eq!(f.granted_base(&offered).await.as_deref(), Some(NEW));
     for sha in [MERGE, SECOND_MERGE] {
         assert!(
@@ -1630,7 +1666,10 @@ async fn a_fresh_retry_is_accepted_when_the_last_base_lacks_a_blocker_merge() {
     assert_eq!(f.granted_base(&second).await.as_deref(), Some(NEW));
 }
 
+/// The e2f7ae48 shape: ready, no own attempts, completed blockers with retained results.
+/// The built-in retry custody check is enabled; blockers must never become predecessors.
 #[tokio::test]
+<<<<<<< HEAD
 async fn policy_hold_retry_carries_the_exact_failed_patch_to_one_successor() {
     policy_hold_retry(false).await;
 }
@@ -1641,13 +1680,163 @@ async fn oversized_policy_retry_is_visible_and_can_start_fresh_from_the_publishe
 }
 
 async fn policy_hold_retry(oversized: bool) {
+=======
+async fn policy_retry_input_does_not_apply_to_a_never_attempted_ready_task() {
+    let mut f = Fixture::new(true, false).await;
+    f.single_blocker.store(true, Ordering::SeqCst);
+    let mut decisions = aq_server::test_support::scheduling_decisions(&mut f.case.env.env.state);
+    f.insert_pushed_result(f.blockers[0], MERGE).await;
+    f.insert_merges(true).await;
+    *f.remote.lock().unwrap() = NEW;
+    assert_eq!(f.affected_attempts().await, 0);
+    let offer = f.offer().await;
+    let binding = &offer.offered.lifecycle_binding;
+    assert_eq!(binding.task_id, f.case.env.lineage.task_id);
+    assert!(
+        !decisions()
+            .iter()
+            .any(|(_, reason)| reason == "policy_retry_input_missing")
+    );
+    assert!(f.refusal().await.is_none());
+    assert!(
+        !super::launches::startup_text(&f.case, &offer)
+            .await
+            .contains("Retained retry input (JSON):")
+    );
+}
+
+#[tokio::test]
+async fn policy_retry_missing_input_names_the_key_and_check_in_refusal_work_and_digest() {
+>>>>>>> refs/remotes/central/main
     let mut f = Fixture::new(true, false).await;
     super::holds::owner_actions(&mut f.case).await;
-    let pool = f.case.env.env.pool.clone();
-    let project = f.case.env.lineage.project_id;
+    crate::common::roles::save(
+        &f.case.env.env.pool,
+        f.case.env.actor,
+        aq_profiles::roles::Kind::Execution,
+        "sandbox",
+        &crate::common::roles::execution(32768),
+    )
+    .await;
+    let mut decisions = aq_server::test_support::scheduling_decisions(&mut f.case.env.env.state);
+    let first = f.offer().await;
+    decisions();
+    f.task_heads.lock().unwrap().insert(
+        aq_delivery::commands::task_branch(f.case.env.lineage.task_id),
+        MERGE.into(),
+    );
+    let report = super::handoff::failed_with_push(&mut f.case, &first, MERGE).await;
+    let pool = &f.case.env.env.pool;
     let task = f.case.env.lineage.task_id;
-    let repository = f.case.env.frozen.project.binding.repository_id;
-    let task_ref = aq_delivery::commands::task_branch(task);
+    let project = f.case.env.lineage.project_id;
+    let now = (f.case.env.env.state.clock)().timestamp_millis();
+    sqlx::query("INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms) VALUES($1,$2,'held','policy',$3)")
+        .bind(report).bind(task).bind(now).execute(pool).await.unwrap();
+    let operation = Uuid::new_v4();
+    let (status, receipt) = super::holds::retry_with(&f.case, operation, None, false).await;
+    assert_eq!(status, 200, "{receipt}");
+    assert_eq!(receipt["data"]["disposition"], "confirmed", "{receipt}");
+    // Inject a missing retained input after the actual owner release. All other
+    // retry proofs remain intact, so the poll must name this input specifically.
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role=replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let removed = sqlx::query("DELETE FROM retained_local_integrations WHERE operation_id=$1")
+        .bind(operation)
+        .execute(&mut *tx)
+        .await
+        .unwrap()
+        .rows_affected();
+    assert_eq!(removed, 1);
+    tx.commit().await.unwrap();
+    let (status, body) = poll(&f.case).await;
+    assembled(&f.case).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body["body"]["offers"].as_array().unwrap().is_empty(),
+        "{body}"
+    );
+    let observed = decisions();
+    assert!(
+        observed
+            .iter()
+            .any(|(id, reason)| *id == Some(task) && reason == "policy_retry_input_missing"),
+        "{observed:?}"
+    );
+    let refusal = f.refusal().await.expect("durable retry input refusal");
+    assert_eq!(refusal["code"], "policy_retry_input_missing");
+    assert_eq!(refusal["input_key"], "retained_local_integrations.plan");
+    assert_eq!(refusal["policy_id"], "aq.policy-retry-partial-result.v1");
+    assert_eq!(refusal["policy_digest"].as_str().unwrap().len(), 64);
+    let readiness = super::holds::work(&f.case, task).await;
+    let shown = readiness["reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["code"] == "policy_retry_input_missing")
+        .expect("task.work names the missing input");
+    for key in ["input_key", "policy_id", "policy_digest"] {
+        assert_eq!(shown[key], refusal[key], "{readiness}");
+    }
+    use aq_playbook_domain::supervisor_digest::{self, Scope, Settings, WorkerScope};
+    let mut sources = supervisor_digest::store::gather(
+        pool,
+        now,
+        &Default::default(),
+        WorkerScope {
+            #[cfg(feature = "project_environments")]
+            boot: None,
+            projects: &f.case.env.env.state.config.projects,
+            offline_after_secs: f.case.env.env.state.config.workers.offline_after_secs,
+        },
+    )
+    .await
+    .unwrap();
+    // Global diagnostics must retain the input detail when a project has its own supervisor.
+    sources
+        .supervisors
+        .push(supervisor_digest::SupervisorState {
+            conversation: Uuid::new_v4(),
+            project: Some(project),
+            label: "retry fixture".into(),
+            actor: Uuid::new_v4(),
+            phase: Some("running".into()),
+            heartbeat_at_ms: Some(now),
+            restarts: 0,
+            last_error: None,
+            unread_since_ms: None,
+            unchanged_since_ms: None,
+            last_command_ms: None,
+        });
+    let settings = Settings {
+        limits: Default::default(),
+        longest_merge_queue_wait_ms: 0,
+    };
+    for scope in [Scope::Project(project), Scope::Global] {
+        let findings = supervisor_digest::compose(scope, now, &settings, &sources);
+        let finding = findings
+            .iter()
+            .find(|f| f.cause == "policy_retry_input_missing")
+            .expect("digest finding");
+        let rendered = supervisor_digest::render(scope, now, &findings);
+        for key in ["input_key", "policy_id", "policy_digest"] {
+            assert!(
+                finding.detail.contains(refusal[key].as_str().unwrap())
+                    && rendered.contains(refusal[key].as_str().unwrap()),
+                "{}",
+                finding.detail
+            );
+        }
+    }
+}
+
+async fn pushed_result_fixture() -> (Fixture, NativeOffer) {
+    let mut f = Fixture::new(true, false).await;
+    super::holds::owner_actions(&mut f.case).await;
+    let task = f.case.env.lineage.task_id;
+    let pool = f.case.env.env.pool.clone();
     crate::common::roles::save(
         &pool,
         f.case.env.actor,
@@ -1661,18 +1850,18 @@ async fn policy_hold_retry(oversized: bool) {
     }
     let expected_patch = f.retry_patch.lock().unwrap().clone();
     let first = f.offer().await;
-    let first_binding = &first.offered.offer.binding;
-    let predecessor = first_binding.attempt_id;
     assert_eq!(f.granted_base(&first).await.as_deref(), Some(OLD));
-    let show = |head: Option<&str>| {
-        let mut refs = f.task_heads.lock().unwrap();
-        if let Some(head) = head {
-            refs.insert(task_ref.clone(), head.into());
-        } else {
-            refs.remove(&task_ref);
-        }
-    };
-    show(Some(MERGE));
+    f.task_heads
+        .lock()
+        .unwrap()
+        .insert(aq_delivery::commands::task_branch(task), MERGE.into());
+    (f, first)
+}
+
+async fn policy_held_failure() -> (Fixture, NativeOffer, Uuid) {
+    let (mut f, first) = pushed_result_fixture().await;
+    let pool = f.case.env.env.pool.clone();
+    let task = f.case.env.lineage.task_id;
     let report = super::handoff::failed_with_push(&mut f.case, &first, MERGE).await;
     let now = (f.case.env.env.state.clock)().timestamp_millis();
     sqlx::query(
@@ -1685,6 +1874,276 @@ async fn policy_hold_retry(oversized: bool) {
     .execute(&pool)
     .await
     .unwrap();
+    (f, first, report)
+}
+
+#[tokio::test]
+async fn quarantined_cancelled_result_retry_recovers_and_offers_the_retained_head() {
+    for outcome in [
+        aq_admission::transport::ProcessOutcome::Failed,
+        aq_admission::transport::ProcessOutcome::Cancelled,
+    ] {
+        quarantined_result_retry(outcome).await;
+    }
+}
+
+async fn quarantined_result_retry(outcome: aq_admission::transport::ProcessOutcome) {
+    use super::handoff::{self, Completion};
+    use aq_server::profiled_execution::{cancellation, replacement};
+
+    let (mut f, first) = pushed_result_fixture().await;
+    let grant = handoff::granted(&mut f.case, &first).await;
+    let start = handoff::start(&f.case, &grant).await;
+    let pool = f.case.env.env.pool.clone();
+    let task = f.case.env.lineage.task_id;
+    let predecessor = first.offered.lifecycle_binding.attempt_id;
+    let now = (f.case.env.env.state.clock)().timestamp_millis();
+    let cancel = Uuid::new_v4();
+    sqlx::query("INSERT INTO stall_quarantines(attempt_id,lineage_id,reason,escalation,held,action_id,created_at_ms) VALUES($1,$2,'harness_silence','owner','{}',$3,$4)")
+        .bind(predecessor).bind(task).bind(cancel).bind(now)
+        .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO task_holds(comment_id,project_id,task_id,attempt_id,attempts,reason,comment_body,held_at) VALUES($1,$2,$3,$4,1,'stall_quarantined','Harness silence',to_timestamp($5::bigint/1000.0))")
+        .bind(Uuid::new_v4()).bind(f.case.env.lineage.project_id).bind(task).bind(predecessor).bind(now)
+        .execute(&pool).await.unwrap();
+    cancellation::cancel(
+        &f.case.env.env.state,
+        predecessor,
+        cancel,
+        "harness_silence",
+    )
+    .await
+    .unwrap();
+    let report =
+        handoff::record_result_after_start(&f.case, &start, MERGE, Completion::Pushed(outcome))
+            .await;
+    let (revoked, cancellation, stop, pushed): (bool, String, String, String) = sqlx::query_as(
+        "SELECT (h.state->>'revoked')::boolean,h.state->>'cancellation_id',
+                h.state#>>'{stop,kind}',p.head
+         FROM profiled_authority_hot h JOIN delivery_pushed_results p USING(attempt_id)
+         JOIN profiled_cancelled_settlements c USING(attempt_id)
+         WHERE h.attempt_id=$1 AND p.report_id=$2
+           AND c.stop_receipt_digest=h.state#>>'{stop,receipt,digest}'",
+    )
+    .bind(predecessor)
+    .bind(report)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(revoked);
+    assert_eq!(cancellation, cancel.to_string());
+    assert_eq!(stop, "stopped");
+    assert_eq!(pushed, MERGE);
+    let facts = || async {
+        sqlx::query_as::<_, (String, String)>("SELECT state#>>'{retention,kind}',state#>>'{effects,kind}' FROM profiled_authority_hot WHERE attempt_id=$1")
+            .bind(predecessor).fetch_one(&pool).await.unwrap()
+    };
+    assert_eq!(facts().await, ("pending".into(), "unknown".into()));
+    assert_eq!(
+        replacement::assess_task(&f.case.env.env.state, task, now as u64)
+            .await
+            .unwrap(),
+        replacement::Assessment::Blocked("stall_quarantined")
+    );
+    let operation = Uuid::new_v4();
+    for _ in 0..2 {
+        let (status, receipt) = super::holds::retry_with(
+            &f.case,
+            operation,
+            Some("Harness silence resolved; resume retained work"),
+            false,
+        )
+        .await;
+        assert_eq!(status, 200, "{receipt}");
+        assert_eq!(receipt["data"]["disposition"], "confirmed", "{receipt}");
+    }
+    assert_eq!(facts().await, ("retained".into(), "quiescent".into()));
+    let releases: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM profiled_replacement_releases WHERE attempt_id=$1",
+    )
+    .bind(predecessor)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(releases, 1);
+    let mut conn = pool.acquire().await.unwrap();
+    let overrides = aq_machine_control::holds::overrides(&mut conn, task)
+        .await
+        .unwrap();
+    assert_eq!(overrides.len(), 1);
+    assert_eq!(overrides[0].hold_code, "stall_quarantined");
+    drop(conn);
+
+    // Run the real native poll, export, publication, acceptance and grant paths.
+    let second = f.offer().await;
+    let successor = &second.offered.offer.binding;
+    assert_ne!(successor.attempt_id, predecessor);
+    assert_eq!(
+        successor.assignment_generation,
+        first.offered.offer.binding.assignment_generation + 1
+    );
+    let (base, lease, update_from_main) = f.grant(&second).await;
+    assert_eq!(base, OLD);
+    assert!(!update_from_main);
+    assert_eq!(
+        lease.as_deref(),
+        Some(MERGE),
+        "the worker starts at the retained task head"
+    );
+    let granted = super::handoff::granted(&mut f.case, &second).await;
+    assert_eq!(
+        granted.original.grant.binding.attempt_id,
+        successor.attempt_id
+    );
+    assert_eq!(f.affected_attempts().await, 2);
+    assert_eq!(
+        f.task_heads
+            .lock()
+            .unwrap()
+            .get(&aq_delivery::commands::task_branch(task))
+            .map(String::as_str),
+        Some(MERGE)
+    );
+}
+
+#[tokio::test]
+async fn result_ready_is_not_repeated_after_attempt_authority_ends() {
+    use aq_server::{
+        playbooks::{
+            domain::digest,
+            host_adapters::GatewayGraph,
+            review_domain::CatalogProfile,
+            service::{Namespace, Service},
+        },
+        profiled_execution::{cancellation, settlement},
+        protected_storage::{KeyFile, Keyring, ProtectionConfig},
+    };
+    use std::{os::unix::fs::PermissionsExt, sync::atomic::AtomicI64};
+
+    for authority_end in ["cancelled", "revoked", "node_revoked"] {
+        let (mut f, first) = pushed_result_fixture().await;
+        let result = super::handoff::failed_with_push(&mut f.case, &first, MERGE).await;
+        let pool = &f.case.env.env.pool;
+        let mut state = f.case.env.env.state.clone();
+        let clock = Arc::new(AtomicI64::new((state.clock)().timestamp_millis()));
+        let at = clock.clone();
+        state.clock = Arc::new(move || {
+            chrono::DateTime::from_timestamp_millis(at.load(Ordering::SeqCst)).unwrap()
+        });
+        let lineage = &f.case.env.lineage;
+        let namespace = Namespace {
+            namespace_id: Uuid::new_v4(),
+            generation: 1,
+            name: "delivery-test".into(),
+            workspace_id: lineage.workspace_id,
+            project_id: lineage.project_id,
+            owner_user_id: f.case.env.actor,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("key");
+        std::fs::write(&path, [9u8; 32]).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let keys = Keyring::load(&ProtectionConfig {
+            active_key_id: "test".into(),
+            keys: vec![KeyFile {
+                id: "test".into(),
+                file: path,
+            }],
+        })
+        .unwrap();
+        let graph = Arc::new(GatewayGraph(state.agent_access.clone().unwrap()));
+        let service = Service::new_host2(
+            &state,
+            namespace,
+            Arc::new(keys),
+            CatalogProfile::Host10,
+            graph,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        service.initialize(f.case.env.actor).await.unwrap();
+        let runtime = service.adopt_runtime(Uuid::new_v4(), 0).await.unwrap();
+        sqlx::query("INSERT INTO playbook_engine_bindings(namespace_id,generation,binding,artifact,at_ms) VALUES($1,1,'aq.delivery','sha256:delivery-1',1)")
+            .bind(service.namespace.namespace_id).execute(pool).await.unwrap();
+        assert_eq!(service.collect_result_ready(&runtime, 8).await.unwrap(), 1);
+        let page = service.outbox(&runtime, 0, 8).await.unwrap();
+        let [(_, id, event)] = page.as_slice() else {
+            panic!("expected one event")
+        };
+        assert_eq!(event.contract.name, "aq.work.result_ready");
+        assert_eq!(event.payload["result_id"], json!(result));
+        service
+            .acknowledge_event(
+                &runtime,
+                *id,
+                aq_playbook_host::runner::EventDisposition {
+                    key: digest(&(&event.producer, 0_u64, &event.event_id)).unwrap(),
+                    duplicate: false,
+                    destinations: 0,
+                },
+                true,
+            )
+            .await
+            .unwrap();
+
+        let binding = &first.offered.offer.binding;
+        if authority_end == "node_revoked" {
+            assert!(
+                state
+                    .store
+                    .revoke_node(f.case.request.identity.node_id, (state.clock)())
+                    .await
+                    .unwrap()
+            );
+        } else if authority_end == "revoked" {
+            sqlx::query("UPDATE profiled_authority_hot SET state=jsonb_set(state,'{revoked}','true') WHERE attempt_id=$1")
+                .bind(binding.attempt_id).execute(pool).await.unwrap();
+        } else {
+            cancellation::cancel(
+                &state,
+                binding.attempt_id,
+                Uuid::new_v4(),
+                "harness_silence",
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            Box::pin(settlement::return_by_playbook(&state, result, "policy"))
+                .await
+                .unwrap(),
+            aq_playbook_domain::delivery_decisions::Settled::Stale
+        );
+        let (limits, _) = aq_role_settings::delivery_limits(pool).await.unwrap();
+        for _ in 0..3 {
+            clock.fetch_add(limits.decision_repeat_ms as i64 + 1, Ordering::SeqCst);
+            assert_eq!(service.collect_result_ready(&runtime, 8).await.unwrap(), 0);
+        }
+        assert!(service.outbox(&runtime, 0, 8).await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn policy_hold_retry_carries_the_exact_failed_patch_to_one_successor() {
+    let (mut f, first, report) = policy_held_failure().await;
+    let pool = f.case.env.env.pool.clone();
+    let project = f.case.env.lineage.project_id;
+    let task = f.case.env.lineage.task_id;
+    let repository = f.case.env.frozen.project.binding.repository_id;
+    let task_ref = aq_delivery::commands::task_branch(task);
+    let first_binding = &first.offered.offer.binding;
+    let predecessor = first_binding.attempt_id;
+    let show = |head: Option<&str>| {
+        let mut refs = f.task_heads.lock().unwrap();
+        if let Some(head) = head {
+            refs.insert(task_ref.clone(), head.into());
+        } else {
+            refs.remove(&task_ref);
+        }
+    };
+    let now = (f.case.env.env.state.clock)().timestamp_millis();
     let (revision, criteria): (String, Value) = {
         let mut tx = pool.begin().await.unwrap();
         let result = aq_server::profiled_execution::results::load_locked(
@@ -1932,6 +2391,199 @@ async fn policy_hold_retry(oversized: bool) {
     assert!(!completion_started);
 }
 
+async fn policy_retry_action(f: &Fixture, token: &str, action: &str, version: u64) -> Value {
+    let mut params = json!({
+        "project_id": f.case.env.lineage.project_id,
+        "task_id": f.case.env.lineage.task_id,
+        "expected_version": version.to_string(),
+    });
+    if action == "task.edit" {
+        params["body"] = json!("Continue the retained implementation under the revised scope.");
+        params["acceptance_criteria"] =
+            json!("Validate the implementation against the edited task.");
+    }
+    super::holds::supervisor_command(
+        &f.case,
+        token,
+        action,
+        &json!({"operation_id": Uuid::new_v4(), "params": params}),
+    )
+    .await
+}
+
+async fn assert_next_poll_admits_policy_retry(f: &mut Fixture) {
+    let mut reasons = aq_server::test_support::scheduling_reasons(&mut f.case.env.env.state);
+    let (status, body) = poll(&f.case).await;
+    assert_eq!(status, 200, "{body}");
+    assembled(&f.case).await;
+    assert_eq!(f.affected_attempts().await, 2, "{body}, {:?}", reasons());
+}
+
+#[tokio::test]
+async fn policy_hold_retry_after_content_edit_is_admitted_on_the_next_poll() {
+    let (mut f, first, _) = policy_held_failure().await;
+    let project = f.case.env.lineage.project_id;
+    let token = crate::common::supervisor::supervisor_token(
+        &f.case.env.env.state,
+        &f.case.env.env.pool,
+        Some(project),
+    )
+    .await;
+    let edited = policy_retry_action(&f, &token, "task.edit", 1).await;
+    assert_eq!(edited["data"]["disposition"], "confirmed", "{edited}");
+    let retried = policy_retry_action(&f, &token, "task.retry", 2).await;
+    assert_eq!(retried["data"]["disposition"], "confirmed", "{retried}");
+    assert_eq!(
+        retried["data"]["receipt_refs"],
+        json!([{"type": "replacement_release", "id": first.offered.offer.binding.attempt_id}]),
+    );
+    assert_next_poll_admits_policy_retry(&mut f).await;
+}
+
+async fn add_worker(case: &Case) {
+    super::placement::edit(case, |binding| {
+        binding["allowed_node_ids"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(Uuid::new_v4()));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn policy_retry_keeps_the_failed_patch_across_worker_additions() {
+    let (mut f, _, _) = policy_held_failure().await;
+    let token = crate::common::supervisor::supervisor_token(
+        &f.case.env.env.state,
+        &f.case.env.env.pool,
+        Some(f.case.env.lineage.project_id),
+    )
+    .await;
+    add_worker(&f.case).await;
+    let retried = policy_retry_action(&f, &token, "task.retry", 1).await;
+    assert_eq!(retried["data"]["disposition"], "confirmed", "{retried}");
+    // A second addition between approval and pickup must not lose the retained patch.
+    add_worker(&f.case).await;
+    assert_next_poll_admits_policy_retry(&mut f).await;
+}
+
+#[tokio::test]
+async fn policy_retry_still_rejects_a_rebound_repository() {
+    let (f, _, _) = policy_held_failure().await;
+    let token = crate::common::supervisor::supervisor_token(
+        &f.case.env.env.state,
+        &f.case.env.env.pool,
+        Some(f.case.env.lineage.project_id),
+    )
+    .await;
+    super::placement::edit(&f.case, |binding| {
+        binding["repository_binding_generation"] = json!(2);
+    })
+    .await;
+    let retry = policy_retry_action(&f, &token, "task.retry", 1).await;
+    assert_eq!(retry["data"]["disposition"], "rejected", "{retry}");
+    assert_eq!(f.affected_attempts().await, 1);
+}
+
+#[tokio::test]
+async fn stale_policy_retry_custody_is_visible_and_can_be_reapproved() {
+    assert_stale_policy_retry_can_be_reapproved(false).await;
+}
+
+#[tokio::test]
+async fn policy_retry_reapproves_a_release_created_before_custody_binding() {
+    assert_stale_policy_retry_can_be_reapproved(true).await;
+}
+
+async fn assert_stale_policy_retry_can_be_reapproved(legacy: bool) {
+    let (mut f, first, _) = policy_held_failure().await;
+    let task = f.case.env.lineage.task_id;
+    let pool = f.case.env.env.pool.clone();
+    let token = crate::common::supervisor::supervisor_token(
+        &f.case.env.env.state,
+        &pool,
+        Some(f.case.env.lineage.project_id),
+    )
+    .await;
+    if !legacy {
+        let retried = policy_retry_action(&f, &token, "task.retry", 1).await;
+        assert_eq!(retried["data"]["disposition"], "confirmed", "{retried}");
+    }
+    let edited = policy_retry_action(&f, &token, "task.edit", 1).await;
+    assert_eq!(edited["data"]["disposition"], "confirmed", "{edited}");
+    if legacy {
+        let retried = policy_retry_action(&f, &token, "task.retry", 2).await;
+        assert_eq!(retried["data"]["disposition"], "confirmed", "{retried}");
+        // An older server retained the patch and release with the unaugmented request.
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SET LOCAL session_replication_role=replica")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE owner_task_retry_intents SET request=request-$2::text WHERE task_id=$1",
+        )
+        .bind(task)
+        .bind(aq_machine_control::owner_retry::POLICY_APPROVAL_KEY)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let mut reasons = aq_server::test_support::scheduling_reasons(&mut f.case.env.env.state);
+    let (status, body) = poll(&f.case).await;
+    assert_eq!(status, 200, "{body}");
+    assembled(&f.case).await;
+    assert_eq!(f.affected_attempts().await, 1, "{body}");
+    let recorded = reasons();
+    assert!(
+        recorded
+            .iter()
+            .any(|reason| reason == "policy_retry_custody_mismatch"),
+        "{recorded:?}"
+    );
+
+    let readiness = super::holds::work(&f.case, task).await;
+    assert_eq!(readiness["state"], "held", "{readiness}");
+    let reason = readiness["reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|reason| reason["code"] == "retry_custody_mismatch")
+        .unwrap_or_else(|| panic!("{readiness}"));
+    assert_eq!(
+        reason["attempt_id"],
+        json!(first.offered.offer.binding.attempt_id)
+    );
+    assert_eq!(reason["bound_version"], 1);
+    assert_eq!(reason["bound_content_revision"], 1);
+    assert_eq!(reason["current_version"], 2);
+    assert_eq!(reason["current_content_revision"], 2);
+
+    aq_machine_control::skip_memo::remember(
+        f.case.request.identity.node_id,
+        task,
+        "policy_retry_custody_mismatch",
+        (f.case.env.env.state.clock)().timestamp_millis() as u64,
+    );
+    if !legacy {
+        // The second approval belongs to the current binding, even when the patch predates it.
+        add_worker(&f.case).await;
+    }
+    let rebound = policy_retry_action(&f, &token, "task.retry", 2).await;
+    assert_eq!(rebound["data"]["disposition"], "confirmed", "{rebound}");
+    let readiness = super::holds::work(&f.case, task).await;
+    assert_eq!(readiness["state"], "ready", "{readiness}");
+    assert_next_poll_admits_policy_retry(&mut f).await;
+    let releases: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM profiled_replacement_releases WHERE task_id=$1")
+            .bind(task)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(releases, 1, "reapproval keeps the original release");
+}
+
 /// Siblings exported from the same main; one published first and the other's
 /// fast-forward was rejected. Git/host replies and the unpublished settlement
 /// are synthetic; result recording, supervisor retry and recovery admission run
@@ -2151,6 +2803,8 @@ async fn source_hold_recheck_names_a_bad_commit_then_recovers_the_followed_ref()
         },
         &OfferRefusal::SourceObservation {
             reason: SourceFailure::ExportUnavailable,
+            claim_id: None,
+            stage: None,
         },
         now - 30_000,
     )

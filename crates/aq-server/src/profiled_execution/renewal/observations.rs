@@ -142,7 +142,7 @@ async fn private_material(
     p: &Pinned,
 ) -> Result<(private_read::Fingerprint, u64, u64), AppError> {
     let started = now(state)?;
-    let registry = state.config.intelligence.clone().ok_or_else(unavailable)?;
+    let registry = state.intelligence().ok_or_else(unavailable)?;
     let node = worker_node(p)?;
     let source = crate::profiled_execution::login_refresh::lease_source(
         &state.store.pool,

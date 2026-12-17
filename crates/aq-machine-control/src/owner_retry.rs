@@ -5,6 +5,8 @@ use serde_json::Value;
 use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
 
+pub const POLICY_APPROVAL_KEY: &str = "policy_retry_approval";
+
 pub struct Anchor {
     pub project_revision: i64,
     pub predecessor: Option<Uuid>,
@@ -20,6 +22,40 @@ pub async fn available(conn: &mut PgConnection) -> Result<bool, sqlx::Error> {
         .await
 }
 
+/// Bind retries to the last assignment in the current lineage, skipping only
+/// proven never-granted closures. Generation is independent of B4's publication
+/// clock. The two must agree before a release, even if clocks tie or regress.
+/// An active claim always wins. Choose an offer-only budget anchor inside
+/// the current lineage before falling back to ended history.
+pub async fn predecessor(
+    conn: &mut PgConnection,
+    task: Uuid,
+) -> Result<Option<Uuid>, super::Error> {
+    if !available(conn).await? {
+        return super::holds::latest_attempt(conn, task).await;
+    }
+    Ok(sqlx::query_scalar(concat!(
+        "WITH history AS MATERIALIZED (
+           SELECT a.attempt_id,a.holds_task,",
+        crate::current_lineage_sql!(generation "a"),
+        " AS generation,a.kind='profiled_v1'",
+        crate::current_lineage_sql!(),
+        " AS in_lineage,profiled_never_granted_valid(a.attempt_id) AS closed,
+             (l.graph_task_observation#>>'{native_offer,offered,clock,server_time_ms}')::BIGINT AS offered
+           FROM execution_attempts a LEFT JOIN profiled_launches l USING(attempt_id)
+           WHERE a.task_id=$1
+         )
+         SELECT attempt_id FROM history
+         ORDER BY holds_task DESC,in_lineage DESC,
+           CASE WHEN in_lineage THEN closed END,
+           CASE WHEN in_lineage AND NOT closed THEN generation END DESC NULLS FIRST,
+           offered DESC NULLS LAST,attempt_id DESC LIMIT 1",
+    ))
+    .bind(task)
+    .fetch_optional(conn)
+    .await?)
+}
+
 pub async fn admit(
     conn: &mut PgConnection,
     operation: Uuid,
@@ -32,7 +68,7 @@ pub async fn admit(
         return Ok(());
     }
     let task = Uuid::parse_str(task).map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
-    let predecessor = super::holds::latest_attempt(conn, task)
+    let predecessor = predecessor(conn, task)
         .await
         .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
     sqlx::query(
@@ -81,6 +117,66 @@ pub async fn anchor(pool: &PgPool, operation: Uuid) -> Result<Option<Anchor>, sq
     })
     .fetch_optional(&mut *conn)
     .await
+}
+
+/// An owner retry grants one start. Delivery must not turn the result of that
+/// start into another approval. Never-granted offers do not consume the start;
+/// a fresh start or disposition ends the earlier lineage's restriction.
+pub async fn single_start_lineage(
+    conn: &mut PgConnection,
+    task: Uuid,
+    attempt: Uuid,
+) -> Result<bool, sqlx::Error> {
+    if !available(conn).await? {
+        return Ok(false);
+    }
+    let startup: bool =
+        sqlx::query_scalar("SELECT to_regclass('task_startup_overrides') IS NOT NULL")
+            .fetch_one(&mut *conn)
+            .await?;
+    let startup = if startup {
+        " OR EXISTS(SELECT 1 FROM task_startup_overrides o WHERE o.operation_id=i.operation_id AND o.task_id=i.task_id)"
+    } else {
+        ""
+    };
+    let query = concat!(
+        "SELECT EXISTS(SELECT 1 FROM owner_task_retry_intents i
+         LEFT JOIN execution_attempts a ON a.attempt_id=i.predecessor
+         JOIN execution_attempts b ON b.attempt_id=$2 AND b.task_id=i.task_id
+         WHERE i.task_id=$1 AND (i.released_at IS NOT NULL
+           OR EXISTS(SELECT 1 FROM task_limit_overrides o
+             WHERE o.operation_id=i.operation_id AND o.task_id=i.task_id){startup}) AND COALESCE(",
+        crate::current_lineage_sql!(generation "a"),
+        ",0) < ",
+        crate::current_lineage_sql!(generation "b"),
+        " AND NOT EXISTS(SELECT 1 FROM task_fresh_starts f
+           JOIN execution_attempts x ON x.attempt_id=f.attempt_id
+           WHERE f.task_id=$1 AND ",
+        crate::current_lineage_sql!(generation "x"),
+        " > COALESCE(",
+        crate::current_lineage_sql!(generation "a"),
+        ",0) AND ",
+        crate::current_lineage_sql!(generation "x"),
+        " < ",
+        crate::current_lineage_sql!(generation "b"),
+        ") AND NOT EXISTS(SELECT 1 FROM profiled_stopped_dispositions d
+           JOIN execution_attempts x ON x.attempt_id=d.attempt_id
+           WHERE d.task_id=$1 AND ",
+        crate::current_lineage_sql!(generation "x"),
+        " >= COALESCE(",
+        crate::current_lineage_sql!(generation "a"),
+        ",0) AND ",
+        crate::current_lineage_sql!(generation "x"),
+        " < ",
+        crate::current_lineage_sql!(generation "b"),
+        "))"
+    )
+    .replace("{startup}", startup);
+    sqlx::query_scalar(&query)
+        .bind(task)
+        .bind(attempt)
+        .fetch_one(conn)
+        .await
 }
 
 pub async fn authorized(
@@ -140,19 +236,20 @@ pub async fn wait_on(
     Ok(waiting)
 }
 
+/// Returns whether this transaction first recorded the operation's release evidence.
 pub async fn released(
     conn: &mut PgConnection,
     operation: Uuid,
     task: Uuid,
     predecessor: Uuid,
     now: DateTime<Utc>,
-) -> Result<(), sqlx::Error> {
+) -> Result<bool, sqlx::Error> {
     if !authorized(conn, operation, task, predecessor).await? {
         return Err(sqlx::Error::RowNotFound);
     }
     let result = sqlx::query(
-        "UPDATE owner_task_retry_intents SET released_at=COALESCE(released_at,$4)
-         WHERE operation_id=$1 AND task_id=$2 AND predecessor=$3",
+        "UPDATE owner_task_retry_intents SET released_at=$4
+         WHERE operation_id=$1 AND task_id=$2 AND predecessor=$3 AND released_at IS NULL",
     )
     .bind(operation)
     .bind(task)
@@ -160,10 +257,7 @@ pub async fn released(
     .bind(now)
     .execute(conn)
     .await?;
-    if result.rows_affected() != 1 {
-        return Err(sqlx::Error::RowNotFound);
-    }
-    Ok(())
+    Ok(result.rows_affected() == 1)
 }
 
 impl Anchor {
@@ -181,8 +275,7 @@ impl Anchor {
         revision: u64,
     ) -> Result<bool, super::Error> {
         Ok(self.project_revision as u64 == revision
-            && self.predecessor
-                == super::holds::latest_attempt(&mut *pool.acquire().await?, task).await?)
+            && self.predecessor == predecessor(&mut *pool.acquire().await?, task).await?)
     }
 }
 
@@ -210,9 +303,11 @@ pub async fn claim_due<Request: DeserializeOwned, Receipt: DeserializeOwned>(
            SET checks=LEAST(checks+1,7),next_check_at=$1+make_interval(secs=>LEAST(300,10 << checks))
            FROM due WHERE i.operation_id=due.operation_id RETURNING i.operation_id,i.request
          )
-         SELECT d.principal_id,c.request,d.response FROM claimed c JOIN dashboard_operations d USING(operation_id)",
+         SELECT d.principal_id,c.request-$2::text AS request,d.response
+         FROM claimed c JOIN dashboard_operations d USING(operation_id)",
     )
     .bind(now)
+    .bind(POLICY_APPROVAL_KEY)
     .fetch_optional(&mut *conn)
     .await?;
     row.map(|row| {

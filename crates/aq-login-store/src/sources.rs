@@ -89,6 +89,18 @@ pub async fn continuous_locked(
     index: usize,
     lease: &MaterialLease,
 ) -> Result<bool, Error> {
+    if let Some(config) = loaded.config.credentials.get(index)
+        && config.ollama_endpoint()
+    {
+        return Ok(
+            lease.purpose.as_str() == aq_admission::LOCAL_ENDPOINT_PURPOSE
+                && lease.credential_profile == config.credential.profile
+                && lease.credential_revision == config.credential.revision
+                && lease.material_bytes == aq_admission::EMPTY_OPENCODE_STORE.len() as u64
+                && lease.material_digest
+                    == aq_admission::Digest::of(aq_admission::EMPTY_OPENCODE_STORE),
+        );
+    }
     let (Some(credential), Some(configured), Some(Some(base))) = (
         loaded.credentials.get(index),
         loaded.config.credentials.get(index),

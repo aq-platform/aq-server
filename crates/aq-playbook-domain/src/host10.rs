@@ -110,6 +110,8 @@ impl PullRequestFacts {
 /// present in the answer; `Default` is "the task has no result yet".
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ResultFacts {
+    /// The milestone has executive text and satisfies its capture policy.
+    pub milestone_handin_complete: bool,
     /// The outcome the agent reported, or `""`.
     pub outcome: String,
     /// The result differs from `base`.
@@ -135,6 +137,7 @@ impl ResultFacts {
             .and_then(PullRequestFacts::normalized);
         json!({
             "outcome": truncate(&self.outcome, OUTCOME_BYTES),
+            "milestone_handin_complete": self.milestone_handin_complete,
             "changed": self.changed,
             "branch": truncate(&self.branch, BRANCH_BYTES),
             "head": truncate(&self.head, OBJECT_BYTES),
@@ -151,12 +154,17 @@ impl ResultFacts {
 /// `checks_head` is 2.8.0's and `failed_checks_head` 2.9.0's, so an older
 /// catalog's answer leaves them out.
 pub fn for_catalog(mut output: Value, version: &str) -> Value {
-    if version != "2.9.0"
+    if version != "2.12.0"
+        && let Some(facts) = output["facts"].as_object_mut()
+    {
+        facts.remove("milestone_handin_complete");
+    }
+    if !matches!(version, "2.9.0" | "2.12.0")
         && let Some(facts) = output["facts"].as_object_mut()
     {
         facts.remove("failed_checks_head");
     }
-    if !matches!(version, "2.8.0" | "2.9.0")
+    if !matches!(version, "2.8.0" | "2.9.0" | "2.12.0")
         && let Some(pull_request) = output["facts"]["pull_request"].as_object_mut()
     {
         pull_request.remove("checks_head");
@@ -337,14 +345,6 @@ pub struct ResultReady {
     pub version: i64,
 }
 
-impl ResultReady {
-    /// Whether the command names this event's task and report.
-    pub fn names_result(&self, input: &Value) -> bool {
-        input["task"] == self.task_id.to_string()
-            && input["result_id"] == self.result_id.to_string()
-    }
-}
-
 /// A project's environments as a routing document chooses among them (spec
 /// 0017 §5.4): the binding's default (`""` for none) and each allowed
 /// environment with what it provides.
@@ -368,6 +368,24 @@ impl Environments {
         (!missing.is_empty())
             .then(|| json!({"environment": environment, "allowed": true, "missing": missing}))
     }
+    /// If the router did not choose a particular environment, one allowed
+    /// definition must still cover the whole set. Keep the choice open so
+    /// placement can honor the profile pin, retained source and live inventory.
+    pub fn route_refusal(&self, pinned: Option<&str>, needs: &[String]) -> Option<Value> {
+        if let Some(name) = pinned {
+            return self.refusal(name, needs);
+        }
+        if needs.is_empty()
+            || self
+                .allowed
+                .iter()
+                .any(|(_, provided)| needs.iter().all(|n| provided.contains(n)))
+        {
+            return None;
+        }
+        Some(json!({"unplaceable": true, "needs": needs}))
+    }
+
     /// What a `not_offered` task is asked about again on: the Settings
     /// offers and these environments.
     pub fn offers_digest(&self, options: &aq_routing::classify::Options) -> String {
@@ -396,6 +414,17 @@ pub fn needs(metadata: &Value) -> Vec<String> {
     let needs = metadata["aq:needs"].as_array().into_iter().flatten();
     let needs: std::collections::BTreeSet<&str> = needs.filter_map(Value::as_str).collect();
     needs.into_iter().map(str::to_owned).collect()
+}
+
+/// Match the browser service added by the offer compiler. Other qualification
+/// labels such as shared_code describe a candidate, not environment services.
+#[cfg(feature = "project_environments")]
+pub fn route_needs(metadata: &Value, capabilities: &[String]) -> Vec<String> {
+    let mut required = needs(metadata);
+    if capabilities.iter().any(|c| c == "browser") && !required.iter().any(|n| n == "browser") {
+        required.push("browser".into());
+    }
+    required
 }
 
 /// Catalog 2.5.0 (spec 0017 §6.4): `aq.environment.base_changed {project}`.
@@ -656,6 +685,7 @@ mod tests {
             main_head: "m".repeat(40),
             returns: 2,
             pull_request: Some(pull_request()),
+            milestone_handin_complete: true,
         };
         let some = for_catalog(read_output(task, 3, &work, &result), "2.3.0");
         observed.validate(&some).unwrap();
@@ -1174,4 +1204,22 @@ mod tests {
         let empty = format!("Final message of attempt {attempt}:\n\n```text\n\n```\n");
         assert_eq!(final_message(&empty, attempt), None);
     }
+}
+
+#[test]
+#[cfg(feature = "project_environments")]
+fn implicit_browser_qualification_must_fit_alongside_declared_needs() {
+    let needs = route_needs(
+        &json!({"aq:needs":["node"]}),
+        &["browser".into(), "shared_code".into()],
+    );
+    assert_eq!(needs, ["node", "browser"]);
+    let mut envs = Environments {
+        default: "base".into(),
+        allowed: vec![("base".into(), vec!["node".into()])],
+    };
+    assert!(envs.route_refusal(None, &needs).is_some());
+    envs.allowed.push(("web".into(), needs.clone()));
+    assert!(envs.route_refusal(None, &needs).is_none());
+    assert!(envs.route_refusal(Some("base"), &needs).is_some());
 }

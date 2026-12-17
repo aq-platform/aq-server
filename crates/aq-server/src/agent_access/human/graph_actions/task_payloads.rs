@@ -1,18 +1,7 @@
 use super::*;
 // Owner task lifecycle never waits for a policy gate or a dependent task.
 impl GraphPayload for TaskDelete {
-    const KIND: &'static str = "task.delete";
-    const GRANT: &'static str = "task.delete";
-    const ENTITY: &'static str = "task";
-    fn operation_id(&self) -> Uuid {
-        self.operation_id
-    }
-    fn project_id(&self) -> Uuid {
-        self.project_id
-    }
-    fn expected(&self) -> &str {
-        &self.expected_version
-    }
+    common!("task.delete", "task", "task.delete");
     fn valid(&self) -> bool {
         true
     }
@@ -24,18 +13,7 @@ impl GraphPayload for TaskDelete {
 }
 
 impl GraphPayload for aq_human_work::TaskActivate {
-    const KIND: &'static str = "task.activate";
-    const GRANT: &'static str = "task.activate";
-    const ENTITY: &'static str = "task";
-    fn operation_id(&self) -> Uuid {
-        self.operation_id
-    }
-    fn project_id(&self) -> Uuid {
-        self.project_id
-    }
-    fn expected(&self) -> &str {
-        &self.expected_version
-    }
+    common!("task.activate", "task", "task.activate");
     fn valid(&self) -> bool {
         true
     }
@@ -52,18 +30,7 @@ impl GraphPayload for aq_human_work::TaskActivate {
 }
 
 impl GraphPayload for aq_human_work::TaskComplete {
-    const KIND: &'static str = "task.complete";
-    const GRANT: &'static str = "task.complete";
-    const ENTITY: &'static str = "task";
-    fn operation_id(&self) -> Uuid {
-        self.operation_id
-    }
-    fn project_id(&self) -> Uuid {
-        self.project_id
-    }
-    fn expected(&self) -> &str {
-        &self.expected_version
-    }
+    common!("task.complete", "task", "task.complete");
     fn valid(&self) -> bool {
         true
     }
@@ -96,18 +63,7 @@ impl GraphPayload for aq_human_work::TaskComplete {
 }
 
 impl GraphPayload for aq_human_work::TaskReopen {
-    const KIND: &'static str = "task.reopen";
-    const GRANT: &'static str = "task.reopen";
-    const ENTITY: &'static str = "task";
-    fn operation_id(&self) -> Uuid {
-        self.operation_id
-    }
-    fn project_id(&self) -> Uuid {
-        self.project_id
-    }
-    fn expected(&self) -> &str {
-        &self.expected_version
-    }
+    common!("task.reopen", "task", "task.reopen");
     fn valid(&self) -> bool {
         self.unretained_result_id.is_none_or(|id| !id.is_nil())
     }
@@ -135,18 +91,7 @@ impl GraphPayload for aq_human_work::TaskReopen {
 }
 
 impl GraphPayload for aq_human_work::Execution {
-    const KIND: &'static str = "task.cancel";
-    const GRANT: &'static str = "task.cancel";
-    const ENTITY: &'static str = "task";
-    fn operation_id(&self) -> Uuid {
-        self.operation_id
-    }
-    fn project_id(&self) -> Uuid {
-        self.project_id
-    }
-    fn expected(&self) -> &str {
-        &self.expected_version
-    }
+    common!("task.cancel", "task", "task.cancel");
     fn valid(&self) -> bool {
         true
     }
@@ -209,7 +154,18 @@ impl GraphPayload for TaskNeedsSet {
     fn operations(&self, c: &Current<'_>) -> ApiResult<Vec<Value>> {
         let needs = self.labels();
         let key = aq_project_policy::environments::NEEDS_KEY;
-        metadata_patch(c, key, (!needs.is_empty()).then(|| json!(needs)))
+        let defaults = self.use_workspace_defaults.map(|enabled| {
+            (
+                aq_project_policy::USE_WORKSPACE_DEFAULTS,
+                (!enabled).then_some(Value::Bool(false)),
+            )
+        });
+        metadata_patches(
+            c,
+            [(key, (!needs.is_empty()).then(|| json!(needs)))]
+                .into_iter()
+                .chain(defaults),
+        )
     }
 }
 

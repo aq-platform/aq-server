@@ -8,7 +8,7 @@ impl Service {
     ) -> Result<HostResult> {
         let intent = command.intent;
         let ports = self.ports()?;
-        let workspace = self.namespace.workspace_id;
+        let workspace = self.workspace_id();
         let (stage, identity) = self.prepare_effect(owner, command, Effect::Ensure).await?;
         let plan = match stage {
             PreparedEffect::Complete(result) => return Ok(result),
@@ -49,7 +49,7 @@ impl Service {
     ) -> Result<HostResult> {
         let intent = command.intent;
         let ports = self.ports()?;
-        let workspace = self.namespace.workspace_id;
+        let workspace = self.workspace_id();
         let (stage, identity) = self.prepare_effect(owner, command, Effect::Change).await?;
         let plan = match stage {
             PreparedEffect::Complete(result) => return Ok(result),
@@ -93,7 +93,7 @@ impl Service {
         intent: &Intent,
     ) -> Result<PreparedEffect> {
         let input = &intent.input;
-        let workspace = self.namespace.workspace_id;
+        let workspace = self.workspace_id();
         let ports = self.ports()?;
         let task = aq_playbook_domain::work_mutations::reserve_work_key(
             tx,
@@ -109,7 +109,7 @@ impl Service {
             };
             return Ok(PreparedEffect::Complete(result));
         }
-        let plan = json!({"task": task, "body": work_ensure_body(self.namespace.namespace_id, self.namespace.project_id, task, input)?});
+        let plan = json!({"task": task, "body": work_ensure_body(self.namespace.namespace_id, self.project_id(), task, input)?});
         Ok(PreparedEffect::Pending(plan))
     }
     pub(super) async fn change_plan(
@@ -118,7 +118,7 @@ impl Service {
         intent: &Intent,
     ) -> Result<PreparedEffect> {
         let input = &intent.input;
-        let workspace = self.namespace.workspace_id;
+        let workspace = self.workspace_id();
         let ports = self.ports()?;
         let subject_id = text(&input["subject"], "id")?;
         let expected = input["subject"]["revision"]

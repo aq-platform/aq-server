@@ -62,6 +62,11 @@ pub struct RuntimeOwner {
 #[derive(Clone)]
 pub struct Service {
     pub namespace: Namespace,
+    /// Trusted run root selected by the engine. A child's own run still
+    /// identifies its grant, effects, completion and cancellation.
+    pub(super) execution_root: Option<String>,
+    pub(super) execution_project: Option<Uuid>,
+    pub(super) execution_workspace: Option<Uuid>,
     pub(super) pool: PgPool,
     pub(super) keys: Arc<Keyring>,
     clock: Clock,
@@ -122,6 +127,7 @@ mod grants;
 mod messages;
 mod namespace;
 mod outbox;
+mod projects;
 mod review_decisions;
 
 #[path = "inspection/admissions.rs"]

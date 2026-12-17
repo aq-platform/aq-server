@@ -32,6 +32,12 @@ type Key = (Uuid, Uuid, String);
 pub(super) fn error(e: aq_delivery::DeliveryError) -> AppError {
     match e {
         aq_delivery::DeliveryError::InvalidInput(s) => AppError::BadRequest(s.into()),
+        aq_delivery::DeliveryError::NotAPublicationOperation { operation_kind } => {
+            AppError::ExternalSettlementRefused(
+                "not_a_publication_operation",
+                format!("operation kind: {operation_kind}"),
+            )
+        }
         aq_delivery::DeliveryError::IdempotencyConflict => {
             AppError::Conflict("recovery request differs".into())
         }
@@ -82,6 +88,8 @@ async fn inspect(
     let mut evidence = publication::inspect(&s.store.pool, &id, q.after)
         .await
         .map_err(error)?;
+    evidence["delivery_holds"] =
+        serde_json::json!(crate::delivery_holds::inspect(&s, key.0, id.task_id).await?);
     if let Some(original) = q.publication_operation_id {
         let operations = ServerDelivery::new(s.clone());
         let target = operations
