@@ -41,7 +41,7 @@ async fn record_history(c: &Case) {
         .unwrap();
 }
 /// A `project.set` that applies `change` to the binding: its next revision, recorded.
-async fn edit(c: &Case, change: impl FnOnce(&mut Value)) -> u64 {
+pub(super) async fn edit(c: &Case, change: impl FnOnce(&mut Value)) -> u64 {
     let (pool, project) = (&c.env.env.pool, c.env.lineage.project_id);
     record_history(c).await;
     let mut binding: Value =

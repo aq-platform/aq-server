@@ -605,6 +605,38 @@ async fn refused_export_retry(h: &RetryHistory) -> Uuid {
 }
 
 #[tokio::test]
+async fn export_retry_after_a_worker_addition_reuses_the_unchanged_source() {
+    use super::super::super::blocked_unchanged::COPY_BOUND;
+    let h = Box::pin(export_history(COPY_BOUND)).await;
+    // Record the old binding, just as the settings API does.
+    sqlx::query(
+        "INSERT INTO project_execution_binding_history(project_id,revision,record,actor_id,created_at_ms)
+         SELECT project_id,revision,jsonb_build_object('revision',revision,'binding',binding,
+              'validated_at_ms',validated_at_ms,'validation',binding_observation),$2,1
+         FROM project_execution_bindings WHERE project_id=$1 ON CONFLICT DO NOTHING",
+    )
+    .bind(h.env.f.selection.lineage.project_id)
+    .bind(h.env.f.actor)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE project_execution_bindings SET revision=revision+1,
+         binding=jsonb_set(binding,'{allowed_node_ids}',binding->'allowed_node_ids'||jsonb_build_array($2::uuid))
+         WHERE project_id=$1",
+    )
+    .bind(h.env.f.selection.lineage.project_id)
+    .bind(Uuid::new_v4())
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let (_, body) = h.retry(Uuid::new_v4()).await;
+    assert_eq!(body["data"]["disposition"], "confirmed", "{body}");
+    assert!(!h.env.holds_task().await);
+    assert_eq!(h.env.writes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn export_retry_rechecks_git_under_lock_and_only_a_new_owner_approval_can_release() {
     use super::super::super::blocked_unchanged::COPY_BOUND;
     let h = Box::pin(export_history(COPY_BOUND)).await;

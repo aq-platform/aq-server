@@ -192,7 +192,7 @@ async fn verify(
               WHERE i.task_id=$3 AND CASE
                 WHEN $10::uuid IS NULL THEN i.released_at IS NULL
                 WHEN i.released_at IS NOT NULL OR i.predecessor IS DISTINCT FROM $1
-                  OR i.project_id<>e.project_id OR i.project_revision<>$12
+                  OR i.project_id<>e.project_id OR i.project_revision<$12
                   OR o.kind IS DISTINCT FROM 'task.retry'
                   OR coalesce(i.request#>'{payload,fresh}', 'false')<>'false'
                   OR coalesce(i.request#>'{payload,enqueue}', 'false')<>'false' THEN true
