@@ -494,6 +494,35 @@ async fn policy_held_merge_with_a_read_only_checkout_can_be_reviewed_once() {
         .bind(env.report.binding.attempt_id).bind(home).bind(c.task).bind(sibling).bind(repository)
         .bind(&c.held.base).bind(format!("refs/heads/aq/{}", c.task))
         .execute(&c.pool).await.unwrap();
+    // Adding a worker after this checkout cannot change what was reviewed.
+    sqlx::query(
+        "UPDATE project_execution_bindings SET revision=2,
+        binding=jsonb_set(binding,'{allowed_node_ids}',jsonb_build_array($2::uuid))
+        WHERE project_id=$1",
+    )
+    .bind(sibling)
+    .bind(Uuid::new_v4())
+    .execute(&c.pool)
+    .await
+    .unwrap();
+    // An approved input and the exact frozen grant must still agree.
+    for (state, pin) in [("denied", &c.held.base), ("approved", &c.held.head)] {
+        sqlx::query("UPDATE task_workspace_sources SET state=$2,commit_oid=$3 WHERE task_id=$1")
+            .bind(c.task)
+            .bind(state)
+            .bind(pin)
+            .execute(&c.pool)
+            .await
+            .unwrap();
+        c.refuses(c.decision(&basis), "workspace delivery requires")
+            .await;
+    }
+    sqlx::query("UPDATE task_workspace_sources SET commit_oid=$2 WHERE task_id=$1")
+        .bind(c.task)
+        .bind(&c.held.base)
+        .execute(&c.pool)
+        .await
+        .unwrap();
     let decision = c.decision(&c.show().await["basis"]);
     // Reconciliation can refine a policy hold to a failed-process hold.
     // That still leaves the same protected merge for independent review.

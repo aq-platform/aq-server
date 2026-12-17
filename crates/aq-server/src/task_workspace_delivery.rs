@@ -124,7 +124,10 @@ async fn load(
            b.binding#>>'{publication,mode}' AS publication_mode,
            coalesce(w.state='approved' AND w.access=g.access AND w.project_revision=g.project_revision
              AND w.repository_id=g.repository_id AND w.binding_generation=g.binding_generation
-             AND w.commit_oid=g.commit_oid AND b.revision=g.project_revision
+             AND w.commit_oid=g.commit_oid
+             -- A completed read is evidence of its pinned input. Only a writable
+             -- target needs publication authority on the current revision.
+             AND (b.revision=g.project_revision OR (g.access='read' AND b.revision>g.project_revision))
              AND b.binding->>'repository_id'=g.repository_id::text
              AND b.binding->>'repository_binding_generation'=g.binding_generation::text
              AND b.binding->>'enabled'='true',false) AS approved
