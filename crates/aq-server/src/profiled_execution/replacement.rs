@@ -255,9 +255,11 @@ pub(crate) async fn override_with_retry(
     if anchored && o.attempt_id != attempt {
         return Err(AppError::Conflict("retry predecessor changed".into()));
     }
+    // A lineage limit can take precedence over the delivery policy hold.
+    // Honor only the same budget hold rechecked for this authorized retry.
     if export.is_some()
         && (!anchored
-            || code != "delivery_policy_held"
+            || !holds::is_budget_hold(code)
             || assess_task_in(&mut tx, task, now).await?.blocked() != Some(code))
     {
         return Err(AppError::Conflict(super::policy_retry::MISMATCH.into()));

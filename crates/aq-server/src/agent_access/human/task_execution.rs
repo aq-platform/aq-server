@@ -722,7 +722,7 @@ async fn execute(
             let at = (p.project_id, workspace, task, revision);
             let export = policy_input
                 .as_ref()
-                .filter(|input| input.unchanged_export());
+                .filter(|input| input.needs_checkout_recheck());
             assessment = Box::pin(override_limit(state, user, o, at, code, export)).await?;
             if export.is_some()
                 && let Some(r) = assessment.replacement()

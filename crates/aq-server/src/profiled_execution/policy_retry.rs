@@ -73,6 +73,7 @@ enum Custody {
     TaskRef(String),
     SourceReceipt(Uuid),
     UnchangedExport(aq_admission::ArtifactRef),
+    InheritedCheckout(aq_admission::ArtifactRef),
 }
 
 /// Server observation attached to the immutable owner retry intent.
@@ -212,7 +213,14 @@ impl Active {
 }
 
 impl Input {
-    pub(crate) fn unchanged_export(&self) -> bool {
+    pub(crate) fn needs_checkout_recheck(&self) -> bool {
+        matches!(
+            self.evidence.custody,
+            Custody::UnchangedExport(_) | Custody::InheritedCheckout(_)
+        )
+    }
+
+    fn unchanged_export(&self) -> bool {
         matches!(self.evidence.custody, Custody::UnchangedExport(_))
     }
 
@@ -240,7 +248,7 @@ impl Input {
     }
 
     pub(super) fn accepts_checkout(&self, lease: Option<&str>, base: &str) -> bool {
-        if self.unchanged_export() {
+        if self.needs_checkout_recheck() {
             return lease == Some(self.evidence.source_head.as_str());
         }
         lease.is_none_or(|head| head == self.evidence.source_head || head == base)
@@ -302,13 +310,16 @@ async fn evidence(
             (head, Custody::TaskRef(reference))
         }
         None if result.report.source_receipt_ids.is_empty() => {
-            let export = settlement::retry_export(state, tx, result, operation)
+            let (receipt, lease) = settlement::retry_export(state, tx, result, operation)
                 .await?
                 .ok_or_else(|| refused(MISSING))?;
-            (
-                spec.source.resolved_object.hex.clone(),
-                Custody::UnchangedExport(export),
-            )
+            match lease {
+                Some(head) => (head, Custody::InheritedCheckout(receipt)),
+                None => (
+                    spec.source.resolved_object.hex.clone(),
+                    Custody::UnchangedExport(receipt),
+                ),
+            }
         }
         None => {
             let (operation, retained) = crate::source_retention::first_confirmed_locked(tx, result)

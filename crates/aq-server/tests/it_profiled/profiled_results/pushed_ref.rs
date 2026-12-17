@@ -46,6 +46,16 @@ fn ref_show_peer(
                     *head.lock().unwrap() = None;
                 }
                 result
+            } else if request["operation"] == "capabilities" {
+                json!({"operations":["capabilities","diff","diff.patch"], "limits":{"diff_patch_bytes":4194304}})
+            } else if request["operation"] == "diff.patch" {
+                use base64::Engine as _;
+                use sha2::Digest as _;
+                let patch = b"retained predecessor changes";
+                json!({"format":"git_diff_binary_full_index_v1",
+                    "base":request["params"]["base"],"target":request["params"]["target"],
+                    "size":patch.len(),"sha256":hex::encode(sha2::Sha256::digest(patch)),
+                    "patch":{"encoding":"base64","value":base64::engine::general_purpose::STANDARD.encode(patch)}})
             } else {
                 assert_eq!(request["operation"], "ref.show");
                 *counted.lock().unwrap() += 1;
