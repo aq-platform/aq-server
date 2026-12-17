@@ -434,6 +434,89 @@ async fn independent_accept_rechecks_main_binding_target_and_claim_after_ci() {
 }
 
 #[tokio::test]
+async fn policy_held_merge_with_a_read_only_checkout_can_be_reviewed_once() {
+    let c = Box::pin(Case::new()).await;
+    let env = &c.held.env;
+    let original = c.original().await;
+    super::super::replacement::seed_agent_binding(env, &read_only_profile()).await;
+    env.recovery.cas.store(true, Ordering::SeqCst);
+    sqlx::query(
+        "INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms)
+        VALUES($1,$2,'held','policy',$3)",
+    )
+    .bind(env.report.report_id)
+    .bind(c.task)
+    .bind(NOW as i64)
+    .execute(&c.pool)
+    .await
+    .unwrap();
+    // The operator reconciled a protected merge of the retained work.
+    // Ordinary replay leaves the policy hold intact. Independent review
+    // must still prove the exact merge, CI and every criterion.
+    let basis = c.show().await["basis"].clone();
+    let mut wrong = c.decision(&basis);
+    wrong["delivered_head"] = json!("6".repeat(40));
+    sqlx::query(
+        "INSERT INTO delivery_merge_evidence(operation_id,project_id,task_id,attempt_id,result_id,
+         pull_request,target,target_ref,expected_head_sha,merge_sha,observed_at_ms)
+         VALUES($1,$2,$3,$4,$5,236,$9,'refs/heads/main',$6,$7,$8)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(env.f.selection.lineage.project_id)
+    .bind(c.task)
+    .bind(env.report.binding.attempt_id)
+    .bind(env.report.report_id)
+    .bind(&c.held.head)
+    .bind(DELIVERED)
+    .bind(NOW as i64)
+    .bind(json!({"git":{"repository_id":basis["repository_id"],"binding_generation":basis["binding_generation"]}}))
+    .execute(&c.pool)
+    .await
+    .unwrap();
+    c.refuses(wrong, "already has a verified delivery").await;
+    // A read-only checkout has no separate delivery to approve. Its
+    // request still has to match this attempt's approved grant.
+    let sibling = Uuid::new_v4();
+    let repository = Uuid::new_v4();
+    let home = env.f.selection.lineage.project_id;
+    sqlx::query("INSERT INTO project_execution_bindings(project_id,revision,binding,validated_at_ms,binding_observation)
+        VALUES($1,1,jsonb_build_object('enabled',true,'repository_id',$2::text,'repository_binding_generation',1),1,'{}')")
+        .bind(sibling).bind(repository.to_string()).execute(&c.pool).await.unwrap();
+    sqlx::query("INSERT INTO task_workspace_sources(home_project_id,task_id,target_project_id,project_revision,
+        repository_id,binding_generation,commit_oid,access,state) VALUES($1,$2,$3,1,$4,1,$5,'read','approved')")
+        .bind(home).bind(c.task).bind(sibling).bind(repository).bind(&c.held.base)
+        .execute(&c.pool).await.unwrap();
+    c.refuses(c.decision(&basis), "workspace delivery requires")
+        .await;
+    sqlx::query("INSERT INTO task_workspace_git_grants(attempt_id,home_project_id,task_id,target_project_id,project_revision,
+        repository_id,binding_generation,commit_oid,access,task_ref,checkout_head)
+        VALUES($1,$2,$3,$4,1,$5,1,$6,'read',$7,$6)")
+        .bind(env.report.binding.attempt_id).bind(home).bind(c.task).bind(sibling).bind(repository)
+        .bind(&c.held.base).bind(format!("refs/heads/aq/{}", c.task))
+        .execute(&c.pool).await.unwrap();
+    let decision = c.decision(&c.show().await["basis"]);
+    // Reconciliation can refine a policy hold to a failed-process hold.
+    // That still leaves the same protected merge for independent review.
+    assert_eq!(
+        settlement::complete_by_playbook(&env.f.state, env.report.report_id)
+            .await
+            .unwrap(),
+        Settled::NotDeliverable
+    );
+    assert!(env.holds_task().await);
+    assert_eq!(c.show().await["basis"], basis);
+    for _ in 0..2 {
+        let (status, reply) = c.call(Some(decision.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(reply["settlement"]["disposition"], "confirmed", "{reply}");
+    }
+    assert_eq!(c.decisions().await, 1);
+    assert_eq!(env.writes.load(Ordering::SeqCst), 1);
+    assert!(!env.holds_task().await);
+    assert_eq!(c.original().await, original);
+}
+
+#[tokio::test]
 async fn a_failed_holding_attempt_is_superseded_by_independent_delivery_once() {
     let c = Box::pin(Case::new()).await;
     let env = &c.held.env;
