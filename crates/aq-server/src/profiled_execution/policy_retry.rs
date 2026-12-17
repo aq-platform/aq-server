@@ -138,6 +138,7 @@ pub(crate) async fn observe_approval(
 #[serde(deny_unknown_fields)]
 struct Evidence {
     project: Uuid,
+    // Provenance of the failed attempt. The retry intent and admission use current policy.
     project_revision: u64,
     repository: Uuid,
     binding_generation: u64,
@@ -199,7 +200,7 @@ impl Active {
             || current.workspace_id != e.task.workspace_id
             || binding.graph_workspace_id != e.task.workspace_id
             || binding.project_id != e.project
-            || revision != e.project_revision
+            || revision < e.project_revision
             || binding.repository_id != e.repository
             || binding.repository_binding_generation != e.binding_generation
             || !matches
@@ -258,7 +259,7 @@ async fn evidence(
         "SELECT EXISTS(SELECT 1 FROM owner_task_retry_intents i
          JOIN project_execution_bindings b ON b.project_id=i.project_id AND b.revision=i.project_revision
          WHERE i.operation_id=$1 AND i.predecessor=$2 AND i.task_id=$3
-           AND i.project_id=$4 AND b.revision=$5
+           AND i.project_id=$4 AND b.revision>=$5
            AND b.binding->>'repository_id'=$6 AND b.binding->>'repository_binding_generation'=$7
            AND b.binding->>'graph_workspace_id'=$8)",
     )
