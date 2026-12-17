@@ -415,3 +415,205 @@ async fn an_alternate_branch_receipt_even_with_the_same_head_cannot_retire_the_w
     unchanged(&c, receipt).await;
     assert!(show(&c).await["current_revision"]["published_head"].is_null());
 }
+
+async fn settle_external(c: &Case) -> (StatusCode, Value) {
+    let params = json!({"attempt_id":c.id.attempt_id,"operation_id":Uuid::new_v4(),
+        "published_head":"7".repeat(40),"reason":"PR #1 merged outside AQ at the exact head"});
+    command(&c.env.f.state, "attempt.settle_external", params).await
+}
+
+/// Task a2b9c1e0 (PR #839, merge operation dde692ef): a check wait saw the
+/// exact published head merged outside AQ, and the playbook then created its
+/// merge, which waited at the owner's queue hold. The old probe retired only a
+/// changed head, so the running row kept the merge fence
+/// (`attempt.settle_external`: merge_in_flight) and hid the exact revision the
+/// owner would release. The bounded probe now ends only that wait.
+#[tokio::test]
+async fn exact_head_merged_before_a_held_merge_ends_only_the_wait() {
+    let c = Box::pin(Case::new()).await;
+    c.journal.push_allowed.store(true, Ordering::SeqCst);
+    c.forge.green_queue.store(true, Ordering::SeqCst);
+    *c.forge.branch.lock().unwrap() = Some(None);
+    let host = Host::new(&c).await;
+    let run = host.announce(c.id.report_id).await;
+    host.publish_and_check(&c, &run, &c.id.head).await;
+    let queue = hold(
+        c.id.project_id,
+        c.id.task_id,
+        "queue",
+        "the owner reviews the exact published head",
+    );
+    apply(&c, "task.delivery.hold", queue.clone()).await;
+    assert_eq!(
+        show(&c).await["current_revision"]["published_head"],
+        c.id.head
+    );
+
+    // The owner merges the exact head on GitHub and a check wait records the
+    // merged PR before the playbook creates its merge.
+    let merge_sha = "6".repeat(40);
+    let observed = |state| {
+        let mut pr = Forge::pull_request(1, &c.id.head);
+        pr.state = state;
+        Some(aq_delivery::TaskPullRequest {
+            pull_request: pr,
+            head_branch: format!("aq/{}", c.id.task_id),
+            merge_sha: Some(merge_sha.clone()),
+        })
+    };
+    sqlx::query("UPDATE delivery_pull_requests SET state='merged' WHERE task_id=$1")
+        .bind(c.id.task_id)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    let merge = host.intent(
+        &c,
+        &run,
+        "pull_request.merge",
+        json!({"method":"merge","expected_head_sha":c.id.head}),
+    );
+    let operation: Uuid = serde_json::from_value(host.accept(&merge).await).unwrap();
+    assert_eq!(host.pass().await, 0, "the queue hold gates the merge");
+
+    // The reported state: the waiting merge owns the fence and the owner
+    // cannot name the exact revision to release.
+    let mut conn = c.pool.acquire().await.unwrap();
+    assert_eq!(
+        publication::in_flight_operation(&mut conn, c.id.report_id, None)
+            .await
+            .unwrap(),
+        Some(operation)
+    );
+    drop(conn);
+    let (status, refusal) = settle_external(&c).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refusal}");
+    assert!(refusal.to_string().contains("merge_in_flight"), "{refusal}");
+    assert!(
+        refusal.to_string().contains(&operation.to_string()),
+        "{refusal}"
+    );
+    assert!(show(&c).await["current_revision"]["published_head"].is_null());
+    let approval = release(&c, &queue, c.id.report_id, Some(&c.id.head));
+    assert_eq!(
+        command(&c.env.f.state, "task.delivery.release", approval.clone())
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+
+    // A possible dispatch is never probed, and an open PR is no evidence.
+    let (_, request): (Uuid, Value) = sqlx::query_as(
+        "SELECT operation_id,request FROM playbook_host_operations WHERE operation_id=$1",
+    )
+    .bind(operation)
+    .fetch_one(&c.pool)
+    .await
+    .unwrap();
+    let mut started = request.clone();
+    started["delivery_admission_started"] = json!(1);
+    for (frozen, forge) in [
+        (&started, observed(aq_delivery::PullRequestState::Merged)),
+        (&request, observed(aq_delivery::PullRequestState::Open)),
+    ] {
+        sqlx::query("UPDATE playbook_host_operations SET request=$2 WHERE operation_id=$1")
+            .bind(operation)
+            .bind(frozen)
+            .execute(&c.pool)
+            .await
+            .unwrap();
+        *c.forge.merge_observation.lock().unwrap() = forge;
+        poll_again(&c);
+        assert_eq!(host.pass().await, 0);
+    }
+    assert_eq!(c.forge.merge_reads.load(Ordering::SeqCst), 1);
+
+    // Merged evidence is read again only after the bounded probe interval.
+    *c.forge.merge_observation.lock().unwrap() = observed(aq_delivery::PullRequestState::Merged);
+    poll_again(&c);
+    assert_eq!(host.pass().await, 0);
+    assert_eq!(c.forge.merge_reads.load(Ordering::SeqCst), 1);
+    c.env.f.time.fetch_add(300_000, Ordering::SeqCst);
+    assert_eq!(host.pass().await, 1);
+    assert_eq!(c.forge.merge_reads.load(Ordering::SeqCst), 2);
+    c.env.f.time.fetch_add(300_000, Ordering::SeqCst);
+    assert_eq!(host.pass().await, 0);
+    assert_eq!(
+        c.forge.merge_reads.load(Ordering::SeqCst),
+        2,
+        "one terminal answer"
+    );
+
+    // The auditable terminal answer, without dispatch, merge evidence or approval.
+    let (status, detail): (String, String) = sqlx::query_as(
+        "SELECT status,request->>'obsolete_merge_wait' FROM playbook_host_operations
+         WHERE operation_id=$1",
+    )
+    .bind(operation)
+    .fetch_one(&c.pool)
+    .await
+    .unwrap();
+    assert_eq!(status, "not_mergeable");
+    for part in [c.id.head.as_str(), &merge_sha, "result.delivery.merged"] {
+        assert!(detail.contains(part), "{detail}");
+    }
+    let decision: (String, String, String) =
+        sqlx::query_as("SELECT decision,reason,detail FROM delivery_decisions WHERE result_id=$1")
+            .bind(c.id.report_id)
+            .fetch_one(&c.pool)
+            .await
+            .unwrap();
+    assert_eq!(decision, ("held".into(), "not_mergeable".into(), detail));
+    let untouched: bool = sqlx::query_scalar(
+        "SELECT NOT EXISTS(SELECT 1 FROM delivery_admission_releases WHERE result_id=$1)
+          AND NOT EXISTS(SELECT 1 FROM delivery_approved_merge_dispatches WHERE result_id=$1)
+          AND NOT EXISTS(SELECT 1 FROM delivery_merge_evidence WHERE result_id=$1)
+          AND NOT EXISTS(SELECT 1 FROM profiled_auto_settlements WHERE report_id=$1 AND disposition<>'held')",
+    )
+    .bind(c.id.report_id)
+    .fetch_one(&c.pool)
+    .await
+    .unwrap();
+    assert!(untouched && c.env.holds_task().await);
+    assert_eq!(show(&c).await["active"], true, "the owner hold stays");
+    assert_no_enqueue(&c).await;
+    assert_eq!(c.pushes().len(), 1);
+    assert_eq!(
+        host.service
+            .collect_result_ready(&host.runtime, 8)
+            .await
+            .unwrap(),
+        0
+    );
+
+    // The fence is gone. The published result is settled through its merge
+    // receipt, not as external delivery.
+    let mut conn = c.pool.acquire().await.unwrap();
+    assert_eq!(
+        publication::in_flight_operation(&mut conn, c.id.report_id, None)
+            .await
+            .unwrap(),
+        None
+    );
+    drop(conn);
+    let (status, refusal) = settle_external(&c).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refusal}");
+    assert!(
+        !refusal.to_string().contains("merge_in_flight"),
+        "{refusal}"
+    );
+
+    // Partial settlement: the exact receipt is recorded and names the revision
+    // the owner can release; its replay waits for that release.
+    let (receipt, replay) = record(&c, Fit::Exact).await;
+    assert_eq!(replay["state"], "held");
+    let current = show(&c).await;
+    assert_eq!(current["active"], true);
+    assert_eq!(current["current_revision"]["published_head"], c.id.head);
+    assert_no_enqueue(&c).await;
+    apply(&c, "task.delivery.release", approval).await;
+    let mut tx = c.pool.begin().await.unwrap();
+    let replay = schedule(&mut tx, receipt, NOW as i64).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(replay["state"], "queued");
+    assert!(c.env.holds_task().await);
+}
