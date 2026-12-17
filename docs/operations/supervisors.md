@@ -815,7 +815,17 @@ row.
   decision to answer. When a Git-granted result was merged outside AQ,
   the supervisor can attest the exact synced main and its passing CI. AQ
   verifies the retained head and settles through the delivery playbook once.
-  A running or queued publication returns `publication_in_flight`.
+  A running or queued publication returns `publication_in_flight`. Once the
+  exact result head is published, a queued publication request no dispatch
+  consumed and a duplicate publication of the same head no longer hold this
+  fence: AQ resolves each once and records it in
+  `retained_publication_stale_markers`. Nothing is pushed or launched again.
+  `playbook.driver.recover` lists a published result that is still held as an
+  `unresolved` entry of kind `delivery_publication_fence`, naming the task, the
+  result and the blocking marker. A project supervisor can run
+  `playbook.driver.recover`, `playbook.status` and `playbook.inspection.runs`
+  for its own project. Recovery covers only that project's results. The engine's
+  global recovery and held events stay with the owner and the global supervisor.
   See the [external delivery procedure](retained-local-integration.md#record-external-delivery-of-a-git-granted-result). A project
   supervisor acts only in its own project. The global supervisor can act when
   the project supervisor lacks the grant. Each path runs at

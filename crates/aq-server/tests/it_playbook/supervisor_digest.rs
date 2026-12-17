@@ -720,3 +720,69 @@ async fn a_project_digest_leaves_out_other_projects_and_fleet_capacity() {
         );
     }
 }
+
+#[tokio::test]
+async fn actor_activity_and_current_delivery_attempt_drive_the_digest() {
+    let db = TestDb::create().await;
+    let _store = db.store().await;
+    let pool = db.pool().await;
+    let (project, conversation) = supervised(&pool).await;
+    let t = trouble(&pool, project).await;
+    let (actor, session): (Uuid, Uuid) = sqlx::query_as(
+        "SELECT actor_id,session_id FROM supervisor_controls WHERE conversation_id=$1",
+    )
+    .bind(conversation)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_ne!(actor, session);
+    sqlx::query("INSERT INTO command_audit(audit_id,recorded_at_ms,caller_kind,caller_id,command,decision,request_id)
+        VALUES($1,$2,'supervisor',$3,'task.list','allow',$1)")
+        .bind(Uuid::new_v4()).bind(NOW - 1).bind(actor).execute(&pool).await.unwrap();
+    let old = Uuid::new_v4();
+    let current = Uuid::new_v4();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role=replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    for attempt in [old, current] {
+        sqlx::query("INSERT INTO execution_attempts(attempt_id,task_id,node_id,offer_id,session_id,holds_task,state)
+            VALUES($1,$2,$3,$4,$5,$6,'{}')")
+            .bind(attempt).bind(t.refused).bind(Uuid::new_v4()).bind(Uuid::new_v4()).bind(Uuid::new_v4())
+            .bind(attempt == current).execute(&mut *tx).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    // Reclaiming the same task cannot make old failures current. Unknown
+    // or absent provenance must never hide otherwise actionable failures.
+    for (attempt, visible) in [
+        (json!(old), false),
+        (json!(current), true),
+        (json!("unknown"), true),
+        (json!(null), true),
+    ] {
+        sqlx::query("UPDATE playbook_host_operations SET request=$1 WHERE subject_id=$2")
+            .bind(json!({"result_ready":{"attempt_id":attempt}}))
+            .bind(t.refused.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let sources = store::gather(&pool, NOW, &Default::default(), worker_scope())
+            .await
+            .unwrap();
+        let supervisor = sources
+            .supervisors
+            .iter()
+            .find(|s| s.conversation == conversation)
+            .unwrap();
+        assert_eq!(supervisor.last_command_ms, Some(NOW - 1));
+        assert_eq!(
+            sources
+                .failures
+                .iter()
+                .any(|f| f.subject == t.refused.to_string()),
+            visible,
+            "{attempt}"
+        );
+    }
+}

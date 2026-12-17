@@ -1598,8 +1598,10 @@ async fn due_one(
     timing: Timing,
 ) -> Result<Looked> {
     let mut first_request: Option<Uuid> = sqlx::query_scalar(
-        "SELECT operation_id FROM retained_publication_redispatch_requests
-         WHERE report_id=$1 AND publication_operation_id IS NULL",
+        "SELECT q.operation_id FROM retained_publication_redispatch_requests q
+         WHERE q.report_id=$1 AND q.publication_operation_id IS NULL
+           AND NOT EXISTS(SELECT 1 FROM retained_publication_stale_markers s
+                          WHERE s.marker_id=q.operation_id)",
     )
     .bind(p.result_id)
     .fetch_optional(&mut *db)
