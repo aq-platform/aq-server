@@ -1,6 +1,6 @@
 //! A blocked harness can push the unchanged checkout. Its report names no
 //! transfer, and delivery correctly records no publishable work. The verified
-//! input export can prove custody only for an exact, fresh, unchanged checkout.
+//! input export covers the base. An inherited branch also needs its prior push receipts.
 use super::*;
 use aq_admission::{ArtifactRef, transport::StopReason};
 use aq_delivery::commands::{GitTarget, SocketGit, task_branch};
@@ -56,22 +56,23 @@ pub(super) async fn receipt(
     if view.retention_released {
         return Ok(None);
     }
-    verify(state, tx, r, view, None).await
+    Ok(verify(state, tx, r, view, None)
+        .await?
+        .map(|(receipt, _)| receipt))
 }
 
-/// Only the proven pre-sandbox refusal can use the input export for an
-/// owner retry. Compare the full artifact pinned by settlement, including
-/// its digest. Recheck both Git observations under the release locks.
+/// Recheck the receipt under the release locks. The base alone can authorize
+/// only a proven staging refusal. An inherited checkout must carry its head
+/// into the retry plan so any prior work remains part of the patch.
 pub(crate) async fn retry_export(
     state: &AppState,
     tx: &mut Transaction<'_, Postgres>,
     r: &results::RecordedResult,
     operation: Uuid,
-) -> Result<Option<ArtifactRef>> {
+) -> Result<Option<(ArtifactRef, Option<String>)>> {
     let attempt = r.report.binding.attempt_id;
     let task = r.spec.task.task_id;
-    if r.report.conclusion.as_str() != GIT_COPY_BOUND
-        || !r.is_current_report_head
+    if !r.is_current_report_head
         || !aq_machine_control::owner_retry::authorized(tx, operation, task, attempt)
             .await
             .map_err(db)?
@@ -99,7 +100,10 @@ pub(crate) async fn retry_export(
     }
     Ok(verify(state, tx, r, &view, Some(operation))
         .await?
-        .filter(|verified| verified == receipt))
+        .filter(|(verified, lease)| {
+            verified == receipt
+                && (lease.is_some() || r.report.conclusion.as_str() == GIT_COPY_BOUND)
+        }))
 }
 
 async fn verify(
@@ -108,7 +112,7 @@ async fn verify(
     r: &results::RecordedResult,
     view: &authority::AuthorityView,
     retry: Option<Uuid>,
-) -> Result<Option<ArtifactRef>> {
+) -> Result<Option<(ArtifactRef, Option<String>)>> {
     let report = &r.report;
     let attempt = view.attempt.attempt_id;
     let task = view.task_id;
@@ -163,27 +167,40 @@ async fn verify(
         return Ok(None);
     }
 
-    // An inherited task ref, even if merged with the launch base, may contain
-    // prior work. A released export proves only historical custody.
-    let reference = task_branch(task);
-    let fresh: bool = sqlx::query_scalar(
-        "SELECT EXISTS(
-          SELECT 1 FROM delivery_git_grants g
+    // A lease identifies the actual input only when preparation did not
+    // merge main. Multiple returns can preserve the same commit. Bind every
+    // matching receipt without recording a new push for this attempt.
+    let task_ref = task_branch(task);
+    let checkout: Option<(Option<String>, Vec<Uuid>)> = sqlx::query_as(
+        "SELECT g.lease, ARRAY(
+            SELECT p.report_id FROM delivery_pushed_results p
+            JOIN execution_attempts a USING(attempt_id)
+            JOIN delivery_git_grants prior USING(attempt_id)
+            JOIN profiled_launches l USING(attempt_id)
+            WHERE p.head=g.lease AND p.task_ref=g.task_ref AND p.source_receipt_id IS NULL
+              AND a.task_id=$3 AND NOT a.holds_task AND a.attempt_id<>g.attempt_id
+              AND prior.repository_id=g.repository_id AND prior.task_ref=g.task_ref
+              AND l.execution_spec#>>'{source,project_id}'=e.project_id::text
+              AND l.execution_spec#>>'{source,repository_binding_generation}'=$13
+            ORDER BY p.report_id FOR SHARE OF p,prior)
+          FROM delivery_git_grants g
           JOIN source_bases b USING(attempt_id)
           JOIN profiled_source_exports e ON e.operation_id=b.profiled_export_operation_id
           JOIN delivery_decisions d ON d.result_id=$2 AND d.task_id=$3
           WHERE g.attempt_id=$1 AND d.decision='held' AND d.reason='policy'
             AND g.repository_id=$4 AND g.task_ref=$5 AND g.base=$6
-            AND g.lease IS NULL AND NOT g.update_from_main
+            AND NOT g.update_from_main
             AND b.operation_id=$7 AND e.operation_id=$7 AND b.retention_handle=$8 AND b.node_id=$9
             AND e.state='verified' AND e.released_at_ms IS NULL
-            AND NOT EXISTS(SELECT FROM execution_attempts WHERE task_id=$3 AND attempt_id<>$1)
+            AND NOT EXISTS(SELECT FROM execution_attempts WHERE task_id=$3 AND attempt_id<>$1
+                    AND (g.lease IS NULL OR holds_task))
             AND NOT EXISTS(SELECT FROM delivery_pushed_results WHERE attempt_id=$1)
             AND NOT EXISTS(SELECT FROM source_transfers WHERE attempt_id=$1)
-            AND NOT EXISTS(SELECT FROM task_workspace_git_grants WHERE attempt_id=$1)
+            AND NOT EXISTS(SELECT FROM task_workspace_git_grants WHERE attempt_id=$1
+                    AND (g.lease IS NULL OR access<>'read'))
             AND NOT EXISTS(SELECT FROM environment_try_refs WHERE attempt_id=$1)
             AND (NOT $11 OR EXISTS(SELECT FROM task_limit_overrides WHERE task_id=$3
-                 AND attempt_id=$1 AND operation_id=$10 AND hold_code='delivery_policy_held'))
+                 AND attempt_id=$1 AND operation_id=$10))
             -- Periodic settlement still rejects every unreleased intent.
             -- A new approval can follow an inert terminal refusal for this
             -- exact predecessor. It never reopens that operation.
@@ -206,13 +223,13 @@ async fn verify(
             AND NOT EXISTS(SELECT FROM delivery_pull_requests WHERE task_id=$3)
             AND NOT EXISTS(SELECT FROM playbook_host_operations WHERE subject_id=$3::uuid::text
                   AND (command_name='branch.publish' OR command_name LIKE 'pull_request.%'))
-          FOR SHARE OF g,d)",
+          FOR SHARE OF g,d",
     )
     .bind(attempt)
     .bind(report.report_id)
     .bind(task)
     .bind(req.repository_id)
-    .bind(&reference)
+    .bind(&task_ref)
     .bind(&req.base.hex)
     .bind(req.operation_id)
     .bind(req.source_retention_handle)
@@ -220,10 +237,14 @@ async fn verify(
     .bind(retry)
     .bind(overridden)
     .bind(i64::try_from(req.project_revision).map_err(|_| AppError::Internal)?)
-    .fetch_one(&mut **tx)
+    .bind(req.binding_generation.to_string())
+    .fetch_optional(&mut **tx)
     .await
     .map_err(db)?;
-    if !fresh {
+    let Some((lease, prior)) = checkout else {
+        return Ok(None);
+    };
+    if lease.is_some() && (prior.is_empty() || conclusion == GIT_COPY_BOUND) {
         return Ok(None);
     }
     let target = GitTarget {
@@ -232,11 +253,11 @@ async fn verify(
     };
     // Bound both local metadata reads while the attempt is locked. The
     // database proves historical custody. Git must still retain the transfer
-    // and independently show the exact base at this attempt's task ref.
+    // and independently show the exact checkout at this attempt's task ref.
     let git = SocketGit::new(&runtime.config.git_socket);
     let verify = async {
-        let head = git.show_ref(&target, &reference).await;
-        matches!(head, Ok(Some(head)) if head == req.base.hex)
+        let head = git.show_ref(&target, &task_ref).await;
+        matches!(head, Ok(Some(head)) if head == lease.as_ref().unwrap_or(&req.base.hex).as_str())
             && crate::source_retention::profiled_base::inspect_retained_for_execution(
                 state,
                 linked.token(),
@@ -251,5 +272,15 @@ async fn verify(
     ) {
         return Ok(None);
     }
-    linked.retention_reference().map(Some)
+    let base = linked.retention_reference()?;
+    let receipt = match &lease {
+        Some(head) => reference(
+            format!("aq.inherited-checkout/{attempt}"),
+            &json!({
+                "base":base, "task_ref":task_ref, "head":head, "reports":prior,
+            }),
+        )?,
+        None => base,
+    };
+    Ok(Some((receipt, lease)))
 }
