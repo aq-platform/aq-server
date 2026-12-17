@@ -512,12 +512,14 @@ pub async fn gather(
                 && !paused.contains(&c.task) && crate::hold_notice::actionable(&c.state)
             {
                 // Replace generic advice with the exact read. Keep excerpts local.
-                let action = holds.iter().find(|h| h.project == c.project && h.task == c.task)
-                    .and_then(|h| h.report.as_ref()).filter(|r| r.subject == c.subject)
-                    .map_or(f.next_action.as_str(), |r| r.read.as_str());
-                escalated.push(finding(Signal::Hold, clean(&c.state), Some(c.project), f.id.to_string(),
+                let report = holds.iter().find(|h| h.project == c.project && h.task == c.task)
+                    .and_then(|h| h.report.as_ref()).filter(|r| r.subject == c.subject);
+                let action = report.map_or(f.next_action.as_str(), |r| r.read.as_str());
+                let mut item = finding(Signal::Hold, clean(&c.state), Some(c.project), f.id.to_string(),
                     (1, bound(c.since_ms)), format!("project {}, task {}, review {}, {} affected. {}",
-                    c.project, c.task, f.id, f.affected.len(), action.trim_end_matches('.'))));
+                    c.project, c.task, f.id, f.affected.len(), action.trim_end_matches('.')));
+                item.pinned_result_read = report.is_some();
+                escalated.push(item);
             }
         }
     }
