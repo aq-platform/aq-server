@@ -23,4 +23,4 @@ CREATE TRIGGER retained_publication_stale_marker_immutable BEFORE UPDATE OR DELE
  FOR EACH ROW EXECUTE FUNCTION delivery_immutable();
 
 SET LOCAL lock_timeout TO DEFAULT;
-UPDATE meta SET value='298' WHERE key='state_format_version';
+UPDATE meta SET value='299' WHERE key='state_format_version';
