@@ -41,6 +41,28 @@ async fn add_read_only_repository(c: &Case) {
     .unwrap();
 }
 
+async fn advance(c: &Case, head: &str, offset: u64, later: Later) {
+    let synced_at_ms = NOW + offset;
+    main_sync::record(
+        &c.pool,
+        &MainSync {
+            schema_version: 1,
+            project_id: c.id.project_id,
+            repository_id: c.id.repository_id,
+            binding_generation: c.id.binding_generation,
+            reference: "refs/heads/main".into(),
+            head: head.into(),
+            retention_handle: Uuid::new_v4(),
+            synced_at_ms,
+        },
+        synced_at_ms,
+    )
+    .await
+    .unwrap();
+    c.forge.lock().unwrap().main = head.into();
+    c.later(later);
+}
+
 // ada62696: the Home change traveled through a verification branch and the
 // other checkout was only an input. Keep the exact merge and original claim.
 #[test]
@@ -172,6 +194,20 @@ fn supervisors_settle_a_policy_held_multi_repo_alternate_merge() {
             .bind(hold).execute(&c.pool).await.unwrap();
         advance_to_graph_check().await;
 
+        // The previous send lost its response. A missing Graph receipt
+        // cannot authorize sending the old completion after a revert.
+        advance(&c, &"6".repeat(40), 1, Later::Reverted).await;
+        let (status, refusal) = supervised(&router, &project, MERGED, params.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{refusal}");
+        assert!(
+            refusal.to_string().contains("reverts the retained change"),
+            "{refusal}"
+        );
+        assert_eq!(env.writes.load(Ordering::SeqCst), 1);
+        assert!(env.holds_task().await);
+        advance_to_graph_check().await;
+
+        advance(&c, &"7".repeat(40), 2, Later::Intact).await;
         let (status, settled) = supervised(&router, &project, MERGED, params.clone()).await;
         assert_eq!(status, StatusCode::OK, "{settled}");
         assert_eq!(settled["replay"]["state"], "completed", "{settled}");

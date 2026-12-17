@@ -905,13 +905,27 @@ async fn dispatch(
     let mut outcome = request(lookup).await;
     if !first_send && matches!(&outcome, Ok(Ok((code, raw))) if code.is_success() && raw.is_null())
     {
+        let proof =
+            if let Some(operation) = settlement.evidence["workspace_target_acceptance"].as_str() {
+                let operation = Uuid::parse_str(operation).map_err(|_| unavailable())?;
+                Some(
+                    Box::pin(
+                        crate::profiled_execution::human_results::verify_workspace_resend(
+                            state, result, operation,
+                        ),
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
         let mut tx = begin(state).await?;
         // Older default-policy intents may have crossed the Graph boundary
         // before the effect check existed. Look for their receipt first.
         // Authoritative absence allows a resend only with current owner facts.
         let evidence: Value = row.get("evidence");
         let decided_by = &evidence["decided_by"];
-        let workspace_target = evidence["workspace_target_acceptance"].is_string();
+        let workspace_target = proof.is_some();
         if workspace_target {
             aq_delivery::admission_holds::Task {
                 project: result.spec.lifecycle.project_id,
@@ -949,7 +963,8 @@ async fn dispatch(
             {
                 return status(&current);
             }
-            let reason = if workspace_target {
+            let reason = if let Some((id, frozen)) = proof {
+                frozen.recheck(&mut tx, &id, &r).await?;
                 reviewed_overlap_owner_gates(&mut tx, &r).await?;
                 let view = locked_identity(state, &mut tx, &r).await?;
                 if !r.is_current_report_head
@@ -1230,8 +1245,7 @@ pub(super) enum CompletionBasis<'a> {
     Squash,
     WorkspaceTarget {
         identity: &'a aq_delivery::retained_publication::Identity,
-        merge: &'a aq_delivery::external_merge::Recorded,
-        reference: &'a str,
+        frozen: &'a crate::profiled_execution::human_results::WorkspaceBasis,
         actor: &'a super::actor::ActorPin,
     },
 }
@@ -1239,8 +1253,7 @@ pub(super) enum CompletionBasis<'a> {
 pub(crate) async fn complete_workspace_target(
     state: &AppState,
     identity: &aq_delivery::retained_publication::Identity,
-    merge: &aq_delivery::external_merge::Recorded,
-    reference: &str,
+    frozen: &crate::profiled_execution::human_results::WorkspaceBasis,
     actor: &super::actor::ActorPin,
 ) -> Result<Settled> {
     complete_at(
@@ -1250,8 +1263,7 @@ pub(crate) async fn complete_workspace_target(
         None,
         CompletionBasis::WorkspaceTarget {
             identity,
-            merge,
-            reference,
+            frozen,
             actor,
         },
     )
@@ -1341,10 +1353,9 @@ pub(super) async fn complete_at(
         return Ok(Settled::Pending);
     }
     if let CompletionBasis::WorkspaceTarget {
-        merge,
-        reference,
+        identity,
+        frozen,
         actor,
-        ..
     } = basis
         && let Some(admission) = admission
         && deliverable::guards(prior.as_ref(), fenced)
@@ -1352,6 +1363,7 @@ pub(super) async fn complete_at(
             .as_ref()
             .is_none_or(|s| s.disposition != AutoDisposition::Possible)
     {
+        let merge = &frozen.merge;
         reviewed_overlap_owner_gates(&mut tx, &r).await?;
         use aq_delivery::retained_publication as publication;
         publication::lock_publication(&mut tx, report_id)
@@ -1381,10 +1393,16 @@ pub(super) async fn complete_at(
                 "delivery admission requires an explicit release".into(),
             ));
         }
-        if !crate::task_workspace_delivery::home_merge_accepted(
-            state, &mut tx, &r, merge, reference,
+        frozen.recheck(&mut tx, identity, &r).await?;
+        if crate::task_workspace_delivery::accepted_main_head(
+            state,
+            &mut tx,
+            &r,
+            merge,
+            &frozen.main.reference,
         )
         .await?
+        .is_none()
             || !crate::task_workspace_delivery::gate(state, &mut tx, &r, false).await?
         {
             return Ok(Settled::Pending);
@@ -1530,8 +1548,8 @@ pub(super) async fn complete_at(
     };
     let mut evidence = json!({"policy_actor": ACTOR, "decided_by": decided_by,
         "decision": decision, "report": r.receipt_artifact});
-    if let CompletionBasis::WorkspaceTarget { merge, .. } = basis {
-        evidence["workspace_target_acceptance"] = json!(merge.operation_id);
+    if let CompletionBasis::WorkspaceTarget { frozen, .. } = basis {
+        evidence["workspace_target_acceptance"] = json!(frozen.merge.operation_id);
     }
     if task != r.spec.task {
         evidence["expected_task"] = json!(task);

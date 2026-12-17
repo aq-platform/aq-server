@@ -5,10 +5,10 @@ use aq_delivery::{external_merge::Recorded, main_sync::MainSync};
 use aq_playbook_domain::delivery_decisions::Settled;
 
 #[derive(PartialEq, Eq)]
-struct Basis {
+pub(crate) struct Basis {
     target: DeliveryTarget,
-    merge: Recorded,
-    main: MainSync,
+    pub(crate) merge: Recorded,
+    pub(crate) main: MainSync,
     base: String,
 }
 
@@ -122,6 +122,56 @@ async fn verify(state: &AppState, id: &Identity, frozen: &Basis) -> Result<Strin
     )
 }
 
+impl Basis {
+    pub(crate) async fn recheck(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        id: &Identity,
+        result: &RecordedResult,
+    ) -> Result<()> {
+        if basis(tx, id, result, self.merge.operation_id).await? != *self {
+            return Err(refused(
+                "the delivery target or synced main changed during verification",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Only after Graph reports absence. The caller rechecks this proof under
+/// the same locks as authorization of the identical resend.
+pub(crate) async fn verify_workspace_resend(
+    state: &AppState,
+    result: &RecordedResult,
+    operation: Uuid,
+) -> Result<(Identity, Basis)> {
+    let mut tx = state.store.pool.begin().await.map_err(db)?;
+    let id = aq_delivery::retained_publication::identity(
+        &mut *tx,
+        result.spec.lifecycle.project_id,
+        result.report.report_id,
+        result.receipt.report_digest.as_str(),
+        result.spec.source.repository_id,
+    )
+    .await
+    .map_err(error)?;
+    let frozen = basis(&mut tx, &id, result, operation).await?;
+    let accepted = workspaces::accepted_main_head(
+        state,
+        &mut tx,
+        result,
+        &frozen.merge,
+        &frozen.main.reference,
+    )
+    .await?
+    .ok_or_else(|| refused("the workspace merge acceptance is missing"))?;
+    tx.rollback().await.map_err(db)?;
+    if accepted != frozen.main.head {
+        verify(state, &id, &frozen).await?;
+    }
+    Ok((id, frozen))
+}
+
 /// Leave the historical replay in place. Native completion supersedes the
 /// hold together with the Graph receipt and the release of the original claim.
 pub(super) async fn settle(
@@ -143,7 +193,7 @@ pub(super) async fn settle(
     }
     eligible_attempt(&mut tx, id).await?;
     let frozen = basis(&mut tx, id, &result, operation).await?;
-    let accepted = workspaces::home_merge_accepted(
+    let accepted = workspaces::accepted_main_head(
         state,
         &mut tx,
         &result,
@@ -151,9 +201,20 @@ pub(super) async fn settle(
         &frozen.main.reference,
     )
     .await?;
+    // A possible write needs its receipt before another forge read.
+    let pending = aq_profiled_state::graph_completion::lock_row(&mut tx, id.report_id)
+        .await
+        .map_err(db)?
+        .as_ref()
+        .map(aq_profiled_state::graph_completion::status)
+        .transpose()
+        .map_err(db)?
+        .is_some_and(|s| {
+            s.disposition == aq_profiled_state::graph_completion::AutoDisposition::Possible
+        });
     tx.rollback().await.map_err(db)?;
 
-    if !accepted {
+    if !pending && accepted.as_deref() != Some(&frozen.main.head) {
         let evidence = verify(state, id, &frozen).await?;
         let mut tx = state.store.pool.begin().await.map_err(db)?;
         let result = eligible_result(state, &mut tx, id).await?;
@@ -165,15 +226,11 @@ pub(super) async fn settle(
         }
         eligible_attempt(&mut tx, id).await?;
         settlement::reviewed_overlap_owner_gates(&mut tx, &result).await?;
-        if basis(&mut tx, id, &result, operation).await? != frozen {
-            return Err(refused(
-                "the delivery target or synced main changed during verification",
-            ));
-        }
+        frozen.recheck(&mut tx, id, &result).await?;
         actor
             .fence_delegation(&mut tx, (state.clock)().timestamp_millis())
             .await?;
-        if !workspaces::home_merge_accepted(
+        if workspaces::accepted_main_head(
             state,
             &mut tx,
             &result,
@@ -181,6 +238,7 @@ pub(super) async fn settle(
             &frozen.main.reference,
         )
         .await?
+        .is_none()
         {
             workspaces::accept_home_merge(
                 state,
@@ -196,7 +254,7 @@ pub(super) async fn settle(
         tx.commit().await.map_err(db)?;
     }
 
-    settlement::complete_workspace_target(state, id, &frozen.merge, &frozen.main.reference, actor)
+    settlement::complete_workspace_target(state, id, &frozen, actor)
         .await
         .map(Some)
 }
