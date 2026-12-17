@@ -272,7 +272,9 @@ async fn settle_after_record_at(
             let Some(observed) = observed else {
                 let original = rebase::retained_context(&mut tx, &r).await;
                 tx.rollback().await.map_err(db)?;
-                let task = rebase::expected_revision(state, &r.spec.task, original.as_ref()).await;
+                let task = rebase::expected_revision(state, &r.spec.task, original.as_ref(), false)
+                    .await
+                    .unwrap_or_else(|| r.spec.task.clone());
                 return Box::pin(settle_after_record_at(state, report_id, Some(task))).await;
             };
             let task = rebase::expected_for(&r, &observed).clone();
@@ -1059,6 +1061,7 @@ async fn playbook_locked<'a>(
     state: &'a AppState,
     report_id: Uuid,
     require_grant: bool,
+    allow_verified_merge: bool,
 ) -> Result<(
     Transaction<'a, Postgres>,
     results::RecordedResult,
@@ -1067,7 +1070,18 @@ async fn playbook_locked<'a>(
 )> {
     let mut tx = begin(state).await?;
     let r = results::load_locked(state, &mut tx, report_id).await?;
-    if require_grant && !has_delivery_grant(&mut *tx, r.report.binding.attempt_id).await? {
+    if require_grant
+        && !has_delivery_grant(&mut *tx, r.report.binding.attempt_id).await?
+        && (!allow_verified_merge
+            || aq_playbook_domain::delivery_decisions::verified_merge(
+                &mut tx,
+                r.spec.task.task_id,
+                report_id,
+            )
+            .await
+            .map_err(|_| unavailable())?
+            .is_none())
+    {
         return Err(conflict());
     }
     lock_settlement(&mut tx, report_id).await.map_err(db)?;
@@ -1162,7 +1176,8 @@ pub(super) async fn complete_at(
         AutoDisposition::Prepared | AutoDisposition::Possible => Settled::Pending,
         AutoDisposition::Held | AutoDisposition::ReworkRequired => Settled::Stale,
     };
-    let (mut tx, r, existing, fenced) = playbook_locked(state, report_id, review.is_none()).await?;
+    let (mut tx, r, existing, fenced) =
+        playbook_locked(state, report_id, review.is_none(), true).await?;
     // The playbook replays an independent decision's frozen completion; it
     // never holds or prepares another one for the original result.
     if independent::recorded(&mut tx, report_id).await?.is_some() {
@@ -1199,6 +1214,29 @@ pub(super) async fn complete_at(
         (Some(receipt), Some(op)) if receipt["operation_id"] == json!(op) => {}
         (None, None) => {}
         _ => return Ok(Settled::Stale),
+    }
+    if correction.is_none()
+        && r.outcome.review == aq_admission::outcome::ReviewRequirement::HumanOwner
+        && prior
+            .as_ref()
+            .is_none_or(|s| s.disposition != AutoDisposition::Confirmed)
+    {
+        return Ok(Settled::Pending);
+    }
+    if correction.is_none()
+        && prior
+            .as_ref()
+            .is_none_or(|s| s.disposition != AutoDisposition::Confirmed)
+        && deliverable::merged_locked(&mut tx, &r).await?.is_some()
+        && !aq_playbook_domain::delivery_decisions::merge_holds_allow(
+            &mut tx,
+            r.spec.task.task_id,
+            report_id,
+        )
+        .await
+        .map_err(|_| unavailable())?
+    {
+        return Ok(Settled::Pending);
     }
     let managed = correction.as_ref().is_some_and(managed_review::is_managed);
     if let Some(receipt) = &correction {
@@ -1271,8 +1309,22 @@ pub(super) async fn complete_at(
     let Some(observed) = observed else {
         // Read Graph without the locks, then decide again under them.
         let original = rebase::retained_context(&mut tx, &r).await;
+        let exact_merge = if review.is_none()
+            && recovery.is_none()
+            && !verified_squash
+            && let Some(merge) = deliverable::merged_locked(&mut tx, &r).await?
+            && let Some(head) = deliverable::source_locked(&mut tx, &r).await?
+        {
+            merge["expected_head_sha"] == head
+        } else {
+            false
+        };
         tx.rollback().await.map_err(db)?;
-        let task = rebase::expected_revision(state, &r.spec.task, original.as_ref()).await;
+        let Some(task) =
+            rebase::expected_revision(state, &r.spec.task, original.as_ref(), exact_merge).await
+        else {
+            return Ok(Settled::Pending);
+        };
         return Box::pin(complete_at(
             state,
             report_id,
@@ -1332,7 +1384,7 @@ pub async fn return_by_playbook(
 }
 
 async fn return_once(state: &AppState, report_id: Uuid, reason: &str) -> Result<Settled> {
-    let (mut tx, r, existing, fenced) = playbook_locked(state, report_id, true).await?;
+    let (mut tx, r, existing, fenced) = playbook_locked(state, report_id, true, false).await?;
     if reviewed_revision::receipt(&mut tx, report_id)
         .await?
         .is_some()

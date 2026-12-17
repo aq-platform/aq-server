@@ -69,6 +69,9 @@ pub(crate) async fn settle_external(
     let actor = ActorPin::observe(&state, &user).await?;
     let supervisor = aq_supervisor_control::read::acting_supervisor();
     let actor_id = supervisor.map_or(actor.id(), |s| s.actor_id);
+    if let Some(receipt) = settle_verified_merge(&state, attempt, &q, &actor, actor_id).await? {
+        return Ok(Json(receipt));
+    }
     let mut tx = state.store.pool.begin().await.map_err(db)?;
     let admission = admit(&state, &mut tx, attempt, &q, actor_id, &actor).await?;
     tx.rollback().await.map_err(db)?;
@@ -400,4 +403,116 @@ async fn granted_publication(
     } else {
         "not_published"
     })
+}
+
+/// A published result with an exact verified PR merge settles through the same
+/// completion and audit path as the periodic reconciler, including on replay.
+async fn settle_verified_merge(
+    state: &AppState,
+    attempt: Uuid,
+    q: &Request,
+    actor: &ActorPin,
+    actor_id: Uuid,
+) -> Result<Option<Value>> {
+    let mut tx = state.store.pool.begin().await.map_err(db)?;
+    actor.fence(&mut tx).await?;
+    // Retain the API's operation identity even after completion released the claim.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
+        .bind(format!("aq.external-settlement:{}", q.operation_id))
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+    if let Some(receipt) = sqlx::query_scalar::<_, Value>(
+        "SELECT receipt FROM delivery_verified_settlements WHERE operation_id=$1",
+    )
+    .bind(q.operation_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(db)?
+    {
+        if receipt["attempt_id"] != json!(attempt)
+            || receipt["owner_id"] != json!(actor.id())
+            || receipt["actor_id"] != json!(actor_id)
+            || receipt["published_head"] != q.published_head
+            || receipt["reason"] != q.reason
+        {
+            return Err(refused("operation_id_conflict"));
+        }
+        return Ok(Some(receipt));
+    }
+    let merged: Option<(Uuid, Uuid, String)> = sqlx::query_as(
+        "SELECT m.task_id,m.result_id,m.merge_sha FROM delivery_merge_evidence m
+         JOIN profiled_result_heads h ON h.report_id=m.result_id AND h.attempt_id=m.attempt_id
+         WHERE m.attempt_id=$1 ORDER BY m.observed_at_ms LIMIT 1",
+    )
+    .bind(attempt)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(db)?;
+    let Some((task, report, merge_sha)) = merged else {
+        return Ok(None);
+    };
+    if aq_playbook_domain::delivery_decisions::verified_merge(&mut tx, task, report)
+        .await
+        .map_err(|_| unavailable())?
+        .is_none()
+    {
+        return Ok(None);
+    }
+    if merge_sha != q.published_head {
+        let current_main: bool = sqlx::query_scalar(
+            "SELECT COALESCE($2=(SELECT s.head FROM profiled_main_syncs s
+             JOIN delivery_merge_evidence m ON m.project_id=s.project_id AND m.target_ref=s.reference
+               AND m.target#>>'{git,repository_id}'=s.repository_id::text
+               AND m.target#>>'{git,binding_generation}'=s.binding_generation::text
+             WHERE m.result_id=$1 ORDER BY s.synced_at_ms DESC,s.recorded_at_ms DESC LIMIT 1),false)",
+        ).bind(report).bind(&q.published_head).fetch_one(&mut *tx).await.map_err(db)?;
+        if !current_main {
+            return Err(refused("published_head_not_verified_merge"));
+        }
+    }
+    tx.commit().await.map_err(db)?;
+    let port = crate::playbooks::host_adapters::ServerSettlement(state.clone());
+    let now = (state.clock)().timestamp_millis();
+    let settled = aq_playbook_domain::delivery_decisions::settle_recorded_merge(
+        &port,
+        &state.store.pool,
+        now,
+        (task, report),
+    )
+    .await
+    .map_err(|_| unavailable())?;
+    if settled.as_deref() != Some("completed") {
+        return Err(refused("verified_merge_settlement_pending"));
+    }
+    let receipt = json!({"disposition":"delivered_externally", "operation_id":q.operation_id,
+        "attempt_id":attempt,"task_id":task,"report_id":report,"owner_id":actor.id(),"actor_id":actor_id,
+        "published_head":q.published_head,"reason":q.reason,"previous_publication":"published",
+        "delivery_decision":"completed","recorded_at_ms":now});
+    let mut tx = state.store.pool.begin().await.map_err(db)?;
+    actor.fence(&mut tx).await?;
+    let inserted: Option<Value> = sqlx::query_scalar("INSERT INTO delivery_verified_settlements(attempt_id,report_id,operation_id,owner_id,receipt)
+        VALUES($1,$2,$3,$4,$5) ON CONFLICT(operation_id) DO NOTHING RETURNING receipt")
+        .bind(attempt).bind(report).bind(q.operation_id).bind(actor.id()).bind(&receipt)
+        .fetch_optional(&mut *tx).await.map_err(db)?;
+    let receipt = match inserted {
+        Some(receipt) => receipt,
+        None => sqlx::query_scalar::<_, Value>(
+            "SELECT receipt FROM delivery_verified_settlements WHERE operation_id=$1",
+        )
+        .bind(q.operation_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db)?,
+    };
+    if receipt["attempt_id"] != json!(attempt)
+        || receipt["owner_id"] != json!(actor.id())
+        || receipt["actor_id"] != json!(actor_id)
+        || receipt["published_head"] != q.published_head
+        || receipt["reason"] != q.reason
+    {
+        return Err(refused("operation_id_conflict"));
+    }
+    tx.commit().await.map_err(db)?;
+    Ok(Some(receipt))
 }

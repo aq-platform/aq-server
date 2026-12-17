@@ -280,7 +280,10 @@ Hosted receivers may advertise all four owner job kinds,
 A receiver that compares new terminal acknowledgments to the exact sealed
 request also advertises `receipt_recovery_ack_v1` as a capability.
 A `local_diagnosis` receiver can advertise `held_slot_diagnosis_v1` and
-`slot_release_v1`. The server ignores all other features from that receiver.
+`slot_release_v1`. A local receiver with a capable pinned worker can also
+advertise the same receipt recovery features as a hosted receiver. The server
+ignores other features from the local receiver. A diagnosis-only installation
+cannot claim receipt recovery jobs.
 Each scoped job requires the matching feature. An ineligible poll returns HTTP 200 with
 `{"operation_id":null}` and the job stays queued until an eligible receiver
 polls. Owner jobs and held-slot diagnoses are assigned to the claiming

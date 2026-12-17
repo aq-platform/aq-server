@@ -103,6 +103,7 @@ impl TaskEdit {
             }
             patch.insert("metadata".into(), Value::Object(metadata));
         }
+        aq_playbook_domain::host9::mark_changed_route_inputs(node, &mut patch);
         Some(patch)
     }
 }
@@ -290,6 +291,51 @@ pub fn ancestors(context: &Value, id: Uuid) -> Vec<Uuid> {
         current = parent;
     }
     out
+}
+
+#[cfg(test)]
+mod routing_edit_tests {
+    use super::*;
+
+    #[test]
+    fn edit_only_invalidates_a_replaceable_route_when_routing_facts_change() {
+        let id = Uuid::new_v4();
+        let route = json!({"c":"standard-high","l":null,"i":"any","s":"router","n":1});
+        let body = "a".repeat(8192);
+        let node =
+            json!({"title":"Task","body":body,"metadata":{"aq:priority":7,"aq:route":route}});
+        let apply = |node: &Value, changes: Value| {
+            let mut request = json!({"operation_id":id,"project_id":id,"expected_version":"3"});
+            request
+                .as_object_mut()
+                .unwrap()
+                .extend(changes.as_object().unwrap().clone());
+            let edit: TaskEdit = serde_json::from_value(request).unwrap();
+            assert!(edit.valid());
+            edit.patch(node).unwrap()
+        };
+        for changes in [
+            json!({"title":"Task","body":format!("{body}more")}),
+            json!({"acceptance_criteria":"check","labels":["worker"]}),
+        ] {
+            assert!(!apply(&node, changes).contains_key("metadata"));
+        }
+        let changed = apply(
+            &node,
+            json!({"body":"Work in the checkout","story_points":13}),
+        );
+        let metadata = &changed["metadata"];
+        assert_eq!(metadata["aq:story_points"], 13);
+        assert_eq!(metadata["aq:priority"], 7);
+        assert_eq!(metadata["aq:route"]["input_changed"], true);
+        assert_eq!(
+            apply(&node, json!({"title":"New title"}))["metadata"]["aq:route"]["input_changed"],
+            true
+        );
+        let mut owner = node.clone();
+        owner["metadata"]["aq:route"]["s"] = json!("owner");
+        assert!(!apply(&owner, json!({"body":"Edited"})).contains_key("metadata"));
+    }
 }
 
 #[cfg(test)]

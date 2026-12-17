@@ -751,6 +751,7 @@ async fn supervisor_profile_tracks_active_level(
         .as_str()
         .unwrap();
     assert_ne!(conversation, global);
+    crate::common::supervisor::seed_control_history(pool, f.actor).await;
     global_supervisor_accepts_supported_reasoning(admin, global).await;
     let uri = format!("/api/supervisors/{conversation}/control");
     let control = json!({"operation_id":Uuid::new_v4(),"expected_revision":0,"enabled":true,"intelligence_profile":{"profile_id":"manual-model","candidate_id":"openai:gpt-test:high"}});

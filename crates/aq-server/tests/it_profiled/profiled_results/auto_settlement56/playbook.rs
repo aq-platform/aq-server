@@ -19,11 +19,22 @@ async fn auto_env(delivery: &str, status: axum::http::StatusCode) -> AutoEnv {
 
 async fn record_merge(env: &AutoEnv) {
     let lineage = &env.f.selection.lineage;
+    let target: Value = sqlx::query_scalar(
+        "SELECT jsonb_build_object(
+        'git',jsonb_build_object('repository_id',execution_spec#>'{source,repository_id}',
+            'binding_generation',execution_spec#>'{source,repository_binding_generation}'),
+        'github',jsonb_build_object('owner','test','name','repo'),'default_branch','main')
+        FROM profiled_launches WHERE attempt_id=$1",
+    )
+    .bind(env.report.binding.attempt_id)
+    .fetch_one(&env.f.db.pool().await)
+    .await
+    .unwrap();
     sqlx::query("INSERT INTO delivery_merge_evidence(operation_id,project_id,task_id,attempt_id,result_id,pull_request,target,target_ref,expected_head_sha,merge_sha,observed_at_ms)
-                 VALUES($1,$2,$3,$4,$5,1,'{}','refs/heads/main',$6,repeat('8',40),$7)")
+                 VALUES($1,$2,$3,$4,$5,1,$8,'refs/heads/main',$6,repeat('8',40),$7)")
         .bind(Uuid::new_v4()).bind(lineage.project_id).bind(lineage.task_id)
         .bind(env.report.binding.attempt_id).bind(env.report.report_id).bind(&env.checkpoint)
-        .bind(NOW as i64).execute(&env.f.db.pool().await).await.unwrap();
+        .bind(NOW as i64).bind(target).execute(&env.f.db.pool().await).await.unwrap();
 }
 
 async fn complete(env: &AutoEnv) -> Settled {
@@ -125,6 +136,34 @@ async fn a_priority_or_route_edit_during_delivery_does_not_block_completion() {
     assert!(!env.holds_task().await, "the receipt releases the claim");
     assert_eq!(complete(&env).await, Settled::Completed);
     assert_eq!(env.writes.load(Ordering::SeqCst), 1);
+}
+
+/// Scoped playbooks S8 gained an incoming dependency during protected delivery.
+/// A stale write here would freeze the refusal even after the prerequisite finished.
+#[tokio::test]
+async fn verified_merge_waits_for_a_new_prerequisite_before_its_first_write() {
+    let env = compare_and_set_env().await;
+    env.recovery.edit_task(|node| {
+        node["content_revision"] = json!(node["content_revision"].as_u64().unwrap() + 1);
+    });
+    {
+        let mut graph = env.recovery.context.lock().unwrap();
+        let mut prerequisite = graph["node"].clone();
+        prerequisite["id"] = json!(Uuid::new_v4());
+        graph["edges"] = json!([{"id":Uuid::new_v4(),"workspace_id":prerequisite["workspace_id"],
+            "source":prerequisite["id"],"target":graph["node"]["id"],"edge_type":"blocks",
+            "description":null,"source_revision":null,"target_revision":null,"version":1,
+            "deleted":false,"created_at":"2026-11-01T00:00:00Z"}]);
+        graph["nodes"] = json!([prerequisite]);
+    }
+    assert_eq!(complete(&env).await, Settled::Pending);
+    assert!(env.holds_task().await);
+    assert_eq!(env.writes.load(Ordering::SeqCst), 0);
+    env.recovery.context.lock().unwrap()["nodes"][0]["task_state"] = json!("completed");
+    assert_eq!(complete(&env).await, Settled::Completed);
+    assert_eq!(complete(&env).await, Settled::Completed);
+    assert_eq!(env.writes.load(Ordering::SeqCst), 1);
+    assert!(!env.holds_task().await);
 }
 
 #[tokio::test]

@@ -86,7 +86,7 @@ ORDER BY a.created_at_ms,a.request_id LIMIT $2";
 /// Every current hold, with the evidence that names its cause (as the
 /// digest groups them).
 const HOLDS: &str = "
-SELECT w.project_id,w.task_id,w.attempt_id,w.reason,w.since_ms,
+SELECT w.project_id,w.task_id,w.attempt_id,w.reason,w.since_ms,p.report_id,p.report_revision,
  CASE WHEN pr.checks_state='failed' THEN
   (SELECT string_agg(c,', ') FROM jsonb_array_elements_text(pr.checks_failed) c) END AS checks,
  CASE WHEN pr.checks_state='failed' THEN left(pr.checks_log_tail,4096) END AS log,
@@ -94,6 +94,8 @@ SELECT w.project_id,w.task_id,w.attempt_id,w.reason,w.since_ms,
 FROM supervisor_hold_waits w
 LEFT JOIN delivery_pull_requests pr ON pr.task_id=w.task_id
 LEFT JOIN profiled_result_reports r ON r.attempt_id=w.attempt_id AND r.report_id=w.report_id
+LEFT JOIN result_revision_pins p ON w.reason='policy' AND p.report_id=r.report_id
+ AND p.task_id=w.task_id AND p.project_id=w.project_id AND p.report_revision=r.report_digest
 WHERE w.project_id IS NOT NULL
 ORDER BY w.since_ms,w.task_id LIMIT $1";
 
@@ -309,13 +311,19 @@ pub async fn gather(
     let holds = sqlx::query(HOLDS)
         .bind(ROWS)
         .try_map(|row: PgRow| {
-            let (cause, _) = super::cause(
+            let (cause, sample) = super::cause(
                 row.try_get("checks")?,
                 row.try_get("log")?,
                 row.try_get("conclusion")?,
             );
+            let project = row.try_get("project_id")?;
+            let report = row
+                .try_get::<Option<Uuid>, _>("report_id")?
+                .zip(row.try_get::<Option<String>, _>("report_revision")?)
+                .map(|(id, revision)| PolicyReport::new(project, id, &revision, sample));
             Ok(Hold {
-                project: row.try_get("project_id")?,
+                report,
+                project,
                 task: row.try_get("task_id")?,
                 attempt: row.try_get("attempt_id")?,
                 reason: row.try_get("reason")?,
@@ -492,9 +500,13 @@ pub async fn gather(
                 && !reached(now, bound(f.next_check_ms), limits.digest_stale_finding_ms)
                 && !paused.contains(&c.task) && crate::hold_notice::actionable(&c.state)
             {
+                // Replace generic advice with the exact read. Keep excerpts local.
+                let action = holds.iter().find(|h| h.project == c.project && h.task == c.task)
+                    .and_then(|h| h.report.as_ref()).filter(|r| r.subject == c.subject)
+                    .map_or(f.next_action.as_str(), |r| r.read.as_str());
                 escalated.push(finding(Signal::Hold, clean(&c.state), Some(c.project), f.id.to_string(),
                     (1, bound(c.since_ms)), format!("project {}, task {}, review {}, {} affected. {}",
-                    c.project, c.task, f.id, f.affected.len(), f.next_action)));
+                    c.project, c.task, f.id, f.affected.len(), action.trim_end_matches('.'))));
             }
         }
     }
