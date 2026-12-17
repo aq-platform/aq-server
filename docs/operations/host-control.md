@@ -59,7 +59,8 @@ A command is refused (HTTP status, `error` in the body) when:
 | `in_progress` | 409 | another restart or deploy has no outcome yet (one at a time, enforced by a unique index) |
 | `cooling_down` | 409 | inside the cool-down; `retry_after_ms` says how long |
 | `invalid_commit` | 400 | not a full 40-digit lowercase commit |
-| `not_on_main` | 403 | not an ancestor of `main_ref` (default `origin/main`) in `repository` |
+| `not_on_main` | 403 | the commit is outside the history of the freshly fetched branch (default `origin/main`) |
+| `fetch_failed` | 503 | Git could not refresh the deploy branch from `origin` |
 | `host_unavailable` | 503 | the spool is not writable |
 
 Every call is a row in `server_operations`: who (`requested_by`, and
@@ -92,13 +93,14 @@ the owner chat.
    ```toml
    [host_control]
    spool_dir  = "/var/lib/aq/host-control"   # absolute; the server writes requests/, reads receipts/
-   repository = "/srv/aq/aq-server.git"      # a checkout the server can read; for the main-ancestry check
+   repository = "/srv/aq/aq-server.git"      # a checkout the server can fetch into
    # main_ref = "origin/main"                # default
-   # fetch    = true                         # git fetch origin before the check (default)
    ```
 
-   In a container, mount `spool_dir` into the server and mount a git checkout
-   (or a bare mirror kept fetched) at `repository`.
+   In a container, mount the spool at `spool_dir` and a writable Git checkout
+   or bare mirror at `repository`. Configure `origin` to point to the forge.
+   The server fetches the branch named by `main_ref` before each ancestry
+   check, even when an older config file sets `fetch = false`.
 
 2. **Host file** for `aq-host-control` (see `deploy/host-control.example.toml`).
    Each command is an argument vector, run without a shell, with
@@ -303,6 +305,9 @@ native-only composition are visible. Rehearse the existing preflight and
 rollback against the retained previous pair before promoting the change.
 
 ## Related
+
+[Global supervisor host execution](host-exec.md) documents the separate
+owner-enabled shell service and its kill switch.
 
 `docs/operations/automated-deploy.md` describes the aq timer that
 deploys `:main` images; use `aq-host-control` instead of, not alongside, such a

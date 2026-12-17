@@ -67,6 +67,7 @@ impl<'a> ApiRequest<'a> {
 pub struct GitHubClient {
     http: reqwest::Client,
     base: Url,
+    pub(super) dotcom: bool,
 }
 
 /// An `http(s)` URL without credentials, query or fragment. A path prefix
@@ -107,7 +108,8 @@ impl GitHubClient {
             .timeout(timeout)
             .build()
             .map_err(|_| GitHubApiError::Transport("cannot build the HTTP client".into()))?;
-        Ok(Self { http, base })
+        let dotcom = base.as_str() == "https://api.github.com/";
+        Ok(Self { http, base, dotcom })
     }
     pub fn base(&self) -> &Url {
         &self.base
@@ -220,6 +222,20 @@ impl GitHubClient {
         if let (Some(budget), GitHubApiError::Retryable { reset_at }) = (&mut budget, &error) {
             budget.retry_after(*reset_at, Utc::now());
         }
+        // A denied request or quota hold must never be read as an empty
+        // ruleset. Only the exact subscription response on the first page
+        // of this GitHub.com endpoint is eligible for further verification.
+        if self.dotcom && get && api.path.contains("/rules/branches/")
+            && api.query.contains(&("page","1"))
+            && matches!(error, GitHubApiError::Status { status: 403, .. })
+            && serde_json::from_slice::<serde_json::Value>(&bytes).is_ok_and(|v| v==serde_json::json!({
+                "message":"Upgrade to GitHub Pro or make this repository public to enable this feature.",
+                "documentation_url":"https://docs.github.com/rest/repos/rules#get-rules-for-a-branch",
+                "status":"403"
+            }))
+        {
+            return Err(GitHubApiError::RulesUnavailable);
+        }
         Err(error)
     }
 }
@@ -228,7 +244,8 @@ impl GitHubClient {
     /// One GraphQL request (`POST /graphql`; `/api/graphql` beside a GitHub
     /// Enterprise `/api/v3` base), its `data` decoded as `T`. GraphQL reports
     /// a refusal in `errors` with status 200: a rate limit comes back as
-    /// `retryable`, `NOT_FOUND` as `not_found`, anything else as `invalid`
+    /// `retryable`, `NOT_FOUND` as `not_found`, `FORBIDDEN` as status 403,
+    /// anything else as `invalid`
     /// with GitHub's messages.
     pub async fn graphql<T: DeserializeOwned>(
         &self,
@@ -270,6 +287,10 @@ impl GitHubClient {
             return Err(match error["type"].as_str() {
                 Some("RATE_LIMITED") => GitHubApiError::Retryable { reset_at: None },
                 Some("NOT_FOUND") => GitHubApiError::NotFound,
+                Some("FORBIDDEN") => GitHubApiError::Status {
+                    status: 403,
+                    message: message(&bytes),
+                },
                 _ => GitHubApiError::Invalid {
                     message: message(&bytes),
                 },

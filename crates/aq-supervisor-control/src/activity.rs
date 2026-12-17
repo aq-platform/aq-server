@@ -87,6 +87,11 @@ impl ActionFact {
     pub fn from_row(row: &Value) -> Option<Self> {
         let completion = match row.pointer("/target/exit_code") {
             None => Completion::NotTracked,
+            Some(Value::Null)
+                if row["command"] == "host.exec" && row["target"]["status"] != "running" =>
+            {
+                Completion::Exited(-1)
+            }
             Some(Value::Null) => Completion::Running,
             Some(code) => Completion::Exited(code.as_i64().unwrap_or(-1)),
         };

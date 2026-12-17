@@ -67,7 +67,8 @@ impl Service {
         actor: Uuid,
         handle: Option<Uuid>,
     ) -> Result<Vec<DecisionView>> {
-        let ops = Operations(&self.namespace);
+        let namespace = self.execution_namespace();
+        let ops = Operations(&namespace);
         let mut tx = self.tx().await?;
         Self::owner(&mut tx, actor).await?;
         ops.require_project_workspace(&mut *tx).await?;
@@ -85,13 +86,29 @@ impl Service {
         choice: &str,
         note: Option<&str>,
     ) -> Result<HostResult> {
-        let ops = Operations(&self.namespace);
-        ops.require_project_workspace(&self.pool).await?;
+        let namespace = self.execution_namespace();
+        let ops = Operations(&namespace);
+        if !cfg!(feature = "scoped_playbooks") {
+            ops.require_project_workspace(&self.pool).await?;
+        }
         let op = self
             .load_operation(&self.pool, handle)
             .await?
             .filter(|op| self.profile.is_host2() && op.command == "decision.request")
             .ok_or(Error::Forbidden)?;
+        let mut contextual = self.clone();
+        if cfg!(feature = "scoped_playbooks") {
+            contextual.execution_project = op.request["_aq_project_id"]
+                .as_str()
+                .and_then(|p| p.parse().ok());
+        }
+        if cfg!(feature = "scoped_playbooks") {
+            contextual.execution_workspace = Some(
+                self.inspection_namespace(contextual.execution_project)
+                    .await?
+                    .workspace_id,
+            );
+        }
         let request: DecisionRequest = serde_json::from_value(op.request.clone())?;
         if !request.permits(actor) {
             return Err(Error::Forbidden);
@@ -109,13 +126,13 @@ impl Service {
             note,
         };
         answer.validate(&request)?;
-        let task = self.decision_comment_target(&request, note).await?;
+        let task = contextual.decision_comment_target(&request, note).await?;
         let decision = PendingDecision {
             operation: op,
             request,
             comment: task,
         };
-        self.save_answer(answer, decision).await
+        contextual.save_answer(answer, decision).await
     }
     async fn save_answer(
         &self,
@@ -124,7 +141,7 @@ impl Service {
     ) -> Result<HostResult> {
         let mut tx = self.tx().await?;
         Self::owner(&mut tx, answer.actor).await?;
-        Operations(&self.namespace)
+        Operations(&self.execution_namespace())
             .require_project_workspace(&mut *tx)
             .await?;
         self.namespace_locked(&mut tx).await?;
@@ -152,7 +169,7 @@ impl Service {
                 &mut tx,
                 id,
                 aq_task_comments::Thread {
-                    project_id: self.namespace.project_id,
+                    project_id: self.project_id(),
                     task_id,
                 },
                 &aq_task_comments::Author::Owner {
@@ -178,7 +195,7 @@ impl Service {
                     if self
                         .ports()?
                         .graph
-                        .node(self.namespace.workspace_id, id)
+                        .node(self.workspace_id(), id)
                         .await?
                         .is_some_and(|node| node["kind"] == "task" && node["deleted"] != true) =>
                 {

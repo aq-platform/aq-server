@@ -233,6 +233,11 @@ impl CapabilitySources<'_> {
                 a.owner,
                 "Project inspection requires an owner account",
             ),
+            capability(
+                "projects.register",
+                a.owner,
+                "Adding projects requires an owner account",
+            ),
             // `project.delete` through the command surface (Settings).
             capability(
                 "project.delete",
@@ -248,7 +253,7 @@ impl CapabilitySources<'_> {
             ),
         ]
     }
-    fn decisions(&self) -> [Capability; 7] {
+    fn decisions(&self) -> [Capability; 8] {
         let a = self.auth;
         let mounted = self.mounted;
         let reviews = a.owner && mounted.reviews;
@@ -284,6 +289,11 @@ impl CapabilitySources<'_> {
                 // `question.answer` is a dashboard-actions-1 kind, gated with `dashboard.actions`.
                 questions,
                 "Answering agent questions requires an owner account and dashboard actions",
+            ),
+            capability(
+                "questions.dismiss",
+                questions && aq_supervisor_control::read::acting_supervisor().is_none(),
+                "Dismissing supervisor questions requires an owner account",
             ),
             capability(
                 // Items carry `options`, `selected_option_id` and `result`; the

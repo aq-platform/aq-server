@@ -23,7 +23,29 @@ const STDERR_BYTES: usize = 65_536;
 const STDOUT_BYTES: usize = 1_048_576;
 
 #[derive(Clone, Debug, Default)]
-pub struct Plugins(BTreeMap<String, Plugin>);
+pub struct Plugins {
+    servers: BTreeMap<String, Plugin>,
+    dashboards: BTreeMap<String, Dashboard>,
+}
+
+/// Dashboard metadata is deliberately separate from fingerprinted command contracts.
+#[derive(Clone, Debug)]
+pub struct Dashboard {
+    pub name: String,
+    pub version: String,
+    pub entry: PathBuf,
+    pub host_api: u64,
+    pub commands: Vec<String>,
+    pub directory: PathBuf,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DashboardManifest {
+    entry: PathBuf,
+    host_api: u64,
+    commands: Vec<String>,
+}
 
 #[derive(Clone, Debug)]
 pub struct Plugin {
@@ -41,9 +63,10 @@ struct Manifest {
     name: String,
     version: String,
     protocol: String,
-    exe: PathBuf,
-    contracts: PathBuf,
-    notes: PathBuf,
+    exe: Option<PathBuf>,
+    contracts: Option<PathBuf>,
+    notes: Option<PathBuf>,
+    dashboard: Option<DashboardManifest>,
     #[serde(default)]
     secrets: Vec<String>,
     bindings: Option<PathBuf>,
@@ -93,7 +116,7 @@ impl Plugins {
                 return Self::default();
             }
         };
-        let mut installed = BTreeMap::new();
+        let mut installed = Self::default();
         for entry in entries {
             let Ok(entry) = entry else {
                 tracing::warn!("cannot read playbook plugin directory entry");
@@ -110,23 +133,34 @@ impl Plugins {
             if !entry.path().is_dir() {
                 continue;
             }
-            match Plugin::load(&name, &entry.path(), &PluginStorage { state_root, vault }) {
-                Ok((plugin, version)) => {
-                    tracing::info!(plugin = %name, %version, "playbook plugin loaded");
-                    installed.insert(name, plugin);
+            match load_package(&name, &entry.path(), &PluginStorage { state_root, vault }) {
+                Ok((server, dashboard)) => {
+                    if let Some(server) = server {
+                        installed.servers.insert(name.clone(), server);
+                    }
+                    if let Some(dashboard) = dashboard {
+                        installed.dashboards.insert(name, dashboard);
+                    }
                 }
-                Err(reason) => tracing::warn!(plugin = %name, %reason, "playbook plugin refused"),
+                Err(reason) => tracing::warn!(plugin = %name, %reason, "plugin refused"),
             }
         }
-        Self(installed)
+        installed
     }
 
+    /// Callable server parts; dashboard-only and refused overlays are absent.
     pub fn get(&self, name: &str) -> Option<&Plugin> {
-        self.0.get(name)
+        self.servers.get(name)
     }
 
+    /// Dashboard parts, with command lists filtered by the startup overlay.
+    pub fn dashboards(&self) -> impl Iterator<Item = &Dashboard> {
+        self.dashboards.values()
+    }
+
+    /// Compose once at startup and share this returned discovery with both callers.
     pub fn overlay(mut self, mut registry: Registry) -> (Self, Registry) {
-        self.0.retain(|name, plugin| {
+        self.servers.retain(|name, plugin| {
             match registry.with_extensions(std::slice::from_ref(&plugin.extension)) {
                 Ok(composed) => {
                     registry = composed;
@@ -134,6 +168,9 @@ impl Plugins {
                 }
                 Err(error) => {
                     tracing::warn!(plugin = %name, %error, "playbook plugin overlay refused");
+                    if let Some(dashboard) = self.dashboards.get_mut(name) {
+                        dashboard.commands.clear();
+                    }
                     false
                 }
             }
@@ -204,12 +241,17 @@ impl Package<'_> {
     }
     fn extension(&self, manifest: &Manifest) -> Result<CatalogExtension, String> {
         let registry: Registry = self
-            .file(&manifest.contracts)
+            .file(
+                manifest
+                    .contracts
+                    .as_deref()
+                    .ok_or("missing plugin contracts")?,
+            )
             .and_then(|p| fs::read(p).ok())
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .ok_or("invalid plugin registry")?;
         let notes: Value = self
-            .file(&manifest.notes)
+            .file(manifest.notes.as_deref().ok_or("missing plugin notes")?)
             .and_then(|p| fs::read(p).ok())
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .ok_or("invalid plugin notes")?;
@@ -240,21 +282,71 @@ fn secret_paths(vault: &Path, entries: Vec<String>) -> Result<BTreeMap<String, P
     Ok(secrets)
 }
 
+fn load_package(
+    name: &str,
+    package: &Path,
+    storage: &PluginStorage<'_>,
+) -> Result<(Option<Plugin>, Option<Dashboard>), String> {
+    let manifest = Manifest::read(package, name)?;
+    let files = Package(package);
+    let server = match (&manifest.exe, &manifest.contracts, &manifest.notes) {
+        (Some(exe), Some(_), Some(_)) => Some(Plugin::load(&manifest, &files, storage, exe)?),
+        (None, None, None) => None,
+        _ => return Err("exe, contracts and notes must be all present or all absent".into()),
+    };
+    if server.is_none() && manifest.dashboard.is_none() {
+        return Err("plugin has neither server nor dashboard part".into());
+    }
+    let dashboard = if let Some(dashboard) = manifest.dashboard {
+        if !relative_path(&dashboard.entry)
+            || !dashboard.entry.starts_with("dashboard")
+            || dashboard.entry.components().count() < 2
+            || dashboard.host_api == 0
+        {
+            return Err("invalid dashboard entry or host_api".into());
+        }
+        if dashboard.commands.iter().any(|command| {
+            command_plugin(command) != Some(name)
+                || !server
+                    .as_ref()
+                    .is_some_and(|p| p.registry().commands.contains_key(command))
+        }) {
+            return Err("dashboard command absent from plugin registry".into());
+        }
+        if files.file(&dashboard.entry).is_none() {
+            tracing::warn!(plugin = %name, "plugin dashboard entry unavailable; dropping dashboard part");
+            None
+        } else {
+            Some(Dashboard {
+                name: name.into(),
+                version: manifest.version.clone(),
+                entry: dashboard.entry,
+                host_api: dashboard.host_api,
+                commands: dashboard.commands,
+                directory: package.join("dashboard"),
+            })
+        }
+    } else {
+        None
+    };
+    tracing::info!(plugin = %name, version = %manifest.version, "plugin loaded");
+    Ok((server, dashboard))
+}
+
 impl Plugin {
     fn load(
-        name: &str,
-        package: &Path,
+        manifest: &Manifest,
+        files: &Package<'_>,
         storage: &PluginStorage<'_>,
-    ) -> Result<(Self, String), String> {
-        let manifest = Manifest::read(package, name)?;
-        let files = Package(package);
-        let exe = files.executable(&manifest.exe)?;
-        let extension = files.extension(&manifest)?;
+        exe: &Path,
+    ) -> Result<Self, String> {
+        let exe = files.executable(exe)?;
+        let extension = files.extension(manifest)?;
         let vault = storage
             .vault
             .canonicalize()
             .map_err(|_| "plugin vault unavailable")?;
-        let secrets = secret_paths(&vault, manifest.secrets)?;
+        let secrets = secret_paths(&vault, manifest.secrets.clone())?;
         if manifest
             .bindings
             .as_ref()
@@ -262,18 +354,15 @@ impl Plugin {
         {
             return Err("invalid plugin bindings path".into());
         }
-        let state_dir = storage.prepare(name)?;
-        Ok((
-            Self {
-                extension,
-                exe,
-                state_dir,
-                secrets,
-                bindings: manifest.bindings,
-                vault,
-            },
-            manifest.version,
-        ))
+        let state_dir = storage.prepare(&manifest.name)?;
+        Ok(Self {
+            extension,
+            exe,
+            state_dir,
+            secrets,
+            bindings: manifest.bindings.clone(),
+            vault,
+        })
     }
 
     pub fn registry(&self) -> &Registry {
@@ -483,4 +572,37 @@ pub struct Response {
 pub struct ProducedEvent {
     name: String,
     payload: Value,
+}
+
+/// The contract failure that makes a plugin response invalid for either caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum OutputError {
+    #[error("unknown plugin outcome")]
+    UnknownOutcome,
+    #[error("plugin output does not match outcome schema")]
+    Schema,
+    #[error("plugin output is not canonical JSON")]
+    Canonical,
+    #[error("plugin output exceeds command payload budget")]
+    PayloadBudget,
+}
+
+/// Validate outcome/output only. Playbook event validation remains with its caller;
+/// dashboard callers can drop events without changing output validation.
+pub fn validate_output(
+    command: &CommandContract,
+    outcome: &str,
+    output: &Value,
+) -> Result<(), OutputError> {
+    command
+        .outcomes
+        .get(outcome)
+        .ok_or(OutputError::UnknownOutcome)?
+        .validate(output)
+        .map_err(|_| OutputError::Schema)?;
+    let bytes = crate::model::canonical_bytes(output).map_err(|_| OutputError::Canonical)?;
+    if bytes.len() > command.max_payload_bytes {
+        return Err(OutputError::PayloadBudget);
+    }
+    Ok(())
 }

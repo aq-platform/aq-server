@@ -69,7 +69,6 @@ impl Principal {
                     reference,
                     revision: *revision,
                 };
-                #[cfg(feature = "research_loops")]
                 if let Some(stored) = effective::stored_record_locked(state, tx, *project).await? {
                     return policy.require_match(&stored, *project);
                 }

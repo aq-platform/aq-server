@@ -2,7 +2,7 @@
 //! task work read and the route history.
 use super::{enabled, history};
 use crate::{AppState, authz::RequireOwner, error::AppError};
-use aq_routing::{CompactRoute, Placement, ProviderIntent, Route};
+use aq_routing::{Placement, visibility};
 use axum::{
     Json, Router,
     extract::{Path, State},
@@ -68,37 +68,35 @@ async fn routes(
     Path(task): Path<Uuid>,
 ) -> Result<Json<Value>, AppError> {
     let items = history(&state.store.pool, task).await?;
-    let items: Vec<Value> = (items.iter())
-        .map(|r| json!({"sequence":r.sequence,"at_ms":r.at_ms,"route":r.route.as_ref().map(history_route)}))
-        .collect();
-    let mut body = json!({"items":items});
-    // Why routing left the task without a route, while that holds.
+    let mut body = json!({"items":items.iter().map(visibility::history_item).collect::<Vec<_>>()});
     if let Some(unrouted) = super::unrouted(&state.store.pool, task).await? {
         body["unrouted"] = unrouted;
+    } else if let Some(current) = items.first().filter(|item| item.route.is_some())
+        && let Some(selection) =
+            current_selection(&state.store.pool, task, current.sequence).await?
+    {
+        body["selection"] = selection;
     }
     Ok(Json(body))
 }
 
-fn history_route(route: &Route) -> Value {
-    let mut view = json!(route);
-    view["provider_intent"] = json!(ProviderIntent::Any);
-    view["prefer_providers"] = json!(route.providers);
-    view["prefer_harnesses"] = json!(aq_routing::preferred_harnesses(
-        &route.prefer,
-        &route.harnesses
-    ));
-    view
-}
-
-fn compact(route: &CompactRoute) -> Value {
-    let mut view = json!({"class":route.c,"harnesses":route.h,"providers":route.p,"prefer":route.pf,
-        "prefer_providers":route.p,"prefer_harnesses":route.preferred_harnesses(),
-        "lane":route.l,"provider_intent":ProviderIntent::Any,"source":route.s,"policy_digest":route.d});
-    // The human-graph schema lists `balancing` as optional: only a route that carries a policy shows it.
-    if let Some(balancing) = &route.balancing {
-        view["balancing"] = json!(balancing);
-    }
-    view
+/// Only an actual, still-held launch can report a selection. Neither the
+/// latest decision by time nor a replay with matching limits identifies a
+/// route. Require the exact sequence and the same task/project/workspace.
+async fn current_selection(
+    pool: &sqlx::PgPool,
+    task: Uuid,
+    sequence: u64,
+) -> Result<Option<Value>, AppError> {
+    let row: Option<(Uuid, Value)> = sqlx::query_as(include_str!("current_selection.sql"))
+        .bind(task)
+        .bind(sequence as i64)
+        .fetch_optional(pool)
+        .await
+        .map_err(super::db)?;
+    Ok(row.and_then(|(attempt, sealed)| {
+        visibility::selection(sequence, &attempt.to_string(), &sealed)
+    }))
 }
 
 /// The `routing` object of the work read for `node` (a task of `record`'s project whose
@@ -121,7 +119,7 @@ pub(crate) async fn view(
     Ok(Some(match Placement::of(true, on, &node["metadata"], 0) {
         Placement::Routed(route) => {
             let since = (history(pool, task).await?.first()).map_or(updated, |r| r.at_ms);
-            json!({"state":"routed","route":compact(&route),"since_ms":since})
+            json!({"state":"routed","route":visibility::compact(&route),"since_ms":since})
         }
         Placement::Wait | Placement::Reroute if on && ready_state == "ready" => {
             json!({"state":"waiting","since_ms":updated})

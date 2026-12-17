@@ -55,7 +55,6 @@ impl ProjectPolicy {
         Ok(())
     }
 
-    #[cfg(feature = "research_loops")]
     fn stored_record(&self, revision: u64) -> Result<ProjectPolicyRecord, String> {
         let anchor = aq_selection::digest(&("aq.stored-project-execution/v1", self))
             .map_err(|_| "stored project policy digest")?;

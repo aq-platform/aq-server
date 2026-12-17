@@ -192,7 +192,8 @@ async fn admit(
     // Cross-attempt UUID reuse and same-attempt concurrent admission are fenced.
     aq_agent_grants::store::lock_operation(&mut tx, op).await?;
     let typed: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM dashboard_operations WHERE operation_id=$1)",
+        "SELECT EXISTS(SELECT 1 FROM dashboard_operations WHERE operation_id=$1)
+             OR EXISTS(SELECT 1 FROM task_workspace_request_operations WHERE operation_id=$1)",
     )
     .bind(op)
     .fetch_one(&mut *tx)
@@ -252,6 +253,13 @@ async fn agent_get(
     let mut tx = state.store.pool.begin().await?;
     let p = authenticate_locked(&state, &headers, &mut tx).await?;
     let attempt = id(&p.binding, "attempt_id")?;
+    if let Some(receipt) = super::workspace::operation::lookup(&mut tx, attempt, op).await? {
+        if p.expires <= now(&state) {
+            return Err(Error("session_expired"));
+        }
+        tx.commit().await?;
+        return Ok(ok(receipt));
+    }
     let row =
         sqlx::query("SELECT * FROM agent_graph_operations WHERE operation_id=$1 AND attempt_id=$2")
             .bind(op)

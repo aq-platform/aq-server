@@ -2,8 +2,8 @@
 //! its task's content, not its scheduling metadata: an owner's priority or
 //! route edit while the result is in delivery moves the Graph version, and
 //! must not strand the result with `graph_version_conflict`. A genuine content
-//! edit (title, body, acceptance criteria, dependencies) still keeps the
-//! attempt's pinned version, which Graph then refuses as before.
+//! edit keeps the pinned version. A verified merge can also wait for
+//! prerequisites added during delivery without issuing a stale write.
 use super::*;
 use aq_admission::{Digest, TaskRevision};
 
@@ -33,31 +33,42 @@ pub(crate) async fn retained_context(
     serde_json::from_slice(&retained.bytes).ok()
 }
 
-/// The current revision of `pinned`'s task when only its scheduling metadata
-/// moved since the attempt started, else `pinned`. Read outside every lock;
-/// the completion's compare-and-set on the returned version fences a content
-/// edit that lands after this read.
+/// Read Graph outside all locks. None leaves a verified merge pending until
+/// Graph confirms the added prerequisites. The eventual write still uses CAS.
 pub(super) async fn expected_revision(
     state: &AppState,
     pinned: &TaskRevision,
     original: Option<&Value>,
-) -> TaskRevision {
-    let rebased = async {
-        let rt = state.agent_access.as_deref()?;
-        let original = original?;
-        let read = rt.scheduling_context_latest(pinned, state);
-        let current = tokio::time::timeout(std::time::Duration::from_secs(3), read)
-            .await
-            .ok()?
-            .ok()?;
-        aq_profiled_state::task_content::rebased(pinned, original, &current)
+    exact_merge: bool,
+) -> Option<TaskRevision> {
+    use crate::agent_access::scheduling::SchedulingReadError::Unavailable;
+    use aq_profiled_state::task_content::{CompletionChange, completion_change};
+    let Some((rt, original)) = state.agent_access.as_deref().zip(original) else {
+        return Some(pinned.clone());
+    };
+    let read = rt.scheduling_context_latest(pinned, state);
+    let current = match tokio::time::timeout(std::time::Duration::from_secs(3), read).await {
+        Ok(Ok(current)) => current,
+        Err(_) | Ok(Err(Unavailable)) if exact_merge => return None,
+        _ => return Some(pinned.clone()),
+    };
+    match completion_change(pinned, original, &current) {
+        Some(CompletionChange::Metadata) => {}
+        Some(CompletionChange::AddedPrerequisites) if exact_merge => {
+            match rt
+                .scheduling_readiness_current(&current.revision, state.clock.as_ref())
+                .await
+            {
+                Ok(blockers) if blockers.ready && blockers.total > 0 => {}
+                Ok(_) | Err(Unavailable) => return None,
+                Err(_) => return Some(pinned.clone()),
+            }
+        }
+        _ => return Some(pinned.clone()),
     }
-    .await;
-    if let Some(current) = &rebased {
-        tracing::info!(task = %pinned.task_id, pinned = pinned.version, current = current.version,
-            "only scheduling metadata changed since the attempt started; completing at the current Graph version");
-    }
-    rebased.unwrap_or_else(|| pinned.clone())
+    tracing::info!(task = %pinned.task_id, pinned = pinned.version, current = current.revision.version,
+        "completing unchanged work at the current Graph version");
+    Some(current.revision)
 }
 
 /// `observed` when it is a later revision of the result's own task, else

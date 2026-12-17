@@ -14,10 +14,12 @@ use uuid::Uuid;
 
 mod agent;
 mod harnesses;
+pub mod hosted;
 pub use harnesses::{Running, boot_adapter, listed};
 pub mod commands;
 pub mod git;
 mod store;
+pub use store::admitted_definition;
 pub mod worker;
 
 /// What the boot config holds: each definition's exact reference and body,
@@ -163,6 +165,13 @@ impl<'a> Catalog<'a> {
         let provided = self.provides(&exact);
         services.iter().all(|service| provided.contains(service))
     }
+    /// Whether the inventory names the admitted definition, including its digest.
+    pub fn is_admitted(&self, environment: &str, listed: &ArtifactRef) -> bool {
+        self.admitted(environment)
+            .and_then(harnesses::reference)
+            .as_ref()
+            == Some(listed)
+    }
     /// The platform text the admitted version of `environment` carries; none
     /// for a boot environment, whose text the server ships.
     pub fn platform_text(&self, environment: &str) -> Option<&str> {
@@ -191,66 +200,147 @@ fn matches(admitted: &Admitted, environment: &str) -> bool {
     }
 }
 
-/// Capabilities provided by environments that an unexpired worker inventory
-/// lists and this project permits. Match exact versions before reading provides.
-pub async fn live_services(
-    pool: &PgPool,
-    catalog: &Catalog<'_>,
-    binding: &ProjectBinding,
-    now_ms: i64,
-) -> sqlx::Result<std::collections::BTreeSet<String>> {
-    let environments: Vec<String> = sqlx::query_scalar(
-        "SELECT DISTINCT (h#>>'{environment,id}')||'@'||(h#>>'{environment,version}')
-         FROM intelligence_node_snapshots s,
-              jsonb_array_elements(s.snapshot->'harnesses') h
-         WHERE (s.snapshot->>'expires_at_ms')::bigint > $1",
-    )
-    .bind(now_ms)
-    .fetch_all(pool)
-    .await?;
-    Ok(environments
-        .iter()
-        .filter(|environment| {
-            binding.allowed_environments.iter().any(|allowed| {
-                allowed == *environment
-                    || environment
-                        .split_once('@')
-                        .is_some_and(|(id, _)| id == allowed)
-            })
-        })
-        .flat_map(|environment| catalog.provides(environment))
+/// Eligibility for choosing a live environment. A busy worker may serve the
+/// task later. Registration, boot, project access and offer holds matter now.
+#[derive(Clone, Copy)]
+pub struct WorkerScope<'a> {
+    pub binding: &'a ProjectBinding,
+    pub projects: &'a aq_project_policy::ProjectConfig,
+    pub offline_after_secs: u64,
+    pub harnesses: Option<&'a [String]>,
+}
+
+struct Entry {
+    node: Uuid,
+    boot: Uuid,
+    harness: Value,
+}
+
+async fn inventory(pool: &PgPool, scope: WorkerScope<'_>, now_ms: i64) -> sqlx::Result<Vec<Value>> {
+    Ok(entries(pool, scope, now_ms)
+        .await?
+        .into_iter()
+        .map(|entry| entry.harness["environment"].clone())
         .collect())
 }
 
-/// Whether some node with an unexpired inventory lists a definition of
-/// `environment` (`name` or `name@version`) whose exact digest the catalog
-/// holds and which provides every one of `services`.
+async fn entries(pool: &PgPool, scope: WorkerScope<'_>, now_ms: i64) -> sqlx::Result<Vec<Entry>> {
+    let cutoff = now_ms.saturating_sub(
+        i64::try_from(scope.offline_after_secs)
+            .unwrap_or(i64::MAX)
+            .saturating_mul(1000),
+    );
+    let mut db = pool.acquire().await?;
+    let rows: Vec<(Uuid, Uuid, Value)> = sqlx::query_as(
+        "SELECT n.id, s.boot_id, s.snapshot->'harnesses'
+         FROM intelligence_node_snapshots s
+         JOIN nodes n ON n.id=s.node_id
+         JOIN execution_nodes e ON e.node_id=n.id AND e.state#>>'{identity,boot_id}'=s.boot_id::text
+         WHERE n.revoked_at IS NULL AND n.last_seen_at >= to_timestamp($2::bigint / 1000.0)
+           AND s.snapshot#>>'{target,kind}'='worker'
+           AND s.snapshot#>>'{target,node_id}'=n.id::text
+           AND s.snapshot#>>'{target,boot_id}'=s.boot_id::text
+           AND (s.snapshot->>'observed_at_ms')::bigint <= $1
+           AND (s.snapshot->>'expires_at_ms')::bigint > $1",
+    )
+    .bind(now_ms)
+    .bind(cutoff)
+    .fetch_all(&mut *db)
+    .await?;
+    let mut listed = Vec::new();
+    for (node, boot, harnesses) in rows {
+        if !scope.binding.eligible_node(scope.projects, node)
+            || aq_machine_control::offer_hold(&mut db, node)
+                .await
+                .map_err(|_| sqlx::Error::Protocol("cannot verify worker eligibility".into()))?
+                .is_some()
+        {
+            continue;
+        }
+        for h in harnesses.as_array().into_iter().flatten() {
+            if scope
+                .harnesses
+                .is_none_or(|allowed| allowed.iter().any(|name| h["harness"] == *name))
+            {
+                listed.push(Entry {
+                    node,
+                    boot,
+                    harness: h.clone(),
+                });
+            }
+        }
+    }
+    Ok(listed)
+}
+
+/// Capabilities provided by environments that an unexpired worker inventory
+/// lists and this project permits. Require the exact definition digest, as placement does.
+pub async fn live_services(
+    pool: &PgPool,
+    catalog: &Catalog<'_>,
+    scope: WorkerScope<'_>,
+    now_ms: i64,
+) -> sqlx::Result<std::collections::BTreeSet<String>> {
+    let binding = scope.binding;
+    let environments = inventory(pool, scope, now_ms).await?;
+    Ok(environments
+        .into_iter()
+        .filter_map(|value| serde_json::from_value::<ArtifactRef>(value).ok())
+        .filter(|listed| catalog.definition(listed).is_some())
+        .filter_map(|listed| {
+            let id = listed.id.as_str();
+            let exact = format!("{id}@{}", listed.version.as_str());
+            binding
+                .allowed_environments
+                .iter()
+                .any(|allowed| allowed == id || allowed == &exact)
+                .then_some(exact)
+        })
+        .flat_map(|environment| catalog.provides(&environment))
+        .collect())
+}
+
+/// Whether another eligible worker carries the requested definition and a
+/// compatible harness together. The polling worker is checked again at offer.
 pub async fn served(
     pool: &PgPool,
     catalog: &Catalog<'_>,
+    scope: WorkerScope<'_>,
     environment: &str,
     services: &[String],
     now_ms: i64,
-) -> bool {
-    let listed: Vec<Value> = match sqlx::query_scalar(
-        "SELECT DISTINCT h->'environment'
-         FROM intelligence_node_snapshots s, jsonb_array_elements(s.snapshot->'harnesses') h
-         WHERE (s.snapshot->>'expires_at_ms')::bigint > $2
-           AND $1 IN (h#>>'{environment,id}',
-                      (h#>>'{environment,id}')||'@'||(h#>>'{environment,version}'))",
-    )
-    .bind(environment)
-    .bind(now_ms)
-    .fetch_all(pool)
-    .await
-    {
-        Ok(listed) => listed,
-        Err(_) => return false,
-    };
-    listed.into_iter().any(|reference| {
-        serde_json::from_value::<ArtifactRef>(reference)
-            .is_ok_and(|reference| catalog.serves(&reference, services))
-    })
+) -> sqlx::Result<bool> {
+    Ok(inventory(pool, scope, now_ms)
+        .await?
+        .into_iter()
+        .any(|value| {
+            serde_json::from_value::<ArtifactRef>(value).is_ok_and(|reference| {
+                (reference.id.as_str() == environment
+                    || format!("{}@{}", reference.id.as_str(), reference.version.as_str())
+                        == environment)
+                    && (services.is_empty() || catalog.serves(&reference, services))
+            })
+        }))
+}
+
+async fn live_fits(
+    pool: &PgPool,
+    catalog: &Catalog<'_>,
+    scope: WorkerScope<'_>,
+    required: &[String],
+    now_ms: i64,
+) -> sqlx::Result<std::collections::BTreeSet<String>> {
+    let mut fits = std::collections::BTreeSet::new();
+    for definition in inventory(pool, scope, now_ms).await? {
+        if let Ok(listed) = serde_json::from_value::<ArtifactRef>(definition)
+            && catalog.serves(&listed, required)
+        {
+            let id = listed.id.as_str();
+            fits.insert(id.to_owned());
+            fits.insert(format!("{id}@{}", listed.version.as_str()));
+        }
+    }
+    Ok(fits)
 }
 
 /// Spec 0017 §5.4: the default rule of [`env::place`], fed the profile's pin,
@@ -261,15 +351,16 @@ pub async fn served(
 pub async fn place(
     pool: &PgPool,
     catalog: &Catalog<'_>,
-    binding: &ProjectBinding,
+    scope: WorkerScope<'_>,
     pinned: Option<&str>,
     routed: Option<&str>,
-    metadata: &Value,
+    needs: &[String],
     predecessor: Option<Uuid>,
     services: &[String],
     now_ms: i64,
 ) -> Result<(String, bool), OfferRefusal> {
     use aq_role_settings::environments::{listed, ran_in};
+    let binding = scope.binding;
     // A retry keeps its predecessor's environment while a node still lists it.
     // A version every node has moved past (`name@1` after `name@2` replaced it)
     // can never run again, so the retry is placed afresh instead of waiting.
@@ -280,41 +371,34 @@ pub async fn place(
         },
         None => None,
     };
-    // An offline provider must not win over a live alternative just because
-    // both definitions provide the requested service. Live means a node lists
-    // the exact definition (digest included) that provides the services.
-    let mut live = std::collections::BTreeSet::new();
-    if !services.is_empty() {
-        for environment in &binding.allowed_environments {
-            if served(pool, catalog, environment, services, now_ms).await {
-                live.insert(environment.as_str());
-            }
-        }
-    }
+    let anchor = kept.as_deref().or(routed);
+    let fixed = || env::FixedEnvironments {
+        pinned,
+        kept: anchor,
+    };
+    let free = pinned.is_none() && anchor.is_none();
+    // Only a workspace service can justify changing a fixed environment.
+    // When placement is free, prefer a live definition covering every label.
+    // Use one inventory read across the project's allowed environments.
+    let required = if free { needs } else { services };
+    let live = if required.is_empty() {
+        None
+    } else {
+        live_fits(pool, catalog, scope, required, now_ms).await.ok()
+    };
     let provides = |e: &str| {
         let mut labels = catalog.provides(e);
-        if !services.is_empty() && !live.contains(e) {
-            labels.retain(|label| !services.contains(label));
+        if live.as_ref().is_some_and(|set| !set.contains(e)) {
+            labels.retain(|label| !required.contains(label));
         }
         labels
     };
-    let needs = env::needs(metadata);
-    let fixed = || env::FixedEnvironments {
-        pinned,
-        kept: kept.as_deref().or(routed),
-    };
-    let placed = env::place_with_services(binding, fixed(), &needs, services, provides);
-    // With no live provider, the task is still placed in the environment that
-    // provides its services, so it waits for a node that runs it
-    // (`no_node_has_environment`) instead of running without them.
-    let placed = match placed {
-        Err(missing) if missing.missing.iter().any(|label| services.contains(label)) => {
-            let provides = |e: &str| catalog.provides(e);
-            env::place_with_services(binding, fixed(), &needs, services, provides)
-                .map_err(|_| missing)
-        }
-        placed => placed,
-    };
+    // No complete live match: retain the catalog's actual missing labels
+    // or wait for the selected definition to appear on a worker.
+    let placed =
+        env::place_with_services(binding, fixed(), needs, services, provides).or_else(|_| {
+            env::place_with_services(binding, fixed(), needs, services, |e| catalog.provides(e))
+        });
     placed.map_err(
         |env::Missing {
              environment,

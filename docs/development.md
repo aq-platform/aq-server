@@ -372,7 +372,7 @@ cargo nextest run --workspace --locked --no-fail-fast
 cargo test --workspace --locked --doc   # nextest skips doctests
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --check
-python3 scripts/build-budget.py
+python3 scripts/check-test-targets.py
 ```
 
 Install nextest once with `cargo install --locked cargo-nextest` (or the

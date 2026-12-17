@@ -134,13 +134,19 @@ pub fn admit_confinement(
             };
             (CandidateState::Unsupported, reason)
         })?;
-        let Some(placement) = placement else {
+        // Node-owned desktop sandboxes do not register a delegated backend.
+        // Their authenticated local route, bundle and model inventory qualify
+        // Ollama. OpenAI still requires delegated placement.
+        if let Some(placement) = placement {
+            check(placement, harness)?;
+        } else if !crate::harness_catalog::advertises_ollama(harness)
+            || harness.ollama_models.is_empty()
+        {
             return Err((
                 CandidateState::Unsupported,
                 "opencode_placement_not_advertised",
             ));
-        };
-        check(placement, harness)?;
+        }
         return require_container(profile, harness);
     }
     if profile.require_container {

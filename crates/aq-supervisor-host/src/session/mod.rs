@@ -232,7 +232,7 @@ impl Controller {
         let since = *self.failing_since.get_or_insert(now);
         let mut message = failure_message(stage, self.failures, since);
         // Fixed text with process IDs only; bounded by the column's 512 bytes.
-        if stage == "stop"
+        if matches!(stage, "stop" | "restart" | "launch")
             && let Some(pending) = &self.stop_pending
         {
             message = format!("{message}: {pending}");
@@ -374,6 +374,7 @@ impl Controller {
     /// success clears an earlier failure's signal.
     pub async fn step(&mut self, now: u64) -> Result<()> {
         self.stage = "control";
+        self.stop_pending = None;
         let outcome = match self.reconcile(now).await {
             Ok(()) => {
                 self.stage = "health";
@@ -651,8 +652,7 @@ impl Controller {
             serde_json::json!({"mode":mode}),
         )
         .await;
-        self.kill_native()?;
-        ensure!(self.stop_proven().await?, "native stop proof pending");
+        ensure!(self.native_stopped().await?, "native stop proof pending");
         let control = self.control().await?;
         write_private(
             &self.home(state).join("goal.md"),
@@ -745,8 +745,7 @@ impl Controller {
             RestartMode::Fresh => "fresh",
         };
         self.stream = None;
-        self.kill_native()?;
-        ensure!(self.stop_proven().await?, "native stop proof pending");
+        ensure!(self.native_stopped().await?, "native stop proof pending");
         self.capture_transcript(&state).await;
         self.lifecycle(
             &state,

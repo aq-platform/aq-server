@@ -57,6 +57,7 @@ type Reply = (u16, Vec<(&'static str, String)>, Value);
 struct Mock {
     seen: Arc<Mutex<Vec<Seen>>>,
     replies: Arc<Mutex<VecDeque<Reply>>>,
+    scripted_catalog: Arc<std::sync::atomic::AtomicBool>,
 }
 impl Mock {
     fn reply(&self, status: u16, headers: Vec<(&'static str, String)>, body: Value) {
@@ -78,6 +79,18 @@ impl Mock {
 }
 async fn handle(State(mock): State<Mock>, request: Request) -> Response {
     let (parts, body) = request.into_parts();
+    if !mock
+        .scripted_catalog
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        let path = parts.uri.path();
+        if path.ends_with("/contents/crates/aq-server/migrations") {
+            return AxStatus::NOT_FOUND.into_response();
+        }
+        if path.ends_with("/contents") {
+            return (AxStatus::OK, "[]").into_response();
+        }
+    }
     let bytes = axum::body::to_bytes(body, 1 << 20).await.unwrap();
     mock.seen.lock().unwrap().push(Seen {
         method: parts.method.to_string(),
@@ -109,7 +122,7 @@ fn queue_look(enabled: bool, entry: Option<&str>, last: Option<(&str, &str, &str
         .map(|(kind, reason, at)| json!({"__typename": kind, "reason": reason, "createdAt": at}))
         .collect();
     json!({"data": {"repository": {"pullRequest": {
-        "id": "PR_7", "isMergeQueueEnabled": enabled,
+        "id": "PR_7", "isDraft": false, "isMergeQueueEnabled": enabled,
         "mergeQueueEntry": entry.map(|state| json!({"state": state})),
         "timelineItems": {"nodes": nodes}
     }}}})
@@ -551,3 +564,46 @@ fn delivery_task_allowlist_narrows_enrolled_projects() {
 }
 
 mod rest_quota;
+
+#[tokio::test]
+async fn central_git_grant_rejects_other_repositories_excess_permissions_and_expiry() {
+    let (app, mock) = app().await;
+    let good = json!({
+        "token":"synthetic",
+        "expires_at":(Utc::now()+Span::hours(1)).to_rfc3339(),
+        "repositories":[{"id":45,"full_name":"acme/widgets"}],
+        "permissions":{"contents":"write","workflows":"write","metadata":"read"}
+    });
+    mock.reply(201, vec![], good.clone());
+    assert!(app.central_git_token("acme", "widgets", 45).await.is_ok());
+    assert_eq!(
+        mock.seen()[0].body,
+        json!({"repository_ids":[45],"permissions":{"contents":"write","workflows":"write"}})
+    );
+    for (field, invalid) in [
+        ("token", json!("not\nprintable")),
+        ("expires_at", json!(Utc::now().to_rfc3339())),
+        (
+            "repositories",
+            json!([{"id":46,"full_name":"acme/widgets"}]),
+        ),
+        ("repositories", json!([{"id":45,"full_name":"acme/other"}])),
+        (
+            "repositories",
+            json!([{"id":45,"full_name":"acme/widgets"},{"id":46,"full_name":"acme/other"}]),
+        ),
+        (
+            "permissions",
+            json!({"contents":"write","administration":"read"}),
+        ),
+        ("permissions", json!({"contents":"read"})),
+    ] {
+        let mut invalid_response = good.clone();
+        invalid_response[field] = invalid;
+        mock.reply(201, vec![], invalid_response);
+        assert!(
+            app.central_git_token("acme", "widgets", 45).await.is_err(),
+            "{field}"
+        );
+    }
+}

@@ -267,7 +267,8 @@ impl AgentAdmission<'_> {
             .map_err(agent_error)?;
         grant_store::lock_operation(tx, operation).await?;
         let legacy: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM agent_graph_operations WHERE operation_id=$1)",
+            "SELECT EXISTS(SELECT 1 FROM agent_graph_operations WHERE operation_id=$1)
+                 OR EXISTS(SELECT 1 FROM task_workspace_request_operations WHERE operation_id=$1)",
         )
         .bind(operation)
         .fetch_one(&mut **tx)

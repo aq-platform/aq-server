@@ -24,6 +24,9 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use uuid::Uuid;
 
+#[path = "environments/hosted_workspace.rs"]
+mod hosted_workspace;
+
 /// The binding allows `confined-worktree`, `web` (node) and `full` (node,
 /// playwright, rust), with `default` as its default environment.
 async fn environments(c: &mut Case, default: &str) {
@@ -97,6 +100,7 @@ async fn refused(c: &mut Case, code: &str) -> Value {
     let (status, body) = poll(c).await;
     assert_eq!(status, 200, "{body}");
     assert!(offered(&body).is_empty(), "{body}");
+    crate::common::native_offer::assembled(c).await;
     let work = full_work(c, c.env.lineage.task_id).await;
     assert_eq!(work["readiness"]["state"], "held", "{work}");
     let reason = work["readiness"]["reasons"][0].clone();
@@ -531,7 +535,7 @@ async fn docker_local(c: &mut Case) -> aq_selection::InstalledHarness {
     let mut intelligence = config.intelligence.as_ref().unwrap().config.clone();
     intelligence.revision += 1;
     intelligence.qualified_harnesses = vec![harness.clone()];
-    config.intelligence = Some(Arc::new(intelligence.load().unwrap()));
+    selection::replace_startup_registry(&mut config, intelligence.load().unwrap());
     env.state.config = Arc::new(config);
     aq_server::profiled_execution::policies::install(&env.state)
         .await
@@ -958,4 +962,66 @@ async fn unofferable_successor_is_not_readmitted_on_repeated_ticks() {
     .await
     .unwrap();
     assert_eq!(attempts, (1, 1), "the predecessor still holds the task");
+}
+
+async fn admit_node_version(c: &Case, harness: &aq_selection::InstalledHarness) {
+    let carried = json!([{"harness": harness.harness, "version": harness.cli_version}]);
+    sqlx::query(
+        r#"INSERT INTO environment_versions(environment_id,version,project_id,template_digest,image,provides,harnesses,warm,admitted_at)
+           VALUES('example.web','2',$1,$2,'registry.example/web@'||$2,'["node"]',$3,'[]',now()+interval '1 second')"#,
+    )
+    .bind(c.env.lineage.project_id)
+    .bind(TEMPLATE)
+    .bind(carried)
+    .execute(&c.env.env.pool)
+    .await
+    .unwrap();
+}
+
+/// The catalog has advanced, but the worker still lists the old definition.
+/// Ordinary task labels must match the exact version, just like services.
+#[tokio::test]
+async fn an_old_inventory_cannot_supply_a_new_task_capability() {
+    let mut c = setup().await;
+    let harness = on_web(&mut c).await;
+    ready(&c, json!([TEMPLATE])).await;
+    republish(&c).await;
+    admit_node_version(&c, &harness).await;
+    needs(&c, &["node"]);
+    let reason = refused(&mut c, "no_node_has_environment").await;
+    assert_eq!(reason["environment"], "example.web");
+    assert!(reason.get("additional_needs").is_none());
+    assert!(
+        reason["message"]
+            .as_str()
+            .unwrap()
+            .contains("provides node")
+    );
+    republish(&c).await;
+    let work = full_work(&c, c.env.lineage.task_id).await;
+    assert_eq!(work["readiness"]["state"], "ready", "{work}");
+    let attempt = offer(&mut c).await;
+    assert_eq!(placed(&c, attempt).await, "example.web");
+}
+
+#[tokio::test]
+async fn unpinned_task_uses_live_fit_when_default_is_offline() {
+    let mut c = setup().await;
+    let harness = on_web(&mut c).await;
+    let env = &mut c.env.env;
+    env.body["allowed_environments"] = json!(["web", "example.web"]);
+    env.body["default_environment"] = json!("web");
+    let body = json!({"operation_id":Uuid::new_v4(),"expected_revision":4,"binding":env.body});
+    let (status, v) =
+        selection::call(&env.app, &selection::path(), Some(body), "owner@localhost").await;
+    assert_eq!(status, 200, "{v}");
+    admit_node_version(&c, &harness).await;
+    ready(&c, json!([TEMPLATE])).await;
+    republish(&c).await;
+    routed(&c, "web", &["node"]);
+    let reason = refused(&mut c, "no_node_has_environment").await;
+    assert_eq!(reason["environment"], "web");
+    needs(&c, &["node"]);
+    let attempt = offer(&mut c).await;
+    assert_eq!(placed(&c, attempt).await, "example.web");
 }

@@ -6,6 +6,31 @@ use super::*;
 const PULL_REQUEST_INTERVENTION: &str = r#"{"type":"object","additionalProperties":false,"required":["operation_id","project_id","number","reason"],"properties":{"operation_id":{"type":"string","format":"uuid","description":"Your ID for this intervention; repeat it to retry safely"},"project_id":{"type":"string","format":"uuid","description":"The project whose onboarded repository holds the pull request"},"number":{"type":"integer","minimum":1,"maximum":1000000000,"description":"The pull request number"},"reason":{"type":"string","minLength":1,"maxLength":2048,"description":"Why; recorded in the audit log"}}}"#;
 
 pub(super) const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        supervisor: Some(Route::post(
+            "/api/v1/commands/host.exec",
+            Body::Local,
+            Params::Inline(
+                r#"{"type":"object","additionalProperties":false,"required":["operation_id","reason","command"],"properties":{"operation_id":{"type":"string","format":"uuid"},"reason":{"type":"string","minLength":1,"maxLength":1024},"command":{"type":"string","minLength":1,"maxLength":8192},"cwd":{"type":"string","maxLength":4096,"description":"Absolute host working directory, or omit for the execution user's home"}}}"#,
+            ),
+        )),
+        ..mutation(
+            "host.exec",
+            "host.exec",
+            TargetRule::Own,
+            "Run a bounded shell command on the AQ host as the dedicated host user. Global supervisor only, off until the owner enables host_exec_enabled in Settings. Supply a reason and operation_id. Repeat the same request to recover its result.",
+        )
+    },
+    owner_write(
+        "observation.transport.recover",
+        "observation.transport.admin",
+        "Record the lost observation sequence range and advance a node's server cursor to its worker's acknowledged cursor. Owner only. Repeat the same operation_id and evidence to retrieve the original receipt.",
+        post_route(
+            "/api/observations/transport/recover",
+            &[],
+            r#"{"type":"object","additionalProperties":false,"required":["operation_id","reason","gap"],"properties":{"operation_id":{"type":"string","format":"uuid"},"reason":{"type":"string","minLength":1,"maxLength":2048},"gap":{"type":"object","additionalProperties":false,"required":["node_id","owner_id","store_id","admitted_boot_id","server_owner_revision","worker_owner_revision","server_through","worker_acknowledged_through"],"properties":{"node_id":{"type":"string","format":"uuid"},"owner_id":{"type":"string","format":"uuid"},"store_id":{"type":"string","format":"uuid"},"admitted_boot_id":{"type":"string","format":"uuid"},"server_owner_revision":{"type":"integer","minimum":2},"worker_owner_revision":{"type":"integer","minimum":2},"server_through":{"type":"integer","minimum":0},"worker_acknowledged_through":{"type":"integer","minimum":0},"retained":{"type":["object","null"],"additionalProperties":false,"required":["first","last"],"properties":{"first":{"type":"integer","minimum":1},"last":{"type":"integer","minimum":1}}}}}}}"#,
+        ),
+    ),
     owner_write("observation.parser.upload", "intelligence.admin", "Stage bounded archive or transcript chunks for parser qualification; actor-bound and retryable by upload_id and byte_offset; returns next_offset", post_route("/api/intelligence/parsers/upload", &[], r#"{"type":"object","additionalProperties":false,"required":["upload_id","kind","byte_offset","data_base64"],"properties":{"upload_id":{"type":"string","format":"uuid"},"kind":{"enum":["archive","transcript"]},"byte_offset":{"type":"integer","minimum":0},"data_base64":{"type":"string","maxLength":32768,"description":"At most 24576 decoded bytes; retry identical bytes at the same offset"}}}"#)),
 
     read("observation.parser.check", "intelligence.admin", TargetRule::Own, "Report parser drift per harness for every enrolled worker revision against the effective catalog; unknown releases require registration").with_owner(Some(post_route("/api/intelligence/parsers/check", &[], r#"{"type":"object","additionalProperties":false,"properties":{},"required":[]}"#))),
@@ -17,7 +42,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     owner_write(
         "source.exports.orphans",
         "source.admin",
-        "List aged pending source reservations without a live owner; defaults to dry run. Set dry_run=false to release the listed reservations. Each call handles at most 64; repeat for further pages",
+        "Reconcile aged orphaned and settled source exports and delete released aq-git bundles. Defaults to dry run. Set dry_run=false to apply. Each pass handles up to 64 releases and 64 pending deletions",
         post_route(
             "/api/source-exports/orphans",
             &[],
@@ -56,34 +81,49 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "Take a pull request of the project's onboarded GitHub repository out of the merge queue with AQ's GitHub App. The pull request stays open. Give a reason to keep in the audit log and the receipt. Running AQ check and merge waits end on the delivery driver's next pass and the playbook holds the result. Retry with the same operation_id (owner or global supervisor)",
         post_route("/api/pull-requests/dequeue", &[], PULL_REQUEST_INTERVENTION),
     ),
-    read(
-        "performance.delivery.show",
-        "dashboard.read",
-        P,
-        "Read the project default or work-class delivery reporting preference",
-    )
-    .with_owner(Some(Route::get(
-        "/api/settings/performance/delivery/{id}",
-        &[("id", "project_id")],
-    ))),
     owner_write(
-        "performance.delivery.set",
-        "project.admin",
-        "Set a delivery reporting preference (single-PR milestone for target merges), or restore inheritance with a null definition",
+        "pull_request.enqueue",
+        "pull_request.admin",
+        "Put an open pull request of the project's onboarded GitHub repository into the merge queue with AQ's GitHub App. Give the full expected head SHA and a reason for the audit log. Refuses a changed head. Retry with the same operation_id (owner or global supervisor)",
         post_route(
-            "/api/settings/performance/delivery/{id}",
-            &[("id", "project_id")],
-            r#"{"type":"object","additionalProperties":false,"required":["project_id","operation_id","expected_revision","definition"],"properties":{"project_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid"},"expected_revision":{"type":"integer","minimum":0},"work_class":{"type":"string","minLength":1,"maxLength":128},"definition":{"oneOf":[{"type":"null"},{"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"enum":["not_tracked","confirmed_completion"]}}},{"type":"object","additionalProperties":false,"required":["kind","repository_id","target_ref"],"properties":{"kind":{"const":"target_branch_merge"},"repository_id":{"type":"string","format":"uuid"},"target_ref":{"type":"string","pattern":"^refs/heads/","maxLength":255}}}]}}}"#,
+            "/api/pull-requests/enqueue",
+            &[],
+            r#"{"type":"object","additionalProperties":false,"required":["operation_id","project_id","number","reason","expected_head_sha"],"properties":{"operation_id":{"type":"string","format":"uuid","description":"Your ID for this intervention; repeat it to retry safely"},"project_id":{"type":"string","format":"uuid","description":"The project whose onboarded repository holds the pull request"},"number":{"type":"integer","minimum":1,"maximum":1000000000,"description":"The pull request number"},"reason":{"type":"string","minLength":1,"maxLength":2048,"description":"Why; recorded in the audit log"},"expected_head_sha":{"type":"string","pattern":"^([0-9a-f]{40}|[0-9a-f]{64})$","description":"The full head commit to enqueue"}}}"#,
         ),
     ),
     owner_write(
+        "task.delivery.hold",
+        "project.admin",
+        "Hold a task before delivery. Publish mode retains the result without publishing it. Queue mode permits a reviewable pull request and requires separate approval before enqueue.",
+        post_route(
+            "/api/projects/{project_id}/tasks/{task_id}/delivery-holds",
+            &[],
+            r#"{"type":"object","additionalProperties":false,"required":["project_id","task_id","operation_id","mode","reason","release_condition"],"properties":{"project_id":{"type":"string","format":"uuid"},"task_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid"},"mode":{"enum":["publish","queue"]},"reason":{"type":"string","minLength":1,"maxLength":2048},"release_condition":{"type":"string","minLength":1,"maxLength":512}}}"#,
+        ),
+    ),
+    owner_write(
+        "task.delivery.release",
+        "project.admin",
+        "Attest that a delivery hold's named condition was met for the exact current result and published pull request head. Give evidence and retry with the same operation ID.",
+        post_route(
+            "/api/projects/{project_id}/tasks/{task_id}/delivery-holds/release",
+            &[],
+            r#"{"type":"object","additionalProperties":false,"required":["project_id","task_id","operation_id","hold_id","result_id","evidence"],"properties":{"project_id":{"type":"string","format":"uuid"},"task_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid"},"hold_id":{"type":"string","format":"uuid"},"result_id":{"type":"string","format":"uuid"},"pull_request":{"type":"integer","minimum":1,"maximum":1000000000},"published_head":{"type":"string","pattern":"^[0-9a-f]{40}([0-9a-f]{24})?$"},"evidence":{"type":"string","minLength":1,"maxLength":2048}}}"#,
+        ),
+    ),
+    read("task.delivery.show", "project.admin", T, "Inspect a task's delivery holds and exact current approval")
+        .with_owner(Some(Route::get(
+            "/api/projects/{project_id}/tasks/{task_id}/delivery-holds",
+            &[("project_id", "project_id"), ("task_id", "task_id")],
+        ))),
+    owner_write(
         "project.set",
         "project.admin",
-        "Create a project or replace its binding (repository, profiles, limits, publication)",
+        "Create a project at expected_revision 0; use settings.set project.<id>.binding for edits",
         post_route(
             "/api/projects/{id}",
             &[("id", "project_id")],
-            r#"{"type":"object","additionalProperties":false,"required":["project_id","operation_id","expected_revision","binding"],"properties":{"project_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"expected_revision":{"type":"integer","minimum":0,"description":"The project's current revision; 0 creates it"},"binding":{"type":"object","description":"The whole binding, as project.show returns it; its project_id must be this project"}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["project_id","operation_id","expected_revision","binding"],"properties":{"project_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"expected_revision":{"type":"integer","minimum":0,"description":"Must be 0 to create; use settings.set project.<id>.binding for edits"},"binding":{"type":"object","description":"The whole binding, as project.show returns it; its project_id must be this project"}}}"#,
         ),
     ),
     owner_write(
@@ -169,7 +209,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     owner_write(
         "attempt.settle_external",
         "attempt.settle_external",
-        "Release a finished retained attempt whose indeterminate or unpublished result is intact on the exact latest synced main SHA. Records the reason and leaves task completion to task.complete. Human review and owner checkpoints keep their holds",
+        "Settle a finished retained attempt from an exact verified PR merge, completing its task even when published or held by delivery policy. For indeterminate or unpublished results intact on the latest synced main, release the claim for task.complete. Human review and owner checkpoints keep their holds",
         post_route(
             "/api/execution/attempts/{id}/external-settlement",
             &[("id", "attempt_id")],
@@ -184,16 +224,6 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             "/api/execution/projects/{project}/attempts/{id}/closed-launch-settlement",
             &[("project", "project_id"), ("id", "attempt_id")],
             r#"{"type":"object","additionalProperties":false,"required":["project_id","attempt_id","operation_id","reason"],"properties":{"project_id":{"type":"string","format":"uuid","description":"The attempt's project"},"attempt_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"reason":{"type":"string","minLength":1,"maxLength":4096,"description":"Why the launch is over, recorded with your identity"}}}"#,
-        ),
-    ),
-    owner_write(
-        "supervisor.set",
-        "supervisor.control",
-        "Turn a supervisor on or off and choose the profile it runs on",
-        post_route(
-            "/api/supervisors/{id}/control",
-            &[("id", "conversation_id")],
-            r#"{"type":"object","additionalProperties":false,"required":["conversation_id","operation_id","expected_revision","enabled"],"properties":{"conversation_id":{"type":"string","format":"uuid","description":"The supervisor's conversation, as supervisor.list shows it"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"expected_revision":{"type":"integer","minimum":0},"enabled":{"type":"boolean"},"intelligence_profile":{"type":"object","additionalProperties":false,"required":["profile_id","candidate_id"],"description":"A level and one of its candidates","properties":{"profile_id":{"type":"string","description":"The level document's id"},"candidate_id":{"type":"string","description":"provider:model:reasoning, as the list shows it"}}}}}"#,
         ),
     ),
     owner_write(
@@ -244,16 +274,6 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             "/api/manual-agents/{id}/stop",
             &[("id", "session_id")],
             r#"{"type":"object","additionalProperties":false,"required":["session_id","operation_id"],"properties":{"session_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"}}}"#,
-        ),
-    ),
-    owner_write(
-        "session.manual.slots.set",
-        "worker.admin",
-        "Set how many hand-started sessions a worker offers a project",
-        post_route(
-            "/api/manual-agents/workers/{node}/projects/{project}/slots",
-            &[("node", "node_id"), ("project", "project_id")],
-            r#"{"type":"object","additionalProperties":false,"required":["node_id","project_id","operation_id","expected_revision","slots"],"properties":{"node_id":{"type":"string","format":"uuid"},"project_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"expected_revision":{"type":"integer","minimum":0},"slots":{"type":"integer","minimum":0,"maximum":1024}}}"#,
         ),
     ),
     owner_write(

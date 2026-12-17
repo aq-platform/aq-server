@@ -24,7 +24,7 @@ impl<P: GraphPayload> GraphAction<P> {
             ApiError::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "blocker_not_in_project",
-                "Blocker must exist in the dependent task's project; cross-project dependencies are unsupported",
+                "This action adds a local dependency. For a blocker in another project, use the cross-project dependencies endpoint.",
             )
         } else {
             error

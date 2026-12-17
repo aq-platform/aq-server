@@ -1,0 +1,254 @@
+{
+  "artifact": "sha256:da97b29a1391da72173f413c0771a084b38b83953caec610e6bff8f40a9c0ad5",
+  "entries": {
+    "main": {
+      "input": {
+        "type": "null"
+      },
+      "outcomes": {
+        "escalated": {
+          "type": "null"
+        },
+        "success": {
+          "type": "null"
+        }
+      },
+      "start": "implementation"
+    }
+  },
+  "steps": [
+    {
+      "id": "body",
+      "kind": "return",
+      "title": "Return ok",
+      "raw": {
+        "op": {
+          "kind": "return",
+          "outcome": "ok",
+          "output": {
+            "op": "literal",
+            "value": null
+          }
+        },
+        "edges": {},
+        "on_error": null
+      },
+      "exits": [
+        {
+          "label": "ok",
+          "when": "Return ok",
+          "to": null,
+          "ends_run": true
+        }
+      ],
+      "error_exit": null,
+      "source": null,
+      "reference": {
+        "summary_markdown": "",
+        "url": ""
+      },
+      "detail": {
+        "outcome": "ok",
+        "output": {
+          "expr": {
+            "op": "literal",
+            "value": null
+          },
+          "names": [],
+          "refs": [],
+          "text": "null"
+        }
+      }
+    },
+    {
+      "id": "end",
+      "kind": "return",
+      "title": "Return ok",
+      "raw": {
+        "op": {
+          "kind": "return",
+          "outcome": "ok",
+          "output": {
+            "op": "literal",
+            "value": null
+          }
+        },
+        "edges": {},
+        "on_error": null
+      },
+      "exits": [
+        {
+          "label": "ok",
+          "when": "Return ok",
+          "to": null,
+          "ends_run": true
+        }
+      ],
+      "error_exit": null,
+      "source": null,
+      "reference": {
+        "summary_markdown": "",
+        "url": ""
+      },
+      "detail": {
+        "outcome": "ok",
+        "output": {
+          "expr": {
+            "op": "literal",
+            "value": null
+          },
+          "names": [],
+          "refs": [],
+          "text": "null"
+        }
+      }
+    },
+    {
+      "id": "subject",
+      "kind": "join",
+      "title": "join",
+      "raw": {
+        "op": {
+          "kind": "join",
+          "members": [
+            {
+              "op": "ref",
+              "root": "handle",
+              "path": []
+            }
+          ],
+          "member_keys": [
+            "first"
+          ],
+          "mode": "any_accepted",
+          "accepted_outcomes": [
+            "ok"
+          ],
+          "deadline_ms": 67,
+          "remaining": "cancel",
+          "bind": "joined"
+        },
+        "edges": {
+          "false": "end",
+          "true": "body",
+          "unknown": "end"
+        },
+        "on_error": "end"
+      },
+      "exits": [
+        {
+          "label": "false",
+          "when": "The step reports false",
+          "to": "end",
+          "ends_run": false
+        },
+        {
+          "label": "true",
+          "when": "The step reports true",
+          "to": "body",
+          "ends_run": false
+        },
+        {
+          "label": "unknown",
+          "when": "The step reports unknown",
+          "to": "end",
+          "ends_run": false
+        }
+      ],
+      "error_exit": {
+        "to": "end"
+      },
+      "source": {
+        "line": 12,
+        "column": 4,
+        "text": null
+      },
+      "reference": {
+        "summary_markdown": "",
+        "url": ""
+      },
+      "detail": {
+        "accepted_outcomes": [
+          "ok"
+        ],
+        "bind": "joined",
+        "deadline_ms": 67,
+        "member_keys": [
+          "first"
+        ],
+        "members": [
+          {
+            "command": null,
+            "formula": {
+              "expr": {
+                "op": "ref",
+                "path": [],
+                "root": "handle"
+              },
+              "names": [],
+              "refs": [
+                {
+                  "name": "handle",
+                  "written_by": null
+                }
+              ],
+              "text": "handle"
+            },
+            "key": "first",
+            "playbook_id": null,
+            "value": "handle",
+            "written_by": null
+          }
+        ],
+        "mode": "any_accepted",
+        "remaining": "cancel"
+      }
+    }
+  ],
+  "values": [
+    {
+      "name": "definitions",
+      "written_by": [],
+      "read_by": [],
+      "shape": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      }
+    },
+    {
+      "name": "handle",
+      "written_by": [],
+      "read_by": [
+        {
+          "step_id": "subject",
+          "path": "members[0]"
+        }
+      ],
+      "shape": {
+        "type": "union",
+        "variants": []
+      }
+    },
+    {
+      "name": "input",
+      "written_by": [],
+      "read_by": [],
+      "shape": {
+        "type": "null"
+      }
+    },
+    {
+      "name": "joined",
+      "written_by": [
+        "subject"
+      ],
+      "read_by": [],
+      "shape": {
+        "type": "union",
+        "variants": []
+      }
+    }
+  ],
+  "chains": []
+}

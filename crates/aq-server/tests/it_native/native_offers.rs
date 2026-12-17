@@ -4,7 +4,7 @@ use aq_admission::{
     Digest,
     control::{ControlReply, decode_reply},
 };
-use common::native_offer::{poll, poll_offered, setup};
+use common::native_offer::{assembled, poll, poll_offered, setup};
 use http_body_util::BodyExt;
 use serde_json::Value;
 use std::sync::atomic::Ordering;
@@ -775,6 +775,7 @@ async fn swarm_zero_limit_waits_without_claiming_task_then_same_ready_task_is_ad
         .unwrap();
     for _ in 0..2 {
         let (status, body) = poll(&c).await;
+        assembled(&c).await;
         assert_eq!(
             status, 200,
             "capacity is an ordinary retryable poll: {body}"

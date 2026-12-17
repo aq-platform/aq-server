@@ -107,3 +107,52 @@ mod destination_waiters;
 mod retained;
 #[path = "publication/rework.rs"]
 mod rework;
+
+#[tokio::test]
+async fn a_direct_publication_hold_retains_the_result_without_a_git_call() {
+    let p = publish_env().await;
+    let env = &p.env;
+    let lineage = &env.f.selection.lineage;
+    let pool = env.f.db.pool().await;
+    sqlx::query(
+        "INSERT INTO delivery_admission_holds
+         (hold_id,project_id,task_id,mode,reason,release_condition,owner,activation,recorded_at_ms)
+         VALUES($1,$2,$3,'publish','migration predecessor','catalog integrated',$4,'{}',$5)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(lineage.project_id)
+    .bind(lineage.task_id)
+    .bind(json!({"kind":"owner","id":env.f.actor}))
+    .bind(NOW as i64)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let calls = super::git_peer::silent_git(&p.socket);
+    let result = Box::pin(settlement::publication::deliver_then_settle(
+        &env.f.state,
+        &p.delivery,
+        env.report.report_id,
+    ))
+    .await
+    .unwrap();
+    env.assert_not_completed(
+        &result.unwrap(),
+        AutoDisposition::Held,
+        "delivery_evidence_missing",
+    )
+    .await;
+    assert!(
+        calls.load(Ordering::SeqCst) == 0,
+        "publication never reaches aq-git"
+    );
+    assert!(evidence_rows(env).await.is_empty());
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM profiled_publication_waiters WHERE report_id=$1)",
+        )
+        .bind(env.report.report_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    );
+}

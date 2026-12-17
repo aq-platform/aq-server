@@ -317,6 +317,8 @@ pub struct Store {
     // Explicit constructor provenance, never inferred from missing SQL objects.
     #[cfg(feature = "test-support")]
     pub(crate) fixture_profile: Option<u32>,
+    #[cfg(feature = "test-support")]
+    pub(crate) pause_before_claim: Option<std::sync::Arc<crate::test_support::ClaimPause>>,
     pub(crate) pool: PgPool,
     control_pool: PgPool,
     /// Readiness only: never shared with request or background work.
@@ -641,6 +643,8 @@ impl Store {
             manual_runtime: Default::default(),
             #[cfg(feature = "test-support")]
             fixture_profile: None,
+            #[cfg(feature = "test-support")]
+            pause_before_claim: None,
             terminal_pool,
             terminal_data_pool,
             terminal_upload_pool,

@@ -35,6 +35,7 @@ struct Journal {
     /// One field of an `intent` journal that names something else.
     forged: Mutex<Option<(&'static str, Value)>>,
     checkpoint: Mutex<Option<(Uuid, Uuid)>>,
+    publish_barriers: Mutex<Option<(Arc<tokio::sync::Barrier>, Arc<tokio::sync::Barrier>)>>,
 }
 impl Journal {
     fn set(&self, operation: Uuid, journal: &'static str) {
@@ -192,6 +193,11 @@ impl GitPort for Journal {
                 "recovery must never publish or force"
             );
         }
+        let barriers = self.publish_barriers.lock().unwrap().clone();
+        if let Some((entered, resume)) = barriers {
+            entered.wait().await;
+            resume.wait().await;
+        }
         self.pushes.lock().unwrap().push((
             operation,
             expected_old.map(str::to_owned),
@@ -229,6 +235,10 @@ struct Forge {
     ancestry: Mutex<Option<(String, String)>>,
     /// The head branch of each pull request the forge created.
     opened: Mutex<Vec<String>>,
+    green_queue: AtomicBool,
+    merge_observation: Mutex<Option<aq_delivery::TaskPullRequest>>,
+    merge_reads: AtomicUsize,
+    enqueues: Mutex<Vec<String>>,
 }
 impl Forge {
     fn pull_request(number: u64, head: &str) -> PullRequest {
@@ -248,6 +258,15 @@ fn unread<T>() -> GitHubResult<T> {
 }
 #[async_trait::async_trait]
 impl GitHubAdapter for Forge {
+    async fn delivery_pull_request(
+        &self,
+        _: &GitHubRepository,
+        _: u64,
+    ) -> GitHubResult<Option<aq_delivery::TaskPullRequest>> {
+        self.merge_reads.fetch_add(1, Ordering::SeqCst);
+        Ok(self.merge_observation.lock().unwrap().clone())
+    }
+
     async fn branch_has_draft(&self, _: &GitHubRepository, _: &str) -> GitHubResult<bool> {
         Ok(false)
     }
@@ -285,22 +304,39 @@ impl GitHubAdapter for Forge {
     }
     async fn checks(
         &self,
-        _: &GitHubRepository,
-        _: u64,
+        repo: &GitHubRepository,
+        number: u64,
         _: Option<&[String]>,
     ) -> GitHubResult<Checks> {
-        unread()
+        if !self.green_queue.load(Ordering::SeqCst) {
+            return unread();
+        }
+        let mut pull = self.pull_request(repo, number).await?;
+        pull.mergeability = aq_delivery::Mergeability::Clean;
+        Ok(Checks {
+            state: aq_delivery::ChecksState::Passed,
+            failed: vec![],
+            required: vec!["checks".into()],
+            pull_request: pull,
+            merge_queue: true,
+            required_progress: None,
+        })
     }
     async fn merge(
         &self,
-        _: &GitHubRepository,
-        _: u64,
+        repo: &GitHubRepository,
+        number: u64,
         _: MergeMethod,
-        _: &str,
+        head: &str,
         _: &str,
         _: QueueWait<'_>,
     ) -> GitHubResult<MergeOutcome> {
-        unread()
+        let checks = self.checks(repo, number, None).await?;
+        assert_eq!(checks.pull_request.head_sha, head);
+        self.enqueues.lock().unwrap().push(head.into());
+        Ok(MergeOutcome::Enqueued {
+            enqueued_at_ms: NOW as i64,
+        })
     }
     async fn close(&self, _: &GitHubRepository, _: u64) -> GitHubResult<PullRequest> {
         unread()
@@ -404,6 +440,7 @@ impl Case {
             absent_by_default: AtomicBool::new(false),
             forged: Mutex::new(None),
             checkpoint: Mutex::new(None),
+            publish_barriers: Mutex::default(),
         });
         let forge = Arc::new(Forge::default());
         let delivery = Delivery::new(journal.clone(), forge.clone());
@@ -1405,6 +1442,93 @@ mod followthrough;
 mod intent;
 
 #[tokio::test]
+async fn abandoned_attempt_leaves_result_ready_dispatch() {
+    use aq_playbook_domain::{delivery_store, host10::DELIVERY_BINDING};
+    use aq_server::playbooks::host_adapters::ServerDelivery;
+    use tower::ServiceExt;
+
+    let c = Box::pin(Case::new()).await;
+    sqlx::query("INSERT INTO playbook_engine_bindings VALUES($1,1,$2,'fixture',$3)")
+        .bind(c.ns)
+        .bind(DELIVERY_BINDING)
+        .bind(NOW as i64)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    let state = &c.env.f.state;
+    let port = delivery_store::PgDelivery(c.env.f.db.pool().await);
+    let operations = ServerDelivery::new(state.clone());
+    let limits = aq_role_settings::delivery::DeliveryLimits::default();
+    let plan = async |db: &mut sqlx::PgConnection, now| {
+        let plan = delivery_store::plan(
+            db,
+            (c.ns, 1),
+            (&port, &operations),
+            Some(c.id.project_id),
+            1,
+            now,
+            &limits,
+        )
+        .await
+        .unwrap();
+        assert!(plan.failed.is_empty(), "{plan:?}");
+        plan.due
+    };
+    let mut db = c.pool.begin().await.unwrap();
+    let due = plan(&mut db, NOW as i64).await.pop().unwrap();
+    let attempt = due.pending.attempt_id;
+    assert_eq!(due.pending.result_id, c.id.report_id);
+    delivery_store::sent(&mut db, &due, NOW as i64, Uuid::new_v4())
+        .await
+        .unwrap();
+    db.commit().await.unwrap();
+
+    let later = NOW as i64 + limits.decision_repeat_ms as i64 + 1;
+    let mut db = c.pool.begin().await.unwrap();
+    assert_eq!(plan(&mut db, later).await.len(), 1);
+    db.rollback().await.unwrap();
+
+    // An abandon holding the attempt lock can win before a redispatch claims it.
+    let mut locking = c.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM execution_attempts WHERE attempt_id=$1 FOR UPDATE")
+        .bind(attempt)
+        .execute(&mut *locking)
+        .await
+        .unwrap();
+    let mut db = c.pool.begin().await.unwrap();
+    assert!(plan(&mut db, later).await.is_empty());
+    db.commit().await.unwrap();
+    locking.rollback().await.unwrap();
+
+    let response = aq_server::build_admin_router(state.clone())
+        .oneshot(
+            axum::http::Request::post(format!("/api/execution/attempts/{attempt}/disposition"))
+                .header("x-aq-dev-email", "owner@localhost")
+                .header("x-aq-request", "1")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    json!({
+                        "operation_id":Uuid::new_v4(), "reason":"retire stopped result"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 16384)
+        .await
+        .unwrap();
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    for now in [later, later + limits.decision_repeat_ms as i64] {
+        let mut db = c.pool.begin().await.unwrap();
+        assert!(plan(&mut db, now).await.is_empty());
+        db.commit().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn redispatch_requeues_a_result_with_no_publication_and_pushes_once() {
     use aq_playbook_domain::{delivery_store, host10::DELIVERY_BINDING};
     use aq_server::playbooks::host_adapters::ServerDelivery;
@@ -1530,3 +1654,6 @@ async fn project_supervisor_publication_recovery_is_scoped_to_its_own_result() {
     }
     assert!(c.pushes().is_empty());
 }
+
+#[path = "publication_recovery/admission_holds.rs"]
+mod admission_holds;

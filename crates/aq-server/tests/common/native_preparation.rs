@@ -97,7 +97,7 @@ pub async fn setup_with_capabilities(qualified_required: bool, registered_journa
                 Some(aq_server::intelligence::config::MaterialDeliveryMode::ServerMaterialV1);
         }
     }
-    config.intelligence = Some(Arc::new(intelligence.load().unwrap()));
+    selection::replace_startup_registry(&mut config, intelligence.load().unwrap());
     config.profiled_execution = Some(Arc::new(ProfiledConfig {
         revision: 1,
         definition_bodies: vec![],

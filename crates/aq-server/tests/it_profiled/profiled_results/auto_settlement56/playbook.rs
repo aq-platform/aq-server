@@ -19,11 +19,22 @@ async fn auto_env(delivery: &str, status: axum::http::StatusCode) -> AutoEnv {
 
 async fn record_merge(env: &AutoEnv) {
     let lineage = &env.f.selection.lineage;
+    let target: Value = sqlx::query_scalar(
+        "SELECT jsonb_build_object(
+        'git',jsonb_build_object('repository_id',execution_spec#>'{source,repository_id}',
+            'binding_generation',execution_spec#>'{source,repository_binding_generation}'),
+        'github',jsonb_build_object('owner','test','name','repo'),'default_branch','main')
+        FROM profiled_launches WHERE attempt_id=$1",
+    )
+    .bind(env.report.binding.attempt_id)
+    .fetch_one(&env.f.db.pool().await)
+    .await
+    .unwrap();
     sqlx::query("INSERT INTO delivery_merge_evidence(operation_id,project_id,task_id,attempt_id,result_id,pull_request,target,target_ref,expected_head_sha,merge_sha,observed_at_ms)
-                 VALUES($1,$2,$3,$4,$5,1,'{}','refs/heads/main',$6,repeat('8',40),$7)")
+                 VALUES($1,$2,$3,$4,$5,1,$8,'refs/heads/main',$6,repeat('8',40),$7)")
         .bind(Uuid::new_v4()).bind(lineage.project_id).bind(lineage.task_id)
         .bind(env.report.binding.attempt_id).bind(env.report.report_id).bind(&env.checkpoint)
-        .bind(NOW as i64).execute(&env.f.db.pool().await).await.unwrap();
+        .bind(NOW as i64).bind(target).execute(&env.f.db.pool().await).await.unwrap();
 }
 
 async fn complete(env: &AutoEnv) -> Settled {
@@ -125,6 +136,34 @@ async fn a_priority_or_route_edit_during_delivery_does_not_block_completion() {
     assert!(!env.holds_task().await, "the receipt releases the claim");
     assert_eq!(complete(&env).await, Settled::Completed);
     assert_eq!(env.writes.load(Ordering::SeqCst), 1);
+}
+
+/// Scoped playbooks S8 gained an incoming dependency during protected delivery.
+/// A stale write here would freeze the refusal even after the prerequisite finished.
+#[tokio::test]
+async fn verified_merge_waits_for_a_new_prerequisite_before_its_first_write() {
+    let env = compare_and_set_env().await;
+    env.recovery.edit_task(|node| {
+        node["content_revision"] = json!(node["content_revision"].as_u64().unwrap() + 1);
+    });
+    {
+        let mut graph = env.recovery.context.lock().unwrap();
+        let mut prerequisite = graph["node"].clone();
+        prerequisite["id"] = json!(Uuid::new_v4());
+        graph["edges"] = json!([{"id":Uuid::new_v4(),"workspace_id":prerequisite["workspace_id"],
+            "source":prerequisite["id"],"target":graph["node"]["id"],"edge_type":"blocks",
+            "description":null,"source_revision":null,"target_revision":null,"version":1,
+            "deleted":false,"created_at":"2026-11-01T00:00:00Z"}]);
+        graph["nodes"] = json!([prerequisite]);
+    }
+    assert_eq!(complete(&env).await, Settled::Pending);
+    assert!(env.holds_task().await);
+    assert_eq!(env.writes.load(Ordering::SeqCst), 0);
+    env.recovery.context.lock().unwrap()["nodes"][0]["task_state"] = json!("completed");
+    assert_eq!(complete(&env).await, Settled::Completed);
+    assert_eq!(complete(&env).await, Settled::Completed);
+    assert_eq!(env.writes.load(Ordering::SeqCst), 1);
+    assert!(!env.holds_task().await);
 }
 
 #[tokio::test]
@@ -578,3 +617,84 @@ mod external_merge;
 mod not_deliverable;
 #[path = "playbook/publication_recovery.rs"]
 mod publication_recovery;
+
+#[path = "playbook/return_harness.rs"]
+mod return_harness;
+
+/// 385fa29d / worker PR 261: approved evidence was merged while criteria
+/// 1, 2 and 4 remained open. Publication must never imply Graph completion.
+#[tokio::test]
+async fn merged_evidence_only_result_is_retained_without_completing_the_task() {
+    let body = r#"{"schema_version":1,"kind":"aq.default-completion.v1","delivery":"required","disposition":"evidence_only"}"#;
+    let definition = aq_server::profiled_execution::definitions::Definition::new(
+        artifact("default-completion-policy", body.as_bytes()),
+        ArtifactKind::Definition,
+        body.to_owned(),
+    )
+    .unwrap();
+    let (f, _, mut report) = Box::pin(prepare_with_policy_checks(
+        true,
+        true,
+        None,
+        false,
+        Some(definition),
+        true,
+    ))
+    .await;
+    report.conclusion =
+        Label::new("Evidence-only integration result; criteria 1, 2 and 4 remain open.").unwrap();
+    let env = finish_auto_env(
+        f,
+        report,
+        axum::http::StatusCode::OK,
+        ReportSource::Pushed { changed: true },
+    )
+    .await;
+    record_merge(&env).await;
+    let port = aq_server::playbooks::host_adapters::ServerSettlement(env.f.state.clone());
+    let decision = aq_playbook_domain::delivery_decisions::settle_recorded_merge(
+        &port,
+        &env.f.db.pool().await,
+        NOW as i64,
+        (env.f.selection.lineage.task_id, env.report.report_id),
+    )
+    .await
+    .unwrap();
+    assert_eq!(decision.as_deref(), Some("evidence_only"));
+    for _ in 0..2 {
+        assert_eq!(complete(&env).await, Settled::EvidenceOnly);
+        assert_eq!(env.writes.load(Ordering::SeqCst), 0);
+        assert!(env.holds_task().await);
+        let row = settlement_row(&env.f, env.report.report_id).await;
+        assert_eq!(row.0, "evidence_only");
+        let (evidence, operation, receipt): (Value, Option<Uuid>, Option<Value>) =
+            sqlx::query_as("SELECT evidence,operation_id,receipt FROM profiled_auto_settlements WHERE report_id=$1")
+                .bind(env.report.report_id).fetch_one(&env.f.db.pool().await).await.unwrap();
+        assert_eq!(evidence["source_retained"], true);
+        assert_eq!(
+            evidence["publication"]["result_id"],
+            json!(env.report.report_id)
+        );
+        let mut db = env.f.db.pool().await.acquire().await.unwrap();
+        assert_eq!(
+            aq_playbook_domain::delivery_decisions::decision(&mut db, env.report.report_id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("evidence_only")
+        );
+        assert!(
+            aq_playbook_domain::delivery_store::result_wait(&mut db, env.report.binding.attempt_id)
+                .await
+                .unwrap()
+                .is_none(),
+            "publication is settled"
+        );
+        assert!(operation.is_none());
+        assert!(receipt.is_none());
+        results::record(&env.f.state, &context(&env.f).await, &env.report)
+            .await
+            .unwrap();
+    }
+    assert_eq!(send_back(&env, "policy").await, Settled::Stale);
+}

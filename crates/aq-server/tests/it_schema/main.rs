@@ -15,6 +15,7 @@ mod common;
 mod environment_versions_migration;
 mod host9_routing_migration;
 mod migration_catalog;
+mod observation_cursor_recovery_migration;
 mod playbook_authoring_migration;
 mod playbook_rolling_records_migration;
 mod presence_rolling_records_migration;

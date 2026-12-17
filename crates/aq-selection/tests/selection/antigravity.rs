@@ -49,8 +49,7 @@ fn catalog_refuses_unknown_versions_adapters_and_missing_confinement() {
     assert_eq!(validate_antigravity(&h), Err(AntigravityError::Confinement));
 }
 
-#[test]
-fn owner_route_selects_only_the_qualified_advertised_container() {
+fn antigravity_fixture() -> (Fx, SelectionInputs) {
     let (mut fx, mut input) = fixture();
     fx.intelligence.candidates[0].harnesses = vec!["antigravity".into()];
     fx.intelligence.candidates[0].provider = "google".into();
@@ -86,6 +85,12 @@ fn owner_route_selects_only_the_qualified_advertised_container() {
         .unwrap()
     };
     input.route = Some(route.compact(1).unwrap().limits());
+    (fx, input)
+}
+
+#[test]
+fn owner_route_selects_only_the_qualified_advertised_container() {
+    let (fx, mut input) = antigravity_fixture();
     let outcome = select(&fx, &input).unwrap();
     assert!(outcome.resolved.is_some(), "{outcome:?}");
     let choice = outcome.resolved.unwrap().choice;
@@ -114,6 +119,38 @@ fn owner_route_selects_only_the_qualified_advertised_container() {
     let mut subscription = input.clone();
     subscription.credentials[0].kind = CredentialKind::SubscriptionLogin;
     assert!(select(&fx, &subscription).unwrap().resolved.is_some());
+    for (model, api_key, signed_in) in [
+        ("gemini-4-argon-high", true, false),
+        ("gemini-pro-orchestrator", false, true),
+        ("claude-opus-5-5-medium", false, true),
+    ] {
+        let mut changed = fx.clone();
+        changed.intelligence.candidates[0].model = model.into();
+        for (mut routed, expected) in [(input.clone(), api_key), (subscription.clone(), signed_in)]
+        {
+            routed.observations[0].scope.model = Some(model.into());
+            let outcome = select(&changed, &routed).unwrap();
+            assert_eq!(outcome.resolved.is_some(), expected, "{model}: {outcome:?}");
+        }
+    }
+    // A 0.1.1 node reports a smaller exhaustive model list at the same CLI and bundle pin.
+    let mut legacy = subscription.clone();
+    legacy.node.harnesses[0]
+        .bundle
+        .as_mut()
+        .unwrap()
+        .runnable_models = Some(vec![ANTIGRAVITY_MODELS[0].into()]);
+    assert!(select(&fx, &legacy).unwrap().resolved.is_some());
+    let mut expanded = fx.clone();
+    expanded.intelligence.candidates[0].model = "gemini-pro-orchestrator".into();
+    legacy.observations[0].scope.model = Some("gemini-pro-orchestrator".into());
+    let outcome = select(&expanded, &legacy).unwrap();
+    assert!(outcome.resolved.is_none());
+    assert!(outcome.traces.iter().any(|t| {
+        t.reason_codes
+            .iter()
+            .any(|r| r == "harness_model_unsupported")
+    }));
     subscription.node.material_delivery = None;
     assert!(select(&fx, &subscription).unwrap().resolved.is_none());
     let mut no_lease = input.clone();
@@ -162,9 +199,22 @@ fn owner_route_selects_only_the_qualified_advertised_container() {
 fn models_and_api_key_proxy_mapping_are_exact() {
     assert!(serde_json::from_value::<CredentialKind>(serde_json::json!("adc")).is_err());
     for model in ANTIGRAVITY_MODELS {
-        assert_eq!(validate_antigravity_model(model), Ok(()));
+        if !model.starts_with("gemini-3.") {
+            assert_eq!(validate_antigravity_model(model), Ok(()));
+        }
     }
     for model in [
+        "gemini-3.8-flash-high",
+        "gemini-3.8-flash-medium",
+        "gemini-3.8-flash-low",
+        "gemini-3.7-flash-high",
+        "gemini-3.7-flash-medium",
+        "gemini-3.7-flash-low",
+        "gemini-3.6-flash-high",
+        "gemini-3.6-flash-medium",
+        "gemini-3.6-flash-low",
+        "gemini-3.1-pro-high",
+        "gemini-3.1-pro-low",
         "gemini-4-neon",
         "gemini-4-neon-max",
         "unknown",
@@ -222,4 +272,99 @@ fn qualification_archive_and_binary_pin_are_exact() {
         ANTIGRAVITY_INSTALL_PATH,
         "/opt/aq/harnesses/antigravity/agy"
     );
+}
+
+#[test]
+fn current_gemini_families_are_catalogued() {
+    for family in ["neon", "carbon", "hydrogen"] {
+        for variant in ["low", "medium", "high"] {
+            let model = format!("gemini-4-{family}-{variant}");
+            assert_eq!(validate_antigravity_model(&model), Ok(()));
+        }
+    }
+    for family in ["neon", "hydrogen"] {
+        assert_eq!(
+            validate_antigravity_model(&format!("gemini-4-{family}-xhigh")),
+            Ok(())
+        );
+    }
+}
+
+#[test]
+fn pool_exhaustion_defers_siblings_and_allows_other_pools_and_accounts() {
+    use aq_selection::antigravity_quota::{Reading, Window};
+
+    let (mut fx, mut input) = antigravity_fixture();
+    input.credentials[0].kind = CredentialKind::SubscriptionLogin;
+    input.observations[0].scope.model = None;
+    for (reported, sibling, other_pool_model) in [
+        (
+            "gemini-4-neon-high",
+            "gemini-4-neon-low",
+            "claude-opus-5-5-medium",
+        ),
+        (
+            "claude-opus-5-5-high",
+            "claude-sonnet-5-5-medium",
+            "gemini-4-neon-high",
+        ),
+    ] {
+        for window in Window::ALL {
+            let mut input = input.clone();
+            let mut reading = input.observations[0].clone();
+            let observation_id = uuid::Uuid::new_v4();
+            reading.observation_id = observation_id;
+            reading.scope.model = Some(reported.into());
+            reading.cooldown_until_ms = reading.received_at_ms;
+            reading.antigravity_quota = Some(Reading {
+                window,
+                remaining_percent: 0.0,
+                resets_at_ms: input.now_ms + 1,
+            });
+            input.observations.push(reading);
+            fx.intelligence.candidates[0].model = sibling.into();
+            let blocked = select(&fx, &input).unwrap();
+            assert!(blocked.resolved.is_none(), "{blocked:?}");
+            assert!(
+                blocked.traces.iter().any(|trace| {
+                    trace.state == CandidateState::Unavailable
+                        && trace.reason_codes == [window.exhaustion_reason()]
+                        && trace.observation_ids == [observation_id]
+                }),
+                "{blocked:?}"
+            );
+
+            fx.intelligence.candidates[0].model = other_pool_model.into();
+            assert!(select(&fx, &input).unwrap().resolved.is_some());
+            fx.intelligence.candidates[0].model = sibling.into();
+
+            let mut other_account = input.clone();
+            other_account
+                .observations
+                .last_mut()
+                .unwrap()
+                .scope
+                .account_reference = "other-account".into();
+            assert!(select(&fx, &other_account).unwrap().resolved.is_some());
+
+            let mut after_reset = input.clone();
+            after_reset.now_ms += 1;
+            assert!(select(&fx, &after_reset).unwrap().resolved.is_some());
+        }
+    }
+}
+
+#[test]
+fn pool_reports_cannot_supply_an_availability_attestation() {
+    use aq_selection::antigravity_quota::{Reading, Window};
+
+    let (fx, mut input) = antigravity_fixture();
+    input.observations[0].cooldown_until_ms = input.observations[0].received_at_ms;
+    input.observations[0].antigravity_quota = Some(Reading {
+        window: Window::Weekly,
+        remaining_percent: 50.0,
+        resets_at_ms: input.now_ms + 1,
+    });
+    let distinct = select(&fx, &input).unwrap();
+    assert!(distinct.resolved.is_none(), "{distinct:?}");
 }

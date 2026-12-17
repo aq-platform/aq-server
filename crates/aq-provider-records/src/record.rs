@@ -218,19 +218,25 @@ impl Record {
         if let Some(imported) = &self.imported_credential {
             return Ok(imported.credential.profile.clone());
         }
-        let s = &self.spec;
-        let descriptor = json!({
-            "schema_version": 1, "record": self.id, "provider": s.provider,
-            "credential_kind": s.credential_kind, "account_reference": s.account_reference,
-            "endpoint_reference": s.endpoint_reference,
-        });
-        let digest = aq_selection::digest(&descriptor).map_err(|_| invalid("profile digest"))?;
+        let digest = aq_selection::Digest::of(self.profile_body()?.as_bytes());
         Ok(ArtifactRef {
             id: Text::new(format!("{PROFILE_PREFIX}{}", self.id))
                 .map_err(|_| invalid("profile id"))?,
             version: Text::new("1").map_err(|_| invalid("profile version"))?,
             digest,
         })
+    }
+    /// The exact bytes the profile's digest names: an offer retains them as the
+    /// profile's definition. An imported record keeps its configured definition.
+    pub fn profile_body(&self) -> Result<String> {
+        let s = &self.spec;
+        let mut descriptor = json!({
+            "schema_version": 1, "record": self.id, "provider": s.provider,
+            "credential_kind": s.credential_kind, "account_reference": s.account_reference,
+            "endpoint_reference": s.endpoint_reference,
+        });
+        descriptor.sort_all_objects();
+        serde_json::to_string(&descriptor).map_err(|_| invalid("profile digest"))
     }
     /// The record a credential profile id names, if it is a record's.
     pub fn id_of_profile(profile_id: &str) -> Option<Uuid> {

@@ -318,6 +318,65 @@
         }
       ]
     },
+    "AntigravityQuotaPool": {
+      "additionalProperties": false,
+      "properties": {
+        "five_hour": {
+          "$ref": "#/$defs/AntigravityQuotaWindow"
+        },
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "weekly": {
+          "$ref": "#/$defs/AntigravityQuotaWindow"
+        }
+      },
+      "required": [
+        "id",
+        "label",
+        "weekly",
+        "five_hour"
+      ],
+      "type": "object"
+    },
+    "AntigravityQuotaWindow": {
+      "additionalProperties": false,
+      "properties": {
+        "observation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Observation"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "remaining_percent": {
+          "format": "double",
+          "maximum": 100.0,
+          "minimum": 0.0,
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "resets_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
     "ApiVersion": {
       "enum": [
         "dashboard-read-1"
@@ -2929,6 +2988,12 @@
         },
         "account_ref": {
           "type": "string"
+        },
+        "antigravity_quota_pools": {
+          "items": {
+            "$ref": "#/$defs/AntigravityQuotaPool"
+          },
+          "type": "array"
         },
         "availability_ref": {
           "anyOf": [

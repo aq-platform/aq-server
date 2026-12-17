@@ -751,6 +751,7 @@ async fn supervisor_profile_tracks_active_level(
         .as_str()
         .unwrap();
     assert_ne!(conversation, global);
+    crate::common::supervisor::seed_control_history(pool, f.actor).await;
     global_supervisor_accepts_supported_reasoning(admin, global).await;
     let uri = format!("/api/supervisors/{conversation}/control");
     let control = json!({"operation_id":Uuid::new_v4(),"expected_revision":0,"enabled":true,"intelligence_profile":{"profile_id":"manual-model","candidate_id":"openai:gpt-test:high"}});
@@ -1491,7 +1492,7 @@ fn configure_subscription_login(f: &mut common::profiled::Fixture, path: &std::p
         qualified_harnesses: vec![],
     };
     let mut config = (*f.state.config).clone();
-    config.intelligence = Some(Arc::new(cfg.load().unwrap()));
+    common::selection::replace_startup_registry(&mut config, cfg.load().unwrap());
     f.state.config = Arc::new(config);
 }
 
@@ -1591,7 +1592,7 @@ async fn login_delivery_enforces_placement_and_kind(f: &common::profiled::Fixtur
             Denial::NotSubscriptionLogin => credential.kind = CredentialKind::ApiKey,
             Denial::BackendNotAllowed => credential.allowed_backends = vec![BackendKind::Boat],
         }
-        blocked.intelligence = Some(Arc::new(registry.load().unwrap()));
+        common::selection::replace_startup_registry(&mut blocked, registry.load().unwrap());
         let mut state = f.state.clone();
         state.config = Arc::new(blocked);
         let denied = build_worker_router(state);

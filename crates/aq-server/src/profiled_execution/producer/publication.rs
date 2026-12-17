@@ -20,8 +20,11 @@ use uuid::Uuid;
 
 pub(super) enum Outcome {
     Published(Box<OfferDelivery>),
+    Expired,
     Unavailable,
     NeedsGitAuthor,
+    #[cfg(feature = "project_environments")]
+    HostedWorkspaceUnavailable,
     TaskBlocked(&'static str),
 }
 
@@ -44,7 +47,7 @@ pub(super) async fn publish(
         ));
     }
     if at >= built.deadline {
-        return Ok(Outcome::Unavailable);
+        return Ok(Outcome::Expired);
     }
     let mut digests = built
         .native
@@ -115,6 +118,12 @@ pub(super) async fn publish(
             .await?
     {
         return Ok(Outcome::TaskBlocked(code));
+    }
+    if !aq_human_work::cross_project::lock_task(&mut tx, built.spec.task.task_id)
+        .await
+        .map_err(db)?
+    {
+        return Ok(Outcome::Unavailable);
     }
     // SERIALIZABLE and the common task-claim index arbitrate schedulers.
     let slot_free = super::super::compute::free_locked(&mut tx, node, slot).await?;
@@ -244,6 +253,19 @@ pub(super) async fn publish(
     }
     if scope.evidence != built.workspace.evidence {
         return Ok(Outcome::TaskBlocked(crate::task_workspace_resume::CHANGED));
+    }
+    #[cfg(feature = "project_environments")]
+    if built.workspace.read_only_git
+        && !crate::task_workspace_resume::hosted_template_ready(
+            &mut *tx,
+            node,
+            boot,
+            project,
+            &m.harness.environment,
+        )
+        .await?
+    {
+        return Ok(Outcome::HostedWorkspaceUnavailable);
     }
     // Confirmation can land during assembly. Fence it inside publication
     // before recording a task or slot claim.

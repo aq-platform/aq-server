@@ -21,6 +21,7 @@ use uuid::Uuid;
 
 pub mod catalog;
 mod group;
+pub mod holds;
 #[cfg(test)]
 mod tests;
 
@@ -108,7 +109,7 @@ impl TaskState {
             Self::Completed
         } else if f.canceled {
             Self::Canceled
-        } else if f.started || f.held {
+        } else if f.started {
             Self::PickedUp
         } else if f.open && !f.held && !f.gated && f.unblocked {
             Self::Ready
@@ -152,6 +153,9 @@ pub struct Observation {
     pub transitions: Vec<Transition>,
     pub edges: Vec<Edge>,
     pub tasks: Vec<TaskView>,
+    /// Open, ungated tasks with a current claim but neither a start nor stop receipt.
+    #[serde(default)]
+    pub awaiting_start: BTreeSet<Uuid>,
     /// Projects with an enabled supervisor of their own.
     pub supervised: BTreeSet<Uuid>,
     pub grants: Vec<Grant>,
@@ -297,6 +301,9 @@ pub struct Finding {
     pub next_action: String,
     pub next_check_ms: u64,
     pub opened_at_ms: u64,
+    /// Completed review of the current hold. Never a pickup or progress receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reviewed_at_ms: Option<u64>,
     pub failed_mechanisms: BTreeSet<String>,
     pub actions: Vec<ActionRecord>,
     pub escalation: Option<Missing>,
@@ -626,6 +633,7 @@ fn open(t: &Transition, now: u64, owner: Actor) -> Finding {
         next_action: "choose a recovery path".into(),
         next_check_ms: now,
         opened_at_ms: now,
+        last_reviewed_at_ms: None,
         failed_mechanisms: BTreeSet::new(),
         actions: Vec::new(),
         escalation: None,
@@ -747,18 +755,23 @@ pub fn step(ledger: &mut Ledger, obs: &Observation, policy: &Policy) -> Vec<Effe
             match a.state {
                 Some(TaskState::Completed | TaskState::Canceled | TaskState::PickedUp) => false,
                 Some(TaskState::Ready) => true,
+                Some(TaskState::Waiting) if obs.awaiting_start.contains(task) => true,
                 _ => !pickup || !settled,
             }
         });
         for (&task, &project) in &f.tracked_waiters {
-            if states.get(&task) == Some(&TaskState::Ready) {
+            let state = states.get(&task).copied();
+            let preparing = state == Some(TaskState::Waiting) && obs.awaiting_start.contains(&task);
+            if state == Some(TaskState::Ready) || preparing {
                 let a = f.affected.entry(task).or_insert(Affected {
                     project,
-                    state: Some(TaskState::Ready),
+                    state,
                     ready_at_ms: None,
                     picked_up_at_ms: None,
                 });
-                a.ready_at_ms.get_or_insert(now);
+                if !preparing {
+                    a.ready_at_ms.get_or_insert(now);
+                }
                 a.picked_up_at_ms = None;
             }
         }
@@ -780,6 +793,12 @@ pub fn step(ledger: &mut Ledger, obs: &Observation, policy: &Policy) -> Vec<Effe
                 }
                 // A project supervisor can be approved after the finding opened.
                 f.owner = owner_for(t.project, &obs.supervised);
+                if holds::applies(t) {
+                    if now >= f.next_check_ms {
+                        holds::advance(f, t, now, &mut out);
+                    }
+                    continue;
+                }
                 // A permission or a new fact can make an escalated finding
                 // actionable between scheduled checks. Normal retries keep
                 // their backoff and an outstanding action keeps its identity.
@@ -871,6 +890,10 @@ fn recover(
                         path_actor(*actor)
                     )
                 }
+                Missing::Decision { .. } if t.mechanism == "delivery_admission" => format!(
+                    "Review the current result with task.delivery.show and resolve the admission hold before queueing. {}",
+                    t.evidence.join(" ")
+                ),
                 Missing::Decision { .. } if t.stage == Stage::Merge => format!(
                     "inspect the merge queue and required checks: {}; follow delivery's merge outcome before retrying",
                     t.evidence.join("; ")
@@ -929,7 +952,14 @@ fn action_text(action: &ActionRecord, path: &catalog::Path) -> String {
 fn holding<'a>(f: &Finding, obs: &'a Observation) -> Option<&'a Transition> {
     obs.transitions
         .iter()
-        .filter(|t| t.task == f.cause.task && t.subject == f.cause.subject)
+        .filter(|t| {
+            t.task == f.cause.task
+                && (t.subject == f.cause.subject
+                    // A new verified refusal on the same gate replaces the generic
+                    // review. Only the current review should monitor pickup.
+                    || (holds::reviewing(f) && holds::applies(t)
+                        && t.project == f.cause.project && t.expected_by_ms <= obs.now_ms))
+        })
         .min_by_key(|t| (t.expected_by_ms, finding_id(t)))
 }
 
@@ -946,6 +976,9 @@ fn verify(f: &mut Finding, obs: &Observation, policy: &Policy, out: &mut Vec<Eff
             f.next_action = next;
             f.next_check_ms = now.saturating_add(policy.pickup_ms);
         }
+        return;
+    }
+    if holds::reviewing(f) && !holds::pickup_verified(f, obs, policy, out) {
         return;
     }
     if f.affected.is_empty() {
@@ -974,7 +1007,7 @@ fn verify(f: &mut Finding, obs: &Observation, policy: &Policy, out: &mut Vec<Eff
         return;
     }
     f.next_check_ms = now.saturating_add(policy.pickup_ms);
-    // Reconciliation retained only currently ready and unplaced waiters.
+    // Unplaced tasks and live offers without a start receipt both need follow-up.
     let late: Vec<(Uuid, Option<Uuid>)> = f
         .affected
         .iter()
@@ -982,7 +1015,13 @@ fn verify(f: &mut Finding, obs: &Observation, policy: &Policy, out: &mut Vec<Eff
         .collect();
     let names: Vec<String> = late
         .iter()
-        .map(|(task, _)| format!("{task} (Ready)"))
+        .map(|(task, _)| {
+            if obs.awaiting_start.contains(task) {
+                format!("{task} (claimed, awaiting start receipt)")
+            } else {
+                format!("{task} (Ready)")
+            }
+        })
         .collect();
     f.next_action = format!("check why tasks are not picked up: {}", names.join(", "));
     // Not picked up in time: tell whoever owns each newly late task's

@@ -9,7 +9,7 @@ use aq_playbooks_simulation::cases::{Case, CaseReport, MAX_CASES, MIN_CASES, run
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
-mod family;
+pub(crate) mod family;
 
 /// Why a save was refused: `owner` is a sentence for the owner, without
 /// identifiers; `detail` is for the log and for whoever debugs the agent.
@@ -22,6 +22,8 @@ pub struct Refusal {
     /// run is not refused but ends as a question to the owner, whose `owner`
     /// text names the cases.
     pub regressed: Vec<String>,
+    #[cfg(feature = "scoped_playbooks")]
+    pub differences: Vec<Value>,
 }
 
 impl Refusal {
@@ -31,6 +33,8 @@ impl Refusal {
             detail: detail.into(),
             code: None,
             regressed: vec![],
+            #[cfg(feature = "scoped_playbooks")]
+            differences: vec![],
         }
     }
     pub(crate) fn coded(code: &'static str, message: String) -> Self {
@@ -39,6 +43,8 @@ impl Refusal {
             detail: message,
             code: Some(code),
             regressed: vec![],
+            #[cfg(feature = "scoped_playbooks")]
+            differences: vec![],
         }
     }
 }
@@ -194,7 +200,7 @@ impl CaseChanges {
 
 /// The question for the owner when cases the previous artifact proved no
 /// longer pass: it names each of them.
-fn regressed(failed: &[&CaseReport]) -> Refusal {
+fn regressed(failed: &[&CaseReport], _previous: &[Case], _artifact: &Artifact) -> Refusal {
     const LISTED: usize = 10;
     let mut named: Vec<String> = (failed.iter().take(LISTED))
         .map(|r| format!("“{}” ({})", r.name, r.situation))
@@ -215,6 +221,8 @@ fn regressed(failed: &[&CaseReport]) -> Refusal {
         detail,
         code: None,
         regressed: failed.iter().map(|r| r.name.clone()).collect(),
+        #[cfg(feature = "scoped_playbooks")]
+        differences: crate::library::differences::between(failed, _previous, _artifact),
     }
 }
 
@@ -234,6 +242,7 @@ fn run_dropped(
     dropped: &[Case],
     written: &[Case],
     config: &Config,
+    differences: &mut Vec<Value>,
 ) -> Result<Vec<CaseReport>, Refusal> {
     let not_run = |detail: String| {
         Refusal::new(
@@ -251,6 +260,7 @@ fn run_dropped(
         cases.extend(
             written
                 .iter()
+                .filter(|case| !batch.iter().any(|old| old.name == case.name))
                 .take(MIN_CASES.saturating_sub(batch.len()))
                 .cloned(),
         );
@@ -263,7 +273,8 @@ fn run_dropped(
                 continue;
             }
             let limit = left.min(aq_playbooks_simulation::cases::MAX_CASE_TRANSITIONS);
-            let (replayed, used) = family::replay(family, case, limit).map_err(not_run)?;
+            let (replayed, used) =
+                family::replay(family, case, limit, differences).map_err(not_run)?;
             left = left.saturating_sub(used);
             reports.push(replayed);
         }
@@ -353,20 +364,78 @@ pub(crate) fn check_cases(
             ),
         ));
     }
-    let carried = run_dropped(&artifact, children, &changes.dropped, cases, config)?;
+    // Scoped compiles replay every proven case, even when the agent rewrites
+    // its expectation. Only the owner's answer can accept changed behaviour.
+    let replay = if cfg!(feature = "scoped_playbooks") {
+        previous_cases
+    } else {
+        &changes.dropped
+    };
+    let mut differences = Vec::new();
+    let carried = run_dropped(&artifact, children, replay, cases, config, &mut differences)?;
     let carried_failed: Vec<&CaseReport> = carried.iter().filter(|r| !r.passed).collect();
-    let mut regressed_cases: Vec<&CaseReport> = regressions;
+    let mut regressed_cases: Vec<&CaseReport> = if cfg!(feature = "scoped_playbooks") {
+        vec![] // The replay observes the whole family, including unstubbed children.
+    } else {
+        regressions
+    };
     regressed_cases.extend(carried_failed);
+    if cfg!(feature = "scoped_playbooks") {
+        let mut names = BTreeSet::new();
+        regressed_cases.retain(|r| names.insert(&r.name));
+    }
     if !regressed_cases.is_empty() {
-        return Err(regressed(&regressed_cases));
+        let refused = regressed(&regressed_cases, previous_cases, &artifact);
+        #[cfg(feature = "scoped_playbooks")]
+        let refused = {
+            let mut refused = refused;
+            refused.differences.retain(|d| {
+                !differences
+                    .iter()
+                    .any(|replayed| replayed["case"] == d["case"])
+            });
+            refused.differences.extend(differences);
+            for difference in &mut refused.differences {
+                if let Some(binding) = difference["playbook_id"].as_str() {
+                    let id = source_id(&inputs.record, binding);
+                    difference["playbook_id"] = json!(id);
+                }
+            }
+            refused
+        };
+        return Err(refused);
     }
     let comparison = match &inputs.previous {
         None => None,
         Some(previous) => Some(compare(previous, &artifact, &changes)?),
     };
-    let cases_view = reports.iter().chain(&carried).map(case_view).collect();
+    let cases_view = reports
+        .iter()
+        .map(|report| {
+            if cfg!(feature = "scoped_playbooks") {
+                carried
+                    .iter()
+                    .find(|r| r.name == report.name)
+                    .unwrap_or(report)
+            } else {
+                report
+            }
+        })
+        .chain(
+            carried
+                .iter()
+                .filter(|r| !cases.iter().any(|c| c.name == r.name)),
+        )
+        .map(case_view)
+        .collect();
     let mut case_files = cases.to_vec();
     case_files.extend(changes.dropped);
+    #[cfg(feature = "scoped_playbooks")]
+    for case in &mut case_files {
+        if let Some(proven) = previous_cases.iter().find(|old| old.name == case.name) {
+            *case = proven.clone();
+        }
+    }
     Ok(Saved {
         artifact,
         comparison,
@@ -451,13 +520,92 @@ pub fn result_sentence(report: &CaseReport) -> String {
     }
 }
 
-fn case_view(report: &CaseReport) -> Value {
+pub(crate) fn case_view(report: &CaseReport) -> Value {
     json!({
         "name": report.name,
         "situation": report.situation,
         "result": result_sentence(report),
         "passed": report.passed,
     })
+}
+
+/// Replace only the cases named in an accepted feedback report, using the
+/// server's replay. Other proven situations retain their exact expectations.
+#[cfg(feature = "scoped_playbooks")]
+pub(crate) fn accept_cases(
+    artifact: &Artifact,
+    children: &[Artifact],
+    cases: &mut [Case],
+    inputs: &mut Inputs,
+    config: &Config,
+    accepted: &[Value],
+) -> Result<(), Refusal> {
+    use aq_playbooks_simulation::cases::ExpectedCall;
+    let named: Vec<_> = inputs
+        .previous_cases
+        .iter()
+        .filter(|case| {
+            accepted.iter().any(|d| {
+                d["case"] == case.name
+                    && (d["playbook_id"] == inputs.record.id
+                        || children.iter().any(|child| {
+                            d["playbook_id"]
+                                == source_id(&inputs.record, &child.content.playbook.id)
+                        }))
+            })
+        })
+        .cloned()
+        .collect();
+    // An intended new call may need the returns supplied by the agent's
+    // replacement case. Family stubs cannot replace an observed host trace.
+    let replay: Vec<Case> = named
+        .iter()
+        .map(|old| {
+            cases
+                .iter()
+                .find(|case| {
+                    case.name == old.name && (children.is_empty() || case.calls.is_empty())
+                })
+                .unwrap_or(old)
+                .clone()
+        })
+        .collect();
+    let reports = run_dropped(artifact, children, &replay, cases, config, &mut vec![])?;
+    for ((old, observed), report) in named.iter().zip(&replay).zip(reports) {
+        let Some(outcome) = report.outcome else {
+            return Err(Refusal::new(
+                DOES_NOT_CHECK,
+                "an accepted case did not finish",
+            ));
+        };
+        let mut replacement = observed.clone();
+        replacement.expect.outcome = outcome;
+        replacement.expect.calls = report
+            .calls
+            .into_iter()
+            .map(|call| ExpectedCall {
+                command: call.command,
+                input: call.input,
+            })
+            .collect();
+        for case in cases.iter_mut().chain(inputs.previous_cases.iter_mut()) {
+            if case == old || case == observed {
+                *case = replacement.clone();
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "scoped_playbooks")]
+fn source_id(record: &SourceRecord, binding: &str) -> String {
+    if binding == record.binding {
+        return record.id.clone();
+    }
+    binding
+        .strip_prefix(&format!("{}.", record.binding))
+        .map(|child| format!("{}.{child}", record.id))
+        .unwrap_or_else(|| binding.to_owned())
 }
 
 #[cfg(test)]

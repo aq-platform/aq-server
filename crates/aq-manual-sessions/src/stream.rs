@@ -21,6 +21,23 @@ use tokio::sync::mpsc;
 pub(super) struct Relay {
     id: Uuid,
     tx: mpsc::Sender<Value>,
+    /// Only a native Antigravity launch can override the default watcher.
+    pub(super) owner_input: Option<bool>,
+}
+impl Relay {
+    fn new(tx: mpsc::Sender<Value>, native: Option<bool>, query: Option<&str>) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            tx,
+            owner_input: native.map(|enabled| enabled && query == Some("antigravity_tui=1")),
+        }
+    }
+    fn attach(&self, a: &mut Attach, fixed: bool) -> Result<Value> {
+        // Enforce the current relay's policy even for an older browser or a
+        // relay replacement between connect and attach. Never promote a watcher.
+        a.read_only |= self.owner_input == Some(false);
+        a.message(fixed)
+    }
 }
 pub(super) struct Viewer {
     connection: Uuid,
@@ -67,6 +84,7 @@ pub(super) async fn worker(
     State(s): State<Service>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
     ws: WebSocketUpgrade,
 ) -> Result<Response> {
     let node = (s.node)(headers.clone()).await?;
@@ -74,6 +92,7 @@ pub(super) async fn worker(
     if subject_node != node || !live {
         return Err(conflict("The enrolled worker does not own a live session"));
     }
+    let native = attempt::antigravity_tui(&s, id).await?;
     let mut rt = s.runtime.0.lock().await;
     if rt.values().filter(|s| s.relay.is_some()).count() >= 32
         && rt.get(&id).is_none_or(|s| s.relay.is_none())
@@ -81,10 +100,7 @@ pub(super) async fn worker(
         return Err(conflict("Terminal stream capacity is occupied"));
     }
     let (tx, rx) = mpsc::channel(64);
-    let relay = Relay {
-        id: Uuid::new_v4(),
-        tx,
-    };
+    let relay = Relay::new(tx, native, query.as_deref());
     let screen = terminal::screen(&mut rt, id)?;
     screen.relay = Some(relay.clone());
     screen.viewer = None;
@@ -106,7 +122,7 @@ pub(super) async fn worker(
 pub(super) async fn browser(
     State(s): State<Service>,
     headers: HeaderMap,
-    (Path(id), Query(a)): (Path<Uuid>, Query<Attach>),
+    (Path(id), Query(mut a)): (Path<Uuid>, Query<Attach>),
     ws: WebSocketUpgrade,
 ) -> Result<Response> {
     origin(&s, &headers)?;
@@ -119,7 +135,6 @@ pub(super) async fn browser(
     }
     valid_id(a.client_id)?;
     let fixed = s.subject.fixed();
-    let mut attach = a.message(fixed)?;
     if !terminal_subject(&s, id).await?.1 {
         return Err(conflict("The terminal is not ready"));
     }
@@ -132,6 +147,7 @@ pub(super) async fn browser(
         .relay
         .clone()
         .ok_or_else(|| conflict("Live terminal transport is connecting"))?;
+    let mut attach = relay.attach(&mut a, fixed)?;
     let connection = Uuid::new_v4();
     let (tx, rx) = mpsc::channel(64);
     attach["connection_id"] = json!(connection);
@@ -306,6 +322,45 @@ fn browser_control(text: &str, fixed: bool, read_only: bool) -> Option<(Value, u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_native_antigravity_relay_advertises_input_and_watches_stay_read_only() {
+        let (tx, _rx) = mpsc::channel(1);
+        let mut screen = terminal::Screen::default();
+        assert!(screen.connection(1).get("owner_input").is_none());
+        for (ag, query, grant) in [
+            (Some(true), Some("antigravity_tui=1"), Some(true)),
+            (Some(true), None, Some(false)), // Replaced by a legacy relay.
+            (Some(false), Some("antigravity_tui=1"), Some(false)),
+            (
+                Some(true),
+                Some("antigravity_tui=1&antigravity_tui=0"),
+                Some(false),
+            ),
+            (None, Some("antigravity_tui=1"), None),
+            (None, None, None),
+        ] {
+            screen.relay = Some(Relay::new(tx.clone(), ag, query));
+            assert_eq!(
+                screen.connection(1).get("owner_input").cloned(),
+                grant.map(Value::Bool)
+            );
+            for watcher in [true, false] {
+                let mut a: Attach = serde_json::from_value(json!({
+                    "client_id":Uuid::new_v4(),"generation":1,"read_only":watcher
+                }))
+                .unwrap();
+                let frame = screen
+                    .relay
+                    .as_ref()
+                    .unwrap()
+                    .attach(&mut a, true)
+                    .unwrap_or_else(|e| panic!("{}", e.1));
+                assert_eq!(a.read_only, watcher || grant == Some(false));
+                assert_eq!(frame["read_only"], a.read_only);
+            }
+        }
+    }
 
     #[test]
     fn attempt_controls_repaint_without_input_and_resize_only_from_a_controller() {

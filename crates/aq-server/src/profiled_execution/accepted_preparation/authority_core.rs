@@ -54,6 +54,8 @@ pub(super) async fn current_policy_locked(
     auth: &AuthenticatedNode,
     proposal: &Proposal,
 ) -> Result<(), AppError> {
+    proposal.policy.validate_for_manifest(&proposal.original.offered.offer.manifest)
+        .map_err(|_| super::proposal::refused_check("current policy harness is not eligible"))?;
     let binding = &proposal.original.offered.offer.binding;
     let scope = &proposal.original.offered.offer.manifest.bindings;
     crate::task_workspace_resume::fence_start(tx, scope.project_id, scope.task_id, binding.attempt_id).await?;

@@ -24,7 +24,16 @@ pub fn route_refusal(outcome: &crate::SelectionOutcome) -> Option<RouteRefusal> 
     }
     let excluded = |t: &crate::CandidateTrace| {
         t.state == crate::CandidateState::PolicyDenied
-            && (t.reason_codes.first()).is_some_and(|r| r.starts_with("route_excludes_"))
+            && t.reason_codes.first().is_some_and(|r| {
+                r.starts_with("route_excludes_")
+                    || matches!(
+                        r.as_str(),
+                        "route_approval_missing"
+                            | "route_risk_not_approved"
+                            | "route_capabilities_not_approved"
+                            | "route_requires_local_inference"
+                    )
+            })
     };
     (!outcome.traces.is_empty() && outcome.traces.iter().all(excluded))
         .then_some(RouteRefusal::AllExcluded)
