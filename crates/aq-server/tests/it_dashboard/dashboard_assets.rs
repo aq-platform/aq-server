@@ -14,10 +14,13 @@ use axum::{
     http::{HeaderMap, Request, StatusCode},
 };
 use http_body_util::BodyExt;
-use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use tower::ServiceExt;
+
+#[path = "../support/dashboard_bundle.rs"]
+mod test_bundle;
+
 const INDEX: &[u8] = b"<!doctype html><title>dashboard fixture</title>";
 const JS: &[u8] = b"console.log('dashboard fixture')";
 struct VerifiedFixture;
@@ -36,20 +39,17 @@ impl IdentityVerifier for VerifiedFixture {
         })
     }
 }
-fn bundle() -> tempfile::TempDir {
+pub(super) fn bundle() -> tempfile::TempDir {
     let root = tempfile::tempdir().unwrap();
-    std::fs::create_dir(root.path().join("assets")).unwrap();
-    std::fs::write(root.path().join("index.html"), INDEX).unwrap();
-    std::fs::write(root.path().join("assets/app.js"), JS).unwrap();
+    test_bundle::write_bundle(root.path(), INDEX, JS);
     std::fs::write(
         root.path().join("assets/not-listed.js"),
         b"must never serve",
     )
     .unwrap();
-    std::fs::write(root.path().join("dashboard-manifest.json"),serde_json::to_vec(&json!({"schema_version":1,"api_version":"dashboard-read-1","files":{"index.html":{"bytes":INDEX.len(),"sha256":hex::encode(Sha256::digest(INDEX))},"assets/app.js":{"bytes":JS.len(),"sha256":hex::encode(Sha256::digest(JS))}}})).unwrap()).unwrap();
     root
 }
-async fn state() -> (TestDb, AppState) {
+pub(super) async fn state() -> (TestDb, AppState) {
     let db = TestDb::create().await;
     let store = db.store().await;
     let config = toml::from_str(
@@ -89,7 +89,7 @@ enabled=false
     };
     (db, state)
 }
-async fn request(
+pub(super) async fn request(
     app: &Router,
     mut builder: axum::http::request::Builder,
     email: Option<&str>,

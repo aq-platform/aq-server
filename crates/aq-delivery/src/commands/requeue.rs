@@ -87,7 +87,10 @@ impl QueueRecovery<'_> {
         action: QueueAction<'a>,
     ) -> MergeAttempt {
         guard.queue.action = action;
-        self.observation = MergeObservation::default();
+        self.observation = MergeObservation {
+            dispatch: self.observation.dispatch.take(),
+            ..MergeObservation::default()
+        };
         self.delivery
             .merge_on_github(
                 self.target,
@@ -106,6 +109,9 @@ impl QueueRecovery<'_> {
     ) -> Result<MergeAttempt, DeliveryError> {
         let Some((deadline, Json(recovery))) = recovery else {
             return match self.queue(guard, QueueAction::Normal).await {
+                MergeAttempt::InvalidMergeCommit(_) if self.merge.frozen.hold_approved => Ok(gate(
+                    "the approved revision was removed from the merge queue",
+                )),
                 MergeAttempt::InvalidMergeCommit(removal) if !guard.queue.give_up => {
                     if self.merge.frozen.request.get("merge_target") != Some(self.identity) {
                         return Ok(gate(
@@ -220,9 +226,9 @@ impl QueueRecovery<'_> {
             || pr.head_sha != guard.expected_head
             || pr.base_branch != self.target.default_branch
         {
-            return Break(MergeAttempt::Unconfirmed(Step::Done(Completion::refused(
-                "head_changed",
-            ))));
+            return Break(MergeAttempt::Unconfirmed(Step::Done(
+                Completion::merge_head_changed(),
+            )));
         }
         if pr.state == PullRequestState::Merged {
             return Break(retry("confirm the pull request merge"));

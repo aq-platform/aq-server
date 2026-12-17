@@ -25,16 +25,24 @@ const FAILED: [&str; 6] = [
 /// columns are the newest refusal of the attempt's newest source generation
 /// (a later generation enrolled after a catalog change starts clean).
 const ACTIVE: &str = "
-SELECT (l.execution_spec#>>'{lifecycle,project_id}')::uuid AS project_id,a.task_id,a.attempt_id,
+SELECT (l.execution_spec#>>'{lifecycle,project_id}')::uuid AS project_id,a.task_id,a.attempt_id,a.node_id,
  GREATEST(
   (SELECT max(e.recorded_at_ms) FROM observation_events e WHERE e.attempt_id=a.attempt_id AND {progress}),
   (SELECT max(c.recorded_at_ms) FROM command_audit c WHERE c.attempt_id=a.attempt_id),
+  NULLIF(t.last_output_at_ms,0),
   performance_started_at(s.receipt_bytes)) AS active_at_ms,
  se.rung,EXISTS(SELECT 1 FROM observation_sources os WHERE os.attempt_id=a.attempt_id) AS observation_enrolled,
+ COALESCE(n.revoked_at IS NULL AND x.state#>>'{identity,boot_id}'=l.launch_binding#>>'{session,boot_id}'
+   AND (extract(epoch FROM n.last_seen_at)*1000)::bigint BETWEEN
+       GREATEST($2,performance_started_at(s.receipt_bytes)) AND $3,FALSE) AS worker_heartbeating,
  rf.reason AS refusal_reason,rf.sequence AS refusal_sequence,rf.refused_at_ms
 FROM execution_attempts a
 JOIN profiled_launches l ON l.attempt_id=a.attempt_id
 JOIN profiled_started_receipts s ON s.attempt_id=a.attempt_id
+JOIN nodes n ON n.id=a.node_id
+LEFT JOIN execution_nodes x ON x.node_id=n.id
+LEFT JOIN terminal_sessions t ON t.attempt_id=a.attempt_id AND t.session_id=a.session_id
+ AND t.node_id=n.id AND t.boot_id::text=l.launch_binding#>>'{session,boot_id}'
 LEFT JOIN stall_episodes se ON se.attempt_id=a.attempt_id
 LEFT JOIN LATERAL (
  SELECT x.reason,x.sequence,x.refused_at_ms
@@ -47,13 +55,18 @@ WHERE a.holds_task AND a.kind='profiled_v1' AND l.execution_spec#>>'{lifecycle,p
  AND NOT EXISTS(SELECT 1 FROM task_holds_current h WHERE h.task_id=a.task_id)
 ORDER BY active_at_ms NULLS FIRST,a.attempt_id LIMIT $1";
 
-/// Failures of each step for each subject since that step last succeeded for it.
+/// Failures since the last success. A released attempt's old refusals are
+/// history, even when a new attempt holds the same task. Keep failures
+/// without a matching attempt, including operations outside delivery.
 const FAILURES: &str = "
 SELECT n.project_id,o.command_name,o.subject_id,
  o.status||COALESCE(': '||(o.output->>'reason'),'') AS cause,
  count(*) AS failures,min(o.completed_at_ms) AS first_ms,max(o.completed_at_ms) AS last_ms
 FROM playbook_host_operations o JOIN playbook_namespaces n ON n.namespace_id=o.namespace_id
 WHERE o.status=ANY($1) AND o.completed_at_ms IS NOT NULL
+ AND NOT EXISTS(SELECT 1 FROM execution_attempts a
+  WHERE a.attempt_id::text=o.request#>>'{result_ready,attempt_id}' AND a.task_id::text=o.subject_id
+  AND NOT a.holds_task)
  AND o.completed_at_ms>COALESCE((SELECT max(ok.completed_at_ms) FROM playbook_host_operations ok
   WHERE ok.namespace_id=o.namespace_id AND ok.command_name=o.command_name AND ok.subject_id=o.subject_id
   AND ok.status<>'running' AND NOT (ok.status=ANY($1))),0)
@@ -78,7 +91,7 @@ ORDER BY a.created_at_ms,a.request_id LIMIT $2";
 /// Every current hold, with the evidence that names its cause (as the
 /// digest groups them).
 const HOLDS: &str = "
-SELECT w.project_id,w.task_id,w.attempt_id,w.reason,w.since_ms,
+SELECT w.project_id,w.task_id,w.attempt_id,w.reason,w.since_ms,p.report_id,p.report_revision,
  CASE WHEN pr.checks_state='failed' THEN
   (SELECT string_agg(c,', ') FROM jsonb_array_elements_text(pr.checks_failed) c) END AS checks,
  CASE WHEN pr.checks_state='failed' THEN left(pr.checks_log_tail,4096) END AS log,
@@ -86,6 +99,8 @@ SELECT w.project_id,w.task_id,w.attempt_id,w.reason,w.since_ms,
 FROM supervisor_hold_waits w
 LEFT JOIN delivery_pull_requests pr ON pr.task_id=w.task_id
 LEFT JOIN profiled_result_reports r ON r.attempt_id=w.attempt_id AND r.report_id=w.report_id
+LEFT JOIN result_revision_pins p ON w.reason='policy' AND p.report_id=r.report_id
+ AND p.task_id=w.task_id AND p.project_id=w.project_id AND p.report_revision=r.report_digest
 WHERE w.project_id IS NOT NULL
 ORDER BY w.since_ms,w.task_id LIMIT $1";
 
@@ -139,11 +154,12 @@ FROM c WHERE project_id IS NOT NULL GROUP BY project_id ORDER BY project_id";
 /// Every enabled supervisor with its session, unread delivered mail, newest
 /// command, and since when its digests carry the same non-empty finding set.
 const SUPERVISORS: &str = "
-SELECT i.conversation_id,i.project_id,COALESCE(p.label,'global') AS label,c.session_id,
+SELECT i.conversation_id,i.project_id,COALESCE(p.label,'global') AS label,c.actor_id,
  s.phase,s.heartbeat_at_ms,COALESCE(s.restarts,0) AS restarts,s.last_error,
  (SELECT min(m.created_at_ms) FROM mailbox_messages m WHERE m.thread_id=i.inbox_id AND m.cursor<=s.inbox_cursor
+  AND (m.sender->>'kind' IS DISTINCT FROM 'system' OR m.sender->>'component' IS DISTINCT FROM 'delivery_wait')
   AND NOT EXISTS(SELECT 1 FROM supervisor_inbox_receipts r WHERE r.message_id=m.message_id)) AS unread_since_ms,
- (SELECT max(a.recorded_at_ms) FROM command_audit a WHERE a.caller_kind='supervisor' AND a.caller_id=c.session_id) AS last_command_ms,
+ (SELECT max(a.recorded_at_ms) FROM command_audit a WHERE a.caller_kind='supervisor' AND a.caller_id=c.actor_id) AS last_command_ms,
  d.unchanged_since_ms
 FROM supervisor_conversation_ids i JOIN supervisor_controls c ON c.conversation_id=i.conversation_id
 LEFT JOIN project_supervisor_conversations p ON p.conversation_id=i.conversation_id
@@ -160,7 +176,7 @@ LEFT JOIN LATERAL (
 WHERE c.enabled
 ORDER BY i.project_id NULLS FIRST,i.conversation_id";
 
-/// Retries of one task by one supervisor session since the task's newest result.
+/// Retries of one task by one supervisor actor since the task's newest result.
 const RETRIES: &str = "
 SELECT r.project_id,r.task_id,a.caller_id,count(DISTINCT a.operation_id) AS retries,max(a.recorded_at_ms) AS last_ms
 FROM command_audit a JOIN owner_task_retry_intents r ON r.operation_id=a.operation_id
@@ -215,14 +231,18 @@ pub async fn gather(
     let active = ACTIVE.replace("{progress}", aq_stall_ladder::evidence::PROGRESS_SQL);
     let active = sqlx::query(&active)
         .bind(ROWS)
+        .bind(now.saturating_sub(bound(worker_scope.offline_after_secs.saturating_mul(1000))))
+        .bind(now)
         .try_map(|row: PgRow| {
             Ok(ActiveAttempt {
                 project: row.try_get("project_id")?,
                 task: row.try_get("task_id")?,
                 attempt: row.try_get("attempt_id")?,
+                node: row.try_get("node_id")?,
                 active_at_ms: row.try_get::<Option<i64>, _>("active_at_ms")?.unwrap_or(0),
                 stall_rung: row.try_get("rung")?,
                 observation_enrolled: row.try_get("observation_enrolled")?,
+                worker_heartbeating: row.try_get("worker_heartbeating")?,
                 observation_refusal: match row.try_get::<Option<String>, _>("refusal_reason")? {
                     Some(reason) => Some(ObservationRefusal {
                         reason,
@@ -235,6 +255,9 @@ pub async fn gather(
         })
         .fetch_all(&mut *db)
         .await?;
+    let active_nodes: Vec<_> = active.iter().map(|attempt| attempt.node).collect();
+    let observation_quota =
+        aq_row_retention::observation_quota::pressure(db, &active_nodes).await?;
     let failures = sqlx::query(FAILURES)
         .bind(&FAILED[..])
         .bind(bound(limits.digest_repeat_failures))
@@ -293,13 +316,19 @@ pub async fn gather(
     let holds = sqlx::query(HOLDS)
         .bind(ROWS)
         .try_map(|row: PgRow| {
-            let (cause, _) = super::cause(
+            let (cause, sample) = super::cause(
                 row.try_get("checks")?,
                 row.try_get("log")?,
                 row.try_get("conclusion")?,
             );
+            let project = row.try_get("project_id")?;
+            let report = row
+                .try_get::<Option<Uuid>, _>("report_id")?
+                .zip(row.try_get::<Option<String>, _>("report_revision")?)
+                .map(|(id, revision)| PolicyReport::new(project, id, &revision, sample));
             Ok(Hold {
-                project: row.try_get("project_id")?,
+                report,
+                project,
                 task: row.try_get("task_id")?,
                 attempt: row.try_get("attempt_id")?,
                 reason: row.try_get("reason")?,
@@ -350,6 +379,25 @@ pub async fn gather(
     .bind(ROWS)
     .fetch_all(&mut *db)
     .await?;
+    let retry_inputs = sqlx::query_as::<
+        _,
+        (
+            Uuid,
+            Uuid,
+            i64,
+            sqlx::types::Json<aq_role_settings::refusals::OfferRefusal>,
+        ),
+    >(
+        "SELECT project_id,task_id,recorded_at_ms,refusal FROM task_offer_refusals
+         WHERE refusal->>'code'='policy_retry_input_missing'
+         ORDER BY recorded_at_ms,task_id LIMIT $1",
+    )
+    .bind(ROWS)
+    .fetch_all(&mut *db)
+    .await?
+    .into_iter()
+    .map(|(project, task, since, refusal)| (project, task, since, refusal.0))
+    .collect();
     #[cfg(feature = "project_environments")]
     let environments = environment_observations(db, worker_scope, now).await?;
     #[cfg(not(feature = "project_environments"))]
@@ -378,7 +426,7 @@ pub async fn gather(
                 conversation: row.try_get("conversation_id")?,
                 project: row.try_get("project_id")?,
                 label: row.try_get("label")?,
-                session: row.try_get("session_id")?,
+                actor: row.try_get("actor_id")?,
                 phase: row.try_get("phase")?,
                 heartbeat_at_ms: row.try_get("heartbeat_at_ms")?,
                 restarts: count(&row, "restarts")?,
@@ -397,7 +445,7 @@ pub async fn gather(
             Ok(SupervisorRetries {
                 project: row.try_get("project_id")?,
                 task: row.try_get("task_id")?,
-                session: row.try_get("caller_id")?,
+                actor: row.try_get("caller_id")?,
                 count: count(&row, "retries")?,
                 last_ms: row.try_get("last_ms")?,
             })
@@ -440,12 +488,42 @@ pub async fn gather(
             .map_err(|_| Error::Unknown)?;
         worker_slots.push((node, view.observation_key(), view.observation_detail()));
     }
+    use aq_stall_ladder::followthrough::{Ledger, Status, holds};
+    let mut escalated = Vec::new();
+    if let Some((bytes, paused)) = sqlx::query_as::<_, (Vec<u8>, Vec<Uuid>)>(
+        "SELECT convert_to(ledger::text,'UTF8'), ARRAY(SELECT task_id FROM question_decisions
+         WHERE state='pending' AND attempt_id IS NOT NULL
+         UNION SELECT task_id FROM human_decision_requests JOIN review_subjects USING(subject_digest)
+         WHERE state='pending') FROM supervisor_followthrough WHERE singleton"
+    ).fetch_optional(&mut *db).await?
+        && let Ok(ledger) = Ledger::from_bytes(&bytes).inspect_err(|e| tracing::warn!(%e, "hold reviews unavailable for digest"))
+    {
+        for f in ledger.findings.values() {
+            let c = &f.cause;
+            if holds::reviewing(f) && f.status == Status::Escalated
+                && reached(now, bound(f.opened_at_ms), limits.digest_stale_finding_ms)
+                && !reached(now, bound(f.next_check_ms), limits.digest_stale_finding_ms)
+                && !paused.contains(&c.task) && crate::hold_notice::actionable(&c.state)
+            {
+                // Replace generic advice with the exact read. Keep excerpts local.
+                let action = holds.iter().find(|h| h.project == c.project && h.task == c.task)
+                    .and_then(|h| h.report.as_ref()).filter(|r| r.subject == c.subject)
+                    .map_or(f.next_action.as_str(), |r| r.read.as_str());
+                escalated.push(finding(Signal::Hold, clean(&c.state), Some(c.project), f.id.to_string(),
+                    (1, bound(c.since_ms)), format!("project {}, task {}, review {}, {} affected. {}",
+                    c.project, c.task, f.id, f.affected.len(), action.trim_end_matches('.'))));
+            }
+        }
+    }
     tx.commit().await?;
     Ok(Sources {
+        escalated,
         worker_slots,
         default_branch_checks,
         active,
         telemetry_degraded: false,
+        observation_quota,
+        quota_refused_nodes: BTreeSet::new(),
         failures,
         running,
         holds,
@@ -455,6 +533,7 @@ pub async fn gather(
         environments,
         waiting,
         context_truncated,
+        retry_inputs,
         completions,
         supervisors,
         retries,
@@ -471,8 +550,13 @@ async fn environment_observations(
     use aq_project_policy::ProjectBinding;
     use sqlx::types::Json;
 
-    let rows: Vec<(Uuid, Uuid, String, i64, Json<ProjectBinding>)> = sqlx::query_as(
-        "SELECT r.project_id,r.task_id,r.refusal->>'environment',r.recorded_at_ms,p.binding
+    type Wait = (Uuid, Uuid, String, i64, Json<ProjectBinding>, Vec<String>);
+    let rows: Vec<Wait> = sqlx::query_as(
+        "SELECT r.project_id,r.task_id,r.refusal->>'environment',r.recorded_at_ms,p.binding,
+                ARRAY(SELECT service FROM task_workspace_services
+                      WHERE home_project_id=r.project_id AND task_id=r.task_id
+                      UNION SELECT jsonb_array_elements_text(r.refusal->'additional_needs')
+                      ORDER BY service)
          FROM task_offer_refusals r JOIN project_execution_bindings p USING (project_id)
          WHERE r.refusal->>'code'='no_node_has_environment'
            AND p.binding->'enabled' = 'true'::jsonb
@@ -485,12 +569,20 @@ async fn environment_observations(
     .await?;
     let mut capacities = BTreeMap::new();
     let mut observations = Vec::with_capacity(rows.len());
-    for (project, task, environment, since_ms, Json(binding)) in rows {
-        let key = (project, environment.clone());
+    for (project, task, environment, since_ms, Json(binding), services) in rows {
+        let key = (project, environment.clone(), services.clone());
         let capacity = match capacities.entry(key) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(entry) => entry.insert(
-                environment_capacity::read(db, &binding, worker_scope, &environment, now).await?,
+                environment_capacity::read(
+                    db,
+                    &binding,
+                    worker_scope,
+                    &environment,
+                    &services,
+                    now,
+                )
+                .await?,
             ),
         };
         observations.push(environment_capacity::Observation {
@@ -522,6 +614,7 @@ pub async fn tick<E: Debug>(
     now: i64,
     worker_scope: WorkerScope<'_>,
     telemetry_degraded: bool,
+    quota_refused_nodes: BTreeSet<Uuid>,
     send: impl AsyncFn(&mut Transaction<'_, Postgres>, Uuid, &str, u64) -> std::result::Result<Uuid, E>,
 ) -> Result<Tick> {
     let (limits, _) = aq_role_settings::supervisor_limits(pool)
@@ -546,6 +639,7 @@ pub async fn tick<E: Debug>(
         };
         let mut sources = gather(pool, now, &limits, worker_scope).await?;
         sources.telemetry_degraded = telemetry_degraded;
+        sources.quota_refused_nodes = quota_refused_nodes;
         for (conversation, project) in due {
             let scope = project.map_or(Scope::Global, Scope::Project);
             if let Some(delivered) =
@@ -586,22 +680,31 @@ async fn compose_one<E: Debug>(
     if !free {
         return Ok(None);
     }
-    let (last, delivered, sent_at): (Option<i64>, Option<String>, Option<i64>) = sqlx::query_as(
-        "SELECT (SELECT max(composed_at_ms) FROM supervisor_digests WHERE conversation_id=$1), \
-         (SELECT findings_digest FROM supervisor_digests WHERE conversation_id=$1 AND message_id IS NOT NULL \
-          ORDER BY composed_at_ms DESC LIMIT 1), \
-         (SELECT max(composed_at_ms) FROM supervisor_digests WHERE conversation_id=$1 AND message_id IS NOT NULL)",
-    )
-    .bind(conversation)
-    .fetch_one(&mut *tx)
-    .await?;
+    let global = scope == Scope::Global;
+    // Compositions track changes even after retention. Only an acknowledged
+    // Global delivery can be due for a reminder. Never pile up unread copies.
+    let (last, previous_digest, sent_at): (Option<i64>, Option<String>, Option<i64>) =
+        sqlx::query_as(
+            "SELECT d.composed_at_ms, d.findings_digest,
+              (SELECT CASE WHEN r.message_id IS NOT NULL THEN m.created_at_ms END
+               FROM supervisor_conversation_ids i JOIN mailbox_messages m ON m.thread_id=i.inbox_id
+               LEFT JOIN supervisor_inbox_receipts r USING(message_id)
+               WHERE $2 AND i.conversation_id=$1 AND m.sender='{\"kind\":\"system\",\"component\":\"digest\"}'::jsonb
+               ORDER BY m.created_at_ms DESC, m.cursor DESC LIMIT 1)
+             FROM supervisor_digests d WHERE d.conversation_id=$1 ORDER BY d.composed_at_ms DESC LIMIT 1",
+        )
+        .bind(conversation)
+        .bind(global)
+        .fetch_optional(&mut *tx)
+        .await?.unwrap_or_default();
     if last.is_some_and(|last| now.saturating_sub(last) < bound(settings.limits.digest_interval_ms))
     {
         return Ok(None);
     }
     let mut message = None;
-    let changed = should_deliver(&findings, &digest, delivered.as_deref());
-    let follow_up = !changed
+    let changed = should_deliver(&findings, &digest, previous_digest.as_deref());
+    let follow_up = global
+        && !changed
         && sent_at.is_some_and(|sent| reached(now, sent, settings.limits.digest_stale_finding_ms))
         && findings
             .iter()

@@ -1,0 +1,231 @@
+{
+  "artifact": "sha256:a28e03e68ff7236f85a031c0fc22e226a8bc67d921526a25a5bc8bdccb2d6427",
+  "entries": {
+    "main": {
+      "input": {
+        "type": "null"
+      },
+      "outcomes": {
+        "escalated": {
+          "type": "null"
+        },
+        "success": {
+          "type": "null"
+        }
+      },
+      "start": "implementation"
+    }
+  },
+  "steps": [
+    {
+      "id": "body",
+      "kind": "return",
+      "title": "Return ok",
+      "raw": {
+        "op": {
+          "kind": "return",
+          "outcome": "ok",
+          "output": {
+            "op": "literal",
+            "value": null
+          }
+        },
+        "edges": {},
+        "on_error": null
+      },
+      "exits": [
+        {
+          "label": "ok",
+          "when": "Return ok",
+          "to": null,
+          "ends_run": true
+        }
+      ],
+      "error_exit": null,
+      "source": null,
+      "reference": {
+        "summary_markdown": "",
+        "url": ""
+      },
+      "detail": {
+        "outcome": "ok",
+        "output": {
+          "expr": {
+            "op": "literal",
+            "value": null
+          },
+          "names": [],
+          "refs": [],
+          "text": "null"
+        }
+      }
+    },
+    {
+      "id": "end",
+      "kind": "return",
+      "title": "Return ok",
+      "raw": {
+        "op": {
+          "kind": "return",
+          "outcome": "ok",
+          "output": {
+            "op": "literal",
+            "value": null
+          }
+        },
+        "edges": {},
+        "on_error": null
+      },
+      "exits": [
+        {
+          "label": "ok",
+          "when": "Return ok",
+          "to": null,
+          "ends_run": true
+        }
+      ],
+      "error_exit": null,
+      "source": null,
+      "reference": {
+        "summary_markdown": "",
+        "url": ""
+      },
+      "detail": {
+        "outcome": "ok",
+        "output": {
+          "expr": {
+            "op": "literal",
+            "value": null
+          },
+          "names": [],
+          "refs": [],
+          "text": "null"
+        }
+      }
+    },
+    {
+      "id": "subject",
+      "kind": "for_each",
+      "title": "for_each",
+      "raw": {
+        "op": {
+          "kind": "for_each",
+          "collection": {
+            "op": "literal",
+            "value": [
+              1,
+              2
+            ]
+          },
+          "item": "element",
+          "body": "body",
+          "next": "end",
+          "max_items": 3,
+          "concurrency": 2,
+          "on_failure": "continue"
+        },
+        "edges": {
+          "false": "end",
+          "true": "body",
+          "unknown": "end"
+        },
+        "on_error": "end"
+      },
+      "exits": [
+        {
+          "label": "false",
+          "when": "The step reports false",
+          "to": "end",
+          "ends_run": false
+        },
+        {
+          "label": "true",
+          "when": "The step reports true",
+          "to": "body",
+          "ends_run": false
+        },
+        {
+          "label": "unknown",
+          "when": "The step reports unknown",
+          "to": "end",
+          "ends_run": false
+        }
+      ],
+      "error_exit": {
+        "to": "end"
+      },
+      "source": {
+        "line": 12,
+        "column": 4,
+        "text": null
+      },
+      "reference": {
+        "summary_markdown": "",
+        "url": ""
+      },
+      "detail": {
+        "bind": null,
+        "body": [
+          "body"
+        ],
+        "collection": {
+          "op": "literal",
+          "value": [
+            1,
+            2
+          ]
+        },
+        "concurrency": 2,
+        "item": "element",
+        "items": {
+          "expr": {
+            "op": "literal",
+            "value": [
+              1,
+              2
+            ]
+          },
+          "names": [],
+          "refs": [],
+          "text": "[1,2]"
+        },
+        "max_items": 3,
+        "next": "end",
+        "on_failure": "continue"
+      }
+    }
+  ],
+  "values": [
+    {
+      "name": "definitions",
+      "written_by": [],
+      "read_by": [],
+      "shape": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      }
+    },
+    {
+      "name": "element",
+      "written_by": [
+        "subject"
+      ],
+      "read_by": [],
+      "shape": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 2
+      }
+    },
+    {
+      "name": "input",
+      "written_by": [],
+      "read_by": [],
+      "shape": {
+        "type": "null"
+      }
+    }
+  ],
+  "chains": []
+}

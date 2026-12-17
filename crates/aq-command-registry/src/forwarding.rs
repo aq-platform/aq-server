@@ -17,6 +17,11 @@ impl CommandSpec {
         agent: Option<AgentRequest<'_>>,
     ) -> Result<Forward, BuildError> {
         let mut params = request.params.clone();
+        if self.name == "project.set" && params.get("expected_revision") != Some(&json!(0)) {
+            return Err(BuildError(
+                "project.set only creates at expected_revision 0; use settings.set project.<id>.binding for edits",
+            ));
+        }
         if self.name == "settings.set" {
             for (field, top_level) in [
                 ("operation_id", request.operation_id.map(|id| json!(id))),

@@ -6,7 +6,7 @@ use credits::prepaid_credits;
 pub use credits::{credit_preference_status, measurement as prepaid_measurement};
 use reset::reset_credits;
 
-pub(super) fn read(source: &CodexSource, now: u64) -> Option<Collected> {
+pub(super) fn account(source: &CodexSource, now: u64) -> Option<(Value, u64)> {
     let root = read_snapshot(source.snapshot_file.as_ref()?)?;
     if root.get("schema_version")?.as_u64()? != 1 {
         return None;
@@ -28,7 +28,12 @@ pub(super) fn read(source: &CodexSource, now: u64) -> Option<Collected> {
     if observed == 0 || observed > now.checked_add(5_000)? {
         return None;
     }
-    let windows = account_windows(account, &source.provider_id, observed)?;
+    Some(((*account).clone(), observed))
+}
+
+pub(super) fn read(source: &CodexSource, now: u64) -> Option<Collected> {
+    let (account, observed) = account(source, now)?;
+    let windows = account_windows(&account, &source.provider_id, observed)?;
     let reset_credits = Some(reset_credits(
         account.get("reset_credits"),
         observed,

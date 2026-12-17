@@ -1,49 +1,41 @@
-//! S7: the published deprecation metadata is generated from the registry.
-#[test]
-fn published_legacy_metadata_matches_the_registry() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../protocol/commands/v1/commands.json");
-    let mut published: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    let generated = aq_server::commands::document();
-    let regenerate = std::env::var_os("AQ_REGENERATE_COMMANDS").is_some();
-    let mut checked = 0;
-    for spec in aq_server::commands::registry()
-        .commands()
-        .iter()
-        .filter(|c| c.replaced_by.is_some())
-    {
-        let source = generated["commands"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|c| c["name"] == spec.name)
-            .unwrap();
-        let entry = published["commands"]
-            .as_array_mut()
-            .unwrap()
-            .iter_mut()
-            .find(|c| c["name"] == spec.name)
-            .unwrap();
-        for field in ["summary", "replaced_by"] {
-            if regenerate {
-                entry[field] = source[field].clone();
-            }
-            assert_eq!(entry[field], source[field], "{}: {field}", spec.name);
-        }
-        checked += 1;
-    }
-    assert_eq!(checked, 36);
-    if regenerate {
-        // Refresh only this increment's metadata; unrelated catalog drift is
-        // outside S7's scope.
-        std::fs::write(
-            &path,
-            format!("{}\n", serde_json::to_string_pretty(&published).unwrap()),
-        )
-        .unwrap();
-    }
-}
+//! Legacy settings names retired in S8.
+pub(super) const REMOVED: &[&str] = &[
+    "intelligence.list",
+    "internal.settings.operation.show",
+    "internal.settings.set",
+    "internal.settings.show",
+    "performance.delivery.set",
+    "performance.delivery.show",
+    "routing.document.show",
+    "routing.set",
+    "routing.show",
+    "session.manual.slots.set",
+    "settings.authoring_limits.set",
+    "settings.authoring_limits.show",
+    "settings.delivery_document.set",
+    "settings.delivery_document.show",
+    "settings.delivery_limits.set",
+    "settings.delivery_limits.show",
+    "settings.global_supervisor_document.set",
+    "settings.global_supervisor_document.show",
+    "settings.node_limits.set",
+    "settings.node_limits.show",
+    "settings.observation_limits.set",
+    "settings.observation_limits.show",
+    "settings.profiles.limits.set",
+    "settings.profiles.limits.show",
+    "settings.routing_document.set",
+    "settings.routing_document.show",
+    "settings.selection_defaults.set",
+    "settings.selection_defaults.show",
+    "settings.source_retention_limits.set",
+    "settings.source_retention_limits.show",
+    "settings.supervisor_document.set",
+    "settings.supervisor_document.show",
+    "settings.supervisor_limits.set",
+    "settings.supervisor_limits.show",
+    "supervisor.set",
+];
 
 #[test]
 fn operations_docs_use_current_commands() {
@@ -62,18 +54,14 @@ fn operations_docs_use_current_commands() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/operations");
     for file in markdown(&root) {
         let text = std::fs::read_to_string(&file).unwrap();
-        for command in aq_server::commands::registry()
-            .commands()
-            .iter()
-            .filter(|c| c.replaced_by.is_some())
-        {
+        for command in REMOVED {
             assert!(
-                !text.contains(command.name),
+                !text.contains(command),
                 "{} names {}",
                 file.display(),
-                command.name
+                command
             );
-            let cli = format!("aq {}", command.cli().join(" "));
+            let cli = format!("aq {}", command.replace('.', " ").replace('_', "-"));
             assert!(!text.contains(&cli), "{} names {cli}", file.display());
         }
     }

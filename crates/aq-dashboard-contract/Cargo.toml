@@ -1,6 +1,6 @@
 [package]
 name = "aq-dashboard-contract"
-version = "0.1.0"
+version = "0.1.1"
 edition.workspace = true
 publish = false
 description = "dashboard-read-1 projection types (moved out of the aq-server lib)"
@@ -15,3 +15,9 @@ aq-lifecycle-api = { path = "../aq-lifecycle-api", version = "=0.1.0" }
 aq-admission = { path = "../aq-admission", version = "=0.1.13" }
 anyhow.workspace = true
 semver.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+nix.workspace = true
+bytes = "1"
+hex.workspace = true
+sha2.workspace = true

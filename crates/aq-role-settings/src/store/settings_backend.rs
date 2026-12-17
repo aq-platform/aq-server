@@ -508,19 +508,6 @@ mod tests {
     }
 
     #[test]
-    fn legacy_settings_commands_name_keys_the_catalog_resolves() {
-        let legacy: Vec<_> = aq_command_registry::catalog()
-            .into_iter()
-            .filter(|c| c.name.starts_with("settings.") && c.replaced_by.is_some())
-            .collect();
-        assert_eq!(legacy.len(), 24);
-        for command in legacy {
-            let key = command.replaced_by.unwrap().key;
-            assert!(unit(key), "{}: {key}", command.name);
-        }
-    }
-
-    #[test]
     fn every_bad_field_is_named_with_its_range() {
         let group = Group::SupervisorLimits;
         let before = values::default_value(group).unwrap().unwrap();

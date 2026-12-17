@@ -138,6 +138,11 @@ async fn select_with_capacity(
                     .then(|| (cell_for(trace.provider.clone()), reason))
             })
             .or_else(|| {
+                // Qualified routes require an otherwise eligible composition.
+                // A blocked cell alone cannot establish approval or locality.
+                if policy.is_some_and(|p| p.qualification.is_some()) {
+                    return None;
+                }
                 // Provider membership may already have masked its credentials.
                 blocked_cells
                     .into_iter()

@@ -64,7 +64,11 @@ impl CatalogProfile {
             return Err(Error::Invalid);
         }
         let allowed = self.allowed_capabilities();
-        if scope.capabilities.is_empty() || !base_capabilities.is_subset(&allowed) {
+        // A playbook that only computes a result needs zero host commands.
+        // Keep the nonempty rule for owner-supplied grants at issuance.
+        if (!cfg!(feature = "scoped_playbooks") && scope.capabilities.is_empty())
+            || !base_capabilities.is_subset(&allowed)
+        {
             return Err(Error::Invalid);
         }
         validate_size(scope)

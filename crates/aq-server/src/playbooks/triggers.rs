@@ -93,13 +93,14 @@ impl Service {
         let mut tx = self.tx().await?;
         let ns = self.namespace_locked(&mut tx).await?;
         self.runtime(&ns, owner)?;
-        let (Some(artifact), _) = self.routing_artifact(&mut tx).await? else {
+        let (artifact, _) = self.routing_artifact(&mut tx).await?;
+        if !cfg!(feature = "scoped_playbooks") && artifact.is_none() {
             return Ok(0);
-        };
+        }
         let rows = route_store::candidates(
             &mut tx,
             &self.namespace,
-            self.installation_routing,
+            self.installation_routing || cfg!(feature = "scoped_playbooks"),
             now,
             limit,
         )
@@ -121,6 +122,15 @@ impl Service {
         let contract = self.registry().events["aq.work.route_needed"].clone();
         let mut count = 0;
         for row in rows {
+            let project = row.project.unwrap_or(self.namespace.project_id);
+            let artifact = if cfg!(feature = "scoped_playbooks") {
+                self.routing_artifact_for(&mut tx, project).await?.0
+            } else {
+                artifact.clone()
+            };
+            let Some(artifact) = artifact else {
+                continue;
+            };
             // Raise waiting tasks once per version before deciding whether to ask again.
             if let Some(at) = row.escalation(now) {
                 self.routing_failure(aq_playbook_domain::route_effect::RoutingFailure {
@@ -200,6 +210,15 @@ impl Service {
         if let Err(error) = record_hold_watch(&self.pool, namespace, since, now).await {
             tracing::warn!(target: DISPATCH_TARGET, %error, "hold watch not recorded");
         }
+        // Source custody has its own bounded window, independent of delivery's
+        // day-long hold watch and preserved across server restarts.
+        if let Err(error) = self
+            .settlement
+            .release_unavailable_source(self.namespace.owner_user_id)
+            .await
+        {
+            tracing::warn!(target: DISPATCH_TARGET, %error, "source custody reconciliation deferred");
+        }
         let after = limits.hold_followup_interval_ms as i64;
         let owner = self.namespace.owner_user_id;
         match expire_hold(&*self.settlement, &self.pool, owner, now, (after, since)).await {
@@ -247,7 +266,8 @@ impl Service {
         );
         let mut tx = self.tx().await?;
         self.runtime(&self.namespace_locked(&mut tx).await?, owner)?;
-        let project = (!self.installation_routing).then_some(self.namespace.project_id);
+        let project = (!(self.installation_routing || cfg!(feature = "scoped_playbooks")))
+            .then_some(self.namespace.project_id);
         let planned = store::plan(
             &mut tx,
             ns_key,
@@ -277,11 +297,16 @@ impl Service {
             let p = d.pending;
             match self.result_event(host, &d, ns_key, now, &contract).await {
                 Ok(Some((id, event))) => {
+                    if !self.delivery.lock_announcement(&mut tx, &p).await? {
+                        store::checked(&mut tx, p.task_id, now).await?;
+                        skipped += 1;
+                        continue;
+                    }
                     self.queue_occurrence(&mut tx, id, &event).await?;
                     store::sent(&mut tx, &d, now, id).await?;
                     tracing::info!(target: DISPATCH_TARGET, %namespace, task = %p.task_id,
                         result = %p.result_id, attempt = %p.attempt_id, project = %p.project_id,
-                        event = %id, redispatch = ?d.redispatch,
+                        event = %id, redispatch = ?d.redispatch, external_merge = ?d.external_merge,
                         "delivery dispatch claimed a result: aq.work.result_ready queued");
                     count += 1;
                 }
@@ -341,7 +366,8 @@ impl Service {
         let (now, ns) = (self.now()?, &self.namespace);
         let mut tx = self.tx().await?;
         self.runtime(&self.namespace_locked(&mut tx).await?, owner)?;
-        let only = (!self.installation_routing).then_some(ns.project_id);
+        let only = (!(self.installation_routing || cfg!(feature = "scoped_playbooks")))
+            .then_some(ns.project_id);
         let due = environments::base_changes(&mut tx, only, limit).await?;
         let contract = self.registry().events["aq.environment.base_changed"].clone();
         for (project, base) in &due {

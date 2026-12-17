@@ -33,6 +33,15 @@ something the host does not offer, do not guess: end with `aq-playbooks ask`. Wh
 playbook at all, end with `aq-playbooks unable`. Otherwise end with `aq-playbooks save`. End exactly once, and only \
 through one of those three commands; never write out/outcome.json yourself.";
 
+/// Scoped recompiles preserve wording that the owner did not change.
+fn instructions() -> String {
+    let mut text = INSTRUCTIONS.to_owned();
+    if cfg!(feature = "scoped_playbooks") {
+        text.push_str("\nCompare source.md with previous/source.md and previous.artifact.json. Keep the exact literal values of every step the description did not change, including call inputs. Do the same for child playbooks.\n");
+    }
+    text
+}
+
 /// JSON Schema of `out/outcome.json` as internal work checks it. The engine's
 /// own strict reading of the outcome follows, on the server.
 pub const OUTCOME_SCHEMA: &str = r#"{"type":"object","required":["kind"],"properties":{"kind":{"enum":["saved","question","unable"]}}}"#;
@@ -78,6 +87,13 @@ pub(crate) fn record_for_compiler(
 /// With the feature `research_loops`, catalog 2.11.0 for a source that names
 /// any of its research commands or events ([`research_source`]).
 pub fn pinned_catalog(record: &SourceRecord) -> Result<Registry> {
+    let registry = legacy_pinned_catalog(record)?;
+    #[cfg(feature = "scoped_playbooks")]
+    let registry = aq_playbook_host::project_facts::extend(registry);
+    Ok(registry)
+}
+
+fn legacy_pinned_catalog(record: &SourceRecord) -> Result<Registry> {
     #[cfg(feature = "research_loops")]
     if research_source(&record.commands, &record.events) {
         return catalog_2_11();
@@ -225,9 +241,7 @@ pub fn catalog_2_5_delivery() -> Result<Registry> {
 fn catalog_notes(record: &SourceRecord, _catalog: &Registry) -> Result<String> {
     #[cfg(feature = "research_loops")]
     if research_source(&record.commands, &record.events) {
-        let (commands, events) = (&record.commands, &record.events);
-        return docs::catalog_with_extensions(_catalog, CATALOG_2_11_NOTES, commands, events, &[])
-            .map_err(Error::Invalid);
+        return render_notes(record, _catalog, CATALOG_2_11_NOTES);
     }
     #[cfg(feature = "project_environments")]
     if environment_delivery(record) {
@@ -239,14 +253,7 @@ fn catalog_notes(record: &SourceRecord, _catalog: &Registry) -> Result<String> {
         for name in ["work.read", "branch.renumber_migrations"] {
             notes["commands"][name] = v2_10["commands"][name].take();
         }
-        let mut text = docs::catalog_with_extensions(
-            _catalog,
-            &notes.to_string(),
-            &record.commands,
-            &record.events,
-            &[],
-        )
-        .map_err(Error::Invalid)?;
+        let mut text = render_notes(record, _catalog, &notes.to_string())?;
         text.push_str(include_str!("delivery_review_contract.md"));
         return Ok(text);
     }
@@ -259,19 +266,10 @@ fn catalog_notes(record: &SourceRecord, _catalog: &Registry) -> Result<String> {
             .get("work.route")
             .is_some_and(|c| c.version == "2.5.0")
     {
-        let (commands, events) = (&record.commands, &record.events);
-        return docs::catalog_with_extensions(_catalog, CATALOG_2_5_NOTES, commands, events, &[])
-            .map_err(Error::Invalid);
+        return render_notes(record, _catalog, CATALOG_2_5_NOTES);
     }
     if record.id == crate::builtin::DELIVERY {
-        let mut text = docs::catalog_with_extensions(
-            _catalog,
-            CATALOG_2_10_NOTES,
-            &record.commands,
-            &record.events,
-            &[],
-        )
-        .map_err(Error::Invalid)?;
+        let mut text = render_notes(record, _catalog, CATALOG_2_10_NOTES)?;
         text.push_str(include_str!("delivery_review_contract.md"));
         return Ok(text);
     }
@@ -281,9 +279,50 @@ fn catalog_notes(record: &SourceRecord, _catalog: &Registry) -> Result<String> {
         .get("work.read")
         .is_some_and(|c| c.version == "2.3.0")
     {
+        #[cfg(feature = "scoped_playbooks")]
+        return render_notes(record, _catalog, docs::CATALOG_2_3_NOTES);
+        #[cfg(not(feature = "scoped_playbooks"))]
         return docs::catalog_2_3(&record.commands, &record.events).map_err(Error::Invalid);
     }
-    docs::catalog(&record.commands, &record.events).map_err(Error::Invalid)
+    #[cfg(feature = "scoped_playbooks")]
+    {
+        render_notes(record, _catalog, docs::CATALOG_NOTES)
+    }
+    #[cfg(not(feature = "scoped_playbooks"))]
+    {
+        docs::catalog(&record.commands, &record.events).map_err(Error::Invalid)
+    }
+}
+
+/// The compiler validates field notes against the exact catalog. Keep the
+/// published base documents immutable, including for older workspaces.
+fn render_notes(record: &SourceRecord, catalog: &Registry, notes: &str) -> Result<String> {
+    #[cfg(feature = "scoped_playbooks")]
+    let notes = &{
+        let mut text: Value = serde_json::from_str(notes).map_err(|_| Error::Corrupt)?;
+        if let Some(hold) = catalog.commands.get("work.hold")
+            && let aq_playbooks_model::Schema::Object { properties, .. } = &hold.input
+            && properties.contains_key("detail")
+        {
+            text["commands"]["work.hold"]["input"]["detail"] = json!(
+                "Optional explanation of this hold, up to 1024 bytes. Keep the reason code in `reason`."
+            );
+        }
+        if catalog
+            .commands
+            .get("work.read")
+            .is_some_and(aq_playbook_host::project_facts::requested)
+        {
+            let observed = &mut text["commands"]["work.read"]["outcomes"]["observed"];
+            let prior = observed.as_str().ok_or(Error::Corrupt)?;
+            *observed = json!(format!(
+                "{prior} `project_facts` reports the task's project ID, repository, `renumber_migrations` and `required_checks`. The check list is absent when unconfigured or outside the host limits. An empty list explicitly requires no checks. A configured list has up to 64 names of at most 256 bytes each."
+            ));
+        }
+        text.to_string()
+    };
+    docs::catalog_with_extensions(catalog, notes, &record.commands, &record.events, &[])
+        .map_err(Error::Invalid)
 }
 
 /// `catalog` kept to what the record allows (and what those commands need).
@@ -402,7 +441,7 @@ pub(crate) fn write_previous(
 pub fn request(record: &SourceRecord, files: BTreeMap<String, String>, config: &Config) -> Request {
     Request {
         purpose: Purpose::PlaybookCompilation,
-        instructions: INSTRUCTIONS.to_owned(),
+        instructions: instructions(),
         input: String::new(),
         answer: AnswerShape::Json {
             schema: serde_json::from_str(OUTCOME_SCHEMA).unwrap_or_else(|_| json!({})),
@@ -526,6 +565,14 @@ mod tests {
             cases: vec![json!({"name": "Task gone!"}), json!({"name": "ok"})],
         };
         let files = files(Some(&previous));
+        let captured = request(&notify(), files.clone(), &Config::default());
+        #[cfg(feature = "scoped_playbooks")]
+        assert!(captured.instructions.contains(
+            "Keep the exact literal values of every step the description did not change"
+        ));
+        #[cfg(not(feature = "scoped_playbooks"))]
+        assert_eq!(captured.instructions, INSTRUCTIONS);
+        assert!(captured.agent.unwrap().files["previous.artifact.json"].contains(&artifact.digest));
         let kept: Artifact = serde_json::from_str(&files["previous.artifact.json"]).unwrap();
         assert_eq!(kept, artifact);
         assert_eq!(files["previous/source.md"], "Before.\n");
@@ -547,5 +594,18 @@ mod tests {
         assert_eq!(request.affected.id, "notify-when-ready");
         assert_eq!(request.agent.unwrap().max_turns, 200);
         assert_eq!(Config::default().validate(), Ok(()));
+    }
+}
+
+#[cfg(all(test, not(feature = "scoped_playbooks")))]
+mod scoped_playbooks_disabled_tests {
+    #[test]
+    fn historical_work_read_has_no_project_facts() {
+        for record in [crate::builtin::delivery(false), crate::builtin::routing()] {
+            let catalog = super::pinned_catalog(&record).unwrap();
+            let schema =
+                serde_json::to_value(&catalog.commands["work.read"].outcomes["observed"]).unwrap();
+            assert!(schema["properties"].get("project_facts").is_none());
+        }
     }
 }

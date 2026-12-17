@@ -1,5 +1,4 @@
 use super::*;
-use std::ops::ControlFlow;
 
 struct Run<'a> {
     state: &'a AppState,
@@ -51,27 +50,8 @@ impl Run<'_> {
         .await
     }
 
-    async fn token(&self) -> std::result::Result<Option<String>, Transition> {
-        self.profile_token(self.request.credential_profile.as_deref())
-            .await
-    }
-    async fn profile_token(
-        &self,
-        name: Option<&str>,
-    ) -> std::result::Result<Option<String>, Transition> {
-        let profile = name.and_then(|name| self.config.credential_profiles.get(name));
-        let Some(p) = profile.filter(|p| p.kind == CredentialKind::HttpsFineGrainedToken) else {
-            return Ok(None);
-        };
-        tokio::fs::read_to_string(&p.secret_file)
-            .await
-            .map(|t| Some(t.trim().to_string()))
-            .map_err(|_| {
-                Transition::retry(
-                    "credential_unreadable",
-                    "vault credential profile is unreadable",
-                )
-            })
+    fn registration(&self) -> wire::Registration<'_> {
+        registration(self.state, self.config, self.request)
     }
 
     /// `project.create`: bring the GitHub repository into being first. Its
@@ -84,25 +64,41 @@ impl Run<'_> {
         if !row.state["repository_creation"].is_null() {
             return Ok(None);
         }
-        let token = match self.profile_token(Some(&plan.credential_profile)).await {
-            Ok(Some(token)) => token,
-            Ok(None) => {
-                return Ok(Some(Transition::retry(
-                    "credential_unavailable",
-                    "creation credential profile is not a token",
-                )));
-            }
-            Err(stop) => return Ok(Some(stop)),
-        };
-        let target = wire::CreateTarget {
-            api: &self.config.github_api_url,
-            token: &token,
-            repo: &self.request.github,
-            branch: self.request.default_branch.as_deref().unwrap_or("main"),
-            plan: &plan,
-            operation_id: self.request.operation_id,
-        };
-        match target.ensure().await {
+        if plan.credential_profile == wire::app::PROFILE {
+            let host = self
+                .state
+                .config
+                .host_control
+                .as_ref()
+                .ok_or(AppError::Internal)?;
+            let repo = &self.request.github;
+            let id = match aq_host_control::repositories::create_private(
+                &host.spool_dir,
+                self.request.operation_id,
+                &repo.owner,
+                &repo.name,
+            )
+            .await
+            {
+                Ok(Some(id)) => id,
+                Ok(None) => {
+                    return Ok(Some(Transition::Refused(json!({
+                        "code":"private_repository_creation_failed",
+                        "reason":"host_create_failed",
+                        "source":"host",
+                        "message":"Check host access and the repository name before starting a new operation. Use onboarding for an existing repository."
+                    }))));
+                }
+                Err(_) => {
+                    return Ok(Some(Transition::retry(
+                        "private_repository_creation_pending",
+                        "Check the host repository creation service, then retry this operation.",
+                    )));
+                }
+            };
+            row.state["github_repository_id"] = json!(id);
+        }
+        match self.registration().ensure(&plan, row).await {
             Ok(receipt) => {
                 row.state["repository_creation"] = receipt;
                 save(self.state, self.request.operation_id, "started", &row.state).await?;
@@ -112,56 +108,25 @@ impl Run<'_> {
         }
     }
 
-    async fn branch(&self, row: &mut Row) -> Result<ControlFlow<Transition, String>> {
-        if let Some(branch) = row.state["default_branch"].as_str() {
-            return Ok(ControlFlow::Continue(branch.into()));
-        }
-        let token = match self.token().await {
-            Ok(None) => {
-                // A created repository is private: read it as its creator.
-                let plan = row.state["create"]["credential_profile"].as_str();
-                self.profile_token(plan).await
-            }
-            other => other,
-        };
-        let token = match token {
-            Ok(t) => t,
-            Err(stop) => return Ok(ControlFlow::Break(stop)),
-        };
-        let github = Github {
-            config: self.config,
-            token,
-        };
-        let (branch, signing) = match github
-            .metadata(&self.request.github, self.request.default_branch.as_deref())
-            .await
-        {
-            Meta::Branch { branch, signing } => (branch, signing),
-            Meta::Unavailable(e) => {
-                return Ok(ControlFlow::Break(Transition::retry(
-                    "github_metadata_unavailable",
-                    &e,
-                )));
-            }
-        };
-        row.state["default_branch"] = json!(branch);
-        if signing {
-            return Ok(ControlFlow::Break(Transition::signing_required()));
-        }
-        // The template is re-validated with the real branch.
-        binding(self.request, 1, &branch)?;
-        save(self.state, self.request.operation_id, "started", &row.state).await?;
-        Ok(ControlFlow::Continue(branch))
-    }
-
     async fn register(&self, row: &mut Row) -> Result<Transition> {
         if let Some(stop) = self.create_repository(row).await? {
             return Ok(stop);
         }
-        let branch = match self.branch(row).await? {
-            ControlFlow::Break(stop) => return Ok(stop),
-            ControlFlow::Continue(branch) => branch,
-        };
+        if row.state["default_branch"].is_null() {
+            let branch = match self.registration().branch(row).await {
+                Ok(branch) => branch,
+                Err(stop) => return Ok(stop),
+            };
+            binding(self.request, 1, &branch)?;
+            row.state["default_branch"] = json!(branch);
+            save(self.state, self.request.operation_id, "started", &row.state).await?;
+        }
+        if let Err(stop) = self.registration().provision(row).await {
+            return Ok(stop);
+        }
+        let branch = row.state["default_branch"]
+            .as_str()
+            .ok_or(AppError::Internal)?;
         let target = format!("refs/heads/{branch}");
         let mut params = json!({"identity":format!("github.com/{}/{}", self.request.github.owner, self.request.github.name),
                     "mode":"central","remote_url":row.state["remote_url"],"allowed_refs":[target],"allowed_targets":[target]});
@@ -180,6 +145,9 @@ impl Run<'_> {
     }
 
     async fn sync(&self, row: &Row) -> Transition {
+        if let Err(stop) = self.registration().provision(row).await {
+            return stop;
+        }
         let target = format!(
             "refs/heads/{}",
             row.state["default_branch"].as_str().unwrap_or("")

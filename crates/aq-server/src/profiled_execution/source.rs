@@ -79,13 +79,12 @@ pub(crate) async fn reobserve_readiness(
         .source_retention
         .as_ref()
         .ok_or(Failure(SourceFailure::GitServiceUnavailable))?;
-    let policy = state
-        .config
-        .profiled_execution
-        .as_ref()
-        .ok_or(Failure(SourceFailure::PolicyChanged))?
-        .project_policy_record(binding.project_id)
-        .map_err(|_| Failure(SourceFailure::PolicyChanged))?;
+    let policy = super::config::effective::record(state, &state.store.pool, binding.project_id)
+        .await
+        .map_err(|error| match error {
+            AppError::Conflict(_) => Failure(SourceFailure::PolicyChanged),
+            error => error,
+        })?;
     if !binding.enabled || !policy.enabled {
         return Err(Failure(SourceFailure::BindingUnverified));
     }
@@ -148,12 +147,16 @@ pub(super) async fn require_base(
 ) -> Result<(), AppError> {
     let admission = &source.admission;
     let observed_base = (
+        admission.project_id,
+        admission.project_revision,
         admission.repository_id,
         admission.repository_binding_generation,
         admission.resolved_object.hex.as_str(),
     );
     if observed_base
         == (
+            export.project_id,
+            export.project_revision,
             export.repository_id,
             export.binding_generation,
             export.base.hex.as_str(),
@@ -214,8 +217,9 @@ struct Fixed {
 }
 
 /// A replacement observes the predecessor's exact retained commit and handle.
-/// It does not resolve the configured moving ref again. With `repin` (the predecessor),
-/// for an export under a newer placement-only revision, which export admission checks.
+/// Within the same repository generation it keeps that commit. A changed
+/// repository uses the current configured source. `repin` identifies the predecessor
+/// when exporting its retained source under current settings.
 pub async fn observe_retained(
     state: &AppState,
     project: &FrozenProjectBinding,
@@ -227,12 +231,17 @@ pub async fn observe_retained(
         .validate()
         .map_err(|_| Failure(SourceFailure::RetainedObjectMismatch))?;
     let binding = &project.project.binding;
-    let revision = repin.map_or(project.project.revision, |_| retained.project_revision);
-    let project_scope = (binding.project_id, revision);
-    let repository = (binding.repository_id, binding.repository_binding_generation);
-    let exact = project_scope == (retained.project_id, retained.project_revision)
-        && repository == (retained.repository_id, retained.binding_generation);
-    if !exact {
+    if binding.project_id != retained.project_id {
+        return Err(Failure(SourceFailure::RetainedObjectMismatch));
+    }
+    if (binding.repository_id, binding.repository_binding_generation)
+        != (retained.repository_id, retained.binding_generation)
+    {
+        // A retained handle belongs to its repository generation. Observe the
+        // current configured source when settings select a different repository.
+        return observe(state, project, policy, false).await;
+    }
+    if repin.is_none() && project.project.revision != retained.project_revision {
         return Err(Failure(SourceFailure::RetainedObjectMismatch));
     }
     let fixed = Fixed {
@@ -473,20 +482,23 @@ impl<'a> Observer<'a> {
         u64::try_from((self.state.clock)().timestamp_millis())
             .map_err(|_| Failure(SourceFailure::InvalidObservation))
     }
-    fn admit(self) -> Result<(), AppError> {
+    async fn admit(self) -> Result<(), AppError> {
         let Self {
             state,
             project,
             policy,
             ..
         } = self;
-        let configured = state
-            .config
-            .profiled_execution
-            .as_deref()
-            .ok_or(Failure(SourceFailure::PolicyChanged))?
-            .project_policy_record(project.project.binding.project_id)
-            .map_err(|_| Failure(SourceFailure::PolicyChanged))?;
+        let configured = super::config::effective::record(
+            state,
+            &state.store.pool,
+            project.project.binding.project_id,
+        )
+        .await
+        .map_err(|error| match error {
+            AppError::Conflict(_) => Failure(SourceFailure::PolicyChanged),
+            other => other,
+        })?;
         if !policy.enabled
             || serde_json::to_value(policy).map_err(|_| AppError::Internal)?
                 != serde_json::to_value(configured).map_err(|_| AppError::Internal)?
@@ -535,7 +547,7 @@ impl<'a> Observer<'a> {
             project: renewed.as_ref().unwrap_or(self.project),
             ..self
         };
-        reader.admit()?;
+        reader.admit().await?;
         #[cfg(feature = "research_loops")]
         let fixed = match offer {
             Some(context) => selection::research_base(reader, context.revision.task_id)
@@ -571,7 +583,7 @@ impl<'a> Observer<'a> {
             renewed.as_ref().unwrap_or(self.project),
             self.policy,
         );
-        reader.admit()?;
+        reader.admit().await?;
         let sync = if renewed.is_some() {
             selected.synced()?
         } else {
@@ -595,7 +607,14 @@ impl<'a> Observer<'a> {
         let renewed =
             crate::project_bindings::refresh_source_binding(self.state, self.project).await?;
         let policy = self.policy.artifact().map_err(|_| AppError::Internal)?;
-        fence_policy(&self.state.store.pool, self.policy.project_id, &policy).await?;
+        let mut conn = self
+            .state
+            .store
+            .pool
+            .acquire()
+            .await
+            .map_err(crate::error::db)?;
+        fence_policy(self.state, &mut conn, self.policy.project_id, &policy).await?;
         Ok(renewed)
     }
 }
@@ -616,16 +635,27 @@ pub(super) fn binding_current_at(project: &FrozenProjectBinding, now: u64) -> bo
     now != 0 && (proof.observed_at_ms..proof.expires_at_ms).contains(&now)
 }
 
-pub(super) async fn fence_policy<'e>(
-    db: impl sqlx::PgExecutor<'e>,
+/// A stored runtime entry (`project.execution.set`) wins over the vault entry
+/// installed in `admission_source_policies`, so it is fenced first.
+pub(super) async fn fence_policy(
+    _state: &AppState,
+    conn: &mut sqlx::PgConnection,
     project: Uuid,
     policy: &ArtifactRef,
 ) -> Result<(), AppError> {
+    if let Some(stored) =
+        super::config::effective::stored_record_locked(_state, conn, project).await?
+    {
+        if stored.artifact().map_err(|_| AppError::Internal)? != *policy {
+            return Err(Failure(SourceFailure::PolicyChanged));
+        }
+        return Ok(());
+    }
     let digest: Option<String> = sqlx::query_scalar(
         "SELECT policy_digest FROM admission_source_policies WHERE project_id=$1 FOR SHARE",
     )
     .bind(project)
-    .fetch_optional(db)
+    .fetch_optional(&mut *conn)
     .await
     .map_err(crate::error::db)?;
     if digest.as_deref() != Some(policy.digest.as_str()) {

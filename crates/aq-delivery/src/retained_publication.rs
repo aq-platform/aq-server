@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
 pub(crate) mod resume;
+pub mod stale;
 type Result<T> = std::result::Result<T, DeliveryError>;
 pub const MERGE_IN_FLIGHT: &str = "merge_in_flight";
 pub const MISSING_RESULT: &str = "exact retained result not found";
@@ -303,7 +304,8 @@ pub const QUEUED_ATTEMPT_RELEASED: &str = "attempt_released";
 /// any, and why it can no longer be carried. Only an announcement of a pending
 /// result carries such a request: one whose attempt holds the task and that has
 /// no delivery decision (`aq_playbook_domain::delivery_store`). An outside merge
-/// supersedes the request instead ([`superseded_first`]).
+/// supersedes the request instead ([`superseded_first`]), and a request the
+/// published exact commit made stale is resolved ([`stale`]).
 pub async fn queued_first(
     db: &mut PgConnection,
     report: Uuid,
@@ -324,7 +326,8 @@ pub async fn queued_first(
          FROM retained_publication_redispatch_requests q
          WHERE q.report_id=$1 AND q.publication_operation_id IS NULL
            AND NOT EXISTS(SELECT 1 FROM retained_publication_dispatches d WHERE d.report_id=q.report_id)
-           AND NOT EXISTS(SELECT 1 FROM delivery_external_merges x WHERE x.report_id=q.report_id)",
+           AND NOT EXISTS(SELECT 1 FROM delivery_external_merges x WHERE x.report_id=q.report_id)
+           AND NOT EXISTS(SELECT 1 FROM retained_publication_stale_markers s WHERE s.marker_id=q.operation_id)",
     )
     .bind(report)
     .fetch_optional(db)
@@ -361,20 +364,37 @@ pub async fn in_flight(
     Ok(in_flight_operation(db, report, superseded).await?.is_some())
 }
 
-/// The operation holding publication authority, used to identify the recovery blocker.
-/// A dispatch can consume the queued first request before its Git answer is known.
-/// Keep that dispatch visible when evaluating retirement against an external merge.
-pub async fn in_flight_operation(
-    db: &mut PgConnection,
-    report: Uuid,
-    superseded: Option<Uuid>,
-) -> sqlx::Result<Option<Uuid>> {
-    sqlx::query_scalar(
-        "SELECT operation_id FROM (
-         SELECT o.operation_id FROM playbook_host_operations o
+/// Every marker that can hold the publication fence of result `$1` (`$2`: an
+/// unissued first retry an exact external merge superseded). Each is the ID of a
+/// running delivery operation of the result, of a publication request no dispatch
+/// consumed yet, or of a dispatch kept visible against an external merge.
+const ACTIVE_MARKERS: &str = "SELECT o.operation_id FROM playbook_host_operations o
            WHERE o.request#>>'{result_ready,result_id}'=$1::text AND o.status='running'
            AND (o.command_name IN ('branch.publish','branch.renumber_migrations')
                 OR o.command_name LIKE 'pull_request.%')
+           AND NOT (o.command_name='pull_request.merge' AND EXISTS (
+               SELECT 1 FROM delivery_merge_evidence m
+               LEFT JOIN delivery_external_merges x USING(operation_id)
+               WHERE m.operation_id IN (o.operation_id,
+                   (SELECT operation_id FROM delivery_external_merges WHERE report_id=$1))
+                 AND m.result_id=$1 AND m.task_id::text=o.subject_id
+                 AND ((x.operation_id IS NULL AND m.operation_id=o.operation_id) OR (
+                     x.report_id=m.result_id AND m.task_id=x.task_id
+                     AND m.project_id::text=o.request#>>'{result_ready,project_id}'
+                     AND m.attempt_id=x.attempt_id AND m.attempt_id::text=o.request#>>'{result_ready,attempt_id}'
+                     AND m.target=o.request->'merge_target'
+                     AND m.pull_request::text=o.request->>'pull_request'
+                     AND m.expected_head_sha=o.request->>'expected_head_sha'
+                     AND x.receipt#>>'{merged,pull_request_head}'=
+                         COALESCE(o.request->>'pull_request_head',m.expected_head_sha)
+                 ))
+                 AND NOT EXISTS (SELECT 1 FROM delivery_admission_holds h
+                     WHERE h.project_id=m.project_id AND h.task_id=m.task_id
+                       AND NOT EXISTS (SELECT 1 FROM delivery_admission_releases r
+                           WHERE r.hold_id=h.hold_id AND r.result_id=m.result_id
+                             AND (h.mode='publish' OR (r.pull_request=m.pull_request
+                                 AND r.published_head=COALESCE(o.request->>'pull_request_head',m.expected_head_sha)))))
+           ))
          UNION ALL
          SELECT q.operation_id FROM retained_publication_redispatch_requests q WHERE q.report_id=$1 AND q.operation_id IS DISTINCT FROM $2
            AND NOT EXISTS(SELECT 1 FROM retained_publication_redispatches d
@@ -386,9 +406,27 @@ pub async fn in_flight_operation(
            JOIN retained_publication_redispatch_requests q USING(report_id)
            JOIN delivery_external_merges x USING(report_id)
            WHERE p.report_id=$1 AND q.publication_operation_id IS NULL
-             AND q.request->'identity'=x.receipt->'identity'
-         ) active ORDER BY operation_id LIMIT 1",
-    )
+             AND q.request->'identity'=x.receipt->'identity'";
+
+/// The operation holding publication authority, used to identify the recovery blocker.
+/// A dispatch can consume the queued first request before its Git answer is known.
+/// Keep that dispatch visible when evaluating retirement against an external merge.
+/// A merge can leave its host row running after the forge effect is proven.
+/// Preserve any outstanding admission approval before clearing that blocker.
+/// A marker the exact published commit makes stale ([`stale`]) is resolved
+/// first, with its audit record, and no longer holds the fence.
+pub async fn in_flight_operation(
+    db: &mut PgConnection,
+    report: Uuid,
+    superseded: Option<Uuid>,
+) -> sqlx::Result<Option<Uuid>> {
+    stale::resolve(&mut *db, report).await?;
+    sqlx::query_scalar(&format!(
+        "SELECT operation_id FROM ({ACTIVE_MARKERS}) active
+         WHERE NOT EXISTS(SELECT 1 FROM retained_publication_stale_markers s
+                          WHERE s.marker_id=active.operation_id AND s.report_id=$1)
+         ORDER BY operation_id LIMIT 1"
+    ))
     .bind(report)
     .bind(superseded)
     .fetch_optional(db)
@@ -505,19 +543,32 @@ pub async fn inspect(pool: &PgPool, identity: &Identity, after: Option<Uuid>) ->
             row
         })
         .collect();
-    // The result's delivery hold, if any, so that a supervisor finds the
-    // decision that stopped its delivery events next to its operations.
-    let hold: Option<(String, Option<String>, i64)> = sqlx::query_as(
-        "SELECT decision,reason,decided_at_ms FROM delivery_decisions WHERE result_id=$1 AND task_id=$2",
+    // Project the decision and the current result-ready event in one read.
+    // The decision keeps the refusal code after the outbox receipt is pruned.
+    let (decision, host_refusal, waiting): (Option<Value>, Option<Value>, Option<Value>) = sqlx::query_as(
+        "SELECT CASE WHEN d.decision IS NOT NULL
+                  THEN jsonb_build_object('decision',d.decision,'reason',d.reason,'decided_at_ms',d.decided_at_ms) END,
+                COALESCE(o.engine_receipt->'publication_refusal',
+                  CASE WHEN d.reason=$3 AND d.reannounced_refusal IS NOT NULL
+                  THEN jsonb_build_object('class','permanent','code',d.reannounced_refusal) END),
+                CASE WHEN o.status='pending' OR (o.status='engine_accepted' AND NOT o.fanout_complete)
+                  THEN jsonb_build_object('event_id',o.event_id,'status',o.status,'created_at_ms',o.created_at_ms) END
+         FROM (SELECT $1::uuid AS report,$2::uuid AS task) r
+         LEFT JOIN delivery_decisions d ON d.result_id=r.report AND d.task_id=r.task
+         LEFT JOIN delivery_tasks t ON t.task_id=r.task AND t.emitted_result_id=r.report
+         LEFT JOIN playbook_outbox o ON o.event_id=t.emitted_event_id AND o.producer='aq.host.bridge@1'",
     )
     .bind(identity.report_id)
     .bind(identity.task_id)
-    .fetch_optional(&mut *conn)
+    .bind(HOST_REFUSAL_HOLD)
+    .fetch_one(&mut *conn)
     .await?;
-    let decision = hold.map(
-        |(decision, reason, at)| json!({"decision":decision,"reason":reason,"decided_at_ms":at}),
-    );
-    Ok(
+    let with_host_state = |mut response: Value| {
+        response["host_refusal"] = host_refusal.unwrap_or(Value::Null);
+        response["waiting_events"] = Value::Array(waiting.into_iter().collect());
+        Ok(response)
+    };
+    with_host_state(
         json!({"identity":identity,"operations":operations,"redispatches":redispatches,"delivery_decision":decision,"next_after":more.then_some(cursor).flatten(),
         "recovery":"result.publication.reconcile binds the original aq-git journal and reconciles only pending dispatched or indeterminate records under its frozen generation. When that journal proves nothing, it reads the current dispatch's journal: an applied receipt there is consumed, and a pre-dispatch intent of the exact request is resumed under its own operation ID once every other publication of the result has no journal or was rejected. A forge branch containing the exact retained result also proves publication. A proven publication lifts a publication_stuck hold. It never pushes a new operation. The host can retry a dispatch when its journal is terminal and the forge branch still equals the lease. An owner or an authorized supervisor can use result.publication.redispatch to queue first publication when there is no dispatch, or authorize one more push of the same exact commit under its recorded lease. A publication refused before dispatch (diagnostic publication_not_dispatched) never reached aq-git. When the task's recorded pull request is merged or closed at another head, the next accepted publication retires it: it leases on the forge branch's current head, and pull_request.open opens a new pull request for the same branch. Repeated identical refusals before dispatch hold the result as publication_refused, and result.publication.redispatch lifts that hold and queues the publication again. A queued first publication keeps its attempt's claim until an announcement carries it; one that no announcement can carry any more is listed as refused, with refusal_reason refused_before_dispatch, delivery_decision or attempt_released. No force, worker replacement or claim release is authorized."}),
     )
@@ -1232,6 +1283,9 @@ pub const PUBLICATION_HOLD: &str = "publication_stuck";
 /// (`crate::commands::retired`).
 pub const REFUSAL_HOLD: &str = "publication_refused";
 
+/// A permanent refusal from the playbook host. Only operator redispatch lifts it.
+pub const HOST_REFUSAL_HOLD: &str = "publication_host_refused";
+
 /// The host's own observation of the current dispatch, recorded like an owner's
 /// (actor nil). `None` when no dispatch is recorded or a check refuses it.
 async fn observe_dispatch(
@@ -1389,10 +1443,28 @@ pub async fn authorize_redispatch_for(
         ));
     }
     let explicit = expected_dispatch.is_none() && !actor.is_nil();
+    if !explicit
+        && sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM delivery_decisions
+             WHERE result_id=$1 AND decision='held' AND reason=$2)",
+        )
+        .bind(identity.report_id)
+        .bind(HOST_REFUSAL_HOLD)
+        .fetch_one(&mut *tx)
+        .await?
+    {
+        return Err(DeliveryError::InvalidInput(
+            "permanent host refusal requires operator redispatch",
+        ));
+    }
+    let repaired = explicit
+        && dispatch.is_none()
+        && crate::git_grant::repaired_base(&mut tx, identity.report_id).await?;
     // Only an explicit publication request can clear a protected result hold.
     let cleared = sqlx::query(
         "DELETE FROM delivery_decisions WHERE result_id=$1 AND task_id=$2 AND decision='held'
-         AND (reason IN ($3,$4) OR ($5 AND reason IN ($6,$7)))",
+         AND (reason IN ($3,$4) OR ($5 AND reason IN ($6,$7,$8))
+             OR ($9 AND reason='policy'))",
     )
     .bind(identity.report_id)
     .bind(identity.task_id)
@@ -1401,6 +1473,8 @@ pub async fn authorize_redispatch_for(
     .bind(explicit)
     .bind(crate::result_guard::OWNER_DRAFT)
     .bind(crate::result_guard::ACTORLESS_LINEAGE)
+    .bind(HOST_REFUSAL_HOLD)
+    .bind(repaired)
     .execute(&mut *tx)
     .await?
     .rows_affected()

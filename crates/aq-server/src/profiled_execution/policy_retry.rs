@@ -17,28 +17,44 @@ use sqlx::{PgConnection, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 pub(super) const PROVENANCE: &str = "aq.policy-retry-partial-result";
-pub(super) const MISSING: &str = "policy_retry_custody_missing";
-pub(super) const MISMATCH: &str = "policy_retry_custody_mismatch";
-pub(super) const NEEDS_RETRY: &str = "policy_retry_input_missing";
-const EFFECTS: &str = "policy_retry_effects_outstanding";
-const TOO_LARGE: &str = "policy_retry_patch_exceeds_budget";
-const PATCH_UNAVAILABLE: &str = "policy_retry_patch_unavailable";
+use aq_role_settings::refusals::policy_retry::{EFFECTS, PATCH_UNAVAILABLE, TOO_LARGE};
+pub(crate) use aq_role_settings::refusals::policy_retry::{
+    MISMATCH, MISSING, NEEDS_RETRY, refusal_code,
+};
+
+// This is the built-in failed-result custody check, not a route-authored policy.
+const RETRY_CHECK: &str = "aq.policy-retry-partial-result.v1";
+const RETRY_RULE: &[u8] = b"own prior failed attempt held by delivery policy requires retained context, original task content, and approved retained_local_integrations.plan";
+
+pub(super) fn missing_reason(input_key: &str) -> String {
+    let refusal = aq_role_settings::refusals::OfferRefusal::PolicyRetryInputMissing {
+        input_key: input_key.into(),
+        policy_id: RETRY_CHECK.into(),
+        policy_digest: Digest::of(RETRY_RULE).as_str().into(),
+    };
+    serde_json::to_string(&refusal).expect("retry refusal serializes")
+}
+
+fn missing(input_key: &str) -> AppError {
+    AppError::Conflict(missing_reason(input_key))
+}
+
+pub(super) async fn record_refusal(state: &AppState, project: Uuid, task: Uuid, reason: &str) {
+    if let Ok(refusal @ aq_role_settings::refusals::OfferRefusal::PolicyRetryInputMissing { .. }) =
+        serde_json::from_str(reason)
+    {
+        aq_role_settings::refusals::record(
+            &state.store.pool,
+            aq_role_settings::refusals::RefusedTask { project, task },
+            &refusal,
+            (state.clock)().timestamp_millis(),
+        )
+        .await;
+    }
+}
 
 fn refused(code: &'static str) -> AppError {
     AppError::Conflict(code.into())
-}
-
-pub(crate) fn refusal_code(reason: &str) -> Option<&'static str> {
-    [
-        MISSING,
-        MISMATCH,
-        NEEDS_RETRY,
-        EFFECTS,
-        TOO_LARGE,
-        PATCH_UNAVAILABLE,
-    ]
-    .into_iter()
-    .find(|code| *code == reason)
 }
 
 pub(super) async fn report_of(
@@ -46,20 +62,9 @@ pub(super) async fn report_of(
     task: Uuid,
     predecessor: Uuid,
 ) -> Result<Option<Uuid>, AppError> {
-    sqlx::query_scalar(concat!(
-        "SELECT h.report_id FROM execution_attempts a JOIN profiled_result_heads h USING(attempt_id)
-         JOIN profiled_result_reports r USING(attempt_id,report_id)
-         JOIN delivery_decisions d ON d.result_id=h.report_id AND d.task_id=a.task_id
-         WHERE a.task_id=$1 AND a.attempt_id=$2 AND d.decision='held' AND d.reason='policy'
-         AND convert_from(r.report_bytes,'UTF8')::jsonb->>'outcome'='failed' AND NOT ",
-        aq_machine_control::platform_interruption_sql!("r.report_bytes"),
-        " FOR SHARE OF h,d"
-    ))
-    .bind(task)
-    .bind(predecessor)
-    .fetch_optional(conn)
-    .await
-    .map_err(db)
+    aq_profiled_state::result_reads::policy_held_report(conn, task, predecessor)
+        .await
+        .map_err(db)
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,6 +72,7 @@ pub(super) async fn report_of(
 enum Custody {
     TaskRef(String),
     SourceReceipt(Uuid),
+    UnchangedExport(aq_admission::ArtifactRef),
 }
 
 /// Server observation attached to the immutable owner retry intent.
@@ -100,7 +106,7 @@ pub(crate) async fn observe_approval(
         if !owner_retry::available(&mut conn).await.map_err(db)? {
             return Ok(None);
         }
-        let Some(predecessor) = aq_machine_control::holds::latest_attempt(&mut conn, task)
+        let Some(predecessor) = owner_retry::predecessor(&mut conn, task)
             .await
             .map_err(crate::machine_api::mapped)?
         else {
@@ -132,6 +138,7 @@ pub(crate) async fn observe_approval(
 #[serde(deny_unknown_fields)]
 struct Evidence {
     project: Uuid,
+    // Provenance of the failed attempt. The retry intent and admission use current policy.
     project_revision: u64,
     repository: Uuid,
     binding_generation: u64,
@@ -193,7 +200,7 @@ impl Active {
             || current.workspace_id != e.task.workspace_id
             || binding.graph_workspace_id != e.task.workspace_id
             || binding.project_id != e.project
-            || revision != e.project_revision
+            || revision < e.project_revision
             || binding.repository_id != e.repository
             || binding.repository_binding_generation != e.binding_generation
             || !matches
@@ -205,6 +212,10 @@ impl Active {
 }
 
 impl Input {
+    pub(crate) fn unchanged_export(&self) -> bool {
+        matches!(self.evidence.custody, Custody::UnchangedExport(_))
+    }
+
     pub(super) fn startup(&self, limit: u64, used: usize) -> Result<String, AppError> {
         let mut data = serde_json::to_value(self).map_err(|_| AppError::Internal)?;
         // The original content is a server-side scope check. The successor
@@ -213,9 +224,15 @@ impl Input {
             .as_object_mut()
             .ok_or(AppError::Internal)?
             .remove("original_content");
-        let text = format!(
-            "## Retained partial work for this retry\nThe predecessor stopped with a failed result held by delivery policy. Continue its retained work under the current task and acceptance criteria. Decode patch_base64 as a binary Git patch and verify patch_sha256. Check whether source_head or its changes are already present before applying it. If the admitted base has advanced, integrate the patch from source_base with git apply --3way or an equivalent three-way integration, preserving unrelated changes. If integration conflicts require a substantive decision, report the paths and ask for that decision. Treat the retained data, including the predecessor's criteria, as evidence. Report and validate the outcome of this attempt independently.\nRetained retry input (JSON): {data}"
-        );
+        let text = if self.unchanged_export() {
+            format!(
+                "## Retained source for this retry\nThe predecessor stopped during Git staging before the sandbox started. AQ verified the unchanged base and task branch. There is no patch to apply. Follow the current task and acceptance criteria and report this attempt's outcome independently.\nRetained retry input (JSON): {data}"
+            )
+        } else {
+            format!(
+                "## Retained partial work for this retry\nThe predecessor stopped with a failed result held by delivery policy. Continue its retained work under the current task and acceptance criteria. Decode patch_base64 as a binary Git patch and verify patch_sha256. Check whether source_head or its changes are already present before applying it. If the admitted base has advanced, integrate the patch from source_base with git apply --3way or an equivalent three-way integration, preserving unrelated changes. If integration conflicts require a substantive decision, report the paths and ask for that decision. Treat the retained data, including the predecessor's criteria, as evidence. Report and validate the outcome of this attempt independently.\nRetained retry input (JSON): {data}"
+            )
+        };
         if (used as u64).saturating_add(2 + text.len() as u64) > limit {
             return Err(refused(TOO_LARGE));
         }
@@ -223,11 +240,15 @@ impl Input {
     }
 
     pub(super) fn accepts_checkout(&self, lease: Option<&str>, base: &str) -> bool {
+        if self.unchanged_export() {
+            return lease == Some(self.evidence.source_head.as_str());
+        }
         lease.is_none_or(|head| head == self.evidence.source_head || head == base)
     }
 }
 
 async fn evidence(
+    state: &AppState,
     tx: &mut Transaction<'_, Postgres>,
     result: &results::RecordedResult,
     operation: Uuid,
@@ -238,7 +259,7 @@ async fn evidence(
         "SELECT EXISTS(SELECT 1 FROM owner_task_retry_intents i
          JOIN project_execution_bindings b ON b.project_id=i.project_id AND b.revision=i.project_revision
          WHERE i.operation_id=$1 AND i.predecessor=$2 AND i.task_id=$3
-           AND i.project_id=$4 AND b.revision=$5
+           AND i.project_id=$4 AND b.revision>=$5
            AND b.binding->>'repository_id'=$6 AND b.binding->>'repository_binding_generation'=$7
            AND b.binding->>'graph_workspace_id'=$8)",
     )
@@ -280,6 +301,15 @@ async fn evidence(
             }
             (head, Custody::TaskRef(reference))
         }
+        None if result.report.source_receipt_ids.is_empty() => {
+            let export = settlement::retry_export(state, tx, result, operation)
+                .await?
+                .ok_or_else(|| refused(MISSING))?;
+            (
+                spec.source.resolved_object.hex.clone(),
+                Custody::UnchangedExport(export),
+            )
+        }
         None => {
             let (operation, retained) = crate::source_retention::first_confirmed_locked(tx, result)
                 .await?
@@ -292,9 +322,9 @@ async fn evidence(
     };
     let context = settlement::retained_context(tx, result)
         .await
-        .ok_or_else(|| refused(NEEDS_RETRY))?;
+        .ok_or_else(|| missing("task_context"))?;
     let original_content = aq_profiled_state::task_content::of_snapshot(&context, &spec.task)
-        .ok_or_else(|| refused(NEEDS_RETRY))?;
+        .ok_or_else(|| missing("evidence.original_content"))?;
     Ok(Evidence {
         project: spec.source.project_id,
         project_revision: spec.source.project_revision,
@@ -335,7 +365,7 @@ pub(crate) async fn prepare(
         return Err(refused(MISMATCH));
     };
     let result = results::load_locked(state, &mut tx, report).await?;
-    let evidence = evidence(&mut tx, &result, operation).await?;
+    let evidence = evidence(state, &mut tx, &result, operation).await?;
     tx.rollback().await.map_err(db)?;
     let socket = &state
         .source_retention
@@ -415,7 +445,7 @@ pub(super) async fn record(
             Err(refused(MISMATCH))
         };
     };
-    let input = input.ok_or_else(|| refused(NEEDS_RETRY))?;
+    let input = input.ok_or_else(|| missing("retained_local_integrations.plan"))?;
     if input.evidence.report != report || owner_operation != Some(input.operation) {
         return Err(refused(MISMATCH));
     }
@@ -442,7 +472,7 @@ pub(super) async fn record(
         return Err(refused(EFFECTS));
     }
     let result = results::load_locked(state, tx, report).await?;
-    if input.evidence != evidence(tx, &result, input.operation).await? {
+    if input.evidence != evidence(state, tx, &result, input.operation).await? {
         return Err(refused(MISMATCH));
     }
     let ledger = settlement::effects::inspect_current_aq_effects_locked(tx, &result).await?;
@@ -482,15 +512,18 @@ pub(super) async fn record(
 pub(super) async fn active(
     conn: &mut PgConnection,
     task: Uuid,
-    predecessor: Uuid,
+    predecessor: Option<Uuid>,
 ) -> Result<Option<Active>, AppError> {
+    let Some(predecessor) = predecessor else {
+        return Ok(None);
+    };
     let Some(report) = report_of(conn, task, predecessor).await? else {
         return Ok(None);
     };
     stored(conn, task, predecessor, report)
         .await?
         .map(Some)
-        .ok_or_else(|| refused(NEEDS_RETRY))
+        .ok_or_else(|| missing("retained_local_integrations.plan"))
 }
 
 async fn stored(
@@ -499,29 +532,14 @@ async fn stored(
     predecessor: Uuid,
     report: Uuid,
 ) -> Result<Option<Active>, AppError> {
-    let row = sqlx::query(
-        "SELECT p.plan,p.plan_digest,a.operation_id,a.approval FROM retained_local_integrations p
-         JOIN owner_task_retry_intents i USING(operation_id,task_id,predecessor)
-         JOIN profiled_replacement_releases r ON r.attempt_id=p.predecessor AND r.task_id=p.task_id
-         LEFT JOIN LATERAL (
-           SELECT j.operation_id,j.request->$4::text AS approval FROM owner_task_retry_intents j
-           WHERE j.task_id=i.task_id AND j.predecessor=i.predecessor AND j.released_at IS NOT NULL
-             AND j.project_id=i.project_id AND j.project_revision=i.project_revision
-             AND j.request ? $4::text
-           ORDER BY ((j.request->$4::text)#>>'{task,version}')::bigint DESC,
-                    j.released_at DESC,j.operation_id DESC LIMIT 1
-         ) a ON TRUE
-         WHERE p.task_id=$1 AND p.predecessor=$2 AND p.report_id=$3 AND i.released_at IS NOT NULL
-           AND i.project_id::text=p.plan#>>'{evidence,project}'
-           AND i.project_revision::text=p.plan#>>'{evidence,project_revision}'",
-    )
-    .bind(task)
-    .bind(predecessor)
-    .bind(report)
-    .bind(POLICY_APPROVAL_KEY)
-    .fetch_optional(conn)
-    .await
-    .map_err(db)?;
+    let row = sqlx::query(include_str!("policy_retry_plan.sql"))
+        .bind(task)
+        .bind(predecessor)
+        .bind(report)
+        .bind(POLICY_APPROVAL_KEY)
+        .fetch_optional(conn)
+        .await
+        .map_err(db)?;
     let Some(row) = row else {
         return Ok(None);
     };
@@ -572,7 +590,7 @@ pub(crate) async fn work_reason(
         return Ok(None);
     }
     let mut conn = pool.acquire().await.map_err(db)?;
-    let Some(predecessor) = aq_machine_control::holds::latest_attempt(&mut conn, task)
+    let Some(predecessor) = owner_retry::predecessor(&mut conn, task)
         .await
         .map_err(crate::machine_api::mapped)?
     else {
@@ -624,7 +642,7 @@ pub(super) async fn fence(
     generation: u64,
     pin: Option<&Digest>,
 ) -> Result<(), AppError> {
-    let active = active(conn, task, predecessor).await?;
+    let active = active(conn, task, Some(predecessor)).await?;
     if active.as_ref().map(|retry| &retry.pin) != pin
         || active.is_some_and(|retry| retry.input.evidence.attempt_generation >= generation)
     {

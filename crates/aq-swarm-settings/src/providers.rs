@@ -114,6 +114,10 @@ pub(crate) async fn save_in(
     request: &SaveRequest,
     available: &[Provider],
 ) -> Result<Value> {
+    #[cfg(feature = "provider_records")]
+    sqlx::query("SELECT pg_advisory_xact_lock(712009)")
+        .execute(&mut *tx)
+        .await?;
     let expected = request.expected_revision()?;
     let digest = aq_profiles::digest(&serde_json::to_value(request).map_err(|_| Error::Internal)?)
         .map_err(|_| Error::Internal)?;
@@ -138,6 +142,27 @@ pub(crate) async fn save_in(
     }
     let (revision, max_age, response) = request.apply(&row, expected, available)?;
     check_receipt_capacity(&mut *tx, &response).await?;
+    #[cfg(feature = "provider_records")]
+    if sqlx::query_scalar::<_, bool>("SELECT to_regclass('provider_records') IS NOT NULL")
+        .fetch_one(&mut *tx)
+        .await?
+    {
+        // Including a provider enables its accounts; an unchanged membership
+        // must preserve individual removals (including an age-limit-only save).
+        let previous = row.get::<Option<Value>, _>("providers").unwrap_or_else(|| {
+            snapshot(
+                row.get("revision"),
+                None,
+                row.get("codex_login_max_age_days"),
+                available,
+            )["providers"]
+                .clone()
+        });
+        let previous: Vec<String> =
+            serde_json::from_value(previous).map_err(|_| Error::Internal)?;
+        sqlx::query("UPDATE provider_records SET enabled=(provider=ANY($1)),updated_at_ms=GREATEST(updated_at_ms,(extract(epoch FROM clock_timestamp())*1000)::bigint) WHERE (enabled AND NOT(provider=ANY($1))) OR (provider=ANY($1) AND NOT(provider=ANY($2)))")
+            .bind(&request.providers).bind(&previous).execute(&mut *tx).await?;
+    }
     sqlx::query("UPDATE provider_settings SET revision=$1,providers=$2,codex_login_max_age_days=$3 WHERE singleton")
         .bind(revision)
         .bind(json!(request.providers))

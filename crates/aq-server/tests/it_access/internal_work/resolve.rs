@@ -86,6 +86,7 @@ pub(super) fn registry(items: Vec<(AuthorizedCredential, CredentialKind)>) -> Lo
                 allow_enrolled_nodes: true,
                 secret_file: None,
                 delivery_mode: None,
+                local_endpoint: false,
             })
             .collect(),
         qualified_harnesses: vec![],
@@ -120,6 +121,7 @@ fn observation(
         received_at_ms: NOW - 10,
         expires_at_ms,
         cooldown_until_ms,
+        antigravity_quota: None,
     }
 }
 

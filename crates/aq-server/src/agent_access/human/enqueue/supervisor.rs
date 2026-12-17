@@ -1,7 +1,7 @@
 //! F1b credentials authorize only creation, with a session-private journal.
 use super::super::graph_actions::{
-    DependencyAdd, DependencyRemove, GraphAction, TaskEdit, TaskReprioritize, TaskRoleSet,
-    TaskRouteClear, TaskRouteSet,
+    DependencyAdd, DependencyRemove, GraphAction, TaskEdit, TaskParentSet, TaskReprioritize,
+    TaskRoleSet, TaskRouteClear, TaskRouteSet,
 };
 use super::*;
 use crate::agent_access::supervisor_conversation::reply::{
@@ -23,8 +23,10 @@ use schemars::JsonSchema;
 type ApiResult<T> = std::result::Result<T, ApiError>;
 
 #[derive(Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(transparent)]
-struct SingleGraph(GraphCreate);
+struct SingleGraph {
+    graph: GraphCreate,
+    workspace: Vec<aq_project_policy::workspace::Requirement>,
+}
 impl GraphPayload for SingleGraph {
     const KIND: &'static str = "task.create";
     const GRANT: &'static str = aq_agent_grants::op::TASK_CREATE_SUBTASK;
@@ -33,58 +35,68 @@ impl GraphPayload for SingleGraph {
         unparented: aq_agent_grants::op::TASK_CREATE_PROJECT,
     };
     const ENTITY: &'static str = "project";
+    const CREATES_WORKSPACE: bool = true;
     fn operation_id(&self) -> Uuid {
-        self.0.operation_id
+        self.graph.operation_id
     }
     fn project_id(&self) -> Uuid {
-        self.0.project_id
+        self.graph.project_id
     }
     fn expected(&self) -> &str {
-        &self.0.expected_version
+        &self.graph.expected_version
     }
     fn valid(&self) -> bool {
-        self.0.valid()
+        self.graph.valid()
     }
     fn tasks(&self) -> Vec<Uuid> {
-        self.0.tasks()
+        self.graph.tasks()
     }
     fn roles(&self) -> Vec<&str> {
-        self.0.roles()
+        self.graph.roles()
+    }
+    fn workspace_requirements(&self) -> &[aq_project_policy::workspace::Requirement] {
+        &self.workspace
     }
     fn operations(&self, c: &Current<'_>) -> ApiResult<Vec<Value>> {
-        self.0.operations(c)
+        self.graph.operations(c)
     }
 }
 struct Single(GraphAction<SingleGraph>);
 fn single(request: &ActionRequest, p: &super::super::commands::Create) -> ApiResult<SingleGraph> {
+    if !aq_project_policy::workspace::valid_list(&p.workspace) {
+        return Err(ApiError::invalid());
+    }
     let project = request
         .subject
         .id
         .parse()
         .map_err(|_| ApiError::invalid())?;
-    Ok(SingleGraph(GraphCreate {
-        operation_id: p.operation_id,
-        project_id: project,
-        expected_version: p.expected_project_revision.clone(),
-        tasks: vec![Task {
-            id: p.operation_id,
-            title: p.title.clone(),
-            body: p.body.clone(),
-            acceptance_criteria: p.acceptance_criteria.clone(),
-            labels: p.labels.clone(),
-            task_state: serde_json::from_value(json!(p.task_state))
-                .map_err(|_| ApiError::invalid())?,
-            parent_id: p.parent_id,
-            priority: p.priority,
-            story_points: p.story_points,
-            role: p.role.clone(),
-            intelligence_hint: p.intelligence_hint.clone(),
-            task_type: p.task_type.clone(),
-            #[cfg(feature = "project_environments")]
-            needs: p.needs.clone(),
-        }],
-        edges: vec![],
-    }))
+    Ok(SingleGraph {
+        graph: GraphCreate {
+            operation_id: p.operation_id,
+            project_id: project,
+            expected_version: p.expected_project_revision.clone(),
+            tasks: vec![Task {
+                id: p.operation_id,
+                title: p.title.clone(),
+                body: p.body.clone(),
+                acceptance_criteria: p.acceptance_criteria.clone(),
+                labels: p.labels.clone(),
+                task_state: serde_json::from_value(json!(p.task_state))
+                    .map_err(|_| ApiError::invalid())?,
+                parent_id: p.parent_id,
+                priority: p.priority,
+                story_points: p.story_points,
+                role: p.role.clone(),
+                intelligence_hint: p.intelligence_hint.clone(),
+                task_type: p.task_type.clone(),
+                #[cfg(feature = "project_environments")]
+                needs: p.needs.clone(),
+            }],
+            edges: vec![],
+        },
+        workspace: p.workspace.clone(),
+    })
 }
 #[async_trait]
 impl ActionKind for Single {
@@ -150,6 +162,7 @@ fn registry(state: &AppState, p: SupervisorPrincipal) -> ApiResult<Registry> {
     r.register(adapter!(TaskRouteClear))?;
     r.register(adapter!(DependencyAdd))?;
     r.register(adapter!(DependencyRemove))?;
+    r.register(adapter!(TaskParentSet))?;
     Ok(r)
 }
 pub(crate) fn routes() -> Router<AppState> {
@@ -248,10 +261,88 @@ async fn lookup(
         }
         (op, _) => op,
     };
+    let op = match (op, p.project_id) {
+        (Err(e), Some(project)) if e.status() == StatusCode::NOT_FOUND => {
+            delivery_merge(&mut tx, project, id).await?.ok_or(e)
+        }
+        (op, _) => op,
+    };
     let response = actions::response(&state, op?);
     tx.commit().await?;
     Ok(Json(response))
 }
+
+async fn delivery_merge(
+    db: &mut sqlx::PgConnection,
+    project: Uuid,
+    id: Uuid,
+) -> ApiResult<Option<actions::Operation>> {
+    use actions::{Disposition, EntityRef, Recovery};
+    use chrono::{DateTime, SecondsFormat, Utc};
+    use sqlx::Row;
+
+    let row = sqlx::query(
+        "SELECT subject_id,status,request,output->>'reason' AS reason,created_at_ms,completed_at_ms
+         FROM playbook_host_operations
+         WHERE operation_id=$1 AND command_name='pull_request.merge' AND request->>'project'=$2",
+    )
+    .bind(id)
+    .bind(project.to_string())
+    .fetch_optional(db)
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let task: String = row.try_get("subject_id")?;
+    let status: &str = row.try_get("status")?;
+    let request: Value = row.try_get("request")?;
+    let created: i64 = row.try_get("created_at_ms")?;
+    let completed: Option<i64> = row.try_get("completed_at_ms")?;
+    let timestamp = |ms| {
+        DateTime::<Utc>::from_timestamp_millis(ms)
+            .map(|time| time.to_rfc3339_opts(SecondsFormat::Millis, true))
+            .ok_or_else(ApiError::unavailable)
+    };
+    let (disposition, recovery) = match status {
+        "running" => (Disposition::Pending, Recovery::LookupOriginal),
+        "merged" => (Disposition::Confirmed, Recovery::None),
+        "conflict" => (Disposition::Conflict, Recovery::RefreshAndReview),
+        _ => (Disposition::Rejected, Recovery::None),
+    };
+    let request_digest = aq_playbook_domain::digest(&(
+        "pull_request.merge",
+        project,
+        &task,
+        &request["pull_request"],
+        &request["expected_head_sha"],
+        &request["pull_request_head"],
+        &request["method"],
+        &request["result_id"],
+    ))
+    .map_err(|_| ApiError::unavailable())?;
+    Ok(Some(actions::Operation {
+        operation_id: id,
+        scope: Scope::Project {
+            project_id: project,
+        },
+        disposition,
+        request_digest,
+        created_at: timestamp(created)?,
+        updated_at: timestamp(completed.unwrap_or(created))?,
+        subject_refs: vec![EntityRef {
+            entity_type: "task".into(),
+            id: task,
+            revision: None,
+        }],
+        receipt_refs: vec![],
+        affected_entities: vec![],
+        recovery,
+        current_versions: Default::default(),
+        reason: row.try_get("reason")?,
+        activation: None,
+    }))
+}
+
 /// Agent actions use an attempt-private journal and a fixed adapter set.
 fn agent_registry(
     state: &AppState,

@@ -29,7 +29,7 @@ fn supervisor(project: Option<Uuid>, label: &str) -> SupervisorState {
         conversation: id(0x900 + project.map_or(0, |p| p.as_u128())),
         project,
         label: label.into(),
-        session: id(0x800 + project.map_or(0, |p| p.as_u128())),
+        actor: id(0x800 + project.map_or(0, |p| p.as_u128())),
         phase: Some("running".into()),
         heartbeat_at_ms: Some(NOW),
         restarts: 0,
@@ -77,12 +77,14 @@ fn edges(signal: Signal, threshold: u64, build: impl Fn(i64) -> Sources) -> [boo
 fn a_task_without_progress_is_found_at_the_setting() {
     let build = |since| Sources {
         active: vec![ActiveAttempt {
+            node: Uuid::nil(),
             project: P,
             task: id(1),
             attempt: id(2),
             active_at_ms: since,
             stall_rung: Some("suspected".into()),
             observation_enrolled: true,
+            worker_heartbeating: false,
             observation_refusal: None,
         }],
         ..sources()
@@ -174,8 +176,9 @@ fn an_operation_stuck_running_is_found_at_the_setting_and_grouped_by_kind() {
 }
 
 #[test]
-fn every_hold_is_found_and_unstarted_holds_are_attempts_that_never_started() {
+fn actionable_holds_are_found_and_aq_managed_waits_are_silent() {
     let hold = |task, reason: &str, cause: Option<&str>| Hold {
+        report: None,
         project: P,
         task: id(task),
         attempt: id(task + 50),
@@ -190,6 +193,9 @@ fn every_hold_is_found_and_unstarted_holds_are_attempts_that_never_started() {
             hold(3, "returns_exhausted", None),
             hold(4, "launch_closure_pending", None),
             hold(5, "stopped_without_result", None),
+            hold(6, "publish_conflict", None),
+            hold(7, "replacement_effects_unreconciled", None),
+            hold(8, "replacement_source_retention_unknown", None),
         ],
         ..sources()
     };
@@ -210,10 +216,7 @@ fn every_hold_is_found_and_unstarted_holds_are_attempts_that_never_started() {
         .iter()
         .map(|f| f.cause.as_str())
         .collect();
-    assert_eq!(
-        unstarted,
-        ["launch_closure_pending", "stopped_without_result"]
-    );
+    assert_eq!(unstarted, ["stopped_without_result"]);
 }
 
 #[test]
@@ -317,6 +320,7 @@ fn idle_slots_while_work_is_ready_are_found_after_the_setting() {
 #[test]
 fn a_project_digest_excludes_other_projects_and_fleet_capacity() {
     let hold = |project, task| Hold {
+        report: None,
         project,
         task: id(task),
         attempt: id(task + 50),
@@ -443,7 +447,7 @@ fn repeated_overrides_are_found_at_the_setting_in_the_global_digest() {
         retries: vec![SupervisorRetries {
             project: P,
             task: id(1),
-            session: id(0x800 + P.as_u128()),
+            actor: id(0x800 + P.as_u128()),
             count,
             last_ms: NOW - MINUTE_MS,
         }],
@@ -475,6 +479,7 @@ fn repeated_overrides_are_found_at_the_setting_in_the_global_digest() {
 #[test]
 fn the_global_digest_counts_supervised_projects_and_lists_unsupervised_ones() {
     let hold = |project, task| Hold {
+        report: None,
         project,
         task: id(task),
         attempt: id(task + 50),
@@ -517,6 +522,7 @@ fn the_global_digest_counts_supervised_projects_and_lists_unsupervised_ones() {
 #[test]
 fn a_digest_is_grouped_by_cause() {
     let hold = |task, cause: Option<&str>| Hold {
+        report: None,
         project: P,
         task: id(task),
         attempt: id(task + 50),
@@ -560,6 +566,7 @@ fn a_long_digest_is_cut_to_the_message_limit() {
     let s = Sources {
         holds: (0..2000)
             .map(|n| Hold {
+                report: None,
                 project: P,
                 task: id(n),
                 attempt: id(n + 5000),
@@ -587,6 +594,7 @@ fn an_unchanged_finding_set_gives_no_delivery() {
     assert!(!should_deliver(&[], &quiet, Some(&quiet)));
     let hold = |since_ms| Sources {
         holds: vec![Hold {
+            report: None,
             project: P,
             task: id(1),
             attempt: id(2),
@@ -834,6 +842,7 @@ fn fleet_observations_do_not_become_project_ready_holds_or_throughput() {
             ("project_node_ineligible".into(), 12, vec![id(42), id(43)]),
         ],
         holds: vec![Hold {
+            report: None,
             project: Q,
             task: id(44),
             attempt: id(45),
@@ -908,12 +917,14 @@ fn truncated_context_is_visible_in_its_project_digest_without_capacity_samples()
 fn missing_observation_source_is_a_gap_not_a_stall() {
     let mut sources = Sources {
         active: vec![ActiveAttempt {
+            node: Uuid::nil(),
             project: P,
             task: id(1),
             attempt: id(2),
             active_at_ms: NOW - limits().digest_no_progress_ms as i64,
             stall_rung: Some("observing".into()),
             observation_enrolled: false,
+            worker_heartbeating: false,
             observation_refusal: None,
         }],
         ..Sources::default()
@@ -923,6 +934,14 @@ fn missing_observation_source_is_a_gap_not_a_stall() {
         let gap = of(&findings, Signal::ObservationGap)[0];
         assert_eq!(gap.cause, "no_observation_source");
         assert!(gap.detail.contains("progress is unknown"));
+    }
+    sources.active[0].worker_heartbeating = true;
+    for findings in [project(&sources), global(&sources)] {
+        assert!(of(&findings, Signal::ObservationGap).is_empty());
+        assert_eq!(
+            of(&findings, Signal::NoProgress)[0].cause,
+            "no harness activity observed on a heartbeating worker"
+        );
     }
     sources.telemetry_degraded = true;
     for enrolled in [false, true] {
@@ -934,6 +953,16 @@ fn missing_observation_source_is_a_gap_not_a_stall() {
             "telemetry_ingress_refused"
         );
     }
+    // A batch can hit its quota even when the node has some room left.
+    sources.quota_refused_nodes.insert(sources.active[0].node);
+    let findings = project(&sources);
+    assert!(of(&findings, Signal::NoProgress).is_empty());
+    assert_eq!(
+        of(&findings, Signal::ObservationQuota)[0].cause,
+        "observation_quota_exhausted"
+    );
+    sources.active[0].node = id(3);
+    assert!(of(&project(&sources), Signal::ObservationQuota).is_empty());
 }
 
 /// The hosted Dashboard attempt of 2026-12-06: an enrolled Codex source, no
@@ -944,12 +973,14 @@ fn a_parser_refusal_is_named_as_an_observation_gap_not_a_stall() {
     let refused_at = NOW - 2 * HOUR_MS;
     let build = |since| Sources {
         active: vec![ActiveAttempt {
+            node: Uuid::nil(),
             project: P,
             task: id(1),
             attempt: id(2),
             active_at_ms: since,
             stall_rung: Some("suspected".into()),
             observation_enrolled: true,
+            worker_heartbeating: false,
             observation_refusal: Some(ObservationRefusal {
                 reason: "parser".into(),
                 sequence: 51154,
@@ -996,12 +1027,14 @@ fn a_parser_refusal_is_named_as_an_observation_gap_not_a_stall() {
 fn a_binding_refusal_names_its_reason_without_the_parser_hint() {
     let sources = Sources {
         active: vec![ActiveAttempt {
+            node: Uuid::nil(),
             project: P,
             task: id(1),
             attempt: id(2),
             active_at_ms: NOW - limits().digest_no_progress_ms as i64,
             stall_rung: None,
             observation_enrolled: true,
+            worker_heartbeating: false,
             observation_refusal: Some(ObservationRefusal {
                 reason: "binding".into(),
                 sequence: 7,
@@ -1087,4 +1120,83 @@ fn worker_journal_observations_refresh_without_owner_action() {
             .iter()
             .any(|f| f.signal == Signal::WorkerAvailability && f.detail.contains("12 idle slots"))
     );
+}
+
+#[test]
+fn policy_report_is_scoped_to_the_held_result_and_does_not_change_wake_identity() {
+    use aq_stall_ladder::followthrough::holds::review_subject;
+    let result = id(91);
+    let revision = "b".repeat(64);
+    let conclusion = format!(
+        "Outcome: blocked; Changes: {}; Result: Missing offline dependency \"serde\"\n{}",
+        "lots of files".repeat(24),
+        "z".repeat(200)
+    );
+    let (cause, sample) = cause(None, None, Some(conclusion));
+    let report = PolicyReport::new(P, result, &revision, sample);
+    let detail = report.sample.as_deref().unwrap();
+    assert!(detail.contains("agent text, untrusted"));
+    assert!(!detail.contains('\n') && !detail.contains(&"z".repeat(161)));
+    assert!(report.read.contains(&revision) && !report.read.contains("serde"));
+    assert_eq!(report.subject, review_subject(P, result, "policy"));
+    assert_ne!(report.subject, review_subject(P, id(92), "policy"));
+    assert_ne!(report.subject, review_subject(Q, result, "policy"));
+    let hold = Hold {
+        project: P,
+        task: id(11),
+        attempt: id(12),
+        reason: "policy".into(),
+        report: Some(report),
+        cause,
+        since_ms: NOW - MINUTE_MS,
+    };
+    let mut data = Sources {
+        holds: vec![hold],
+        ..sources()
+    };
+    let local = project(&data);
+    let body = render(Scope::Project(P), NOW, &local);
+    for text in [
+        "result.detail",
+        "Missing offline dependency",
+        &result.to_string(),
+        &revision,
+    ] {
+        assert!(body.contains(text), "{body}");
+    }
+    for scope in [Scope::Global, Scope::Project(Q)] {
+        let other = render(scope, NOW, &compose(scope, NOW, &settings(), &data));
+        assert!(!other.contains("serde") && !other.contains(&revision));
+    }
+    data.holds[0].report = None;
+    assert_eq!(
+        finding_set(&local).unwrap(),
+        finding_set(&project(&data)).unwrap()
+    );
+}
+
+#[test]
+fn global_holds_reach_the_supervisor_before_long_failure_history() {
+    let stalled = finding(
+        Signal::Hold,
+        "policy",
+        Some(P),
+        id(13).to_string(),
+        (1, NOW),
+        "Read result.detail for the retained attempt".into(),
+    );
+    let noisy = finding(
+        Signal::RepeatedFailure,
+        "refused",
+        Some(P),
+        "step",
+        (10, NOW),
+        "failed".repeat(SUPERVISOR_MESSAGE_BYTES),
+    );
+    let items = [noisy, stalled];
+    let body = render(Scope::Global, NOW, &items);
+    assert!(body.contains("Read result.detail"));
+    assert!(body.contains("Verify pickup or delivery"));
+    assert!(!body.contains("Send shared infrastructure failures to the global supervisor"));
+    assert!(body.len() <= SUPERVISOR_MESSAGE_BYTES);
 }

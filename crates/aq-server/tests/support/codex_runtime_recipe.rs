@@ -487,6 +487,9 @@ pub fn prepare(input: PrepareInput<'_>) -> Result<Prepared> {
     )?;
     let capabilities = capabilities()?;
     let harness = aq_selection::InstalledHarness {
+        bundle: None,
+        template_harness_qualifications: Default::default(),
+        ollama_models: Vec::new(),
         harness: "codex".into(),
         cli_version: "0.166.0".into(),
         adapter: adapter.clone(),
@@ -627,6 +630,7 @@ impl Prepared {
                 allow_enrolled_nodes: false,
                 secret_file: Some(secret_file),
                 delivery_mode: Some(MaterialDeliveryMode::ServerMaterialV1),
+                local_endpoint: false,
             }],
             qualified_harnesses: vec![self.harness.clone()],
         };
@@ -798,6 +802,7 @@ mod tests {
         let project = project(project_id, repository, 7, workspace).unwrap();
         let config = aq_server::project_bindings::domain::ProjectConfig {
             worker_groups: BTreeMap::from([(GROUP.into(), vec![Uuid::new_v4()])]),
+            ..Default::default()
         };
         project.validate(&config).unwrap();
         let mut invalid = project.clone();

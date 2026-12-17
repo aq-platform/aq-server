@@ -15,6 +15,15 @@ mod workflow;
 pub(crate) use super::native_offer::load_original_offer_locked;
 use crate::{AppState, error::AppError};
 pub use workflow::poll;
+/// Spec 0022: whether the result-startup opt-in accepts `adapter` among
+/// `definitions` (provider records' generated adapters are checked with it).
+#[cfg(feature = "provider_records")]
+pub fn result_startup_accepts(
+    adapter: &aq_admission::ArtifactRef,
+    definitions: &[super::definitions::Definition],
+) -> bool {
+    result_startup::from_definitions(adapter, definitions).is_ok_and(|r| r.is_some())
+}
 
 async fn task_git_author<'e>(
     state: &AppState,

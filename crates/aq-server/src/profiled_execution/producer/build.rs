@@ -286,8 +286,10 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         harness.qualification.clone(),
         selected.choice.adapter.clone(),
         selected.choice.environment.clone(),
-        selected.choice.credential_profile.clone(),
     ];
+    if !selected.choice.is_local_ollama() {
+        needed.push(selected.choice.credential_profile.clone());
+    }
     let project = &compiled.frozen.project.binding;
     let validation = ArtifactRef {
         id: Text::new(&project.policy.identity).map_err(|_| refused("project policy id"))?,
@@ -296,6 +298,7 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         digest: serde_json::from_value(json!(project.policy.digest))
             .map_err(|_| refused("project policy digest"))?,
     };
+    let validation_only = !needed.contains(&validation);
     needed.push(validation.clone());
     let mut unique = Vec::new();
     let mut keys = BTreeSet::new();
@@ -357,12 +360,42 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
     #[cfg(feature = "project_environments")]
     let catalog = super::super::definitions::catalog(state, &state.store.pool).await?;
     #[cfg(feature = "project_environments")]
-    let body = |r: &ArtifactRef| catalog.definition(r);
+    let generated = super::super::definitions::with_generated(state, &[]);
+    #[cfg(feature = "project_environments")]
+    let body = |r: &ArtifactRef| {
+        let mut bodies = generated.iter();
+        (catalog.definition(r)).or_else(|| bodies.find(|d| d.artifact() == r).map(|d| d.body()))
+    };
+    #[cfg(not(feature = "project_environments"))]
+    let all = super::super::definitions::with_generated(state, &configuration.definition_bodies);
     #[cfg(not(feature = "project_environments"))]
     let body = |r: &ArtifactRef| {
-        let mut bodies = configuration.definition_bodies.iter();
+        let mut bodies = all.iter();
         bodies.find(|d| d.artifact() == r).map(|d| d.body())
     };
+    // Dashboard v1 pins its validation policy to the exact public ceilings.
+    // Resolve it only for the current delivery enrollment, never for any
+    // other required artifact or for non-delivery settlement.
+    let dashboard = if enrolled
+        && validation_only
+        && body(&validation).is_none()
+        && let Some(bytes) = aq_delivery::repository_onboarding::projects::validation_body(
+            project.project_id,
+            project.repository_id,
+            &validation,
+            &project.ceilings,
+        )
+        && aq_delivery::project_execution::enrolled(&state.store.pool, Some(project.project_id))
+            .await
+            .map_err(crate::error::db)?
+            .contains(&project.project_id)
+    {
+        Some(bytes)
+    } else {
+        None
+    };
+    let body =
+        |r: &ArtifactRef| body(r).or_else(|| dashboard.as_deref().filter(|_| *r == validation));
     let review = if enrolled {
         aq_admission::outcome::ReviewRequirement::PolicyActor
     } else {
@@ -433,7 +466,8 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
     // The accounting catalog entry of the selection, when there is one: the
     // worker derives its observation source identity from it.
     if let Some((module, bytes)) =
-        crate::observations::catalog::offer_module(state, &selected.choice)
+        crate::observations::catalog::effective_offer_module(state, &selected.choice)
+            .await
             .map_err(|_| refused("accounting observation source module"))?
     {
         let (kind, owner) = (ArtifactKind::Definition, OwnerKind::Composition);
@@ -713,11 +747,7 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
             environment: selected.choice.environment.clone(),
             required_capabilities: required_caps[2..].to_vec(),
         },
-        credentials: vec![wire::SecretRef {
-            credential_profile: selected.choice.credential_profile.clone(),
-            purpose: Text::new("model-authentication")
-                .map_err(|_| refused("credential purpose text"))?,
-        }],
+        credentials: selected.choice.manifest_credentials(),
         permissions: wire::PermissionPlan {
             requested,
             effective: effective.clone(),

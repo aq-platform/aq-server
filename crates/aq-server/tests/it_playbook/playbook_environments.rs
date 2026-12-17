@@ -192,7 +192,7 @@ mod commands {
     struct Port(Mutex<BTreeMap<Uuid, Latest>>);
     #[async_trait::async_trait]
     impl DeliveryPort for Port {
-        async fn pending(&self, _: Option<Uuid>, _: u32) -> Result<Vec<Pending>> {
+        async fn pending(&self, _: Option<&[Uuid]>, _: u32) -> Result<Vec<Pending>> {
             Ok(vec![])
         }
         async fn latest(&self, task: Uuid) -> Result<Option<Latest>> {

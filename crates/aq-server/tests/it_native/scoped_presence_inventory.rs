@@ -46,7 +46,12 @@ async fn epoch(c: &Case) -> (i64, String, i64) {
 #[tokio::test]
 async fn actual_qualified_private_owner_records_provisionability_and_exact_replay_never_retimes() {
     let c = setup().await;
-    let first = record(&c, &c.request).await;
+    let old_shape = serde_json::to_vec(&c.request).unwrap();
+    let old_value: Value = serde_json::from_slice(&old_shape).unwrap();
+    assert!(old_value.get("template_harness_qualifications").is_none());
+    assert!(old_value.get("ollama_models").is_none());
+    let old_request = decode_inventory(&old_shape).unwrap();
+    let first = record(&c, &old_request).await;
     first.validate_for(&c.request).unwrap();
     assert_eq!(epoch(&c).await, (1, "scoped_v1".into(), 1));
     let snapshot: Value =
@@ -178,6 +183,12 @@ async fn only_qualified_docker_runtime_offers_docker_only_credentials() {
     registry.revision += 1;
     registry.credentials[0].allowed_backends = vec![aq_selection::BackendKind::DockerLocal];
     config.intelligence = Some(std::sync::Arc::new(registry.load().unwrap()));
+    // Simulate a restarted daemon with this startup registry. Cloning Config
+    // alone keeps the previous daemon's live provider snapshot.
+    #[cfg(feature = "provider_records")]
+    {
+        config.provider_records = Default::default();
+    }
     c.c.env.env.state.config = std::sync::Arc::new(config);
     let app = aq_server::build_admin_router(c.c.env.env.state.clone());
     assert_eq!(
@@ -754,4 +765,100 @@ async fn revoke_fences_an_open_credential_check() {
     aq_machine_control::drain_revoked(pool, &[node], now)
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn inventory_rejects_unknown_template_qualification_reference() {
+    let c = setup().await;
+    let mut request = c.request.clone();
+    let mut reference = aq_selection::harness_catalog::opencode_ollama_qualification();
+    reference.digest = Digest::of(b"unknown route qualification");
+    request
+        .template_harness_qualifications
+        .insert("opencode-ollama".into(), reference);
+    request.ollama_models = vec!["qwen3.8:27b-96k".into(), "qwen3.5:9b".into()];
+    let node = auth(&c).await;
+    let result = common::retry::while_retryable(common::retry::busy, || {
+        inventory::record(&c.c.env.env.state, &node, &request)
+    })
+    .await;
+    assert!(matches!(
+        result,
+        Err(aq_server::error::AppError::Conflict(_))
+    ));
+}
+
+#[tokio::test]
+async fn magnitude_suggestions_require_a_current_worker_with_both_route_qualifications() {
+    use aq_selection::harness_catalog::*;
+    use common::selection::{call, replace_startup_registry};
+    const MODEL: &str = "magnitude/hf:magnitudedev/Qwen4-35B-A3B-GGUF/NVFP4/Qwen4-35B-A3B-NVFP4-00001-of-00002.gguf";
+    let mut c = setup().await;
+    let state = &mut c.c.env.env.state;
+    let mut config = (*state.config).clone();
+    let mut registry = config.intelligence.as_ref().unwrap().config.clone();
+    registry.revision += 1;
+    let h = &mut registry.qualified_harnesses[0];
+    h.harness = "opencode".into();
+    h.cli_version = OPENCODE_VERSION.into();
+    h.adapter.id = aq_admission::Text::new(OPENCODE_ADAPTER).unwrap();
+    h.capabilities.push(aq_session_protocol::Capability {
+        id: aq_admission::Text::new("aq.harness.container-confinement").unwrap(),
+        version: 1,
+    });
+    replace_startup_registry(&mut config, registry.load().unwrap());
+    state.config = std::sync::Arc::new(config);
+    let app = aq_server::build_admin_router(state.clone());
+    assert_eq!(
+        call(
+            &app,
+            "/api/intelligence/register",
+            Some(json!({})),
+            "owner@localhost"
+        )
+        .await
+        .0,
+        200
+    );
+    let mut request = c.request.clone();
+    request.ollama_models = vec!["qwen3.5:9b".into(), MODEL.into()];
+    request
+        .template_harness_qualifications
+        .insert(OPENCODE_OLLAMA.into(), opencode_ollama_qualification());
+    for qualified in [false, true, false] {
+        if qualified {
+            request.template_harness_qualifications.insert(
+                OPENCODE_MAGNITUDE.into(),
+                opencode_magnitude_qualification(),
+            );
+        } else {
+            request
+                .template_harness_qualifications
+                .remove(OPENCODE_MAGNITUDE);
+        }
+        record(&c, &request).await;
+        let (status, body) = call(
+            &app,
+            "/api/settings/model-suggestions",
+            None,
+            "owner@localhost",
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let harnesses = body["harnesses"].as_array().unwrap();
+        assert_eq!(harnesses.len(), 1, "{body}");
+        assert_eq!(harnesses[0]["harness"], "opencode");
+        let models = harnesses[0]["models"].as_array().unwrap();
+        assert_eq!(models.len(), 1 + usize::from(qualified), "{body}");
+        assert!(models.iter().all(|m| m["provider"] == "ollama"));
+        assert!(models.iter().any(|m| m["model"] == "qwen3.5:9b"));
+        assert_eq!(
+            models
+                .iter()
+                .any(|m| m["model"] == MODEL && m["source"] == "Node Magnitude inventory"),
+            qualified
+        );
+        request.sequence += 1;
+        request.operation_id = Uuid::new_v4();
+    }
 }

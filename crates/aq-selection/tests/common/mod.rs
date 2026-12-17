@@ -89,6 +89,9 @@ pub fn select(fx: &Fx, input: &SelectionInputs) -> aq_selection::Result<Selectio
 }
 pub fn installed(harness: &str) -> InstalledHarness {
     InstalledHarness {
+        bundle: None,
+        template_harness_qualifications: Default::default(),
+        ollama_models: Vec::new(),
         harness: harness.into(),
         cli_version: "fixture-1".into(),
         adapter: artifact(&format!("{harness}-adapter")),
@@ -132,14 +135,17 @@ fn profiles() -> Fx {
             id: "standard-high".into(),
             name: "Standard, high".into(),
             description: "Ordinary work.".into(),
+            automatic_routing: true,
             candidates: vec![
                 Candidate {
+                    routing: None,
                     provider: "fixture-a".into(),
                     model: "model-a".into(),
                     reasoning: "high".into(),
                     harnesses: vec!["codex".into()],
                 },
                 Candidate {
+                    routing: None,
                     provider: "fixture-b".into(),
                     model: "model-b".into(),
                     reasoning: "default".into(),
@@ -240,6 +246,7 @@ fn observations(credentials: &[AuthorizedCredential]) -> Vec<AvailabilityObserva
             received_at_ms: 1000,
             expires_at_ms: 10000,
             cooldown_until_ms: 0,
+            antigravity_quota: None,
         })
         .collect()
 }
