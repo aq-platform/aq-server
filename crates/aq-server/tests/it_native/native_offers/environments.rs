@@ -369,7 +369,7 @@ async fn boot_definitions_and_admitted_versions_read_through_one_catalog() {
     };
     assert_eq!(catalog.definition(&reference), Some(body));
     // Nodes are told the admitted versions, not the boot allowlist.
-    let nodes = serde_json::to_value(catalog.admitted_for_nodes()).unwrap();
+    let nodes = serde_json::to_value(catalog.admitted_for_node(c.env.env.node)).unwrap();
     assert_eq!(nodes.as_array().unwrap().len(), 2, "{nodes}");
     // Each names the definition a node lists for it, which the catalog resolves.
     let mut first = nodes[0].clone();
@@ -592,7 +592,7 @@ pub(super) async fn definition_of(c: &Case) -> aq_admission::ArtifactRef {
         aq_server::profiled_execution::definitions::catalog(&c.env.env.state, &c.env.env.pool)
             .await
             .unwrap();
-    let nodes = serde_json::to_value(catalog.admitted_for_nodes()).unwrap();
+    let nodes = serde_json::to_value(catalog.admitted_for_node(c.env.env.node)).unwrap();
     serde_json::from_value(nodes[0]["definition"].clone()).unwrap()
 }
 /// What the inventory writer stores for the node's installed `harnesses`.

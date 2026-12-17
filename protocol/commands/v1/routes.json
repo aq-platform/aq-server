@@ -94,6 +94,7 @@
     {"path": "/api/playbooks/", "class": "owner_admin", "note": "Owner-only 503 during runtime startup failure. In scoped builds this also lists and creates library entries."},
     {"path": "/api/playbooks/{*rest}", "class": "owner_admin", "note": "Owner-only (RequireOwner/DashboardUser) answer while the playbook owner is not open: 503 \"playbooks unavailable: <reason>\"; the owner routes replace it once the engine opens."},
     {"path": "/api/projects", "class": "owner_admin", "note": "Owner-only (RequireOwner/DashboardUser) administration or REST mutation outside the command surface."},
+    {"path": "/api/projects/{id}/environments/desktop-pg", "class": "owner_admin", "note": "Human owner admission of a scoped PostgreSQL 17 capability revision (project_environments builds)."},
     {"path": "/api/projects/{project}/tasks/{task}/results/{report}/workspace-delivery", "class": "owner_admin", "note": "Human installation owner only. Scope is the exact retained Home task result and the approved target repository; delegated supervisors cannot attest or publish."},
     {"path": "/api/projects/{id}/eligibility", "class": "owner_admin", "note": "Owner-only (RequireOwner/DashboardUser) administration or REST mutation outside the command surface."},
     {"path": "/api/projects/{target}/workspace-requests/{request}", "class": "owner_admin", "note": "Owner-only (RequireOwner) read of one workspace source request for review at its target project."},

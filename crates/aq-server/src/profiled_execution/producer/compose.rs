@@ -132,7 +132,8 @@ pub async fn compile(
         harnesses: Some(&requested_environment.harnesses),
     };
     #[cfg(feature = "project_environments")]
-    let postgres = crate::task_workspace_resume::hosted_environment(&binding.allowed_environments);
+    let postgres =
+        crate::task_workspace_resume::hosted_environment(&binding.allowed_environments, metadata);
     #[cfg(feature = "project_environments")]
     let (catalog, environment, workspace_alternative, needs) = {
         let catalog = super::super::definitions::catalog(state, &state.store.pool).await?;
@@ -337,7 +338,10 @@ pub async fn compile(
     #[cfg(feature = "project_environments")]
     // Preserve candidates for the routing owner. Only that stage can
     // distinguish a missing required harness from a provider quota wait.
-    harnesses.retain(|h| needs.is_empty() || catalog.serves(&h.environment, &needs));
+    harnesses.retain(|h| {
+        catalog.allows(node, binding, &environment, &h.environment)
+            && (needs.is_empty() || catalog.serves(&h.environment, &needs))
+    });
     #[cfg(feature = "project_environments")]
     if workspace.read_only_git || requirements.iter().any(|s| s == "postgres_17") {
         harnesses.retain(|h| {
