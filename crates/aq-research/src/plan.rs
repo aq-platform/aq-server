@@ -96,6 +96,15 @@ pub struct RenderedTask {
 pub enum PlanError {
     #[error("the batch has {0} items, more than a batch can number")]
     TooManyItems(usize),
+    #[cfg(feature = "research_loops")]
+    #[error("stage must be 1 to 256 bytes and contain no NUL")]
+    InvalidStage,
+    #[cfg(feature = "research_loops")]
+    #[error("chunk {chunk_index} does not form a valid Graph mutation")]
+    InvalidGraphChunk { chunk_index: usize },
+    #[cfg(feature = "research_loops")]
+    #[error("research storage or project binding is unavailable")]
+    Unavailable,
     #[error(
         "item {item_index} needs {ops} operations and {bytes} bytes, over the chunk limit of \
          {max_ops} operations and {max_bytes} bytes"
