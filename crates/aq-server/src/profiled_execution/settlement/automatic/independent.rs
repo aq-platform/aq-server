@@ -378,23 +378,9 @@ async fn fence_actor(
     tx: &mut Transaction<'_, Postgres>,
     actor: &super::super::actor::ActorPin,
 ) -> Result<()> {
-    #[cfg(feature = "supervisor_full_access")]
-    if aq_supervisor_control::owner::fence(tx, now(state)? as u64)
+    actor
+        .fence_delegation(tx, (state.clock)().timestamp_millis())
         .await
-        .map_err(|e| match e.0 {
-            axum::http::StatusCode::UNAUTHORIZED => AppError::InvalidCredential(e.1.into()),
-            axum::http::StatusCode::FORBIDDEN => AppError::Forbidden(e.1.into()),
-            _ => unavailable(),
-        })?
-        .is_some_and(|owner| owner.id != actor.id())
-    {
-        return Err(AppError::Forbidden(
-            "supervisor owner authorization changed".into(),
-        ));
-    }
-    #[cfg(not(feature = "supervisor_full_access"))]
-    let _ = state;
-    actor.fence(tx).await
 }
 
 /// `result.delivery.independent.show`: the recorded decision and its
@@ -685,7 +671,7 @@ async fn check_workspace(
     // target, including Home, under the normal workspace locks.
     if !crate::task_workspace_delivery::gate(state, tx, r, false).await? {
         return Err(refused(
-            "workspace delivery requires its own target acceptance",
+            crate::task_workspace_delivery::TARGET_ACCEPTANCE_REQUIRED,
         ));
     }
     Ok(())

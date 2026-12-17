@@ -2325,6 +2325,51 @@ async fn policy_hold_retry_after_content_edit_is_admitted_on_the_next_poll() {
     assert_next_poll_admits_policy_retry(&mut f).await;
 }
 
+async fn add_worker(case: &Case) {
+    super::placement::edit(case, |binding| {
+        binding["allowed_node_ids"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(Uuid::new_v4()));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn policy_retry_keeps_the_failed_patch_across_worker_additions() {
+    let (mut f, _, _) = policy_held_failure().await;
+    let token = crate::common::supervisor::supervisor_token(
+        &f.case.env.env.state,
+        &f.case.env.env.pool,
+        Some(f.case.env.lineage.project_id),
+    )
+    .await;
+    add_worker(&f.case).await;
+    let retried = policy_retry_action(&f, &token, "task.retry", 1).await;
+    assert_eq!(retried["data"]["disposition"], "confirmed", "{retried}");
+    // A second addition between approval and pickup must not lose the retained patch.
+    add_worker(&f.case).await;
+    assert_next_poll_admits_policy_retry(&mut f).await;
+}
+
+#[tokio::test]
+async fn policy_retry_still_rejects_a_rebound_repository() {
+    let (f, _, _) = policy_held_failure().await;
+    let token = crate::common::supervisor::supervisor_token(
+        &f.case.env.env.state,
+        &f.case.env.env.pool,
+        Some(f.case.env.lineage.project_id),
+    )
+    .await;
+    super::placement::edit(&f.case, |binding| {
+        binding["repository_binding_generation"] = json!(2);
+    })
+    .await;
+    let retry = policy_retry_action(&f, &token, "task.retry", 1).await;
+    assert_eq!(retry["data"]["disposition"], "rejected", "{retry}");
+    assert_eq!(f.affected_attempts().await, 1);
+}
+
 #[tokio::test]
 async fn stale_policy_retry_custody_is_visible_and_can_be_reapproved() {
     assert_stale_policy_retry_can_be_reapproved(false).await;
@@ -2406,6 +2451,10 @@ async fn assert_stale_policy_retry_can_be_reapproved(legacy: bool) {
         "policy_retry_custody_mismatch",
         (f.case.env.env.state.clock)().timestamp_millis() as u64,
     );
+    if !legacy {
+        // The second approval belongs to the current binding, even when the patch predates it.
+        add_worker(&f.case).await;
+    }
     let rebound = policy_retry_action(&f, &token, "task.retry", 2).await;
     assert_eq!(rebound["data"]["disposition"], "confirmed", "{rebound}");
     let readiness = super::holds::work(&f.case, task).await;

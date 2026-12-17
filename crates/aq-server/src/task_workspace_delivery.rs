@@ -3,6 +3,7 @@
 mod node;
 mod owner;
 mod readiness;
+mod verified;
 
 use crate::{AppState, error::AppError, profiled_execution::results::RecordedResult};
 use serde::Serialize;
@@ -13,6 +14,9 @@ use uuid::Uuid;
 pub(crate) use node::routes as worker_routes;
 pub(crate) use owner::routes as admin_routes;
 pub(crate) use readiness::merge_wait;
+pub(crate) use verified::{accept_home_merge, accepted_main_head, policy_held_alternate};
+
+pub(crate) const TARGET_ACCEPTANCE_REQUIRED: &str = "workspace delivery requires target acceptance. Replay result.delivery.merged for a verified alternate-branch merge";
 
 #[derive(Clone, Serialize)]
 struct Source {

@@ -1090,12 +1090,13 @@ fn published_result_list_takes_a_task_filter() {
 
 #[cfg(feature = "supervisor_full_access")]
 #[test]
-fn published_overlap_commands_match_the_scoped_registry() {
+fn published_delivery_recovery_commands_match_the_scoped_registry() {
     let registry = Registry::new(&actions()).unwrap();
     let generated = document(&registry, &BTreeMap::new());
     let published: Value =
         serde_json::from_str(include_str!("../../../protocol/commands/v1/commands.json")).unwrap();
     for name in [
+        "result.delivery.merged",
         "result.delivery.overlap.show",
         "result.delivery.overlap.accept",
     ] {
