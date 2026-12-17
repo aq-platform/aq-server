@@ -303,7 +303,7 @@ fn idle_slots_while_work_is_ready_are_found_after_the_setting() {
     assert_eq!(found(idle_minutes(NOW - threshold + MINUTE_MS)), None);
     assert_eq!(
         found(idle_minutes(NOW - threshold)).unwrap(),
-        "platform-wide: 4 free slots on 2 machines while 6 tasks are ready, for 30m; scheduling observations in the latest recorded minute (repeated polls, not ready-task counts; independent of the capacity sample): no_admissible_worker (5 poll decisions)"
+        "The latest fleet sample counted 4 free slots on 2 machines and 6 Graph-ready candidates. Both counts were nonzero in consecutive samples spanning 30m. The Graph count precedes full AQ admission. Check task.work and task.admission.inspect for current holds and admission decisions. Poll decisions from the latest recorded minute are sampled separately from fleet capacity. no_admissible_worker (5 poll decisions)"
     );
     assert!(found(idle_minutes(NOW - threshold - MINUTE_MS)).is_some());
     // A minute with nothing ready ends the run; a stopped sampler reports nothing.
@@ -343,8 +343,13 @@ fn a_project_digest_excludes_other_projects_and_fleet_capacity() {
     let global = global(&s);
     assert!(
         of(&global, Signal::IdleSlots)[0].detail.contains(
-            "while 6 tasks are ready, for 1h 0m; scheduling observations in the latest recorded minute (repeated polls, not ready-task counts; independent of the capacity sample): delivery_policy_held (4 poll decisions)"
+            "6 Graph-ready candidates. Both counts were nonzero in consecutive samples spanning 1h 0m. The Graph count precedes full AQ admission."
         )
+    );
+    assert!(
+        of(&global, Signal::IdleSlots)[0]
+            .detail
+            .contains("delivery_policy_held (4 poll decisions)")
     );
     // Nothing of P's ready: no idle-slots finding for P, whatever Q has.
     for minute in &mut capacity {
@@ -713,7 +718,10 @@ fn incident_4_lock_contention_shows_idle_slots_unstarted_attempts_and_a_drop() {
         ..sources()
     };
     let body = render(Scope::Project(P), NOW, &project(&s));
-    assert!(!body.contains("Idle slots while work is ready"), "{body}");
+    assert!(
+        !body.contains("Idle fleet slots and Graph-ready candidates"),
+        "{body}"
+    );
     assert!(
         body.contains("\n\nAttempts that never started:\noffer not accepted (2):"),
         "{body}"
@@ -727,7 +735,7 @@ fn incident_4_lock_contention_shows_idle_slots_unstarted_attempts_and_a_drop() {
     }
     let global = render(Scope::Global, NOW, &global(&s));
     assert!(
-        global.contains("free slots while tasks are ready (1)"),
+        global.contains("fleet capacity and Graph-ready candidates (1)"),
         "{global}"
     );
     assert!(global.contains("- the fleet: 1 completions in the last hour against 10.0 per hour over the 6h 0m before it, a drop of at least 50%."), "{global}");
@@ -862,10 +870,16 @@ fn fleet_observations_do_not_become_project_ready_holds_or_throughput() {
     let findings = global(&s);
     let idle = of(&findings, Signal::IdleSlots);
     assert_eq!(idle.len(), 1);
+    assert_eq!(idle[0].cause, "free slots while tasks are ready");
     let detail = &idle[0].detail;
-    assert!(detail.starts_with("platform-wide: 4 free slots"));
-    assert!(detail.contains("6 tasks are ready"));
-    assert!(detail.contains("repeated polls, not ready-task counts"));
+    assert!(detail.starts_with("The latest fleet sample counted 4 free slots"));
+    assert!(detail.contains("6 Graph-ready candidates"));
+    assert!(detail.contains(
+        "Poll decisions from the latest recorded minute are sampled separately from fleet capacity"
+    ));
+    let body = render(Scope::Global, NOW, &findings);
+    assert!(body.contains("\n\nIdle fleet slots and Graph-ready candidates:\nfleet capacity and Graph-ready candidates (1):"));
+    assert!(!body.contains("free slots while tasks are ready"));
     assert!(detail.contains("zero_available_slots (37 poll decisions; constraint: the polling node advertised zero available slots"));
     assert!(detail.contains("project_node_ineligible (12 poll decisions; constraint: the polling node is excluded by the project node/group eligibility policy"));
     for task in [id(42), id(43)] {

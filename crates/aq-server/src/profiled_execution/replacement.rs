@@ -10,7 +10,8 @@ pub use sql::{OWNER_QUESTION_PENDING, load_complete as load, predecessor_project
 use uuid::Uuid;
 
 mod admission;
-pub(super) use admission::{RETRY_REQUIRED, result_retry_hold};
+pub(super) use admission::result_retry_hold;
+pub(crate) use admission::{RETRY_REQUIRED, retry_review};
 
 fn internal<E>(_: E) -> AppError {
     AppError::Internal

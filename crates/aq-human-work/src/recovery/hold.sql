@@ -1,7 +1,11 @@
 -- Match the live gates in stall/followthrough/holds.sql. A task hold can
 -- explicitly pin a released attempt. Otherwise use only a current stopped claim.
 WITH gates AS (
-    SELECT h.comment_id AS identity,h.reason,h.attempt_id,0 AS priority
+    -- Only Work's current admission read can name a released report here.
+    SELECT report_id AS identity, 'replacement_result_retry_required' AS reason, attempt_id, -1 AS priority
+    FROM profiled_result_heads WHERE report_id=$3
+    UNION ALL
+    SELECT h.comment_id,h.reason,h.attempt_id,0
     FROM task_holds_current h WHERE (h.project_id,h.task_id)=($1,$2)
     UNION ALL
     SELECT NULL,NULL,a.attempt_id,1

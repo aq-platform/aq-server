@@ -1,6 +1,7 @@
 -- Only current claims and current gates. Old delivery decisions survive
 -- release, so selecting all historical "held" decisions resurrects old work.
-WITH gates AS (
+-- Evaluate historical candidates once across all enabled projects.
+WITH gates AS MATERIALIZED (
     SELECT project_id, task_id, comment_id AS identity, reason,
            (extract(epoch FROM held_at)*1000)::bigint AS since_ms,
            attempt_id, 0 AS priority
@@ -17,7 +18,8 @@ WITH gates AS (
     LEFT JOIN delivery_decisions d ON d.result_id=r.report_id
     WHERE a.holds_task AND (d.decision IS NULL OR d.decision='held')
     UNION ALL
-    SELECT f.project_id,f.task_id,f.task_id,f.refusal->>'code',f.recorded_at_ms,NULL,2
+    SELECT f.project_id,f.task_id,f.task_id,f.refusal->>'code',f.recorded_at_ms,NULL,
+           CASE WHEN f.refusal->>'code'='node_opencode_route_unavailable' THEN 5 ELSE 2 END
     FROM task_offer_refusals f
     WHERE NOT EXISTS(SELECT FROM execution_attempts a WHERE a.task_id=f.task_id AND a.holds_task)
     UNION ALL
@@ -32,8 +34,29 @@ WITH gates AS (
     WHERE w.unavailable_reason IS NOT NULL AND w.result IS NULL
       AND NOT EXISTS(SELECT FROM execution_attempts x WHERE x.task_id=a.task_id AND x.holds_task)
     ORDER BY w.project_id,a.task_id,w.requested_at_ms DESC,w.operation_id)
+    UNION ALL
+    -- A released result can still require consent. Exclude superseded runs,
+    -- but never let an unstarted reservation hide its predecessor. The reader
+    -- rechecks admission before reporting any of these historical candidates.
+    SELECT (l.execution_spec#>>'{lifecycle,project_id}')::uuid, a.task_id,
+           r.report_id, 'replacement_result_retry_required',
+           coalesce(rel.recorded_at_ms,(expired.receipt->>'recorded_at_ms')::bigint), a.attempt_id, 4
+    FROM execution_attempts a
+    JOIN profiled_launches l USING(attempt_id)
+    JOIN profiled_result_heads r USING(attempt_id)
+    LEFT JOIN profiled_replacement_releases rel USING(attempt_id)
+    LEFT JOIN profiled_stopped_dispositions expired ON expired.attempt_id=a.attempt_id
+        AND expired.receipt->>'reason'='hold_expired'
+    WHERE (rel.attempt_id IS NOT NULL OR expired.attempt_id IS NOT NULL)
+      AND NOT EXISTS(SELECT FROM execution_attempts x WHERE x.task_id=a.task_id AND x.holds_task)
+      AND NOT EXISTS(
+        SELECT FROM execution_attempts x JOIN profiled_started_receipts started USING(attempt_id)
+        WHERE x.task_id=a.task_id
+          AND coalesce(x.state#>>'{offer,binding,assignment_generation}',x.state#>>'{offer,attempt,generation}')::bigint
+            > coalesce(a.state#>>'{offer,binding,assignment_generation}',a.state#>>'{offer,attempt,generation}')::bigint)
 )
-SELECT DISTINCT ON (g.task_id) g.project_id, g.task_id, g.identity, g.since_ms,
+-- The caller selects the first validated candidate per task in priority order.
+SELECT g.project_id, g.task_id, g.identity, g.since_ms,
        g.attempt_id, r.report_id, b.revision,
        CASE WHEN m.operation_id IS NOT NULL AND s.reason='graph_version_conflict'
                  THEN 'merged_graph_version_conflict'

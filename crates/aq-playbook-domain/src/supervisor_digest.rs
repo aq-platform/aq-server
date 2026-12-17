@@ -286,7 +286,7 @@ impl Signal {
             Self::ObservationQuota => "Observation quota",
             Self::MergeQueue => "Merge queue and CI",
             Self::WorkerAvailability => "Worker slot availability",
-            Self::IdleSlots => "Idle slots while work is ready",
+            Self::IdleSlots => "Idle fleet slots and Graph-ready candidates",
             Self::ThroughputDrop => "Throughput dropping",
             Self::RepeatedOverride => "Repeated supervisor overrides",
             Self::Project => "Project digests",
@@ -318,7 +318,7 @@ impl Signal {
             Self::MergeQueue if one => "result waiting to merge",
             Self::MergeQueue => "results waiting to merge",
             Self::WorkerAvailability => "worker slot availability",
-            Self::IdleSlots => "idle slots while work is ready",
+            Self::IdleSlots => "idle fleet slots and Graph-ready candidates",
             Self::ThroughputDrop => "throughput drop",
             Self::RepeatedOverride if one => "repeated override",
             Self::RepeatedOverride => "repeated overrides",
@@ -854,7 +854,7 @@ fn fleet_findings(out: &mut Vec<Finding>, now: i64, settings: &Settings, sources
         let reasons = match reasons.is_empty() {
             true => String::new(),
             false => format!(
-                "; scheduling observations in the latest recorded minute (repeated polls, not ready-task counts; independent of the capacity sample): {}",
+                ". Poll decisions from the latest recorded minute are sampled separately from fleet capacity. {}",
                 reasons.join(", ")
             ),
         };
@@ -865,7 +865,7 @@ fn fleet_findings(out: &mut Vec<Finding>, now: i64, settings: &Settings, sources
             "fleet",
             (u64::try_from(newest.free_slots).unwrap_or(0), start),
             format!(
-                "platform-wide: {} free slots on {} machines while {} tasks are ready, for {}{reasons}",
+                "The latest fleet sample counted {} free slots on {} machines and {} Graph-ready candidates. Both counts were nonzero in consecutive samples spanning {}. The Graph count precedes full AQ admission. Check task.work and task.admission.inspect for current holds and admission decisions{reasons}",
                 newest.free_slots,
                 newest.idle_machines,
                 newest.ready.unwrap_or(0),
@@ -1104,7 +1104,12 @@ pub fn render(scope: Scope, now: i64, findings: &[Finding]) -> String {
         if title != Some(signal) {
             lines.push_str(&format!("\n\n{}:", signal.title()));
         }
-        lines.push_str(&format!("\n{cause} ({}):", members.len()));
+        // Render a clearer label without changing the retained finding identity.
+        let label = match signal {
+            Signal::IdleSlots => "fleet capacity and Graph-ready candidates",
+            _ => cause.as_str(),
+        };
+        lines.push_str(&format!("\n{label} ({}):", members.len()));
         if body.len() + lines.len() + MORE > SUPERVISOR_MESSAGE_BYTES {
             cut += members.len();
             continue;
