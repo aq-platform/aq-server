@@ -280,6 +280,35 @@ impl Driver {
             .await
             .map_err(aq_playbook_domain::driver_outcomes::recover_error)
     }
+    /// `playbook.driver.recover` (task 95309e37): the engine's recovery, then
+    /// the delivery pass over held results whose exact head is published. A
+    /// stale publication fence is resolved with its audit record and counts
+    /// as reconciled; a fence still stalling a published result is listed as
+    /// unresolved with its task, result and marker. For a project supervisor
+    /// (`project`) only that project's results are recovered and reported:
+    /// the engine's recovery is global and stays with the owner.
+    pub async fn recover_report(&self, project: Option<Uuid>) -> Result<serde_json::Value> {
+        use serde_json::json;
+        let mut report = match project {
+            None => self.recover().await?,
+            Some(project) => json!({"scope":{"project_id":project},"engine":"not_run",
+                "reconciled":0,"requeued":0,"attempted":0,"unresolved_count":0,"unresolved":[]}),
+        };
+        let now_ms = self.service.current_time();
+        let delivery =
+            aq_delivery::retained_publication::stale::recover(&self.service.pool, project, now_ms)
+                .await?;
+        let add =
+            |value: &serde_json::Value, n: usize| json!(value.as_u64().unwrap_or(0) + n as u64);
+        report["reconciled"] = add(&report["reconciled"], delivery.resolved.len());
+        report["unresolved_count"] = add(&report["unresolved_count"], delivery.unresolved_count);
+        if let Some(listed) = report["unresolved"].as_array_mut() {
+            listed.extend(delivery.unresolved);
+        }
+        report["delivery"] = json!({"checked":delivery.checked,"resolved":delivery.resolved,
+            "unresolved_count":delivery.unresolved_count});
+        Ok(report)
+    }
     /// Trusted host registration; runtime ownership never crosses worker APIs.
     pub async fn put_schedule(
         &self,

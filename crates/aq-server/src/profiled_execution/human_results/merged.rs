@@ -3,9 +3,16 @@
 //! opened and merged outside delivery. The server reads the task branch's
 //! merged pull request or a named recovery pull request on the forge, verifies
 //! it against the exact retained identity ([`aq_delivery::external_merge::verify`]) and records
+<<<<<<< HEAD
 //! the merge once per result under the same fences as settlement. The playbook
 //! ordinarily replays it. A policy-held alternate-branch merge can also drive
 //! guarded workspace target acceptance.
+=======
+//! the merge once per result under the same fences as settlement. It pushes,
+//! merges or approves nothing. An exact verified merge settles through the
+//! ordinary completion fences, superseding stale delivery holds. The playbook
+//! can replay the retained receipt and completion.
+>>>>>>> refs/remotes/central/main
 use super::*;
 use crate::playbooks::host_adapters::{DeliveryOps, ServerDelivery};
 use crate::profiled_execution::results::RecordedResult;
@@ -14,7 +21,7 @@ use aq_delivery::{
     commands::{DeliveryTarget, GitTarget},
     external_merge::{self, CentralLineage, Claim, Verdict},
     main_sync::{self, Scope},
-    retained_publication::{Identity, PUBLICATION_HOLD},
+    retained_publication::Identity,
 };
 use aq_playbook_domain::delivery_store::external_replays;
 use axum::routing::post;
@@ -88,7 +95,19 @@ async fn record(
             crate::profiled_execution::results::load_locked(&s, &mut tx, id.report_id).await?;
         assignment(&result, &q)?;
         actor.fence(&mut tx).await?;
+<<<<<<< HEAD
         return commit_replay(&s, tx, &id, q.operation_id, receipt, &actor).await;
+=======
+        return commit_replay(
+            &s,
+            tx,
+            &id,
+            q.operation_id,
+            receipt,
+            (s.clock)().timestamp_millis(),
+        )
+        .await;
+>>>>>>> refs/remotes/central/main
     }
     if let Some(settled) = settle_recorded(&s, &id, &q).await? {
         return Ok(Json(settled));
@@ -142,9 +161,13 @@ async fn record(
         .await
         .map_err(error)?
     {
+<<<<<<< HEAD
         return commit_replay(&s, tx, &id, q.operation_id, receipt, &actor).await;
+=======
+        return commit_replay(&s, tx, &id, q.operation_id, receipt, now).await;
+>>>>>>> refs/remotes/central/main
     }
-    let hold = eligible_attempt(&mut tx, &id).await?;
+    eligible_attempt(&mut tx, &id).await?;
     let receipt = external_merge::record(
         &mut tx,
         (&frozen.target, &id),
@@ -154,6 +177,7 @@ async fn record(
     )
     .await
     .map_err(error)?;
+<<<<<<< HEAD
     // The publication is proven: its stuck hold ends, as a redispatch ends it.
     if hold.as_deref() == Some(PUBLICATION_HOLD) {
         sqlx::query("DELETE FROM delivery_decisions WHERE result_id=$1 AND task_id=$2 AND decision='held' AND reason=$3")
@@ -161,6 +185,9 @@ async fn record(
             .execute(&mut *tx).await.map_err(db)?;
     }
     commit_replay(&s, tx, &id, q.operation_id, receipt, &actor).await
+=======
+    commit_replay(&s, tx, &id, q.operation_id, receipt, now).await
+>>>>>>> refs/remotes/central/main
 }
 
 /// For an expired delivery hold: record the merge of the task branch's own
@@ -300,6 +327,7 @@ async fn commit_replay(
         .await
         .map_err(db)?;
     tx.commit().await.map_err(db)?;
+<<<<<<< HEAD
     let workspace = if receipt["merged"]["fit"] == "alternate_branch" {
         Box::pin(workspace::settle(state, id, operation, actor)).await?
     } else {
@@ -324,6 +352,26 @@ async fn commit_replay(
         });
     }
     Ok(Json(answer))
+=======
+    let mut replay = replay;
+    // Ordinary queued replays keep their event and queue behavior. A delivery
+    // policy hold that would prevent that replay must settle directly.
+    if replay["state"] == "held" {
+        let port = crate::playbooks::host_adapters::ServerSettlement(state.clone());
+        let decision = aq_playbook_domain::delivery_decisions::settle_recorded_merge(
+            &port,
+            &state.store.pool,
+            now,
+            (id.task_id, id.report_id),
+        )
+        .await
+        .map_err(|_| AppError::Busy)?;
+        if decision.as_deref() == Some("completed") {
+            replay["state"] = json!("completed");
+        }
+    }
+    Ok(Json(external_replays::answer(requested, receipt, replay)))
+>>>>>>> refs/remotes/central/main
 }
 
 /// The exact current result of a stopped Git-granted attempt that still holds

@@ -1078,7 +1078,11 @@ async fn playbook_locked<'a>(
     state: &'a AppState,
     report_id: Uuid,
     require_grant: bool,
+<<<<<<< HEAD
     admission: Option<aq_delivery::admission_holds::Task>,
+=======
+    allow_verified_merge: bool,
+>>>>>>> refs/remotes/central/main
 ) -> Result<(
     Transaction<'a, Postgres>,
     results::RecordedResult,
@@ -1090,7 +1094,18 @@ async fn playbook_locked<'a>(
         admission.lock(&mut tx).await.map_err(db)?;
     }
     let r = results::load_locked(state, &mut tx, report_id).await?;
-    if require_grant && !has_delivery_grant(&mut *tx, r.report.binding.attempt_id).await? {
+    if require_grant
+        && !has_delivery_grant(&mut *tx, r.report.binding.attempt_id).await?
+        && (!allow_verified_merge
+            || aq_playbook_domain::delivery_decisions::verified_merge(
+                &mut tx,
+                r.spec.task.task_id,
+                report_id,
+            )
+            .await
+            .map_err(|_| unavailable())?
+            .is_none())
+    {
         return Err(conflict());
     }
     lock_settlement(&mut tx, report_id).await.map_err(db)?;
@@ -1223,6 +1238,7 @@ pub(super) async fn complete_at(
         AutoDisposition::Prepared | AutoDisposition::Possible => Settled::Pending,
         AutoDisposition::Held | AutoDisposition::ReworkRequired => Settled::Stale,
     };
+<<<<<<< HEAD
     let review = match basis {
         CompletionBasis::Review(operation) => Some(operation),
         _ => None,
@@ -1239,6 +1255,10 @@ pub(super) async fn complete_at(
     };
     let (mut tx, r, existing, fenced) =
         playbook_locked(state, report_id, review.is_none(), admission).await?;
+=======
+    let (mut tx, r, existing, fenced) =
+        playbook_locked(state, report_id, review.is_none(), true).await?;
+>>>>>>> refs/remotes/central/main
     // The playbook replays an independent decision's frozen completion; it
     // never holds or prepares another one for the original result.
     if independent::recorded(&mut tx, report_id).await?.is_some() {
@@ -1321,6 +1341,29 @@ pub(super) async fn complete_at(
         (Some(receipt), Some(op)) if receipt["operation_id"] == json!(op) => {}
         (None, None) => {}
         _ => return Ok(Settled::Stale),
+    }
+    if correction.is_none()
+        && r.outcome.review == aq_admission::outcome::ReviewRequirement::HumanOwner
+        && prior
+            .as_ref()
+            .is_none_or(|s| s.disposition != AutoDisposition::Confirmed)
+    {
+        return Ok(Settled::Pending);
+    }
+    if correction.is_none()
+        && prior
+            .as_ref()
+            .is_none_or(|s| s.disposition != AutoDisposition::Confirmed)
+        && deliverable::merged_locked(&mut tx, &r).await?.is_some()
+        && !aq_playbook_domain::delivery_decisions::merge_holds_allow(
+            &mut tx,
+            r.spec.task.task_id,
+            report_id,
+        )
+        .await
+        .map_err(|_| unavailable())?
+    {
+        return Ok(Settled::Pending);
     }
     let managed = correction.as_ref().is_some_and(managed_review::is_managed);
     if let Some(receipt) = &correction {
@@ -1463,7 +1506,11 @@ pub async fn return_by_playbook(
 }
 
 async fn return_once(state: &AppState, report_id: Uuid, reason: &str) -> Result<Settled> {
+<<<<<<< HEAD
     let (mut tx, r, existing, fenced) = playbook_locked(state, report_id, true, None).await?;
+=======
+    let (mut tx, r, existing, fenced) = playbook_locked(state, report_id, true, false).await?;
+>>>>>>> refs/remotes/central/main
     if reviewed_revision::receipt(&mut tx, report_id)
         .await?
         .is_some()

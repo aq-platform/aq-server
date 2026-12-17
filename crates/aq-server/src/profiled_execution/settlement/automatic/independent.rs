@@ -205,6 +205,10 @@ async fn eligible_locked(
         .bind(attempt)
         .bind(task)
         .bind(report)
+        .bind(s.project)
+        .bind(d.map(|d| d.delivered_head.as_str()))
+        .bind(matches!(r.report.outcome, ProcessOutcome::Failed))
+        .bind(aq_playbook_domain::delivery_decisions::NOT_DELIVERABLE)
         .fetch_one(&mut **tx)
         .await
         .map_err(db)?;
@@ -223,6 +227,10 @@ async fn eligible_locked(
     {
         return Err(refused("another settlement path owns the attempt"));
     }
+<<<<<<< HEAD
+=======
+    check_workspace(state, tx, r).await?;
+>>>>>>> refs/remotes/central/main
     // The task's policy names the human owner as its reviewer: a supervisor
     // cannot give that approval, the owner's own decision is it.
     if supervisor && r.outcome.review == aq_admission::outcome::ReviewRequirement::HumanOwner {
@@ -654,6 +662,21 @@ pub(crate) async fn drive(state: &AppState, report: Uuid) -> Result<AutoSettleme
     }
 }
 
+async fn check_workspace(
+    state: &AppState,
+    tx: &mut Transaction<'_, Postgres>,
+    r: &results::RecordedResult,
+) -> Result<()> {
+    // A read-only checkout isn't another delivery. Validate every changed
+    // target, including Home, under the normal workspace locks.
+    if !crate::task_workspace_delivery::gate(state, tx, r, false).await? {
+        return Err(refused(
+            "workspace delivery requires its own target acceptance",
+        ));
+    }
+    Ok(())
+}
+
 /// Fence a send after restart or after Graph confirms the original request is absent.
 pub(super) async fn send_fences(
     state: &AppState,
@@ -683,6 +706,7 @@ pub(super) async fn send_fences(
     if gated || crate::task_workspace_resume::checkpoint_required(tx, attempt).await? {
         return Err(refused("an owner decision is pending"));
     }
+    check_workspace(state, tx, r).await?;
     let receipt = recorded(tx, r.report.report_id)
         .await?
         .ok_or_else(unavailable)?;

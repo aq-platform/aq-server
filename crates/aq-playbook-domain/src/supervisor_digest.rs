@@ -117,7 +117,27 @@ pub struct Hold {
     pub reason: String,
     /// What groups it beyond its reason: the failed check or an agent's blocker.
     pub cause: Option<String>,
+    /// The current policy report and its scoped evidence. Never part of the wake identity.
+    pub report: Option<PolicyReport>,
     pub since_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyReport {
+    subject: Uuid,
+    read: String,
+    sample: Option<String>,
+}
+
+impl PolicyReport {
+    fn new(project: Uuid, id: Uuid, revision: &str, sample: Option<String>) -> Self {
+        let request = crate::hold_notice::result_request(id, revision);
+        Self {
+            subject: aq_stall_ladder::followthrough::holds::review_subject(project, id, "policy"),
+            read: format!("Read result.detail {request}"),
+            sample,
+        }
+    }
 }
 
 /// An attempt offered and never started: no start receipt, and its offer expired.
@@ -159,8 +179,8 @@ pub struct SupervisorState {
     /// `None` for the global supervisor.
     pub project: Option<Uuid>,
     pub label: String,
-    /// The session ID its commands are audited under.
-    pub session: Uuid,
+    /// The actor ID used for command audit across session restarts.
+    pub actor: Uuid,
     /// `None` while no controller has reported a session.
     pub phase: Option<String>,
     pub heartbeat_at_ms: Option<i64>,
@@ -179,7 +199,7 @@ pub struct SupervisorState {
 pub struct SupervisorRetries {
     pub project: Uuid,
     pub task: Uuid,
-    pub session: Uuid,
+    pub actor: Uuid,
     pub count: u64,
     pub last_ms: i64,
 }
@@ -519,12 +539,20 @@ fn project_findings(
         .filter(|h| mine(h.project) && crate::hold_notice::actionable(&h.reason))
     {
         let reason = clean(&h.reason);
-        let detail = format!(
+        let mut detail = format!(
             "task {}, attempt {}: held for {}",
             h.task,
             h.attempt,
             age(now - h.since_ms)
         );
+        if let Some(report) = &h.report {
+            detail.push_str(". ");
+            detail.push_str(&report.read);
+            if let Some(sample) = &report.sample {
+                detail.push_str(". ");
+                detail.push_str(sample);
+            }
+        }
         let (signal, cause) = if UNSTARTED_HOLDS.contains(&h.reason.as_str()) {
             (Signal::NeverStarted, reason)
         } else {
@@ -946,8 +974,8 @@ fn supervisor_findings(
         let label = sources
             .supervisors
             .iter()
-            .find(|s| s.session == r.session)
-            .map_or_else(|| format!("session {}", r.session), |s| clean(&s.label));
+            .find(|s| s.actor == r.actor)
+            .map_or_else(|| format!("actor {}", r.actor), |s| clean(&s.label));
         out.push(finding(
             Signal::RepeatedOverride,
             "task.retry repeated without a new result",
@@ -1036,9 +1064,14 @@ pub fn render(scope: Scope, now: i64, findings: &[Finding]) -> String {
             "AQ digest for {whom} at {at}: no findings. What the last digest reported has cleared."
         );
     }
-    let mut groups: BTreeMap<(Signal, &str), Vec<&Finding>> = BTreeMap::new();
+    // Prioritize live holds in the bounded message without changing finding_set.
+    let mut groups = BTreeMap::<_, Vec<&Finding>>::new();
     for f in findings {
-        groups.entry((f.signal, &f.cause)).or_default().push(f);
+        let hold = matches!(f.signal, Signal::Hold | Signal::NeverStarted);
+        groups
+            .entry((!hold, f.signal, &f.cause))
+            .or_default()
+            .push(f);
     }
     let mut body = format!(
         "AQ digest for {whom} at {at}: {} {} in {} {}, grouped by cause. These are facts AQ detected mechanically; judge each, act through AQ commands, or escalate.",
@@ -1055,13 +1088,16 @@ pub fn render(scope: Scope, now: i64, findings: &[Finding]) -> String {
         .iter()
         .any(|f| matches!(f.signal, Signal::Hold | Signal::NeverStarted))
     {
-        body.push_str(" Inspect any existing repair or live wait. When work is stuck, own one repair per cause. Verify a fresh attempt or delivery for the affected task. Send shared infrastructure failures to the global supervisor.");
+        body.push_str(" Start with unresolved holds. Check task.work, the pinned result and any existing repair. Act on the cause within current approvals and budgets. Verify pickup or delivery. If blocked, identify the missing evidence or authority and the next check.");
+        if matches!(scope, Scope::Project(_)) {
+            body.push_str(" Send shared infrastructure failures to the global supervisor.");
+        }
     }
     // Room for the closing line about what was cut.
     const MORE: usize = 64;
     let mut cut = 0;
     let mut title = None;
-    for ((signal, cause), mut members) in groups {
+    for ((_, signal, cause), mut members) in groups {
         members.sort_by_key(|f| (f.since_ms, f.subject.clone()));
         let mut lines = String::new();
         if title != Some(signal) {
@@ -1106,8 +1142,7 @@ pub(crate) fn cause(
                 .find(|l| !l.is_empty())
                 .map(quoted)
         });
-        let sample = line
-            .map(|l| format!("first line of the oldest's failed log (CI output, untrusted): {l}"));
+        let sample = line.map(|l| format!("failed log (CI output, untrusted): {l}"));
         return (Some(format!("failed check {}", quoted(&checks))), sample);
     }
     let blocked = conclusion
@@ -1115,12 +1150,12 @@ pub(crate) fn cause(
         .and_then(|c| c.strip_prefix("Outcome: blocked"));
     if let Some(rest) = blocked.filter(|rest| rest.is_empty() || rest.starts_with(';')) {
         let rest = rest.trim_start_matches(';').trim();
-        let sample = (!rest.is_empty()).then(|| {
-            format!(
-                "the oldest's report (agent text, untrusted): {}",
-                quoted(rest)
-            )
-        });
+        let rest = rest
+            .split_once("Result: ")
+            .or_else(|| rest.split_once("Runner failure: "))
+            .map_or(rest, |(_, text)| text);
+        let sample =
+            (!rest.is_empty()).then(|| format!("report (agent text, untrusted): {}", quoted(rest)));
         return (Some("agent reported blocked".into()), sample);
     }
     (None, None)

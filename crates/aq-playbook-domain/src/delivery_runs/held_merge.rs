@@ -8,10 +8,34 @@ const PROBE_MS: i64 = 5 * 60_000;
 pub(super) struct HeldMerge {
     request: Value,
     detail: String,
+    /// The forge merged the exact pinned head, not a changed one.
+    exact: bool,
 }
 
 fn valid_sha(sha: &str) -> bool {
     delivery::object_id(sha) && sha.bytes().any(|b| b != b'0')
+}
+
+/// The task branch's own PR `number`, merged into the target's base: its
+/// merged head and merge SHA, both full object IDs like `expected`.
+fn merged<'a>(
+    observed: &'a TaskPullRequest,
+    target: &DeliveryTarget,
+    task: Uuid,
+    number: u64,
+    expected: &str,
+) -> Option<(&'a str, &'a str)> {
+    let pr = &observed.pull_request;
+    let merge = observed.merge_sha.as_deref()?;
+    (pr.number == number
+        && pr.state == PullRequestState::Merged
+        && pr.base_branch == target.default_branch
+        && format!("refs/heads/{}", observed.head_branch) == delivery::task_branch(task)
+        && valid_sha(&pr.head_sha)
+        && valid_sha(merge)
+        && pr.head_sha.len() == expected.len()
+        && merge.len() == expected.len())
+    .then_some((pr.head_sha.as_str(), merge))
 }
 
 fn changed_merge(
@@ -21,23 +45,25 @@ fn changed_merge(
     number: u64,
     expected: &str,
 ) -> Option<String> {
-    let pr = &observed.pull_request;
-    let merge = observed.merge_sha.as_deref()?;
-    if pr.number != number
-        || pr.state != PullRequestState::Merged
-        || pr.base_branch != target.default_branch
-        || format!("refs/heads/{}", observed.head_branch) != delivery::task_branch(task)
-        || !valid_sha(&pr.head_sha)
-        || !valid_sha(merge)
-        || pr.head_sha.len() != expected.len()
-        || merge.len() != expected.len()
-        || pr.head_sha == expected
-    {
-        return None;
-    }
-    Some(format!(
-        "PR #{number} merged at {} as {merge} while {expected} was held. Review the changed head with result.delivery.correction.show.",
-        pr.head_sha
+    let (head, merge) = merged(observed, target, task, number, expected)?;
+    (head != expected).then(|| format!(
+        "PR #{number} merged at {head} as {merge} while {expected} was held. Review the changed head with result.delivery.correction.show."
+    ))
+}
+
+/// Task a2b9c1e0: the exact held head was merged outside AQ, possibly before
+/// this merge operation was even created. No dispatch of this wait can merge
+/// it again, so the wait is obsolete; the queue hold still gates replay.
+fn exact_merge(
+    observed: &TaskPullRequest,
+    target: &DeliveryTarget,
+    task: Uuid,
+    number: u64,
+    expected: &str,
+) -> Option<String> {
+    let (head, merge) = merged(observed, target, task, number, expected)?;
+    (head == expected).then(|| format!(
+        "PR #{number} merged externally at the held head {expected} as {merge} before AQ dispatched this merge. AQ ended the wait without dispatch and kept every hold. Record the merge with result.delivery.merged; its replay waits for the queue hold's release (task.delivery.show)."
     ))
 }
 
@@ -164,8 +190,21 @@ impl DeliveryRuns<'_> {
         let Ok(Some(pr)) = commands.task_pull_request(&target, number).await else {
             return Ok(None);
         };
-        Ok(changed_merge(&pr, &target, origin.task_id, number, head)
-            .map(|detail| HeldMerge { request, detail }))
+        let changed = changed_merge(&pr, &target, origin.task_id, number, head);
+        Ok(match changed {
+            Some(detail) => Some(HeldMerge {
+                request,
+                detail,
+                exact: false,
+            }),
+            None => {
+                exact_merge(&pr, &target, origin.task_id, number, head).map(|detail| HeldMerge {
+                    request,
+                    detail,
+                    exact: true,
+                })
+            }
+        })
     }
 
     /// The task gate and current held result are locked. An immutable, exact
@@ -227,10 +266,16 @@ impl DeliveryRuns<'_> {
 }
 
 impl HeldMerge {
+    /// A changed head must still be the held published revision. An exact
+    /// merge may also have no open revision left: a check wait that saw the
+    /// merge recorded the PR as merged before this operation was created.
     pub(super) fn matches(&self, revision: &Revision, target: Option<&DeliveryTarget>) -> bool {
+        let unpublished =
+            self.exact && revision.pull_request.is_none() && revision.published_head.is_none();
         self.request["merge_target"] == json!(target)
-            && self.request["pull_request"] == json!(revision.pull_request)
-            && self.request["expected_head_sha"] == json!(revision.published_head)
+            && (unpublished
+                || (self.request["pull_request"] == json!(revision.pull_request)
+                    && self.request["expected_head_sha"] == json!(revision.published_head)))
     }
 
     /// The caller rechecked the active gate, binding, published revision and
@@ -257,6 +302,15 @@ impl HeldMerge {
         .bind(origin.task_id)
         .fetch_optional(&mut *db)
         .await?;
+        // A changed head needs the owner's correction review. The exact head
+        // keeps its queue hold, and its external merge receipt may replay
+        // after release, so it is held as a forge refusal that a recorded
+        // merge resolves. Neither hold expires or returns the task.
+        let reason = if self.exact {
+            "not_mergeable"
+        } else {
+            "policy"
+        };
         if current.is_none()
             || !delivery_decisions::record(
                 db,
@@ -264,7 +318,7 @@ impl HeldMerge {
                     task: origin.task_id,
                     result: origin.result_id,
                     decision: "held",
-                    reason: Some("policy"),
+                    reason: Some(reason),
                     detail: Some(&self.detail),
                     update_from_main: None,
                 },
@@ -274,8 +328,21 @@ impl HeldMerge {
         {
             return Ok(None);
         }
+        if self.exact {
+            // The forge's answer, as a check wait records it. A cached open PR
+            // would otherwise invite a held-result recheck to rejoin delivery.
+            sqlx::query(
+                "UPDATE delivery_pull_requests SET state='merged',updated_at_ms=$3
+                 WHERE task_id=$1 AND number=$2 AND state<>'merged'",
+            )
+            .bind(origin.task_id)
+            .bind(self.request["pull_request"].as_i64())
+            .bind(now)
+            .execute(&mut *db)
+            .await?;
+        }
         // Completion is sealed in a second transaction. Preserve the answer
-        // across a crash between recording the policy hold and sealing it.
+        // across a crash between recording the hold and sealing it.
         sqlx::query("UPDATE playbook_host_operations SET request=request || jsonb_build_object('obsolete_merge_wait',$2::text) WHERE operation_id=$1")
             .bind(operation).bind(&self.detail).execute(db).await?;
         Ok(Some(completion(self.detail)))
@@ -340,6 +407,23 @@ mod tests {
             let mut pr = observed.clone();
             edit(&mut pr);
             assert!(changed(&pr).is_none(), "{pr:?}");
+        }
+
+        // The exact held head is the other, disjoint answer.
+        let held = "a".repeat(40);
+        let exact = |pr: &TaskPullRequest| exact_merge(pr, &target, task, 12, &held);
+        assert!(exact(&observed).is_none(), "a changed head is not exact");
+        let mut at_head = observed.clone();
+        at_head.pull_request.head_sha = held.clone();
+        let detail = exact(&at_head).unwrap();
+        assert!(detail.contains(&held) && detail.contains(&"e".repeat(40)));
+        assert!(changed(&at_head).is_none());
+        for edit in edits {
+            let mut pr = at_head.clone();
+            edit(&mut pr);
+            if pr.pull_request.head_sha != held {
+                assert!(exact(&pr).is_none(), "{pr:?}");
+            }
         }
     }
 }

@@ -125,22 +125,30 @@ pub(super) fn inspect(
         .map(|b| {
             let r =
                 aq_admission::result_record::decode_report(b).map_err(|_| AppError::Internal)?;
-            Ok::<_, AppError>(Digest::of(&encode(&r)?))
+            Ok::<_, AppError>((
+                Digest::of(&encode(&r)?),
+                aq_delivery::git_grant::reports_no_changes(&r),
+            ))
         })
         .transpose()?;
     let report_id = row.get::<Option<Uuid>, _>("report_id");
     if stop.is_some_and(|d| d != &item.stopped_digest) {
         return Ok(Err("digest_mismatch"));
     }
-    if let Some(digest) = &result {
+    if let Some((digest, unchanged)) = &result {
         let Some(r) = &item.result else {
             return Ok(Err("digest_mismatch"));
         };
-        if Some(r.report_id) != report_id
-            || &r.body_digest != digest
-            || r.pushed_ref != row.get::<Option<String>, _>("task_ref")
-            || r.pushed_head != row.get::<Option<String>, _>("pushed_head")
-        {
+        // confirm_headers deliberately omits the push when a no-change
+        // attempt sends its prepared HEAD. Compare the exact grant pair
+        // only in that case. This never creates delivery evidence.
+        let prepared = *unchanged
+            && r.pushed_ref.is_some()
+            && r.pushed_ref == row.get::<Option<String>, _>("prepared_ref")
+            && r.pushed_head == row.get::<Option<String>, _>("prepared_head");
+        let recorded = r.pushed_ref == row.get::<Option<String>, _>("task_ref")
+            && r.pushed_head == row.get::<Option<String>, _>("pushed_head");
+        if Some(r.report_id) != report_id || &r.body_digest != digest || !(recorded || prepared) {
             return Ok(Err("digest_mismatch"));
         }
     }
@@ -162,7 +170,7 @@ pub(super) fn inspect(
                     .as_ref()
                     .is_some_and(|r| r.body_digest == e.digest) =>
             {
-                result.as_ref()
+                result.as_ref().map(|(digest, _)| digest)
             }
             Kind::Event => return Ok(Err("outbox_entry_unknown")),
             _ => return Ok(Err("digest_mismatch")),

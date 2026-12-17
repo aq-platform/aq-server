@@ -55,13 +55,18 @@ WHERE a.holds_task AND a.kind='profiled_v1' AND l.execution_spec#>>'{lifecycle,p
  AND NOT EXISTS(SELECT 1 FROM task_holds_current h WHERE h.task_id=a.task_id)
 ORDER BY active_at_ms NULLS FIRST,a.attempt_id LIMIT $1";
 
-/// Failures of each step for each subject since that step last succeeded for it.
+/// Failures since the last success. A released attempt's old refusals are
+/// history, even when a new attempt holds the same task. Keep failures
+/// without a matching attempt, including operations outside delivery.
 const FAILURES: &str = "
 SELECT n.project_id,o.command_name,o.subject_id,
  o.status||COALESCE(': '||(o.output->>'reason'),'') AS cause,
  count(*) AS failures,min(o.completed_at_ms) AS first_ms,max(o.completed_at_ms) AS last_ms
 FROM playbook_host_operations o JOIN playbook_namespaces n ON n.namespace_id=o.namespace_id
 WHERE o.status=ANY($1) AND o.completed_at_ms IS NOT NULL
+ AND NOT EXISTS(SELECT 1 FROM execution_attempts a
+  WHERE a.attempt_id::text=o.request#>>'{result_ready,attempt_id}' AND a.task_id::text=o.subject_id
+  AND NOT a.holds_task)
  AND o.completed_at_ms>COALESCE((SELECT max(ok.completed_at_ms) FROM playbook_host_operations ok
   WHERE ok.namespace_id=o.namespace_id AND ok.command_name=o.command_name AND ok.subject_id=o.subject_id
   AND ok.status<>'running' AND NOT (ok.status=ANY($1))),0)
@@ -86,7 +91,7 @@ ORDER BY a.created_at_ms,a.request_id LIMIT $2";
 /// Every current hold, with the evidence that names its cause (as the
 /// digest groups them).
 const HOLDS: &str = "
-SELECT w.project_id,w.task_id,w.attempt_id,w.reason,w.since_ms,
+SELECT w.project_id,w.task_id,w.attempt_id,w.reason,w.since_ms,p.report_id,p.report_revision,
  CASE WHEN pr.checks_state='failed' THEN
   (SELECT string_agg(c,', ') FROM jsonb_array_elements_text(pr.checks_failed) c) END AS checks,
  CASE WHEN pr.checks_state='failed' THEN left(pr.checks_log_tail,4096) END AS log,
@@ -94,6 +99,8 @@ SELECT w.project_id,w.task_id,w.attempt_id,w.reason,w.since_ms,
 FROM supervisor_hold_waits w
 LEFT JOIN delivery_pull_requests pr ON pr.task_id=w.task_id
 LEFT JOIN profiled_result_reports r ON r.attempt_id=w.attempt_id AND r.report_id=w.report_id
+LEFT JOIN result_revision_pins p ON w.reason='policy' AND p.report_id=r.report_id
+ AND p.task_id=w.task_id AND p.project_id=w.project_id AND p.report_revision=r.report_digest
 WHERE w.project_id IS NOT NULL
 ORDER BY w.since_ms,w.task_id LIMIT $1";
 
@@ -147,12 +154,12 @@ FROM c WHERE project_id IS NOT NULL GROUP BY project_id ORDER BY project_id";
 /// Every enabled supervisor with its session, unread delivered mail, newest
 /// command, and since when its digests carry the same non-empty finding set.
 const SUPERVISORS: &str = "
-SELECT i.conversation_id,i.project_id,COALESCE(p.label,'global') AS label,c.session_id,
+SELECT i.conversation_id,i.project_id,COALESCE(p.label,'global') AS label,c.actor_id,
  s.phase,s.heartbeat_at_ms,COALESCE(s.restarts,0) AS restarts,s.last_error,
  (SELECT min(m.created_at_ms) FROM mailbox_messages m WHERE m.thread_id=i.inbox_id AND m.cursor<=s.inbox_cursor
   AND (m.sender->>'kind' IS DISTINCT FROM 'system' OR m.sender->>'component' IS DISTINCT FROM 'delivery_wait')
   AND NOT EXISTS(SELECT 1 FROM supervisor_inbox_receipts r WHERE r.message_id=m.message_id)) AS unread_since_ms,
- (SELECT max(a.recorded_at_ms) FROM command_audit a WHERE a.caller_kind='supervisor' AND a.caller_id=c.session_id) AS last_command_ms,
+ (SELECT max(a.recorded_at_ms) FROM command_audit a WHERE a.caller_kind='supervisor' AND a.caller_id=c.actor_id) AS last_command_ms,
  d.unchanged_since_ms
 FROM supervisor_conversation_ids i JOIN supervisor_controls c ON c.conversation_id=i.conversation_id
 LEFT JOIN project_supervisor_conversations p ON p.conversation_id=i.conversation_id
@@ -169,7 +176,7 @@ LEFT JOIN LATERAL (
 WHERE c.enabled
 ORDER BY i.project_id NULLS FIRST,i.conversation_id";
 
-/// Retries of one task by one supervisor session since the task's newest result.
+/// Retries of one task by one supervisor actor since the task's newest result.
 const RETRIES: &str = "
 SELECT r.project_id,r.task_id,a.caller_id,count(DISTINCT a.operation_id) AS retries,max(a.recorded_at_ms) AS last_ms
 FROM command_audit a JOIN owner_task_retry_intents r ON r.operation_id=a.operation_id
@@ -309,13 +316,19 @@ pub async fn gather(
     let holds = sqlx::query(HOLDS)
         .bind(ROWS)
         .try_map(|row: PgRow| {
-            let (cause, _) = super::cause(
+            let (cause, sample) = super::cause(
                 row.try_get("checks")?,
                 row.try_get("log")?,
                 row.try_get("conclusion")?,
             );
+            let project = row.try_get("project_id")?;
+            let report = row
+                .try_get::<Option<Uuid>, _>("report_id")?
+                .zip(row.try_get::<Option<String>, _>("report_revision")?)
+                .map(|(id, revision)| PolicyReport::new(project, id, &revision, sample));
             Ok(Hold {
-                project: row.try_get("project_id")?,
+                report,
+                project,
                 task: row.try_get("task_id")?,
                 attempt: row.try_get("attempt_id")?,
                 reason: row.try_get("reason")?,
@@ -413,7 +426,7 @@ pub async fn gather(
                 conversation: row.try_get("conversation_id")?,
                 project: row.try_get("project_id")?,
                 label: row.try_get("label")?,
-                session: row.try_get("session_id")?,
+                actor: row.try_get("actor_id")?,
                 phase: row.try_get("phase")?,
                 heartbeat_at_ms: row.try_get("heartbeat_at_ms")?,
                 restarts: count(&row, "restarts")?,
@@ -432,7 +445,7 @@ pub async fn gather(
             Ok(SupervisorRetries {
                 project: row.try_get("project_id")?,
                 task: row.try_get("task_id")?,
-                session: row.try_get("caller_id")?,
+                actor: row.try_get("caller_id")?,
                 count: count(&row, "retries")?,
                 last_ms: row.try_get("last_ms")?,
             })
@@ -492,9 +505,13 @@ pub async fn gather(
                 && !reached(now, bound(f.next_check_ms), limits.digest_stale_finding_ms)
                 && !paused.contains(&c.task) && crate::hold_notice::actionable(&c.state)
             {
+                // Replace generic advice with the exact read. Keep excerpts local.
+                let action = holds.iter().find(|h| h.project == c.project && h.task == c.task)
+                    .and_then(|h| h.report.as_ref()).filter(|r| r.subject == c.subject)
+                    .map_or(f.next_action.as_str(), |r| r.read.as_str());
                 escalated.push(finding(Signal::Hold, clean(&c.state), Some(c.project), f.id.to_string(),
                     (1, bound(c.since_ms)), format!("project {}, task {}, review {}, {} affected. {}",
-                    c.project, c.task, f.id, f.affected.len(), f.next_action)));
+                    c.project, c.task, f.id, f.affected.len(), action.trim_end_matches('.'))));
             }
         }
     }
