@@ -164,6 +164,11 @@ async fn current_auth_source_status_and_exact_chunks_are_bounded_without_grant_o
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     let manifest: aq_worker_protocol::TransferManifest = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(manifest.artifact_id, p.request.operation_id);
+    let runtime = p.f.state.source_retention.as_ref().unwrap();
+    let _exporting = runtime
+        .bulk()
+        .try_acquire_many(runtime.config.bulk_concurrency as u32)
+        .unwrap();
     let response = get(&p, "/bundle?offset=2&limit=5", &p.f.credential, Some("1")).await;
     assert_eq!(response.status(), 200);
     assert_eq!(response.headers()["aq-source-offset"], "2");
@@ -352,6 +357,26 @@ async fn offer_expiry_during_git_io_refuses_preflight_authority() {
     };
     let (response, ()) = tokio::join!(read, expire);
     assert_eq!(response.status(), 409);
+}
+
+#[tokio::test]
+async fn unavailable_chunk_inspection_is_retryable_only_while_the_offer_is_current() {
+    use std::sync::atomic::Ordering;
+
+    for (elapsed, expected) in [(1, 503), (30_000, 409)] {
+        let p = prepared().await;
+        p.pause.store(true, Ordering::SeqCst);
+        let read = get(&p, "/bundle?offset=0&limit=1", &p.f.credential, Some("1"));
+        let lose_reply = async {
+            tokio::time::timeout(std::time::Duration::from_secs(3), p.entered.notified())
+                .await
+                .unwrap();
+            p.f.time.store((NOW + elapsed) as i64, Ordering::SeqCst);
+            p.peer.abort();
+        };
+        let (response, ()) = tokio::join!(read, lose_reply);
+        assert_eq!(response.status(), expected, "elapsed {elapsed} ms");
+    }
 }
 
 async fn original_observation(

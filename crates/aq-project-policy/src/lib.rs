@@ -9,10 +9,26 @@ pub use eligibility::{EligibilityEvidence, decide, local_reasons};
 use uuid::Uuid;
 #[cfg(feature = "project_environments")]
 pub mod environments;
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+/// Graph metadata storing the task's explicit choice about its project default.
+pub const USE_WORKSPACE_DEFAULTS: &str = "aq:use_workspace_defaults";
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct ProjectConfig {
     pub worker_groups: BTreeMap<String, Vec<Uuid>>,
+    pub hosted_git_postgres_projects: Vec<Uuid>,
+    /// Node and boot pairs qualified by the operator for multi-UID rootless DockerLocal.
+    pub hosted_git_postgres_nodes: BTreeMap<Uuid, Uuid>,
+}
+
+impl Default for ProjectConfig {
+    fn default() -> Self {
+        Self {
+            worker_groups: BTreeMap::new(),
+            hosted_git_postgres_projects: vec![uuid::uuid!("a22afccc-d61a-5f77-aef8-9fd73311c68a")],
+            hosted_git_postgres_nodes: BTreeMap::new(),
+        }
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

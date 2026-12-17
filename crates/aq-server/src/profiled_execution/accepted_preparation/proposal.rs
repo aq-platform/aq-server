@@ -191,6 +191,10 @@ pub(super) async fn build_locked(
         full_context_digest: stored.read_provenance.context_response_digest,
         owners: policy.owners,
     };
+    proposal
+        .policy
+        .validate_for_manifest(&proposal.original.offered.offer.manifest)
+        .map_err(|_| refused_check("current proposal harness is not eligible"))?;
     validate_proposal(&proposal)?;
     if proposal.policy.schema_version == 3
         && !super::super::producer::interactive_adapter(

@@ -26,6 +26,9 @@ if a[0] == 'ps':
 elif a[0] == 'inspect':
     print((root / 'labels').read_text(), json.dumps(json.loads((root / 'mounts').read_text())))
 elif 'healthcheck' in a:
+    if (root / 'fail_first_probe').exists():
+        (root / 'fail_first_probe').unlink()
+        sys.exit(1)
     sys.exit(1 if (root / 'unhealthy').exists() else 0)
 elif 'ps' in a:
     print(json.dumps({'Service':'server','State':'running','Health':'healthy','ExitCode':0,'Command':'private value'}))
@@ -171,6 +174,22 @@ fn host_layouts_exact_commands_and_persistence() {
         assert!(h.run(&["stop"]).status.success());
     }
 }
+// A slow subprocess may consume the whole timeout in a single probe.
+// Prove retry behavior by making success depend on the second probe.
+#[test]
+fn host_restart_retries_health_until_ready() {
+    let h = Host::new(false);
+    fs::write(h.path().join("fail_first_probe"), "").unwrap();
+    let out = h.run(&["restart"]);
+    assert!(out.status.success(), "{out:?}");
+    let probes = h
+        .calls()
+        .into_iter()
+        .filter(|a| a.iter().any(|s| s == "healthcheck"))
+        .count();
+    assert_eq!(probes, 2);
+}
+
 #[test]
 fn host_restart_timeout_and_compose_error_are_nonzero_and_private() {
     let h = Host::new(false);
@@ -178,13 +197,6 @@ fn host_restart_timeout_and_compose_error_are_nonzero_and_private() {
     let out = h.run(&["restart", "--timeout", "1"]);
     assert_eq!(out.status.code(), Some(16));
     assert!(String::from_utf8_lossy(&out.stderr).contains("Timed out waiting"));
-    assert!(
-        h.calls()
-            .iter()
-            .filter(|a| a.iter().any(|s| s == "healthcheck"))
-            .count()
-            > 1
-    );
     fs::write(h.path().join("fail"), "").unwrap();
     let out = h.run(&["stop"]);
     assert_eq!(out.status.code(), Some(1));

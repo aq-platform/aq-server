@@ -24,13 +24,28 @@ impl Service {
         }
         let plugin = self.plugins.get(name).filter(|plugin| {
             plugin_available
-                && plugin.registry().commands.get(&intent.command.name) == Some(&intent.command)
+                && plugin
+                    .registry()
+                    .commands
+                    .get(&intent.command.name)
+                    .is_some_and(|contract| {
+                        #[cfg(feature = "scoped_playbooks")]
+                        {
+                            aq_playbook_host::project_scopes::command(contract.clone())
+                                == aq_playbook_host::project_scopes::command(intent.command.clone())
+                        }
+                        #[cfg(not(feature = "scoped_playbooks"))]
+                        {
+                            contract == &intent.command
+                        }
+                    })
         });
         let PluginEffect {
             result,
             events,
             invalid,
-        } = plugin_effects::invoke(plugin, &self.namespace, intent, || self.now()).await?;
+        } = plugin_effects::invoke(plugin, &self.execution_namespace(), intent, || self.now())
+            .await?;
         self.validated(intent, &result.outcome, &result.output)?;
         self.record(
             &mut tx,
@@ -88,8 +103,8 @@ impl Service {
             message_id: id,
             revision: 1,
             scope: aq_lifecycle_api::Scope {
-                project_id: self.namespace.project_id,
-                workspace_id: self.namespace.workspace_id,
+                project_id: self.project_id(),
+                workspace_id: self.workspace_id(),
             },
             recipient_user_id: self.namespace.owner_user_id,
             summary: format!("Playbook plugin {name} returned an invalid response."),

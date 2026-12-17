@@ -33,7 +33,7 @@ impl Service {
     /// cannot be decrypted): held `invalid`, listed, and delivery goes on.
     pub(crate) async fn retry_event(&self, actor: Uuid, id: Uuid, hold: bool) -> Result<()> {
         self.authorize_inspection(actor).await?;
-        let retried = sqlx::query("UPDATE playbook_outbox SET status=CASE WHEN $4 THEN 'unknown' WHEN engine_receipt IS NULL THEN 'pending' ELSE 'engine_accepted' END,held_reason=CASE WHEN $4 THEN 'invalid' END WHERE namespace_id=$1 AND generation=$2 AND event_id=$3 AND CASE WHEN $4 THEN status='pending' OR (status='engine_accepted' AND NOT fanout_complete) ELSE status='unknown' END").bind(self.namespace.namespace_id).bind(self.namespace.generation).bind(id).bind(hold).execute(&self.pool).await?;
+        let retried = sqlx::query("UPDATE playbook_outbox SET status=CASE WHEN $4 THEN 'unknown' WHEN engine_receipt IS NULL OR ($5 AND engine_receipt->>'key' IS NULL) THEN 'pending' ELSE 'engine_accepted' END,held_reason=CASE WHEN $4 THEN 'invalid' END WHERE namespace_id=$1 AND generation=$2 AND event_id=$3 AND CASE WHEN $4 THEN status='pending' OR (status='engine_accepted' AND NOT fanout_complete) ELSE status='unknown' END").bind(self.namespace.namespace_id).bind(self.namespace.generation).bind(id).bind(hold).bind(cfg!(feature = "scoped_playbooks")).execute(&self.pool).await?;
         (retried.rows_affected() == 1)
             .then_some(())
             .ok_or(Error::Conflict)
@@ -41,6 +41,20 @@ impl Service {
     pub async fn inspect_admissions(
         &self,
         actor: Uuid,
+        after: Option<String>,
+        limit: usize,
+    ) -> Result<Page<AdmissionView>> {
+        let scope = self.execution_namespace();
+        let project = cfg!(feature = "scoped_playbooks").then_some(scope.project_id);
+        self.inspect_admissions_in(actor, scope, project, after, limit)
+            .await
+    }
+
+    pub(crate) async fn inspect_admissions_in(
+        &self,
+        actor: Uuid,
+        scope: crate::playbooks::domain::Namespace,
+        project: Option<Uuid>,
         after: Option<String>,
         limit: usize,
     ) -> Result<Page<AdmissionView>> {
@@ -52,14 +66,14 @@ impl Service {
             .transpose()?;
         let mut tx = self.tx().await?;
         Self::owner(&mut tx, actor).await?;
-        self.namespace_locked(&mut tx).await?;
-        let (items, next_cursor) = ViewStore(&self.namespace)
-            .admissions(&mut tx, after, limit)
+        self.namespace_read(&mut tx).await?;
+        let (items, next_cursor) = ViewStore(&scope)
+            .admissions(&mut tx, project, after, limit)
             .await?;
         tx.commit().await?;
         Ok(Page {
             api_version: VERSION,
-            namespace: NamespaceView::from(&self.namespace),
+            namespace: NamespaceView::from(&scope),
             server_time_ms: self.current_time(),
             revision: None,
             items,

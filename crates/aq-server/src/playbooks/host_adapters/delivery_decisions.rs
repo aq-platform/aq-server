@@ -13,6 +13,7 @@ use super::*;
 use aq_playbook_domain::{
     delivery_decisions::{self as decisions, Named, Settled},
     delivery_runs,
+    delivery_store::Latest,
 };
 pub use decisions::DeliverySettlement;
 
@@ -35,6 +36,11 @@ impl DeliverySettlement for ServerSettlement {
             .await
             .map_err(|e| pending("hold expiry", result, e))
     }
+    async fn release_unavailable_source(&self, owner: Uuid) -> Result<Vec<Uuid>> {
+        crate::profiled_execution::disposition::expire_unavailable(&self.0, owner)
+            .await
+            .map_err(|error| pending("source custody reconciliation", owner, error))
+    }
     async fn release_stopped(&self, owner: Uuid, cutoff_ms: i64) -> Result<Vec<Uuid>> {
         crate::profiled_execution::disposition::expire(&self.0, owner, cutoff_ms)
             .await
@@ -49,14 +55,22 @@ fn pending(command: &str, result: Uuid, error: crate::error::AppError) -> Error 
     Error::Unknown
 }
 
+fn decision_subject(input: &Value) -> Result<(Uuid, Uuid)> {
+    let id = |field| Uuid::parse_str(text(input, field)?).map_err(|_| Error::Invalid);
+    Ok((id("task")?, id("result_id")?))
+}
+
 impl Service {
     /// What `input` names, with a resultless task told apart by the Graph.
-    async fn named(&self, input: &Value) -> Result<std::result::Result<(Uuid, Uuid), &str>> {
-        let own = (self.namespace.workspace_id, self.namespace.project_id);
-        let routing = self.installation_routing;
+    async fn named(&self, intent: &Intent) -> Result<std::result::Result<(Uuid, Latest), &str>> {
+        let own = (self.workspace_id(), self.project_id());
+        let routing = self.installation_routing || cfg!(feature = "scoped_playbooks");
         Ok(
-            match decisions::named(&*self.delivery, input, own, routing).await? {
-                Named::Latest { task, result } => Ok((task, result)),
+            match decisions::named(&*self.delivery, &intent.input, own, routing).await? {
+                Named::Latest { task, latest } => {
+                    self.check_target(intent, (latest.workspace_id, latest.project_id))?;
+                    Ok((task, latest))
+                }
                 Named::Refused(reason) => Err(reason),
                 Named::Resultless(task) => match self.ports()?.graph.node(own.0, task).await? {
                     Some(_) => Err("unknown_result"),
@@ -85,8 +99,7 @@ impl Service {
             // The same input as the pending row's (the identity binds it).
             Stage::Pending(_) => {
                 tx.commit().await?;
-                let id = |field| Uuid::parse_str(text(input, field)?).map_err(|_| Error::Invalid);
-                (id("task")?, id("result_id")?)
+                decision_subject(input)?
             }
             Stage::Fresh if retained_only => return Err(Error::Unknown),
             Stage::Fresh => {
@@ -120,22 +133,72 @@ impl Service {
         self.finish(intent, &identity, answer).await
     }
 
+    /// A refused settlement cannot release the attempt. Stop automatic reannouncement
+    /// and expiry, preserving final decisions and gates with their own owner action.
+    /// Only returned decisions can carry detail, so record the owner and wake
+    /// condition in the same transaction on the refusing effect.
+    pub(super) async fn hold_refused_return(
+        &self,
+        db: &mut PgConnection,
+        input: &Value,
+        receipt: &mut Value,
+    ) -> Result<()> {
+        let (task, result) = decision_subject(input)?;
+        let held = sqlx::query(
+            "INSERT INTO delivery_decisions AS d (result_id,task_id,decision,reason,decided_at_ms)
+             VALUES ($1,$2,'held','policy',$3)
+             ON CONFLICT (result_id) DO UPDATE SET reason='policy',
+               decided_at_ms=CASE WHEN d.reason='policy' THEN d.decided_at_ms ELSE EXCLUDED.decided_at_ms END
+             WHERE d.task_id=EXCLUDED.task_id AND d.decision='held'
+               AND ((d.reason=ANY($4)) IS NOT TRUE OR d.reason IN ('returns_exhausted','policy'))",
+        )
+        .bind(result)
+        .bind(task)
+        .bind(self.now()?)
+        .bind(&decisions::OWNER_GATED_HOLDS[..])
+        .execute(db)
+        .await?;
+        if held.rows_affected() == 1 {
+            receipt["return_hold"] = json!({
+                "task_id": task,
+                "result_id": result,
+                "owner_user_id": self.namespace.owner_user_id,
+                "wake_condition": "owner task.retry authorized",
+            });
+        }
+        Ok(())
+    }
+
     async fn pending_decision(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         intent: &Intent,
     ) -> Result<std::result::Result<(Uuid, Uuid), HostResult>> {
-        let input = &intent.input;
-        let origin = delivery_runs::origin(tx, &self.namespace, &intent.run).await?;
-        if origin.is_some_and(|o| !o.names_result(input)) {
-            return Ok(Err(decisions::refused("stale_result")));
-        }
-        let named = match self.named(input).await? {
+        let (task, latest) = match self.named(intent).await? {
             Ok(named) => named,
             Err(reason) => return Ok(Err(decisions::refused(reason))),
         };
-        let decided = decisions::decision(tx, named.1).await?;
-        Ok(decisions::already(&intent.command.name, decided.as_deref()).map_or(Ok(named), Err))
+        let decided = decisions::decision(tx, latest.result_id).await?;
+        if let Some(answer) = decisions::already(&intent.command.name, decided.as_deref()) {
+            return Ok(Err(answer));
+        }
+        if !self.lock_named_result(tx, task, &latest).await? {
+            return Ok(Err(decisions::refused("stale_result")));
+        }
+        Ok(Ok((task, latest.result_id)))
+    }
+    async fn lock_named_result(
+        &self,
+        tx: &mut PgConnection,
+        task: Uuid,
+        latest: &Latest,
+    ) -> Result<bool> {
+        let version = self
+            .delivery_task_version(latest.workspace_id, task)
+            .await?;
+        self.delivery
+            .lock_current(tx, &latest.ready(task, version))
+            .await
     }
 
     /// `work.hold`: the hold on the task's latest result, unless a decision
@@ -145,6 +208,7 @@ impl Service {
         &self,
         owner: &RuntimeOwner,
         command: HostIntent<'_>,
+        detail: Option<&str>,
     ) -> Result<HostResult> {
         let intent = command.intent;
         let (mut tx, stage, identity) = self.begin(Some(owner), command).await?;
@@ -152,12 +216,25 @@ impl Service {
             tx.commit().await?;
             return Ok(retained);
         }
-        let origin = delivery_runs::origin(&mut tx, &self.namespace, &intent.run).await?;
-        decisions::fence_hold(&mut tx, self.delivery.as_ref(), origin, &intent.input).await?;
-        let named = self.named(&intent.input).await?;
-        decisions::hold(&mut tx, named, &intent.input, self.now()?).await?;
-        let held = decisions::held();
-        (self.settle_fresh(tx, command.retained(&identity), held)).await
+        let (task, latest) = match self.named(intent).await? {
+            Ok(named) => named,
+            Err("stale_result") => return Err(Error::Conflict),
+            Err(_) => return Err(Error::Invalid),
+        };
+        if !self.lock_named_result(&mut tx, task, &latest).await? {
+            return Err(Error::Conflict);
+        }
+        #[cfg(feature = "scoped_playbooks")]
+        let detail = detail.or_else(|| intent.input["detail"].as_str());
+        decisions::hold(
+            &mut tx,
+            (task, latest.result_id),
+            &intent.input,
+            detail,
+            self.now()?,
+        )
+        .await?;
+        (self.settle_fresh(tx, command.retained(&identity), decisions::held())).await
     }
 
     /// `supervisor.notify`: `text` to the project's supervisor conversation
@@ -178,6 +255,7 @@ impl Service {
         }
         let input = &intent.input;
         let project = Uuid::parse_str(text(input, "project")?).map_err(|_| Error::Invalid)?;
+        self.check_target(intent, (self.workspace_id(), project))?;
         self.authorize_notification_project(project).await?;
         let origin = delivery_runs::origin(&mut tx, &self.namespace, &intent.run).await?;
         let (key, body) =
@@ -187,9 +265,14 @@ impl Service {
         if !told {
             let now = self.now()?;
             let at = u64::try_from(now).map_err(|_| Error::Invalid)?;
-            use crate::agent_access::supervisor_conversation::system_message_in;
-            let message = system_message_in(&mut tx, Some(project), &body, at);
-            let message = message.await.map_err(|error| match error {
+            use crate::agent_access::supervisor_conversation::{system_message_in, system_wait_in};
+            let wakes = decisions::notification_wakes(&mut tx, origin).await?;
+            let message = if wakes {
+                system_message_in(&mut tx, Some(project), &body, at).await
+            } else {
+                system_wait_in(&mut tx, Some(project), &body, at).await
+            };
+            let message = message.map_err(|error| match error {
                 crate::error::AppError::BadRequest(_) => Error::Invalid,
                 crate::error::AppError::Maintenance(_) => Error::Overloaded,
                 _ => Error::Unknown,
@@ -201,10 +284,12 @@ impl Service {
     }
 
     async fn authorize_notification_project(&self, project: Uuid) -> Result<()> {
-        if project == self.namespace.project_id {
+        if project == self.project_id() {
             return Ok(());
         }
-        if self.installation_routing && self.delivery.bound(project).await? {
+        if (self.installation_routing || cfg!(feature = "scoped_playbooks"))
+            && self.delivery.bound(project).await?
+        {
             return Ok(());
         }
         Err(Error::Forbidden)

@@ -24,6 +24,7 @@ pub(crate) struct CoreLaunch<'a> {
     pub startup_bytes: u64,
 }
 /// One candidate of an intelligence profile.
+#[derive(Clone)]
 pub(crate) struct CoreCandidate<'a> {
     /// Its identity in decision records.
     pub id: String,
@@ -33,6 +34,7 @@ pub(crate) struct CoreCandidate<'a> {
     /// as stated, or the candidate is unsupported on a harness that does not
     /// accept it.
     pub reasoning: &'a str,
+    pub approval: Option<&'a aq_profiles::roles::RoutingApproval>,
     pub harnesses: &'a [String],
 }
 impl<'a> CoreProfile<'a> {
@@ -47,6 +49,7 @@ impl<'a> CoreProfile<'a> {
                     provider: &c.provider,
                     model: &c.model,
                     reasoning: &c.reasoning,
+                    approval: c.routing.as_ref(),
                     harnesses: &c.harnesses,
                 })
                 .collect(),
@@ -107,6 +110,13 @@ pub(crate) struct CoreOutcome {
 pub(crate) fn profile_key(profile: &aq_session_protocol::ArtifactRef) -> String {
     format!("{}@{}", profile.id.as_str(), profile.version.as_str())
 }
+impl CoreInputs<'_> {
+    fn balancing_policy(&self) -> Option<&BalancingPolicy> {
+        self.route
+            .and_then(|r| r.balancing.as_ref())
+            .or_else(|| self.balancing.map(|s| &s.policy))
+    }
+}
 struct Evaluation<'a> {
     profile: &'a CoreProfile<'a>,
     policy: &'a SelectionPolicy,
@@ -139,13 +149,7 @@ pub(crate) fn evaluate(
     for candidate in &profile.candidates {
         context.candidate_rows(candidate, &harnesses, &mut rows)?;
     }
-    rank(
-        rows,
-        input.route,
-        input.balancing,
-        input.now_ms,
-        unavailable,
-    )
+    rank(rows, input, unavailable)
 }
 
 impl Evaluation<'_> {
@@ -194,15 +198,52 @@ impl Evaluation<'_> {
             {
                 continue;
             }
-            let credential =
-                self.input.credentials.iter().find(|c| {
-                    names_profile(reference, &c.profile) && c.provider == candidate.provider
-                });
+            // Ollama endpoints belong to the node and do not use the
+            // execution profile's (possibly OpenAI) subscription. Select an
+            // enabled endpoint with live delivery evidence for this node.
+            let (reference, credential) = if name == "opencode" && candidate.provider == "ollama" {
+                let endpoint = self
+                    .input
+                    .credentials
+                    .iter()
+                    .filter(|c| c.is_ollama_record() && c.enabled && c.provisionable)
+                    .filter(|c| matches!((self.input.delivery)(c), Some(Some(_))))
+                    .min_by_key(|c| &c.profile.id);
+                (
+                    endpoint.map_or("unconfigured", |c| c.profile.id.as_str()),
+                    endpoint,
+                )
+            } else {
+                (
+                    reference,
+                    self.input.credentials.iter().find(|c| {
+                        names_profile(reference, &c.profile) && c.provider == candidate.provider
+                    }),
+                )
+            };
             for (harness, launch) in harnesses
                 .iter()
                 .filter_map(|h| self.prepared_harness(name, h))
             {
                 ensure(rows.len() < 128, "candidate fanout exceeds published bound")?;
+                // Earlier picker entries qualified Ollama tags with "ollama/".
+                // Prefer a literally advertised tag, otherwise remove exactly
+                // that one legacy prefix before checking and sealing the tag.
+                let normalized;
+                let candidate = if name == "opencode"
+                    && candidate.provider == "ollama"
+                    && !harness.ollama_models.iter().any(|m| m == candidate.model)
+                    && let Some(model) = candidate.model.strip_prefix("ollama/")
+                    && !aq_profiles::roles::magnitude::reserved(model)
+                {
+                    normalized = CoreCandidate {
+                        model,
+                        ..candidate.clone()
+                    };
+                    &normalized
+                } else {
+                    candidate
+                };
                 let composition = Composition {
                     candidate,
                     harness,
@@ -220,7 +261,38 @@ impl Evaluation<'_> {
     }
 }
 
+/// An empty approval set is a task-wide wait, independent of the polling
+/// worker. Reuse the exact same approval check as per-composition selection.
+pub fn has_approved_candidate(
+    launch: &aq_profiles::roles::Launch<'_>,
+    required: &aq_routing::Qualification,
+) -> bool {
+    CoreProfile::launch(launch)
+        .candidates
+        .iter()
+        .any(|c| c.qualify(required).is_ok())
+}
+
 impl CoreCandidate<'_> {
+    // The launch is resolved from this exact level and execution profile.
+    // An installed model alone cannot extend its approved scope.
+    fn qualify(&self, required: &aq_routing::Qualification) -> CandidateResult {
+        let denied = CandidateState::PolicyDenied;
+        let Some(approval) = self.approval.filter(|_| self.harnesses.len() == 1) else {
+            return Err((denied, "route_approval_missing"));
+        };
+        if !required.risk.approved_by(&approval.max_risk) {
+            return Err((denied, "route_risk_not_approved"));
+        }
+        if !required
+            .capabilities
+            .iter()
+            .all(|c| approval.capabilities.contains(c))
+        {
+            return Err((denied, "route_capabilities_not_approved"));
+        }
+        Ok(())
+    }
     fn trace(&self, id: String, harness: &str, environment: String) -> CandidateTrace {
         CandidateTrace {
             balancing: None,
@@ -287,11 +359,7 @@ impl Composition<'_> {
                 None
             }
         };
-        let revision = if choice.as_ref().is_some_and(ConcreteChoice::is_local_ollama) {
-            0
-        } else {
-            credential.map_or(0, |c| c.revision)
-        };
+        let revision = credential.map_or(0, |c| c.revision);
         Ok(EvaluatedRow {
             trace,
             choice,

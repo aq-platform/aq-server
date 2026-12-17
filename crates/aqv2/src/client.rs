@@ -222,6 +222,7 @@ async fn tasks(http: &Client, command: &Tasks) -> Result<Value> {
         Tasks::Create(args) => submit(http, &actions::task(args)).await,
         Tasks::Cancel(c) => task_change(http, "task.cancel", c).await,
         Tasks::Retry(c) => task_change(http, "task.retry", c).await,
+        Tasks::Dependencies(c) => crate::dependencies::execute(http, c).await,
     }
 }
 async fn decisions(http: &Client, command: &Decisions) -> Result<Value> {

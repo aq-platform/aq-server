@@ -1,9 +1,10 @@
-//! Why the last offer of a task was refused before any attempt existed
+//! Why the last offer of a task was refused
 //! (spec 0014 §6.1): the startup text is over its byte limit, or the
 //! environment has no platform text. The offer path records it; the work
 //! read lists it as a readiness reason, the way a missing level is listed.
 //! One row per task, removed when a later offer of the task composes; the
 //! table is a rolling set of the newest `refusals_kept` tasks.
+pub mod policy_retry;
 use crate::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -13,6 +14,12 @@ use uuid::Uuid;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "code", rename_all = "snake_case", deny_unknown_fields)]
 pub enum OfferRefusal {
+    /// A failed result held by delivery policy needs its retained retry evidence.
+    PolicyRetryInputMissing {
+        input_key: String,
+        policy_id: String,
+        policy_digest: String,
+    },
     /// A bounded Graph Context omitted relationships; no offer can be composed.
     ContextTruncated,
     /// A schema-3 node cannot serve the selected CLI from a verified bundle.
@@ -51,6 +58,19 @@ pub enum OfferRefusal {
     },
     SourceObservation {
         reason: SourceFailure,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        claim_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stage: Option<String>,
+    },
+    HostedWorkspaceCapacityUnavailable,
+    HostedEnvironmentIdentityConflict {
+        environment: String,
+    },
+    RouteApprovalMissing,
+    /// The selected profile cannot expand the actual grant or provision tools.
+    RouteToolUnavailable {
+        tool: String,
     },
     /// Spec 0017 §5.4: `environment` lacks the `missing` labels of the
     /// task's `aq:needs`.
@@ -63,6 +83,10 @@ pub enum OfferRefusal {
     #[cfg(feature = "project_environments")]
     NoNodeHasEnvironment {
         environment: String,
+        /// Task and route capabilities at refusal. Workspace services are
+        /// read separately so withdrawing a request takes effect immediately.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        additional_needs: Vec<String>,
     },
     /// The offer needs more than one slot of node `node_id` provides.
     SlotResourcesShort {
@@ -286,6 +310,7 @@ impl SourceFailure {
 impl OfferRefusal {
     pub fn code(&self) -> &'static str {
         match self {
+            Self::PolicyRetryInputMissing { .. } => "policy_retry_input_missing",
             Self::ContextTruncated => "context_truncated",
             Self::NodeHarnessBundleUnavailable { .. } => "node_harness_bundle_unavailable",
             Self::NodeOpenCodeRouteUnavailable { .. } => "node_opencode_route_unavailable",
@@ -293,6 +318,12 @@ impl OfferRefusal {
             Self::PlatformTextMissing { .. } => "platform_text_missing",
             Self::DeliveryAncestry { .. } => "delivery_ancestry_wait",
             Self::SourceObservation { .. } => "source_observation",
+            Self::RouteApprovalMissing => "route_approval_missing",
+            Self::RouteToolUnavailable { .. } => "route_tool_unavailable",
+            Self::HostedWorkspaceCapacityUnavailable => "hosted_workspace_capacity_unavailable",
+            Self::HostedEnvironmentIdentityConflict { .. } => {
+                "hosted_environment_identity_conflict"
+            }
             #[cfg(feature = "project_environments")]
             Self::EnvironmentMissingCapability { .. } => "environment_missing_capability",
             #[cfg(feature = "project_environments")]
@@ -313,6 +344,13 @@ impl OfferRefusal {
     }
     pub fn message(&self) -> String {
         match self {
+            Self::PolicyRetryInputMissing {
+                input_key,
+                policy_id,
+                policy_digest,
+            } => format!(
+                "Missing retry input `{input_key}` required by check `{policy_id}` (digest {policy_digest}). Use task.retry to prepare retained failed-result evidence."
+            ),
             Self::NodeHarnessBundleUnavailable {
                 machine,
                 cli,
@@ -322,9 +360,10 @@ impl OfferRefusal {
                 node_id,
                 provider,
                 model,
-            } => format!(
-                "AQ does not offer this task on node {node_id}: node does not advertise OpenCode on {provider} for model `{model}`."
-            ),
+            } => {
+                let source = if aq_profiles::roles::magnitude::reserved(model) { "Magnitude" } else { provider };
+                format!("AQ skipped node {node_id} because the node does not advertise OpenCode on {source} for model `{model}`.")
+            }
             Self::ContextTruncated => "Graph Context is truncated; readiness is unknown.".into(),
             Self::StartupOverLimit {
                 bytes,
@@ -353,7 +392,13 @@ impl OfferRefusal {
                 "AQ is waiting to offer this task because {}.",
                 wait.message()
             ),
-            Self::SourceObservation { reason } => reason.message().into(),
+            Self::SourceObservation { reason, .. } => reason.message().into(),
+            Self::RouteApprovalMissing => "Check that the level allows automatic routing and a candidate is approved for this route's risk and capabilities in Settings.".into(),
+            Self::RouteToolUnavailable { tool } => format!(
+                "This route requires {tool}. Check the task's workspace, execution environment and role permissions."
+            ),
+            Self::HostedEnvironmentIdentityConflict { environment } => format!("AQ has already used {environment} for a different environment definition. An owner must approve a new, unused version of the admitted PostgreSQL 17 image in the project settings."),
+            Self::HostedWorkspaceCapacityUnavailable => "AQ is waiting for a Git Home worktree and a qualified multi-UID rootless DockerLocal worker with workspace bind paths and the admitted PostgreSQL 17 template ready on its current boot.".into(),
             #[cfg(feature = "project_environments")]
             Self::EnvironmentMissingCapability {
                 environment,
@@ -363,7 +408,7 @@ impl OfferRefusal {
                 missing.join(", ")
             ),
             #[cfg(feature = "project_environments")]
-            Self::NoNodeHasEnvironment { environment } => format!(
+            Self::NoNodeHasEnvironment { environment, .. } => format!(
                 "AQ does not offer this task yet: no node lists environment `{environment}` in its inventory. It is offered once a node can run that environment."
             ),
             Self::SlotResourcesShort {
@@ -381,6 +426,9 @@ impl OfferRefusal {
         let mut shown = serde_json::to_value(self).unwrap_or_else(|_| json!({}));
         shown["message"] = json!(self.message());
         shown["recorded_at_ms"] = json!(recorded_at_ms);
+        if let Self::SourceObservation { reason, .. } = self {
+            shown["source_code"] = json!(reason.code());
+        }
         if matches!(self, Self::StartupOverLimit { .. }) {
             shown["limiting"] = json!(self.limiting());
         }
@@ -501,13 +549,13 @@ pub async fn clear(pool: &PgPool, task: Uuid) {
 
 /// Composition resolves startup refusals. Keep an ancestry wait until the
 /// current Graph prerequisites and the exact export pass the publication fence,
-/// and keep source and slot refusals until an offer is published.
+/// and keep source, slot and hosted workspace refusals until publication.
 pub async fn clear_after_compose(pool: &PgPool, task: Uuid) {
     clear_matching(pool, task, false).await;
 }
 
 async fn clear_matching(pool: &PgPool, task: Uuid, include_ancestry: bool) {
-    let cleared = sqlx::query("DELETE FROM task_offer_refusals WHERE task_id=$1 AND ($2 OR refusal->>'code' NOT IN ('delivery_ancestry_wait','slot_resources_short','source_observation'))")
+    let cleared = sqlx::query("DELETE FROM task_offer_refusals WHERE task_id=$1 AND ($2 OR refusal->>'code' NOT IN ('delivery_ancestry_wait','slot_resources_short','source_observation','hosted_workspace_capacity_unavailable'))")
         .bind(task)
         .bind(include_ancestry)
         .execute(pool)
@@ -655,6 +703,8 @@ mod tests {
         assert!(legacy.message().contains("source.exports.show"));
         let busy = OfferRefusal::SourceObservation {
             reason: SourceFailure::ExportCapacityBusy,
+            claim_id: None,
+            stage: None,
         };
         assert_eq!(busy.shown(7)["reason"], "export_capacity_busy");
         assert!(busy.message().contains("No new reservation"));

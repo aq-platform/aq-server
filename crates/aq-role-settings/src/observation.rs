@@ -103,9 +103,12 @@ impl Increase {
     }
     fn admit(self, what: &str, setting: &str, limit: u64) -> Result<(), String> {
         let Self { used, adding } = self;
-        if used
-            .checked_add(adding)
-            .is_some_and(|total| u64::try_from(total).is_ok_and(|total| total <= limit))
+        // A batch draining released history can leave a dimension unchanged,
+        // even when a settings change put existing usage above its new cap.
+        if adding == 0
+            || used
+                .checked_add(adding)
+                .is_some_and(|total| u64::try_from(total).is_ok_and(|total| total <= limit))
         {
             return Ok(());
         }

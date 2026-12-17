@@ -8,7 +8,35 @@ periodic digests stay separate. The terminal is read-only.
 The controller adopts a live tmux instance after restart, resumes a crashed CLI,
 and renews context at idle points. Settings control digest and delivery limits,
 crash-loop handling, context renewal, credential leases, and rolling retention.
+
+The supervisor limit `event_wake_interval_ms` sets the minimum interval between
+ordinary event inputs (default 600000 ms, maximum one week; 0 disables batching).
+The first event can wake immediately. Later pending events share the next bounded
+inline input, with continuation reads when the terminal or page limit is reached.
+Owner messages, central-supervisor replies and owner answers to supervisor
+questions bypass both this interval and the hourly input throttle at the next idle
+point. They can release pending events along with their input. Owner-only inputs
+do not move the event deadline. Escalation replies bypass even a full event
+page; a separate delivery cursor preserves the queued events. The deadline
+survives controller adoption.
+AQ-managed publication conflicts, launch closure and replacement evidence waits
+do not trigger inputs or hold findings in digests; their notices remain readable
+in the inbox. Holds needing a retry or publication decision still wake normally.
+
 Stop revokes credentials after proving tmux and the native UID's processes gone.
+
+Wake mail includes a bounded `task_context` snapshot for named tasks: current
+state and version, readiness holds and wake conditions, and the latest attempt,
+result and delivery states. The controller reads these through the session's
+`task.work` authority; unavailable or oversized snapshots are omitted. Task IDs
+are deduplicated across the page, with up to 32 UUIDs considered per message.
+`global.supervisor_limits.wake_task_context_max_bytes` bounds the serialized task facts
+across one wake (default 1,536 bytes, range 256–2,048); the terminal's input bound
+still applies. Tasks without an attempt can be resolved in project supervisor
+mail; global mail resolves the project from a recorded attempt.
+
+`global.supervisor_limits.document_max_bytes` bounds the supervisor document (default
+16,384 bytes). The general document size limit also applies.
 
 The global supervisor can also restart the AQ server itself (`server.restart`,
 to reload credentials read at startup) and deploy a merged commit
@@ -34,7 +62,13 @@ the latest 10,000 events per conversation.
   controller's idle observation. Join `wake_delivered` and native turn/input
   records by `wake_id`. A throttled message may later share a batch, so match its
   ID against the messages in `wake_ready`. Delivery records a successful
-  terminal paste.
+  terminal paste. Each exported event also has nullable `cause_at_ms` (Unix epoch
+  milliseconds): for `wake_ready`, the recorded enqueue time of the message
+  matching `wake_id`; for `wake_throttled`, its recorded cause time. Other events
+  and older wakes without that timestamp return null; AQ does not infer it.
+  Subtract it from the matching `wake_delivered.at_ms` to measure cause-to-dispatch
+  separately from delivery-to-turn and later intervals. No message bodies are
+  included.
 - Join turn, model and tool events by `cli_session_id` and `turn_id`, and match
   tool boundaries by `tool_call_id`. A model span ends at the transcript's usage
   timestamp. Its optional start is the prior observed turn, model or tool
@@ -585,6 +619,26 @@ backing tasks show it in `task.work` under `pull_request_interventions`, their
 delivery history. The same `operation_id` replays the first answer, and
 reusing it with a different request is refused. A refused call keeps no
 receipt, so retry it with the same ID.
+
+### Enqueue an existing pull request head
+
+`pull_request.enqueue` uses the same owner/global supervisor scope and audited
+intervention path as dequeue. Send `project_id`, `number`, and the full lowercase
+`expected_head_sha` in `params`, plus `operation_id` and `reason`, to
+`POST /api/v1/commands/pull_request.enqueue`. This explicitly requeues an existing
+published head after a dequeue and a retry that produced no changes; it does
+not push a commit or replace the original result's publication.
+
+The GitHub App installation needs repository Contents write permission for
+`enqueuePullRequest`, and Pull requests read access for the lookup. It must be
+installed on the project's repository. Permission refusals from either the
+lookup or mutation return `app_permission_missing` and are audited with that
+reason. Drafts return `pull_request_draft` before mutation. Closed or merged
+pull requests, changed heads, and branches without a merge queue are refused.
+The mutation also pins `expectedHeadOid`, guarding a head change after lookup.
+Automatic delivery continues using its own GraphQL enqueue path; it does not
+invoke this operator command. Successful receipts are retained in the existing
+command audit, and the same operation ID replays the answer.
 
 ### Reconcile obsolete merge queue runs
 

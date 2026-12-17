@@ -2,7 +2,7 @@
 use super::*;
 use aq_delivery::repository_onboarding::derived;
 
-fn create_request(o: &Onboarding, op: Uuid) -> Value {
+pub(super) fn create_request(o: &Onboarding, op: Uuid) -> Value {
     let mut body = request(o, op);
     let template = body["template"].as_object_mut().unwrap();
     template.remove("name");
@@ -14,7 +14,7 @@ fn create_request(o: &Onboarding, op: Uuid) -> Value {
     body.insert("creation_credential_profile".into(), json!("acme-token"));
     Value::Object(body)
 }
-async fn create(o: &Onboarding, body: Value) -> (StatusCode, Value) {
+pub(super) async fn create(o: &Onboarding, body: Value) -> (StatusCode, Value) {
     call(
         &o.app,
         "/api/repositories/create",
@@ -23,12 +23,12 @@ async fn create(o: &Onboarding, body: Value) -> (StatusCode, Value) {
     )
     .await
 }
-fn arrange(o: &Onboarding, creation: Creation) {
+pub(super) fn arrange(o: &Onboarding, creation: Creation) {
     let mut f = o.fake.lock().unwrap();
     f.branch = "main".into();
     f.creation = Some(creation);
 }
-fn counts(o: &Onboarding) -> (usize, usize) {
+pub(super) fn counts(o: &Onboarding) -> (usize, usize) {
     let f = o.fake.lock().unwrap();
     let c = f.creation.as_ref().unwrap();
     (c.posts, c.puts)

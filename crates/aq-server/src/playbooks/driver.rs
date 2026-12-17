@@ -23,6 +23,8 @@ use uuid::Uuid;
 mod bindings;
 mod mail_host;
 mod quantum;
+#[cfg(feature = "scoped_playbooks")]
+mod scoped;
 use aq_playbook_domain::driver_outcomes::retained_dispatch;
 use mail_host::MailHost;
 pub struct Driver {
@@ -35,6 +37,8 @@ pub struct Driver {
     delivery_recovery: aq_playbook_domain::delivery_decisions::Recovery,
     /// Order binding mutations with their bridge projections.
     binding_gate: tokio::sync::Mutex<()>,
+    #[cfg(feature = "scoped_playbooks")]
+    scoped_revision: Mutex<Option<String>>,
     /// Owner-call deadlines, from the engine timeouts: one commit, and a tick.
     pub(super) deadline: Duration,
     tick_deadline: Duration,
@@ -169,6 +173,8 @@ impl Driver {
             gate: tokio::sync::Mutex::new(0),
             delivery_recovery: Default::default(),
             binding_gate: tokio::sync::Mutex::new(()),
+            #[cfg(feature = "scoped_playbooks")]
+            scoped_revision: Mutex::default(),
             deadline: settings.deadline,
             tick_deadline: settings.tick_deadline,
             retention: settings.retention,
@@ -237,18 +243,15 @@ impl Driver {
             self.service
                 .authorize(&self.runtime, retained.grant_id, retained.grant_revision)
                 .await?;
-            let value = match self
-                .owner
-                .call(
-                    Request::AdmitOnce {
-                        request: Box::new(retained.request),
-                        requested_at_ms: None,
-                        now_ms: self.service.current_time(),
-                    },
-                    self.deadline,
-                )
-                .await
-            {
+            #[cfg(feature = "scoped_playbooks")]
+            let request = self.manual_request(retained.request).await?;
+            #[cfg(not(feature = "scoped_playbooks"))]
+            let request = Request::AdmitOnce {
+                request: Box::new(retained.request),
+                requested_at_ms: None,
+                now_ms: self.service.current_time(),
+            };
+            let value = match self.owner.call(request, self.deadline).await {
                 Ok(value) => value,
                 Err(aq_playbook_host::Error::Stale(_)) => {
                     let _ = self
@@ -363,19 +366,10 @@ impl Driver {
     /// Not mounted as an HTTP route or present in ordinary release builds.
     pub async fn test_commit_event_without_aq_ack(&self) -> Result<EventDisposition> {
         let page = self.service.outbox(&self.runtime, 0, 1).await?;
-        let (_, _, event) = page.into_iter().next().ok_or(Error::Invalid)?;
+        let (_, id, event) = page.into_iter().next().ok_or(Error::Invalid)?;
         let value = self
             .owner
-            .call(
-                Request::Event {
-                    authenticated_producer: event.producer.clone(),
-                    epoch: 0,
-                    event: Box::new(event),
-                    requested_at_ms: None,
-                    now_ms: self.service.current_time(),
-                },
-                self.deadline,
-            )
+            .call(self.event_request(id, &event).await?, self.deadline)
             .await
             .map_err(Error::from)?;
         serde_json::from_value(value).map_err(|_| Error::Unknown)

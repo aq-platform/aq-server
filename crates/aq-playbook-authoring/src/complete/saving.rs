@@ -3,12 +3,18 @@ use crate::{
     ActiveRun, Config, Ended, Error, Finished, Result, Run, Server, active, finish, runs, save,
 };
 use aq_playbooks_compiler::draft;
-use aq_playbooks_model::Artifact;
+use aq_playbooks_model::{Artifact, Registry};
 use aq_playbooks_simulation::{SavedChild, cases::Case};
 use serde_json::{Value, json};
 use sqlx::{PgPool, Postgres, Transaction};
 use std::time::Duration;
+#[cfg(feature = "delivery_enrollment")]
+pub mod enrollment;
 
+#[cfg_attr(
+    feature = "scoped_playbooks",
+    derive(Clone, serde::Serialize, serde::Deserialize)
+)]
 pub(super) struct Claim {
     pub(super) draft: Value,
     pub(super) cases: Vec<Case>,
@@ -35,6 +41,28 @@ async fn facts_restarts(pool: &PgPool, source: &str) -> Result<usize> {
     Ok(refusals.iter().take_while(changed).count())
 }
 
+/// Automatic authoring can still use the original Host10 catalog. Never let
+/// that remove the qualified route contract from an active built-in router.
+/// Explicit owner restore and rollback select retained artifacts separately.
+fn preserve_route_contract(
+    record: &crate::SourceRecord,
+    active: Option<&Registry>,
+    proposed: &Registry,
+) -> std::result::Result<(), save::Refusal> {
+    if record.kind == crate::SourceKind::Builtin
+        && record.id == crate::builtin::ROUTING
+        && let Some(pin) = active.and_then(|r| r.commands.get("work.route"))
+        && pin.version == "1.2.0"
+        && proposed.commands.get("work.route") != Some(pin)
+    {
+        return Err(save::Refusal::new(
+            "The active router requires qualified routes. Keep work.route 1.2.0 when compiling its replacement. The active router is unchanged.",
+            "authored router would drop the qualified work.route contract",
+        ));
+    }
+    Ok(())
+}
+
 /// A save: checked by the server, installed, recorded as active, activated.
 pub(super) async fn saved<S: Server>(s: &S, run: &Run, now: Now, claim: Claim) -> Result<()> {
     let pool: &PgPool = s.as_ref();
@@ -57,13 +85,36 @@ pub(super) async fn saved<S: Server>(s: &S, run: &Run, now: Now, claim: Claim) -
         in_effect.as_ref(),
         previous_cases(pool, in_effect.as_ref()).await?,
     )?;
+    let accepted = Vec::new();
+    #[cfg(feature = "scoped_playbooks")]
+    let accepted = {
+        let (intended, sqlx::types::Json(differences)): (bool, sqlx::types::Json<Vec<Value>>) =
+            sqlx::query_as(
+                "SELECT comparison_intended,differences FROM playbook_authoring_runs WHERE id=$1",
+            )
+            .bind(run.id)
+            .fetch_one(pool)
+            .await?;
+        if intended { differences } else { accepted }
+    };
     let calls = crate::calls::Context::read(s, &inputs.record).await?;
     let markdown = inputs.markdown.clone();
     let record = inputs.record.clone();
     let claimed = claim.artifact.clone();
     let deadline = Duration::from_millis(config.check_deadline_ms);
+    #[cfg(feature = "scoped_playbooks")]
+    let pending_claim = serde_json::to_value(&claim).map_err(|_| Error::Corrupt)?;
     let checked = bounded(deadline, move || {
-        check_set(&config, claim, &inputs, &calls, previous_children)
+        let active = inputs.previous.as_ref().map(|a| &a.content.registry);
+        preserve_route_contract(&inputs.record, active, &inputs.catalog)?;
+        let checked =
+            check_set_accepted(&config, claim, &inputs, &calls, previous_children, accepted)?;
+        preserve_route_contract(
+            &inputs.record,
+            active,
+            &checked.parent.artifact.content.registry,
+        )?;
+        Ok(checked)
     })
     .await;
     let checked = match checked {
@@ -76,7 +127,17 @@ pub(super) async fn saved<S: Server>(s: &S, run: &Run, now: Now, claim: Claim) -
                 question: Some(question),
                 ..Finished::default()
             };
+            #[cfg(not(feature = "scoped_playbooks"))]
             finish(pool, run.id, &asked).await?;
+            #[cfg(feature = "scoped_playbooks")]
+            {
+                let mut tx = pool.begin().await?;
+                if runs::finish_in(&mut tx, run.id, &asked).await? {
+                    sqlx::query("UPDATE playbook_authoring_runs SET pending_claim=$2,differences=$3 WHERE id=$1")
+                        .bind(run.id).bind(pending_claim).bind(json!(refused.differences)).execute(&mut *tx).await?;
+                }
+                tx.commit().await?;
+            }
             return prune(s, source).await;
         }
         Err(refused) => {
@@ -98,7 +159,11 @@ pub(super) async fn saved<S: Server>(s: &S, run: &Run, now: Now, claim: Claim) -
             "the agent's artifact digest differs from the server's"
         );
     }
-    if let Err(e) = s.ensure_grant(source, &record.capabilities).await {
+    // In the scoped library the record describes the compiler catalog. Only
+    // a published closure can determine a project's execution grant.
+    if !cfg!(feature = "scoped_playbooks")
+        && let Err(e) = s.ensure_grant(source, &record.capabilities).await
+    {
         tracing::warn!(source, error = %e, "no grant for an authored playbook");
         fail(pool, run.id, Ended::Refused, cannot_deploy).await?;
         return Ok(());
@@ -222,7 +287,7 @@ async fn restart_for_facts<S: Server>(s: &S, run: &Run, limit: usize) -> Result<
     let source = &run.source_id;
     // Review focus 3: nothing changes, and authoring starts again.
     fail(pool, run.id, Ended::Refused, FACTS_CHANGED).await?;
-    if facts_restarts(pool, source).await? <= limit {
+    if !cfg!(feature = "scoped_playbooks") && facts_restarts(pool, source).await? <= limit {
         author(s, source).await?;
     }
     Ok(())
@@ -238,6 +303,8 @@ fn inputs_for<S: Server>(
     let previous: Option<Artifact> =
         in_effect.and_then(|a| serde_json::from_value(a.artifact.clone()).ok());
     let catalog = s.catalog(&now.record)?;
+    #[cfg(feature = "scoped_playbooks")]
+    let now = now.for_catalog(&catalog)?;
     Ok(save::Inputs {
         grant_capabilities: now.record.capabilities.clone(),
         record: now.record,
@@ -270,6 +337,7 @@ async fn previous_cases(pool: &PgPool, in_effect: Option<&ActiveRun>) -> Result<
     }))
 }
 
+#[cfg(any(test, feature = "delivery_enrollment"))]
 fn check_set(
     config: &Config,
     claim: Claim,
@@ -277,7 +345,29 @@ fn check_set(
     calls: &crate::calls::Context,
     previous: Vec<family::PreviousChild>,
 ) -> std::result::Result<Checked, save::Refusal> {
+    check_set_accepted(config, claim, inputs, calls, previous, vec![])
+}
+
+fn check_set_accepted(
+    config: &Config,
+    claim: Claim,
+    inputs: &save::Inputs,
+    calls: &crate::calls::Context,
+    previous: Vec<family::PreviousChild>,
+    _accepted: Vec<Value>,
+) -> std::result::Result<Checked, save::Refusal> {
+    #[cfg(feature = "scoped_playbooks")]
+    let (mut claim, mut inputs) = (claim, inputs.clone());
+    #[cfg(feature = "scoped_playbooks")]
+    let inputs = &mut inputs;
     if claim.children.is_empty() {
+        #[cfg(feature = "scoped_playbooks")]
+        {
+            let ws = save::workspace(&claim.draft, inputs, calls)?;
+            let artifact = draft::seal(&ws)
+                .map_err(|faults| save::Refusal::new(save::DOES_NOT_CHECK, save::first(&faults)))?;
+            save::accept_cases(&artifact, &[], &mut claim.cases, inputs, config, &_accepted)?;
+        }
         let parent = save::check_saved_inner(&claim.draft, &claim.cases, inputs, config, calls)?;
         return Ok(Checked {
             parent,
@@ -296,7 +386,12 @@ fn check_set(
     let sealed = draft::seal_family(&ws, &drafts)
         .map_err(|(_, faults)| save::Refusal::new(save::DOES_NOT_CHECK, save::first(&faults)))?;
     let mut children = Vec::with_capacity(drafts.len());
-    for (child, claim) in sealed.children.into_iter().zip(claim.children) {
+    #[cfg(feature = "scoped_playbooks")]
+    let mut regressions: Option<save::Refusal> = None;
+    let family: Vec<Artifact> = sealed.children.iter().map(|c| c.artifact.clone()).collect();
+    for (child, child_claim) in sealed.children.into_iter().zip(claim.children) {
+        #[allow(unused_mut)]
+        let mut claim = child_claim;
         let record = crate::SourceRecord {
             id: child.workspace.record.id,
             binding: child.workspace.record.binding,
@@ -316,6 +411,15 @@ fn check_set(
         child_inputs.previous_cases = old
             .and_then(|p| serde_json::from_value(Value::Array(p.cases.clone())).ok())
             .unwrap_or_default();
+        #[cfg(feature = "scoped_playbooks")]
+        save::accept_cases(
+            &child.artifact,
+            &[],
+            &mut claim.cases,
+            &mut child_inputs,
+            config,
+            &_accepted,
+        )?;
         let checked = (|| {
             save::verify(&child.artifact, &ws.catalog, &child_inputs)?;
             calls.verify_pending_interfaces(&child_inputs.record, &child.artifact)?;
@@ -324,7 +428,16 @@ fn check_set(
         .map_err(|mut refused| {
             refused.owner = format!("Child playbook {}: {}", child.name, refused.owner);
             refused
-        })?;
+        });
+        #[cfg(feature = "scoped_playbooks")]
+        let checked = match checked {
+            Err(refused) if !refused.regressed.is_empty() => {
+                merge_regressions(&mut regressions, refused);
+                continue;
+            }
+            other => other,
+        };
+        let checked = checked?;
         if checked.artifact.digest != claim.artifact {
             tracing::warn!(child = %child.name, "the agent's child artifact digest differs from the server's");
         }
@@ -336,11 +449,44 @@ fn check_set(
     }
     save::verify(&sealed.artifact, &ws.catalog, inputs)?;
     calls.verify_interfaces(&inputs.record, &sealed.artifact)?;
-    let family: Vec<Artifact> = (children.iter())
-        .map(|c| c.checked.artifact.clone())
-        .collect();
-    let parent = save::check_cases(sealed.artifact, &family, &claim.cases, inputs, config)?;
-    Ok(Checked { parent, children })
+    #[cfg(feature = "scoped_playbooks")]
+    save::accept_cases(
+        &sealed.artifact,
+        &family,
+        &mut claim.cases,
+        inputs,
+        config,
+        &_accepted,
+    )?;
+    let parent = save::check_cases(sealed.artifact, &family, &claim.cases, inputs, config);
+    #[cfg(feature = "scoped_playbooks")]
+    let parent = match parent {
+        Err(refused) if !refused.regressed.is_empty() => {
+            merge_regressions(&mut regressions, refused);
+            Err(regressions.take().unwrap())
+        }
+        other => match regressions {
+            Some(refused) => Err(refused),
+            None => other,
+        },
+    };
+    Ok(Checked {
+        parent: parent?,
+        children,
+    })
+}
+
+#[cfg(feature = "scoped_playbooks")]
+fn merge_regressions(all: &mut Option<save::Refusal>, next: save::Refusal) {
+    match all {
+        None => *all = Some(next),
+        Some(all) => {
+            all.owner.push_str(&format!("\n{}", next.owner));
+            all.detail.push_str(&format!("\n{}", next.detail));
+            all.regressed.extend(next.regressed);
+            all.differences.extend(next.differences);
+        }
+    }
 }
 
 /// Runs the server's check of a save on a blocking thread and gives up on it
@@ -407,6 +553,30 @@ mod split_deadline;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qualified_router_rejects_automatic_contract_loss_only() {
+        let routing = crate::builtin::routing();
+        let legacy = crate::request::catalog_2_3().unwrap();
+        let mut qualified = legacy.clone();
+        qualified.commands.get_mut("work.route").unwrap().version = "1.2.0".into();
+        let prior = Some(&qualified);
+        let refused = preserve_route_contract(&routing, prior, &legacy).unwrap_err();
+        assert!(refused.owner.contains("work.route 1.2.0"));
+        let mut altered = qualified.clone();
+        altered.commands.get_mut("work.route").unwrap().deadline_ms += 1;
+        assert!(preserve_route_contract(&routing, prior, &altered).is_err());
+        let mut missing = qualified.clone();
+        missing.commands.remove("work.route");
+        assert!(preserve_route_contract(&routing, prior, &missing).is_err());
+        assert!(preserve_route_contract(&routing, prior, &qualified).is_ok());
+        assert!(preserve_route_contract(&routing, None, &legacy).is_ok());
+        assert!(preserve_route_contract(&routing, Some(&legacy), &legacy).is_ok());
+        assert!(preserve_route_contract(&routing, Some(&legacy), &qualified).is_ok());
+        assert!(preserve_route_contract(&crate::builtin::delivery(false), prior, &legacy).is_ok());
+        let registered = crate::save::tests::inputs().record;
+        assert!(preserve_route_contract(&registered, prior, &legacy).is_ok());
+    }
 
     fn block_on<T>(future: impl Future<Output = T>) -> T {
         let runtime = tokio::runtime::Builder::new_current_thread()

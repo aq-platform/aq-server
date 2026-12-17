@@ -25,6 +25,7 @@
 mod renumbered;
 mod text_edits;
 pub use renumbered::Renumbering;
+pub(crate) use renumbered::{MIGRATIONS, migration};
 use std::collections::BTreeMap;
 use text_edits::{Intermediate, TextEdits};
 

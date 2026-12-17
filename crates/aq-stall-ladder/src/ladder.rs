@@ -220,6 +220,10 @@ pub fn step(
     if blocker.is_some() {
         return (ep, None);
     }
+    if evidence.explanation == Some(Explanation::SignalMissing) {
+        let intent = explain(&mut ep, Explanation::SignalMissing, now);
+        return (ep, intent);
+    }
     if !ep.rung.is_recovering()
         && evidence
             .silence_since_ms
@@ -270,10 +274,8 @@ fn observe_progress(ep: &mut Episode, evidence: &Evidence, now: u64) {
 
 fn explain(ep: &mut Episode, explanation: Explanation, now: u64) -> Option<Intent> {
     ep.explained_through_ms = Some(now);
-    if matches!(
-        explanation,
-        Explanation::ObservationsUnavailable | Explanation::SessionSilent
-    ) && !ep.incident_open
+    if (explanation.observations_missing() || explanation == Explanation::SessionSilent)
+        && !ep.incident_open
     {
         ep.incident_open = true;
         ep.incidents += 1;

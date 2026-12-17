@@ -11,7 +11,7 @@ use aq_admission::{
     Label,
     control::{ControlReply, InitialGrantDelivery, decode_reply},
     startup::NativeOffer,
-    transport::{Feature, ProcessOutcome, ResultReport},
+    transport::{Feature, ProcessOutcome, ResultReport, StopReason},
 };
 use aq_server::{
     execution::{
@@ -91,14 +91,20 @@ pub(super) async fn unpublished(c: &mut Case, offer: &NativeOffer, checkpoint: &
 
 pub(super) async fn failed_with_push(c: &mut Case, offer: &NativeOffer, checkpoint: &str) -> Uuid {
     let grant = granted(c, offer).await;
-    record_stopped_result(c, &grant, checkpoint, Completion::PolicyHold).await
+    record_stopped_result(
+        c,
+        &grant,
+        checkpoint,
+        Completion::Pushed(ProcessOutcome::Failed),
+    )
+    .await
 }
 
 pub(super) enum Completion {
     Handoff,
     WorkspaceExpansion,
     Unpublished,
-    PolicyHold,
+    Pushed(ProcessOutcome),
 }
 
 pub(super) async fn start(
@@ -141,12 +147,21 @@ pub(super) async fn record_stopped_result(
     checkpoint: &str,
     completion: Completion,
 ) -> Uuid {
+    let start = start(c, grant).await;
+    record_result_after_start(c, &start, checkpoint, completion).await
+}
+
+pub(super) async fn record_result_after_start(
+    c: &Case,
+    start: &aq_admission::started::Request,
+    checkpoint: &str,
+    completion: Completion,
+) -> Uuid {
     let expanded = matches!(completion, Completion::WorkspaceExpansion);
     let handoff = matches!(completion, Completion::Handoff);
-    let failed = matches!(completion, Completion::PolicyHold);
+    let pushed = matches!(completion, Completion::Pushed(_));
     let state = &c.env.env.state;
     let auth = auth(c).await;
-    let start = start(c, grant).await;
     if expanded {
         sqlx::query("INSERT INTO task_workspace_services(home_project_id,task_id,service,requested_attempt_id) VALUES($1,$2,'postgres',$3)")
             .bind(c.env.lineage.project_id)
@@ -154,10 +169,13 @@ pub(super) async fn record_stopped_result(
             .bind(start.binding.attempt_id)
             .execute(&c.env.env.pool).await.unwrap();
     }
-    let mut stop = native_started::stop_request(&start);
+    let mut stop = native_started::stop_request(start);
     stop.evidence.stop_operation_id = Uuid::new_v4();
     if !handoff {
-        stop.evidence.reason = aq_admission::transport::StopReason::Completed;
+        stop.evidence.reason = match completion {
+            Completion::Pushed(ProcessOutcome::Cancelled) => StopReason::Cancellation,
+            _ => StopReason::Completed,
+        };
     }
     // The legacy stop and result owners need host stop evidence: the synthetic
     // host advertises it for those reports, then the registration is restored.
@@ -205,7 +223,7 @@ pub(super) async fn record_stopped_result(
         unreachable!()
     };
     let report_id = Uuid::new_v4();
-    let source_receipt_ids = if failed {
+    let source_receipt_ids = if pushed {
         use aq_delivery::{
             commands::{SocketGit, task_branch},
             git_grant::{self, Pushed, PushedRef},
@@ -237,17 +255,17 @@ pub(super) async fn record_stopped_result(
         identity: c.request.identity.clone(),
         binding: binding.clone(),
         supersedes: None,
-        outcome: if handoff || failed {
-            ProcessOutcome::Failed
-        } else {
-            ProcessOutcome::Success
+        outcome: match completion {
+            Completion::Pushed(outcome) => outcome,
+            Completion::Handoff => ProcessOutcome::Failed,
+            _ => ProcessOutcome::Success,
         },
         stop: stop.evidence,
         source_receipt_ids,
         pending_effect_ids: vec![],
         conclusion: Label::new(if matches!(completion, Completion::Unpublished) {
             "Completed work retained after publication refusal"
-        } else if failed {
+        } else if pushed {
             "Stopped with a partial implementation"
         } else {
             "Handoff (owner stop): step1 and step2 saved"
@@ -270,7 +288,7 @@ pub(super) async fn record_stopped_result(
         assert_eq!(reason, "workspace_expansion_requested");
     }
     registered(native).await;
-    if failed {
+    if pushed {
         return report.report_id;
     }
 
@@ -406,12 +424,26 @@ async fn handoff_successor_is_offered_and_granted_from_the_handoff_commit() {
         .unwrap();
     assert_eq!(base["source"]["base"]["hex"], HANDOFF_CANDIDATE, "{base}");
 
-    // The successor is accepted and granted from that commit.
+    // The next offer reuses the exact handoff export if this offer never grants.
+    aq_server::profiled_execution::cancellation::cancel(
+        &c.env.env.state,
+        attempt,
+        Uuid::new_v4(),
+        "Close the ungranted handoff offer",
+    )
+    .await
+    .unwrap();
+    let (status, body) = native_offer::poll_offered(&c).await;
+    assert_eq!(status, 200, "{body}");
+    let successor = sole_offer(&body);
+    let retry = successor.offered.offer.binding.attempt_id;
+    assert_ne!(retry, attempt);
+    assert_eq!(export_of(&c, retry).await.0, new_op);
     let delivery = granted(&mut c, &successor).await;
-    assert_eq!(delivery.original.grant.binding.attempt_id, attempt);
+    assert_eq!(delivery.original.grant.binding.attempt_id, retry);
     let hot: Value =
         sqlx::query_scalar("SELECT state FROM profiled_authority_hot WHERE attempt_id=$1")
-            .bind(attempt)
+            .bind(retry)
             .fetch_one(pool)
             .await
             .unwrap();
@@ -570,7 +602,9 @@ async fn workspace_poll(c: &Case) -> Value {
 }
 
 #[cfg(feature = "project_environments")]
-async fn workspace_successor(c: &mut Case) -> aq_profiled_state::git_author::OfferDelivery {
+pub(super) async fn workspace_successor(
+    c: &mut Case,
+) -> aq_profiled_state::git_author::OfferDelivery {
     c.request.operation_id = Uuid::new_v4();
     let mut reasons = aq_server::test_support::scheduling_reasons(&mut c.env.env.state);
     for _ in 0..5 {
@@ -760,7 +794,52 @@ async fn workspace_service_waits_for_a_provider_then_resumes_under_the_same_pinn
 #[tokio::test]
 async fn a_postgres_task_waits_for_a_node_listing_the_providing_environment_digest() {
     use super::environments::{TEMPLATE, definition_of, on_web, ready, republish};
-    const PROVIDER: &str = "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    const PROVIDER: &str =
+        "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+
+    async fn check_wait(c: &Case, held: bool) {
+        use aq_playbook_domain::supervisor_digest::{WorkerScope, store};
+        let env = &c.env.env;
+        let task = c.env.lineage.task_id;
+        let work = super::holds::full_work(c, task).await;
+        assert_eq!(
+            work["readiness"]["state"],
+            if held { "held" } else { "ready" },
+            "{work}"
+        );
+        let service = if held { "unavailable" } else { "available" };
+        assert_eq!(
+            work["workspace_services"][service],
+            json!(["postgres"]),
+            "{work}"
+        );
+        let scope = WorkerScope {
+            boot: None,
+            projects: &env.state.config.projects,
+            offline_after_secs: env.state.config.workers.offline_after_secs,
+        };
+        let (limits, _) = aq_role_settings::supervisor_limits(&env.pool)
+            .await
+            .unwrap();
+        let facts = store::gather(
+            &env.pool,
+            (env.state.clock)().timestamp_millis(),
+            &limits,
+            scope,
+        )
+        .await
+        .unwrap();
+        let wait = facts
+            .environments
+            .iter()
+            .find(|obs| obs.task == task)
+            .unwrap();
+        assert_eq!(
+            wait.capacity.reporting_nodes,
+            usize::from(!held),
+            "{wait:?}"
+        );
+    }
 
     let mut c = native_offer::setup().await;
     let harness = on_web(&mut c).await;
@@ -800,13 +879,33 @@ async fn a_postgres_task_waits_for_a_node_listing_the_providing_environment_dige
         .await
         .unwrap();
     assert_eq!(launches, 0, "no offer is sealed without the service");
+    check_wait(&c, true).await;
 
     // The node reports the providing template ready and lists @2.
     ready(&c, json!([PROVIDER])).await;
-    republish(&c).await;
+    let mut listed = republish(&c).await;
     let provider = definition_of(&c).await;
     assert_eq!(provider.version.as_str(), "2");
     assert_ne!(provider.digest, old.digest);
+
+    // The version string alone cannot make a worker eligible.
+    let mut changed = false;
+    for harness in &mut listed {
+        if harness.environment == provider {
+            harness.environment.digest = old.digest.clone();
+            changed = true;
+        }
+    }
+    assert!(changed);
+    sqlx::query("UPDATE intelligence_node_snapshots SET snapshot=jsonb_set(snapshot,'{harnesses}',$1) WHERE node_id=$2")
+        .bind(json!(listed))
+        .bind(c.env.env.node)
+        .execute(&c.env.env.pool)
+        .await
+        .unwrap();
+    check_wait(&c, true).await;
+    republish(&c).await;
+    check_wait(&c, false).await;
     let offer = workspace_successor(&mut c).await;
     assert!(offer.workspace_required);
     let attempt = offer.native.offered.offer.binding.attempt_id;

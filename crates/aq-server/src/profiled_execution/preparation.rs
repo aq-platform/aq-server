@@ -113,9 +113,8 @@ pub(super) async fn locked(
     let decision: Decision = serde_json::from_value(raw).map_err(|_| refused())?;
     resolver::fence_for_preparation(state, tx, &decision, binding).await?;
     let selection = decision.outcome.resolved.ok_or_else(|| refused())?;
-    if offer.manifest.credentials.len() != 1
-        || offer.manifest.credentials[0].credential_profile != selection.choice.credential_profile
-        || offer.manifest.credentials[0].purpose.as_str() != "model-authentication"
+    if offer.manifest.credentials != selection.choice.manifest_credentials()
+        || aq_admission::local_ollama(&offer.manifest) != selection.choice.is_local_ollama()
     {
         return Err(refused());
     }

@@ -93,7 +93,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             "session.supervisor.telemetry",
             "dashboard.read",
             TargetRule::Own,
-            "Read a supervisor conversation's recorded wake, turn, usage and lifecycle telemetry",
+            "Read a supervisor conversation's recorded wake, turn, usage and lifecycle telemetry. Events include nullable cause_at_ms in Unix epoch milliseconds from recorded wake metadata; missing timestamps are not inferred. No message bodies",
         )
         .with_owner(Some(Route::get(
             "/api/human/conversations/{conversation}/telemetry",
@@ -298,12 +298,6 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "dashboard.read",
         "Sessions the owner started by hand, with the workers, slots and projects to start one on",
         "/api/manual-agents",
-    ),
-    owner(
-        "intelligence.list",
-        "dashboard.read",
-        "The intelligence profiles (levels): each document with its candidates",
-        "/api/settings/intelligence-profiles",
     ),
     owner(
         "intelligence.registry.show",

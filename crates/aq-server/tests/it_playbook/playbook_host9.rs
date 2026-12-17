@@ -1150,6 +1150,15 @@ mod adapters {
     impl Host {
         /// A routing artifact is active: what the owner last activated on `aq.routing`.
         pub(super) async fn activated(&self, digest: &str) {
+            // Production looks up the project-scoped binding when the feature is enabled.
+            #[cfg(feature = "scoped_playbooks")]
+            sqlx::query("INSERT INTO playbook_engine_bindings(namespace_id,generation,binding,artifact,at_ms) VALUES($1,1,$2,$3,1) ON CONFLICT(namespace_id,generation,binding) DO UPDATE SET artifact=$3")
+                .bind(self.service.namespace.namespace_id)
+                .bind(aq_playbook_authoring::scoped_activations::binding(self.scope.project_id,"aq.routing"))
+                .bind(digest)
+                .execute(&self.f.db.pool().await)
+                .await
+                .unwrap();
             sqlx::query("INSERT INTO playbook_engine_bindings(namespace_id,generation,binding,artifact,at_ms) VALUES($1,1,'aq.routing',$2,1) ON CONFLICT(namespace_id,generation,binding) DO UPDATE SET artifact=$2")
                 .bind(self.service.namespace.namespace_id)
                 .bind(digest)
@@ -1330,23 +1339,7 @@ mod adapters {
         }
     }
 
-    // The whole path: placement records a waiting task, the server sends
-    // aq.work.route_needed, the event starts a run of the installed artifact
-    // that triggers on it (the engine's worked example, sealed here), and
-    // the run reads the task, asks the judgment and writes the route.
-    #[tokio::test]
-    async fn the_event_starts_a_run_of_an_installed_artifact_that_triggers_on_it() {
-        use aq_playbooks_compiler::draft;
-        use aq_server::playbooks::driver::Driver;
-        let example = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../vendor/aq-playbooks-c21c35fe/crates/aq-playbooks-compiler/authoring-examples/escalate-on-judgment");
-        let workspace = draft::Workspace::read(&example).unwrap();
-        let artifact = draft::seal(&workspace).unwrap();
-        let h = host(true, Some(Arc::new(LowRisk))).await;
-        (h.routing.options.lock().unwrap().classes).insert(
-            "simple-high".parse().unwrap(),
-            vec![offer("anthropic", "claude")],
-        );
+    async fn protected_driver(h: &Host) -> aq_server::playbooks::driver::Driver {
         h.service.retire_runtime(&h.runtime).await.unwrap();
         // The engine on protected PostgreSQL, in the fixture's database.
         let mut url = reqwest::Url::parse(&std::env::var("DATABASE_URL").unwrap()).unwrap();
@@ -1368,9 +1361,116 @@ mod adapters {
             )
         };
         let limits = aq_playbook_host::Limits::default();
-        let driver = Driver::start(h.service.clone(), limits, factory)
+        aq_server::playbooks::driver::Driver::start(h.service.clone(), limits, factory)
             .await
-            .unwrap();
+            .unwrap()
+    }
+
+    #[cfg(feature = "scoped_playbooks")]
+    #[tokio::test]
+    async fn scoped_authority_follows_the_event_outside_the_namespace_project() {
+        // Match startup order. Install playbooks before the profile fixture
+        // gives the store role documents, which mark an existing installation.
+        let f = aq_server::test_support::with_store_profile(
+            aq_server::STATE_FORMAT_VERSION,
+            common::profiled::fixture(),
+        )
+        .await;
+        let pool = f.db.pool().await;
+        assert!(
+            aq_playbook_authoring::complete::defaults::install(&pool)
+                .await
+                .unwrap()
+        );
+        aq_role_settings::startup(&pool, 0).await.unwrap();
+        common::profiled::insert(&f).await;
+        let h = host_as(
+            f,
+            true,
+            Some(Arc::new(LowRisk)),
+            CatalogProfile::Host10,
+            |s| s,
+        )
+        .await;
+        let other = h.other_project;
+        let workspace = Uuid::new_v4();
+        sqlx::query("INSERT INTO project_execution_bindings(project_id,revision,binding,validated_at_ms,binding_observation)
+            SELECT $2,revision,jsonb_set(jsonb_set(binding,'{project_id}',to_jsonb($2::uuid)),'{graph_workspace_id}',to_jsonb($3::uuid)),validated_at_ms,binding_observation
+            FROM project_execution_bindings WHERE project_id=$1")
+            .bind(h.scope.project_id).bind(other).bind(workspace).execute(&pool).await.unwrap();
+        let driver = protected_driver(&h).await;
+        // The second event must not be authorized as the previous one.
+        for (project, workspace) in [
+            (other, workspace),
+            (h.scope.project_id, h.scope.workspace_id),
+        ] {
+            let task = h.graph.task("Fix a documentation typo", json!({}));
+            h.routing
+                .located
+                .lock()
+                .unwrap()
+                .insert(task, (workspace, project));
+            h.wanted(task, 3, project).await;
+            sqlx::query("UPDATE route_needed_emissions SET workspace_id=$1 WHERE task_id=$2")
+                .bind(workspace)
+                .bind(task)
+                .execute(&pool)
+                .await
+                .unwrap();
+            for _ in 0..12 {
+                driver.quantum().await.unwrap();
+                if h.graph.stored(task).is_some() {
+                    break;
+                }
+            }
+            let run: String = sqlx::query_scalar(
+                "SELECT engine_receipt->'runs'->>0 FROM playbook_outbox
+                 WHERE engine_receipt->>'project_id'=$1 AND jsonb_array_length(engine_receipt->'runs')>0",
+            ).bind(project.to_string()).fetch_one(&pool).await.unwrap();
+            let history = driver
+                .inspect_run_timeline(h.f.actor, run.clone(), Default::default())
+                .await
+                .unwrap();
+            assert!(
+                !history
+                    .receipts
+                    .items
+                    .iter()
+                    .any(|r| r.kind == "authority_blocked"),
+                "{:?}",
+                history.receipts.items
+            );
+            let reads: Vec<(String, String)> = sqlx::query_as(
+                "SELECT g.scope->>'project_id',e.status FROM playbook_effects e
+                 JOIN playbook_grants g USING(grant_id) WHERE command_name='work.read' AND e.run_id=$1",
+            ).bind(run).fetch_all(&pool).await.unwrap();
+            assert_eq!(reads, [(project.to_string(), "observed".to_string())]);
+            assert!(
+                h.graph.stored(task).is_some(),
+                "{:?}",
+                history.receipts.items
+            );
+        }
+        driver.stop().await.unwrap();
+    }
+
+    // The whole path: placement records a waiting task, the server sends
+    // aq.work.route_needed, the event starts a run of the installed artifact
+    // that triggers on it (the engine's worked example, sealed here), and
+    // the run reads the task, asks the judgment and writes the route.
+    #[tokio::test]
+    async fn the_event_starts_a_run_of_an_installed_artifact_that_triggers_on_it() {
+        use aq_playbooks_compiler::draft;
+        let example = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../vendor/aq-playbooks-e8b8241f/crates/aq-playbooks-compiler/authoring-examples/escalate-on-judgment");
+        let workspace = draft::Workspace::read(&example).unwrap();
+        let artifact = draft::seal(&workspace).unwrap();
+        let h = host(true, Some(Arc::new(LowRisk))).await;
+        (h.routing.options.lock().unwrap().classes).insert(
+            "simple-high".parse().unwrap(),
+            vec![offer("anthropic", "claude")],
+        );
+        let driver = protected_driver(&h).await;
         driver.install(artifact.clone()).await.unwrap();
         // Codex review 4: activated through the driver alone (as a configured
         // deployment or the authoring path does), with no ledger row: the
@@ -2005,9 +2105,9 @@ mod delivery {
     }
     #[async_trait::async_trait]
     impl DeliveryPort for Port {
-        async fn pending(&self, project: Option<Uuid>, limit: u32) -> Result<Vec<Pending>> {
+        async fn pending(&self, projects: Option<&[Uuid]>, limit: u32) -> Result<Vec<Pending>> {
             let all = self.pending.lock().unwrap();
-            let of = |p: &&Pending| project.is_none_or(|id| id == p.project_id);
+            let of = |p: &&Pending| projects.is_none_or(|ids| ids.contains(&p.project_id));
             Ok(all
                 .iter()
                 .filter(of)
@@ -2839,6 +2939,39 @@ mod delivery {
 
     #[cfg(feature = "scoped_playbooks")]
     #[tokio::test]
+    async fn scoped_authority_cannot_follow_a_foreign_command_subject() {
+        use aq_server::playbooks::domain::Error;
+        let h = delivery(true).await;
+        let (task, latest) = h.stopped(h.other_project, "success");
+        let own = h.scope.project_id;
+        let foreign = h.other_project;
+        let input = json!({"subject":{"id":task,"revision":1}});
+        // Even a matching grant and caller project cannot authorize commands
+        // against a different project visible to this installation.
+        for (command, input) in [
+            ("work.read", input.clone()),
+            (
+                "work.hold",
+                json!({"task":task,"result_id":latest.result_id,"reason":"policy"}),
+            ),
+            ("branch.publish", json!({"task":task})),
+        ] {
+            let mut intent = h.intent(command, command, input);
+            intent.authority.scope = format!("project:{own}");
+            assert!(
+                matches!(h.try_run(&intent).await, Err(Error::Forbidden)),
+                "{command}"
+            );
+        }
+        let mut mismatch = h.intent("mismatch", "work.read", input);
+        mismatch.authority.scope = format!("project:{foreign}");
+        assert!(matches!(h.try_run(&mismatch).await, Err(Error::Forbidden)));
+        // Legacy installation authority retains its explicit reach.
+        assert_eq!(h.read(task).await.outcome, "observed");
+    }
+
+    #[cfg(feature = "scoped_playbooks")]
+    #[tokio::test]
     async fn scoped_work_read_uses_each_results_project() {
         let h = delivery(true).await;
         let pool = h.pool().await;
@@ -2850,6 +2983,36 @@ mod delivery {
             on_behalf_of: None,
         };
         let catalog = aq_playbook_host::project_facts::extend(CatalogProfile::Host10.registry());
+        // No project configuration yet. The delivery policy can distinguish
+        // this from [] and retain its explanation without returning the task.
+        let (task, pending) = h.stopped(h.other_project, "success");
+        let mut read = h.intent(
+            "scoped-unconfigured",
+            "work.read",
+            json!({"subject":{"id":task,"revision":1}}),
+        );
+        read.command = catalog.commands["work.read"].clone();
+        let observation = h.try_run(&read).await.unwrap();
+        assert_eq!(observation.outcome, "observed");
+        let facts = &observation.output["project_facts"];
+        assert_eq!(facts["project_id"], json!(h.other_project));
+        assert!(facts.get("required_checks").is_none());
+        let detail = "delivery is not configured for this project";
+        let mut hold = h.intent(
+            "scoped-hold",
+            "work.hold",
+            json!({"task":task,"result_id":pending.result_id,"reason":"policy","detail":detail}),
+        );
+        hold.command = catalog.commands["work.hold"].clone();
+        assert_eq!(h.try_run(&hold).await.unwrap().outcome, "held");
+        let decision: (String, String, String) = sqlx::query_as(
+            "SELECT decision, reason, detail FROM delivery_decisions WHERE result_id=$1",
+        )
+        .bind(pending.result_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(decision, ("held".into(), "policy".into(), detail.into()));
         for (project, names) in [
             (h.scope.project_id, json!(["correctness"])),
             (h.other_project, json!(["check", "deployment"])),
@@ -3245,6 +3408,7 @@ mod delivery {
 
         /// Both the central git and the forge, scripted.
         struct Fake {
+            disabled: Mutex<bool>,
             log: Mutex<Vec<String>>,
             checks: Mutex<(ChecksState, Vec<String>)>,
             pr_state: Mutex<PullRequestState>,
@@ -3510,7 +3674,7 @@ mod delivery {
                 _: bool,
             ) -> GitHubResult<aq_delivery::CommitComparison> {
                 use aq_delivery::{
-                    CommitAuthor, CommitComparison, CommitOid, ComparedCommit,
+                    CommitAuthor, CommitComparison, CommitOid, CommitVerification, ComparedCommit,
                     ComparedCommitMetadata,
                 };
                 *self.comparisons.lock().unwrap() += 1;
@@ -3525,7 +3689,10 @@ mod delivery {
                         commits: vec![],
                     });
                 }
-                if head != oid('e') || ![oid('a'), oid('b')].iter().any(|sha| sha == base) {
+                let owner_commit = head == oid('f');
+                if (!owner_commit && head != oid('e'))
+                    || ![oid('a'), oid('b')].iter().any(|sha| sha == base)
+                {
                     return Err(aq_delivery::github::GitHubApiError::Unconfigured);
                 }
                 Ok(CommitComparison {
@@ -3534,10 +3701,19 @@ mod delivery {
                     merge_base_commit: CommitOid { sha: base.into() },
                     commits: vec![ComparedCommit {
                         sha: head.into(),
-                        parents: vec![CommitOid { sha: oid('a') }, CommitOid { sha: oid('b') }],
+                        parents: if owner_commit {
+                            vec![CommitOid { sha: oid('a') }]
+                        } else {
+                            vec![CommitOid { sha: oid('a') }, CommitOid { sha: oid('b') }]
+                        },
                         author: Some(CommitAuthor { id: 42 }),
                         committer: Some(CommitAuthor { id: 42 }),
-                        commit: ComparedCommitMetadata { verification: None },
+                        commit: ComparedCommitMetadata {
+                            verification: owner_commit.then(|| CommitVerification {
+                                verified: true,
+                                reason: "valid".into(),
+                            }),
+                        },
                     }],
                 })
             }
@@ -3606,7 +3782,7 @@ mod delivery {
         #[async_trait::async_trait]
         impl DeliveryOps for Ops {
             async fn target(&self, _: Uuid) -> Result<Option<DeliveryTarget>> {
-                Ok(Some(self.1.clone()))
+                Ok((!*self.0.disabled.lock().unwrap()).then(|| self.1.clone()))
             }
             async fn commands(&self) -> Option<Delivery> {
                 Some(Delivery::new(self.0.clone(), self.0.clone()))
@@ -3660,6 +3836,7 @@ mod delivery {
         async fn harness_for(target: DeliveryTarget) -> (D, Arc<Fake>) {
             let mut h = delivery(false).await;
             let fake = Arc::new(Fake {
+                disabled: Mutex::default(),
                 log: Mutex::default(),
                 checks: Mutex::new((ChecksState::Pending, vec![])),
                 pr_state: Mutex::new(PullRequestState::Open),
@@ -3896,6 +4073,105 @@ mod delivery {
         }
 
         #[tokio::test]
+        async fn a_paused_project_preserves_a_frozen_wait_and_its_deadline() {
+            let (h, forge) = harness().await;
+            h.limits(DeliveryLimits {
+                github_poll_interval_ms: 1_000,
+                ..Default::default()
+            })
+            .await;
+            let mut waits = Vec::new();
+            for deadline in [2_000, 5_000] {
+                let (task, _) = h.stopped(h.scope.project_id, "success");
+                h.pull_request(task, "pending", json!([])).await;
+                waits.push(
+                    h.accepted(
+                        "pull_request.await_checks",
+                        json!({"task":task,"deadline_ms":deadline}),
+                    )
+                    .await,
+                );
+            }
+            assert_eq!(h.pass().await, 0);
+            assert_eq!(*forge.check_reads.lock().unwrap(), 2);
+            *forge.disabled.lock().unwrap() = true;
+            *forge.checks.lock().unwrap() = (ChecksState::Passed, vec![]);
+            h.later(1_000);
+            assert_eq!(h.pass().await, 0);
+            h.later(1_000);
+            assert_eq!(h.pass().await, 1);
+            assert_eq!(*forge.check_reads.lock().unwrap(), 2);
+            *forge.disabled.lock().unwrap() = false;
+            h.later(1_000);
+            assert_eq!(h.pass().await, 1);
+            assert_eq!(
+                h.completions().await,
+                [
+                    (waits[0].clone(), json!({"outcome":"timeout","output":{}})),
+                    (waits[1].clone(), json!({"outcome":"passed","output":{}})),
+                ]
+            );
+        }
+
+        #[tokio::test]
+        async fn a_paused_project_false_closure_requires_the_original_open_green_pr() {
+            let (h, forge) = harness().await;
+            let (attempt, task, result, _) = seed_recoverable_hold(&h, "pull_request_closed").await;
+            seed_held_pull_request(&h, (attempt, task, result)).await;
+            let pool = h.pool().await;
+            let poll = h.clock();
+            sqlx::query("UPDATE playbook_host_operations SET status='closed',created_at_ms=$1-3000,observed_at_ms=$1,
+                         request=request||jsonb_build_object('deadline_at_ms',$1::bigint+1000)
+                         WHERE command_name='pull_request.await_checks'")
+                .bind(poll).execute(&pool).await.unwrap();
+            sqlx::query("UPDATE delivery_pull_requests SET checks_head=$1,checks_state='pending',updated_at_ms=$2 WHERE task_id=$3")
+                .bind(oid('a')).bind(poll-2_000).bind(task).execute(&pool).await.unwrap();
+            h.later(120_000);
+            assert_eq!(h.asked().await, 0, "no evidence of a project stop");
+            assert_eq!(*forge.check_reads.lock().unwrap(), 0);
+
+            let mut tx = pool.begin().await.unwrap();
+            sqlx::query("SET LOCAL session_replication_role=replica")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            let binding = json!({"binding":{"enabled":false,"repository_id":Uuid::from_u128(1),"repository_binding_generation":1}});
+            sqlx::query("INSERT INTO project_execution_binding_history(project_id,revision,record,actor_id,created_at_ms)
+                         SELECT $1,COALESCE(MAX(revision),0)+1,$2,$3,$4 FROM project_execution_binding_history WHERE project_id=$1")
+                .bind(h.scope.project_id).bind(binding).bind(Uuid::new_v4()).bind(poll-1_000)
+                .execute(&mut *tx).await.unwrap();
+            tx.commit().await.unwrap();
+            *forge.disabled.lock().unwrap() = true;
+            h.later(120_000);
+            assert_eq!(h.asked().await, 0, "project still stopped");
+            assert_eq!(*forge.check_reads.lock().unwrap(), 0);
+            *forge.disabled.lock().unwrap() = false;
+            h.later(120_000);
+            assert_eq!(h.asked().await, 0, "checks still pending");
+            assert_eq!(*forge.check_reads.lock().unwrap(), 1);
+            *forge.checks.lock().unwrap() = (ChecksState::Passed, vec![]);
+            for state in [PullRequestState::Closed, PullRequestState::Merged] {
+                *forge.pr_state.lock().unwrap() = state;
+                h.later(120_000);
+                assert_eq!(h.asked().await, 0, "PR is no longer open");
+            }
+            *forge.pr_state.lock().unwrap() = PullRequestState::Open;
+            *forge.pr_head.lock().unwrap() = oid('e');
+            h.later(120_000);
+            assert_eq!(h.asked().await, 0, "even a descendant head must stay held");
+            *forge.pr_head.lock().unwrap() = oid('a');
+            h.later(120_000);
+            assert_eq!(h.asked().await, 1);
+            assert_eq!(h.asked().await, 0);
+            assert_eq!(
+                h.events().await,
+                [json!({"task_id":task,"attempt_id":attempt,
+                "project_id":h.scope.project_id,"result_id":result,"version":3})]
+            );
+            assert!(forge.log.lock().unwrap().is_empty(), "no forge mutation");
+        }
+
+        #[tokio::test]
         async fn a_train_bot_base_merge_rejoins_delivery_without_a_replacement_attempt() {
             let (h, forge) = harness().await;
             let (attempt, task, result, _) = seed_recoverable_hold(&h, "checks_timed_out").await;
@@ -3952,6 +4228,7 @@ mod delivery {
             assert_eq!(proof["published_head"], oid('a'));
             assert_eq!(proof["head"], oid('e'));
             assert_eq!(proof["base_merges"], 1);
+            assert_eq!(proof["owner_commits"], 0);
             let merge = h
                 .accepted(
                     "pull_request.merge",
@@ -4358,6 +4635,11 @@ mod delivery {
             h.service.installation_routing = true;
             h.activated().await;
             let pool = h.pool().await;
+            #[cfg(feature = "scoped_playbooks")]
+            sqlx::query("INSERT INTO project_execution_bindings(project_id,revision,binding,validated_at_ms,binding_observation)
+                SELECT $2,revision,jsonb_set(binding,'{project_id}',to_jsonb($2::uuid)),validated_at_ms,binding_observation
+                FROM project_execution_bindings WHERE project_id=$1")
+                .bind(h.scope.project_id).bind(h.other_project).execute(&pool).await.unwrap();
             sqlx::query("UPDATE project_execution_bindings SET binding = binding || '{\"enabled\":false}' WHERE project_id=$1")
                 .bind(h.scope.project_id)
                 .execute(&pool)
@@ -4385,7 +4667,13 @@ mod delivery {
             .unwrap();
             assert_eq!(binding["enabled"], false);
             h.service.installation_routing = false;
-            assert!(h.service.initialize(h.f.actor).await.is_err());
+            // Scoped namespaces serve the whole installation even when
+            // automatic routing is off. The host workspace remains required.
+            if cfg!(feature = "scoped_playbooks") {
+                h.service.initialize(h.f.actor).await.unwrap();
+            } else {
+                assert!(h.service.initialize(h.f.actor).await.is_err());
+            }
             h.service.installation_routing = true;
             sqlx::query("UPDATE project_execution_bindings SET binding = binding - 'graph_workspace_id' WHERE project_id=$1")
                 .bind(h.scope.project_id).execute(&pool).await.unwrap();
@@ -5242,12 +5530,8 @@ mod delivery {
             assert_ne!(h.supersede_report(task), original.result_id);
             assert_eq!(h.read(task).await.output["facts"]["head"], oid('a'));
 
-            let mut after = h.intent("fenced-after", "branch.publish", input);
-            after.run = run;
-            assert!(matches!(
-                h.try_run(&after).await,
-                Err(aq_server::playbooks::domain::Error::Conflict)
-            ));
+            // Both operations froze the earlier report. A fresh task-only
+            // command from the same run resolves the replacement instead.
             assert_eq!(h.pass().await, 2);
             let completions = h.completions().await;
             assert_eq!(completions.len(), 2);
@@ -5257,6 +5541,13 @@ mod delivery {
                     .all(|(_, answer)| answer["outcome"] == "refused")
             );
             assert!(fake.log.lock().unwrap().is_empty());
+            let mut after = h.intent("fenced-after", "branch.publish", input);
+            after.run = run;
+            assert_eq!(h.try_run(&after).await.unwrap().outcome, "accepted");
+            let frozen: Uuid = sqlx::query_scalar(
+                "SELECT (request#>>'{result_ready,result_id}')::uuid FROM playbook_host_operations WHERE intent_id='fenced-after'",
+            ).fetch_one(&h.pool().await).await.unwrap();
+            assert_eq!(frozen, h.port.latest.lock().unwrap()[&task].result_id);
         }
 
         #[tokio::test]
@@ -5511,7 +5802,7 @@ mod environments {
     struct Bound;
     #[async_trait::async_trait]
     impl DeliveryPort for Bound {
-        async fn pending(&self, _: Option<Uuid>, _: u32) -> Result<Vec<Pending>> {
+        async fn pending(&self, _: Option<&[Uuid]>, _: u32) -> Result<Vec<Pending>> {
             Ok(vec![])
         }
         async fn latest(&self, _: Uuid) -> Result<Option<Latest>> {
@@ -5639,6 +5930,43 @@ mod environments {
         assert!(words.contains("does not provide gpu"), "{words}");
         h.later(600_000, task, 3).await;
         assert_eq!(h.asked().await, 0);
+    }
+
+    #[tokio::test]
+    async fn implicit_environment_requires_one_compatible_definition_then_rechecks() {
+        let h = host12().await;
+        h.activated("sha256:routing-1").await;
+        let task = h
+            .graph
+            .task("Run browser tests", json!({"aq:needs":["node","browser"]}));
+        h.routing
+            .environments
+            .lock()
+            .unwrap()
+            .allowed
+            .push(("browser-only".into(), labels(&["browser"])));
+        h.wanted(task, 3, h.scope.project_id).await;
+        assert_eq!(h.asked().await, 1);
+        assert_eq!(
+            h.route(task, 3, json!({})).await.output["reason"],
+            "not_offered"
+        );
+        let words = h.raised(task).await.pop().unwrap().3;
+        assert!(
+            words.contains("browser") && words.contains("node"),
+            "{words}"
+        );
+        h.later(600_000, task, 3).await;
+        assert_eq!(h.asked().await, 0);
+        h.routing
+            .environments
+            .lock()
+            .unwrap()
+            .allowed
+            .push(("combined".into(), labels(&["node", "browser"])));
+        h.later(120_000, task, 3).await;
+        assert_eq!(h.asked().await, 1);
+        assert_eq!(h.route(task, 3, json!({})).await.outcome, "routed");
     }
 
     /// The host side of the published `route-to-environment` example: for each

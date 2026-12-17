@@ -239,7 +239,7 @@ fn require_admitted_profiles(
             c.credential.profile == profile.profile
                 && c.credential.revision == profile.revision
                 && c.credential.enabled
-                && c.delivery_mode.is_some()
+                && c.prepares_material()
                 && c.admits(node, enrolled)
         })
     };

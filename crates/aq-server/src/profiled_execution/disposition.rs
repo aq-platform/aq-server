@@ -76,7 +76,7 @@ pub async fn abandon(
 ) -> Result<Receipt, AppError> {
     // Shared authorization and launch helpers also perform database I/O and can
     // return Internal. Keep their failures within this operation's refusal contract.
-    abandon_inner(state, actor, attempt, request, false)
+    abandon_inner(state, actor, attempt, request, false, None)
         .await
         .map_err(|error| {
             if matches!(error, AppError::Internal) {
@@ -93,7 +93,10 @@ pub async fn abandon(
 /// The reason hold expiry records on the attempts it abandons.
 pub const HOLD_EXPIRED: &str = "hold_expired";
 
-// Facts only: the portable playbook condition owns the expiry policy.
+mod source_unavailable;
+pub use source_unavailable::{SOURCE_RECONCILE_MS, expire_unavailable};
+
+// Facts only: the portable playbook condition owns the ordinary expiry policy.
 const EXPIRY_FACTS: &str = include_str!("disposition_expiry_facts.sql");
 
 /// Task hold codes whose release requires an explicit owner command.
@@ -149,7 +152,7 @@ pub async fn expire(state: &AppState, owner: Uuid, cutoff_ms: i64) -> Result<Vec
             reason: HOLD_EXPIRED.into(),
         };
         // An attempt abandonment refuses (its result is being settled) stays for the next pass.
-        match abandon_inner(state, &owner, attempt, &request, true).await {
+        match abandon_inner(state, &owner, attempt, &request, true, None).await {
             Ok(receipt) => released.push(receipt.task_id),
             Err(error) => {
                 tracing::debug!(%attempt, ?error, "expired stopped attempt not abandoned")
@@ -165,6 +168,7 @@ async fn abandon_inner(
     attempt: Uuid,
     request: &Request,
     from_expiry: bool,
+    source_cutoff: Option<i64>,
 ) -> Result<Receipt, AppError> {
     if attempt.is_nil()
         || request.operation_id.is_nil()
@@ -221,6 +225,9 @@ async fn abandon_inner(
         return Ok(receipt);
     }
     let hot: Value = row.get("state");
+    if let Some(cutoff) = source_cutoff {
+        source_unavailable::record_locked(state, &mut tx, attempt, cutoff).await?;
+    }
     if from_expiry {
         // Recheck under the same attempt/hot locks as the disposition.
         let facts: Value = sqlx::query_scalar(&format!(

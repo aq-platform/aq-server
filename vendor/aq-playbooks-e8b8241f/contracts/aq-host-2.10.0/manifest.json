@@ -1,0 +1,77 @@
+{
+  "commands_changed": [
+    "branch.publish",
+    "candidate.prepare",
+    "candidate.publish",
+    "check.request",
+    "context.read",
+    "decision.request",
+    "findings.reconcile",
+    "judgment.assess",
+    "judgment.request",
+    "main.sync",
+    "message.send",
+    "operation.cancel",
+    "operation.get",
+    "pull_request.await_checks",
+    "pull_request.close",
+    "pull_request.merge",
+    "pull_request.open",
+    "supervisor.notify",
+    "work.change",
+    "work.complete",
+    "work.ensure",
+    "work.hold",
+    "work.read",
+    "work.return",
+    "work.route",
+    "work.unroutable"
+  ],
+  "context_views": [
+    "work",
+    "project",
+    "execution_options",
+    "evidence",
+    "health_observations"
+  ],
+  "events_changed": [
+    "aq.artifact.recorded",
+    "aq.check.completed",
+    "aq.check.receipted",
+    "aq.decision.completed",
+    "aq.delivery.completed",
+    "aq.integration.changed",
+    "aq.judgment.assessed",
+    "aq.judgment.completed",
+    "aq.operation.updated",
+    "aq.signal.reported",
+    "aq.work.changed",
+    "aq.work.result_ready",
+    "aq.work.route_needed"
+  ],
+  "fingerprint": "sha256:7192736c57d559d6cd00cfd0895f1d3ac2152178db6fb2661afe61157c76dd37",
+  "supersedes": {
+    "fingerprint": "sha256:8edc4f5ec52ffe5350f1b69d6ec848546b15f70a79bcd0b082bc1353d77f217a",
+    "version": "2.9.0"
+  },
+  "version": "2.10.0",
+  "work_change_variants": [
+    "requirements",
+    "priority",
+    "dependencies",
+    "execution_constraints",
+    "hold",
+    "release_hold"
+  ],
+  "work_kinds": [
+    "implementation",
+    "investigation",
+    "planning",
+    "review",
+    "repair",
+    "supervisor_authoring",
+    "spec_ingestion",
+    "fidelity_review",
+    "onboarding"
+  ]
+}

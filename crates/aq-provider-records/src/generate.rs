@@ -31,7 +31,8 @@ pub struct GeneratedDefinition {
 #[derive(Clone, Debug, Default)]
 pub struct Generated {
     pub credentials: Vec<CredentialConfig>,
-    /// Composite adapter definitions and harness qualifications.
+    /// Composite adapter definitions and harness qualifications, then each
+    /// record's credential profile.
     pub definitions: Vec<GeneratedDefinition>,
     pub harnesses: Vec<InstalledHarness>,
     pub sources: Vec<SourcePolicy>,
@@ -98,8 +99,19 @@ fn composites<'a>(base: &Base<'a>) -> Vec<Composite<'a>> {
 /// A harness the configuration already qualifies in an environment is not
 /// generated again there, and a configured accounting source wins.
 pub fn generate(records: &[Record], base: &Base<'_>) -> Result<Generated> {
+    generate_with_native_terminal(records, base, None)
+}
+
+/// Only the owner-selected, exact existing Antigravity qualification can get
+/// a second adapter. A missing or stale pin leaves headless delivery unchanged.
+pub fn generate_with_native_terminal(
+    records: &[Record],
+    base: &Base<'_>,
+    terminal_for: Option<&ArtifactRef>,
+) -> Result<Generated> {
     let mut generated = Generated::default();
     let mut names = BTreeSet::new();
+    let mut profiles = Vec::new();
     // Keep the credential order of a registry installed before the cutover.
     for record in records.iter().filter(|r| r.imported_credential.is_some()) {
         generated.credentials.push(record.credential()?);
@@ -109,6 +121,10 @@ pub fn generate(records: &[Record], base: &Base<'_>) -> Result<Generated> {
             continue;
         }
         generated.credentials.push(record.credential()?);
+        profiles.push(GeneratedDefinition {
+            artifact: record.profile()?,
+            body: record.profile_body()?,
+        });
         for h in record.spec.harnesses() {
             names.insert(h.name.as_str());
             sources(&mut generated.sources, base, &record.spec.provider, h)?;
@@ -133,19 +149,33 @@ pub fn generate(records: &[Record], base: &Base<'_>) -> Result<Generated> {
                     && existing.runtime == c.runtime
             });
             if !configured {
-                harness(&mut generated, h, c)?;
+                // Retain the original qualification for old nodes. An upgraded
+                // node explicitly advertises the separately installed version.
+                let qualification = harness(&mut generated, h, c, &h.bundle_recipe)?;
+                if terminal_for == Some(&qualification)
+                    && let Some(recipe) = &h.native_terminal_recipe
+                {
+                    harness(&mut generated, h, c, recipe)?;
+                }
             }
         }
     }
+    // Without its body an offer that uses the record's credential cannot be assembled.
+    generated.definitions.extend(profiles);
     Ok(generated)
 }
 
 /// The composite adapter definition, harness qualification and harness entry
 /// of catalog harness `h` in `c`'s environment and runtime.
-fn harness(out: &mut Generated, h: &aq_harness_catalog::Harness, c: &Composite<'_>) -> Result<()> {
+fn harness(
+    out: &mut Generated,
+    h: &aq_harness_catalog::Harness,
+    c: &Composite<'_>,
+    recipe: &aq_harness_catalog::ArtifactRef,
+) -> Result<ArtifactRef> {
     let mut body = c.body.clone();
     body["profile"] = json!(h.result_profile);
-    body["recipe"] = reference(&h.bundle_recipe);
+    body["recipe"] = reference(recipe);
     let body = canonical(body)?;
     let adapter = artifact(&h.adapter_id, &body)?;
     let mut capabilities = c.entry.capabilities.clone();
@@ -163,7 +193,7 @@ fn harness(out: &mut Generated, h: &aq_harness_catalog::Harness, c: &Composite<'
         "schema_version": 1,
         "harness": h.name, "cli_version": h.cli_version,
         "adapter": adapter, "environment": c.entry.environment, "runtime": c.runtime,
-        "recipe": reference(&h.bundle_recipe),
+        "recipe": reference(recipe),
         "bundle": {"archive_sha256": h.bundle.archive_sha256, "binary_sha256": h.bundle.binary_sha256},
         "capabilities": capabilities, "limits": c.entry.limits,
         "catalog_schema_version": aq_harness_catalog::catalog().schema_version,
@@ -190,27 +220,55 @@ fn harness(out: &mut Generated, h: &aq_harness_catalog::Harness, c: &Composite<'
         body,
     });
     out.definitions.push(GeneratedDefinition {
-        artifact: qualification_ref,
+        artifact: qualification_ref.clone(),
         body: qualification,
     });
-    Ok(())
+    Ok(qualification_ref)
 }
 
-/// How a parser's token counts nest, by catalog observation source. Claude
-/// and Codex are the values the owner's configured sources used; OpenCode's
-/// session DTO and Antigravity's stream (Gemini usage metadata) report cache
-/// reads and reasoning as separate counts, except that Gemini's prompt count
-/// includes cached tokens.
+/// How a parser's token counts nest, by catalog observation source.
 fn layout_flags(source: &str) -> Option<(bool, bool, bool)> {
+    // Antigravity 1.5.25 F23 reports input net of cache reads and output
+    // including thinking. The upstream Gemini counters have different semantics.
+    if source == "antigravity_stream_json1525" {
+        return Some((false, false, true));
+    }
     let flags = [
         ("claude_", (false, false, true)),
         ("codex_", (true, false, true)),
         ("open_code_", (false, false, false)),
-        ("antigravity_", (true, false, false)),
     ];
     (flags.iter())
         .find(|(prefix, _)| source.starts_with(prefix))
         .map(|(_, f)| *f)
+}
+
+/// Additional engine builds reviewed against the released CLI streams.
+/// Keep the catalog's original parser as the source descriptor. Neither an
+/// enrolled worker nor its release manifest can grant parser authority here.
+fn antigravity_engines(
+    h: &aq_harness_catalog::Harness,
+    observation: &aq_harness_catalog::Observation,
+) -> &'static [&'static str] {
+    let parser = &observation.parser;
+    if h.name != "antigravity"
+        || h.cli_version != "1.5.25"
+        || h.bundle.binary_sha256
+            != "f3eb9b40b736feb411c086e41f2bb314af91470c60d4fe1973125482f983e449"
+        || observation.provider != "google"
+        || observation.source != "antigravity_stream_json1525"
+        || parser.id != "antigravity-stream-json-1.5.25"
+        || parser.version != "0.1.0"
+        || parser.digest != "c4d6318ab08b98703edcd464a7fb571e93a1644c3bed192e51da3ba0b7a9266e"
+    {
+        return &[];
+    }
+    &[
+        // aq-worker 61d4371b and 16ac98e9
+        "cbd26f21fec43be8c7c7c2f3035de9638507157f8150d8249c4556d0837d8121",
+        // aq-worker 2c8b835b
+        "f4464b283dd789de787d8daea2dac782512f04295e318d680130c492516d8bef",
+    ]
 }
 
 /// The accounting source of (`provider`, `h`) from the catalog's observation,
@@ -245,11 +303,23 @@ fn sources(
     };
     let flags = json!([cache_read, cache_write, reasoning]);
     let parser = reference(&observation.parser);
+    let authority = |parser: &Value| {
+        json!({
+            "parser": parser, "category_claim": parser, "priority": 1,
+            "complete_accounting_evidence": null
+        })
+    };
+    let mut parsers = vec![authority(&parser)];
+    for digest in antigravity_engines(h, observation) {
+        parsers.push(authority(&json!({
+            "id": observation.parser.id, "version": "0.0.1-engine", "digest": digest
+        })));
+    }
     let value = json!({
         "provider": provider,
         "harness": h.name,
         "reference": {"id": format!("aq.accounting.source/{name}"), "version": "1",
-            "digest": descriptor("source", parser.clone())?},
+            "digest": descriptor("source", parser)?},
         "layout": {
             "policy": {"id": format!("aq.accounting.layout/{name}"), "version": "1",
                 "digest": descriptor("layout", flags)?},
@@ -257,8 +327,7 @@ fn sources(
             "input_includes_cache_write": cache_write,
             "output_includes_reasoning": reasoning,
         },
-        "parsers": [{"parser": parser, "category_claim": parser, "priority": 1,
-            "complete_accounting_evidence": null}],
+        "parsers": parsers,
     });
     out.push(
         serde_json::from_value(value).map_err(|e| invalid(format!("accounting source: {e}")))?,
@@ -302,4 +371,34 @@ pub fn compose(
         ))
     })?;
     Ok(Some(config))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changed_catalog_entries_do_not_inherit_engine_authority() {
+        let h = aq_harness_catalog::catalog()
+            .harness("antigravity")
+            .unwrap();
+        for field in [
+            "/name",
+            "/cli_version",
+            "/bundle/binary_sha256",
+            "/observations/0/provider",
+            "/observations/0/source",
+            "/observations/0/parser/id",
+            "/observations/0/parser/version",
+            "/observations/0/parser/digest",
+        ] {
+            let mut changed = json!(h);
+            *changed.pointer_mut(field).unwrap() = json!("other");
+            let changed: aq_harness_catalog::Harness = serde_json::from_value(changed).unwrap();
+            assert!(
+                antigravity_engines(&changed, &changed.observations[0]).is_empty(),
+                "{field}"
+            );
+        }
+    }
 }
