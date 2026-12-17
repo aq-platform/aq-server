@@ -247,6 +247,11 @@ impl Input {
         Ok(text)
     }
 
+    pub(super) fn startup_bytes(&self, used: usize) -> Result<u64, AppError> {
+        self.startup(u64::MAX, used)
+            .map(|text| (used as u64).saturating_add(2 + text.len() as u64))
+    }
+
     pub(super) fn accepts_checkout(&self, lease: Option<&str>, base: &str) -> bool {
         if self.needs_checkout_recheck() {
             return lease == Some(self.evidence.source_head.as_str());
@@ -660,4 +665,39 @@ pub(super) async fn fence(
         return Err(refused(MISMATCH));
     }
     Ok(())
+}
+
+/// Only the exact released predecessor with retained policy input can discard
+/// that input. Other replacement safety gates retain their own refusal.
+pub(crate) async fn retry_assessment(
+    conn: &mut PgConnection,
+    task: Uuid,
+    assessment: super::replacement::Assessment,
+) -> Result<super::replacement::Assessment, AppError> {
+    let Some(replacement) = assessment.replacement() else {
+        return Ok(assessment);
+    };
+    if replacement.needs_release {
+        return Ok(assessment);
+    }
+    let held: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM task_offer_refusals
+         WHERE task_id=$1 AND refusal->>'code'='retry_patch_exceeds_budget'
+           AND refusal->>'predecessor'=$2)",
+    )
+    .bind(task)
+    .bind(replacement.predecessor.to_string())
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(db)?;
+    if held
+        && active(conn, task, Some(replacement.predecessor))
+            .await?
+            .is_some()
+    {
+        return Ok(super::replacement::Assessment::Blocked(
+            aq_machine_control::fresh::RETRY_PATCH_HOLD,
+        ));
+    }
+    Ok(assessment)
 }
