@@ -113,7 +113,7 @@ async fn check_managed_basis(
     .await?
     {
         return Err(managed_review::refused(
-            "workspace delivery requires its own target acceptance",
+            crate::task_workspace_delivery::TARGET_ACCEPTANCE_REQUIRED,
         ));
     }
     let project = crate::project_bindings::current_locked(tx, id.project_id).await?;

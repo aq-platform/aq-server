@@ -1783,7 +1783,7 @@ async fn policy_retry_missing_input_names_the_key_and_check_in_refusal_work_and_
             conversation: Uuid::new_v4(),
             project: Some(project),
             label: "retry fixture".into(),
-            session: Uuid::new_v4(),
+            actor: Uuid::new_v4(),
             phase: Some("running".into()),
             heartbeat_at_ms: Some(now),
             restarts: 0,

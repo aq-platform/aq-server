@@ -499,7 +499,7 @@
           }
         }
       },
-      "summary": "Release a finished retained attempt whose indeterminate or unpublished result is intact on the exact latest synced main SHA. Records the reason and leaves task completion to task.complete. Human review and owner checkpoints keep their holds",
+      "summary": "Settle a finished retained attempt from an exact verified PR merge, completing its task even when published or held by delivery policy. For indeterminate or unpublished results intact on the latest synced main, release the claim for task.complete. Human review and owner checkpoints keep their holds",
       "target": {
         "rule": "own"
       }
@@ -9714,7 +9714,7 @@
           }
         }
       },
-      "summary": "Record a Git-granted retained result's external merge into the protected base. AQ verifies the task branch's merge or a named pull request from another branch that carried the exact retained commit into synced main. The delivery playbook can replay the recorded merge.",
+      "summary": "Record a Git-granted retained result's external merge into the protected base. AQ verifies the task branch's merge or a named pull request from another branch that carried the exact retained commit into synced main. Replay this command to settle a policy-held workspace result through Home target acceptance after passing CI.",
       "target": {
         "rule": "own"
       }

@@ -125,6 +125,68 @@ async fn supervisors_inspect_only_the_requested_projects_admission_metadata() {
     assert_eq!(pending, 2);
     driver.stop().await.unwrap();
 }
+/// Task 95309e37: a project supervisor runs `playbook.status`,
+/// `playbook.driver.recover` and `playbook.inspection.runs` for its own
+/// project. Each answer is scoped to that project: the engine's held events
+/// and global recovery stay with the owner and the global supervisor, and
+/// another project's runs are refused.
+#[cfg(feature = "supervisor_full_access")]
+#[tokio::test]
+async fn project_supervisors_run_playbook_status_recovery_and_runs_for_their_own_project() {
+    use axum::http::StatusCode;
+    use common::supervisor::{supervised, supervisor_token};
+
+    let e = setup().await;
+    let pool = e.f.db.pool().await;
+    let home = e.service.namespace.project_id;
+    let other = Uuid::new_v4();
+    let driver = Arc::new(
+        aq_server::playbooks::driver::Driver::start(
+            e.service.clone(),
+            aq_playbook_host::Limits::default(),
+            protected_factory(source_url(&e)),
+        )
+        .await
+        .unwrap(),
+    );
+    let admin =
+        aq_server::build_admin_router_with_playbooks(e.f.state.clone(), Some(driver.clone()));
+    let app = aq_server::build_worker_router_with_owner_app(e.f.state.clone(), admin);
+    let scoped = supervisor_token(&e.f.state, &pool, Some(home)).await;
+    let global = supervisor_token(&e.f.state, &pool, None).await;
+
+    let (status, body) = supervised(&app, &scoped, "playbook.status", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["scope"]["project_id"], json!(home), "{body}");
+    assert!(body.get("held_events").is_none(), "{body}");
+    let (status, body) = supervised(&app, &global, "playbook.status", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["held_events"].is_array(), "{body}");
+    assert!(body.get("scope").is_none(), "{body}");
+
+    let (status, body) = supervised(&app, &scoped, "playbook.driver.recover", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["scope"]["project_id"], json!(home), "{body}");
+    assert_eq!(body["engine"], "not_run", "{body}");
+    assert_eq!(body["unresolved"], json!([]), "{body}");
+    let (status, body) = supervised(&app, &global, "playbook.driver.recover", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.get("scope").is_none(), "{body}");
+    assert!(body["delivery"]["checked"].is_u64(), "{body}");
+
+    let runs = "playbook.inspection.runs";
+    for params in [json!({}), json!({"project_id":home})] {
+        let (status, body) = supervised(&app, &scoped, runs, params).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["namespace"]["project_id"], json!(home), "{body}");
+    }
+    let (status, body) = supervised(&app, &scoped, runs, json!({"project_id":other})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    // Other engine controls stay with the owner and the global supervisor.
+    let (status, body) = supervised(&app, &scoped, "playbook.driver.stop", json!({})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    driver.stop().await.unwrap();
+}
 async fn setup_with(graph_events: bool) -> Env {
     let f = fixture().await;
     let attempt = insert(&f).await;
