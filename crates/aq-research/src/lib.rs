@@ -15,9 +15,7 @@ pub mod base;
 pub mod output;
 pub mod plan;
 #[cfg(feature = "research_loops")]
-<<<<<<< HEAD
-pub mod start;
-=======
 pub use aq_delivery::project_execution;
->>>>>>> refs/remotes/central/main
+#[cfg(feature = "research_loops")]
+pub mod start;
 pub mod summary;
