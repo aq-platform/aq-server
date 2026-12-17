@@ -102,7 +102,13 @@ LEFT JOIN profiled_result_reports r ON r.attempt_id=w.attempt_id AND r.report_id
 LEFT JOIN result_revision_pins p ON w.reason='policy' AND p.report_id=r.report_id
  AND p.task_id=w.task_id AND p.project_id=w.project_id AND p.report_revision=r.report_digest
 WHERE w.project_id IS NOT NULL
-ORDER BY w.since_ms,w.task_id LIMIT $1";
+UNION ALL
+SELECT f.project_id,f.task_id,(f.refusal->>'predecessor')::uuid,
+       f.refusal->>'code',f.recorded_at_ms,NULL,NULL,NULL,NULL,NULL
+FROM task_offer_refusals f
+WHERE f.refusal->>'code'='retry_patch_exceeds_budget'
+ AND NOT EXISTS(SELECT 1 FROM execution_attempts a WHERE a.task_id=f.task_id AND a.holds_task)
+ORDER BY since_ms,task_id LIMIT $1";
 
 /// Attempts whose offer expired by `$1` without a start or a launch closure.
 const UNSTARTED: &str = "
