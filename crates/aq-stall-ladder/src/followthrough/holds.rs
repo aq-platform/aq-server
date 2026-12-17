@@ -110,11 +110,12 @@ pub(super) fn advance(f: &mut Finding, t: &Transition, now: u64, out: &mut Vec<E
     // Repeated polls, replayed timestamps and restarts never renew this window.
     if now >= f.opened_at_ms.saturating_add(30 * MINUTE) {
         f.status = Status::Escalated;
+        f.owner = Actor::GlobalSupervisor;
         if f.escalations == 0 {
             f.escalations = 1;
             notify(
                 f,
-                Actor::GlobalSupervisor,
+                f.owner,
                 "hold still unresolved after project review",
                 out,
             );

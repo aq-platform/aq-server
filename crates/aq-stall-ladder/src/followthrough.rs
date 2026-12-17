@@ -652,11 +652,14 @@ pub fn step(ledger: &mut Ledger, obs: &Observation, policy: &Policy) -> Vec<Effe
     let groups = group::group(obs);
     let present: BTreeMap<Uuid, &Transition> =
         obs.transitions.iter().map(|t| (finding_id(t), t)).collect();
-    let mut roots = BTreeSet::new();
+    let mut root_for = BTreeMap::new();
     let mut opened = Vec::new();
     for g in &groups {
         let id = finding_id(g.root);
-        roots.insert(id);
+        root_for.insert(id, id);
+        for symptom in &g.symptoms {
+            root_for.insert(finding_id(symptom), id);
+        }
         if obs.terminal.contains(&g.root.task)
             && ledger
                 .findings
@@ -700,18 +703,39 @@ pub fn step(ledger: &mut Ledger, obs: &Observation, policy: &Policy) -> Vec<Effe
             opened.push(id);
         }
     }
+    let mut inherited_waiters = Vec::new();
     for (id, f) in ledger.findings.iter_mut() {
-        if roots.contains(id) {
+        // Older ledgers only have affected. Preserve those identities before
+        // dropping stale entries, including after the cause's edges disappear.
+        for (&task, a) in &f.affected {
+            f.tracked_waiters
+                .entry(task)
+                .and_modify(|project| *project = project.or(a.project))
+                .or_insert(a.project);
+        }
+        if root_for.get(id) == Some(id) || matches!(f.status, Status::Resolved { .. }) {
             continue;
         }
-        let holder = holding(f, obs).map(finding_id);
+        let holder = holding(f, obs);
         match (&f.status, present.get(id)) {
-            // The same result still blocks under another stage: the cause
-            // has not cleared, it follows that transition's finding.
-            (Status::Recovering | Status::Escalated | Status::Grouped { .. }, None)
-                if holder.is_some() =>
+            // A new hold can follow a brief gap. Give its group the old
+            // pickup watch, including waiters whose edges already disappeared.
+            (_, None)
+                if holds::reviewing(f)
+                    && let Some(t) = holder
+                    && holds::applies(t)
+                    && let Some(&into) = root_for.get(&finding_id(t)) =>
             {
-                let into = holder.expect("checked above");
+                inherited_waiters.push((into, std::mem::take(&mut f.tracked_waiters)));
+                f.affected.clear();
+                f.status = Status::Grouped { into };
+                f.next_action = format!("follow finding {into}");
+            }
+            // The same result still blocks under another stage.
+            (Status::Recovering | Status::Escalated | Status::Grouped { .. }, None)
+                if let Some(t) = holder =>
+            {
+                let into = finding_id(t);
                 f.status = Status::Grouped { into };
                 f.next_action = format!("follow finding {into}");
             }
@@ -721,10 +745,7 @@ pub fn step(ledger: &mut Ledger, obs: &Observation, policy: &Policy) -> Vec<Effe
                 f.next_action = "verify the waiting tasks become ready and are picked up".into();
             }
             (Status::Recovering | Status::Escalated, Some(t)) if now >= t.expected_by_ms => {
-                let into = groups
-                    .iter()
-                    .find(|g| g.symptoms.iter().any(|s| finding_id(s) == *id))
-                    .map_or(*id, |g| finding_id(g.root));
+                let into = root_for.get(id).copied().unwrap_or(*id);
                 f.status = Status::Grouped { into };
                 f.next_action = format!("follow finding {into}");
             }
@@ -738,15 +759,23 @@ pub fn step(ledger: &mut Ledger, obs: &Observation, policy: &Policy) -> Vec<Effe
             _ => {}
         }
     }
+    for (root, waiters) in inherited_waiters {
+        let f = ledger.findings.get_mut(&root).expect("opened group root");
+        for (task, project) in waiters {
+            if task != f.cause.task {
+                let current = f.tracked_waiters.entry(task).or_default();
+                *current = current.or(project);
+            }
+        }
+    }
     let states: BTreeMap<Uuid, TaskState> = obs.tasks.iter().map(|v| (v.task, v.state)).collect();
     for f in ledger.findings.values_mut() {
-        // Older ledgers only have affected. Preserve those identities before
-        // dropping stale entries, including after the cause's edges disappear.
-        for (&task, a) in &f.affected {
-            f.tracked_waiters
-                .entry(task)
-                .and_modify(|project| *project = project.or(a.project))
-                .or_insert(a.project);
+        // An escalated review stays with Global through pickup verification.
+        // Older ledgers can still name Project after the handoff.
+        if holds::reviewing(f) && f.escalations > 0 {
+            f.owner = Actor::GlobalSupervisor;
+        } else if matches!(f.status, Status::Recovering | Status::Escalated) {
+            f.owner = owner_for(f.cause.project, &obs.supervised);
         }
         let settled = !obs.unsettled.contains(&f.cause.task) && holding(f, obs).is_none();
         let pickup = matches!(f.status, Status::Verifying { .. } | Status::Resolved { .. });
@@ -791,8 +820,6 @@ pub fn step(ledger: &mut Ledger, obs: &Observation, policy: &Policy) -> Vec<Effe
                 {
                     continue;
                 }
-                // A project supervisor can be approved after the finding opened.
-                f.owner = owner_for(t.project, &obs.supervised);
                 if holds::applies(t) {
                     if now >= f.next_check_ms {
                         holds::advance(f, t, now, &mut out);

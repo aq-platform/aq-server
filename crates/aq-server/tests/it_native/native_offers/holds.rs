@@ -2493,6 +2493,193 @@ async fn pickup_respects_a_current_task_hold_after_claim_release() {
 }
 
 #[tokio::test]
+async fn ready_task_exposes_only_its_own_pickup_check_schedule() {
+    use serde_json::json;
+    let (c, predecessor) = failed_once(None).await;
+    let (project, task) = (c.env.lineage.project_id, c.env.lineage.task_id);
+    let (pool, state) = (&c.env.env.pool, &c.env.env.state);
+    assert!(!holds_claim(&c, predecessor).await);
+    c.mode
+        .store(native_offer::READY_WITHOUT_BLOCKERS, Ordering::SeqCst);
+
+    let now = (state.clock)().timestamp_millis();
+    let next = now + 60_000;
+    let next_at = chrono::DateTime::from_timestamp_millis(next)
+        .unwrap()
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    for (review_project, status, visible) in [
+        (Uuid::new_v4(), "verifying", false),
+        (project, "resolved", false),
+        (project, "verifying", true),
+    ] {
+        let cause = aq_stall_ladder::followthrough::holds::review(
+            review_project,
+            task,
+            predecessor,
+            "policy".into(),
+            (now - 120_000) as u64,
+            String::new(),
+        );
+        let finding = json!({
+            "cause":cause,
+            "owner":{"kind":"global_supervisor"},
+            "status":{"kind":status,"cleared_at_ms":now-1000},
+            "last_reviewed_at_ms":now-2000,
+            "next_check_ms":next,
+        });
+        sqlx::query(
+            "INSERT INTO supervisor_followthrough(singleton,ledger) VALUES(true,$1)
+                     ON CONFLICT(singleton) DO UPDATE SET ledger=excluded.ledger",
+        )
+        .bind(json!({"findings":{"review":finding}}))
+        .execute(pool)
+        .await
+        .unwrap();
+
+        let view = work(&c, task).await;
+        assert_eq!(view["state"], "ready", "{view}");
+        if visible {
+            assert_eq!(
+                view["recovery"],
+                json!({"owner":"global_supervisor","action":"verify_pickup","next_check_at":next_at})
+            );
+        } else {
+            assert!(view.get("recovery").is_none(), "{view}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn unscheduled_direct_hold_review_uses_the_exact_receipt_progress() {
+    use serde_json::json;
+    let (mut c, offer) = native_offer::published().await;
+    let (project, task) = (c.env.lineage.project_id, c.env.lineage.task_id);
+    let attempt = offer.offered.lifecycle_binding.attempt_id;
+    let report = super::handoff::unpublished(&mut c, &offer, &"5".repeat(40)).await;
+    let pool = &c.env.env.pool;
+    let progress: i64 = sqlx::query_scalar(
+        "SELECT greatest((convert_from(s.receipt_bytes,'UTF8')::jsonb->>'recorded_at_ms')::bigint,
+                         (convert_from(r.receipt_bytes,'UTF8')::jsonb->>'recorded_at_ms')::bigint)
+         FROM profiled_result_reports r JOIN profiled_stopped_receipts s USING (attempt_id)
+         WHERE r.report_id=$1",
+    )
+    .bind(report)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let checked = progress + 60_000;
+    let at = chrono::DateTime::from_timestamp_millis(checked).unwrap();
+    let iso = |time: chrono::DateTime<chrono::Utc>| {
+        time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    };
+    let expected_progress = json!(iso(
+        chrono::DateTime::from_timestamp_millis(progress).unwrap()
+    ));
+    let expected_checked = json!(iso(at));
+    sqlx::query(
+        "INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms)
+         VALUES($1,$2,'held','policy',$3)
+         ON CONFLICT(result_id) DO UPDATE SET decision='held',reason='policy',update_from_main=NULL",
+    )
+    .bind(report)
+    .bind(task)
+    .bind(checked)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO task_attempt_recovery(project_id,project_revision,task_id,attempt_id,
+            blocker,owner,action,last_checked_at_ms)
+         SELECT project_id,revision,$2,$3,'delivery_policy_held','aq_worker','verify_retained_source',$4
+         FROM project_execution_bindings WHERE project_id=$1
+         ON CONFLICT(attempt_id,project_revision) DO UPDATE
+           SET next_check_at_ms=NULL,last_checked_at_ms=EXCLUDED.last_checked_at_ms",
+    )
+    .bind(project)
+    .bind(task)
+    .bind(attempt)
+    .bind(checked + 1000)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let check = async |identity, reason: &str, expected_action| {
+        for (subject, current) in [(Uuid::new_v4(), false), (identity, true)] {
+            let cause = aq_stall_ladder::followthrough::holds::review(
+                project,
+                task,
+                subject,
+                reason.into(),
+                checked as u64,
+                String::new(),
+            );
+            let finding = json!({
+                "cause":cause,
+                "owner":{"kind":"project_supervisor","project":project},
+                "status":{"kind":"escalated"},
+                "last_reviewed_at_ms":checked,
+                "next_check_ms":checked+1000,
+            });
+            sqlx::query(
+                "INSERT INTO supervisor_followthrough(singleton,ledger) VALUES(true,$1)
+                         ON CONFLICT(singleton) DO UPDATE SET ledger=EXCLUDED.ledger",
+            )
+            .bind(json!({"findings":{"review":finding}}))
+            .execute(pool)
+            .await
+            .unwrap();
+            let view = work(&c, task).await;
+            assert_eq!(view["state"], "held", "{view}");
+            if current {
+                let recovery = &view["recovery"];
+                assert_eq!(recovery["owner"], "global_supervisor", "{view}");
+                assert_eq!(recovery["action"], expected_action);
+                assert_eq!(recovery["last_progress_at"], expected_progress);
+                assert_eq!(recovery["last_checked_at"], expected_checked);
+            } else {
+                assert!(view.get("recovery").is_none(), "{view}");
+            }
+        }
+    };
+    check(report, "policy", "review_delivery_policy").await;
+
+    // Retain the result but release its claim. Only the new task hold pins it.
+    sqlx::query(
+        "INSERT INTO profiled_replacement_releases
+         SELECT a.attempt_id,a.task_id,'failed_attempt_replacement',
+                h.state#>>'{stop,receipt,digest}',h.state#>>'{retention,receipt,digest}',
+                h.state#>>'{effects,receipt,digest}',1,$2
+         FROM execution_attempts a JOIN profiled_authority_hot h USING(attempt_id)
+         WHERE a.attempt_id=$1",
+    )
+    .bind(attempt)
+    .bind(checked)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE execution_attempts SET holds_task=false WHERE attempt_id=$1")
+        .bind(attempt)
+        .execute(pool)
+        .await
+        .unwrap();
+    holds::hold(pool, decision(&c, "stall_quarantined", 1), at).await;
+    let comment: Uuid = sqlx::query_scalar(
+        "SELECT comment_id FROM task_holds_current WHERE (task_id,attempt_id)=($1,$2)",
+    )
+    .bind(task)
+    .bind(attempt)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    check(
+        comment,
+        "stall_quarantined",
+        "verify_disposition_and_protected_delivery",
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn grouped_review_only_exposes_the_waiting_tasks_schedule() {
     use serde_json::json;
     let (c, _, _) = binding_changed().await;
@@ -2554,9 +2741,17 @@ async fn grouped_review_only_exposes_the_waiting_tasks_schedule() {
 
     // A direct review can expose its own completed check even without a
     // scheduled attempt. It carries no evidence of forward progress.
+    let (reason, comment, _, _) = hold_rows(&c, task).await.pop().unwrap();
+    let cause = aq_stall_ladder::followthrough::holds::review(
+        project,
+        task,
+        comment,
+        reason,
+        (now - 999999) as u64,
+        String::new(),
+    );
     let mut direct = finding.clone();
-    direct["cause"] = json!({"mechanism":"hold_review","task":task,"project":project,
-        "state":"stall_quarantined","since_ms":now-999999});
+    direct["cause"] = json!(cause);
     direct["status"]["kind"] = json!("escalated");
     direct["affected"] = json!({});
     sqlx::query("UPDATE supervisor_followthrough SET ledger=$1 WHERE singleton")
@@ -2567,10 +2762,7 @@ async fn grouped_review_only_exposes_the_waiting_tasks_schedule() {
     let view = work(&c, task).await;
     let recovery = &view["recovery"];
     assert_eq!(recovery["owner"], "global_supervisor");
-    assert_eq!(
-        recovery["action"],
-        "verify_disposition_and_protected_delivery"
-    );
+    assert_eq!(recovery["action"], "review_project_revision");
     assert!(recovery["last_checked_at"].is_string());
     assert!(recovery.get("last_progress_at").is_none());
 
