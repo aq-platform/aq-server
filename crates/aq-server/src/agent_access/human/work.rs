@@ -462,6 +462,25 @@ impl TaskWork<'_> {
             }
             readiness["blocker_counts"] = summary.counts();
         }
+        if readiness["state"] == "ready"
+            && let Some((attempt, report)) = crate::profiled_execution::replacement::retry_review(
+                pool,
+                p,
+                id,
+                now_ms.max(0) as u64,
+            )
+            .await?
+        {
+            readiness["state"] = json!("held");
+            readiness["reasons"] = json!([{
+                "code": "task_held",
+                "hold_reason": crate::profiled_execution::replacement::RETRY_REQUIRED,
+                "attempt_id": attempt,
+                "result_id": report,
+                "status": "stopped",
+                "message": "Review the retained result and any existing pull request. Starting another attempt requires a new retry authorization."
+            }]);
+        }
         let route_policy = aq_routing::CompactRoute::from_metadata(&raw["node"]["metadata"])
             .ok()
             .flatten()

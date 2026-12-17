@@ -12,6 +12,18 @@ pub(crate) async fn result_retry_hold(
     task: Uuid,
     predecessor: Option<Uuid>,
 ) -> Result<Option<&'static str>, AppError> {
+    Ok(result_block(conn, task, predecessor)
+        .await?
+        .map(|(reason, _)| reason))
+}
+
+// Return the actual predecessor selected by admission, including on a fresh
+// assessment after a historical hold expiry.
+async fn result_block(
+    conn: &mut PgConnection,
+    task: Uuid,
+    predecessor: Option<Uuid>,
+) -> Result<Option<(&'static str, Uuid)>, AppError> {
     // Historical stores retain their original scheduling contract. These
     // joins use the current owner-hold, retry, and checkpoint schema.
     let current: bool =
@@ -30,7 +42,7 @@ pub(crate) async fn result_retry_hold(
         None => false,
     };
     let generation = aq_machine_control::current_lineage_sql!(generation "a");
-    let block: Option<Option<String>> = sqlx::query_scalar(&format!(
+    let block: Option<(Option<String>, Uuid)> = sqlx::query_as(&format!(
         "WITH prior AS (
            SELECT a.attempt_id,{generation} AS generation
            FROM execution_attempts a JOIN profiled_launches l USING(attempt_id)
@@ -77,7 +89,7 @@ pub(crate) async fn result_retry_hold(
            WHEN {RECORDED_POLICY_RETRY_SQL} THEN NULL
            WHEN h.report_id IS NULL THEN NULL
            ELSE 'retry'
-         END
+         END, p.attempt_id
          FROM prior p LEFT JOIN profiled_result_heads h USING(attempt_id)
          LEFT JOIN delivery_decisions d ON d.result_id=h.report_id AND d.task_id=$1
          LEFT JOIN profiled_auto_settlements s ON s.report_id=h.report_id AND s.attempt_id=p.attempt_id
@@ -91,10 +103,47 @@ pub(crate) async fn result_retry_hold(
     .fetch_optional(conn)
     .await
     .map_err(db)?;
-    Ok(match block.flatten().as_deref() {
-        Some("held") => Some("delivery_result_held"),
-        Some("redispatch") => Some(aq_delivery::git_grant::PUBLICATION_REDISPATCH_PENDING),
-        Some(_) => Some(RETRY_REQUIRED),
-        None => None,
-    })
+    Ok(block.and_then(|(code, attempt)| {
+        let reason = match code?.as_str() {
+            "held" => "delivery_result_held",
+            "redispatch" => aq_delivery::git_grant::PUBLICATION_REDISPATCH_PENDING,
+            _ => RETRY_REQUIRED,
+        };
+        Some((reason, attempt))
+    }))
+}
+
+/// This is an observation only. A release can arrive after the previous claim
+/// ended, so recording another persistent task hold would outlive its cause.
+pub(crate) async fn retry_review(
+    pool: &sqlx::PgPool,
+    project: Uuid,
+    task: Uuid,
+    now: u64,
+) -> Result<Option<(Uuid, Uuid)>, AppError> {
+    let mut tx = pool.begin().await.map_err(db)?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+    let has_report: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM execution_attempts a JOIN profiled_result_heads USING(attempt_id)
+          WHERE a.task_id=$1) AND NOT EXISTS(SELECT FROM execution_attempts WHERE task_id=$1 AND holds_task)"
+    ).bind(task).fetch_one(&mut *tx).await.map_err(db)?;
+    if !has_report {
+        return Ok(None);
+    }
+    let assessment = super::assess_task_in(&mut tx, task, now).await?;
+    let predecessor = match assessment {
+        super::Assessment::Fresh => None,
+        super::Assessment::Replace(r) if !r.waiting_for_launch_release() => Some(r.predecessor),
+        _ => return Ok(None),
+    };
+    let Some((RETRY_REQUIRED, attempt)) = result_block(&mut tx, task, predecessor).await? else {
+        return Ok(None);
+    };
+    sqlx::query_as(
+        "SELECT attempt_id, report_id FROM profiled_result_heads JOIN profiled_launches USING(attempt_id)
+         WHERE attempt_id=$1 AND execution_spec#>>'{lifecycle,project_id}'=$2"
+    ).bind(attempt).bind(project.to_string()).fetch_optional(&mut *tx).await.map_err(db)
 }
