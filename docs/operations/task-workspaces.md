@@ -113,6 +113,12 @@ For a local server and dashboard from separate checkouts, build the dashboard wi
 
 ## Retained source and delivery
 
+During delivery, AQ checks a completed read-only checkout against the
+attempt's original grant. A later project revision can still use that input
+as evidence if the exact request remains approved and the same repository
+and binding generation remain enabled. This grants no new checkout access.
+Writable targets still require a matching current revision.
+
 The Docker-local worker setting `max_workspace_bytes` limits the combined
 size of the home and sibling source trees. The worker checks that total before
 staging the sources into the sandbox.
