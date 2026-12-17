@@ -319,10 +319,11 @@ async fn owner_holds_keep_their_start_time_on_claim_release_and_refuse_new_attem
 
 #[tokio::test]
 async fn revision_holds_are_released_with_a_receipt_without_releasing_attempt_claims() {
-    const RELEASE_REVISION_HOLDS_FORMAT: u32 = 302;
+    // Keep the upgrade boundary in sync with the migration renumbering script.
+    const REVISION_HOLDS_FORMAT: u32 = 302;
     let db = TestDb::create().await;
     let pool = db.pool().await;
-    migrate_profile(&pool, RELEASE_REVISION_HOLDS_FORMAT - 1)
+    migrate_profile(&pool, REVISION_HOLDS_FORMAT - 1)
         .await
         .unwrap();
     let project = Uuid::new_v4();
@@ -341,9 +342,7 @@ async fn revision_holds_are_released_with_a_receipt_without_releasing_attempt_cl
         .bind(task).bind(project)
         .bind(json!({"code":"source_observation","reason":"binding_changed"}))
         .execute(&pool).await.unwrap();
-    migrate_profile(&pool, RELEASE_REVISION_HOLDS_FORMAT)
-        .await
-        .unwrap();
+    migrate_profile(&pool, REVISION_HOLDS_FORMAT).await.unwrap();
     let refusals: i64 = sqlx::query_scalar("SELECT count(*) FROM task_offer_refusals")
         .fetch_one(&pool)
         .await
@@ -386,9 +385,7 @@ async fn revision_holds_are_released_with_a_receipt_without_releasing_attempt_cl
             .await
             .is_err()
     );
-    migrate_profile(&pool, RELEASE_REVISION_HOLDS_FORMAT)
-        .await
-        .unwrap();
+    migrate_profile(&pool, REVISION_HOLDS_FORMAT).await.unwrap();
     let receipts: i64 = sqlx::query_scalar("SELECT count(*) FROM task_revision_hold_releases")
         .fetch_one(&pool)
         .await
