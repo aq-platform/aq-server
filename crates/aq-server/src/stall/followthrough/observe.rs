@@ -634,10 +634,12 @@ pub(super) async fn read(
         .collect();
     let mut ids: Vec<_> = affected.keys().map(|(_, task)| *task).collect();
     ids.extend(causes.iter().map(|(_, task)| *task));
-    // An open owner gate or decision on a waiting task keeps it waiting.
+    // Graph readiness alone does not clear a task hold, even after the
+    // attempt releases its claim. Keep watching the waiter across sweeps.
     let gated: BTreeSet<Uuid> = sqlx::query_scalar(
         "SELECT task_id FROM task_offer_refusals WHERE task_id=ANY($1)
-         AND (owner_gate_decision IS NOT NULL OR refusal->>'code'='startup_over_limit')",
+         AND (owner_gate_decision IS NOT NULL OR refusal->>'code'='startup_over_limit')
+         UNION ALL SELECT task_id FROM task_holds_current WHERE task_id=ANY($1)",
     )
     .bind(&ids)
     .fetch_all(pool)
