@@ -14,12 +14,14 @@ pub mod catalog;
 mod chat;
 pub mod cli;
 mod client;
+mod dependencies;
 #[cfg(feature = "project_environments")]
 mod environment;
 pub mod flags;
 pub mod host;
 mod input;
 mod json;
+mod provider;
 pub mod render;
 pub mod result;
 mod surface;
@@ -144,8 +146,9 @@ pub fn exit_code(error: &Value) -> u8 {
     }
     match code {
         "invalid_arguments" => 2,
-        "stale_revision" | "operation_conflict" => 11,
-        "invalid_setting" => 12,
+        "stale_revision" | "operation_conflict" | "dependency_conflict" => 11,
+        "invalid_setting" | "dependency_rejected" => 12,
+        "dependency_outcome_unknown" => 10,
         "operation_unconfirmed" => {
             let op = &error["operation"];
             let disposition = op["data"]["disposition"]
@@ -206,6 +209,7 @@ async fn dispatch(ctx: &Ctx, command: &cli::Command) -> Result<Value> {
         C::Conversation(c) => typed::conversation(ctx, c).await,
         C::Operation(c) => typed::operation(ctx, c).await,
         C::Settings(c) => typed::settings(ctx, c).await,
+        C::Provider(c) => provider::run(ctx, c).await,
         #[cfg(feature = "project_environments")]
         C::Environment(c) => environment::environment(ctx, c).await,
         C::External(tokens) => surface::external(ctx, tokens).await,
@@ -344,6 +348,7 @@ fn external_tokens(command: &cli::Command) -> Option<Vec<String>> {
         C::Conversation(Conversation::Other(rest)) => ("conversation", rest),
         C::Operation(Operation::Other(rest)) => ("operation", rest),
         C::Settings(Settings::Other(rest)) => ("settings", rest),
+        C::Provider(provider::Provider::Other(rest)) => ("provider", rest),
         C::Result(cli::ResultCommand::Command(rest)) => ("result", rest),
         #[cfg(feature = "project_environments")]
         C::Environment(environment::Environment::Other(rest)) => ("environment", rest),

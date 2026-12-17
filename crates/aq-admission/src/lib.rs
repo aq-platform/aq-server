@@ -530,6 +530,8 @@ pub mod scoped_presence;
 
 mod delivery_clock_interactive;
 mod docker_local;
+mod return_harness;
+pub use return_harness::*;
 pub mod never_started;
 pub mod node_slots;
 pub mod observation_source;
@@ -539,3 +541,49 @@ mod preparation_shared;
 pub use docker_local::*;
 /// Optional worker evidence about requested workspace services (task bd9a1c5e).
 pub mod service_provisioning;
+
+/// The local OpenCode route installs an empty credential store. The lease
+/// identifies an authorized endpoint record, never a model secret.
+pub const LOCAL_ENDPOINT_PURPOSE: &str = "local-endpoint";
+pub const EMPTY_OPENCODE_STORE: &[u8] = b"{}";
+
+pub fn local_ollama(manifest: &aq_session_protocol::LaunchManifest) -> bool {
+    manifest.harness.harness.as_str() == "opencode" && manifest.model.provider.as_str() == "ollama"
+}
+
+fn endpoint_profile(profile: &ArtifactRef) -> bool {
+    profile.version.as_str() == "1"
+        && profile
+            .id
+            .as_str()
+            .strip_prefix("aq.provider-record/")
+            .and_then(|id| id.parse::<Uuid>().ok())
+            .is_some_and(|id| !id.is_nil())
+}
+
+impl MaterialLease {
+    /// Phase-based preparation permits one immutable empty endpoint store.
+    /// Legacy grants retain the published credential-only contract.
+    pub fn validate_prepared_offer(&self, offer: &ProfiledOffer, now: u64) -> Result<()> {
+        if !local_ollama(&offer.manifest) {
+            require(
+                self.purpose.as_str() != LOCAL_ENDPOINT_PURPOSE,
+                "reserved endpoint purpose",
+            )?;
+            return self.validate_offer(offer, now);
+        }
+        self.validate()?;
+        offer.validate().map_err(|_| Invalid("profiled offer"))?;
+        current(self.issued_at_ms, self.expires_at_ms, now)?;
+        require(
+            self.binding == offer.binding
+                && self.provider.as_str() == "ollama"
+                && offer.manifest.credentials.is_empty()
+                && self.purpose.as_str() == LOCAL_ENDPOINT_PURPOSE
+                && endpoint_profile(&self.credential_profile)
+                && self.material_bytes == EMPTY_OPENCODE_STORE.len() as u64
+                && self.material_digest == Digest::of(EMPTY_OPENCODE_STORE),
+            "local endpoint scope mismatch",
+        )
+    }
+}

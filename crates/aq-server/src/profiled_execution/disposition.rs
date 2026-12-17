@@ -76,7 +76,7 @@ pub async fn abandon(
 ) -> Result<Receipt, AppError> {
     // Shared authorization and launch helpers also perform database I/O and can
     // return Internal. Keep their failures within this operation's refusal contract.
-    abandon_inner(state, actor, attempt, request, false)
+    abandon_inner(state, actor, attempt, request, false, None)
         .await
         .map_err(|error| {
             if matches!(error, AppError::Internal) {
@@ -93,76 +93,52 @@ pub async fn abandon(
 /// The reason hold expiry records on the attempts it abandons.
 pub const HOLD_EXPIRED: &str = "hold_expired";
 
-const EXPIRY_READY: &str = "(h.state#>>'{retention,kind}' IN ('retained','not_required')
-    AND h.state#>>'{effects,kind}'='quiescent'
-    AND NOT EXISTS(SELECT 1 FROM profiled_delivery_evidence p WHERE p.attempt_id=a.attempt_id
-        AND p.state='indeterminate')) IS TRUE";
+mod source_unavailable;
+pub use source_unavailable::{SOURCE_RECONCILE_MS, expire_unavailable};
 
-/// Task holds that only an owner's explicit command ends (task 0890c907): the limit holds
-/// an owner retry overrides ([`aq_machine_control::holds::is_budget_hold`]), a stall
-/// quarantine, a delivery hold of the task's result and an unanswered owner question. Hold
-/// expiry never abandons such a task's attempt: abandoning it would start a new lineage whose
-/// budgets start again, so a restart would turn the hold into a new attempt.
+// Facts only: the portable playbook condition owns the ordinary expiry policy.
+const EXPIRY_FACTS: &str = include_str!("disposition_expiry_facts.sql");
+
+/// Task hold codes whose release requires an explicit owner command.
 pub use aq_machine_control::holds::OWNER_GATED_TASK_HOLDS;
 
-fn sql_codes(codes: &[&str]) -> String {
-    let quoted = codes
-        .iter()
-        .filter(|c| aq_machine_control::holds::valid_code(c));
-    quoted
-        .map(|c| format!("'{c}'"))
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
-/// True for an attempt `a` that hold expiry must leave alone: one of its results is under a
-/// delivery hold no timer ends ([`aq_playbook_domain::delivery_decisions::OWNER_GATED_HOLDS`]),
-/// or its task has a current [`OWNER_GATED_TASK_HOLDS`] hold.
-fn owner_gated_sql() -> String {
-    use aq_playbook_domain::delivery_decisions::{OWNER_GATED_HOLDS, SUPERVISOR_DEQUEUE_HOLD_SQL};
-    format!(
-        "(EXISTS(SELECT 1 FROM profiled_result_reports gr JOIN delivery_decisions d \
-           ON d.result_id=gr.report_id AND d.task_id=a.task_id \
-           WHERE gr.attempt_id=a.attempt_id AND d.decision='held' AND (d.reason IN ({}) OR {SUPERVISOR_DEQUEUE_HOLD_SQL})) \
-         OR EXISTS(SELECT 1 FROM task_holds_current gt WHERE gt.task_id=a.task_id \
-           AND gt.reason IN ({})))",
-        sql_codes(&OWNER_GATED_HOLDS),
-        sql_codes(&OWNER_GATED_TASK_HOLDS),
-    )
-}
-
-/// Expire stopped holds once retention and effects are settled. Pending facts
-/// extend the hold until a later pass can prove it is safe to release. An
-/// owner-gated hold (`owner_gated_sql`) never expires.
-/// Returns the tasks released.
+/// Expire stopped holds allowed by the playbook condition over current facts.
+/// Returns the tasks released; the same facts are rechecked under disposition locks.
 pub async fn expire(state: &AppState, owner: Uuid, cutoff_ms: i64) -> Result<Vec<Uuid>, AppError> {
-    let gated = owner_gated_sql();
-    let stopped: Vec<(Uuid, bool)> = sqlx::query_as(&format!(
-        "SELECT a.attempt_id,{EXPIRY_READY} AS ready FROM execution_attempts a JOIN profiled_authority_hot h USING(attempt_id) \
-         JOIN profiled_stopped_receipts s USING(attempt_id) \
-         WHERE a.holds_task AND h.state->>'status'='finished' AND h.state#>>'{{stop,kind}}'='stopped' \
-         AND NOT {gated} \
-         AND (convert_from(s.receipt_bytes,'UTF8')::jsonb->>'recorded_at_ms')::bigint<=$1 \
-         AND (NOT EXISTS(SELECT 1 FROM profiled_result_reports r WHERE r.attempt_id=a.attempt_id) \
-           OR EXISTS(SELECT 1 FROM profiled_auto_settlements x WHERE x.attempt_id=a.attempt_id \
-             AND x.disposition='held' AND x.updated_at_ms<=$1)) \
-         ORDER BY ready DESC,a.attempt_id LIMIT 16",
-    ))
-    .bind(cutoff_ms)
-    .fetch_all(&state.store.pool)
-    .await
-    .map_err(db)?;
-    let deferred: Vec<_> = stopped
-        .iter()
-        .filter_map(|(attempt, ready)| (!ready).then_some(attempt))
-        .collect();
-    if !deferred.is_empty() {
-        tracing::debug!(target: crate::platform_diagnostics::DISPATCH_TICK_TARGET,
-            attempts = ?deferred, "stopped attempt holds extended pending retention or effects");
-    }
-    if !stopped.iter().any(|(_, ready)| *ready) {
-        return Ok(Vec::new());
-    }
+    // Page past protected attempts so they cannot hide an expirable hold behind
+    // the batch limit. The playbook alone decides which facts permit release.
+    let mut cursor = Uuid::nil();
+    let stopped = loop {
+        let rows: Vec<(Uuid, Value)> = sqlx::query_as(&format!(
+            "SELECT a.attempt_id,{EXPIRY_FACTS} AS facts FROM execution_attempts a JOIN profiled_authority_hot h USING(attempt_id) \
+             JOIN profiled_stopped_receipts s USING(attempt_id) \
+             WHERE a.holds_task AND h.state->>'status'='finished' AND h.state#>>'{{stop,kind}}'='stopped' \
+             AND (convert_from(s.receipt_bytes,'UTF8')::jsonb->>'recorded_at_ms')::bigint<=$1 \
+             AND a.attempt_id>$2 ORDER BY a.attempt_id LIMIT 16",
+        ))
+        .bind(cutoff_ms)
+        .bind(cursor)
+        .fetch_all(&state.store.pool)
+        .await
+        .map_err(db)?;
+        let Some((last, _)) = rows.last() else {
+            return Ok(Vec::new());
+        };
+        cursor = *last;
+        let stopped: Vec<_> = rows
+            .into_iter()
+            .map(|(attempt, facts)| {
+                (
+                    attempt,
+                    aq_playbook_domain::delivery_decisions::stopped_hold_expires(facts),
+                )
+            })
+            .collect();
+        if stopped.iter().any(|(_, ready)| *ready) {
+            break stopped;
+        }
+    };
+
     let owner = state
         .store
         .find_user(owner)
@@ -176,7 +152,7 @@ pub async fn expire(state: &AppState, owner: Uuid, cutoff_ms: i64) -> Result<Vec
             reason: HOLD_EXPIRED.into(),
         };
         // An attempt abandonment refuses (its result is being settled) stays for the next pass.
-        match abandon_inner(state, &owner, attempt, &request, true).await {
+        match abandon_inner(state, &owner, attempt, &request, true, None).await {
             Ok(receipt) => released.push(receipt.task_id),
             Err(error) => {
                 tracing::debug!(%attempt, ?error, "expired stopped attempt not abandoned")
@@ -192,6 +168,7 @@ async fn abandon_inner(
     attempt: Uuid,
     request: &Request,
     from_expiry: bool,
+    source_cutoff: Option<i64>,
 ) -> Result<Receipt, AppError> {
     if attempt.is_nil()
         || request.operation_id.is_nil()
@@ -248,20 +225,21 @@ async fn abandon_inner(
         return Ok(receipt);
     }
     let hot: Value = row.get("state");
+    if let Some(cutoff) = source_cutoff {
+        source_unavailable::record_locked(state, &mut tx, attempt, cutoff).await?;
+    }
     if from_expiry {
         // Recheck under the same attempt/hot locks as the disposition.
-        // An owner-gated hold recorded since the expiry pass read it still wins.
-        let ready: bool = sqlx::query_scalar(&format!(
-            "SELECT {EXPIRY_READY} AND NOT {}
+        let facts: Value = sqlx::query_scalar(&format!(
+            "SELECT {EXPIRY_FACTS}
             FROM execution_attempts a JOIN profiled_authority_hot h USING(attempt_id)
-            WHERE a.attempt_id=$1",
-            owner_gated_sql()
+            WHERE a.attempt_id=$1"
         ))
         .bind(attempt)
         .fetch_one(&mut *tx)
         .await
         .map_err(db)?;
-        if !ready {
+        if !aq_playbook_domain::delivery_decisions::stopped_hold_expires(facts) {
             return Err(conflict());
         }
     }

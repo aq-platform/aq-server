@@ -218,7 +218,7 @@ def test_atomic_credential_publish_preserves_an_existing_record(tmp_path):
 
 
 def test_prepare_appends_only_an_operator_intelligence_section(tmp_path):
-    """MS1: an opt-in [intelligence] file (no secrets) joins the generated vault."""
+    """AQ: an opt-in [intelligence] file (no secrets) joins the generated vault."""
     import tomllib
     section = tmp_path / "intelligence.toml"
     section.write_text('[intelligence]\nrevision = 1\nmaterial_store = "/var/lib/aq/login-material"\n')
@@ -245,7 +245,7 @@ def test_prepare_appends_only_an_operator_intelligence_section(tmp_path):
 
 
 def test_operator_section_may_carry_profiled_execution_and_be_replaced_explicitly(tmp_path):
-    """MS1: [profiled_execution] may join [intelligence]; replacing the operator
+    """AQ: [profiled_execution] may join [intelligence]; replacing the operator
     section of an existing vault needs AQ_DEV_REPLACE_OPERATOR_SECTION=1 and
     never touches a generated table."""
     import tomllib

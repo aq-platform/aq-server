@@ -43,6 +43,9 @@ pub(crate) struct Decision {
     pub delivered_head: String,
     pub commands: Vec<CiCommand>,
     pub acceptance: BTreeMap<String, String>,
+    // Preserve the request digest for decisions recorded before path review.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reviewed_paths: BTreeMap<String, String>,
     pub reason: String,
 }
 
@@ -64,6 +67,7 @@ impl Decision {
             || !has_evidence(&self.reason)
             || self.acceptance.is_empty()
             || self.acceptance.len() > 32
+            || self.reviewed_paths.values().any(|text| !has_evidence(text))
         {
             return Err(AppError::BadRequest(
                 "a fresh operation ID, the exact attempt and generation, the task version, three exact commit IDs, executed CI commands, criterion evidence and a reason are required".into(),
@@ -87,13 +91,23 @@ pub(crate) struct Subject<'a> {
 
 /// What the locked read froze for the Git reads; compared again before the
 /// decision is recorded.
-#[derive(PartialEq, Eq)]
 struct Frozen {
     main: MainSync,
     project_revision: u64,
 }
 
 impl Frozen {
+    fn same_basis(&self, current: Self) -> bool {
+        let Self {
+            mut main,
+            project_revision,
+        } = current;
+        // main_sync::record can refresh the observation time on the same
+        // retained head. Keep every other receipt field pinned across Git and CI.
+        main.synced_at_ms = self.main.synced_at_ms;
+        self.project_revision == project_revision && self.main == main
+    }
+
     fn git(&self) -> GitTarget {
         GitTarget {
             repository_id: self.main.repository_id,
@@ -186,38 +200,17 @@ async fn eligible_locked(
     if !view.stopped || !matches!(hot.stop, Stop::Stopped { .. }) {
         return Err(refused("the attempt is live or has no confirmed stop"));
     }
-    let blocked: Option<String> = sqlx::query_scalar(
-        "SELECT CASE
-           WHEN EXISTS(SELECT 1 FROM execution_attempts WHERE task_id=$2 AND attempt_id<>$1 AND holds_task)
-             THEN 'another attempt holds the task'
-           WHEN EXISTS(SELECT 1 FROM profiled_stopped_dispositions WHERE attempt_id=$1)
-             THEN 'the attempt already has a disposition'
-           WHEN EXISTS(SELECT 1 FROM task_holds_current WHERE task_id=$2)
-             THEN 'the task has an owner hold'
-           WHEN EXISTS(SELECT 1 FROM question_decisions WHERE attempt_id=$1 AND state='pending')
-             OR EXISTS(SELECT 1 FROM review_subjects s JOIN human_decision_requests d USING(subject_digest)
-                       WHERE s.report_id=$3 AND d.state='pending')
-             THEN 'an owner decision is pending'
-           WHEN EXISTS(SELECT 1 FROM owner_task_retry_intents i JOIN dashboard_operations d USING(operation_id)
-                       WHERE i.predecessor=$1 AND i.released_at IS NULL AND d.disposition IN ('pending','unknown'))
-             THEN 'an owner retry is pending'
-           WHEN EXISTS(SELECT 1 FROM reviewed_revision_deliveries WHERE report_id=$3)
-             OR EXISTS(SELECT 1 FROM delivery_merge_evidence WHERE result_id=$3)
-             OR EXISTS(SELECT 1 FROM delivery_ancestry_receipts WHERE report_id=$3)
-             THEN 'this result already has a verified delivery; settle it through that path'
-           WHEN EXISTS(SELECT 1 FROM delivery_decisions WHERE result_id=$3 AND decision<>'held')
-             THEN 'the result already has a delivery decision'
-           WHEN EXISTS(SELECT 1 FROM profiled_auto_settlements WHERE report_id=$3
-                       AND (disposition<>'held' OR operation_id IS NOT NULL))
-             THEN 'another settlement already owns this result'
-         END",
-    )
-    .bind(attempt)
-    .bind(task)
-    .bind(report)
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(db)?;
+    let blocked: Option<String> = sqlx::query_scalar(include_str!("independent_blockers.sql"))
+        .bind(attempt)
+        .bind(task)
+        .bind(report)
+        .bind(s.project)
+        .bind(d.map(|d| d.delivered_head.as_str()))
+        .bind(matches!(r.report.outcome, ProcessOutcome::Failed))
+        .bind(aq_playbook_domain::delivery_decisions::NOT_DELIVERABLE)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(db)?;
     if let Some(why) = blocked {
         return Err(refused(&why));
     }
@@ -233,11 +226,7 @@ async fn eligible_locked(
     {
         return Err(refused("another settlement path owns the attempt"));
     }
-    if crate::task_workspace_delivery::has_scope(state, tx, attempt, s.project, task).await? {
-        return Err(refused(
-            "workspace delivery requires its own target acceptance",
-        ));
-    }
+    check_workspace(state, tx, r).await?;
     // The task's policy names the human owner as its reviewer: a supervisor
     // cannot give that approval, the owner's own decision is it.
     if supervisor && r.outcome.review == aq_admission::outcome::ReviewRequirement::HumanOwner {
@@ -389,23 +378,9 @@ async fn fence_actor(
     tx: &mut Transaction<'_, Postgres>,
     actor: &super::super::actor::ActorPin,
 ) -> Result<()> {
-    #[cfg(feature = "supervisor_full_access")]
-    if aq_supervisor_control::owner::fence(tx, now(state)? as u64)
+    actor
+        .fence_delegation(tx, (state.clock)().timestamp_millis())
         .await
-        .map_err(|e| match e.0 {
-            axum::http::StatusCode::UNAUTHORIZED => AppError::InvalidCredential(e.1.into()),
-            axum::http::StatusCode::FORBIDDEN => AppError::Forbidden(e.1.into()),
-            _ => unavailable(),
-        })?
-        .is_some_and(|owner| owner.id != actor.id())
-    {
-        return Err(AppError::Forbidden(
-            "supervisor owner authorization changed".into(),
-        ));
-    }
-    #[cfg(not(feature = "supervisor_full_access"))]
-    let _ = state;
-    actor.fence(tx).await
 }
 
 /// `result.delivery.independent.show`: the recorded decision and its
@@ -487,10 +462,14 @@ pub(crate) async fn accept(
         d.delivered_head.as_str(),
         d.published_head.as_str(),
     );
-    let change =
-        super::super::publication::ancestry::verify_delivered_change(state, &frozen.git(), range)
-            .await?
-            .map_err(|(reason, detail)| refused(&format!("{reason}: {detail}")))?;
+    let change = super::super::publication::ancestry::verify_delivered_change(
+        state,
+        &frozen.git(),
+        range,
+        &d.reviewed_paths,
+    )
+    .await?
+    .map_err(|(reason, detail)| refused(&format!("{reason}: {detail}")))?;
     let observed = observe_reviewed_overlap_task(state, &r).await?;
     if observed.version != d.task_version {
         return Err(refused(&format!(
@@ -515,7 +494,7 @@ pub(crate) async fn accept(
         .map_err(db)?
         .map(|row| row.get::<Value, _>("evidence"));
     eligible_locked(state, &mut tx, &r, s, Some(d), supervisor).await?;
-    if freeze(state, &mut tx, &r).await? != frozen {
+    if !frozen.same_basis(freeze(state, &mut tx, &r).await?) {
         return Err(refused(
             "the delivery target, project binding or synced main changed",
         ));
@@ -523,15 +502,36 @@ pub(crate) async fn accept(
     fence_actor(state, &mut tx, actor).await?;
     // Reconcile the attempt's outstanding effects and retain its source. The
     // progress is kept even when the decision must wait for the rest.
-    let facts = refresh_stopped_facts_locked(&mut tx, &r).await?;
+    let mut facts = refresh_stopped_facts_locked(&mut tx, &r).await?;
+    let attempt = r.report.binding.attempt_id;
+    let mut hot = lock_hot_state(&mut tx, attempt).await.map_err(db)?;
+    let mut checkout = None;
+    // Only after independent acceptance, with the exact main and every
+    // authority fence locked. The proof and decision commit together.
+    if !facts.source_retained
+        && facts.effects_quiescent
+        && let Some(runtime) = &state.source_retention
+        && let Some(proof) = aq_delivery::git_grant::prepared::retained_checkout(
+            &mut tx,
+            &runtime.config.git_socket,
+            r.spec.task.task_id,
+            &r.report,
+            &frozen.main,
+            &d.delivered_head,
+        )
+        .await
+        .map_err(db)?
+    {
+        hot.retention = Retention::Retained {
+            receipt: reference(format!("aq.retained-checkout/{}", s.report), &proof)?,
+        };
+        facts = save_facts(&mut tx, &r, &hot, true).await?;
+        checkout = Some(proof);
+    }
     if let Some(why) = missing_facts(facts) {
         tx.commit().await.map_err(db)?;
         return Err(refused(why));
     }
-    let attempt = r.report.binding.attempt_id;
-    let hot = aq_profiled_state::result_reads::lock_hot_state(&mut tx, attempt)
-        .await
-        .map_err(db)?;
     let delivery_hold: Option<Value> =
         sqlx::query_scalar("SELECT to_jsonb(d) FROM delivery_decisions d WHERE result_id=$1")
             .bind(s.report)
@@ -540,7 +540,7 @@ pub(crate) async fn accept(
             .map_err(db)?;
     let task = rebase::expected_for(&r, &observed).clone();
     let time = now(state)?;
-    let receipt = json!({"kind":KIND,"operation_id":d.operation_id,"reviewer":reviewer,
+    let mut receipt = json!({"kind":KIND,"operation_id":d.operation_id,"reviewer":reviewer,
         "request_digest":request,"reason":d.reason,
         "identity":{"project_id":s.project,"report_id":s.report,"revision":s.revision,
             "repository_id":frozen.main.repository_id,"binding_generation":frozen.main.binding_generation,
@@ -559,6 +559,9 @@ pub(crate) async fn accept(
         "commands":d.commands,"acceptance":d.acceptance,
         "previous_settlement":previous,"previous_delivery_decision":delivery_hold,
         "recorded_at_ms":time});
+    if let Some(proof) = checkout {
+        receipt["original"]["retained_checkout"] = proof;
+    }
     let inserted = sqlx::query(
         "INSERT INTO independent_delivery_decisions(report_id,attempt_id,task_id,operation_id,
             repository_id,binding_generation,delivered_head,published_head,request_digest,receipt,recorded_at_ms)
@@ -659,6 +662,21 @@ pub(crate) async fn drive(state: &AppState, report: Uuid) -> Result<AutoSettleme
     }
 }
 
+async fn check_workspace(
+    state: &AppState,
+    tx: &mut Transaction<'_, Postgres>,
+    r: &results::RecordedResult,
+) -> Result<()> {
+    // A read-only checkout isn't another delivery. Validate every changed
+    // target, including Home, under the normal workspace locks.
+    if !crate::task_workspace_delivery::gate(state, tx, r, false).await? {
+        return Err(refused(
+            crate::task_workspace_delivery::TARGET_ACCEPTANCE_REQUIRED,
+        ));
+    }
+    Ok(())
+}
+
 /// Fence a send after restart or after Graph confirms the original request is absent.
 pub(super) async fn send_fences(
     state: &AppState,
@@ -688,6 +706,7 @@ pub(super) async fn send_fences(
     if gated || crate::task_workspace_resume::checkpoint_required(tx, attempt).await? {
         return Err(refused("an owner decision is pending"));
     }
+    check_workspace(state, tx, r).await?;
     let receipt = recorded(tx, r.report.report_id)
         .await?
         .ok_or_else(unavailable)?;

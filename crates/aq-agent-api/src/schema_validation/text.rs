@@ -63,6 +63,13 @@ fn matches_pattern(pattern: &str, text: &str) -> bool {
 
 fn matches_identifier_pattern(pattern: &str, text: &str) -> bool {
     match pattern {
+        "^[a-z][a-z0-9_]{0,31}$" => {
+            (1..=32).contains(&text.len())
+                && text.as_bytes()[0].is_ascii_lowercase()
+                && text
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        }
         "^([0-9a-f]{40}|[0-9a-f]{64})$" => {
             matches!(text.len(), 40 | 64) && text.bytes().all(lower_hex)
         }
@@ -70,5 +77,15 @@ fn matches_identifier_pattern(pattern: &str, text: &str) -> bool {
         "^[0-9a-f]{64}$" => hex_digest(text),
         "^[0-9a-f-]{36}$" => text.len() == 36 && text.bytes().all(|c| lower_hex(c) || c == b'-'),
         _ => false,
+    }
+}
+
+#[test]
+fn route_capabilities_follow_the_embedded_schema() {
+    let pattern = "^[a-z][a-z0-9_]{0,31}$";
+    assert!(matches_pattern(pattern, "postgres_17"));
+    assert!(matches_pattern(pattern, &"a".repeat(32)));
+    for invalid in ["", "9pg", "_pg", "PG", "pg-17", "pğ", &"a".repeat(33)] {
+        assert!(!matches_pattern(pattern, invalid));
     }
 }

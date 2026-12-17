@@ -43,7 +43,7 @@ pub struct Renumbering {
 }
 
 /// `(number, description)` of a catalog migration path.
-fn migration(path: &[u8]) -> Option<(u32, &str)> {
+pub(crate) fn migration(path: &[u8]) -> Option<(u32, &str)> {
     let name = std::str::from_utf8(path).ok()?.strip_prefix(MIGRATIONS)?;
     let (number, rest) = name.split_at_checked(4)?;
     let description = rest.strip_prefix('_')?.strip_suffix(".sql")?;

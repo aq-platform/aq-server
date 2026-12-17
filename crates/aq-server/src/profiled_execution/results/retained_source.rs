@@ -2,6 +2,8 @@ use super::*;
 use aq_admission::{execution_spec::ProfiledExecutionSpec, transport::ProcessOutcome};
 use sqlx::{Postgres, Transaction};
 
+use aq_delivery::git_grant::reports_no_changes;
+
 /// The report and its exact launch have been checked under the attempt lock.
 /// Preserve a confirmed push (including a recorded push conflict).
 pub(super) async fn bind_locked(
@@ -9,7 +11,10 @@ pub(super) async fn bind_locked(
     report: &ResultReport,
     spec: &ProfiledExecutionSpec,
 ) -> Result<bool, AppError> {
-    if !matches!(report.outcome, ProcessOutcome::Success) || report.source_receipt_ids.is_empty() {
+    if !matches!(report.outcome, ProcessOutcome::Success)
+        || report.source_receipt_ids.is_empty()
+        || reports_no_changes(report)
+    {
         return Ok(false);
     }
     let attempt = report.binding.attempt_id;
@@ -80,7 +85,17 @@ pub(crate) async fn repair(
     {
         return Err(conflict());
     }
-    if bind_locked(&mut tx, &result.report, &result.spec).await? {
+    let mut bound = bind_locked(&mut tx, &result.report, &result.spec).await?;
+    if !bound
+        && reports_no_changes(&result.report)
+        && let Some(retention) = &state.source_retention
+    {
+        let git = aq_delivery::commands::SocketGit::new(&retention.config.git_socket);
+        bound = aq_delivery::git_grant::recover_unchanged(&mut tx, &git, &result.report)
+            .await
+            .map_err(|_| conflict())?;
+    }
+    if bound {
         crate::profiled_execution::settlement::record_facts_locked(state, &mut tx, &result).await?;
     }
     tx.commit().await.map_err(db)

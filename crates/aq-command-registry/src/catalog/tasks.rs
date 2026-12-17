@@ -186,6 +186,11 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "/api/human/projects/{project}/tasks/{node}/work",
         "A task's attempts and work",
     ),
+    task(
+        "task.admission.inspect",
+        "/api/human/projects/{project}/tasks/{node}/admission",
+        "Inspect one task's worker admission and exclusion evidence",
+    ),
     read(
         "task.overview",
         op::TASK_READ,
@@ -193,6 +198,12 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "Tasks across projects",
     )
     .with_owner(get("/api/human/overview/tasks")),
+    owner(
+        "task.label_progress",
+        "dashboard.read",
+        "Task counts, story points, percent complete and documents by label across your projects",
+        "/api/human/work/label-progress",
+    ),
     agent(
         read(
             "comment.list",

@@ -43,6 +43,11 @@ async fn running_with_policy(
     });
     f.profiled.stop = Stop::Running;
     insert(&f).await;
+    let (dir, r) = relay_fixture(&mut f, 1).await;
+    (f, dir, r)
+}
+
+async fn relay_fixture(f: &mut Fixture, authority_revision: u64) -> (tempfile::TempDir, Register) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("key");
     std::fs::write(&path, [31u8; 32]).unwrap();
@@ -63,7 +68,7 @@ async fn running_with_policy(
             terminal_id: Uuid::new_v4(),
             epoch: 1,
         },
-        expected_authority_revision: 1,
+        expected_authority_revision: authority_revision,
         input_mode: InputMode::FiniteV1,
         advertised_capabilities: vec![Capability {
             id: Text::new(CAPABILITY).unwrap(),
@@ -73,7 +78,7 @@ async fn running_with_policy(
     aq_server::terminal::persistence::install(&f.state)
         .await
         .unwrap();
-    (f, dir, r)
+    (dir, r)
 }
 
 async fn authenticated(f: &Fixture) -> aq_server::terminal::peer::AuthenticatedNode {

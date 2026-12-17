@@ -66,7 +66,8 @@ fn pin(id: String, version: u64, hash: Digest) -> Result<ArtifactRef, AppError> 
 }
 fn relevant(o: &AvailabilityObservation, c: &ConcreteChoice, revision: u64, node: Uuid) -> bool {
     let s = &o.scope;
-    s.credential_profile == c.credential_profile
+    o.antigravity_quota.is_none()
+        && s.credential_profile == c.credential_profile
         && s.credential_revision == revision
         && s.provider == c.provider
         && s.account_reference == c.account_reference
@@ -186,11 +187,7 @@ pub(super) async fn fence_locked(
         return Err(refused());
     }
     super::validate_registry_current(input, &registry)?;
-    let loaded = state
-        .config
-        .intelligence
-        .as_ref()
-        .ok_or_else(|| refused())?;
+    let loaded = state.intelligence().ok_or_else(|| refused())?;
     let (index, credential) = loaded
         .credentials
         .iter()
@@ -214,7 +211,7 @@ pub(super) async fn fence_locked(
     }
     // C5b: a refreshed version of the same login is continuity; an operator
     // replace or a rotated configured file is not (credential identity).
-    if !crate::profiled_execution::login_refresh::continuous_locked(tx, loaded, index, material)
+    if !crate::profiled_execution::login_refresh::continuous_locked(tx, &loaded, index, material)
         .await?
     {
         return Err(refused());
@@ -235,7 +232,16 @@ pub(super) async fn fence_locked(
         || revision == 0
         || inventory.harnesses.len() > 16
         || inventory.credential_bindings.len() > 32
-        || !inventory.harnesses.iter().any(supports)
+        // A worker can change its local inventory while preparing a grant.
+        // Only the fresh inventory attests to the OpenCode provider and tag.
+        || !inventory.harnesses.iter().any(|h| {
+            supports(h)
+                && (c.harness != "opencode"
+                    || aq_selection::harness_catalog::check_opencode_provider(
+                        h, &c.provider, &c.model,
+                    )
+                    .is_ok())
+        })
         || !qualified.iter().any(supports)
     {
         return Err(refused());
@@ -328,6 +334,10 @@ pub(super) async fn fence_locked(
         return Err(refused());
     }
     super::validate_observation_revisions(&availability, &registry)?;
+    let quota = availability
+        .iter()
+        .filter(|o| crate::intelligence::current_antigravity_quota(&loaded, o));
+    crate::intelligence::fence_antigravity_quota(c, quota, time)?;
     if inventory.observed_at_ms == 0
         || inventory.observed_at_ms > time
         || inventory
@@ -441,6 +451,7 @@ mod tests {
             received_at_ms: 100,
             expires_at_ms: 1000,
             cooldown_until_ms: 100,
+            antigravity_quota: None,
         };
         (s, o)
     }

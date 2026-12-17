@@ -84,7 +84,11 @@ impl Service {
             return Ok(result);
         }
         let (input, build) = (&intent.input, intent.command.name == "environment.build");
-        let ours = |p: Uuid| p == self.namespace.project_id || self.installation_routing;
+        let ours = |p: Uuid| {
+            p == self.project_id()
+                || (intent.authority.scope == "project"
+                    && (self.installation_routing || cfg!(feature = "scoped_playbooks")))
+        };
         // Exactly one of `subject` and `project`, which the schema cannot say.
         let found = match (input.get("subject"), input.get("project")) {
             (Some(subject), None) => {
@@ -166,10 +170,15 @@ impl Service {
         let project = request["project"].as_str().unwrap_or("unknown");
         let subject = task.map_or_else(|| project.to_owned(), |t| t.to_string());
         let prepared = Prepared::new(subject, request);
-        (self
-            .delivery_runs()?
-            .enqueue(&mut tx, operation, intent, prepared, self.now()?))
-        .await?;
+        prepared
+            .enqueue(
+                &mut tx,
+                &self.execution_namespace(),
+                operation,
+                intent,
+                self.now()?,
+            )
+            .await?;
         self.commit_fresh(tx, id, intent).await?;
         Ok(accepted)
     }

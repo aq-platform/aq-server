@@ -1,6 +1,7 @@
 //! Execute a validated Graph action against the observed subject and retain its native intent.
 use super::*;
 use crate::agent_access::{settlement_post, settlement_service_identity};
+use crate::project_bindings::workspace::creation;
 /// Graph refused the change itself (for example an open child of a task being completed).
 const GRAPH_REJECTED: &str = "graph_rejected";
 pub(super) struct Dispatch<'a, P> {
@@ -125,6 +126,23 @@ impl<P: GraphPayload> Dispatch<'_, P> {
             let id = self.payload.operation_id();
             let bytes = self.body(id, &operations)?;
             let service = settlement_service_identity(graph, subject.workspace)?;
+            let workspace = match creation::prepare(
+                self.state,
+                &record,
+                id,
+                self.payload.workspace_requirements(),
+            )
+            .await
+            {
+                Ok(workspace) => workspace,
+                Err(AppError::WorkspaceServiceUnavailable) => {
+                    return Ok(Outcome::refused("workspace_service_unavailable"));
+                }
+                Err(AppError::WorkspaceServicesUnsupported) => {
+                    return Ok(Outcome::refused("workspace_services_unsupported"));
+                }
+                Err(error) => return Err(error),
+            };
             let recovery = self
                 .payload
                 .reopen_unretained()
@@ -140,6 +158,7 @@ impl<P: GraphPayload> Dispatch<'_, P> {
                 service: &service,
                 body: &bytes,
                 recovery,
+                workspace: &workspace,
                 #[cfg(feature = "project_environments")]
                 needs_task: (P::KIND == needs::ACTION).then_some((
                     subject.id,
@@ -157,10 +176,20 @@ impl<P: GraphPayload> Dispatch<'_, P> {
                 settlement_post(graph, subject.workspace, bytes),
             )
             .await;
-            match posted {
-                Ok(Ok(response)) => Ok(subject.outcome::<P>(graph, response, &operations).await),
-                _ => Ok(Outcome::unknown()),
+            let outcome = match posted {
+                Ok(Ok(response)) => subject.outcome::<P>(graph, response, &operations).await,
+                _ => Outcome::unknown(),
+            };
+            if !workspace.is_empty() {
+                return journal::settle_workspace(
+                    self.state,
+                    record.binding.project_id,
+                    id,
+                    outcome,
+                )
+                .await;
             }
+            Ok(outcome)
         };
         let Some(blocker) = self.payload.resume_held() else {
             return edge.await;
@@ -202,8 +231,7 @@ impl<P: GraphPayload> Dispatch<'_, P> {
                 &subject.node,
                 action,
             )
-            .await
-            .map(Ok);
+            .await;
         }
         if P::ACTIVATE_SUBTREE {
             return subtree::plan(rt, subject.workspace, subject.id, subject.version).await;
@@ -219,6 +247,12 @@ impl<P: GraphPayload> Dispatch<'_, P> {
         };
         if let Some(reason) = payload.refusal(&current) {
             return Ok(Err(Outcome::refused(reason)));
+        }
+        if let Some(parent) = payload.parent_set() {
+            let at = (subject.workspace, &subject.node);
+            if let Some(reason) = parent::refusal(self.state, rt, at, parent).await? {
+                return Ok(Err(Outcome::refused(reason)));
+            }
         }
         payload.operations(&current).map(Ok).map_err(|_| invalid())
     }

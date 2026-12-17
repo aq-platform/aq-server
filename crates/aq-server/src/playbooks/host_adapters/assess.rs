@@ -55,7 +55,7 @@ impl Service {
                 .await;
         }
         // The purpose is the one of the source this grant was made for.
-        let purpose: Option<String> = sqlx::query_scalar("SELECT s.judgment_purpose FROM playbook_source_grants g JOIN playbook_sources s ON s.id=g.source_id WHERE g.grant_id=$1")
+        let purpose: Option<String> = sqlx::query_scalar("SELECT s.judgment_purpose FROM (SELECT grant_id,source_id FROM playbook_source_grants UNION ALL SELECT grant_id,source_id FROM playbook_project_grants) g JOIN playbook_sources s ON s.id=g.source_id WHERE g.grant_id=$1")
             .bind(id)
             .fetch_optional(&mut *tx)
             .await?;
@@ -122,7 +122,7 @@ impl Service {
         let result = match assessed {
             Err(reason) => ended("failed", &reference, subject, reason),
             Ok((reply, (labels, flags, rationale))) => {
-                let (workspace, project) = (self.namespace.workspace_id, self.namespace.project_id);
+                let (workspace, project) = (self.workspace_id(), self.project_id());
                 let credential = provider.and_then(|p| p.credential_profile(workspace, project));
                 let prompt =
                     digest(&("aq.judgment.assess", &request.instructions, &request.schema))?;

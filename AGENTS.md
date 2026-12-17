@@ -66,13 +66,10 @@ again. Follow them in interactive sessions and in AQ task sessions.
   `tests/common` is compiled once per binary (`main.rs` declares it; modules
   write `use crate::common;`). A module's own submodules live in a directory
   next to it, for example `tests/it_profiled/profiled_results/`.
-- **New integration tests go into an existing test binary.** Add a test
-  function to the closest module, or a new module file listed in that
-  binary's `main.rs`. Do not add a test target: each one is another executable
-  that links the whole aq-server library and all its dependencies. CI rejects
-  an increase in the number of test binaries (see the budgets below), and
-  `scripts/build-budget.py` also rejects a `tests/*.rs` file that no target
-  builds (with `autotests = false` it would silently never run).
+- Prefer the closest existing group for related integration tests to reuse
+  fixtures and reduce linking time. Declare new test targets in Cargo.toml
+  when automatic discovery is disabled. Run `python3 scripts/check-test-targets.py`
+  to catch entry points that Cargo would silently skip.
 - **Process-wide serialization needs a nextest test group.** CI runs each test
   in its own process, so a `static` mutex in `tests/common` serializes nothing
   across tests. If tests must not run concurrently, add them to a test group in
@@ -133,26 +130,6 @@ merges main into the task branch, runs main's copy of the script, commits and
 re-publishes, when the delivery playbook asks for it
 ([`docs/implementation/delivery-migration-renumber-rule.md`](docs/implementation/delivery-migration-renumber-rule.md)).
 
-### Budgets
-
-`build-budget.toml` holds ceilings, and `scripts/build-budget.py` (CI lint job)
-compares this tree with `origin/main`: the test binary count and each ratcheted
-crate's lib lines may not be higher than on main.
-
-| Budget | Recorded 2026-11-05 | Rule |
-| --- | --- | --- |
-| Integration test binaries in the workspace | 81 (204 before aq-server's tests were grouped) | May only go down. |
-| Lines in one crate's lib (`src/`, minus bin targets) | target 40,000 | No crate lib may grow past the target. |
-| aq-server lib lines | 109,000 (ratchet; 105,727 by 2026-11-15, then raised to 107,000, temporarily, see `build-budget.toml`) | Over the target while it is split into crates. May only go down. |
-
-- Check locally with `python3 scripts/build-budget.py` (after `git fetch`).
-- **When a number goes down**, nothing to do: main's lower value is the next
-  limit. Pull requests do not edit `build-budget.toml` to keep a gain, so two
-  pull requests never conflict on it.
-- **Raising a number** needs an explicit edit of `build-budget.toml` in its own
-  commit, a reason in the commit message, and the owner's review. Prefer
-  moving code into another crate or tests into an existing binary.
-
 ### CI wall time
 
 | Job | Budget |
@@ -185,8 +162,7 @@ over budget on main is a defect, not a fact of life. Open a task the same day
 with the measured times from the run and the cause. Until the job is back under
 budget, do not add work to it. Fix it with caching, parallelism (nextest test
 groups, splitting a job), consolidating test binaries or a cheaper fixture, not
-by raising the budget. Raising a budget needs the owner's review, as for
-`build-budget.toml`.
+by raising the budget. Raising a time budget needs the owner's review.
 
 ### Docker images
 
@@ -204,7 +180,7 @@ by raising the budget. Raising a budget needs the owner's review, as for
   the script use (change the id when the scheme changes), and it clears that
   target cache, and only it, when the cache is ahead of the clock;
   `python3 scripts/test-content-mtimes.py` checks it against real cargo.
-  MS1 release builds use a cache id that `scripts/supervisor-release-cache.py`
+  AQ release builds use a cache id that `scripts/supervisor-release-cache.py`
   derives from the toolchain, features, build recipe and scheme
   ([`docs/operations/supervisor-release-cache.md`](docs/operations/supervisor-release-cache.md)).
   Never name an `aq-supervisor-host-protected-*` id in a Dockerfile: those

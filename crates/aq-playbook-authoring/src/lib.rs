@@ -15,10 +15,19 @@ pub mod continuity;
 pub mod deploy;
 pub mod document;
 pub mod http;
+<<<<<<< HEAD
 pub mod owner_tests;
+=======
+#[cfg(feature = "scoped_playbooks")]
+pub mod library;
+>>>>>>> refs/remotes/central/main
 pub mod request;
 pub mod runs;
 pub mod save;
+#[cfg(feature = "scoped_playbooks")]
+pub mod scoped_activations;
+#[cfg(feature = "scoped_playbooks")]
+pub mod scoped_settings;
 pub mod settings_backend;
 pub mod source;
 pub mod store;

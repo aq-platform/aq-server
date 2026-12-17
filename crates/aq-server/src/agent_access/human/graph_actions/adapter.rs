@@ -24,7 +24,7 @@ impl<P: GraphPayload> GraphAction<P> {
             ApiError::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "blocker_not_in_project",
-                "Blocker must exist in the dependent task's project; cross-project dependencies are unsupported",
+                "This action adds a local dependency. For a blocker in another project, use the cross-project dependencies endpoint.",
             )
         } else {
             error
@@ -173,7 +173,7 @@ impl<P: GraphPayload> ActionKind for GraphAction<P> {
             crate::agent_access::settlement_post(rt, intent.workspace, intent.body),
         )
         .await;
-        Ok(Some(match posted {
+        let outcome = match posted {
             Ok(Ok((status, raw))) if status.is_success() => {
                 if P::ACTIVATE_SUBTREE {
                     subtree::confirmed(&raw, &intent.operations)
@@ -184,7 +184,15 @@ impl<P: GraphPayload> ActionKind for GraphAction<P> {
             // A new authorization/conflict/transport failure cannot disprove
             // an earlier commit. Only its original receipt settles the effect.
             _ => Outcome::unknown(),
-        }))
+        };
+        let outcome = if P::CREATES_WORKSPACE {
+            journal::settle_workspace(state, intent.project, operation.operation_id, outcome)
+                .await
+                .map_err(ApiError::from)?
+        } else {
+            outcome
+        };
+        Ok(Some(outcome))
     }
     async fn execute(
         &self,

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Parser/catalog drift check against the pinned worker release and the
-production example catalog: the real Codex mismatch, the matching Claude pin,
+production example catalog: the real Codex and Claude mismatches,
 the happy path after a qualified change, and incompatible inputs."""
 import contextlib
+import copy
 import hashlib
 import importlib.util
 import io
@@ -12,17 +13,21 @@ import shutil
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
 SPEC = importlib.util.spec_from_file_location("observation_parsers", Path(__file__).with_name("check-observation-parsers.py"))
 CHECK = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(CHECK)
 
-# Observed on 2026-12-06: the live catalog authorizes the first, the worker computes the second.
+# The example catalog retains legacy pins; the selected bundle worker computes new digests.
 LEGACY_CODEX = "feadbbde6a051b5f839c6592b92f3fdf04b42a609a2beb14aef2e832f5373b22"
-RELEASE_CODEX = "cc88934723d19e09123b50bb5325f2b2cdb5bfbdd2cb8c306273e0292d066de3"
-CLAUDE = "9288a6738990e4f9c64681c523adb32dc0fb8178509be0506cfb78ce9a201c11"
+LAPTOP_CODEX = "a6855e88540d36fff894720f6ee66abd805689fdd7b4823f5ae4d272e343e901"
+RELEASE_CODEX = "5d59c8ee1e7674a548971fc859d215f41ffd26ff39b0cf33dbe7b5e5e6b31a0c"
+LEGACY_CLAUDE = "9288a6738990e4f9c64681c523adb32dc0fb8178509be0506cfb78ce9a201c11"
+CLAUDE = "b166876daf59f1971bb92f98a06e5da4cd69d34dc152c7e9a36314ea9d95614d"
+WORKER_REVISION = "21109e21f176d9572238534a095aedee7a842375"
 CODEX_ID, VERSION = "codex-rollout-67f0994", "0.0.1-engine"
-SELECTED_CLI = "0.166.0"
+SELECTED_CLI = "0.177.3"
 UNRELATED = hashlib.sha256(b"an unrelated parser build").hexdigest()
 
 
@@ -55,8 +60,9 @@ class ParserDriftTests(unittest.TestCase):
         return path
 
     def codex_catalog(self, *digests):
-        catalog = example_catalog()
-        legacy = parser_line(LEGACY_CODEX)
+        # Qualified Claude fixture keeps the Codex cases focused on Codex.
+        catalog = example_catalog().replace(LEGACY_CLAUDE, CLAUDE)
+        legacy = parser_line(LEGACY_CODEX, LAPTOP_CODEX)
         self.assertIn(legacy, catalog)
         return catalog.replace(legacy, parser_line(*digests))
 
@@ -69,17 +75,55 @@ class ParserDriftTests(unittest.TestCase):
 
     # ------------------------------------------------------------ check
 
-    def test_real_release_against_the_live_catalog_detects_codex_drift_and_the_claude_pin(self):
+    def test_runtime_catalog_checks_all_four_engine_versions_without_granting_authority(self):
+        release = CHECK.release(CHECK.DEFAULT_MANIFEST)
+        sources = []
+        for harness, provider in CHECK.CHECK_PROVIDERS.items():
+            parser = CHECK.as_ref(release["parsers"][harness]["parser"])
+            if harness in ("antigravity", "opencode"):
+                parser["version"] = "0.1.0"
+            sources.append(dict(harness=harness, provider=provider,
+                                parsers=[dict(parser=parser, category_claim=parser)]))
+        path = self.dir / "observation_catalog.json"
+        path.write_text(json.dumps(dict(sources=sources, warnings=[])))
+        code, data, err = self.run_check("check", "--catalog", str(path))
+        self.assertEqual(code, 1, err)
+        for h in ("antigravity", "opencode"):
+            row = data["harnesses"][h]
+            self.assertEqual(row["status"], "parser_drift")
+            self.assertIn("worker version 0.0.1-engine, catalog versions 0.1.0", row["drift"])
+            with self.assertRaises(CHECK.Refused):
+                CHECK.qualify(dict(harness=h), release, {}, self.dir)
+        self.assertEqual(data["harnesses"]["opencode"]["provider"], "ollama")
+        self.assertEqual(data["harnesses"]["antigravity"]["provider"], "google")
+        self.assertEqual(self.run_check("check", "--catalog", str(path), "--harness", "codex")[0], 0)
+        path.write_text(json.dumps(dict(observation_catalog=dict(sources=sources))))
+        self.assertEqual(self.run_check("check", "--catalog", str(path))[0], 2)
+
+    def test_laptop_worker_parser_must_be_in_the_catalog(self):
+        # Use the exact reference from the historical worker without fetching its archive.
+        release = CHECK.release(CHECK.DEFAULT_MANIFEST)
+        release["source_revision"] = "05b2ca9af3b95f723471131e47a7b1be6e66d89f"
+        release["parsers"]["codex"]["parser"] = (CODEX_ID, VERSION, LAPTOP_CODEX)
+        with patch.object(CHECK, "release", return_value=release):
+            for catalog, expected in ((example_catalog(), (0, "authorized")),
+                                      (self.codex_catalog(LEGACY_CODEX), (1, "parser_drift"))):
+                code, report, _ = self.run_check("--config", str(self.config(catalog, cli="0.166.0")),
+                                                 "check", "--harness", "codex")
+                self.assertEqual((code, report["harnesses"]["codex"]["status"]), expected)
+
+    def test_real_release_against_the_live_catalog_detects_codex_and_claude_drift(self):
         code, report, err = self.run_check("--config", str(self.config()), "check")
         self.assertEqual(code, 1, err)
-        self.assertEqual(report["worker_release"]["source_revision"], "e192de5cb5cfb46a35ae2fdf7c6b0f16bb4f945c")
+        self.assertEqual(report["worker_release"]["source_revision"], WORKER_REVISION)
         claude, codex = report["harnesses"]["claude"], report["harnesses"]["codex"]
-        self.assertEqual(claude["status"], "authorized")
+        self.assertEqual(claude["status"], "parser_drift")
+        self.assertEqual([p["digest"] for p in claude["catalog_parsers"]], [LEGACY_CLAUDE])
         self.assertEqual(claude["worker_parser"]["digest"], CLAUDE)
         self.assertEqual(codex["status"], "parser_drift")
         self.assertEqual(codex["worker_parser"], {"id": CODEX_ID, "version": VERSION, "digest": RELEASE_CODEX})
-        self.assertEqual([p["digest"] for p in codex["catalog_parsers"]], [LEGACY_CODEX])
-        self.assertIn("cc88934723d19e09 vs feadbbde6a051b5f", codex["drift"])
+        self.assertEqual([p["digest"] for p in codex["catalog_parsers"]], [LEGACY_CODEX, LAPTOP_CODEX])
+        self.assertIn(f"{RELEASE_CODEX[:16]} vs {LEGACY_CODEX[:16]}", codex["drift"])
         self.assertIn("reason parser", codex["consequence"])
         # The release's own capability artifact says it is not CLI-qualified.
         self.assertIn("synthetic", report["fixture_provenance"])
@@ -131,10 +175,11 @@ class ParserDriftTests(unittest.TestCase):
             with tarfile.open(CHECK.DEFAULT_MANIFEST.parent / manifest["archive"]) as src, \
                     tarfile.open(archive, "w:gz") as dst:
                 for name in ("normalize.rs", "framing.rs", "json.rs", "rows.rs", "formats/codex.rs",
-                             "formats/claude.rs", "formats/gemini.rs", "formats/opencode.rs"):
+                             "formats/claude.rs", "formats/gemini.rs", "formats/opencode.rs",
+                             "formats/antigravity.rs"):
                     self.add(dst, f"{CHECK.ENGINE}src/{name}", src.extractfile(f"{CHECK.ENGINE}src/{name}").read())
-                caps = src.extractfile(CHECK.ENGINE + "artifacts/capabilities.json").read()
-                self.add(dst, CHECK.ENGINE + "artifacts/capabilities.json", caps)
+                for name in (CHECK.ENGINE + "artifacts/capabilities.json", CHECK.HARNESS_CATALOG):
+                    self.add(dst, name, src.extractfile(name).read())
                 self.add(dst, *edit)
         manifest["archive_sha256"] = digest or hashlib.sha256(archive.read_bytes()).hexdigest()
         path = self.dir / "worker-candidate.json"
@@ -152,10 +197,12 @@ class ParserDriftTests(unittest.TestCase):
         code, _, err = self.run_check("--config", str(self.config()), "check", manifest=tampered)
         self.assertEqual(code, 2)
         self.assertIn("not the selected release", err)
-        drifted = self.release_copy(edit=(f"{CHECK.ENGINE}src/formats/codex.rs", b"// a later parser\n"))
-        code, _, err = self.run_check("--config", str(self.config()), "check", manifest=drifted)
-        self.assertEqual(code, 2)
-        self.assertIn("inconsistent", err)
+        for parser in ("codex", "antigravity"):
+            with self.subTest(parser=parser):
+                drifted = self.release_copy(edit=(f"{CHECK.ENGINE}src/formats/{parser}.rs", b"// a later parser\n"))
+                code, _, err = self.run_check("--config", str(self.config()), "check", manifest=drifted)
+                self.assertEqual(code, 2)
+                self.assertIn("inconsistent", err)
         reshaped = self.release_copy(edit=(f"{CHECK.ENGINE}src/normalize.rs", b"pub fn parser(&self) -> ArtifactRef {}\n"))
         code, _, err = self.run_check("--config", str(self.config()), "check", manifest=reshaped)
         self.assertEqual(code, 2)
@@ -182,7 +229,7 @@ class ParserDriftTests(unittest.TestCase):
             "schema_version": 1,
             "harness": "codex",
             "parser": {"id": CODEX_ID, "version": VERSION, "digest": digest},
-            "worker_source_revision": "e192de5cb5cfb46a35ae2fdf7c6b0f16bb4f945c",
+            "worker_source_revision": WORKER_REVISION,
             "cli": {"name": "codex", "version": SELECTED_CLI},
             "transcript": {"path": path.name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()},
             "model_attribution": {"models": list(models), "verified": True},
@@ -195,19 +242,73 @@ class ParserDriftTests(unittest.TestCase):
         out.write_text(json.dumps(record))
         return out
 
+    def test_codex_per_call_checks_every_distinct_total_against_the_native_last_call(self):
+        release = CHECK.release(CHECK.DEFAULT_MANIFEST)
+        release["parsers"]["codex"]["counter_basis"] = "native_message_call"
+        record = json.loads(self.record().read_text())
+        record["counter_semantics"]["counter_basis"] = "native_message_call"
+        path = self.dir / record["transcript"]["path"]
+        meta, model, _ = map(json.loads, path.read_text().splitlines())
+
+        def verify(rows):
+            data = "".join(json.dumps(row) + "\n" for row in rows).encode()
+            path.write_bytes(data)
+            record["transcript"]["sha256"] = CHECK.sha256(data)
+            return CHECK.qualify(record, release, {"codex": {SELECTED_CLI}}, self.dir)
+
+        def sample(n):
+            return dict(input_tokens=10*n, output_tokens=3*n, cached_input_tokens=2*n,
+                        cache_write_input_tokens=0, reasoning_output_tokens=n, total_tokens=13*n)
+
+        def usage(n):
+            info = dict(total_token_usage=sample(n), last_token_usage=sample(1), last_usage_includes_reasoning=True)
+            return {"type": "event_msg", "payload": {"type": "token_count", "info": info}}
+
+        duplicate = usage(1)
+        duplicate["payload"]["info"]["last_token_usage"] = None
+        rows = [meta, model, {"type": "event_msg", "payload": {"type": "token_count", "info": None}},
+                usage(1), duplicate, usage(2)]
+        self.assertEqual(verify(rows), "codex")
+        self.assertEqual(CHECK.transcript_facts("codex", path.read_bytes(), "native_message_call")["message_usage"], 2)
+        for case in [rows[:3], [meta, model, usage(2)], rows + [usage(1)], [meta, *rows],
+                     [meta, usage(1), model], rows + [{"type": "turn_context", "payload": {"model": "other"}}]]:
+            with self.assertRaises(CHECK.Refused):
+                verify(case)
+        for index, field, value in [
+                (0, "forked_from_id", "another"),
+                (3, "info.total_token_usage", None),
+                (3, "info.last_token_usage", None),
+                (5, "info.last_token_usage", None),
+                (5, "info.last_usage_includes_reasoning", False),
+                (5, "info.last_token_usage.cache_write_input_tokens", None),
+                (5, "info.last_token_usage.reasoning_output_tokens", 0),
+                (5, "info.total_token_usage.cached_input_tokens", 5),
+                (5, "info.total_token_usage.input_tokens", 2**64),
+                (5, "info.total_token_usage.total_tokens", 25),
+                (5, "info.total_token_usage.cache_write_input_tokens", False)]:
+            with self.subTest(index=index, field=field):
+                invalid = copy.deepcopy(rows)
+                obj = invalid[index]["payload"]
+                *keys, name = field.split(".")
+                for key in keys:
+                    obj = obj[key]
+                obj[name] = value
+                with self.assertRaises(CHECK.Refused):
+                    verify(invalid)
+
     def test_a_qualified_release_parser_is_added_beside_the_legacy_entry_with_a_rollback(self):
         code, change, err = self.run_check("--config", str(self.config()), "authorize",
                                            "--qualification", str(self.record()))
         self.assertEqual(code, 0, err)
         self.assertEqual(change["added_parser"]["digest"], RELEASE_CODEX)
-        self.assertEqual([p["digest"] for p in change["kept_parsers"]], [LEGACY_CODEX])
-        self.assertEqual(change["before"], parser_line(LEGACY_CODEX))
-        self.assertEqual(change["after"], parser_line(LEGACY_CODEX, RELEASE_CODEX))
+        self.assertEqual([p["digest"] for p in change["kept_parsers"]], [LEGACY_CODEX, LAPTOP_CODEX])
+        self.assertEqual(change["before"], parser_line(LEGACY_CODEX, LAPTOP_CODEX))
+        self.assertEqual(change["after"], parser_line(LEGACY_CODEX, LAPTOP_CODEX, RELEASE_CODEX))
         self.assertEqual(change["rollback"], change["before"])
         self.assertEqual(change["selected_cli_version"], SELECTED_CLI)
-        # The printed change is what makes `check` pass.
+        # The printed change makes the Codex check pass; Claude has its own drift.
         config = self.config(example_catalog().replace(change["before"], change["after"]))
-        self.assertEqual(self.run_check("--config", str(config), "check")[0], 0)
+        self.assertEqual(self.run_check("--config", str(config), "check", "--harness", "codex")[0], 0)
 
     def test_authorize_prints_a_complete_source_when_the_exact_pair_is_missing(self):
         qualifications = [self.record()]
@@ -289,6 +390,15 @@ class ParserDriftTests(unittest.TestCase):
         code, report, err = self.verify(self.page(self.event()))
         self.assertEqual(code, 0, err)
         self.assertEqual((report["fresh_events"], report["usage_events"], report["models"]), (1, 1, ["gpt-5.1-codex"]))
+
+    def test_accepted_usage_does_not_hide_fresh_gaps(self):
+        gap = self.event()
+        gap["record"]["body"]["kind"] = {"kind": "gap", "reason": "replay_unavailable"}
+        code, report, _ = self.verify(self.page(self.event()), self.page(gap))
+        self.assertEqual(code, 1)
+        self.assertEqual(report["problems"], ["fresh observations include a source gap"])
+        gap["recorded_at_ms"] = 999
+        self.assertEqual(self.verify(self.page(self.event(), gap))[0], 0)
 
     def test_stale_legacy_or_misattributed_observations_do_not_verify(self):
         cases = {

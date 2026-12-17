@@ -237,7 +237,7 @@ and owner review process.
 
 ## Supervisor History attachments (additive, for G8)
 
-Published schema digest: `sha256:f5fc207057a685f8684e41d34f7b79d7552194c32712b01364dae572e2e19a28`
+Published schema digest: `sha256:773c7819ad034b15b48f0682dfb03750f453a010dd115ab116b51782bd3372d4`
 (also in `schema.sha256`; `supervisor_turns` fails if the two diverge). Pin it.
 
 A supervisor `SupervisorItem` may carry `attachments` (0–4 items, schema
@@ -276,3 +276,42 @@ author generation is 0 and they carry no dispatch. Retained bounded-turn replies
 are migrated to posts with their original attachments and cursor positions;
 the historical examples and dispatch field remain readable. The retired reply
 request examples above describe historical data, not a mounted endpoint.
+
+
+## Task references in owner chat
+
+History items (owner and supervisor) optionally carry `task_references`:
+`{start, end, project_id, task_id, title}`. `start` and `end` are half-open
+UTF-16 indices into the unchanged `body`, suitable for JavaScript `slice`.
+Render unmatched slices as text and matched spans as links using the title as
+text content. Construct the task route using **both typed UUIDs** and the
+existing dashboard router. Never use message URLs, HTML, or Markdown targets
+as the destination; never insert body or title with `innerHTML`. If a title
+is empty, display the original reference text. Titles are capped at 256
+characters and at most 64 spans are returned, ordered without overlap.
+
+Recognized references are canonical UUIDs (case insensitive), unique prefixes
+of at least eight hexadecimal digits (compact or UUID-hyphenated), `#id`,
+`task:id`, `aq:id`, and `task:project-uuid/id`. Unqualified references must be
+unique across all bound projects, even in a project supervisor's chat. A
+qualified reference must match the stated project. Cross-project references
+carry the actual target project; unknown and ambiguous references stay text.
+
+Enrichment reads current tasks including retired tasks through the configured
+Graph adapter under the current Owner and binding fences. It requires a
+complete catalog, bounded to 64 projects, 4096 tasks, 200 tasks per Graph page,
+and 1.5 seconds. Any unavailable/malformed/truncated source discards all link
+enrichment for that read. History and its original body/digest remain readable.
+Omission means render plain text; it is not proof a task does not exist.
+Enrichment is also omitted if it would prevent a single message from fitting
+the history response byte limit.
+
+The owner chat renderer is in the separate aq-dashboard project. Its follow-up
+must accept the additive field in its pinned schema, render these spans with
+its existing task navigation, preserve unmatched text, and test Unicode offsets,
+title escaping, ambiguous references and navigation across projects.
+
+Scoped handoff draft: `e46cd336-c975-4103-9e8b-2718adcec774`, a child of
+`836ee9da-2137-488c-906e-fb90fa81aeaa` in aq-server. The attempt's
+`task.create.subtask` grant cannot file in aq-dashboard; the draft explicitly
+requests routing there. Dashboard rendering remains follow-up work.

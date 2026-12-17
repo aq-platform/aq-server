@@ -8,12 +8,82 @@ periodic digests stay separate. The terminal is read-only.
 The controller adopts a live tmux instance after restart, resumes a crashed CLI,
 and renews context at idle points. Settings control digest and delivery limits,
 crash-loop handling, context renewal, credential leases, and rolling retention.
+
+The supervisor limit `event_wake_interval_ms` sets the minimum interval between
+ordinary event inputs (default 600000 ms, maximum one week; 0 disables batching).
+The first event can wake immediately. Later pending events share the next bounded
+inline input, with continuation reads when the terminal or page limit is reached.
+Owner messages, central-supervisor replies and owner answers to supervisor
+questions bypass both this interval and the hourly input throttle at the next idle
+point. They can release pending events along with their input. Owner-only inputs
+do not move the event deadline. Escalation replies bypass even a full event
+page; a separate delivery cursor preserves the queued events. The deadline
+survives controller adoption.
+AQ-managed publication conflicts, launch closure and replacement evidence waits
+do not trigger inputs or hold findings in digests; their notices remain readable
+in the inbox. Holds needing a retry or publication decision still wake normally.
+
 Stop revokes credentials after proving tmux and the native UID's processes gone.
+
+Wake mail includes a bounded `task_context` snapshot for named tasks: current
+state and version, readiness holds and wake conditions, and the latest attempt,
+result and delivery states. The controller reads these through the session's
+`task.work` authority; unavailable or oversized snapshots are omitted. Task IDs
+are deduplicated across the page, with up to 32 UUIDs considered per message.
+`global.supervisor_limits.wake_task_context_max_bytes` bounds the serialized task facts
+across one wake (default 1,536 bytes, range 256–2,048); the terminal's input bound
+still applies. Tasks without an attempt can be resolved in project supervisor
+mail; global mail resolves the project from a recorded attempt.
+
+`global.supervisor_limits.document_max_bytes` bounds the supervisor document (default
+16,384 bytes). The general document size limit also applies.
 
 The global supervisor can also restart the AQ server itself (`server.restart`,
 to reload credentials read at startup) and deploy a merged commit
 (`server.deploy`). Both are off until the owner enables them in Settings and
 need the host program described in [host-control.md](host-control.md).
+
+## Session telemetry
+
+Use `aq run session.supervisor.telemetry --param 'conversation_id=<uuid>' --param 'limit:=50'`
+or invoke the same command through MCP. Owners and global supervisors may read
+any supervisor conversation. Project supervisors may read conversations in
+their own project. Supply the optional `session_id` to check the conversation's
+stable session identity.
+
+Events page forward by sequence. Reuse `next_after_sequence` as
+`after_sequence` while `has_more` is true, keeping the same filters. The optional
+`through_sequence` is inclusive. The time window uses Unix milliseconds
+`from_ms` (inclusive) and `until_ms` (exclusive). Transcript events can arrive
+after their timestamps, so poll by sequence for new observations. AQ retains
+the latest 10,000 events per conversation.
+
+- `wake_ready` includes each message's cause and enqueue time, plus the
+  controller's idle observation. Join `wake_delivered` and native turn/input
+  records by `wake_id`. A throttled message may later share a batch, so match its
+  ID against the messages in `wake_ready`. Delivery records a successful
+  terminal paste. Each exported event also has nullable `cause_at_ms` (Unix epoch
+  milliseconds): for `wake_ready`, the recorded enqueue time of the message
+  matching `wake_id`; for `wake_throttled`, its recorded cause time. Other events
+  and older wakes without that timestamp return null; AQ does not infer it.
+  Subtract it from the matching `wake_delivered.at_ms` to measure cause-to-dispatch
+  separately from delivery-to-turn and later intervals. No message bodies are
+  included.
+- Join turn, model and tool events by `cli_session_id` and `turn_id`, and match
+  tool boundaries by `tool_call_id`. A model span ends at the transcript's usage
+  timestamp. Its optional start is the prior observed turn, model or tool
+  boundary, so this window can include CLI overhead. For Claude, use the
+  latest usage snapshot per `request_id` when totaling tokens. Claude reports
+  cache tokens separately from its input count. Codex includes cache reads in
+  its input count. Unavailable counters and boundaries are absent or null.
+- `launch_started` and `launch_completed` bound the controller's pane startup.
+  Use `instance_id` to align these with native turn start, adoption, restart and
+  renewal. `digest_composed` with `wake_suppressed: true` identifies a composition
+  that produced no inbox message. A delivered digest carries its message ID.
+
+AQ captures runtime metadata and numeric usage from the supervisor controller and
+native transcripts. Coverage starts with the retained observations available to
+the updated controller and can vary by harness.
 
 ## Asking the owner
 
@@ -103,7 +173,7 @@ escalation and check its `transport_message_id` against the Discord channel.
 
 `scripts/supervisor-service-manager.py PRIVATE_CONFIG` is a trusted operator
 service with Docker access. It creates only scope-labelled
-`aq-ms1-supervisor-*` containers from a digest-pinned host image. Each has a
+`aq-supervisor-*` containers from a digest-pinned host image. Each has a
 read-only root filesystem, private writable workspace/home/tmp, private PID namespace, 0.5 CPU, 2 GiB memory, 512 processes, a distinct durable
 state volume, and no Docker socket. Routine reconciliation retains existing
 containers. The explicit upgrade command replaces a controller after a confirmed
@@ -276,15 +346,25 @@ task now. `task_id` lists that task's attempts, stopped ones included, and
 
 Each attempt carries:
 
-- `assessment`: `working`, `declared_wait`, `quiet`, `telemetry_missing` or
-  `ended`. It is computed from the observation ledger with the stall ladder's
-  windows (`windows` in the reply) and from declared waits only.
+- `assessment`: `working`, `declared_wait`, `telemetry_degraded`, `quiet`,
+  `running_unobserved`, `telemetry_missing` or `ended`. It is computed from
+  the observation ledger with the stall ladder's windows (`windows` in the
+  reply), from declared waits and, for missing telemetry only, from the
+  terminal peer's contact. `running_unobserved` means no provider telemetry
+  (none yet, or none within the grace window) while the terminal peer made
+  contact within the grace window: the worker still relays the attempt, so
+  this is a monitoring gap, not a stall. Do not cancel on it; check the
+  attempt's terminal or wait for its result. `telemetry_missing` means the
+  peer has not made contact within the grace window either.
 - `activity`: the ledger `state` and `reason`, `telemetry` (`fresh`,
-  `expired` or `missing`), last progress and observation times with their
-  ages, the terminal's last output time (`output_recent` when inside the
-  evidence window) and the terminal peer's last contact. Peer contact shows a
-  connected worker. It never counts as progress, and neither it nor terminal
-  output changes the assessment.
+  `expired` or `missing`), `observation_source` (a source is enrolled),
+  `observation_refusal` (the `reason` and `refused_at_ms` of a durable ingest
+  refusal of the newest source generation, such as `parser`, else null), last
+  progress and observation times with their ages, the terminal's last output
+  time (`output_recent` when inside the evidence window) and the terminal
+  peer's last contact with `peer_live`. Peer contact shows a connected worker.
+  It never counts as progress, and terminal output never changes the
+  assessment.
 - `declared_waits`: open agent waits and pending owner questions, with their
   due times. Neither the wait's predicate nor the question text is read.
 - `recovery`: stall ladder rung, nudge count and last nudge, the stop request,
@@ -540,6 +620,26 @@ delivery history. The same `operation_id` replays the first answer, and
 reusing it with a different request is refused. A refused call keeps no
 receipt, so retry it with the same ID.
 
+### Enqueue an existing pull request head
+
+`pull_request.enqueue` uses the same owner/global supervisor scope and audited
+intervention path as dequeue. Send `project_id`, `number`, and the full lowercase
+`expected_head_sha` in `params`, plus `operation_id` and `reason`, to
+`POST /api/v1/commands/pull_request.enqueue`. This explicitly requeues an existing
+published head after a dequeue and a retry that produced no changes; it does
+not push a commit or replace the original result's publication.
+
+The GitHub App installation needs repository Contents write permission for
+`enqueuePullRequest`, and Pull requests read access for the lookup. It must be
+installed on the project's repository. Permission refusals from either the
+lookup or mutation return `app_permission_missing` and are audited with that
+reason. Drafts return `pull_request_draft` before mutation. Closed or merged
+pull requests, changed heads, and branches without a merge queue are refused.
+The mutation also pins `expectedHeadOid`, guarding a head change after lookup.
+Automatic delivery continues using its own GraphQL enqueue path; it does not
+invoke this operator command. Successful receipts are retained in the existing
+command audit, and the same operation ID replays the answer.
+
 ### Reconcile obsolete merge queue runs
 
 When a queue rebuild leaves old runs waiting for runners, run
@@ -715,7 +815,17 @@ row.
   decision to answer. When a Git-granted result was merged outside AQ,
   the supervisor can attest the exact synced main and its passing CI. AQ
   verifies the retained head and settles through the delivery playbook once.
-  A running or queued publication returns `publication_in_flight`.
+  A running or queued publication returns `publication_in_flight`. Once the
+  exact result head is published, a queued publication request no dispatch
+  consumed and a duplicate publication of the same head no longer hold this
+  fence: AQ resolves each once and records it in
+  `retained_publication_stale_markers`. Nothing is pushed or launched again.
+  `playbook.driver.recover` lists a published result that is still held as an
+  `unresolved` entry of kind `delivery_publication_fence`, naming the task, the
+  result and the blocking marker. A project supervisor can run
+  `playbook.driver.recover`, `playbook.status` and `playbook.inspection.runs`
+  for its own project. Recovery covers only that project's results. The engine's
+  global recovery and held events stay with the owner and the global supervisor.
   See the [external delivery procedure](retained-local-integration.md#record-external-delivery-of-a-git-granted-result). A project
   supervisor acts only in its own project. The global supervisor can act when
   the project supervisor lacks the grant. Each path runs at

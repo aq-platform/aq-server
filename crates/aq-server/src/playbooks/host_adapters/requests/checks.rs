@@ -27,7 +27,8 @@ impl Service {
         }
         let cancellations = Cancellations::new(&self.namespace, &intent.id, &identity);
         cancellations.require_open(&mut tx).await?;
-        let check = RequestedCheck::new(operation, &self.namespace, &intent.input)?;
+        let namespace = self.execution_namespace();
+        let check = RequestedCheck::new(operation, &namespace, &intent.input)?;
         let source = self.bound_check_source(&mut tx, &check).await?;
         let source = match check.admit(ports.checks.as_deref(), source).await? {
             Ok(source) => source,

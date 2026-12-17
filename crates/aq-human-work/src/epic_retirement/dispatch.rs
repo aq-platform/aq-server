@@ -3,7 +3,8 @@
 //! The server supplies the reads (its Graph runtime and upstream schemas);
 //! everything an action reads is named by its registration, not its request.
 use super::settle::{
-    Close, ClosureReads, Decide, Evidence, GateRevision, Refusal, Registration, Restore,
+    Close, ClosureReads, Decide, Evidence, GateRevision, NEWER_CONTENT, Newer, Refusal,
+    Registration, Restore,
 };
 use super::{Register, Scope, owner_created, owner_registered};
 use serde_json::{Value, json};
@@ -42,6 +43,9 @@ pub trait Reads: Sync {
     /// An invalid request for a refusal (its reason is for the log), or an
     /// unavailable Graph for an inconsistent read.
     fn fail(&self, refusal: Option<Refusal>) -> Self::Error;
+    /// A restore refused because it would discard newer gate content; the
+    /// error names both revisions.
+    fn newer(&self, newer: Newer) -> Self::Error;
 }
 
 pub struct GraphReads<'a, R> {
@@ -122,14 +126,14 @@ pub async fn plan<R: Reads>(
             if snapshot["node"]["workspace_id"] != json!(at.workspace) {
                 return Err(r.fail(None));
             }
-            payload.plan(
-                &reg,
-                &epic,
-                GateRevision {
-                    tombstone: &tombstone,
-                    snapshot: &snapshot,
-                },
-            )
+            let gate = GateRevision {
+                tombstone: &tombstone,
+                snapshot: &snapshot,
+            };
+            match (payload.plan(&reg, &epic, gate), payload.newer(gate)) {
+                (Err(NEWER_CONTENT), Some(newer)) => return Err(r.newer(newer)),
+                (planned, _) => planned,
+            }
         }
         Action::Decide(payload) => {
             let [approval, cleanup, closure] = gates(r, at, &reg).await?;

@@ -4,7 +4,10 @@ use anyhow::{Context, bail};
 use serde::de::DeserializeOwned;
 use std::collections::{BTreeMap, BTreeSet};
 
-const PAGE_SIZE: usize = 100;
+// Full repository objects make even ten Actions runs exceed 100 KB. Keep
+// each response below that upstream body cap without lowering the search bound.
+const PAGE_SIZE: usize = 5;
+const RUN_MAX_PAGES: usize = 1000 / PAGE_SIZE;
 const MAX_PAGES: usize = 10;
 pub(super) const QUEUE_PREFIX: &str = "gh-readonly-queue/";
 pub(super) const FRESHNESS: std::time::Duration = std::time::Duration::from_secs(30);
@@ -157,7 +160,7 @@ impl<G: Gh> Forge<G> {
         for status in ACTIVE {
             let mut seen = BTreeSet::new();
             let mut total = None;
-            for page in 1..=MAX_PAGES {
+            for page in 1..=RUN_MAX_PAGES {
                 let http = self.get(&format!(
                     "actions/runs?event=merge_group&status={status}&per_page={PAGE_SIZE}&page={page}"
                 )).await?;
@@ -165,7 +168,7 @@ impl<G: Gh> Forge<G> {
                     http.decode(&format!("{status} workflow run inventory page {page}"))?;
                 // Filtered Actions searches return at most 1,000 records.
                 ensure!(
-                    reply.total_count < PAGE_SIZE * MAX_PAGES
+                    reply.total_count < PAGE_SIZE * RUN_MAX_PAGES
                         && *total.get_or_insert(reply.total_count) == reply.total_count,
                     "GitHub workflow run inventory is capped or changed between pages"
                 );
@@ -198,7 +201,7 @@ impl<G: Gh> Forge<G> {
                     break;
                 }
                 ensure!(
-                    http.has_next() && page < MAX_PAGES && seen.len() == page * PAGE_SIZE,
+                    http.has_next() && page < RUN_MAX_PAGES && seen.len() == page * PAGE_SIZE,
                     "GitHub workflow run inventory is incomplete"
                 );
             }

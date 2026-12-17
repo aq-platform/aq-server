@@ -12,20 +12,37 @@ pub enum Delivery {
     Required,
     NotRequired,
 }
+/// Publication may deliver evidence while acceptance criteria remain open.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryDisposition {
+    #[default]
+    CompleteTask,
+    EvidenceOnly,
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Body {
     schema_version: u32,
     kind: String,
     delivery: Delivery,
+    #[serde(default)]
+    disposition: DeliveryDisposition,
 }
 /// The retained policy body, or None when this policy does not apply.
 pub fn parse(body: &str) -> Option<Delivery> {
+    Some(parse_body(body)?.delivery)
+}
+/// Disposition is bound by the same retained policy artifact as delivery.
+pub fn disposition(body: &str) -> Option<DeliveryDisposition> {
+    Some(parse_body(body)?.disposition)
+}
+fn parse_body(body: &str) -> Option<Body> {
     if body.len() > MAX_BODY {
         return None;
     }
     let b: Body = serde_json::from_str(body).ok()?;
-    (b.schema_version == 1 && b.kind == KIND).then_some(b.delivery)
+    (b.schema_version == 1 && b.kind == KIND).then_some(b)
 }
 
 /// Facts the gate reads, gathered by the server.
@@ -190,4 +207,21 @@ mod tests {
             assert_eq!(parse(body), None, "{body}");
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn delivery_disposition_is_explicit_and_defaults_to_task_completion() {
+    let body = r#"{"schema_version":1,"kind":"aq.default-completion.v1","delivery":"required"}"#;
+    assert_eq!(disposition(body), Some(DeliveryDisposition::CompleteTask));
+    let evidence = body.replace("required\"", "required\",\"disposition\":\"evidence_only\"");
+    assert_eq!(
+        disposition(&evidence),
+        Some(DeliveryDisposition::EvidenceOnly)
+    );
+    assert_eq!(parse(&evidence), Some(Delivery::Required));
+    assert_eq!(
+        disposition(&evidence.replace("evidence_only", "unknown")),
+        None
+    );
 }

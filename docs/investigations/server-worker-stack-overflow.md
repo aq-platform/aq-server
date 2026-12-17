@@ -13,7 +13,7 @@ workload in the test suite and measuring it.
 
 ## The production build is unoptimized
 
-`.github/workflows/server-image.yml` builds the aq-ms1 server image with
+`.github/workflows/server-image.yml` builds the aq server image with
 `CARGO_PROFILE: ci-image`: workspace crates at opt-level 0. At opt-level 0 every
 async function's `poll` frame reserves stack for each future it creates before
 awaiting it, so frames are as large as in a debug build. The same scenario in a

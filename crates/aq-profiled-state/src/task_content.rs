@@ -70,6 +70,22 @@ pub fn rebased(
     original: &Value,
     current: &TaskContext,
 ) -> Option<TaskRevision> {
+    (completion_change(pinned, original, current)? == CompletionChange::Metadata)
+        .then(|| current.revision.clone())
+}
+
+/// Only a verified merge may use the second case, after Graph confirms readiness.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CompletionChange {
+    Metadata,
+    AddedPrerequisites,
+}
+
+pub fn completion_change(
+    pinned: &TaskRevision,
+    original: &Value,
+    current: &TaskContext,
+) -> Option<CompletionChange> {
     let now = &current.revision;
     let raw = &current.context;
     if now.workspace_id != pinned.workspace_id
@@ -88,8 +104,20 @@ pub fn rebased(
     }
     let root = pinned.task_id.to_string();
     let before = of_snapshot(original, pinned)?;
-    let after = of(&root, &raw["node"], raw["edges"].as_array()?)?;
-    (before == after).then(|| now.clone())
+    let mut after = of(&root, &raw["node"], raw["edges"].as_array()?)?;
+    if before == after {
+        return Some(CompletionChange::Metadata);
+    }
+    if original["coverage"]["status"] != "complete" {
+        return None;
+    }
+    // Drop only new incoming blocks edges. Every original edge must still
+    // exist, and every other part of the assignment must match.
+    let prior = before["edges"].as_array()?;
+    after["edges"].as_array_mut()?.retain(|edge| {
+        edge[0] != "blocks" || edge[2] != root || edge[1] == root || prior.contains(edge)
+    });
+    (before == after).then_some(CompletionChange::AddedPrerequisites)
 }
 
 #[cfg(test)]
@@ -222,6 +250,31 @@ mod tests {
             None,
             "a changed edge type"
         );
+    }
+
+    #[test]
+    fn only_additions_can_wait_for_prerequisite_completion() {
+        let classify =
+            |node, edges| completion_change(&pinned(), &snapshot(), &current(node, edges));
+        let extra = edge(11, 4, 2, "blocks");
+        let mut edges = dependency();
+        edges.push(extra.clone());
+        assert_eq!(
+            classify(raw_node(3, 3), edges.clone()),
+            Some(CompletionChange::AddedPrerequisites)
+        );
+        let mut partial = snapshot();
+        partial["coverage"]["status"] = json!("partial");
+        assert_eq!(
+            completion_change(&pinned(), &partial, &current(raw_node(3, 3), edges.clone())),
+            None
+        );
+        assert_eq!(classify(raw_node(3, 3), vec![extra]), None);
+        let mut edited = raw_node(3, 3);
+        edited["acceptance_criteria"] = json!("New criteria");
+        assert_eq!(classify(edited, edges.clone()), None);
+        edges.push(edge(12, 5, 2, "relates_to"));
+        assert_eq!(classify(raw_node(3, 3), edges), None);
     }
 
     #[test]

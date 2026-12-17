@@ -973,3 +973,37 @@ async fn scoped_supervisor_review_defers_to_concurrent_publication() {
     );
     assert_eq!(c.held.env.writes.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn settings_changed_after_review_acceptance_do_not_hold_automatic_delivery() {
+    let c = Box::pin(Case::new()).await;
+    let shown = c.inspect().await;
+    // Change settings after the explicit review mutation records its receipt,
+    // before the separate automatic completion owner checks first dispatch.
+    sqlx::raw_sql(
+        "CREATE FUNCTION change_settings_after_review() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN UPDATE project_execution_bindings SET revision=revision+1
+        WHERE project_id=(NEW.receipt#>>'{basis,identity,project_id}')::uuid;
+        RETURN NEW; END $$;
+        CREATE TRIGGER change_settings_after_review AFTER INSERT ON reviewed_revision_deliveries
+        FOR EACH ROW EXECUTE FUNCTION change_settings_after_review();",
+    )
+    .execute(&c.pool)
+    .await
+    .unwrap();
+    let (status, answer) = c.accept(c.review(&shown)).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["settlement"]["disposition"], "confirmed", "{answer}");
+    let current: i64 =
+        sqlx::query_scalar("SELECT revision FROM project_execution_bindings WHERE project_id=$1")
+            .bind(c.id.project_id)
+            .fetch_one(&c.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        current as u64,
+        shown["basis"]["project_revision"].as_u64().unwrap() + 1
+    );
+    assert!(!c.held.env.holds_task().await);
+    assert_eq!(c.held.env.writes.load(Ordering::SeqCst), 1);
+}

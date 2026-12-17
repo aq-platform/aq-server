@@ -1,4 +1,6 @@
 mod common;
+#[path = "selection/model_capabilities.rs"]
+mod model_capabilities;
 use aq_profiles::roles::Confinement;
 use aq_profiles::{ExecutionConfinement, FallbackReason, UnknownCostPolicy};
 use aq_selection::*;

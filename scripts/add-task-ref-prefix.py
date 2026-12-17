@@ -21,7 +21,7 @@ to retain a starting commit under the new generation, as after onboarding.
 
 Like bind-project.py it talks to the server's owner HTTP API (--server, else
 AQ_DEV_SERVER_URL) and to aq-git in the stack's aq-git container (--stack, else
-COMPOSE_PROJECT_NAME, else aq-ms1). Without --apply it only reads.
+COMPOSE_PROJECT_NAME, else aq). Without --apply it only reads.
 """
 import argparse
 import hashlib
@@ -95,7 +95,7 @@ def main(argv=None):
     parser.add_argument("project", type=lambda text: str(uuid.UUID(text)))
     parser.add_argument("--apply", action="store_true", help="replace the aq-git binding and save the server binding")
     parser.add_argument("--server", default=os.environ.get("AQ_DEV_SERVER_URL", "http://127.0.0.1:28080"))
-    parser.add_argument("--stack", default=os.environ.get("COMPOSE_PROJECT_NAME", "aq-ms1"))
+    parser.add_argument("--stack", default=os.environ.get("COMPOSE_PROJECT_NAME", "aq"))
     args = parser.parse_args(sys.argv[1:] if argv is None else argv)
     try:
         return run(args)

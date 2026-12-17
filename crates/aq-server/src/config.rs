@@ -39,6 +39,19 @@ pub struct Config {
         deserialize_with = "crate::intelligence::config::deserialize_registry"
     )]
     pub intelligence: Option<std::sync::Arc<crate::intelligence::config::LoadedRegistry>>,
+    /// Optional exact, existing AG bundle qualification for the additional
+    /// native terminal recipe. The headless adapter remains independently valid.
+    #[cfg(feature = "provider_records")]
+    #[serde(default)]
+    pub antigravity_native_terminal_for: Option<aq_selection::ArtifactRef>,
+    /// Spec 0022 §2: the registry and definitions generated from provider
+    /// records, rebuilt at the admission fence. Never configured.
+    #[cfg(feature = "provider_records")]
+    #[serde(skip)]
+    pub provider_records: crate::provider_records::Live,
+    #[cfg(feature = "provider_records")]
+    #[serde(skip)]
+    pub(crate) provider_cutover: crate::provider_records::LegacySections,
     #[serde(
         default,
         deserialize_with = "crate::profiled_execution::config::deserialize"
@@ -116,6 +129,9 @@ pub enum Environment {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
+    /// One discovery and catalog overlay, shared by human routes and the bridge.
+    #[serde(skip)]
+    pub(crate) plugins: std::sync::OnceLock<crate::plugin_assets::Startup>,
     #[serde(default = "default_plugins_dir")]
     pub plugins_dir: PathBuf,
     #[serde(default = "default_state_root")]
@@ -171,6 +187,8 @@ impl Default for EnrollmentConfig {
 pub struct WorkersConfig {
     pub heartbeat_interval_secs: u64,
     pub offline_after_secs: u64,
+    /// Initial global.stall_limits.harness_silence_secs; stored Settings take precedence.
+    pub harness_silence_secs: u64,
     /// `[workers.heartbeat_log]`: rolling deletion of the heartbeat log.
     pub heartbeat_log: aq_row_retention::HeartbeatLog,
     /// `[workers.registration_history]`: the same for the native registration history.
@@ -185,6 +203,7 @@ impl Default for WorkersConfig {
         Self {
             heartbeat_interval_secs: 15,
             offline_after_secs: 60,
+            harness_silence_secs: aq_stall_ladder::policy::DEFAULT_SILENCE_BOUND_SECS,
             heartbeat_log: Default::default(),
             registration_history: Default::default(),
             install: Default::default(),
@@ -221,6 +240,16 @@ pub enum ConfigError {
 
 /// Reads and validates `vault_dir/config.toml`.
 pub fn load(vault_dir: &Path) -> Result<Config, ConfigError> {
+    load_inner(vault_dir, false)
+}
+
+/// Leave cutover sections unread until startup can check the database marker.
+#[cfg(feature = "provider_records")]
+pub fn load_for_start(vault_dir: &Path) -> Result<Config, ConfigError> {
+    load_inner(vault_dir, true)
+}
+
+fn load_inner(vault_dir: &Path, defer_provider_sections: bool) -> Result<Config, ConfigError> {
     let path = vault_dir.join("config.toml");
     let text = std::fs::read_to_string(&path).map_err(|source| ConfigError::Read {
         path: path.clone(),
@@ -230,11 +259,31 @@ pub fn load(vault_dir: &Path) -> Result<Config, ConfigError> {
         let (key, reason) = (key.to_string(), reason.to_string());
         return Err(ConfigError::Invalid { path, key, reason });
     }
-    let mut config: Config = toml::from_str(&text).map_err(|e| ConfigError::Parse {
+    let parse_error = |e: toml::de::Error| ConfigError::Parse {
         path: path.clone(),
         message: e.to_string(),
-    })?;
-    validate(&config).map_err(|(key, reason)| ConfigError::Invalid { path, key, reason })?;
+    };
+    #[cfg(feature = "provider_records")]
+    let mut config: Config = if defer_provider_sections {
+        let mut table: toml::Table = text.parse().map_err(parse_error)?;
+        let legacy = crate::provider_records::LegacySections::extract(&mut table);
+        let mut config: Config = table.try_into().map_err(parse_error)?;
+        config.provider_cutover = legacy;
+        config
+    } else {
+        toml::from_str(&text).map_err(parse_error)?
+    };
+    #[cfg(not(feature = "provider_records"))]
+    let mut config: Config = toml::from_str(&text).map_err(parse_error)?;
+    let invalid = |(key, reason)| ConfigError::Invalid {
+        path: path.clone(),
+        key,
+        reason,
+    };
+    validate(&config).map_err(&invalid)?;
+    if !defer_provider_sections {
+        validate_quota_accounts(&config, config.intelligence.as_deref()).map_err(invalid)?;
+    }
     config.server.vault_dir = vault_dir.to_path_buf();
     Ok(config)
 }
@@ -319,6 +368,10 @@ fn validate_workers(c: &Config) -> Result<(), (String, String)> {
             c.workers.heartbeat_interval_secs,
         ),
         ("workers.offline_after_secs", c.workers.offline_after_secs),
+        (
+            "workers.harness_silence_secs",
+            c.workers.harness_silence_secs,
+        ),
     ] {
         if v < 1 {
             return invalid(key, "must be at least 1".into());
@@ -361,21 +414,30 @@ fn validate_runtime_requirements(c: &Config) -> Result<(), (String, String)> {
     }
     let mut quota_accounts = std::collections::BTreeSet::new();
     for source in &c.provider_quota {
-        if !source.validate()
-            || !quota_accounts.insert((&source.provider_id, &source.account_ref))
-            || (source.snapshot_file.is_none()
-                && !c.intelligence.as_ref().is_some_and(|inventory| {
-                    inventory.credentials.iter().any(|account| {
-                        account.provider == source.provider_id
-                            && account.account_reference == source.account_ref
-                    })
-                }))
+        if !source.validate() || !quota_accounts.insert((&source.provider_id, &source.account_ref))
         {
             return invalid(
                 "provider_quota",
                 "invalid, duplicate, or unconfigured quota account".into(),
             );
         }
+    }
+    Ok(())
+}
+pub(crate) fn validate_quota_accounts(
+    c: &Config,
+    registry: Option<&crate::intelligence::config::LoadedRegistry>,
+) -> Result<(), (String, String)> {
+    if c.provider_quota.iter().any(|source| {
+        source.snapshot_file.is_none()
+            && !registry.is_some_and(|inventory| {
+                inventory.credentials.iter().any(|account| {
+                    account.provider == source.provider_id
+                        && account.account_reference == source.account_ref
+                })
+            })
+    }) {
+        return invalid("provider_quota", "unconfigured quota account".into());
     }
     Ok(())
 }
@@ -481,9 +543,16 @@ mod tests {
             templates: None,
             #[cfg(feature = "project_environments")]
             environment_base: None,
+            #[cfg(feature = "provider_records")]
+            antigravity_native_terminal_for: None,
+            #[cfg(feature = "provider_records")]
+            provider_records: Default::default(),
+            #[cfg(feature = "provider_records")]
+            provider_cutover: Default::default(),
             format_version: 1,
             environment: env,
             server: ServerConfig {
+                plugins: Default::default(),
                 plugins_dir: default_plugins_dir(),
                 state_root: default_state_root(),
                 vault_dir: PathBuf::new(),

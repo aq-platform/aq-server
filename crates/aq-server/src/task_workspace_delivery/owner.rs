@@ -399,7 +399,7 @@ async fn record_checks(
     Ok(())
 }
 
-async fn record_target(
+pub(super) async fn record_target(
     db: &mut PgConnection,
     plan: &Plan,
     source: &Source,

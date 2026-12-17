@@ -1,0 +1,15 @@
+{
+  "commands": {
+    "ext.example.lookup": {
+      "purpose": "Disposable dashboard acceptance lookup.",
+      "input": {
+        "reference": "Reference to look up."
+      },
+      "outcomes": {
+        "ok": "Fixture title.",
+        "refused": "Lookup refused."
+      }
+    }
+  },
+  "events": {}
+}

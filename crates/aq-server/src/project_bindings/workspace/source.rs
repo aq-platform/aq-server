@@ -50,14 +50,9 @@ async fn configured_head(
     task: Uuid,
     purpose: Purpose,
 ) -> Result<String> {
-    let cfg = s
-        .config
-        .profiled_execution
-        .as_ref()
-        .ok_or_else(unavailable)?;
     let project = target.binding.project_id;
-    let policy = cfg
-        .project_policy_record(project)
+    let policy = crate::profiled_execution::config::effective::record(s, &s.store.pool, project)
+        .await
         .map_err(|_| unavailable())?;
     if !policy.enabled {
         return Err(unavailable());
@@ -113,7 +108,7 @@ async fn named_head(
         generation: target.binding.repository_binding_generation,
     };
     let now = || (s.clock)().timestamp_millis().max(0) as u64;
-    if crate::profiled_execution::delivery_enrolled(s, project, _task) {
+    if crate::profiled_execution::delivery_enrolled(s, project, _task).await? {
         use aq_delivery::main_sync::{MainFollower, Scope};
         let scope = Scope::new(project, repo.id, repo.generation, reference);
         // The main sync loop keeps this record; a request refreshes a stale one.

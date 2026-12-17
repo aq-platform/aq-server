@@ -366,7 +366,8 @@ fn explicit_interactive_policy_three_has_no_lease_ceiling_and_refuses_zero() {
     assert!(policy.validate_for_manifest(&manifest).is_err());
     manifest.terminal.input_enabled = true;
     manifest.harness.harness = aq_session_protocol::Text::new("codex").unwrap();
-    manifest.harness.cli_version = aq_session_protocol::Text::new("0.166.0").unwrap();
+    manifest.harness.cli_version =
+        aq_session_protocol::Text::new(aq_harness_catalog::CODEX_CLI_VERSION).unwrap();
     assert!(
         policy.validate_for_manifest(&manifest).is_err(),
         "input flag alone is not this factory"
@@ -489,4 +490,66 @@ fn long_delivery_is_explicit_and_keeps_original_clock_bounds_and_contract() {
         serde_json::to_string(&aq_admission::preparation_v2::long_contract_artifact().unwrap())
             .unwrap()
     );
+}
+
+#[test]
+fn credential_free_ollama_accepts_only_the_empty_endpoint_store() {
+    let c = ollama_case();
+    c.execution
+        .validate_for(&c.prepare, &c.accepted, &c.accept, &c.proposal)
+        .unwrap();
+    let offered = &c.proposal.original.offered.offer;
+    assert!(offered.manifest.credentials.is_empty());
+    let endpoint = &c.accepted.lease.materials[0];
+    assert!(endpoint.validate_offer(offered, 1600).is_err());
+    endpoint.validate_prepared_offer(offered, 1600).unwrap();
+    endpoint
+        .verify_material(&offered.binding, b"{}", 1600)
+        .unwrap();
+    assert!(
+        endpoint
+            .verify_material(&offered.binding, b"xx", 1600)
+            .is_err()
+    );
+    for wrong in ["purpose", "digest", "bytes", "profile", "provider"] {
+        let mut invalid = c.accepted.clone();
+        let material = &mut invalid.lease.materials[0];
+        match wrong {
+            "purpose" => {
+                material.purpose = aq_admission::Label::new("model-authentication").unwrap()
+            }
+            "digest" => material.material_digest = Digest::of(b"xx"),
+            "bytes" => material.material_bytes = 3,
+            "profile" => material.credential_profile = reference("other"),
+            _ => material.provider = aq_admission::Label::new("openai").unwrap(),
+        }
+        assert!(
+            material.validate_prepared_offer(offered, 1600).is_err(),
+            "{wrong}"
+        );
+        assert!(
+            invalid.validate_for(&c.accept, &c.proposal).is_err(),
+            "{wrong}"
+        );
+    }
+}
+
+#[test]
+fn ollama_rejects_an_otherwise_valid_login_backed_manifest() {
+    use aq_session_protocol::{SecretRef, Validate};
+    let c = ollama_case();
+    let mut offer = c.proposal.original.offered.offer;
+    let mut lease = c.accepted.lease.materials[0].clone();
+    offer.manifest.credentials.push(SecretRef {
+        credential_profile: lease.credential_profile.clone(),
+        purpose: Text::new("model-authentication").unwrap(),
+    });
+    offer.binding.launch_manifest_digest =
+        aq_session_protocol::canonical_digest(&offer.manifest).unwrap();
+    lease.binding = offer.binding.clone();
+    lease.purpose = aq_admission::Label::new("model-authentication").unwrap();
+    lease.material_digest = Digest::of(b"xx");
+    offer.validate().unwrap();
+    lease.validate().unwrap();
+    assert!(lease.validate_prepared_offer(&offer, 1600).is_err());
 }

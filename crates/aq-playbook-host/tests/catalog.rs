@@ -185,3 +185,6 @@ async fn active_artifacts_read_the_selected_definition_and_omit_unknown_bindings
     assert_eq!(active["current-binding"], common::artifact());
     owner.call(Request::Stop, DEADLINE).await.unwrap();
 }
+
+#[path = "catalog/plugins.rs"]
+mod plugins;
