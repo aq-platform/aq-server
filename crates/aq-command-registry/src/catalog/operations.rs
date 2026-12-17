@@ -209,7 +209,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     owner_write(
         "attempt.settle_external",
         "attempt.settle_external",
-        "Release a finished retained attempt whose indeterminate or unpublished result is intact on the exact latest synced main SHA. Records the reason and leaves task completion to task.complete. Human review and owner checkpoints keep their holds",
+        "Settle a finished retained attempt from an exact verified PR merge, completing its task even when published or held by delivery policy. For indeterminate or unpublished results intact on the latest synced main, release the claim for task.complete. Human review and owner checkpoints keep their holds",
         post_route(
             "/api/execution/attempts/{id}/external-settlement",
             &[("id", "attempt_id")],

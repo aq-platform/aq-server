@@ -69,6 +69,10 @@ pub trait DeliverySettlement: Send + Sync {
     async fn merged_elsewhere(&self, _result: Uuid, _owner: Uuid) -> Result<bool> {
         Ok(false)
     }
+    /// Report a verified merge that normal settlement cannot complete, once per result.
+    async fn unsettled_merge(&self, _task: Uuid, _result: Uuid, _now_ms: i64) -> Result<()> {
+        Ok(())
+    }
     /// End interrupted results whose source custody could not be established in time.
     async fn release_unavailable_source(&self, _owner: Uuid) -> Result<Vec<Uuid>> {
         Ok(Vec::new())
