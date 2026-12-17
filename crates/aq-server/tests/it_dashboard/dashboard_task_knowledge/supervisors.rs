@@ -90,6 +90,108 @@ async fn supervisor_single_create_and_credential_denials() {
     assert_eq!(x.posts().len(), 1);
 }
 
+#[cfg(feature = "project_environments")]
+#[tokio::test]
+async fn supervisor_task_create_keeps_postgres_required_through_graph_replay() {
+    let x = setup().await;
+    let token = supervisor_token(&x).await;
+    let request = |id: Uuid| {
+        action(
+            "task.create",
+            Subject::Project(x.project(), "1"),
+            json!({
+                "operation_id":id,"expected_project_revision":"1","title":"PostgreSQL verifier",
+                "body":"","acceptance_criteria":"","labels":[],"task_state":"active",
+                "workspace":[{"service":"postgres"}]
+            }),
+        )
+    };
+    let (status, refused) = machine(
+        &x,
+        &token,
+        "/api/v1/actions",
+        Some(&request(Uuid::new_v4())),
+    )
+    .await;
+    assert_eq!(status, 200, "{refused}");
+    assert_eq!(refused["data"]["disposition"], "rejected");
+    assert_eq!(refused["data"]["reason"], "workspace_service_unavailable");
+    assert!(x.posts().is_empty(), "the verifier must not become ready");
+
+    let pool = x.f.db.pool().await;
+    let template = format!("sha256:{}", "9".repeat(64));
+    sqlx::query(
+        "INSERT INTO environment_versions(environment_id,version,project_id,template_digest,image,provides)
+         VALUES('confined-worktree','2',$1,$2,'registry.example/fixture@'||$2,'[\"postgres\"]')",
+    )
+    .bind(x.project())
+    .bind(&template)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let catalog = aq_server::profiled_execution::definitions::catalog(&x.f.state, &pool)
+        .await
+        .unwrap();
+    let environment = catalog.admitted_for_nodes()[0].definition.clone();
+    sqlx::query(
+        "INSERT INTO intelligence_node_snapshots(node_id,boot_id,sequence,revision,snapshot)
+         VALUES($1,$2,1,1,$3)",
+    )
+    .bind(x.f.node.node_id)
+    .bind(x.f.node.boot_id)
+    .bind(json!({
+        "expires_at_ms": (x.f.state.clock)().timestamp_millis() + 60_000,
+        "harnesses": [{"environment":environment}]
+    }))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let id = Uuid::new_v4();
+    let create = request(id);
+    x.reply(200, change_set(vec![node(id, x.workspace(), "task", 1)]));
+    x.graph.timeout_after_commit.store(true, Ordering::SeqCst);
+    {
+        let pending = machine(&x, &token, "/api/v1/actions", Some(&create));
+        tokio::pin!(pending);
+        tokio::select! {
+            _ = x.graph.committed.notified() => {},
+            result = &mut pending => panic!("request ended before Graph committed: {result:?}"),
+        }
+        let staged: Value = sqlx::query_scalar(
+            "SELECT requirements FROM task_workspace_creations WHERE task_id=$1 AND dashboard_operation_id=$1",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(staged, json!(["Postgres"]));
+        tokio::time::pause();
+        tokio::time::advance(std::time::Duration::from_secs(3)).await;
+        tokio::time::resume();
+        let (status, unknown) = pending.await;
+        assert_eq!(status, 202, "{unknown}");
+        assert_eq!(unknown["data"]["disposition"], "unknown");
+    }
+    let (status, recovered) = machine(&x, &token, &format!("/api/v1/operations/{id}"), None).await;
+    assert_eq!(status, 200, "{recovered}");
+    assert_eq!(recovered["data"]["disposition"], "confirmed");
+    let resources: (bool, Vec<String>) = sqlx::query_as(
+        "SELECT EXISTS(SELECT 1 FROM task_workspace_creations WHERE task_id=$2),
+                ARRAY(SELECT service FROM task_workspace_services WHERE home_project_id=$1 AND task_id=$2)",
+    )
+    .bind(x.project())
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(resources, (false, vec!["postgres".into()]));
+    let (_, replay) = machine(&x, &token, "/api/v1/actions", Some(&create)).await;
+    assert_eq!(replay["data"], recovered["data"]);
+    assert_eq!(x.posts().len(), 2);
+    assert_eq!(x.posts()[0], x.posts()[1]);
+}
+
 #[tokio::test]
 async fn graph_create_counts_parent_edges_at_atomic_limit() {
     let x = setup().await;
