@@ -6,12 +6,19 @@ use uuid::Uuid;
 
 pub const UNSUPPORTED: &str = "workspace_expansion_worker_unsupported";
 #[cfg(feature = "project_environments")]
-pub fn hosted_environment(allowed: &[String]) -> &'static str {
+pub fn hosted_environment(allowed: &[String], metadata: &Value) -> &'static str {
     // Existing bindings keep their pinned version. The owner explicitly
     // replaces @2 with @3 to use the repaired identity.
     const ORIGINAL: &str = "postgres17-canary@2";
     const REPAIRED: &str = "postgres17-canary@3";
-    if allowed.iter().any(|e| e == REPAIRED) && !allowed.iter().any(|e| e == ORIGINAL) {
+    let desktop_pg = aq_environments::hosted::DESKTOP_PG_ENVIRONMENT;
+    if allowed.iter().any(|e| e == desktop_pg)
+        && aq_project_policy::environments::needs(metadata)
+            .iter()
+            .any(|need| need == "desktop-pg")
+    {
+        desktop_pg
+    } else if allowed.iter().any(|e| e == REPAIRED) && !allowed.iter().any(|e| e == ORIGINAL) {
         REPAIRED
     } else {
         ORIGINAL
