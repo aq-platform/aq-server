@@ -22,6 +22,7 @@ async fn capture_policy_is_pinned_and_waiver_is_exact() {
         "1"
     );
     assert_eq!(detail["data"]["assessment"]["evidence"]["satisfied"], false);
+    assert_feed_matches_detail(&app, &root).await;
     let path = format!("/api/v1/results/{}/evidence-waivers", report.report_id);
     let bad = json!({"operation_id":Uuid::new_v4(),"expected_version":"1","revision":receipt.report_digest.as_str(),"requirement_id":"desktop","policy_revision":"2","reason":"Owner waiver"});
     assert_eq!(
@@ -35,6 +36,7 @@ async fn capture_policy_is_pinned_and_waiver_is_exact() {
     );
     let (_, detail) = send(&app, "GET", &root, Value::Null).await;
     assert_eq!(detail["data"]["assessment"]["evidence"]["satisfied"], true);
+    assert_feed_matches_detail(&app, &root).await;
     assert_eq!(detail["data"]["assessment"]["acceptance"], "unreviewed");
     let duplicate = json!({"operation_id":Uuid::new_v4(),"expected_version":detail["data"]["assessment"]["version"],"revision":receipt.report_digest.as_str(),"requirement_id":"desktop","policy_revision":"1","reason":"Second waiver cannot replace immutable decision"});
     let (code, refused) = send(&app, "POST", &path, duplicate).await;
@@ -54,6 +56,11 @@ async fn feedback_retained_image_anchor_and_principal_fence() {
     let (f, report, revision, owner, _root, actor) = super::super::media_owner::setup().await;
     let id = super::super::media_owner::retained(&owner, &actor, report.report_id, &revision).await;
     let app = aq_server::build_admin_router(f.state.clone());
+    assert_feed_matches_detail(
+        &app,
+        &format!("/api/v1/results/{}/revisions/{revision}", report.report_id),
+    )
+    .await;
     let path = format!(
         "/api/v1/results/{}/revisions/{revision}/comments",
         report.report_id
@@ -202,4 +209,12 @@ fn private_media_dir() -> tempfile::TempDir {
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir()
         .unwrap()
+}
+
+async fn assert_feed_matches_detail(app: &Router, path: &str) {
+    let (status, detail) = send(app, "GET", path, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    let (status, feed) = send(app, "GET", "/api/v1/results", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{feed}");
+    assert_eq!(feed["data"]["items"][0], detail["data"]);
 }
