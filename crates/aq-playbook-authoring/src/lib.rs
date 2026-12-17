@@ -17,6 +17,7 @@ pub mod document;
 pub mod http;
 #[cfg(feature = "scoped_playbooks")]
 pub mod library;
+pub mod owner_tests;
 pub mod request;
 pub mod runs;
 pub mod save;
