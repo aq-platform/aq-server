@@ -61,11 +61,8 @@ pub(super) fn rank(
                 ..Default::default()
             });
         let trace = measurement.trace(scoring, now);
-        let permits = |p: &BalancingPolicy| {
-            (p.required_harnesses.is_empty() || p.required_harnesses.contains(&row.trace.harness))
-                && (p.required_providers.is_empty()
-                    || p.required_providers.contains(&row.trace.provider))
-        };
+        let permits =
+            |p: &BalancingPolicy| p.allows_composition(&row.trace.harness, &row.trace.provider);
         let required = permits(policy) && installation.is_none_or(permits);
         if row.choice.is_some() && !required {
             row.choice = None;
