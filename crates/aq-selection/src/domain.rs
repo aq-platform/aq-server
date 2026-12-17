@@ -59,6 +59,14 @@ pub struct NativeLimits {
 #[derive(JsonSchema, Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InstalledHarness {
+    /// Authenticated node bundle inventory; absent means no verified bundle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle: Option<crate::harness_catalog::BundleInventory>,
+    /// Node-reported route qualifications, resolved against the server catalog.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub template_harness_qualifications: std::collections::BTreeMap<String, ArtifactRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ollama_models: Vec<String>,
     pub harness: String,
     pub cli_version: String,
     pub adapter: ArtifactRef,
@@ -128,9 +136,11 @@ impl CapabilitySnapshot {
 }
 /// Operator authority to provision a specific profile/account/endpoint. Presence
 /// is separate from the node's installed binding and provider availability.
-#[derive(JsonSchema, Debug, Clone, Serialize, Deserialize)]
+#[derive(JsonSchema, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AuthorizedCredential {
+    #[serde(default, skip_serializing_if = "crate::CredentialKind::is_api_key")]
+    pub kind: crate::CredentialKind,
     /// Derived from the operator credential profile, independently of node bindings.
     #[serde(
         default = "crate::default_allowed_backends",
@@ -147,6 +157,22 @@ pub struct AuthorizedCredential {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub material_owner: Option<ArtifactRef>,
 }
+impl AuthorizedCredential {
+    /// The non-secret node endpoint pinned by a credential-free Ollama offer.
+    pub fn is_ollama_record(&self) -> bool {
+        self.provider == "ollama"
+            && self.kind == crate::CredentialKind::ApiKey
+            && self.profile.version.as_str() == "1"
+            && self
+                .profile
+                .id
+                .as_str()
+                .strip_prefix("aq.provider-record/")
+                .and_then(|id| id.parse::<Uuid>().ok())
+                .is_some_and(|id| !id.is_nil())
+    }
+}
+
 #[derive(JsonSchema, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ObservationScope {
@@ -192,6 +218,9 @@ pub struct AvailabilityObservation {
     pub received_at_ms: u64,
     pub expires_at_ms: u64,
     pub cooldown_until_ms: u64,
+    /// A shared pool balance reported through a model. Independent of availability.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub antigravity_quota: Option<crate::antigravity_quota::Reading>,
 }
 #[derive(JsonSchema, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -425,7 +454,7 @@ impl ResolvedSelection {
             || choice.model_differs(manifest)
             || choice.harness_differs(manifest)
             || choice.resources.differs_from_manifest(manifest)
-            || manifest.credentials.is_empty()
+            || (manifest.credentials.is_empty() != choice.is_local_ollama())
             || manifest
                 .credentials
                 .iter()
@@ -446,6 +475,20 @@ impl ResolvedSelection {
 }
 
 impl ConcreteChoice {
+    pub fn is_local_ollama(&self) -> bool {
+        self.harness == "opencode" && self.provider == "ollama"
+    }
+    pub fn manifest_credentials(&self) -> Vec<aq_session_protocol::SecretRef> {
+        if self.is_local_ollama() {
+            Vec::new()
+        } else {
+            vec![aq_session_protocol::SecretRef {
+                credential_profile: self.credential_profile.clone(),
+                purpose: crate::Text::new("model-authentication").expect("static purpose"),
+            }]
+        }
+    }
+
     fn model_differs(&self, manifest: &aq_session_protocol::LaunchManifest) -> bool {
         self.provider != manifest.model.provider.as_str()
             || self.model != manifest.model.model.as_str()

@@ -37,41 +37,71 @@ pub(super) fn storage(error: aq_machine_control::Error) -> Error {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Change {
-    operation_id: Uuid,
-    expected_revision: u64,
-    label: Option<String>,
-    max_agents: Option<u32>,
+pub(crate) struct Change {
+    pub(crate) operation_id: Uuid,
+    pub(crate) expected_revision: u64,
+    pub(crate) label: Option<String>,
+    pub(crate) max_agents: Option<u32>,
     #[serde(default)]
-    remove: bool,
+    pub(crate) remove: bool,
 }
 
 async fn save(
     State(s): State<Service>,
     headers: HeaderMap,
     Path((kind, id)): Path<(String, String)>,
-    Json(mut change): Json<Change>,
+    Json(change): Json<Change>,
 ) -> Result<Json<Value>> {
     let actor = (s.owner)(headers).await?;
+    let mut tx = s.pool.begin().await?;
+    let saved = apply(&mut tx, actor, (&kind, &id), change).await?;
+    tx.commit().await?;
+    saved.drain(&s.pool).await?;
+    Ok(Json(saved.receipt))
+}
+
+/// A committed worker setting, and the nodes a retired machine still drains.
+pub(crate) struct Saved {
+    pub(crate) receipt: Value,
+    drain: Vec<Uuid>,
+}
+
+impl Saved {
+    /// After the commit: retiring a machine revokes its nodes, so wait for
+    /// requests they already started.
+    pub(crate) async fn drain(&self, pool: &sqlx::PgPool) -> Result<()> {
+        if !self.drain.is_empty() {
+            aq_machine_control::drain_revoked(pool, &self.drain, chrono::Utc::now())
+                .await
+                .map_err(storage)?;
+        }
+        Ok(())
+    }
+}
+
+/// The owner route's save of one worker setting in the caller's transaction:
+/// the operation receipt, the revision fence and the write.
+pub(crate) async fn apply(
+    conn: &mut sqlx::PgConnection,
+    actor: Uuid,
+    (kind, id): (&str, &str),
+    mut change: Change,
+) -> Result<Saved> {
     valid_id(change.operation_id)?;
-    let target = Target {
-        kind: &kind,
-        id: &id,
-    };
+    let target = Target { kind, id };
     change.validate(target)?;
     let request = json!({"kind":kind, "id":id, "change":change});
-    let mut tx = s.pool.begin().await?;
     // Fences the nodes the change affects (every node for the default), so
     // publication and claims see it; a repeat of this operation waits here too.
-    let nodes = members(&mut tx, target).await?;
-    aq_machine_control::allocation::fence(&mut tx, (kind != "default").then_some(&nodes[..]))
+    let nodes = members(&mut *conn, target).await?;
+    aq_machine_control::allocation::fence(&mut *conn, (kind != "default").then_some(&nodes[..]))
         .await
         .map_err(storage)?;
     if let Some(row) = sqlx::query(
         "SELECT actor_id,request,receipt FROM worker_setting_operations WHERE operation_id=$1",
     )
     .bind(change.operation_id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut *conn)
     .await?
     {
         if row.get::<Uuid, _>("actor_id") != actor || row.get::<Value, _>("request") != request {
@@ -79,24 +109,24 @@ async fn save(
                 "This operation was already used for different settings",
             ));
         }
-        return Ok(Json(row.get("receipt")));
+        return Ok(Saved {
+            receipt: row.get("receipt"),
+            drain: Vec::new(),
+        });
     }
     let receipt = if kind == "default" {
-        change.save_default(&mut tx, &id).await?
+        change.save_default(&mut *conn, id).await?
     } else {
-        change.save_target(&mut tx, target, &nodes).await?
+        change.save_target(&mut *conn, target, &nodes).await?
     };
     sqlx::query("INSERT INTO worker_setting_operations(operation_id,actor_id,request,receipt) VALUES($1,$2,$3,$4)")
-        .bind(change.operation_id).bind(actor).bind(request).bind(&receipt).execute(&mut *tx).await?;
-    tx.commit().await?;
-    if kind == "machine" && change.remove {
-        // Retiring a machine revokes its nodes: wait for requests they already started.
-        let now = chrono::Utc::now();
-        aq_machine_control::drain_revoked(&s.pool, &nodes, now)
-            .await
-            .map_err(storage)?;
-    }
-    Ok(Json(receipt))
+        .bind(change.operation_id).bind(actor).bind(request).bind(&receipt).execute(&mut *conn).await?;
+    let drain = if kind == "machine" && change.remove {
+        nodes
+    } else {
+        Vec::new()
+    };
+    Ok(Saved { receipt, drain })
 }
 
 #[derive(Clone, Copy)]

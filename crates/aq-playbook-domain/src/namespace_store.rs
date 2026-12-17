@@ -19,14 +19,26 @@ impl<'a> NamespaceRecord<'a> {
         }
     }
     pub async fn lock(&self, db: &mut PgConnection) -> Result<PgRow> {
-        let row = sqlx::query(
-            "SELECT * FROM playbook_namespaces WHERE namespace_id=$1 AND generation=$2 FOR UPDATE",
-        )
-        .bind(self.scope.namespace_id)
-        .bind(self.scope.generation)
-        .fetch_optional(db)
-        .await?
-        .ok_or(Error::Forbidden)?;
+        self.fetch(db, true).await
+    }
+    /// The same checks as [`Self::lock`] without the row lock, for reads
+    /// that change nothing (inspection): they do not wait behind a host
+    /// command holding the lock, nor make one wait (task c7a1e3f0).
+    pub async fn read(&self, db: &mut PgConnection) -> Result<PgRow> {
+        self.fetch(db, false).await
+    }
+    async fn fetch(&self, db: &mut PgConnection, lock: bool) -> Result<PgRow> {
+        let sql = if lock {
+            "SELECT * FROM playbook_namespaces WHERE namespace_id=$1 AND generation=$2 FOR UPDATE"
+        } else {
+            "SELECT * FROM playbook_namespaces WHERE namespace_id=$1 AND generation=$2"
+        };
+        let row = sqlx::query(sql)
+            .bind(self.scope.namespace_id)
+            .bind(self.scope.generation)
+            .fetch_optional(db)
+            .await?
+            .ok_or(Error::Forbidden)?;
         if row.try_get::<i16, _>("catalog_profile").unwrap_or(1) != self.profile.number() {
             return Err(Error::Conflict);
         }

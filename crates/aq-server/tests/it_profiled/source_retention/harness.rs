@@ -235,7 +235,7 @@ fn checkpoint(offer: &Offer, source: SourceBinding) -> (TransferManifest, Vec<u8
     };
     (manifest, bytes)
 }
-fn source_state(store: aq_server::store::Store, dir: &std::path::Path) -> AppState {
+pub(super) fn source_state(store: aq_server::store::Store, dir: &std::path::Path) -> AppState {
     let settings = SourceRetentionConfig {
         keep_per_task: 2,
         max_age: 30 * 86400,

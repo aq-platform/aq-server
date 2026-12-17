@@ -97,7 +97,8 @@ pub fn subject(kind: &str) -> Option<SubjectRule> {
             Some((VERSION, "knowledge")),
         ),
         // agent_access/human/graph_actions.rs::admit; task_execution.rs
-        "task.activate"
+        "task.milestone.set"
+        | "task.activate"
         | "task.activate.subtree"
         | "task.complete"
         | "task.reopen"
@@ -111,7 +112,8 @@ pub fn subject(kind: &str) -> Option<SubjectRule> {
         | "task.route.set"
         | "task.route.clear"
         | "task.dependency.add"
-        | "task.dependency.remove" => TASK,
+        | "task.dependency.remove"
+        | "task.parent.set" => TASK,
         "knowledge.correct" | "knowledge.verify" | "knowledge.retire" | "knowledge.restore" => {
             RECORD
         }
@@ -160,7 +162,8 @@ fn operation_subject(kind: &str) -> Option<SubjectRule> {
             Id::Payload("decision_id"),
             Some(("expected_decision_revision", "decision")),
         ),
-        "question.answer" => rule(
+        // agent_access/questions/action.rs; checkpoint_feedback/action.rs
+        "question.answer" | "question.comment_decide" => rule(
             "decision",
             Id::Param("decision_id"),
             Some(("expected_revision", "decision")),

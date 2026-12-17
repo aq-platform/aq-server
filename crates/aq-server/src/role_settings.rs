@@ -20,6 +20,7 @@ pub(crate) fn error(error: Error) -> AppError {
         Error::Problems(_) => AppError::BadRequest("The documents are not valid".into()),
         Error::Conflict(message) => AppError::Conflict(message),
         Error::NotFound(message) => AppError::NotFound(message),
+        Error::Forbidden(key) => AppError::Forbidden(format!("Only the owner may change {key}")),
         Error::Database(error) => crate::error::db(error),
         Error::Internal => AppError::Internal,
     }
@@ -30,16 +31,29 @@ pub(crate) fn admin_routes() -> Router<AppState> {
 }
 /// `GET /api/settings/model-suggestions`: per harness, the models a host tool
 /// discovered (`intelligence_preferences_file`). Suggestions for the level
-/// editor only: any model a level names is allowed.
+/// editor; candidate models must satisfy their harness catalog constraints.
 async fn model_suggestions(
     State(state): State<AppState>,
     RequireOwner(_): RequireOwner,
-) -> Json<Value> {
+) -> Result<Json<Value>, AppError> {
     let path = state.config.intelligence_preferences_file.clone();
     let read =
         tokio::task::spawn_blocking(move || aq_role_settings::suggestions::read(path.as_deref()));
     let harnesses = read.await.unwrap_or_default();
-    Json(serde_json::json!({ "harnesses": harnesses }))
+    let snapshots: Vec<Value> =
+        sqlx::query_scalar("SELECT snapshot FROM intelligence_node_snapshots")
+            .fetch_all(&state.store.pool)
+            .await
+            .map_err(crate::error::db)?;
+    let now = (state.clock)().timestamp_millis().max(0) as u64;
+    let models = snapshots
+        .into_iter()
+        .filter_map(|value| serde_json::from_value::<aq_selection::CapabilitySnapshot>(value).ok())
+        .filter(|snapshot| snapshot.observed_at_ms <= now && now < snapshot.expires_at_ms)
+        .flat_map(|snapshot| snapshot.harnesses)
+        .flat_map(aq_selection::harness_catalog::opencode_local_models);
+    let harnesses = aq_role_settings::suggestions::with_ollama(harnesses, models);
+    Ok(Json(serde_json::json!({ "harnesses": harnesses })))
 }
 async fn read(
     State(state): State<AppState>,
@@ -52,21 +66,41 @@ async fn write(
     State(state): State<AppState>,
     RequireOwner(actor): RequireOwner,
     OriginalUri(uri): OriginalUri,
+    extensions: axum::http::Extensions,
     Json(body): Json<Value>,
 ) -> Response {
     let now_ms = (state.clock)().timestamp_millis();
-    let saved = http::write(
-        aq_role_settings::Writer::new(&state.store.pool, actor.id, now_ms),
-        uri.path(),
-        body,
-    )
-    .await;
+    let mut writer = aq_role_settings::Writer::new(&state.store.pool, actor.id, now_ms);
+    // A supervisor acting as the owner may not change an owner-write field
+    // (settings-commands design §6.3), on this path as on settings.set.
+    if aq_supervisor_control::read::delegated_supervisor(&extensions).is_some() {
+        writer = writer.for_supervisor();
+    }
+    let saved = http::write(writer, uri.path(), body).await;
+    if let Err(Error::Forbidden(key)) = &saved {
+        let command = legacy_set_command(uri.path());
+        let refused = aq_settings::Error::forbidden(key, aq_settings::Class::OwnerWrite);
+        return crate::dashboard_api::errors::preserve_error_contract(
+            aq_settings::transport::respond(
+                refused.refusal(command, Uuid::new_v4()),
+                refused.details(None),
+            ),
+        );
+    }
     if saved.is_ok() {
         // The routing document or what the levels offer may have changed.
         crate::routing::author(&state).await;
         aq_playbook_authoring::author_saved(&state, uri.path()).await;
     }
     http::respond(saved, error)
+}
+/// The `settings.<group>.set` command an owner value route serves.
+fn legacy_set_command(path: &str) -> &'static str {
+    match path.rsplit("/api/settings/").next().unwrap_or_default() {
+        "supervisor-limits" => "settings.supervisor_limits.set",
+        "global-supervisor-document" => "settings.global_supervisor_document.set",
+        _ => "settings.set",
+    }
 }
 async fn remove(
     State(state): State<AppState>,
@@ -91,6 +125,8 @@ async fn remove(
 /// stored set's snapshot is made active. A stored set that does not compile
 /// is logged; the server starts and keeps the snapshot it had.
 pub(crate) async fn install(state: &AppState) -> Result<(), AppError> {
+    #[cfg(feature = "scoped_playbooks")]
+    aq_playbook_authoring::complete::defaults::install(&state.store.pool).await?;
     let now_ms = (state.clock)().timestamp_millis();
     let started = aq_role_settings::startup(&state.store.pool, now_ms)
         .await

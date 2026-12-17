@@ -1,6 +1,6 @@
 WITH input AS MATERIALIZED (
     SELECT * FROM jsonb_to_recordset($1) AS x(
-        operation_id UUID, task_id UUID, reason TEXT, observed_at_ms BIGINT,
+        operation_id UUID, task_id UUID, reason TEXT, observed_at_ms BIGINT, assembly JSONB,
         attempt_id UUID, generation BIGINT, eligible_at_ms BIGINT, claimed_at_ms BIGINT
     )
 ), expired_decisions AS (
@@ -19,7 +19,7 @@ WITH input AS MATERIALIZED (
     WHERE operation_id IS NOT NULL AND observed_at_ms >= $2
     ORDER BY observed_at_ms
     ON CONFLICT DO NOTHING
-    RETURNING task_id, reason, observed_at_ms, observed_at_ms / 60000 * 60000 AS minute_ms
+    RETURNING operation_id, task_id, reason, observed_at_ms, observed_at_ms / 60000 * 60000 AS minute_ms
 ), timings AS (
     INSERT INTO performance_scheduling_timings
         (attempt_id, task_id, generation, eligible_at_ms, claimed_at_ms)
@@ -28,13 +28,21 @@ WITH input AS MATERIALIZED (
     WHERE attempt_id IS NOT NULL AND claimed_at_ms >= $2
     ON CONFLICT DO NOTHING
 ), examples AS (
-    SELECT *, row_number() OVER (PARTITION BY minute_ms ORDER BY observed_at_ms DESC, task_id, reason) AS rank
-    FROM decisions
-    WHERE task_id <> '00000000-0000-0000-0000-000000000000'
+    SELECT d.*, detail.assembly,
+           row_number() OVER (PARTITION BY minute_ms ORDER BY d.observed_at_ms DESC, d.task_id, d.reason) AS rank
+    FROM decisions d
+    LEFT JOIN LATERAL (
+        SELECT assembly FROM input
+        WHERE (operation_id, task_id, reason, observed_at_ms) =
+              (d.operation_id, d.task_id, d.reason, d.observed_at_ms)
+          AND assembly IS NOT NULL
+        LIMIT 1
+    ) detail ON TRUE
+    WHERE d.task_id <> '00000000-0000-0000-0000-000000000000'
 ), sample AS (
     INSERT INTO performance_scheduling_examples (minute_ms, example)
-    SELECT minute_ms, jsonb_agg(jsonb_build_object('task_id', task_id, 'reason', reason,
-                                                  'observed_at_ms', observed_at_ms) ORDER BY rank)
+    SELECT minute_ms, jsonb_agg(jsonb_strip_nulls(jsonb_build_object('task_id', task_id, 'reason', reason,
+                                  'observed_at_ms', observed_at_ms, 'assembly', assembly)) ORDER BY rank)
     FROM examples WHERE rank <= 8 GROUP BY minute_ms
     ON CONFLICT (minute_ms) DO UPDATE
     SET example = (

@@ -1,6 +1,9 @@
 use super::*;
 use Request::*;
 
+mod binding_set;
+pub(crate) use binding_set::publish_bindings;
+
 fn event_status<S: Storage>(engine: &Engine<S>, event_key: &str) -> Result<Value, Error> {
     let snapshot = engine.snapshot().map_err(engine_error)?;
     let event = snapshot.events.get(event_key).ok_or(Error::Invalid)?;
@@ -34,6 +37,75 @@ fn interval_events<S: Storage>(engine: &Engine<S>, now_ms: i64) -> Result<Value,
         .map_err(runner_error)?;
     Ok(serde_json::json!(count))
 }
+/// The operations in the engine's recovery queue (dispatched or unknown, or
+/// a cancellation whose answer was lost) that a run waits on.
+fn waiting(state: &runner::State) -> BTreeSet<String> {
+    let Some(scopes) = state.indexes.effects.get(EffectQueueKind::Recovery.key()) else {
+        return BTreeSet::new();
+    };
+    scopes
+        .values()
+        .flatten()
+        .filter(|id| matches!(recovered(state, id), Recovered::Waiting(_)))
+        .cloned()
+        .collect()
+}
+/// The most unresolved operations a recovery report names.
+const UNRESOLVED_LISTED: usize = 8;
+/// What recovery did to each operation a run waited on before it ran
+/// (`before`, from [`waiting`]), judged on the engine state after it.
+fn recovery_report(before: &BTreeSet<String>, after: &runner::State, attempted: usize) -> Value {
+    let (mut reconciled, mut requeued, mut waiting) = (0, 0, 0);
+    let mut unresolved = Vec::new();
+    for id in before {
+        match recovered(after, id) {
+            Recovered::Advanced => reconciled += 1,
+            Recovered::Requeued => requeued += 1,
+            Recovered::Waiting(intent) => {
+                waiting += 1;
+                if unresolved.len() < UNRESOLVED_LISTED {
+                    let reason = intent.reason.as_deref().unwrap_or("no outcome recorded");
+                    unresolved.push(serde_json::json!({
+                        "operation": intent.id,
+                        "run": intent.run,
+                        "command": intent.command.name,
+                        "status": intent.status,
+                        "reason": reason.chars().take(200).collect::<String>(),
+                    }));
+                }
+            }
+        }
+    }
+    serde_json::json!({"reconciled":reconciled,"requeued":requeued,"attempted":attempted,
+        "unresolved_count":waiting,"unresolved":unresolved})
+}
+enum Recovered<'a> {
+    /// Answered, accepted with a live handle, retired, or its completion is
+    /// ready for the next drive: its run moves on.
+    Advanced,
+    /// Prepared again: the next drive dispatches it once more.
+    Requeued,
+    /// Still dispatched or unknown, and its run still waits on it.
+    Waiting(&'a Intent),
+}
+fn recovered<'a>(state: &'a runner::State, id: &str) -> Recovered<'a> {
+    let Some(intent) = state.intents.get(id) else {
+        return Recovered::Advanced;
+    };
+    let waits = state.runs.get(&intent.run).is_some_and(|run| {
+        !run.status.terminal()
+            && matches!(&run.pending, Some(runner::Pending::Effect { intent: pending }) if pending == id)
+    });
+    match intent.status {
+        IntentStatus::Prepared => Recovered::Requeued,
+        IntentStatus::Dispatched | IntentStatus::Unknown
+            if waits && !state.indexes.completion_ready.contains(id) =>
+        {
+            Recovered::Waiting(intent)
+        }
+        _ => Recovered::Advanced,
+    }
+}
 fn retryable_plugin(intent: &Intent, now_ms: i64) -> bool {
     intent.deadline_at_ms > now_ms
         && !intent.cancel_requested
@@ -60,6 +132,27 @@ struct TickBound {
 }
 /// The most commands one transition's follow-up hands to the host.
 const FOLLOW_UP_DISPATCHES: usize = 16;
+
+impl Shared {
+    fn inspection_waiting(&self) -> bool {
+        let queues = self.queues.lock().unwrap_or_else(|e| e.into_inner());
+        queues.work.iter().any(|envelope| {
+            matches!(
+                envelope,
+                Envelope::Catalog { .. }
+                    | Envelope::ActiveArtifacts { .. }
+                    | Envelope::Operation {
+                        request: Inspect { .. }
+                            | Runs { .. }
+                            | Binding { .. }
+                            | InstalledArtifact { .. },
+                        ..
+                    }
+            )
+        })
+    }
+}
+
 fn tick<S: Storage>(
     engine: &Engine<S>,
     host: &mut impl DomainHost,
@@ -71,7 +164,14 @@ fn tick<S: Storage>(
     let mut now_ms = now_ms.max(host.transition_time(now_ms));
     if shared.plugin_artifacts.load(Ordering::Acquire) && pending_plugin(engine, now_ms)? {
         host.set_mode(HostMode::RetryPlugins);
-        let recovery = engine.recover(host, now_ms);
+        let recovery = engine.recover(
+            &mut PluginCatalogHost {
+                engine,
+                host,
+                stale_artifacts: None,
+            },
+            now_ms,
+        );
         host.set_mode(HostMode::Dispatch);
         recovery.map_err(engine_error)?;
     }
@@ -91,7 +191,12 @@ fn tick<S: Storage>(
         let timed_out = bound
             .budget
             .is_some_and(|budget| started.elapsed() >= budget);
-        if transitions >= bound.transitions || timed_out {
+        // A driver tick can outlast an inspection's entire deadline. Yield to
+        // the existing FIFO only after one transition and its follow-up dispatches.
+        // The driver schedules another quantum as soon as it sees `more`.
+        let yield_to_reader =
+            transitions > 0 && bound.budget.is_some() && shared.inspection_waiting();
+        if transitions >= bound.transitions || timed_out || yield_to_reader {
             more = true;
             break;
         }
@@ -109,6 +214,13 @@ fn tick<S: Storage>(
             // tick, ahead of the other runs' work, so the command's own
             // deadline is not spent waiting for the next quantum.
             for _ in 0..FOLLOW_UP_DISPATCHES {
+                // The owner serializes engine work. When both queues are
+                // empty, avoid opening the cancellation and dispatch commits.
+                if !effect_queued(engine, EffectQueueKind::Dispatch)?
+                    && !effect_queued(engine, EffectQueueKind::Cancel)?
+                {
+                    break;
+                }
                 now_ms = now_ms.max(guarded.host.transition_time(now_ms));
                 match engine.dispatch_next(&mut guarded, now_ms) {
                     Ok(Some(_)) => dispatched += 1,
@@ -135,8 +247,24 @@ fn json(value: impl Serialize) -> Result<Value, Error> {
 }
 impl Request {
     fn available(&self, shared: &Shared) -> bool {
+        #[cfg(feature = "scoped_playbooks")]
+        if let Request::AdmitScoped { artifacts, .. } = self {
+            return shared.stale_artifacts.get().is_none_or(|stale| {
+                artifacts
+                    .iter()
+                    .all(|artifact| !stale.contains(&artifact.digest))
+            });
+        }
+        if let Request::PublishBindings { set } = self {
+            return shared.stale_artifacts.get().is_none_or(|stale| {
+                set.artifacts
+                    .iter()
+                    .all(|artifact| !stale.contains(&artifact.digest))
+            });
+        }
         if let Request::Activate { artifact, .. }
         | Request::ActivateAt { artifact, .. }
+        | Request::RestoreActivate { artifact, .. }
         | Request::ConfigureBinding { artifact, .. } = self
             && shared
                 .stale_artifacts
@@ -203,6 +331,10 @@ impl<S: Storage, H: DomainHost> Runtime<'_, S, H> {
         let state = self.engine.snapshot().map_err(engine_error)?;
         json(state.bindings.get(name).ok_or(Error::Invalid)?)
     }
+    fn artifact(&self, digest: &str) -> Result<Value, Error> {
+        let state = self.engine.snapshot().map_err(engine_error)?;
+        json(state.artifacts.get(digest))
+    }
     fn runs(&self, after: Option<String>, limit: usize) -> Result<Value, Error> {
         json(
             self.engine
@@ -227,6 +359,40 @@ impl<S: Storage, H: DomainHost> Runtime<'_, S, H> {
                 .map_err(engine_error)?,
         };
         Ok(Value::Null)
+    }
+    /// Install `artifacts` and activate `target` in one owner step. The
+    /// engine disposes of an unreferenced artifact outside its per-source
+    /// rollback window in the install's own commit, and an artifact it
+    /// disposed of before ranks below every recorded activation of its
+    /// source; so the window is widened for this step and the stored policy
+    /// written back after it, whatever the outcome. The activation makes the
+    /// target the newest of its source, inside the window again. A stop in
+    /// between leaves the wider window until the next open writes the
+    /// configured `artifact_keep` back.
+    fn restore(
+        &self,
+        artifacts: Vec<Artifact>,
+        target: Activation,
+        at: Option<i64>,
+    ) -> Result<Value, Error> {
+        let state = self.engine.snapshot().map_err(engine_error)?;
+        let policy = state.retention.policy.clone();
+        let keep = state.artifacts.len().saturating_add(artifacts.len()) + 1;
+        let wide = runner::RetentionPolicy {
+            artifact_keep: policy.artifact_keep.max(keep),
+            ..policy.clone()
+        };
+        self.engine
+            .set_retention_policy(wide)
+            .map_err(engine_error)?;
+        let result = artifacts
+            .into_iter()
+            .try_for_each(|a| install(self.engine, self.shared, a).map(|_| ()))
+            .and_then(|()| self.activate(target, at));
+        let restored = self.engine.set_retention_policy(policy);
+        let value = result?;
+        restored.map_err(engine_error)?;
+        Ok(value)
     }
     fn configure(
         &self,
@@ -285,6 +451,28 @@ impl<S: Storage, H: DomainHost> Runtime<'_, S, H> {
         event: EventEnvelope,
         (requested, now): (Option<i64>, i64),
     ) -> Result<Value, Error> {
+        #[cfg(feature = "scoped_playbooks")]
+        let event = {
+            let mut event = event;
+            if event.scope.starts_with("project:") {
+                let state = self.engine.snapshot().map_err(engine_error)?;
+                if crate::project_scopes::legacy_delivery(&state, producer, epoch, &event)
+                    .map_err(engine_error)?
+                {
+                    event.scope = "project".into();
+                } else {
+                    crate::project_scopes::envelope(
+                        &mut event,
+                        state
+                            .artifacts
+                            .values()
+                            .flat_map(|a| a.content.registry.events.values()),
+                    )
+                    .map_err(engine_error)?;
+                }
+            }
+            event
+        };
         json(
             self.engine
                 .admit_event_at(producer, event, epoch, requested, now)
@@ -304,16 +492,33 @@ impl<S: Storage, H: DomainHost> Runtime<'_, S, H> {
         cancel_effect(self.engine, self.host, now_ms)?;
         Ok(Value::Null)
     }
+    /// The engine's own recovery of its dispatched and unknown operations.
+    /// `reconciled` counts only the operations that recovery moved on: the
+    /// engine's own count is of attempts, including one whose outcome stayed
+    /// unknown (task 5d1e2f30). `requeued` are dispatched again by the next
+    /// drive; `unresolved` names the first few still waiting and why.
     fn recover(&mut self, now_ms: i64) -> Result<Value, Error> {
-        Ok(
-            serde_json::json!({"reconciled":self.engine.recover(self.host,now_ms).map_err(engine_error)?}),
-        )
+        let before = waiting(&self.engine.snapshot().map_err(engine_error)?);
+        let attempted = self
+            .engine
+            .recover(
+                &mut PluginCatalogHost {
+                    engine: self.engine,
+                    host: self.host,
+                    stale_artifacts: None,
+                },
+                now_ms,
+            )
+            .map_err(engine_error)?;
+        let after = self.engine.snapshot().map_err(engine_error)?;
+        Ok(recovery_report(&before, &after, attempted))
     }
 
     fn run(&mut self, request: Request) -> Result<Value, Error> {
         match request {
             Inspect { query } => self.inspect(query),
             Binding { binding } => self.binding(&binding),
+            InstalledArtifact { digest } => self.artifact(&digest),
             Runs { after, limit } => self.runs(after, limit),
             EventStatus { event_key } => event_status(self.engine, &event_key),
             Admission { key } => self.admission(&key),
@@ -322,16 +527,44 @@ impl<S: Storage, H: DomainHost> Runtime<'_, S, H> {
             ReconcileDelivery {
                 intents,
                 scan_after,
+                queue_after,
                 now_ms,
             } => reconcile_delivery(
                 self.engine,
                 self.host,
                 &intents,
-                scan_after.as_deref(),
+                (scan_after.as_deref(), queue_after.as_deref()),
                 now_ms,
             ),
             Cancel { run, now_ms } => self.cancel(&run, now_ms),
             Install { artifact } => install(self.engine, self.shared, *artifact),
+            #[cfg(feature = "scoped_playbooks")]
+            ReconcileProjects {
+                artifacts,
+                activations,
+                legacy,
+                now_ms,
+            } => {
+                binding_set::reconcile_projects(
+                    self.engine,
+                    &artifacts,
+                    &activations,
+                    &legacy,
+                    now_ms,
+                )
+                .map_err(engine_error)?;
+                for artifact in artifacts {
+                    remember_contracts(self.shared, &artifact.content.registry);
+                }
+                Ok(Value::Null)
+            }
+            PublishBindings { set } => {
+                publish_bindings(self.engine, &set).map_err(engine_error)?;
+                for artifact in set.artifacts {
+                    remember_contracts(self.shared, &artifact.content.registry);
+                }
+                Ok(Value::Null)
+            }
             Activate {
                 binding,
                 artifact,
@@ -343,6 +576,17 @@ impl<S: Storage, H: DomainHost> Runtime<'_, S, H> {
                 authority,
                 now_ms,
             } => self.activate(Activation::new(binding, artifact, authority), Some(now_ms)),
+            RestoreActivate {
+                artifacts,
+                binding,
+                artifact,
+                authority,
+                now_ms,
+            } => self.restore(
+                artifacts,
+                Activation::new(binding, artifact, authority),
+                now_ms,
+            ),
             ConfigureBinding {
                 binding,
                 artifact,
@@ -369,6 +613,20 @@ impl<S: Storage, H: DomainHost> Runtime<'_, S, H> {
                 authority,
                 now_ms,
             } => self.admit((&binding, &entry), (input, authority), now_ms),
+            #[cfg(feature = "scoped_playbooks")]
+            AdmitScoped {
+                request,
+                artifacts,
+                now_ms,
+            } => {
+                let disposition =
+                    binding_set::admit_scoped(self.engine, &artifacts, *request, now_ms)
+                        .map_err(runner_error)?;
+                for artifact in artifacts {
+                    remember_contracts(self.shared, &artifact.content.registry);
+                }
+                json(disposition)
+            }
             AdmitOnce {
                 request,
                 requested_at_ms,

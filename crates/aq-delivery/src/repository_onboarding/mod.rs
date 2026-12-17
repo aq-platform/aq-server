@@ -1,8 +1,13 @@
 //! Repository onboarding requests, external observations and persisted receipts.
 mod adoption;
+pub mod app;
 mod create;
 mod metadata;
+mod registration;
+pub use registration::Registration;
+pub mod projects;
 mod transition;
+pub mod verification;
 pub use transition::Transition;
 
 pub use adoption::{AdoptRequest, Adoption, AdoptionError};
@@ -25,6 +30,8 @@ use uuid::Uuid;
 pub struct OnboardingConfig {
     #[serde(default = "default_api")]
     pub github_api_url: String,
+    /// Private writable subdirectory shared read-only with central Git.
+    pub github_app_token_dir: Option<PathBuf>,
     #[serde(default)]
     pub credential_profiles: BTreeMap<String, CredentialProfile>,
 }
@@ -87,6 +94,7 @@ impl Default for OnboardingConfig {
     fn default() -> Self {
         Self {
             github_api_url: default_api(),
+            github_app_token_dir: None,
             credential_profiles: BTreeMap::new(),
         }
     }
@@ -275,7 +283,7 @@ pub async fn start(
 }
 
 pub(crate) async fn delivery_state(
-    pool: &PgPool,
+    db: impl sqlx::PgExecutor<'_>,
     project: Uuid,
     repository: Uuid,
     generation: u64,
@@ -299,7 +307,7 @@ pub(crate) async fn delivery_state(
     .bind(project)
     .bind(repository)
     .bind(generation)
-    .fetch_all(pool)
+    .fetch_all(db)
     .await?;
     let [(state, publication)] = rows.as_slice() else {
         return Ok(None);

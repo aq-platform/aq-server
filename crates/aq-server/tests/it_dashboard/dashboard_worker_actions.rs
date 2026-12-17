@@ -465,6 +465,7 @@ pub(crate) async fn with_registry() -> (Fixture, PgPool, Router) {
         kind: Default::default(),
         allowed_backends: aq_selection::default_allowed_backends(),
         credential: aq_selection::AuthorizedCredential {
+            kind: Default::default(),
             profile: common::profiled::artifact(name, name.as_bytes()),
             provider: "synthetic-provider".into(),
             account_reference: format!("{name}-account"),
@@ -479,6 +480,7 @@ pub(crate) async fn with_registry() -> (Fixture, PgPool, Router) {
         allow_enrolled_nodes: true,
         secret_file: None,
         delivery_mode: None,
+        local_endpoint: false,
     };
     let registry = IntelligenceConfig {
         accounting: Default::default(),

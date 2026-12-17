@@ -43,6 +43,7 @@ pub struct Built {
     pub workspace: crate::task_workspace_resume::Scope,
     /// Spec 0016 §5.2: recorded with the attempt and served by `/v1/git/grants`.
     pub git: Option<aq_delivery::git_grant::GitGrant>,
+    pub policy_retry_pin: Option<Digest>,
 }
 fn scope(p: &aq_session_api::Permission) -> Result<wire::Scope, AppError> {
     Ok(wire::Scope {
@@ -285,8 +286,10 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         harness.qualification.clone(),
         selected.choice.adapter.clone(),
         selected.choice.environment.clone(),
-        selected.choice.credential_profile.clone(),
     ];
+    if !selected.choice.is_local_ollama() {
+        needed.push(selected.choice.credential_profile.clone());
+    }
     let project = &compiled.frozen.project.binding;
     let validation = ArtifactRef {
         id: Text::new(&project.policy.identity).map_err(|_| refused("project policy id"))?,
@@ -295,6 +298,7 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         digest: serde_json::from_value(json!(project.policy.digest))
             .map_err(|_| refused("project policy digest"))?,
     };
+    let validation_only = !needed.contains(&validation);
     needed.push(validation.clone());
     let mut unique = Vec::new();
     let mut keys = BTreeSet::new();
@@ -318,19 +322,80 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
     );
     // The persisted grant and the review requirement are published together.
     let git = if enrolled {
+        #[cfg(feature = "research_loops")]
+        if let Some(base_task) = aq_research::base::Origin::from_observation(&source.bytes)
+            .and_then(|base| base.pushed_from)
+        {
+            let retention = state
+                .source_retention
+                .as_ref()
+                .ok_or_else(|| refused("source retention unavailable"))?;
+            let current = aq_delivery::git_grant::base_task_ref_matches(
+                &retention.config.git_socket,
+                &source.admission,
+                base_task,
+            )
+            .await;
+            if !matches!(current, Ok(true)) {
+                return Err(refused("research base task ref unavailable or moved"));
+            }
+        }
         Some(super::super::git_grant::offer(state, &source, task.task_id, attempt_id).await?)
+    } else {
+        None
+    };
+    let policy_retry_pin = if let Some((input, pin)) = &compiled.policy_retry {
+        if git
+            .as_ref()
+            .is_some_and(|grant| !input.accepts_checkout(grant.lease.as_deref(), &grant.base))
+        {
+            return Err(AppError::Conflict(
+                super::super::policy_retry::MISMATCH.into(),
+            ));
+        }
+        Some(pin.clone())
     } else {
         None
     };
     #[cfg(feature = "project_environments")]
     let catalog = super::super::definitions::catalog(state, &state.store.pool).await?;
     #[cfg(feature = "project_environments")]
-    let body = |r: &ArtifactRef| catalog.definition(r);
+    let generated = super::super::definitions::with_generated(state, &[]);
+    #[cfg(feature = "project_environments")]
+    let body = |r: &ArtifactRef| {
+        let mut bodies = generated.iter();
+        (catalog.definition(r)).or_else(|| bodies.find(|d| d.artifact() == r).map(|d| d.body()))
+    };
+    #[cfg(not(feature = "project_environments"))]
+    let all = super::super::definitions::with_generated(state, &configuration.definition_bodies);
     #[cfg(not(feature = "project_environments"))]
     let body = |r: &ArtifactRef| {
-        let mut bodies = configuration.definition_bodies.iter();
+        let mut bodies = all.iter();
         bodies.find(|d| d.artifact() == r).map(|d| d.body())
     };
+    // Dashboard v1 pins its validation policy to the exact public ceilings.
+    // Resolve it only for the current delivery enrollment, never for any
+    // other required artifact or for non-delivery settlement.
+    let dashboard = if enrolled
+        && validation_only
+        && body(&validation).is_none()
+        && let Some(bytes) = aq_delivery::repository_onboarding::projects::validation_body(
+            project.project_id,
+            project.repository_id,
+            &validation,
+            &project.ceilings,
+        )
+        && aq_delivery::project_execution::enrolled(&state.store.pool, Some(project.project_id))
+            .await
+            .map_err(crate::error::db)?
+            .contains(&project.project_id)
+    {
+        Some(bytes)
+    } else {
+        None
+    };
+    let body =
+        |r: &ArtifactRef| body(r).or_else(|| dashboard.as_deref().filter(|_| *r == validation));
     let review = if enrolled {
         aq_admission::outcome::ReviewRequirement::PolicyActor
     } else {
@@ -368,6 +433,11 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         role: &compiled.role,
         task: compiled.projection.artifact.id.as_str(),
         thread: compiled.thread_identity.as_deref(),
+        retry_evidence: if policy_retry_pin.is_some() {
+            super::super::policy_retry::PROVENANCE
+        } else {
+            "aq.previous-delivery-check"
+        },
     };
     let startup = on_heap(|| {
         startup::retain(
@@ -395,12 +465,11 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
     modules.push(policy_ref);
     // The accounting catalog entry of the selection, when there is one: the
     // worker derives its observation source identity from it.
-    let accounting = (state.config.intelligence.as_ref()).map(|r| &r.config.accounting);
-    if let Some(entry) =
-        accounting.and_then(|a| a.source(&selected.choice.provider, &selected.choice.harness))
+    if let Some((module, bytes)) =
+        crate::observations::catalog::effective_offer_module(state, &selected.choice)
+            .await
+            .map_err(|_| refused("accounting observation source module"))?
     {
-        let (module, bytes) = aq_admission::observation_source::module(&entry.reference)
-            .map_err(|_| refused("accounting observation source module"))?;
         let (kind, owner) = (ArtifactKind::Definition, OwnerKind::Composition);
         on_heap(|| {
             let artifact_body = ArtifactBody::new(kind, module.clone(), &bytes);
@@ -408,6 +477,15 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         })
         .await?;
         modules.push(module);
+    } else {
+        // Visible in platform.diagnostics: the session will report
+        // no_observation_source, and the worker only logs this at info.
+        tracing::warn!(
+            %attempt_id,
+            provider = %selected.choice.provider,
+            harness = %selected.choice.harness,
+            "launch carries no observation source: the accounting catalog has no [[intelligence.accounting.sources]] entry for this provider and harness, so the session's observations are refused and stall detection cannot see its progress"
+        );
     }
     let model = aq_profiles::ResolvedGraphModel {
         provider: selected.choice.provider.clone(),
@@ -513,6 +591,22 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         attempt_generation: generation,
         session: session.clone(),
     };
+    let required_checks = if let Some(plan) = &compiled.integration {
+        let validator = aq_delivery::local_integration::required_check().validator;
+        set.retain(
+            state,
+            OwnerKind::Composition,
+            ArtifactBody::new(
+                ArtifactKind::Definition,
+                validator,
+                aq_delivery::local_integration::VALIDATOR,
+            ),
+        )
+        .await?;
+        plan.checks()
+    } else {
+        vec![]
+    };
     let outcome = ExpectedOutcomeDefinition {
         schema_version: 1,
         kind: OutcomeKind::SourceChangeReviewed,
@@ -531,7 +625,7 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         acceptance_criteria: criteria(&compiled.projection.context, task.task_id)?,
         validation_policy: validation,
         review,
-        required_checks: vec![],
+        required_checks,
     };
     outcome
         .validate()
@@ -653,11 +747,7 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
             environment: selected.choice.environment.clone(),
             required_capabilities: required_caps[2..].to_vec(),
         },
-        credentials: vec![wire::SecretRef {
-            credential_profile: selected.choice.credential_profile.clone(),
-            purpose: Text::new("model-authentication")
-                .map_err(|_| refused("credential purpose text"))?,
-        }],
+        credentials: selected.choice.manifest_credentials(),
         permissions: wire::PermissionPlan {
             requested,
             effective: effective.clone(),
@@ -700,10 +790,16 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         required_capabilities: required_caps,
     };
     let time = now(state)?;
+    if !super::super::source::binding_current_at(&decision.project, time) {
+        return Err(AppError::SourceObservation(
+            aq_role_settings::refusals::SourceFailure::BindingExpired,
+        ));
+    }
     let deadline = [
         time.checked_add(30000)
             .ok_or_else(|| refused("offer deadline overflow"))?,
         source.admission.expires_at_ms,
+        decision.project.binding_observation.expires_at_ms,
         selected.expires_at_ms,
         ready.stamp.expires_at_ms,
         context.stamp.expires_at_ms,
@@ -795,6 +891,7 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         supports_git_author,
         workspace: workspace.clone(),
         git,
+        policy_retry_pin,
     })
 }
 

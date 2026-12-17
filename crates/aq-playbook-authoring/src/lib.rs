@@ -8,15 +8,23 @@
 //! superseded by a newer request, and found again after a restart
 //! ([`stranded`]). At most one saved run per source is active (§4.5).
 pub mod builtin;
+mod calls;
 pub mod complete;
 pub mod config;
 pub mod continuity;
 pub mod deploy;
 pub mod document;
 pub mod http;
+#[cfg(feature = "scoped_playbooks")]
+pub mod library;
 pub mod request;
 pub mod runs;
 pub mod save;
+#[cfg(feature = "scoped_playbooks")]
+pub mod scoped_activations;
+#[cfg(feature = "scoped_playbooks")]
+pub mod scoped_settings;
+pub mod settings_backend;
 pub mod source;
 pub mod store;
 pub mod view;

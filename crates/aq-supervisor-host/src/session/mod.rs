@@ -9,6 +9,7 @@ mod login;
 mod notes;
 mod proof;
 mod stream;
+mod telemetry;
 mod tmux;
 use crate::{service::ServiceConfig, service_config::clean_homes};
 use anyhow::{Context, Result, ensure};
@@ -126,14 +127,17 @@ pub struct Controller {
     identity: crate::subscription::Identity,
     delivery: Option<deliver::Delivery>,
     stream: Option<stream::Relay>,
+    transcript: Option<telemetry::Transcript>,
+    transcript_failed: bool,
+    attached_instance: Option<Uuid>,
+    controller_id: Uuid,
     /// The stage the current step is in; a failed step reports it.
     stage: &'static str,
     /// Failed steps in a row and when the first of them failed.
     failures: u64,
     failing_since: Option<u64>,
-    /// The session row may carry a step failure (from this process or an
-    /// earlier one) that a successful step must clear.
-    error_shown: bool,
+    /// Why the native stop proof is still pending, when cleanup cannot finish.
+    stop_pending: Option<String>,
 }
 impl Controller {
     pub fn new(config: ServiceConfig, pool: PgPool) -> Result<Self> {
@@ -159,10 +163,14 @@ impl Controller {
             identity: crate::subscription::Identity::NATIVE,
             delivery: None,
             stream: None,
+            transcript: None,
+            transcript_failed: false,
+            attached_instance: None,
+            controller_id: Uuid::new_v4(),
             stage: "control",
             failures: 0,
             failing_since: None,
-            error_shown: true,
+            stop_pending: None,
         })
     }
     /// Integration fixtures point at the built host binary, never a different runtime.
@@ -222,10 +230,16 @@ impl Controller {
     pub(crate) async fn report_error(&mut self, stage: &'static str, now: u64) {
         self.failures = self.failures.saturating_add(1);
         let since = *self.failing_since.get_or_insert(now);
-        self.error_shown = true;
-        let message = failure_message(stage, self.failures, since);
+        let mut message = failure_message(stage, self.failures, since);
+        // Fixed text with process IDs only; bounded by the column's 512 bytes.
+        if matches!(stage, "stop" | "restart" | "launch")
+            && let Some(pending) = &self.stop_pending
+        {
+            message = format!("{message}: {pending}");
+            message.truncate(message.floor_char_boundary(512));
+        }
         let _ = sqlx::query(
-            "UPDATE supervisor_sessions SET last_error=$3,heartbeat_at_ms=$2 WHERE conversation_id=$1",
+            "UPDATE supervisor_sessions SET last_error=$3,heartbeat_at_ms=$2,controller_error_since_ms=COALESCE(controller_error_since_ms,$2),controller_errors=controller_errors+1 WHERE conversation_id=$1",
         )
         .bind(self.config.conversation_id)
         .bind(now as i64)
@@ -233,21 +247,14 @@ impl Controller {
         .execute(&self.pool)
         .await;
     }
-    /// A successful step ends a run of failures and clears their signal.
-    async fn recovered(&mut self) {
+    /// Persist every successful pass independently of the liveness heartbeat,
+    /// including after adoption of a session from an earlier controller.
+    async fn recovered(&mut self, now: u64) -> Result<()> {
+        sqlx::query("UPDATE supervisor_sessions SET last_controller_step_at_ms=$2,controller_error_since_ms=NULL,controller_errors=0,last_error=NULL WHERE conversation_id=$1")
+            .bind(self.config.conversation_id).bind(now as i64).execute(&self.pool).await?;
         self.failures = 0;
         self.failing_since = None;
-        if self.error_shown
-            && sqlx::query(
-                "UPDATE supervisor_sessions SET last_error=NULL WHERE conversation_id=$1 AND last_error IS NOT NULL",
-            )
-            .bind(self.config.conversation_id)
-            .execute(&self.pool)
-            .await
-            .is_ok()
-        {
-            self.error_shown = false;
-        }
+        Ok(())
     }
     /// The stage the last step reached; the stage that failed if it failed.
     pub fn stage(&self) -> &'static str {
@@ -287,11 +294,22 @@ impl Controller {
                 std::fs::Permissions::from_mode(0o700),
             )?;
             write_private(&path, token.as_bytes(), None)?;
+            let renewed = state.issued != 0;
             state.issued = now;
             state.expires = now
                 .checked_add(limits.credential_ttl_ms)
                 .context("credential expiry overflow")?;
             self.retain(state)?;
+            if renewed {
+                self.observe(
+                    state,
+                    format!("{}:credential:{now}", state.instance),
+                    "credential_renewed",
+                    now,
+                    serde_json::json!({"expires_at_ms":state.expires}),
+                )
+                .await;
+            }
         }
         let token = zeroize::Zeroizing::new(crate::config::protected_read(&path, 65536)?);
         write_private(
@@ -356,10 +374,16 @@ impl Controller {
     /// success clears an earlier failure's signal.
     pub async fn step(&mut self, now: u64) -> Result<()> {
         self.stage = "control";
-        let outcome = self.reconcile(now).await;
-        match &outcome {
-            Ok(()) => self.recovered().await,
-            Err(_) => self.report_error(self.stage, now).await,
+        self.stop_pending = None;
+        let outcome = match self.reconcile(now).await {
+            Ok(()) => {
+                self.stage = "health";
+                self.recovered(now).await
+            }
+            Err(error) => Err(error),
+        };
+        if outcome.is_err() {
+            self.report_error(self.stage, now).await;
         }
         outcome
     }
@@ -369,15 +393,18 @@ impl Controller {
         // so a Settings value this build cannot read never keeps a supervisor
         // running against the owner's wish.
         self.stage = "stop";
-        if !control.enabled {
-            self.stop(now).await?;
-            return Ok(());
-        }
-        if let Some(state) = self.state.as_ref()
-            && (state.phase == "stopping"
-                || (state.revision != control.revision && state.phase != "stopped"))
+        if !control.enabled
+            || self.state.as_ref().is_some_and(|state| {
+                state.phase == "stopping"
+                    || (state.revision != control.revision && state.phase != "stopped")
+            })
         {
-            self.stop(now).await?;
+            // A stop that cannot finish is reported with its diagnostic.
+            if !self.stop(now).await?
+                && let Some(pending) = &self.stop_pending
+            {
+                anyhow::bail!("{pending}");
+            }
             return Ok(());
         }
         self.stage = "settings";
@@ -407,6 +434,14 @@ impl Controller {
             // supervisor.renew: handled once, then the idle-point renewal below.
             state.last_restart_request = Some(request.operation_id);
             renew_at_idle(&mut state, "requested by the supervisor".into());
+            self.observe(
+                &state,
+                format!("renewal-request:{}", request.operation_id),
+                "renewal_requested",
+                u64::try_from(request.requested_at_ms).unwrap_or(now),
+                serde_json::json!({}),
+            )
+            .await;
         }
         self.stage = "record";
         self.record(&state, now).await?;
@@ -416,6 +451,18 @@ impl Controller {
         self.stage = "session";
         if self.exists().await? {
             let session = self.adopt(&state).await?;
+            if self.attached_instance != Some(state.instance) {
+                self.observe(
+                    &state,
+                    format!("{}:adopted:{}", state.instance, self.controller_id),
+                    "adopted",
+                    now,
+                    serde_json::json!({}),
+                )
+                .await;
+                self.attached_instance = Some(state.instance);
+            }
+            self.capture_transcript(&state).await;
             if let Some(code) = self.pane_exit().await? {
                 // Read Codex's actual session identity even if it died before Stop.
                 if state.profile["harness"] == "codex"
@@ -445,6 +492,9 @@ impl Controller {
                         format!("{}:{}:{}", m.ino(), m.mtime(), m.mtime_nsec())
                     });
                 let point = marker.is_some() && marker != state.idle_marker;
+                if let Some(marker) = marker.as_deref().filter(|_| point) {
+                    self.observe_idle(&state, marker, now).await;
+                }
                 state.idle_marker = marker;
                 state.idle_since.get_or_insert(now);
                 state.consecutive = 0;
@@ -587,8 +637,22 @@ impl Controller {
         limits: &SupervisorLimits,
         now: u64,
     ) -> Result<()> {
-        self.kill_native()?;
-        ensure!(self.stop_proven().await?, "native stop proof pending");
+        let began = std::time::Instant::now();
+        let mode = if state.resume {
+            "resume"
+        } else if state.renewed.is_some() {
+            "renewal"
+        } else {
+            "fresh"
+        };
+        self.lifecycle(
+            state,
+            "launch_started",
+            now,
+            serde_json::json!({"mode":mode}),
+        )
+        .await;
+        ensure!(self.native_stopped().await?, "native stop proof pending");
         let control = self.control().await?;
         write_private(
             &self.home(state).join("goal.md"),
@@ -601,6 +665,14 @@ impl Controller {
         }
         let script = self.prepare_launch(state, Self::start_line(state))?;
         self.start_tmux(state, &script).await?;
+        self.attached_instance = Some(state.instance);
+        self.lifecycle(
+            state,
+            "launch_completed",
+            telemetry::elapsed(now, began),
+            serde_json::json!({"mode":mode}),
+        )
+        .await;
         state.phase = "running".into();
         Ok(())
     }
@@ -667,9 +739,21 @@ impl Controller {
         mode: RestartMode,
     ) -> Result<()> {
         let crashed = matches!(mode, RestartMode::Crash);
+        let restart_mode = match mode {
+            RestartMode::Crash => "crash",
+            RestartMode::Resume => "resume",
+            RestartMode::Fresh => "fresh",
+        };
         self.stream = None;
-        self.kill_native()?;
-        ensure!(self.stop_proven().await?, "native stop proof pending");
+        ensure!(self.native_stopped().await?, "native stop proof pending");
+        self.capture_transcript(&state).await;
+        self.lifecycle(
+            &state,
+            "restart",
+            now,
+            serde_json::json!({"mode":restart_mode}),
+        )
+        .await;
         if crashed {
             state.consecutive = state.consecutive.saturating_add(1);
         }
@@ -728,6 +812,10 @@ impl Controller {
                 state.reason = Some("resume failed; starting fresh".into());
             }
         }
+        if renewal.is_some() {
+            self.lifecycle(&state, "renewal", now, serde_json::json!({}))
+                .await;
+        }
         state.renewed = renewal.map(|r| r.reason);
         state.resume = state.renewed.is_none();
         state.resume_fallback = state.resume;
@@ -745,6 +833,7 @@ impl Controller {
     /// Request a graceful exit; a later pass proves termination before cleanup.
     pub async fn stop(&mut self, now: u64) -> Result<bool> {
         self.stream = None;
+        self.stop_pending = None;
         let Some(mut state) = self.state.clone() else {
             ensure!(
                 !self.exists().await?,
@@ -783,8 +872,7 @@ impl Controller {
         if self.exists().await? {
             self.adopt(&state).await?.stop().await?;
         }
-        self.kill_native()?;
-        if !self.stop_proven().await? {
+        if !self.native_stopped().await? {
             return Ok(false);
         }
         // The CLI's last refresh, before its login copy is removed. Retried
@@ -798,6 +886,7 @@ impl Controller {
         aq_supervisor_control::session::revoke(&self.pool, state.conversation, now)
             .await
             .map_err(|_| anyhow::anyhow!("supervisor credential revocation unavailable"))?;
+        self.capture_transcript(&state).await;
         clean_homes(&self.config)?;
         let credential = self.config.root.join("session/supervisor.credential");
         if credential.exists() {
@@ -808,6 +897,10 @@ impl Controller {
         self.record(&state, now).await?;
         self.stopped_report(now).await?;
         Ok(true)
+    }
+    /// Why the last stop pass could not prove the native stop, if it could not.
+    pub fn stop_pending(&self) -> Option<&str> {
+        self.stop_pending.as_deref()
     }
     async fn stopped_report(&self, now: u64) -> Result<()> {
         sqlx::query("INSERT INTO supervisor_sessions(conversation_id,instance_id,phase,harness,provider,model,reasoning,cli_session_id,started_at_ms,heartbeat_at_ms) VALUES($1,$2,'stopped','','','','','',$3,$3) ON CONFLICT(conversation_id) DO UPDATE SET phase='stopped',heartbeat_at_ms=EXCLUDED.heartbeat_at_ms,last_error=NULL")

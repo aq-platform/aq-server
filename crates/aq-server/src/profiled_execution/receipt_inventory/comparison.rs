@@ -1,0 +1,201 @@
+use super::wire::{Item, Kind, Request};
+use crate::error::AppError;
+use aq_admission::{Digest, LaunchBinding, SessionIdentity};
+use aq_phase_terminal_protocol::{self as frozen, refresh_v1};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use serde_json::{Value, json};
+use sqlx::{Row, postgres::PgRow};
+use std::collections::HashSet;
+use uuid::Uuid;
+
+type Verdict = Result<Value, &'static str>;
+
+// Database rows have sorted JSON keys. The pinned terminal profiles and Axum's
+// Json response serialize the nominal structs in field order on the wire.
+fn encode<T: serde::Serialize>(v: &T) -> Result<Vec<u8>, AppError> {
+    serde_json::to_vec(v).map_err(|_| AppError::Internal)
+}
+fn evidence<T: serde::Serialize, A: serde::Serialize>(
+    request: &T,
+    ack: Option<&A>,
+) -> Result<(Digest, Value), AppError> {
+    let digest = Digest::of(&encode(request)?);
+    let bytes = ack.map(encode).transpose()?;
+    let view = json!({"request_digest":digest,"ack_digest":bytes.as_deref().map(Digest::of),
+        "ack_body_b64":bytes.as_deref().map(|b|STANDARD.encode(b))});
+    Ok((digest, view))
+}
+
+fn started_wire(request: &[u8], ack: Option<&[u8]>) -> Result<(Digest, Value), AppError> {
+    macro_rules! profile {
+        ($p:ident) => {
+            if let Ok(q) = $p::decode_started_request(request) {
+                let r = ack
+                    .map(|b| $p::decode_started_receipt(b, &q))
+                    .transpose()
+                    .map_err(|_| AppError::Internal)?;
+                return evidence(&q, r.as_ref());
+            }
+        };
+    }
+    profile!(frozen);
+    profile!(refresh_v1);
+    Err(AppError::Internal)
+}
+
+// A replay after a lost central write can mint a new server timestamp and
+// revision. Show the exact acknowledged bytes for this same request only.
+fn stopped_wire(request: &[u8], ack: &[u8]) -> Result<(Digest, Value), AppError> {
+    macro_rules! profile {
+        ($p:ident) => {
+            if let Ok(q) = $p::decode_stopped_request(request) {
+                let r = $p::decode_stopped_receipt(ack, &q).map_err(|_| AppError::Internal)?;
+                return evidence(&q, Some(&r));
+            }
+        };
+    }
+    profile!(frozen);
+    profile!(refresh_v1);
+    Err(AppError::Internal)
+}
+
+pub(super) fn inspect(
+    request: &Request,
+    item: &Item,
+    row: Option<&PgRow>,
+) -> Result<Verdict, AppError> {
+    let Some(row) = row else {
+        return Ok(Err("unknown_attempt"));
+    };
+    let binding: LaunchBinding =
+        serde_json::from_value(row.get("launch_binding")).map_err(|_| AppError::Internal)?;
+    let SessionIdentity::Remote {
+        node_id,
+        boot_id,
+        attempt_id,
+        assignment_generation,
+        ..
+    } = binding.session
+    else {
+        return Ok(Err("node_scope_mismatch"));
+    };
+    if node_id != request.node_id
+        || row.get::<Option<String>, _>("machine_key").as_deref() != Some(&request.machine_id)
+    {
+        return Ok(Err("node_scope_mismatch"));
+    }
+    if attempt_id != item.attempt_id || binding.attempt_id != item.attempt_id {
+        return Ok(Err("unknown_attempt"));
+    }
+    if binding.assignment_generation != item.generation || assignment_generation != item.generation
+    {
+        return Ok(Err("generation_mismatch"));
+    }
+    if boot_id != request.boot_id {
+        return Ok(Err("boot_mismatch"));
+    }
+    if row.get::<i32, _>("slot") != item.slot as i32 || row.get::<bool, _>("slot_reassigned") {
+        return Ok(Err("slot_reassigned"));
+    }
+
+    let started = row
+        .get::<Option<Vec<u8>>, _>("started_request")
+        .as_deref()
+        .map(|q| {
+            started_wire(
+                q,
+                row.get::<Option<Vec<u8>>, _>("started_receipt").as_deref(),
+            )
+        })
+        .transpose()?;
+    let stopped = row
+        .get::<Option<Vec<u8>>, _>("stopped_request")
+        .as_deref()
+        .map(|q| {
+            let ack = row
+                .get::<Option<Vec<u8>>, _>("stopped_receipt")
+                .ok_or(AppError::Internal)?;
+            stopped_wire(q, &ack)
+        })
+        .transpose()?;
+    let stop = stopped.as_ref().map(|(digest, _)| digest);
+    let result = row
+        .get::<Option<Vec<u8>>, _>("report_bytes")
+        .as_deref()
+        .map(|b| {
+            let r =
+                aq_admission::result_record::decode_report(b).map_err(|_| AppError::Internal)?;
+            Ok::<_, AppError>((
+                Digest::of(&encode(&r)?),
+                aq_delivery::git_grant::reports_no_changes(&r),
+            ))
+        })
+        .transpose()?;
+    let report_id = row.get::<Option<Uuid>, _>("report_id");
+    if stop.is_some_and(|d| d != &item.stopped_digest) {
+        return Ok(Err("digest_mismatch"));
+    }
+    if let Some((digest, unchanged)) = &result {
+        let Some(r) = &item.result else {
+            return Ok(Err("digest_mismatch"));
+        };
+        // confirm_headers deliberately omits the push when a no-change
+        // attempt sends its prepared HEAD. Compare the exact grant pair
+        // only in that case. This never creates delivery evidence.
+        let prepared = *unchanged
+            && r.pushed_ref.is_some()
+            && r.pushed_ref == row.get::<Option<String>, _>("prepared_ref")
+            && r.pushed_head == row.get::<Option<String>, _>("prepared_head");
+        let recorded = r.pushed_ref == row.get::<Option<String>, _>("task_ref")
+            && r.pushed_head == row.get::<Option<String>, _>("pushed_head");
+        if Some(r.report_id) != report_id || &r.body_digest != digest || !(recorded || prepared) {
+            return Ok(Err("digest_mismatch"));
+        }
+    }
+    let missing_stop = stop.is_none();
+    let missing_result = item.result.is_some() && result.is_none();
+    let mut missing_seq = Vec::new();
+    let mut sequences = HashSet::new();
+    let mut kinds = HashSet::new();
+    for e in &item.outbox {
+        if !sequences.insert(e.local_seq) || !kinds.insert(e.kind) {
+            return Ok(Err("ambiguous_match"));
+        }
+        let central = match e.kind {
+            Kind::Started => started.as_ref().map(|(digest, _)| digest),
+            Kind::Stopped if e.digest == item.stopped_digest => stop,
+            Kind::Result
+                if item
+                    .result
+                    .as_ref()
+                    .is_some_and(|r| r.body_digest == e.digest) =>
+            {
+                result.as_ref().map(|(digest, _)| digest)
+            }
+            Kind::Event => return Ok(Err("outbox_entry_unknown")),
+            _ => return Ok(Err("digest_mismatch")),
+        };
+        match central {
+            Some(digest) if *digest != e.digest => return Ok(Err("digest_mismatch")),
+            None if e.kind == Kind::Started => return Ok(Err("digest_mismatch")),
+            None => missing_seq.push(e.local_seq),
+            _ => {}
+        }
+    }
+    let release = match row.get::<Option<bool>, _>("compute_released") {
+        Some(true) => "released",
+        Some(false) => "held",
+        None => "none",
+    };
+    let handoff = match (report_id, row.get::<bool, _>("delivery_facts_recorded")) {
+        (None, _) => "none",
+        (Some(_), true) => "delivered",
+        (Some(_), false) => "pending",
+    };
+    Ok(Ok(
+        json!({"status":if missing_stop || missing_result || !missing_seq.is_empty() {"missing"}else{"complete"},
+        "refusal":null,"missing":{"stopped":missing_stop,"result":missing_result,"outbox_local_seqs":missing_seq},
+        "started":started.map(|(_,view)|view),"stopped":stopped.map(|(_,view)|view),
+        "release":{"state":release,"at_ms":null},"handoff":{"state":handoff,"report_id":report_id}}),
+    ))
+}

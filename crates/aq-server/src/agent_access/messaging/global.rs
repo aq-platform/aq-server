@@ -5,6 +5,7 @@ mod inbox;
 mod marker;
 mod reads;
 pub mod reply;
+mod telemetry;
 mod writes;
 use super::{Envelope as Mail, append, digest, receipt, replay, sender_key};
 use crate::{AppState, authz::RequireOwner, error::AppError, store::User};
@@ -27,7 +28,10 @@ pub(crate) use writes::action::SendMessage;
 
 pub use writes::digest_in;
 pub(crate) use writes::system_message;
-pub(crate) use writes::system_message_in;
+pub(crate) use writes::{
+    supervisor_answer_with_operation, system_message_in, system_message_with_operation,
+    system_wait_in,
+};
 type Result<T> = std::result::Result<T, AppError>;
 const CONTRACT: &str = "human-supervisor-conversation-1";
 pub(super) const MAX_OPERATIONS: i64 = 4096;
@@ -142,6 +146,11 @@ pub fn routes(state: &AppState) -> Router<AppState> {
             "/api/human/conversations/{conversation}/attachments/{attachment}/metadata",
             get(attachments::metadata),
         )
+        .route(
+            "/api/human/conversations/{conversation}/telemetry",
+            get(telemetry::for_owner),
+        )
+        .merge(crate::owner_gates::routes())
         .layer(DefaultBodyLimit::max(131072))
         .layer(Extension(service.clone()))
         .layer(middleware::from_fn_with_state(service, gate))
@@ -161,6 +170,10 @@ pub fn supervisor_routes(state: &AppState) -> Router<AppState> {
         );
 
     let router = router
+        .route(
+            "/v1/supervisor/conversations/{conversation}/telemetry",
+            get(telemetry::for_supervisor),
+        )
         .route("/v1/supervisor/messages/send", post(inbox::send))
         .route("/v1/supervisor/inbox", post(inbox::list))
         .route("/v1/supervisor/inbox/body", post(inbox::body))

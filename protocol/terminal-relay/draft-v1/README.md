@@ -65,8 +65,11 @@ input/pending/frame/replay budgets and output-only mode remain binding.
 
 The metadata-only `/v1/terminal-relay/control-upload` route is a strict subset of
 PeerUpload: frames, snapshots and gaps must all be empty. It uses reserved control
-capacity. `/v1/terminal-relay/upload` uses read/data capacity. Adapters must
-prioritize ACKs/receipts on control-upload; a cursor never substitutes for them.
+capacity. `/v1/terminal-relay/upload` has a separate processing budget,
+database pool and short queue for bursts. A refused upload returns HTTP 503
+with `Retry-After` when the queue fills or the admission deadline expires.
+Publishers should back off and retry their pending exchange before sending
+new output. Adapters must prioritize ACKs and receipts on control-upload.
 
 The same deterministic public artifacts are included inside the core and portable
 crate archives. Regenerate explicitly with `cargo run -p aq-terminal-relay

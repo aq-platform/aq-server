@@ -11,6 +11,12 @@ pub enum CredentialKind {
     SubscriptionLogin,
 }
 
+impl CredentialKind {
+    pub fn is_api_key(&self) -> bool {
+        *self == Self::ApiKey
+    }
+}
+
 #[derive(
     JsonSchema, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord,
 )]

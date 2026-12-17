@@ -18,6 +18,8 @@ pub mod driver;
 pub mod environments;
 pub mod graph;
 pub mod http;
+pub mod project_fields;
+pub use store::settings_backend;
 pub mod node;
 pub mod observation;
 pub mod refusals;
@@ -28,6 +30,7 @@ pub mod suggestions;
 
 pub mod supervisor;
 pub mod tasks;
+pub use store::profiled_project_limit;
 pub use store::{
     activate_stored, active_snapshot, apply, apply_referenced, authoring_limits, check_binding,
     delete, document_of, driver_limits, get, graph_limits, install_defaults, list, node_limits,
@@ -35,7 +38,10 @@ pub use store::{
     save_routing_document, save_selection_defaults, save_supervisor_document, selection_defaults,
     settings, snapshot, source_retention_limits, startup, supervisor_document, unpin,
 };
-pub use store::{delivery_document, delivery_limits, save_delivery_document, save_delivery_limits};
+pub use store::{
+    delivery_document, delivery_limits, save_delivery_document, save_delivery_document_in,
+    save_delivery_limits,
+};
 #[cfg(feature = "project_environments")]
 pub use store::{environment_limits, save_environment_limits};
 
@@ -73,6 +79,9 @@ pub enum Error {
     Conflict(String),
     #[error("{0}")]
     NotFound(String),
+    /// A supervisor's change to this owner-write key (its full settings key).
+    #[error("only the owner may change {0}")]
+    Forbidden(String),
     #[error("database")]
     Database(#[from] sqlx::Error),
     #[error("invalid stored role settings")]
@@ -93,6 +102,9 @@ pub struct StoreLimits {
     pub snapshots_kept: u32,
     /// Save receipts kept for recognising a repeated operation id.
     pub operations_kept: u32,
+    /// Applied settings command journal entries kept across all keys.
+    #[serde(default = "aq_settings::journal::default_kept")]
+    pub settings_journal_kept: u32,
     /// Tasks whose last refused offer is kept for the work read
     /// ([`refusals`]); the oldest go first.
     #[serde(default = "default_refusals_kept")]
@@ -107,6 +119,22 @@ pub struct StoreLimits {
     /// Graph Context relationship bounds, read at each request.
     #[serde(default)]
     pub graph: graph::GraphLimits,
+    /// Maximum number of vault and stored profiled execution entries, counting
+    /// an override and its vault entry once.
+    #[serde(default = "default_profiled_projects")]
+    #[cfg_attr(
+        not(feature = "research_loops"),
+        serde(skip_serializing_if = "is_default_profiled_projects")
+    )]
+    pub profiled_projects: u32,
+}
+pub const MAX_PROFILED_PROJECTS: u32 = 128;
+fn default_profiled_projects() -> u32 {
+    MAX_PROFILED_PROJECTS
+}
+#[cfg(not(feature = "research_loops"))]
+fn is_default_profiled_projects(limit: &u32) -> bool {
+    *limit == default_profiled_projects()
 }
 fn default_refusals_kept() -> u32 {
     1000
@@ -117,10 +145,12 @@ impl Default for StoreLimits {
             documents: DocumentLimits::default(),
             snapshots_kept: 20,
             operations_kept: 200,
+            settings_journal_kept: aq_settings::journal::default_kept(),
             refusals_kept: default_refusals_kept(),
             driver: driver::DriverLimits::default(),
             startup: startup::StartupLimits::default(),
             graph: graph::GraphLimits::default(),
+            profiled_projects: default_profiled_projects(),
         }
     }
 }
@@ -218,6 +248,9 @@ pub struct Writer<'a> {
     pool: &'a sqlx::PgPool,
     actor: Uuid,
     now_ms: i64,
+    /// A supervisor acts for `actor`: a change to an owner-write field
+    /// (`aq_settings::OWNER_WRITE_KEYS`) is refused with [`Error::Forbidden`].
+    supervisor: bool,
 }
 impl<'a> Writer<'a> {
     pub fn new(pool: &'a sqlx::PgPool, actor: Uuid, now_ms: i64) -> Self {
@@ -225,7 +258,13 @@ impl<'a> Writer<'a> {
             pool,
             actor,
             now_ms,
+            supervisor: false,
         }
+    }
+    /// The change comes from a supervisor acting as the owner `actor`.
+    pub fn for_supervisor(mut self) -> Self {
+        self.supervisor = true;
+        self
     }
     pub fn edit(self, expected_revision: i64, operation_id: Uuid) -> Edit<'a> {
         Edit {

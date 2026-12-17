@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+aq-handoff-note = { path = "../../vendor/aq-handoff-note-0.1.0" }
 aq-manual-session = { path = "../../vendor/aq-manual-session-0.1.0" }
 reqwest.workspace = true
 futures-util = { version = "0.3" }
@@ -17,6 +18,7 @@ aq-command-registry = { path = "../aq-command-registry" }
 aq-role-settings = { path = "../aq-role-settings" }
 aq-server = { path = "../aq-server" }
 aq-machine-control = { path = "../aq-machine-control" }
+aq-manual-sessions = { path = "../aq-manual-sessions" }
 aq-session-host.workspace = true
 aq-codex-mapper.workspace = true
 aq-responses-transport.workspace = true
@@ -24,7 +26,8 @@ aq-session-protocol = { path = "../../vendor/aq-session-protocol-0.1.0", version
 anyhow.workspace = true
 async-trait.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+serde_path_to_error = "0.1"
 sqlx.workspace = true
 sqlx-postgres.workspace = true
 tokio.workspace = true
@@ -41,6 +44,8 @@ default = ["supervisor_full_access"]
 test-support = []
 supervisor_full_access = ["aq-server/supervisor_full_access"]
 project_environments = ["aq-server/project_environments"]
+provider_records = ["aq-server/provider_records"]
+scoped_playbooks = ["aq-server/scoped_playbooks"]
 
 [dev-dependencies]
 aq-profiles = { path = "../aq-profiles" }

@@ -31,7 +31,7 @@ pub(super) async fn is_handoff(
 ) -> Result<bool, AppError> {
     // Spec 0007 S7 (D5): a handoff successor exports its predecessor's recorded
     // handoff candidate, held by the candidate handle, as an immutable source;
-    // a successor after a placement-only binding change, its retained source.
+    // a successor after a settings change, its retained source.
     let predecessor = |k: &str| Uuid::parse_str(value["evidence"][k]["predecessor"].as_str()?).ok();
     if let Some(p) = predecessor("retained") {
         return Ok(aq_profiled_state::replacement_sql::repins_retained(tx, p, request).await?);
@@ -53,7 +53,7 @@ pub(super) fn validate_observation(
     request: &Request,
     configured: &ProjectPolicyRecord,
     value: &Value,
-    handoff: bool,
+    fixed: bool,
 ) -> Result<SourceAdmission, AppError> {
     let observation: SourceAdmission =
         serde_json::from_value(value["admission"].clone()).map_err(|_| unavailable())?;
@@ -63,7 +63,7 @@ pub(super) fn validate_observation(
     let correct_object = scope && request.matches_resolved_object(&observation);
     let selection_matches = if !correct_object {
         false
-    } else if handoff {
+    } else if fixed {
         matches!(&observation.selection, aq_admission::SourceSelection::Immutable {object} if object.hex==request.base.hex)
     } else {
         serde_json::to_value(&observation.selection).map_err(|_| unavailable())?

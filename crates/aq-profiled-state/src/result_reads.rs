@@ -14,24 +14,38 @@ use uuid::Uuid;
 /// A page holds 1 to 25 reports (default 10).
 pub const DEFAULT_LIMIT: u32 = 10;
 
-/// Whether a result read's filters are well formed: a limit of 1 to 25, no nil
-/// project or cursor, and an exact revision that is 64 lowercase hex digits.
-pub fn query_is_valid(
+/// What an exact result read accepts as `revision`: the report digest, as a
+/// listed item's `revision` names it.
+pub const REVISION_FORM: &str = "revision must be the result's report digest: 64 lowercase hex characters, the `revision` of a result.list item (not an ordinal such as \"1\")";
+
+/// Why a result read's filters are not well formed, naming the accepted
+/// form of the first malformed field; `None` when they are: a limit of 1 to
+/// 25, no nil project, cursor or result, and an exact revision that is 64
+/// lowercase hex digits.
+pub fn query_error(
     limit: u32,
     project: Option<Uuid>,
     after: Option<Uuid>,
     exact: Option<(Uuid, &str)>,
-) -> bool {
-    (1..=25).contains(&limit)
-        && !project.is_some_and(|v| v.is_nil())
-        && !after.is_some_and(|v| v.is_nil())
-        && !exact.is_some_and(|(id, revision)| {
-            id.is_nil()
-                || revision.len() != 64
-                || !revision
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        })
+) -> Option<&'static str> {
+    if !(1..=25).contains(&limit) {
+        return Some("limit must be an integer from 1 to 25");
+    }
+    if project.is_some_and(|v| v.is_nil()) {
+        return Some("project_id must be a non-nil UUID");
+    }
+    if after.is_some_and(|v| v.is_nil()) {
+        return Some("after must be a non-nil report UUID: the next_after of the previous page");
+    }
+    let (id, revision) = exact?;
+    if id.is_nil() {
+        return Some("result_id must be a non-nil report UUID");
+    }
+    let digest = revision.len() == 64
+        && revision
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    (!digest).then_some(REVISION_FORM)
 }
 
 /// Bounds the transaction's lock and statement waits.
@@ -57,22 +71,25 @@ pub async fn is_owner(conn: &mut PgConnection, actor: Uuid) -> sqlx::Result<bool
 pub struct ReportPage {
     pub with_v2: bool,
     pub project: Option<Uuid>,
+    /// Only reports of this task's attempts, whatever their delivery state.
+    pub task: Option<Uuid>,
     pub after: Option<Uuid>,
     pub limit: i64,
 }
 
 /// Report ids after `after` in UUID order (not chronological), at most
-/// `limit` of them, in `project` when given. Reports of a v2-accepted attempt
-/// are included only with `with_v2`.
+/// `limit` of them, in `project` and of `task` when given. Reports of a
+/// v2-accepted attempt are included only with `with_v2`.
 pub async fn page_ids(conn: &mut PgConnection, page: ReportPage) -> sqlx::Result<Vec<Uuid>> {
     let ReportPage {
         with_v2,
         project,
+        task,
         after,
         limit,
     } = page;
-    sqlx::query_scalar("SELECT r.report_id FROM profiled_result_reports r JOIN profiled_launches l USING(attempt_id) WHERE ($4 OR NOT EXISTS(SELECT 1 FROM profiled_v2_accepts a WHERE a.attempt_id=r.attempt_id)) AND ($1::uuid IS NULL OR (l.execution_spec#>>'{lifecycle,project_id}')=$1::text) AND ($2::uuid IS NULL OR r.report_id>$2) ORDER BY r.report_id LIMIT $3")
-        .bind(project).bind(after).bind(limit).bind(with_v2)
+    sqlx::query_scalar("SELECT r.report_id FROM profiled_result_reports r JOIN profiled_launches l USING(attempt_id) WHERE ($4 OR NOT EXISTS(SELECT 1 FROM profiled_v2_accepts a WHERE a.attempt_id=r.attempt_id)) AND ($1::uuid IS NULL OR (l.execution_spec#>>'{lifecycle,project_id}')=$1::text) AND ($5::uuid IS NULL OR (l.execution_spec#>>'{task,task_id}')=$5::text) AND ($2::uuid IS NULL OR r.report_id>$2) ORDER BY r.report_id LIMIT $3")
+        .bind(project).bind(after).bind(limit).bind(with_v2).bind(task)
         .fetch_all(conn).await
 }
 
@@ -343,5 +360,27 @@ pub async fn reworked_without_facts(
     .bind(after)
     .bind(limit)
     .fetch_all(pool)
+    .await
+}
+
+/// Only a failed, policy-held result of this specific predecessor can
+/// require a retained retry plan. The caller owns the admission transaction.
+pub async fn policy_held_report(
+    conn: &mut PgConnection,
+    task: Uuid,
+    predecessor: Uuid,
+) -> sqlx::Result<Option<Uuid>> {
+    sqlx::query_scalar(concat!(
+        "SELECT h.report_id FROM execution_attempts a JOIN profiled_result_heads h USING(attempt_id)
+         JOIN profiled_result_reports r USING(attempt_id,report_id)
+         JOIN delivery_decisions d ON d.result_id=h.report_id AND d.task_id=a.task_id
+         WHERE a.task_id=$1 AND a.attempt_id=$2 AND d.decision='held' AND d.reason='policy'
+         AND convert_from(r.report_bytes,'UTF8')::jsonb->>'outcome'='failed' AND NOT ",
+        aq_machine_control::platform_interruption_sql!("r.report_bytes"),
+        " FOR SHARE OF h,d"
+    ))
+    .bind(task)
+    .bind(predecessor)
+    .fetch_optional(conn)
     .await
 }

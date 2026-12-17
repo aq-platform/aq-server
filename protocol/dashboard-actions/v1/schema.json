@@ -1347,11 +1347,28 @@
               "$id": "urn:aq:dashboard-actions:1:question.answer:payload",
               "$schema": "https://json-schema.org/draft/2020-12/schema",
               "additionalProperties": false,
+              "description": "Exactly one of `answer` (free-text question) or `option_id` (choice question).",
+              "oneOf": [
+                {
+                  "required": [
+                    "answer"
+                  ]
+                },
+                {
+                  "required": [
+                    "option_id"
+                  ]
+                }
+              ],
               "properties": {
                 "answer": {
+                  "description": "The answer text of a free-text question.",
                   "maxLength": 16000,
                   "minLength": 1,
-                  "type": "string"
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 },
                 "expected_revision": {
                   "description": "The decision revision being answered, as returned when it was asked.",
@@ -1361,14 +1378,100 @@
                 "operation_id": {
                   "format": "uuid",
                   "type": "string"
+                },
+                "option_id": {
+                  "description": "One of a choice question's `options[].option_id`.",
+                  "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "operation_id",
+                "expected_revision"
+              ],
+              "title": "QuestionAnswer",
+              "type": "object"
+            }
+          },
+          "required": [
+            "kind",
+            "payload"
+          ]
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "question.comment_decide"
+            },
+            "payload": {
+              "$defs": {
+                "CommentOutcome": {
+                  "oneOf": [
+                    {
+                      "const": "approve",
+                      "description": "The comment unambiguously approves the checkpoint.",
+                      "type": "string"
+                    },
+                    {
+                      "const": "changes_requested",
+                      "description": "The comment asks for changes.",
+                      "type": "string"
+                    },
+                    {
+                      "const": "clarify",
+                      "description": "The comment is ambiguous or conditional; `message` asks one question.",
+                      "type": "string"
+                    }
+                  ]
+                }
+              },
+              "$id": "urn:aq:dashboard-actions:1:question.comment_decide:payload",
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {
+                "comment_id": {
+                  "description": "The owner's Results comment on the checkpoint's result revision.",
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "comment_revision": {
+                  "description": "The exact (current) revision of that comment.",
+                  "pattern": "^[1-9][0-9]{0,18}$",
+                  "type": "string"
+                },
+                "expected_revision": {
+                  "description": "The checkpoint question's revision, as listed while it is pending.",
+                  "pattern": "^[1-9][0-9]{0,18}$",
+                  "type": "string"
+                },
+                "message": {
+                  "description": "The clarifying question, required for `clarify` only.",
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "operation_id": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "outcome": {
+                  "$ref": "#/$defs/CommentOutcome"
                 }
               },
               "required": [
                 "operation_id",
                 "expected_revision",
-                "answer"
+                "comment_id",
+                "comment_revision",
+                "outcome"
               ],
-              "title": "QuestionAnswer",
+              "title": "CommentDecide",
               "type": "object"
             }
           },
@@ -2640,6 +2743,15 @@
                         "null"
                       ]
                     },
+                    "story_points": {
+                      "format": "uint16",
+                      "maximum": 1000,
+                      "minimum": 1,
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
                     "task_state": {
                       "$ref": "#/$defs/InitialState",
                       "default": "active"
@@ -2716,13 +2828,130 @@
         {
           "properties": {
             "kind": {
+              "const": "task.milestone.set"
+            },
+            "payload": {
+              "$defs": {
+                "MilestoneCaptureInput": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "count": {
+                      "format": "uint16",
+                      "maximum": 65535,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "description": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "description",
+                    "count"
+                  ],
+                  "type": "object"
+                }
+              },
+              "$id": "urn:aq:dashboard-actions:1:task.milestone.set:payload",
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {
+                "expected_version": {
+                  "type": "string"
+                },
+                "operation_id": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "project_id": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "requirements": {
+                  "description": "null clears the milestone; [] means summary only.",
+                  "items": {
+                    "$ref": "#/$defs/MilestoneCaptureInput"
+                  },
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "operation_id",
+                "project_id",
+                "expected_version"
+              ],
+              "title": "Set",
+              "type": "object"
+            }
+          },
+          "required": [
+            "kind",
+            "payload"
+          ]
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "task.parent.set"
+            },
+            "payload": {
+              "$id": "urn:aq:dashboard-actions:1:task.parent.set:payload",
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "description": "`task.parent.set`: set, replace or clear the parent of an existing task.",
+              "properties": {
+                "expected_version": {
+                  "pattern": "^[1-9][0-9]{0,18}$",
+                  "type": "string"
+                },
+                "operation_id": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "parent_id": {
+                  "description": "The new parent: a live, unretired, open task of the same project that\nis neither the task nor one of its descendants. Null or absent clears\nthe parent.",
+                  "format": "uuid",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "project_id": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "operation_id",
+                "project_id",
+                "expected_version"
+              ],
+              "title": "TaskParentSet",
+              "type": "object"
+            }
+          },
+          "required": [
+            "kind",
+            "payload"
+          ]
+        },
+        {
+          "properties": {
+            "kind": {
               "const": "task.reopen"
             },
             "payload": {
               "$id": "urn:aq:dashboard-actions:1:task.reopen:payload",
               "$schema": "https://json-schema.org/draft/2020-12/schema",
               "additionalProperties": false,
-              "description": "`task.reopen`: a completed or canceled task that never had an attempt\nbecomes schedulable again.",
+              "description": "`task.reopen`: reopen a completed or canceled task. Recovery of an\nattempted task additionally pins its confirmed, unretained result.",
               "properties": {
                 "expected_version": {
                   "pattern": "^[1-9][0-9]{0,18}$",
@@ -2735,6 +2964,13 @@
                 "project_id": {
                   "format": "uuid",
                   "type": "string"
+                },
+                "unretained_result_id": {
+                  "format": "uuid",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 }
               },
               "required": [
@@ -2805,8 +3041,12 @@
               "$id": "urn:aq:dashboard-actions:1:task.retry:payload",
               "$schema": "https://json-schema.org/draft/2020-12/schema",
               "additionalProperties": false,
-              "description": "`task.retry`: the owner releases a settled attempt for a replacement attempt. With `fresh`\nthe task instead starts from the project's current pinned source under the current binding,\na first attempt rather than a replacement; only for a task held by\n`replacement_project_revision_changed`.",
+              "description": "`task.retry`: the owner releases a settled attempt for a replacement attempt. With `fresh`\nthe task instead starts from the project's current pinned source under the current binding,\na first attempt rather than a replacement; only for a task held by\n`replacement_project_revision_changed`. `enqueue` explicitly authorizes delivery\nafter a supervisor dequeue, once this retry is confirmed.",
               "properties": {
+                "enqueue": {
+                  "description": "Explicitly allow delivery to enqueue after a recorded supervisor dequeue.",
+                  "type": "boolean"
+                },
                 "expected_version": {
                   "pattern": "^[1-9][0-9]{0,18}$",
                   "type": "string"
@@ -3464,6 +3704,25 @@
       ],
       "type": "string"
     },
+    "CommentOutcome": {
+      "oneOf": [
+        {
+          "const": "approve",
+          "description": "The comment unambiguously approves the checkpoint.",
+          "type": "string"
+        },
+        {
+          "const": "changes_requested",
+          "description": "The comment asks for changes.",
+          "type": "string"
+        },
+        {
+          "const": "clarify",
+          "description": "The comment is ambiguous or conditional; `message` asks one question.",
+          "type": "string"
+        }
+      ]
+    },
     "Completeness": {
       "enum": [
         "complete",
@@ -3738,6 +3997,29 @@
         }
       ],
       "description": "One scalar run input."
+    },
+    "MilestoneCaptureInput": {
+      "additionalProperties": false,
+      "properties": {
+        "count": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "description": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "description",
+        "count"
+      ],
+      "type": "object"
     },
     "Observation": {
       "additionalProperties": false,
@@ -4021,6 +4303,15 @@
           "minLength": 1,
           "type": [
             "string",
+            "null"
+          ]
+        },
+        "story_points": {
+          "format": "uint16",
+          "maximum": 1000,
+          "minimum": 1,
+          "type": [
+            "integer",
             "null"
           ]
         },

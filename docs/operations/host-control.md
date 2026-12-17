@@ -1,5 +1,9 @@
 # `server.restart` and `server.deploy`
 
+Examples use default deployment names. For an existing installation, preserve
+its configured units, Compose project, images and state paths; see
+[existing host configuration](deployment-name-audit.md#existing-host-configuration).
+
 The owner, and through the owner bridge the global supervisor, can restart the
 AQ server and deploy a merged commit without the owner at the host. Both are
 **off until the owner turns them on** in Settings, and both need a host program
@@ -55,7 +59,8 @@ A command is refused (HTTP status, `error` in the body) when:
 | `in_progress` | 409 | another restart or deploy has no outcome yet (one at a time, enforced by a unique index) |
 | `cooling_down` | 409 | inside the cool-down; `retry_after_ms` says how long |
 | `invalid_commit` | 400 | not a full 40-digit lowercase commit |
-| `not_on_main` | 403 | not an ancestor of `main_ref` (default `origin/main`) in `repository` |
+| `not_on_main` | 403 | the commit is outside the history of the freshly fetched branch (default `origin/main`) |
+| `fetch_failed` | 503 | Git could not refresh the deploy branch from `origin` |
 | `host_unavailable` | 503 | the spool is not writable |
 
 Every call is a row in `server_operations`: who (`requested_by`, and
@@ -88,13 +93,14 @@ the owner chat.
    ```toml
    [host_control]
    spool_dir  = "/var/lib/aq/host-control"   # absolute; the server writes requests/, reads receipts/
-   repository = "/srv/aq/aq-server.git"      # a checkout the server can read; for the main-ancestry check
+   repository = "/srv/aq/aq-server.git"      # a checkout the server can fetch into
    # main_ref = "origin/main"                # default
-   # fetch    = true                         # git fetch origin before the check (default)
    ```
 
-   In a container, mount `spool_dir` into the server and mount a git checkout
-   (or a bare mirror kept fetched) at `repository`.
+   In a container, mount the spool at `spool_dir` and a writable Git checkout
+   or bare mirror at `repository`. Configure `origin` to point to the forge.
+   The server fetches the branch named by `main_ref` before each ancestry
+   check, even when an older config file sets `fetch = false`.
 
 2. **Host file** for `aq-host-control` (see `deploy/host-control.example.toml`).
    Each command is an argument vector, run without a shell, with
@@ -109,6 +115,21 @@ the owner chat.
    | `restart` | restart the service on the build it runs; return only after the old process stopped |
    | `rollback` | make `AQ_HOST_PREVIOUS_COMMIT` (or the build before the last activation) the running build and restart |
 
+   When a command fails or runs past `command_timeout_secs`, the receipt's
+   `detail` (and so the operation, the owner notice and the server log) says
+   which step, the command line, the exit code or signal, and the last lines
+   of its stderr and stdout. Values of the host-control process's credential
+   variables (names containing `token`, `secret`, `password`, `database_url`
+   and the like), credential assignments, URL passwords, bearer tokens,
+   provider keys and private key blocks are replaced by `[redacted]`, and the
+   whole is at most 2048 bytes. `aq-host-control` logs the same text. It can
+   only show what the command writes to its own stdout and stderr. A command
+   that wrote nothing is reported as `... wrote nothing to stdout or stderr`.
+   So a `build` wrapper that keeps a log file should also `tee` it to its
+   output, print a line naming each stage before it runs (for example
+   `stage: pull release`, `stage: docker build`, `stage: migration check`,
+   `stage: image tag`), and print why it exits non-zero.
+
    `health_url` is the server's loopback `/readyz` as the host reaches it. The
    host waits for `database: ok` and, for a deploy, `source_revision` equal to
    the commit (after a rollback, to the previous commit when known).
@@ -118,10 +139,82 @@ the owner chat.
 3. **Run it** as a service next to the server (systemd example:
    `deploy/systemd/aq-host-control.service`): `aq-host-control --config
    /etc/aq/host-control.toml`. `--once` handles the waiting requests and exits.
-   Build it with `cargo build --release -p aq-host-control`.
+   Build it with `cargo build --release -p aq-host-control`. Install the binary
+   and restart the host-control service separately to pick up command-output
+   capture changes. A build failure that shows only `exit status` can come
+   from an older installed host-control binary.
 
 If the host stops between claiming a request and writing its receipt, the next
 start writes a failed receipt for it rather than running it again.
+
+## Release checks before a deploy (`server.release_checks`)
+
+`server.deploy` checks only that the commit is on `main`. Before asking for
+one, the global supervisor (or the owner) reads
+`server.release_checks` (`GET /api/server/release-checks/<commit>`) to see
+whether that exact commit passed the protected AQ Server release builds. It
+is read-only: it writes nothing, adds no deploy gate and leaves
+`server.deploy` and its guards unchanged. Deploying stays owner-controlled
+through the `server_deploy_enabled` Setting and `aq-host-control`.
+
+The server reads GitHub with its own `[delivery.github]` App, using an
+installation token limited to the one repository. It sends only `GET`
+requests, and no token reaches the caller or the result. The supervisor needs
+no GitHub profile, and the App gets no new write access.
+
+The answer has:
+
+| Field | Meaning |
+| --- | --- |
+| `repository`, `event` (`push`), `branch`, `commit` | what was checked |
+| `branch_head` | the branch head when read |
+| `checks[]` | one per required workflow file: `workflow`, `verdict`, and `run` (`id`, `run_attempt`, `name`, `path`, `event`, `head_branch`, `head_sha`, `status`, `conclusion`, `html_url`) of the newest qualifying run |
+| `state` | `qualified`: every required run succeeded. `pending`: one has not finished or does not exist yet. Otherwise `failed` (a run failed, timed out or could not start), `cancelled` (cancelled while the commit is still the branch head) or `superseded` (cancelled after the branch moved on, or `stale`) |
+| `ignored_runs[]` | runs on the commit that do not count, with a `reason`: `not_a_push` (pull request, merge queue, dispatch), `other_branch`, `other_commit`, `other_repository`, `not_required` |
+| `rollout` | `deployed_commit`, `deploy_enabled`, `open_operation` and `last_operation`, as `server.status` shows them |
+| `ready_to_deploy`, `not_ready[]` | `true` only when `state` is `qualified` and nothing blocks. Otherwise `not_ready` names the blockers: `checks_<state>`, `operation_in_progress`, `already_deployed`, `last_deploy_of_commit_failed`, `deploy_disabled` |
+
+Refusals: `invalid_commit` (400), `not_configured` (503, no
+`[host_control.release_checks]` or no `[delivery.github]`),
+`github_unavailable` (502, with GitHub's typed `github_error`; for example
+`github_status` with "Resource not accessible by integration" when the App
+lacks `actions: read`).
+
+### Operator configuration (still to install)
+
+1. Add to the server file, next to `[host_control]`, and restart the server
+   once:
+
+   ```toml
+   [host_control.release_checks]
+   repository = "aq-platform/aq-server"
+   # branch    = "main"                              # default
+   # workflows = ["ci.yml", "server-image.yml"]      # default
+   ```
+
+2. The `[delivery.github]` App must have an installation for the repository's
+   owner (`installations`), and the repository permissions **Actions: read**
+   and **Contents: read** (Metadata is implied). Delivery already reads check
+   runs and job logs with this App; check the App's settings if it was
+   installed without Actions.
+
+### Verifying it
+
+As the owner (or the global supervisor through its owner bridge), take the
+newest commit on `main`, then run:
+
+```sh
+sha=$(git ls-remote https://github.com/aq-platform/aq-server refs/heads/main | cut -f1)
+aq --json server release-checks --commit "$sha"
+# compare with GitHub's own record, read-only:
+gh run list -R aq-platform/aq-server --commit "$sha" --json databaseId,workflowName,event,headBranch,status,conclusion
+```
+
+Expect `state: pending` while either workflow runs, then `qualified` with
+the same run ids and `success` conclusions that `gh run list` shows for the
+`push` event. A pull-request or merge-queue run on the same commit appears
+only in `ignored_runs`. Before a deploy, `ready_to_deploy` must be `true`;
+`rollout` shows what runs now and whether another deploy is in flight.
 
 ## Migrations and rollback
 
@@ -130,8 +223,92 @@ host that runs them apart). Migrations are additive, so the previous build
 still reads a database a newer build migrated; if a particular deploy cannot
 promise that, take a backup in `build` and restore it in `rollback`.
 
+## AQ immutable image preparation
+
+The protected `server-image.yml` push run builds the server image and the
+supervisor base on parallel runners. After both image checks succeed, it
+uploads `release-<full SHA>-<run attempt>` with both OCI digests, the
+revision, the production feature string and the workflow run identity. The
+supervisor base contains `aq-supervisor-host` and the vendored `aq-playbooks`
+CLI. The AQ fleet composition supplies the installed native executables and
+their helper files. The `sha-<full SHA>` tags are for discovery and the older
+server-only timer uses `:main`.
+
+The AQ `release.py` adapter lives on the deployment host. To install the
+preparation change, use a qualified main checkout and the **host service's**
+existing GitHub and GHCR read identities. The GitHub identity needs Actions
+read access to `aq-platform/aq-server`. The host needs Python 3, `gh` and Docker.
+Back up the existing adapter before editing it.
+
+```sh
+HC=~/.local/share/aq/deploy/host-control
+cp -p "$HC/release.py" "$HC/release.py.before-immutable-images"
+install -m 0644 scripts/release-pair.py "$HC/release-pair.py"
+```
+
+In the adapter's `prepare` step, retain the main-ancestry check, release
+lock and state-format checks. Replace server tag resolution and the
+`Dockerfile.supervisor-host` build with this call, using the requested full
+`AQ_HOST_COMMIT` and the adapter's expected production feature string.
+
+```python
+helper = Path(__file__).with_name('release-pair.py')
+pair = json.loads(subprocess.check_output([
+    'python3', '-I', str(helper), 'pull', commit, features,
+]))
+```
+
+Use `pair['server_ref']` for the server and `pair['supervisor_base_ref']` as
+`SUPERVISOR_BASE_IMAGE` in the existing native-tools composition. The base
+reference includes the OCI digest. Use the same approved files, permissions
+and Docker paths from the installed fleet. Keep the build context limited to
+those native files. The no-network native overlay can still use Docker build.
+
+Before marking the staged pair ready, inspect the composed image for its
+Docker image ID and verify it against the pulled base. `native_manifest` is
+the path to a host-maintained JSON object mapping each approved executable's
+absolute container path to its lowercase SHA-256 checksum. For Codex include
+the CLI, `codex-code-mode-host`, `codex-path/rg` and `codex-resources/bwrap`.
+For Claude include `/opt/claude/claude`. Take the paths and checksums from the
+installed fleet's approved closure.
+
+```python
+subprocess.run([
+    'python3', '-I', str(helper), 'verify-fleet',
+    pair['supervisor_base_id'], fleet_id, str(native_manifest),
+], check=True)
+```
+
+The verification compares executable bytes, the supervisor MCP handshake and
+tool list, and the playbooks CLI help against the pulled base. It checks the
+native closure using the fleet's native UID. Propagate any helper failure as
+a failed prepare. Write the staged pair atomically after verification and
+the existing prepare checks succeed, with the receipt and both local image
+IDs in the release metadata. Keep the existing preflight in its current
+phase. Require those prepared values in the normal activation path and
+discard any stale ready marker for the target before preparing.
+A missing or expired receipt, an unsuccessful workflow, and revision,
+feature or digest mismatches must fail preparation. Keep the previous approved
+pair for the existing rollback path, including releases prepared before
+immutable images were available. If the activation command uses
+`docker compose up`, pass `--no-build` so it starts the prepared images.
+
+For qualification, select a real main push that `server.release_checks`
+reports as qualified and capture its run URL, receipt and both image digests.
+Request that commit with `server.deploy` through the global supervisor and
+retain the operation ID and host logs. Record `pair['pull_seconds']`, time the
+native Docker composition separately and record activation wall time through
+the readiness and fleet checks. Confirm the live server `source_revision`,
+the live supervisor image revision label and fleet health. Keep the full
+prepare log and plain BuildKit output for that operation so the pull and
+native-only composition are visible. Rehearse the existing preflight and
+rollback against the retained previous pair before promoting the change.
+
 ## Related
 
-`docs/operations/ms1-automated-deploy.md` describes the aq-ms1 timer that
+[Global supervisor host execution](host-exec.md) documents the separate
+owner-enabled shell service and its kill switch.
+
+`docs/operations/automated-deploy.md` describes the aq timer that
 deploys `:main` images; use `aq-host-control` instead of, not alongside, such a
 timer, or the two will fight over which build runs.

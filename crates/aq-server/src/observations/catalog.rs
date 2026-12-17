@@ -6,12 +6,48 @@ use crate::intelligence::config::LoadedRegistry;
 use aq_accounting::pricing::RateCardBook;
 use aq_admission::observation_source;
 
+/// The owner's selected source carried in a new offer.
+pub fn offer_module(
+    state: &AppState,
+    choice: &aq_selection::ConcreteChoice,
+) -> aq_admission::Result<Option<(ArtifactRef, Vec<u8>)>> {
+    state
+        .intelligence()
+        .as_deref()
+        .and_then(|r| {
+            r.config
+                .accounting
+                .source(&choice.provider, &choice.harness)
+        })
+        .map(|entry| observation_source::module(&entry.reference))
+        .transpose()
+}
+
+/// Production offers consult the persistent overlay before assembly.
+pub async fn effective_offer_module(
+    state: &AppState,
+    choice: &aq_selection::ConcreteChoice,
+) -> aq_admission::Result<Option<(ArtifactRef, Vec<u8>)>> {
+    if state.intelligence().is_none() {
+        return Ok(None);
+    }
+    let catalog = crate::intelligence::parser_authorization::effective_catalog(state)
+        .await
+        .map_err(|_| aq_admission::Invalid("accounting catalog unavailable"))?;
+    catalog
+        .source(&choice.provider, &choice.harness)
+        .map(|entry| observation_source::module(&entry.reference))
+        .transpose()
+}
+
 /// The configured rate-card book; empty when no registry is configured.
 pub fn rate_book(state: &AppState) -> RateCardBook {
+    #[cfg(feature = "provider_records")]
+    if let Some(snapshot) = state.config.provider_records.get() {
+        return RateCardBook::new(snapshot.rate_cards.clone()).unwrap_or_default();
+    }
     state
-        .config
-        .intelligence
-        .as_ref()
+        .intelligence()
         .and_then(|r| r.config.accounting.book().ok())
         .unwrap_or_default()
 }
@@ -86,12 +122,12 @@ pub fn owner_source(
 }
 
 /// Loads the attempt's offer and resolved selection and derives the source the
-/// catalog currently owns for it. That is the enrolled generation while the
-/// derivation is unchanged; after a catalog or credential change, or a node
-/// move, it is the next generation, which `register_source` enrolls while
+/// catalog owns for it. Enrolled parser policy is retained after catalog
+/// authorization or rollback. A credential change or node move still derives
+/// the next immutable generation, which `register_source` enrolls while
 /// revoking its predecessor.
 pub async fn source_for_attempt(state: &AppState, attempt: Uuid) -> Result<Option<OwnerSource>> {
-    let Some(registry) = state.config.intelligence.as_ref() else {
+    let Some(base_registry) = state.intelligence() else {
         return Ok(None);
     };
     let Some(row) = sqlx::query(
@@ -107,19 +143,48 @@ pub async fn source_for_attempt(state: &AppState, attempt: Uuid) -> Result<Optio
     let selection: aq_selection::ResolvedSelection = parse(row.get("selection"))?;
     let binding =
         aq_admission::transport::lifecycle_binding(&profiled.offer).map_err(|_| Error::Invalid)?;
+    let mut registry = (*base_registry).clone();
+    // Keep a generation's parser authority after authorize/rollback. Only a
+    // new attempt without a source reads today's overlay. Rebinding still
+    // derives a new immutable generation through the existing path below.
+    let retained: Option<Value> = sqlx::query_scalar("SELECT authority FROM observation_sources WHERE attempt_id=$1 ORDER BY generation DESC LIMIT 1")
+        .bind(attempt).fetch_optional(&state.store.observation_pool).await?;
+    if let Some(retained) = retained {
+        let retained: OwnerSource = parse(retained)?;
+        let provider = selection.choice.provider.clone();
+        let harness = selection.choice.harness.clone();
+        let entry = crate::intelligence::config::SourcePolicy {
+            provider: provider.clone(),
+            harness: harness.clone(),
+            reference: retained.policy.reference,
+            layout: retained.policy.layout,
+            parsers: retained.policy.parsers,
+        };
+        registry
+            .config
+            .accounting
+            .sources
+            .retain(|s| s.provider != provider || s.harness != harness);
+        registry.config.accounting.sources.push(entry);
+    } else {
+        registry.config.accounting =
+            crate::intelligence::parser_authorization::effective_catalog(state)
+                .await
+                .map_err(|_| Error::Invalid)?;
+    }
     let pool = &state.store.observation_pool;
     let Some((generation, digest)) = sources::current(pool, attempt).await? else {
-        return owner_source(registry, binding, &selection, 1);
+        return owner_source(&registry, binding, &selection, 1);
     };
     let generation = u64::try_from(generation).map_err(|_| Error::Invalid)?;
-    let Some(same) = owner_source(registry, binding.clone(), &selection, generation)? else {
+    let Some(same) = owner_source(&registry, binding.clone(), &selection, generation)? else {
         return Ok(None);
     };
     if same.digest()?.as_str() == digest {
         return Ok(Some(same));
     }
     let next = generation.checked_add(1).ok_or(Error::Capacity)?;
-    owner_source(registry, binding, &selection, next)
+    owner_source(&registry, binding, &selection, next)
 }
 
 /// Production attempt path: registers the catalog-derived source. Idempotent;

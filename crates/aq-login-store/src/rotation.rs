@@ -21,7 +21,8 @@
 //! rotating the shared refresh token. Nothing here logs, returns or
 //! serializes login bytes.
 use crate::{
-    Error, NewRevision, Origin, append_locked, codex, head, head_digest, head_version, identity,
+    Error, NewRevision, Origin, antigravity, append_locked, codex, head, head_digest, head_version,
+    identity,
     import::{is_claude_setup_token, normalize_claude_token},
     lineage_locked, store,
 };
@@ -295,7 +296,7 @@ pub enum Decision {
 
 /// Whether `source` replaces the stored login. A source equal to the stored
 /// login is unchanged, unless the stored login is the one the provider
-/// refused (`needs_reload`): then nothing was fixed. A Codex source must be
+/// refused (`needs_reload`): then nothing was fixed. A Codex or Google source must be
 /// the stored login of the same account refreshed later, or, when the stored
 /// login was refused, any login of that account. A login with no stored
 /// bytes to compare (only the startup fingerprint) is replaced by any
@@ -311,10 +312,15 @@ pub fn decide(provider: &str, stored: Stored<'_>, source: &Source<'_>, refused: 
             false => Decision::Unchanged,
         };
     }
-    let (Stored::Head { bytes, .. }, true) = (&stored, provider == codex::PROVIDER) else {
+    let (Stored::Head { bytes, .. }, true) = (
+        &stored,
+        matches!(provider, codex::PROVIDER | antigravity::PROVIDER),
+    ) else {
         return Decision::Adopt;
     };
     let newer = match refused {
+        true if provider == antigravity::PROVIDER => antigravity::same_account(bytes, source.login),
+        false if provider == antigravity::PROVIDER => antigravity::refreshed(bytes, source.login),
         true => codex::same_account(bytes, source.login),
         false => codex::refreshed(bytes, source.login),
     };
@@ -335,6 +341,9 @@ fn checked(
         return normalize_claude_token(bytes).map_err(|_| ReloadError::SourceInvalid);
     }
     if loaded.credentials[index].provider == codex::PROVIDER && codex::stamp(&bytes).is_none() {
+        return Err(ReloadError::SourceInvalid);
+    }
+    if loaded.credentials[index].provider == antigravity::PROVIDER && !antigravity::valid(&bytes) {
         return Err(ReloadError::SourceInvalid);
     }
     Ok(bytes)
@@ -453,6 +462,24 @@ pub async fn reload_in(
     if aq_admission::Digest::of(&read_source(path).await?) != file_digest {
         return Err(ReloadError::SourceNotNewer);
     }
+    sqlx::query(
+        "INSERT INTO credential_login_validations
+         (credential_identity,credential_revision,base_digest,validated_at_ms)
+         VALUES($1,$2,$3,$4)
+         ON CONFLICT (credential_identity) DO UPDATE
+         SET credential_revision=excluded.credential_revision,base_digest=excluded.base_digest,
+             validated_at_ms=excluded.validated_at_ms
+         WHERE credential_login_validations.credential_revision < excluded.credential_revision
+            OR (credential_login_validations.credential_revision = excluded.credential_revision
+                AND credential_login_validations.validated_at_ms < excluded.validated_at_ms)",
+    )
+    .bind(credential)
+    .bind(revision as i64)
+    .bind(base)
+    .bind(now_ms)
+    .execute(&mut **tx)
+    .await
+    .map_err(Error::from)?;
     match decision {
         Decision::Unchanged => Ok(Report {
             status: Status::Unchanged,
@@ -480,7 +507,7 @@ pub async fn reload_in(
     }
 }
 
-/// [`reload`] for every configured Codex login that has a source, as the
+/// [`reload`] for every configured Codex or Google login that has a source, as the
 /// server's timer does: a source the owner's CLI refreshed is stored before a
 /// lease can serve the stale copy. A Claude token does not rotate, so it is
 /// only ever reloaded on request. A credential whose reload is refused (no
@@ -489,7 +516,12 @@ pub async fn reload_in(
 pub async fn sync_sources(pool: &sqlx::PgPool, loaded: &LoadedRegistry, now_ms: i64) -> usize {
     let mut reloaded = 0;
     for (index, credential) in loaded.credentials.iter().enumerate() {
-        if reloadable(loaded, index).is_none() || credential.provider != codex::PROVIDER {
+        if reloadable(loaded, index).is_none()
+            || !matches!(
+                credential.provider.as_str(),
+                codex::PROVIDER | antigravity::PROVIDER
+            )
+        {
             continue;
         }
         let name = identity(&credential.profile);
@@ -528,7 +560,11 @@ pub fn publish_to_source(
     else {
         return false;
     };
-    if reloadable(loaded, index).is_none() || loaded.credentials[index].provider != codex::PROVIDER
+    if reloadable(loaded, index).is_none()
+        || !matches!(
+            loaded.credentials[index].provider.as_str(),
+            codex::PROVIDER | antigravity::PROVIDER
+        )
     {
         return false;
     }
@@ -617,6 +653,44 @@ mod tests {
         );
         assert_eq!(classify("usage limit reached"), None);
         assert_eq!(Rejection::InvalidGrant.code(), "invalid_grant");
+    }
+
+    #[test]
+    fn google_source_rotations_are_newest_wins_and_account_scoped() {
+        let stored = serde_json::json!({"token": {"access_token": "access", "token_type": "Bearer",
+            "refresh_token": "refresh", "expiry": "2026-12-10T04:00:00Z", "expires_in": 3599},
+            "auth_method": "consumer", "id_token_email": "owner@example.com"});
+        let mut newer = stored.clone();
+        newer["token"]["expiry"] = serde_json::json!("2026-12-10T05:00:00Z");
+        newer["token"]["refresh_token"] = serde_json::json!("rotated");
+        let old = serde_json::to_vec(&stored).unwrap();
+        let digest = aq_admission::Digest::of(&old);
+        let at = |value: &serde_json::Value, refused| {
+            decide(
+                antigravity::PROVIDER,
+                head(&old, digest.as_str()),
+                &file(&serde_json::to_vec(value).unwrap()),
+                refused,
+            )
+        };
+        assert_eq!(at(&newer, false), Decision::Adopt);
+        assert_eq!(at(&stored, false), Decision::Unchanged);
+        let mut older = newer.clone();
+        older["token"]["expiry"] = serde_json::json!("2026-12-10T03:00:00Z");
+        assert_eq!(
+            at(&older, false),
+            Decision::Refuse(ReloadError::SourceNotNewer)
+        );
+        assert_eq!(at(&older, true), Decision::Adopt);
+        newer["id_token_email"] = serde_json::json!("other@example.com");
+        assert_eq!(
+            at(&newer, false),
+            Decision::Refuse(ReloadError::SourceNotNewer)
+        );
+        assert_eq!(
+            at(&newer, true),
+            Decision::Refuse(ReloadError::SourceNotNewer)
+        );
     }
 
     #[test]

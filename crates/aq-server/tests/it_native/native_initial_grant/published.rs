@@ -776,3 +776,62 @@ async fn owner_switch_of_a_demoted_owner_refuses_the_grant() {
     assert!(grant(&c).await.is_err());
     ungranted(&c).await;
 }
+
+#[tokio::test]
+async fn lifecycle_attachment_requires_actual_live_native_admission_and_exact_offer() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+    let c = setup().await;
+    let state = &c.case.env.env.state;
+    let before: i64 = sqlx::query_scalar("SELECT count(*) FROM execution_attempts")
+        .fetch_one(&c.case.env.env.pool)
+        .await
+        .unwrap();
+    let app = aq_server::build_worker_router(state.clone());
+    let request = aq_lifecycle_api::server::ContinuationRequest {
+        continuation_id: Uuid::new_v4(),
+        successor: c.offer.offered.lifecycle_binding.clone(),
+        fresh_offer_digest: aq_session_protocol::canonical_digest(&c.offer.offered.offer).unwrap(),
+    };
+    async fn post(
+        c: &Prepared,
+        app: &axum::Router,
+        request: &aq_lifecycle_api::server::ContinuationRequest,
+    ) -> StatusCode {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/worker/lifecycle/continuation")
+                    .header(
+                        "authorization",
+                        format!("Bearer {}", c.case.env.env.credential),
+                    )
+                    .header("x-aq-request", "1")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(request).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let _ = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        status
+    }
+    // Publication or a preparation plan alone cannot attach a continuation.
+    assert_eq!(post(&c, &app, &request).await, StatusCode::CONFLICT);
+    grant(&c).await.unwrap();
+    let mut changed = request.clone();
+    changed.fresh_offer_digest = Digest::of(b"not the admitted native offer");
+    assert_eq!(post(&c, &app, &changed).await, StatusCode::CONFLICT);
+    // Exact actual native publication passes admission verification, then
+    // refuses the nonexistent suspension rather than creating a new authority.
+    assert_eq!(post(&c, &app, &request).await, StatusCode::NOT_FOUND);
+    let attempts: i64 = sqlx::query_scalar("SELECT count(*) FROM execution_attempts")
+        .fetch_one(&c.case.env.env.pool)
+        .await
+        .unwrap();
+    assert_eq!(attempts, before);
+}

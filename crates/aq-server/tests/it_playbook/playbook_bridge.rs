@@ -46,6 +46,147 @@ struct Env {
 async fn setup() -> Env {
     setup_with(false).await
 }
+
+#[cfg(feature = "supervisor_full_access")]
+#[tokio::test]
+async fn supervisors_inspect_only_the_requested_projects_admission_metadata() {
+    use axum::http::StatusCode;
+    use common::supervisor::{supervised, supervisor_token};
+
+    let e = setup().await;
+    let pool = e.f.db.pool().await;
+    let home = e.service.namespace.project_id;
+    let other = Uuid::new_v4();
+    let workspace = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO project_execution_bindings(project_id,revision,binding,validated_at_ms,binding_observation)
+         SELECT $2,revision,jsonb_set(jsonb_set(binding,'{project_id}',to_jsonb($2::uuid)),
+                '{graph_workspace_id}',to_jsonb($3::uuid)),validated_at_ms,binding_observation
+         FROM project_execution_bindings WHERE project_id=$1",
+    )
+    .bind(home).bind(other).bind(workspace).execute(&pool).await.unwrap();
+    let home_request = Uuid::new_v4();
+    let other_request = Uuid::new_v4();
+    for (request, key) in [
+        (home_request, home_request.to_string()),
+        (other_request, format!("{other_request}/project/{other}")),
+    ] {
+        sqlx::query(
+            "INSERT INTO playbook_admissions(namespace_id,generation,request_id,request_digest,engine_key,
+                 grant_id,grant_revision,expected_activation_revision,sealed_version,key_id,nonce,ciphertext,
+                 created_at_ms,status,binding)
+             VALUES($1,1,$2,repeat('a',64),$3,$4,1,1,1,'fixture',
+                 decode(repeat('00',12),'hex'),decode(repeat('00',16),'hex'),$5,'pending','pure')",
+        )
+        .bind(e.service.namespace.namespace_id).bind(request).bind(key).bind(e.grant)
+        .bind(NOW as i64).execute(&pool).await.unwrap();
+    }
+    let driver = Arc::new(
+        aq_server::playbooks::driver::Driver::start(
+            e.service.clone(),
+            aq_playbook_host::Limits::default(),
+            protected_factory(source_url(&e)),
+        )
+        .await
+        .unwrap(),
+    );
+    let admin =
+        aq_server::build_admin_router_with_playbooks(e.f.state.clone(), Some(driver.clone()));
+    let app = aq_server::build_worker_router_with_owner_app(e.f.state.clone(), admin);
+    let scoped = supervisor_token(&e.f.state, &pool, Some(home)).await;
+    let global = supervisor_token(&e.f.state, &pool, None).await;
+    let command = "playbook.inspection.admissions";
+    for (token, params, project, request) in [
+        (
+            &scoped,
+            json!({"project_id":home,"limit":25}),
+            home,
+            home_request,
+        ),
+        (&scoped, json!({}), home, home_request),
+        (&global, json!({"project_id":home}), home, home_request),
+        (&global, json!({"project_id":other}), other, other_request),
+    ] {
+        let (status, body) = supervised(&app, token, command, params).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["namespace"]["project_id"], json!(project));
+        let items = body["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["request_id"], json!(request));
+        assert!(items[0].get("ciphertext").is_none());
+    }
+    let (status, body) = supervised(&app, &scoped, command, json!({"project_id":other})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let pending: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM playbook_admissions WHERE status='pending'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(pending, 2);
+    driver.stop().await.unwrap();
+}
+/// Task 95309e37: a project supervisor runs `playbook.status`,
+/// `playbook.driver.recover` and `playbook.inspection.runs` for its own
+/// project. Each answer is scoped to that project: the engine's held events
+/// and global recovery stay with the owner and the global supervisor, and
+/// another project's runs are refused.
+#[cfg(feature = "supervisor_full_access")]
+#[tokio::test]
+async fn project_supervisors_run_playbook_status_recovery_and_runs_for_their_own_project() {
+    use axum::http::StatusCode;
+    use common::supervisor::{supervised, supervisor_token};
+
+    let e = setup().await;
+    let pool = e.f.db.pool().await;
+    let home = e.service.namespace.project_id;
+    let other = Uuid::new_v4();
+    let driver = Arc::new(
+        aq_server::playbooks::driver::Driver::start(
+            e.service.clone(),
+            aq_playbook_host::Limits::default(),
+            protected_factory(source_url(&e)),
+        )
+        .await
+        .unwrap(),
+    );
+    let admin =
+        aq_server::build_admin_router_with_playbooks(e.f.state.clone(), Some(driver.clone()));
+    let app = aq_server::build_worker_router_with_owner_app(e.f.state.clone(), admin);
+    let scoped = supervisor_token(&e.f.state, &pool, Some(home)).await;
+    let global = supervisor_token(&e.f.state, &pool, None).await;
+
+    let (status, body) = supervised(&app, &scoped, "playbook.status", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["scope"]["project_id"], json!(home), "{body}");
+    assert!(body.get("held_events").is_none(), "{body}");
+    let (status, body) = supervised(&app, &global, "playbook.status", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["held_events"].is_array(), "{body}");
+    assert!(body.get("scope").is_none(), "{body}");
+
+    let (status, body) = supervised(&app, &scoped, "playbook.driver.recover", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["scope"]["project_id"], json!(home), "{body}");
+    assert_eq!(body["engine"], "not_run", "{body}");
+    assert_eq!(body["unresolved"], json!([]), "{body}");
+    let (status, body) = supervised(&app, &global, "playbook.driver.recover", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.get("scope").is_none(), "{body}");
+    assert!(body["delivery"]["checked"].is_u64(), "{body}");
+
+    let runs = "playbook.inspection.runs";
+    for params in [json!({}), json!({"project_id":home})] {
+        let (status, body) = supervised(&app, &scoped, runs, params).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["namespace"]["project_id"], json!(home), "{body}");
+    }
+    let (status, body) = supervised(&app, &scoped, runs, json!({"project_id":other})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    // Other engine controls stay with the owner and the global supervisor.
+    let (status, body) = supervised(&app, &scoped, "playbook.driver.stop", json!({})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    driver.stop().await.unwrap();
+}
 async fn setup_with(graph_events: bool) -> Env {
     let f = fixture().await;
     let attempt = insert(&f).await;
@@ -602,6 +743,26 @@ async fn actual_engine_commit_lost_aq_ack_recovers_same_run_after_owner_restart_
     driver.stop().await.unwrap();
 }
 
+/// Register the same scoped event contracts the live activation catalog supplies.
+#[cfg(feature = "scoped_playbooks")]
+async fn install_event_contracts(
+    driver: &aq_server::playbooks::driver::Driver,
+    e: &Env,
+    artifact: &aq_playbook_host::model::Artifact,
+) {
+    let mut catalog = aq_playbook_authoring::scoped_activations::Catalog::default();
+    catalog
+        .artifacts
+        .insert(artifact.digest.clone(), artifact.clone());
+    let derived = catalog
+        .specialize(e.service.namespace.project_id, &artifact.digest)
+        .unwrap();
+    driver
+        .install(derived[&artifact.digest].clone())
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn actual_protected_engine_host_queues_one_message_and_replays_fixed_event_outbox() {
     use aq_playbook_host::model::*;
@@ -642,6 +803,8 @@ async fn actual_protected_engine_host_queues_one_message_and_replays_fixed_event
     );
     let a = Artifact::seal(a.content).unwrap();
     let hash = a.digest.clone();
+    #[cfg(feature = "scoped_playbooks")]
+    install_event_contracts(&driver, &e, &a).await;
     driver.install(a).await.unwrap();
     let binding = driver
         .activate("mail-policy".into(), hash, e.grant, 1)
@@ -1237,10 +1400,10 @@ async fn outbox_replay_delivers_each_event_once() {
     let mut a = pure_artifact();
     a.content.registry =
         aq_server::playbooks::review_domain::CatalogProfile::GraphEvents3.registry();
-    driver
-        .install(aq_playbook_host::model::Artifact::seal(a.content).unwrap())
-        .await
-        .unwrap();
+    let installed = aq_playbook_host::model::Artifact::seal(a.content).unwrap();
+    #[cfg(feature = "scoped_playbooks")]
+    install_event_contracts(&driver, &e, &installed).await;
+    driver.install(installed).await.unwrap();
     assert_eq!(driver.test_collect_graph_events().await.unwrap(), 1);
     assert_eq!(driver.test_collect_graph_events().await.unwrap(), 0);
     let first = driver.test_commit_event_without_aq_ack().await.unwrap();
@@ -2576,6 +2739,46 @@ async fn finished_playbook_rows_are_deleted_down_to_keep_finished() {
     assert_eq!(kept, [4, 5]);
 }
 
+/// Task 5d1e2f30: a pruned row that another table references without
+/// `ON DELETE CASCADE` fails the whole statement (foreign key violation, read
+/// as playbook_storage_unknown), so that table is never pruned again. Every
+/// such reference must be excluded by the table's statement.
+#[tokio::test]
+async fn retention_never_deletes_a_referenced_row() {
+    let e = setup().await;
+    let references: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT c.confrelid::regclass::text,c.conrelid::regclass::text,a.attname::text \
+         FROM pg_constraint c JOIN pg_attribute a ON a.attrelid=c.conrelid AND a.attnum=ANY(c.conkey) \
+         WHERE c.contype='f' AND c.confdeltype<>'c' AND c.confrelid::regclass::text=ANY($1) \
+         AND c.conrelid::regclass::text<>ALL($1)",
+    )
+    .bind(TABLES.as_slice())
+    .fetch_all(&e.f.db.pool().await)
+    .await
+    .unwrap();
+    assert!(
+        references
+            .iter()
+            .any(|(_, from, _)| from == "retained_publication_dispatches"),
+        "{references:?}"
+    );
+    for (table, from, column) in references {
+        let (_, sql) = aq_playbook_host::retention::TABLES
+            .iter()
+            .find(|(name, _)| *name == table)
+            .unwrap();
+        let guard = format!("FROM {from} r WHERE ");
+        let at = sql
+            .find(&guard)
+            .unwrap_or_else(|| panic!("{table} is pruned past {from}.{column}"));
+        let clause = &sql[at..at + sql[at..].find(')').unwrap()];
+        assert!(
+            clause.contains(&format!("r.{column}=")),
+            "{table} is pruned past {from}.{column}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn rows_in_progress_or_held_survive_deletion() {
     let e = setup().await;
@@ -2727,3 +2930,7 @@ async fn a_repeat_of_a_deleted_operation_is_not_executed_twice() {
 mod plugins;
 
 mod artifact_routes;
+
+#[cfg(feature = "scoped_playbooks")]
+#[path = "playbook_bridge/scoped_projects.rs"]
+mod scoped_projects;

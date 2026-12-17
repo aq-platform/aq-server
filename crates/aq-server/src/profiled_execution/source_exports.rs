@@ -69,6 +69,12 @@ fn refused(reason: &'static str) -> crate::error::AppError {
     tracing::warn!(reason, "source export refused");
     unavailable()
 }
+/// The refusal of a fresh reservation while a live owner exports exactly the
+/// same source for another operation. The offer path skips the task.
+pub(crate) const IN_FLIGHT: &str = "source export of the same source is in flight: ";
+fn in_flight(other: Uuid) -> crate::error::AppError {
+    crate::error::AppError::Conflict(format!("{IN_FLIGHT}{other}"))
+}
 fn database(_: sqlx::Error) -> crate::error::AppError {
     crate::error::AppError::Internal
 }
@@ -103,10 +109,13 @@ mod admission;
 mod observation;
 mod reservation;
 pub use reservation::reserve;
+pub(super) use reservation::{check_replay_flight, reserve_with_observation};
 
 mod completion;
 pub use completion::{LinkedExport, finalize, load_linked_locked};
 mod link;
 pub use link::{LinkEvidence, link_locked};
 
+pub(crate) mod deletions;
 pub mod orphans;
+pub(crate) mod pressure;

@@ -1,17 +1,22 @@
 //! Router-owned quota collection. Credentials and upstream errors never leave this module.
+mod antigravity;
 mod auth;
+pub use antigravity::antigravity_usage;
 pub mod inventory;
+mod ollama;
 mod snapshot;
 mod usage;
 use aq_dashboard_contract::{
-    Completeness, Observation, ProviderScope, ProviderUsage, Quality, QuotaState, QuotaWindow,
-    ResetCreditState, ResetCredits, ResetGrant, Timestamp,
+    Completeness, CreditPreferenceReason, CreditPreferenceStatus, Observation, PrepaidCredits,
+    ProviderScope, ProviderUsage, Quality, QuotaState, QuotaWindow, ResetCreditState, ResetCredits,
+    ResetGrant, Timestamp,
 };
 use auth::auth;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
+pub use snapshot::{credit_preference_status, prepaid_measurement};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Read,
@@ -118,7 +123,7 @@ impl CodexSource {
             return false;
         }
         if let Some(path) = &self.snapshot_file {
-            return matches!(self.provider_id.as_str(), "openai" | "anthropic")
+            return matches!(self.provider_id.as_str(), "openai" | "anthropic" | "google")
                 && valid_text(&self.account_ref, 512)
                 && path.is_absolute();
         }
@@ -205,6 +210,7 @@ fn window(id: String, label: String, value: &Value, now: u64) -> Option<QuotaWin
 struct Collected {
     windows: Vec<QuotaWindow>,
     reset_credits: Option<ResetCredits>,
+    prepaid_credits: Option<PrepaidCredits>,
 }
 #[derive(Clone)]
 struct Cache {
@@ -275,6 +281,7 @@ impl Collector {
         Some(Collected {
             windows: parse(&bytes, &source.chatgpt_account_id, now)?,
             reset_credits: None,
+            prepaid_credits: None,
         })
     }
     fn cell(&self, account: &Account) -> Option<Cell> {
@@ -337,8 +344,12 @@ impl Collector {
             .as_ref()
             .and_then(|s| s.account_label.clone())
             .unwrap_or_else(|| account.account_reference.clone());
-        let (value, mut partial) = self.cached_value(self.cell(&account), source, now).await;
+        let (value, mut partial) = match ollama::configured_quota(&account, now) {
+            Some(local) => (Some(local), false),
+            None => self.cached_value(self.cell(&account), source, now).await,
+        };
         let reset_credits = value.as_ref().and_then(|v| v.reset_credits.clone());
+        let prepaid_credits = value.as_ref().and_then(|v| v.prepaid_credits.clone());
         let windows = value.map(|v| v.windows).unwrap_or_else(|| {
             partial = true;
             unknown("unknown".into(), "Unavailable".into(), now)
@@ -367,7 +378,10 @@ impl Collector {
                 windows,
                 preferred_window_id,
                 availability_ref: None,
+                antigravity_quota_pools: Vec::new(),
                 reset_credits,
+                prepaid_credits,
+                credit_preference: None,
             },
             partial,
         )
@@ -405,7 +419,9 @@ impl Collector {
 fn add_snapshot_accounts(accounts: &mut Vec<Account>, sources: &[CodexSource]) {
     for source in sources
         .iter()
-        .filter(|s| s.snapshot_file.is_some() && s.validate())
+        // Google pools are scoped to a live registry account and projected
+        // separately from the generic percentage windows.
+        .filter(|s| s.provider_id != "google" && s.snapshot_file.is_some() && s.validate())
         .take(32)
     {
         if !accounts

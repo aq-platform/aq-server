@@ -12,6 +12,11 @@ async fn publish_env() -> PublishEnv {
 }
 async fn publish_env_with(outcome: Option<aq_admission::transport::ProcessOutcome>) -> PublishEnv {
     let env = auto_env_with("required", axum::http::StatusCode::OK, true, outcome).await;
+    accept(&env, outcome.is_none()).await;
+    publish_on(env).await
+}
+/// The required check passes, so D3 holds the result only on delivery.
+async fn accept(env: &AutoEnv, held: bool) {
     let (checkpoint, validator) = (env.checkpoint.clone(), env.validator.clone());
     env.check(
         CheckedSource {
@@ -23,10 +28,13 @@ async fn publish_env_with(outcome: Option<aq_admission::transport::ProcessOutcom
     )
     .await;
     let s = env.settle().await;
-    if outcome.is_none() {
+    if held {
         env.assert_not_completed(&s, AutoDisposition::Held, "delivery_evidence_missing")
             .await;
     }
+}
+/// The project publishes fast-forward to `refs/heads/main` through a central aq-git socket.
+async fn publish_on(env: AutoEnv) -> PublishEnv {
     let pool = env.f.db.pool().await;
     let project = admitted(&env).await.project_id;
     sqlx::query("UPDATE project_execution_bindings SET binding=jsonb_set(binding,'{publication}',$2) WHERE project_id=$1")
@@ -93,7 +101,58 @@ pub(crate) async fn head_of(
 
 #[path = "publication/cancellation.rs"]
 mod cancellation;
+#[path = "publication/destination_waiters.rs"]
+mod destination_waiters;
 #[path = "publication/retained.rs"]
 mod retained;
 #[path = "publication/rework.rs"]
 mod rework;
+
+#[tokio::test]
+async fn a_direct_publication_hold_retains_the_result_without_a_git_call() {
+    let p = publish_env().await;
+    let env = &p.env;
+    let lineage = &env.f.selection.lineage;
+    let pool = env.f.db.pool().await;
+    sqlx::query(
+        "INSERT INTO delivery_admission_holds
+         (hold_id,project_id,task_id,mode,reason,release_condition,owner,activation,recorded_at_ms)
+         VALUES($1,$2,$3,'publish','migration predecessor','catalog integrated',$4,'{}',$5)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(lineage.project_id)
+    .bind(lineage.task_id)
+    .bind(json!({"kind":"owner","id":env.f.actor}))
+    .bind(NOW as i64)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let calls = super::git_peer::silent_git(&p.socket);
+    let result = Box::pin(settlement::publication::deliver_then_settle(
+        &env.f.state,
+        &p.delivery,
+        env.report.report_id,
+    ))
+    .await
+    .unwrap();
+    env.assert_not_completed(
+        &result.unwrap(),
+        AutoDisposition::Held,
+        "delivery_evidence_missing",
+    )
+    .await;
+    assert!(
+        calls.load(Ordering::SeqCst) == 0,
+        "publication never reaches aq-git"
+    );
+    assert!(evidence_rows(env).await.is_empty());
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM profiled_publication_waiters WHERE report_id=$1)",
+        )
+        .bind(env.report.report_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    );
+}

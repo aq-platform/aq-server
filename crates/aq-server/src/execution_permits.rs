@@ -17,6 +17,7 @@ use crate::{
     lifecycle_artifacts::{Operation, authenticate, bad, conflict, internal, sha, view},
 };
 use aq_admission_sandbox::sandbox::RunnerOperation;
+pub use aq_lifecycle_api::server::{EffectsRequest, EffectsResponse};
 use aq_lifecycle_api::worker_lifecycle as lc;
 use aq_session_host::{ExecutionPermit, MAX_PERMIT_MS};
 use aq_session_protocol::{ArtifactRef, Digest, SessionIdentity, Text};
@@ -47,12 +48,6 @@ pub struct PermitRequest {
 pub struct PermitIssued {
     pub permit_id: Uuid,
     pub permit: ExecutionPermit,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct EffectsRequest {
-    pub attempt_id: Uuid,
-    pub operation_ids: Vec<Uuid>,
 }
 pub fn routes(state: AppState) -> Router<AppState> {
     Router::new()
@@ -130,6 +125,16 @@ async fn issue(
     let n = authenticate(&s, &headers, RunnerOperation::FetchExecutionMaterial).await?;
     let mut tx = s.store.pool.begin().await.map_err(internal)?;
     let a = view(&s, &mut tx, &n, r.attempt_id).await?;
+    if a.kind == Kind::ProfiledV1 {
+        crate::execution::authority::load_attempt_locked(
+            &s,
+            &mut tx,
+            n.id(),
+            r.attempt_id,
+            crate::execution::authority::Policy::GraphActive,
+        )
+        .await?;
+    }
     let operation = Operation::new(
         n.id(),
         r.operation_id,
@@ -165,27 +170,37 @@ async fn issue(
 }
 /// Server side of `reconcile_effects`: which of the caller's operations have a
 /// durable response in the server ledgers. All present gives `Reconciled` with
-/// a deterministic receipt over the sorted ids; otherwise `Pending` names the
-/// missing ones so the worker retries exactly those.
+/// a deterministic receipt over the exact fence and sorted ids; otherwise
+/// `Pending` names unresolved operations. Retries carry the entire frozen set.
 async fn effects(
     State(s): State<AppState>,
     headers: HeaderMap,
     ApiJson(r): ApiJson<EffectsRequest>,
-) -> Result<Json<lc::EffectsObservation>> {
+) -> Result<Json<EffectsResponse>> {
     let mut ids = r.operation_ids.clone();
     ids.sort();
     ids.dedup();
-    if !(1..=lc::MAX_REFS).contains(&ids.len()) || ids.len() != r.operation_ids.len() {
-        return Err(bad("operation ids must be unique, non-empty and bounded"));
+    if ids.len() > lc::MAX_REFS
+        || ids.len() != r.operation_ids.len()
+        || ids.iter().any(Uuid::is_nil)
+    {
+        return Err(bad("operation ids must be unique, non-nil and bounded"));
     }
     let n = authenticate(&s, &headers, RunnerOperation::Observe).await?;
     let mut tx = s.store.pool.begin().await.map_err(internal)?;
-    let _a = view(&s, &mut tx, &n, r.attempt_id).await?;
+    let a = view(&s, &mut tx, &n, r.fence.binding.attempt_id).await?;
+    if crate::lifecycle_artifacts::binding(&a)? != r.fence.binding {
+        return Err(AppError::Forbidden("effects binding mismatch".into()));
+    }
+    let checkpoint = crate::hibernation::fenced_checkpoint(&mut tx, &r.fence).await?;
+    r.validate_checkpoint(&checkpoint)
+        .map_err(|_| conflict("input fence mismatch"))?;
     let present: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT operation_id FROM execution_operations WHERE node_id=$1 AND operation_id=ANY($2) UNION SELECT operation_id FROM source_transfer_operations WHERE node_id=$1 AND operation_id=ANY($2)",
+        "SELECT o.operation_id FROM execution_operations o WHERE o.node_id=$1 AND o.operation_id=ANY($2) AND (o.response#>>'{permit,session,attempt_id}'=$3::uuid::text OR EXISTS(SELECT 1 FROM retained_artifacts t WHERE t.transfer_id::text=o.response->>'transfer_id' AND t.attempt_id=$3)) UNION SELECT o.operation_id FROM source_transfer_operations o JOIN source_transfers t ON t.transfer_id::text=o.response->>'transfer_id' WHERE o.node_id=$1 AND o.operation_id=ANY($2) AND t.attempt_id=$3 UNION SELECT operation_id FROM agent_graph_operations WHERE node_id=$1 AND operation_id=ANY($2) AND attempt_id=$3 AND phase IN ('confirmed','conflict','rejected')",
     )
     .bind(n.id())
     .bind(&ids)
+    .bind(r.fence.binding.attempt_id)
     .fetch_all(&mut *tx)
     .await
     .map_err(internal)?;
@@ -196,19 +211,25 @@ async fn effects(
         .filter(|id| !present.contains(id))
         .collect();
     if !missing.is_empty() {
-        return Ok(Json(lc::EffectsObservation::Pending {
-            operation_ids: missing,
+        return Ok(Json(EffectsResponse {
+            fence: r.fence,
+            observation: lc::EffectsObservation::Pending {
+                operation_ids: missing,
+            },
         }));
     }
-    let joined = ids
-        .iter()
-        .map(Uuid::to_string)
-        .collect::<Vec<_>>()
-        .join("\n");
+    let digest = lc::canonical_digest(&EffectsRequest {
+        fence: r.fence.clone(),
+        operation_ids: ids,
+    })
+    .map_err(internal)?;
     let receipt = ArtifactRef {
         id: Text::new("aq-effects-ledger").map_err(internal)?,
         version: Text::new("1").map_err(internal)?,
-        digest: Digest::of(joined.as_bytes()),
+        digest,
     };
-    Ok(Json(lc::EffectsObservation::Reconciled { receipt }))
+    Ok(Json(EffectsResponse {
+        fence: r.fence,
+        observation: lc::EffectsObservation::Reconciled { receipt },
+    }))
 }

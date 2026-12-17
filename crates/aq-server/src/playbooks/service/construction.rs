@@ -126,6 +126,11 @@ impl Service {
         self.plugins = Arc::new(plugins);
         self
     }
+    pub(crate) fn with_startup_plugins(mut self, startup: &crate::plugin_assets::Startup) -> Self {
+        self.registry = startup.registry.clone();
+        self.plugins = startup.plugins.clone();
+        self
+    }
     pub fn registry(&self) -> &Registry {
         &self.registry
     }
@@ -209,6 +214,9 @@ impl Service {
         };
         Ok(Self {
             namespace,
+            execution_root: None,
+            execution_project: None,
+            execution_workspace: None,
             pool,
             keys,
             clock: state.clock.clone(),
@@ -223,6 +231,7 @@ impl Service {
                 state.store.pool.clone(),
             )),
             settlement: Arc::new(host::ServerSettlement(state.clone())),
+            holds_watched_since: Arc::default(),
         })
     }
     /// Replaces the delivery port of a freshly built host service (tests).
@@ -231,6 +240,12 @@ impl Service {
         port: Arc<dyn aq_playbook_domain::delivery_store::DeliveryPort>,
     ) -> Self {
         self.delivery = port;
+        self
+    }
+    /// This service as a freshly started server: its hold watch is read again from
+    /// the persisted record when it next looks for expired holds (tests).
+    pub fn restarted(mut self) -> Self {
+        self.holds_watched_since = Arc::default();
         self
     }
     /// Replaces the settlement port of a freshly built host service (tests).

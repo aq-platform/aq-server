@@ -191,6 +191,7 @@ mod tests {
                 kind: Default::default(),
                 allowed_backends: aq_selection::default_allowed_backends(),
                 credential: aq_selection::AuthorizedCredential {
+                    kind: Default::default(),
                     profile: profile.clone(),
                     provider: "fixture".into(),
                     account_reference: "account".into(),
@@ -205,6 +206,7 @@ mod tests {
                 allow_enrolled_nodes: false,
                 secret_file: Some(path),
                 delivery_mode: Some(MaterialDeliveryMode::ServerMaterialV1),
+                local_endpoint: false,
             }],
             qualified_harnesses: vec![],
         }

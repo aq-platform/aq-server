@@ -197,6 +197,7 @@ async fn open_pull_request(state: &AppState, pending: &Pending<'_>) -> Result<Va
                     title: &title,
                     body: &body,
                     known_pr: None,
+                    retired: &[],
                 },
             )
             .await;

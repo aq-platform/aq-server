@@ -8,18 +8,172 @@ periodic digests stay separate. The terminal is read-only.
 The controller adopts a live tmux instance after restart, resumes a crashed CLI,
 and renews context at idle points. Settings control digest and delivery limits,
 crash-loop handling, context renewal, credential leases, and rolling retention.
+
+The supervisor limit `event_wake_interval_ms` sets the minimum interval between
+ordinary event inputs (default 600000 ms, maximum one week; 0 disables batching).
+The first event can wake immediately. Later pending events share the next bounded
+inline input, with continuation reads when the terminal or page limit is reached.
+Owner messages, central-supervisor replies and owner answers to supervisor
+questions bypass both this interval and the hourly input throttle at the next idle
+point. They can release pending events along with their input. Owner-only inputs
+do not move the event deadline. Escalation replies bypass even a full event
+page; a separate delivery cursor preserves the queued events. The deadline
+survives controller adoption.
+AQ-managed publication conflicts, launch closure and replacement evidence waits
+do not trigger inputs or hold findings in digests; their notices remain readable
+in the inbox. Holds needing a retry or publication decision still wake normally.
+
 Stop revokes credentials after proving tmux and the native UID's processes gone.
+
+Wake mail includes a bounded `task_context` snapshot for named tasks: current
+state and version, readiness holds and wake conditions, and the latest attempt,
+result and delivery states. The controller reads these through the session's
+`task.work` authority; unavailable or oversized snapshots are omitted. Task IDs
+are deduplicated across the page, with up to 32 UUIDs considered per message.
+`global.supervisor_limits.wake_task_context_max_bytes` bounds the serialized task facts
+across one wake (default 1,536 bytes, range 256–2,048); the terminal's input bound
+still applies. Tasks without an attempt can be resolved in project supervisor
+mail; global mail resolves the project from a recorded attempt.
+
+`global.supervisor_limits.document_max_bytes` bounds the supervisor document (default
+16,384 bytes). The general document size limit also applies.
 
 The global supervisor can also restart the AQ server itself (`server.restart`,
 to reload credentials read at startup) and deploy a merged commit
 (`server.deploy`). Both are off until the owner enables them in Settings and
 need the host program described in [host-control.md](host-control.md).
 
+## Session telemetry
+
+Use `aq run session.supervisor.telemetry --param 'conversation_id=<uuid>' --param 'limit:=50'`
+or invoke the same command through MCP. Owners and global supervisors may read
+any supervisor conversation. Project supervisors may read conversations in
+their own project. Supply the optional `session_id` to check the conversation's
+stable session identity.
+
+Events page forward by sequence. Reuse `next_after_sequence` as
+`after_sequence` while `has_more` is true, keeping the same filters. The optional
+`through_sequence` is inclusive. The time window uses Unix milliseconds
+`from_ms` (inclusive) and `until_ms` (exclusive). Transcript events can arrive
+after their timestamps, so poll by sequence for new observations. AQ retains
+the latest 10,000 events per conversation.
+
+- `wake_ready` includes each message's cause and enqueue time, plus the
+  controller's idle observation. Join `wake_delivered` and native turn/input
+  records by `wake_id`. A throttled message may later share a batch, so match its
+  ID against the messages in `wake_ready`. Delivery records a successful
+  terminal paste. Each exported event also has nullable `cause_at_ms` (Unix epoch
+  milliseconds): for `wake_ready`, the recorded enqueue time of the message
+  matching `wake_id`; for `wake_throttled`, its recorded cause time. Other events
+  and older wakes without that timestamp return null; AQ does not infer it.
+  Subtract it from the matching `wake_delivered.at_ms` to measure cause-to-dispatch
+  separately from delivery-to-turn and later intervals. No message bodies are
+  included.
+- Join turn, model and tool events by `cli_session_id` and `turn_id`, and match
+  tool boundaries by `tool_call_id`. A model span ends at the transcript's usage
+  timestamp. Its optional start is the prior observed turn, model or tool
+  boundary, so this window can include CLI overhead. For Claude, use the
+  latest usage snapshot per `request_id` when totaling tokens. Claude reports
+  cache tokens separately from its input count. Codex includes cache reads in
+  its input count. Unavailable counters and boundaries are absent or null.
+- `launch_started` and `launch_completed` bound the controller's pane startup.
+  Use `instance_id` to align these with native turn start, adoption, restart and
+  renewal. `digest_composed` with `wake_suppressed: true` identifies a composition
+  that produced no inbox message. A delivered digest carries its message ID.
+
+AQ captures runtime metadata and numeric usage from the supervisor controller and
+native transcripts. Coverage starts with the retained observations available to
+the updated controller and can vary by harness.
+
+## Asking the owner
+
+Every owner decision a supervisor needs is an AQ question with choices
+(owner decision 2026-12-09), answered in one place: `question.answer` (the
+Decisions page, `question.list` and `/api/questions/decisions`), a Discord
+button or reply, or AQ chat.
+
+- `question.ask` (owner route `POST /api/projects/{id}/owner-questions`,
+  reached through the owner bridge) asks for one project: the global
+  supervisor for any project, a project supervisor for its own only (the
+  bridge refuses another project's path with 403, and the handler refuses it
+  again). Name the `project_id`, an optional `task_id` (and `task_title`), the
+  exact `question` (at most 600 characters), 2 to 10 `choices`, the
+  `recommended_choice` (one of them), a short `rationale` and an
+  `operation_id`. A retry with the same operation ID replays. Fewer than two
+  choices is refused with `400 question_choices_required`.
+- `supervisor.owner_escalate` (global supervisor) with a `decision_id` that
+  names no existing AQ decision records the same question from its own choices
+  and recommendation, at that decision ID and revision. It is no longer a
+  notification-only escalation. Text-only escalations recorded before this
+  change are not converted; they lapse at their TTL.
+- AQ stores the question in `question_decisions` (migration 256) with
+  `asked_by` (`global_supervisor` or `project_supervisor`), the choices as
+  options `c1`..`c10`, `recommended_option_id` and `recommendation_reason`,
+  and escalates it at once: one `supervisor.owner_escalation` notification and
+  one Discord prompt with the choices as buttons (below and
+  [discord-owner-decisions.md](discord-owner-decisions.md#escalated-decisions)).
+- The owner answers with a choice or, instead, in free text
+  (`question.answer` with `answer`). The answer goes to the asking
+  supervisor's inbox exactly once (the project's supervisor for a project
+  supervisor's question, else the global supervisor), in the answer's
+  transaction; the question's `delivery` reads `supervisor_inbox` with the
+  message ID. The answer also closes the escalation's notification episode.
+
+## Owner escalations to Discord
+
+When a decision is the owner's, the global supervisor calls
+`supervisor.owner_escalate` (owner route `POST /api/owner-escalations`). The
+path names no project, so the owner bridge refuses a project supervisor; a
+project supervisor asks with `question.ask` (above) or escalates to the global
+supervisor with `supervisor.escalate`. The request names the project, an
+optional task (and its title), a `decision_id` with its `revision`, the exact
+decision, two to ten choices of the supervisor's own, the `recommended_choice`
+(one of them) and an optional rationale. AQ records one notification episode
+(`supervisor.owner_escalation`, migration 0221) per decision revision and sends
+it to the owner's notification routes of that project, so it reaches Discord
+through the same durable queue, rate-limit handling, retry budget and restart
+recovery as every other notification. The Discord text names the project, the
+task, the decision and revision, the numbered choices, the recommendation and
+the AQ link, and says that delivery is not an approval.
+
+- A retry with the same `decision_id` and `revision` replays the first answer
+  and sends nothing new. Different content under the same revision is refused
+  (`409 notification_conflict`); raise the revision instead. Escalations are
+  never collapsed into the one-minute flood summary.
+- Free text is scrubbed of credentials (`platform.diagnostics` scrubbing) and
+  of Discord webhook tokens before it is stored. Mentions never ping
+  (`allowed_mentions` is empty).
+- The answer, and `supervisor.owner_escalation.show`
+  (`GET /api/owner-escalations/{decision_id}/revisions/{revision}`), report
+  `route` (`configured`, `destination_unavailable` or `missing`), `delivery`
+  (`accepted`, `failed`, `unknown`, `pending` or `not_routed`), each delivery
+  with its status and, once Discord accepted it, its `transport_message_id`
+  (the Discord message a reply refers to), and `attention` when the owner may
+  not have been reached. `approval` is always `none`: only the owner's answer
+  in AQ decides.
+- `resolved: true` with the same decision and revision closes the episode
+  after the owner answered.
+- When `decision_id` is an open F5 owner question or startup exception, AQ
+  checks the project, task and revision against that decision, links the
+  escalation to it and has the Discord bot prompt the owner with buttons that
+  answer it directly. Any other `decision_id` first becomes a supervisor
+  question (see "Asking the owner"), so it gets the same prompt. See
+  [discord-owner-decisions.md](discord-owner-decisions.md#escalated-decisions).
+
+Deployment: the webhook URL is a protected secret, never configuration. Put
+it in an owner-only regular file (mode 0600, owned by the server UID 10001,
+one link) in the vault directory and name it in the vault's `[notifications]`
+section (see `vault.production.example/config.toml`). A missing file leaves
+the destination unavailable and escalations report it. Then add a route per
+project with `POST /api/notifications/routes` (owner recipient,
+`endpoint_key` of the vault entry). Confirm the route with a controlled
+escalation and check its `transport_message_id` against the Discord channel.
+
 ## Local fleet manager
 
 `scripts/supervisor-service-manager.py PRIVATE_CONFIG` is a trusted operator
 service with Docker access. It creates only scope-labelled
-`aq-ms1-supervisor-*` containers from a digest-pinned host image. Each has a
+`aq-supervisor-*` containers from a digest-pinned host image. Each has a
 read-only root filesystem, private writable workspace/home/tmp, private PID namespace, 0.5 CPU, 2 GiB memory, 512 processes, a distinct durable
 state volume, and no Docker socket. Routine reconciliation retains existing
 containers. The explicit upgrade command replaces a controller after a confirmed
@@ -149,6 +303,22 @@ Tools expose current scoped reads, task creation, task editing, priority and
 dependencies. Project supervisors can only discover, read and mutate their own
 project; the global supervisor has access to every AQ command. Tools check
 the current owner identity, enabled control, session credential and scope.
+The owner bridge admits a project supervisor's request only when it names that
+project (a `/projects/{id}/` path segment, `payload.project_id` or a project
+subject), or a resource the bridge maps to it. For example, a project
+supervisor can use `attempt.cancel` or `attempt.abandon` on an attempt its
+project launched.
+
+For `task.route.history` (`GET /api/tasks/{id}/routes`), the bridge checks
+the task's recorded launches. A project supervisor can read the history if
+there is at least one launch and all recorded launches belong to its project.
+Retained and stopped attempts count. With no recorded launch, the bridge
+returns 403 and explains that route history requires a task the project
+launched. A launch from another project also causes a 403. To inspect the
+current route, including `prefer_harnesses` and `prefer_providers`, read the
+`routing` object in `task.work`. The owner and global supervisor can read
+route history across projects.
+
 Discover schemas with
 `aq-supervisor-host tool commands [NAME]`; invoke NAME with one CommandRequest
 JSON on stdin. Files attached to an owner message are read with
@@ -156,7 +326,136 @@ JSON on stdin. Files attached to an owner message are read with
 the mailbox read). It returns the extracted text, or `text: null` with an
 explicit state and message. Only files of messages received by that
 supervisor can be read (see `protocol/human-supervisor-conversation/v1`). Exact mutation
-identities and receipts are retained across uncertain responses.
+identities and receipts are retained across uncertain responses. A
+`supervisor.post` or `message.send` without a definite answer reports
+`outcome_unknown` with the exact request to resubmit; see
+[Reconciling an uncertain supervisor send](supervisor-send-reconciliation.md).
+
+### Checking a worker attempt before recovering a stall
+
+A project supervisor cannot read `session.events`, `session.usage` or
+`session.operations` (they name only an attempt or session, so the bridge
+refuses them with `manual_session_refused`). It reads `attempt.activity`
+(`GET /api/projects/{project}/attempt-activity`) instead. The read names the
+project, and the server selects attempts by their launch's project (the same
+ownership `attempt.cancel` uses). Another project's attempt, a manual session
+or an unknown ID given as `attempt_id` answers 404. Another project's path is
+refused with 403. Without a filter the read lists the attempts that hold a
+task now. `task_id` lists that task's attempts, stopped ones included, and
+`attempt_id` reads one. `limit` is 1 to 50 (default 20).
+
+Each attempt carries:
+
+- `assessment`: `working`, `declared_wait`, `telemetry_degraded`, `quiet`,
+  `running_unobserved`, `telemetry_missing` or `ended`. It is computed from
+  the observation ledger with the stall ladder's windows (`windows` in the
+  reply), from declared waits and, for missing telemetry only, from the
+  terminal peer's contact. `running_unobserved` means no provider telemetry
+  (none yet, or none within the grace window) while the terminal peer made
+  contact within the grace window: the worker still relays the attempt, so
+  this is a monitoring gap, not a stall. Do not cancel on it; check the
+  attempt's terminal or wait for its result. `telemetry_missing` means the
+  peer has not made contact within the grace window either.
+- `activity`: the ledger `state` and `reason`, `telemetry` (`fresh`,
+  `expired` or `missing`), `observation_source` (a source is enrolled),
+  `observation_refusal` (the `reason` and `refused_at_ms` of a durable ingest
+  refusal of the newest source generation, such as `parser`, else null), last
+  progress and observation times with their ages, the terminal's last output
+  time (`output_recent` when inside the evidence window) and the terminal
+  peer's last contact with `peer_live`. Peer contact shows a connected worker.
+  It never counts as progress, and terminal output never changes the
+  assessment.
+- `declared_waits`: open agent waits and pending owner questions, with their
+  due times. Neither the wait's predicate nor the question text is read.
+- `recovery`: stall ladder rung, nudge count and last nudge, the stop request,
+  the stopped receipt time and an abandonment.
+- `replacement`: for an attempt that no longer holds its task, the attempt
+  that holds it or started after it, with its `started_at_ms`.
+- `session_id`, `assignment_generation` and `mailbox`, which `session.nudge`
+  needs. For a worker diagnosis or receipt recovery, use the attempt's
+  `worker.node_id`, `worker.machine_key`, assigned `worker.slot` and
+  original launch `worker.boot_id`. A missing slot assignment is null.
+  The worker's last contact is reported separately.
+
+No terminal bytes, message bodies or credentials are read. A supervisor reads
+this before `session.nudge` or `attempt.cancel`. After a stop it checks the
+stopped receipt, the retained source of the work (`task.work`, `result.show`)
+and the replacement's actual start. The project supervisor's role text says
+so. The PostgreSQL regression runs in the `it_access` test binary:
+
+```sh
+cargo nextest run -p aq-server --test it_access -E 'test(/^observation_activity::/)'
+```
+
+### Recovering a confirmed source import
+
+Use `source.transfer.show` with `project_id` and `transfer_id` to inspect
+one transfer's Server receipt, original import operation and current task hold.
+When a transfer is `import_pending` with `dispatch_intent: true` and a null
+receipt, invoke `source.transfer.reconcile` with the same parameters. The
+Server checks the recorded operation and active retention on the bound
+central AQ Git repository. A repeat after recovery returns the stored receipt.
+If Git cannot confirm the operation or the binding or authority has changed,
+record the refusal with the transfer and operation IDs for the owner.
+
+For Marketplace task `fa7a457d-f877-4a96-85cb-acb6ac6cd03c`, use transfer
+`0ee9ba42-d174-4fbb-831e-ca04254858ad`. Record the deployed supervisor's
+before-and-after observations with original operation
+`e83bc9c7-8e87-40fa-9d55-e1ee34df4de0`, artifact
+`37f034b7-54f0-4754-8a8c-a32d9e7a13ca` and source
+`b0e34647bf98f212372b14877e0346decc42256f`. Use `result.show` to record the
+exact stopped result revision and its disposition separately. The owner or
+global supervisor can look up an abandonment receipt using
+`attempt.disposition.show` with the attempt ID from the transfer. Successful
+execution requires its own evidence.
+
+### Recovering a project held by pending source exports
+
+When worker polls skip a project with `project_history_capacity_hold`, use
+`source.exports.show` with `project_id`. It lists the project's holds (kind,
+scope, used and limit; `project.admission.capacity` reports admission
+artifacts only), its source-export usage and staging, the orphan age, and up
+to 64 pending exports, oldest first. Each export shows its age, reserved and
+metadata bytes, base commit, binding generation, whether a launch links it,
+whether a live owner holds it, its central Git journal status
+(`operation.show`) and an `action`.
+
+When offer assembly ends without a launch link, AQ releases the export under
+the assembly's owner lock and returns its staging reservation. Housekeeping
+also releases pending and verified exports without a link or live owner once
+the configured orphan age elapses. The `settled_operations` field lists up to
+64 recent release receipts, including the release time, actor and zero charge.
+
+For an export whose action is `reconcile`, invoke `source.export.reconcile`
+with `project_id` and `operation_id`. The Server takes the operation's owner
+lock without waiting and replays the original `artifact.export` under the same
+operation ID. Git returns the journaled export, completes the recorded intent,
+or performs the export once. The Server then records the export through
+normal verified finalization. A verified export charges its small verified
+record instead of a full pending reservation, so one recovery can clear the
+hold. The command never releases a reservation, allocates another operation,
+or changes a quota or the orphan age. These exports are left pending and are
+reported:
+
+- `preserved_live_owner`: a live owner holds it.
+- `preserved_linked`: a launch links it.
+- `preserved`: Git reports it indeterminate, failed, foreign or under a
+  changed binding, or Git cannot be reached.
+- `preserved_export_pending`: the replay did not finish.
+
+A task can report `source_observation` with reason `export_unavailable`
+before the project reaches a quota limit. Inspect the same project read in
+that case. If reconciliation times out or returns 503, re-read the operation
+before acting again. Central Git can finish the export after the HTTP request
+ends. Reuse the existing operation ID if its action is still `reconcile`.
+After verification, check the task's readiness and look for a worker start or
+another admission constraint.
+
+A Git journal that is missing is reported as `not_journaled`. That alone is
+never a reason to release the export. While a live owner exports a source, the
+Server does not reserve another export of the same project, repository,
+binding generation and commit. It also makes no fresh reservation while every
+bulk Git slot is busy.
 
 ## Cutover and rollback
 
@@ -248,3 +547,362 @@ retains its audit intent with a null exit code. Execution is refused if the
 initial audit write fails. Output is limited to 4 MiB per stream. Use normal
 GitHub token permissions appropriate to the operations the owner authorizes;
 this mechanism neither grants permissions nor creates a credential.
+
+### Why the proxy token can be read-only
+
+On 2026-12-09 the `aq-github` profile (app `agent-queue-train[bot]`) could
+not close pull request #615 on `aq-platform/aq-server`. `PATCH pulls/615` and
+`POST issues/615/labels` answered 403 `Resource not accessible by integration`,
+with `X-Accepted-Github-Permissions: pull_requests=write` and `issues=write`.
+`GET /repos/aq-platform/aq-server` reported every `permissions` flag false.
+GraphQL `dequeuePullRequest` returned `FORBIDDEN`. The owner confirmed that
+the GitHub App installation has Pull requests read and write.
+
+GitHub rejected the effective access of the credential selected by `aq-github`.
+The proxy reads the file mapped by `github_profiles["aq-github"]` on the fleet
+host and passes the credential to `gh` as `GH_TOKEN`. This path has no token
+minting or permission filtering. The response header identifies the permissions
+accepted by each endpoint. The installation ID, repository selection and
+effective permissions from the profile's provisioning record would distinguish a
+restricted token mint from a profile mapped to a different credential. That
+metadata is unavailable in AQ, and the token stays private on the fleet host.
+
+The AQ commands below use delivery's independently minted App installation
+token. Delivery's mint request limits the token to the target repository and
+inherits the installation's permissions.
+
+### Close or dequeue a pull request
+
+`pull_request.close` and `pull_request.dequeue` are AQ commands, not `gh`
+operations. The owner and the global supervisor can run them. A project
+supervisor is refused: the route names no project, so the owner bridge
+refuses it, and the handler refuses it again. An agent is refused because the
+grant `pull_request.admin` is owner-only. Both commands take `project_id`,
+the pull request `number` in that project's onboarded repository, a
+non-empty `reason` and an `operation_id`:
+
+Send this body to `POST /api/v1/commands/pull_request.close`.
+
+```json
+{"operation_id": "<fresh UUID>",
+ "reason": "duplicate PR of cancelled task 6bb00370 (owner decision 6bb00370-0e5c)",
+ "params": {"project_id": "<project UUID>", "number": 615}}
+```
+
+AQ makes the forge call with its own GitHub App installation token, the one
+delivery uses. The token stays in the server, so the supervisor never sees
+it, and the `gh` proxy profile is not used. `pull_request.close` sends
+`PATCH pulls/N` with `state=closed`. GitHub also takes a closed pull request
+out of the merge queue. `pull_request.dequeue` sends `dequeuePullRequest`
+when the pull request has a queue entry and answers `not_queued` when it has
+none. The pull request stays open; use `pull_request.close` to keep it from
+being queued again.
+
+The answer's `settlement.tasks` lists the tasks whose delivery used the pull
+request. A close updates the pull request state for those tasks to `closed`.
+The running check and merge waits listed in `settlement.operations` become due
+immediately. On its next pass the delivery driver uses the recorded
+intervention to end those waits. The check wait completes as `closed`. The
+merge wait completes as `no_pull_request` for a close or `not_mergeable` with
+`merge_queue_manual_removal` for a dequeue. The playbook holds the result and
+`publication_in_flight` clears. Check with `result.publication.show`.
+
+Each call to GitHub writes a `command_audit` row (`command: pull_request.close` or
+`pull_request.dequeue`, the supervisor action log for the global supervisor).
+The row holds the reason, the repository and number, the forge's answer and
+the settlement under `target`. The command layer also writes its own row for
+the call, with the same command and an empty `target`. Select the
+intervention's row with `target ? 'action'`. A forge refusal is recorded too, as `deny` with
+`forge_refused`, `forge_unavailable` or `pull_request_not_found`. A
+successful call also keeps a receipt in `pull_request_interventions`. The
+backing tasks show it in `task.work` under `pull_request_interventions`, their
+delivery history. The same `operation_id` replays the first answer, and
+reusing it with a different request is refused. A refused call keeps no
+receipt, so retry it with the same ID.
+
+### Enqueue an existing pull request head
+
+`pull_request.enqueue` uses the same owner/global supervisor scope and audited
+intervention path as dequeue. Send `project_id`, `number`, and the full lowercase
+`expected_head_sha` in `params`, plus `operation_id` and `reason`, to
+`POST /api/v1/commands/pull_request.enqueue`. This explicitly requeues an existing
+published head after a dequeue and a retry that produced no changes; it does
+not push a commit or replace the original result's publication.
+
+The GitHub App installation needs repository Contents write permission for
+`enqueuePullRequest`, and Pull requests read access for the lookup. It must be
+installed on the project's repository. Permission refusals from either the
+lookup or mutation return `app_permission_missing` and are audited with that
+reason. Drafts return `pull_request_draft` before mutation. Closed or merged
+pull requests, changed heads, and branches without a merge queue are refused.
+The mutation also pins `expectedHeadOid`, guarding a head change after lookup.
+Automatic delivery continues using its own GraphQL enqueue path; it does not
+invoke this operator command. Successful receipts are retained in the existing
+command audit, and the same operation ID replays the answer.
+
+### Reconcile obsolete merge queue runs
+
+When a queue rebuild leaves old runs waiting for runners, run
+`gh queue-cleanup OWNER/REPO` from the native supervisor. The selected GitHub
+profile needs repository Contents read and Actions write access. AQ checks
+GitHub's current advertised branches, including the default branch and queue
+refs, and reads the active workflow runs. It cancels only a `merge_group` run
+for the default branch's queue when the synthetic branch is absent and its SHA
+is neither advertised nor an ancestor of the default branch, main, or a live
+queue ref. AQ repeats the ref inventory and reads the exact run immediately
+before sending each cancellation.
+
+An HTTP 202 records GitHub's acceptance. The command reads the run attempt once
+and returns, including its audit ID and any terminal conclusion. Continue
+project work while a run is pending and run the same command at the next queue
+check to record its terminal conclusion. If an accepted normal cancellation
+still has work queued or running after five minutes, use
+`gh queue-cleanup OWNER/REPO --force` to repeat the safety checks before one
+force-cancellation request. Incomplete, stale, or unavailable inventories
+stop the sweep.
+
+The supervisor action log retains the pre-cancellation evidence, GitHub
+receipt, errors, and terminal status under the run's audit ID. A missing
+receipt after recorded intent means the request is uncertain. Later sweeps
+read its status without replaying that request. Runs and their logs remain
+available under the retained GitHub run URL.
+
+## Manager recovery and release preflight
+
+A fresh controller heartbeat is not proof that the controller can read settings
+or process restart/inbox work. The host reports `last_controller_step_at_ms` only
+after a whole successful pass, plus `controller_error_since_ms` and consecutive
+`controller_errors`. The independent fleet manager also samples sustained
+`last_error` and timestamps delivery cursor progress, so an older controller without
+these reports can be rescued. It never asks the failing supervisor to recover
+itself and never edits enable controls, selected profiles, owner settings,
+mail, notes, or worker attempts.
+Native inbox activity cannot hide a controller that persistently fails its
+settings/control pass, just as a fresh heartbeat cannot hide that failure.
+
+Install `supervisor_recovery.py` alongside `supervisor-service-manager.py`.
+Enable recovery in the existing private manager configuration with a `recovery`
+object containing:
+
+- `state_file`: an absolute journal path in a private persistent manager directory
+  owned by the manager user. Retain this file and the existing configuration lock
+  across manager restarts. Run only one manager for that configuration.
+- `server_container`: the deployed server container name.
+- `runtime`: the previously approved immutable pair: `server_image` and
+  `supervisor_image` (local `sha256:` image IDs), `revision` (the full source
+  commit), `features` (the exact shared `CARGO_FEATURES` build argument, empty
+  for defaults), and `harnesses` (a map of configured harness names `codex` and/or
+  `claude` to their approved executable SHA-256 digests).
+- Optional `failure_ms`, `stop_ms`, `verify_ms`: sustained failure, clean stop,
+  and canary evidence windows; defaults are 120000, 120000 and 180000 ms.
+
+Approval is an operator input in the private configuration. Recovery cannot
+create an approval or approve a product gate. Build both image closures from
+that commit and feature set. Pass `AQ_SOURCE_REVISION` and `CARGO_FEATURES` to
+both Dockerfiles; the final fleet image inherits the supervisor labels. The
+manager rejects an unlabelled legacy image, skewed server, different native
+closure, missing image, or absent approved runtime before stopping any scope.
+It hashes the native executables inside the immutable supervisor image with no
+network. It checks the deployed server identity on every reconciliation and
+revalidates image/native closures after manager restart or approval changes.
+
+Run the release preflight before enabling rollout:
+
+```sh
+python3 scripts/supervisor-service-manager.py /secure/fleet.json preflight
+```
+
+This command exits nonzero with an explicit blocked reason when the pair is
+unverified. Passing establishes runtime compatibility inputs; autonomous fleet
+promotion additionally requires a canary's **observed native delivery**. The
+manager chooses one previously enabled, failed scope with pending mail. A
+successful full controller pass, a read receipt for mail still pending after
+the old controller's clean stop, and an allowed native inbox/body/ack command
+after replacement are all required. Both receipt and command must follow the
+replacement request. Heartbeats, starts and cursor
+projection alone cannot open the gate. If no suitable queued mail exists, the
+journal reports why the canary is blocked. New scope provisioning also waits for
+this evidence; without recovery configuration it reports `No verified runtime`
+and creates no container. No owner message is fabricated to make it pass.
+A delivery journal may have advanced a cursor before an uncertain paste; a
+real queued-to-read transition qualifies that mail without replaying the paste.
+
+The manager journals a stable recovery operation ID and stable action IDs
+before effects. It removes automatic restart from the original container and
+sends **SIGTERM only**, allowing the existing controller shutdown path to revoke
+credentials and prove native termination even when its settings reader fails.
+It requires both a fresh stopped report and container exit code zero, then
+renames the original to `<scope-container>-recovery-backup`. The replacement
+uses the same scope state, workspace and native-home volumes and the configured
+read-only credential-profile mounts. An interrupted rename/create is resumed by
+inspecting those retained containers. No scope is enabled by recovery; a manual
+disable pauses an in-flight operation, and a profile/control revision change
+raises an incident before further actuation.
+
+A stop or verification deadline raises an actionable incident and holds fleet
+promotion. Verification failure requests a clean SIGTERM stop of the candidate
+and retains it for inspection, without forcing termination.
+Candidates start with Docker restart disabled; the normal restart
+policy is restored only after verification, so a bad replacement cannot escape
+the manager's retry budget through Docker restarts.
+Transient action errors have at most three durable attempts, with
+backoff. An incident is latched across manager restarts. Inspect `reason`,
+`events`, `deployment` (the exact approved pair and native digests),
+`original` (image, container, mounts and original restart policy), and
+retained Docker logs. Keep the journal and clean backup as rollback evidence;
+recovery never deletes the backup or automatically restarts a known bad image.
+Another recovery of the same scope pauses while a prior operation's backup
+remains; an operator must review and retire that backup first.
+Resolve the cause and review the retained scope before an operator retires or
+archives an incident journal. Do not delete an in-flight journal to reset its
+retry budget. No path uses Docker's timed stop, SIGKILL, owner settings changes,
+or gate approval to make qualification pass.
+
+Focused fault injection (simulated Docker/SQL, not a live native qualification):
+
+```sh
+python3 scripts/test-supervisor-service-manager.py
+python3 scripts/test-supervisor-recovery.py
+```
+
+The existing real broker/tmux/PostgreSQL delivery regression is
+`controller::deliver::dashboard_mail_is_read_and_answered_by_the_same_live_cli`
+in `aq-supervisor-host`'s `supervisor_session` test binary. The new
+`controller::deliver::settings_outage_blocks_restart_but_clean_stop_and_replacement_deliver_queued_mail`
+regression faults the settings read without editing settings values, checks that
+restart cannot run, then proves clean shutdown and a replacement's real broker
+inbox read using the retained state/workspace and unchanged profile/notes. These
+tests use the fixture CLI with real broker calls, not provider subscriptions.
+A deployed recovery
+qualification must retain the manager journal with the canary's actual receipt,
+command audit and cursor evidence, followed by fleet promotion evidence. A unit
+test's simulated snapshots do not substitute for that record.
+
+## Stall follow-through across projects
+
+`aq_stall_ladder::followthrough` is the deterministic engine that supervisors'
+stall follow-through runs on (task 8d3cdc30). It was written after aq-worker
+tasks waited on server fixes 75438711 and a55be1ae: both upstream attempts had
+stopped with `result_ready` while their task rows still said active. The
+digest did not show it, because a stopped attempt with a result and no
+delivery decision is neither an active attempt nor a `supervisor_hold_waits`
+row.
+
+- **Detection.** Each attempt, publication, CI or deployment transition still
+  in flight carries the deadline by which it should move on. `step` is
+  level-triggered over one observation (transitions, Graph `blocks` edges,
+  downstream task states, enabled supervisors, grants), so a missed event or a
+  restart delays a finding by at most one reconciliation. `next_wake_ms`
+  returns the earlier of the next check and the next deadline.
+- **Grouping.** An overdue transition whose task waits on another overdue
+  transition's task joins that finding as a symptom. Each waiting task belongs
+  to one finding, the earliest-due cause upstream of it. A finding records its
+  owner (the cause project's supervisor, else the global supervisor), its
+  evidence, next action and next check. Supervisors of other projects whose
+  tasks wait on it, and the global supervisor, are told once.
+- **Recovery.** Paths per stage are in `followthrough::catalog`. A path whose
+  mechanism is the stalled one, or already failed for the finding, is skipped:
+  a stalled push can be reconciled by observing its recorded dispatch. A
+  retained publication held after repeated observation failures can take one
+  exact-lease redispatch under the global supervisor's approval. Indeterminate
+  automatic delivery can use `result.delivery.ancestry` with existing passing
+  CI evidence for the exact synced main commit. A definitively unpublished
+  result can use `task.retry` with `fresh=true`. An exact terminal rejection
+  of a Git-granted publication can use ordinary `task.retry`. AQ holds automatic
+  replacement while an owner question on the task or on one of its pinned
+  checkpoint results is unanswered. Both forms of `task.retry` refuse with
+  `owner_question_pending` during that hold. The `task.work` reason names the
+  decision to answer. When a Git-granted result was merged outside AQ,
+  the supervisor can attest the exact synced main and its passing CI. AQ
+  verifies the retained head and settles through the delivery playbook once.
+  A running or queued publication returns `publication_in_flight`. Once the
+  exact result head is published, a queued publication request no dispatch
+  consumed and a duplicate publication of the same head no longer hold this
+  fence: AQ resolves each once and records it in
+  `retained_publication_stale_markers`. Nothing is pushed or launched again.
+  `playbook.driver.recover` lists a published result that is still held as an
+  `unresolved` entry of kind `delivery_publication_fence`, naming the task, the
+  result and the blocking marker. A project supervisor can run
+  `playbook.driver.recover`, `playbook.status` and `playbook.inspection.runs`
+  for its own project. Recovery covers only that project's results. The engine's
+  global recovery and held events stay with the owner and the global supervisor.
+  See the [external delivery procedure](retained-local-integration.md#record-external-delivery-of-a-git-granted-result). A project
+  supervisor acts only in its own project. The global supervisor can act when
+  the project supervisor lacks the grant. Each path runs at
+  most `attempts_per_path` times with backoff from `backoff_base_ms` doubling
+  up to `backoff_max_ms`. Action IDs derive from the finding, command and
+  ordinal and are the operation IDs, so a retry after a restart is
+  deduplicated by the server.
+- **Escalation.** The owner is asked only when no actor in scope holds a
+  required grant (`Missing::Permission`) or every applicable path failed
+  (`Missing::Decision`), once per missing item. A later grant resumes recovery
+  by itself.
+- **Durability.** The server saves the findings, next checks and effect outbox
+  in PostgreSQL before dispatch. Command replays reuse the frozen request and
+  operation ID. Inbox messages commit with their outbox receipt. PostgreSQL
+  changes to results, delivery, and worker starts wake the supervisor sweep.
+  The periodic sweep also reads Graph changes and covers missed wakeups.
+- **Follow-through.** When the cause clears, the finding verifies that every
+  waiting task is currently ready and unplaced. Completed, canceled, and
+  running or granted tasks leave the waiter list on each sweep. Late tasks
+  are reported to their own project's supervisor. Once the cause is settled
+  and no ready, unplaced waiter remains, the finding resolves. Remembered
+  waiter identities are still checked; only renewed readiness can reopen
+  pickup verification.
+
+The incident replay is
+`followthrough::tests::incident_replay_detects_recovers_and_verifies_pickup_without_prompting`
+(`cargo test -p aq-stall-ladder followthrough`). The server integration regression
+runs with PostgreSQL in the existing `it_profiled` test binary. It uses the Graph
+adapter over HTTP, the real redispatch and settlement entry points, and three
+server-recorded worker starts.
+
+```sh
+cargo test -p aq-server --locked --test it_profiled stalled_repair_survives_restart_and_closes_after_three_worker_starts
+```
+
+## Answer implementation questions
+
+Answer routine implementation questions within the approved project scope using question.answer and the current decision revision. Check the acceptance criteria and runtime contract, then record the choice and rationale. If the asking worker stopped, verify custody of its partial work, supply the exact retained patch to the successor when its checkout starts from main, use task.retry when eligible, and verify a fresh Started receipt. Escalate changes to owner requirements, permissions or human signoffs.
+
+## Relay technical evidence
+
+Use a technical handoff when a task needs to send evidence to its Graph
+parent or receive a versioned fixture from a partner task. The source
+task publishes its evidence with the existing `task.comment.add` grant.
+Start the comment body with `AQ technical evidence v1` on its own line,
+followed by one JSON object with these fields.
+
+| Field | Value |
+| --- | --- |
+| `recipient` | Object with the receiving `project_id` and `task_id` |
+| `evidence` | The technical findings or versioned fixture as a UTF-8 string, up to 14,000 bytes |
+| `sha256` | Lowercase hexadecimal SHA-256 of the decoded `evidence` string's UTF-8 bytes |
+
+Use the comment's operation UUID as its comment ID. For a pending fixture,
+the task briefs can pin the source comment UUID and initial revision
+so the requester can ask before the partner publishes.
+
+The asking task submits a free-text `question.ask` starting with
+`AQ technical handoff v1` on its own line, followed by one JSON object.
+
+| Field | Value |
+| --- | --- |
+| `transfer` | `{"kind":"to_parent","parent_task_id":"…"}` from a child or `{"kind":"from_partner","partner":{"project_id":"…","task_id":"…"}}` from the receiving task |
+| `comment_id` | Source comment UUID |
+| `revision` | Positive integer comment revision |
+| `sha256` | Optional expected digest when the asking task already has it |
+
+The supervisor reconciler checks the current project bindings and the
+parent edge for parent delivery. Across projects it acts under the
+approved receiving project supervisor or global supervisor. The source
+publication must name the exact recipient. Publishing the pinned comment
+wakes a pending transfer. An edited or deleted source comment, wrong
+recipient, or digest mismatch prevents delivery of that revision.
+
+After delivery, `question.show` includes a `technical_handoff` receipt
+with the receiving project, task, comment ID and revision. The decision
+inbox shows the same receipt, and AQ resumes eligible work through the
+original wait. Repeated requests for the same publication revision share
+one recipient comment. Approval questions, retry holds, and retained
+source custody continue through their own flows.

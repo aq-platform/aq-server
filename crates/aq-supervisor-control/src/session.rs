@@ -68,8 +68,17 @@ pub(crate) async fn authenticate(
     scope: &str,
     now: u64,
 ) -> Result<Option<SupervisorPrincipal>, Error> {
+    authenticate_digest(tx, &digest(token), scope, now).await
+}
+
+pub(crate) async fn authenticate_digest(
+    tx: &mut Transaction<'_, Postgres>,
+    token_digest: &str,
+    scope: &str,
+    now: u64,
+) -> Result<Option<SupervisorPrincipal>, Error> {
     let row = sqlx::query("SELECT c.actor_id,c.session_id,i.project_id FROM supervisor_session_credentials k JOIN supervisor_sessions s USING(conversation_id) JOIN supervisor_controls c USING(conversation_id) JOIN supervisor_conversation_ids i USING(conversation_id) WHERE k.token_digest=$1 AND k.revoked_at_ms IS NULL AND k.expires_at_ms>$2 AND k.instance_id=s.instance_id AND c.enabled AND s.phase IN ('starting','running','restarting') FOR SHARE OF k,s,c")
-        .bind(digest(token)).bind(i64::try_from(now).map_err(|_| rejected())?).fetch_optional(&mut **tx).await?;
+        .bind(token_digest).bind(i64::try_from(now).map_err(|_| rejected())?).fetch_optional(&mut **tx).await?;
     let Some(row) = row else {
         return Ok(None);
     };

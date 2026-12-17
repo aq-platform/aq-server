@@ -79,7 +79,7 @@ async fn held(
     if auth.delegated().is_some() {
         return Err(AppError::Forbidden("An enrolled worker is required".into()));
     }
-    let registry = state.config.intelligence.clone().ok_or_else(refused)?;
+    let registry = state.intelligence().ok_or_else(refused)?;
     let mut tx = state.store.pool.begin().await.map_err(db)?;
     sqlx::query("SET LOCAL lock_timeout='2s'")
         .execute(&mut *tx)
@@ -304,7 +304,7 @@ mod supervisor {
             .ok_or_else(|| {
                 AppError::Unauthenticated("Supervisor session credential required".into())
             })?;
-        let registry = state.config.intelligence.clone().ok_or_else(refused)?;
+        let registry = state.intelligence().ok_or_else(refused)?;
         let mut tx = state.store.pool.begin().await.map_err(db)?;
         sqlx::query("SET LOCAL lock_timeout='2s'")
             .execute(&mut *tx)

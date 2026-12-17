@@ -40,7 +40,8 @@ struct Fixture {
     app: Router,
     owner: Uuid,
     spool: tempfile::TempDir,
-    repo: tempfile::TempDir,
+    forge: tempfile::TempDir,
+    checkout: tempfile::TempDir,
     /// The server's clock, in milliseconds.
     now: Arc<AtomicI64>,
     main: String,
@@ -68,20 +69,25 @@ async fn started() -> Fixture {
         .await
         .unwrap();
     let spool = tempfile::tempdir().unwrap();
-    let repo = tempfile::tempdir().unwrap();
-    git(repo.path(), &["init", "--quiet", "-b", "main"]);
+    let forge = tempfile::tempdir().unwrap();
+    git(forge.path(), &["init", "--quiet", "-b", "main"]);
     git(
-        repo.path(),
+        forge.path(),
         &["commit", "--quiet", "--allow-empty", "-m", "one"],
     );
-    let main = git(repo.path(), &["rev-parse", "HEAD"]);
-    git(repo.path(), &["checkout", "--quiet", "-b", "side"]);
+    let main = git(forge.path(), &["rev-parse", "HEAD"]);
+    git(forge.path(), &["checkout", "--quiet", "-b", "side"]);
     git(
-        repo.path(),
+        forge.path(),
         &["commit", "--quiet", "--allow-empty", "-m", "side"],
     );
-    let side = git(repo.path(), &["rev-parse", "HEAD"]);
-    git(repo.path(), &["checkout", "--quiet", "main"]);
+    let side = git(forge.path(), &["rev-parse", "HEAD"]);
+    git(forge.path(), &["checkout", "--quiet", "main"]);
+    let checkout = tempfile::tempdir().unwrap();
+    git(
+        checkout.path(),
+        &["clone", "--quiet", forge.path().to_str().unwrap(), "."],
+    );
     let config: Config = toml::from_str(&format!(
         r#"
 format_version=1
@@ -99,11 +105,10 @@ enabled=true
 [host_control]
 spool_dir={:?}
 repository={:?}
-main_ref="main"
 fetch=false
 "#,
         spool.path().display().to_string(),
-        repo.path().display().to_string()
+        checkout.path().display().to_string()
     ))
     .unwrap();
     let pool = db.pool().await;
@@ -135,7 +140,8 @@ fetch=false
         state,
         owner,
         spool,
-        repo,
+        forge,
+        checkout,
         now,
         main,
         side,
@@ -425,6 +431,24 @@ async fn a_deploy_must_be_a_commit_on_main() {
 }
 
 #[tokio::test]
+async fn a_deploy_fetch_failure_is_a_typed_refusal() {
+    let f = started().await;
+    f.settings(false, true, 0).await;
+    let missing = f.forge.path().join("missing");
+    git(
+        f.checkout.path(),
+        &["remote", "set-url", "origin", missing.to_str().unwrap()],
+    );
+    let op = Uuid::new_v4();
+    let (status, body) = f.deploy(op, &f.main).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"], "fetch_failed");
+    assert_eq!(body["message"], "could not refresh origin/main from origin");
+    assert_eq!(f.row(op).await["error"], "fetch_failed");
+    assert!(f.spool().pending().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn a_deploy_updates_the_deployed_commit_when_the_host_reports_it() {
     let f = started().await;
     f.settings(false, true, 0).await;
@@ -477,13 +501,18 @@ async fn a_failing_health_check_rolls_the_deploy_back_with_a_typed_error() {
     // The next deploy's request names the previous commit; the host's new
     // build is never healthy, so the real executor rolls back.
     git(
-        f.repo.path(),
+        f.forge.path(),
         &["commit", "--quiet", "--allow-empty", "-m", "two"],
     );
-    let next = git(f.repo.path(), &["rev-parse", "HEAD"]);
+    let next = git(f.forge.path(), &["rev-parse", "HEAD"]);
+    assert_eq!(
+        git(f.checkout.path(), &["rev-parse", "origin/main"]),
+        f.main
+    );
     let op = Uuid::new_v4();
     let (status, accepted) = f.deploy(op, &next).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    assert_eq!(git(f.checkout.path(), &["rev-parse", "origin/main"]), next);
     assert_eq!(accepted["previous_commit"], json!(f.main));
     let request = f.request_of(op);
     assert!(f.spool().claim(op).unwrap());
@@ -587,6 +616,28 @@ async fn a_request_needs_a_reason() {
         )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+}
+
+/// `server.release_checks` is read-only and refuses before it reads GitHub:
+/// a partial commit, then a server without `[host_control.release_checks]`.
+/// Qualification itself is tested against run records in aq-delivery
+/// (`github::tests::release_checks`).
+#[tokio::test]
+async fn release_checks_need_a_full_commit_and_their_configuration() {
+    let f = started().await;
+    let (status, body) = f
+        .call("GET", "/api/server/release-checks/abc123", None)
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"], "invalid_commit");
+    let path = format!("/api/server/release-checks/{}", f.main);
+    let (status, body) = f.call("GET", &path, None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"], "not_configured");
+    // Nothing was requested of the host.
+    assert!(f.spool().pending().unwrap().is_empty());
+    let (_, all) = f.call("GET", "/api/server/operations", None).await;
+    assert!(all["operations"].as_array().unwrap().is_empty());
 }
 
 /// Criterion: a restart keeps running attempts. Attempts run on the workers;

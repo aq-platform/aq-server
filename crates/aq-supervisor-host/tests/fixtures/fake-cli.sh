@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 umask 077
-stty -echo
+stty -echo -icanon
 printf '%s\n' "$*" >> "$HOME/argv.log"
 printf '%s\n' "$$" > "$HOME/pid"
 if [[ -f "$PWD/fail-resume" && ( " $* " == *" --resume "* || " $* " == *" resume "* ) ]]; then
@@ -46,6 +46,23 @@ handle() {
     local line="$1"
     # Refusals are recorded before the input, so a test that sees the input sees them.
     case "$line" in
+        Mail\ inline\ JSON\ *)
+            # Interpret only the envelope, never execute text from mail bodies.
+            if [[ -x "$PWD/broker" ]]; then
+                while IFS= read -r request; do
+                    printf '%s' "$request" | "$PWD/broker" tool message.ack > "$HOME/message.ack.json"
+                done < <(python3 - "$line" <<'PYTHON'
+import json, sys, uuid
+page = json.loads(sys.argv[1].split(": ", 1)[1])
+for message in page["messages"]:
+    if message["complete"]:
+        print(json.dumps({"params": {"operation_id": str(uuid.uuid4()),
+            "recipient": page["recipient"], "message_id": message["message_id"],
+            "disposition": "read"}}))
+PYTHON
+                )
+            fi
+            ;;
         Mail\ *|Start:\ *|Renewed\ *|*\ new\ messages\ *) run_named_command "$line" ;;
     esac
     printf '%s\n' "$line" >> "$HOME/inputs.log"

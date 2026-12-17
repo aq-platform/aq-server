@@ -4,31 +4,123 @@
 
 Routes:
 
-- `GET /api/human/projects/{project}/tasks?limit=25&cursor=...&q=...`
+- `GET /api/human/projects/{project}/tasks?limit=25&cursor=...&q=...&state=...&sort=...&label=...`
 - `GET /api/human/projects/{project}/tasks/{task}`
 - `GET /api/human/projects/{project}/tasks/{task}/graph?limit=200`
 - `GET /api/human/projects/{project}/tasks/{task}/work`
+- `GET /api/human/projects/{project}/tasks/{task}/admission`
 - `GET /api/human/projects/{project}/tasks/{task}/history?cursor=...`
 - `GET /api/human/projects/{project}/tasks/{task}/summary`
 - `GET /api/human/projects/{project}/tasks/{task}/comments?limit=50&cursor=...`
 - `GET /api/human/projects/{project}/knowledge?limit=25&cursor=...&q=...`
 - `GET /api/human/projects/{project}/knowledge/{node}?revision=1`
 
-Every success has `{contract, project:{id,name,revision,workspace_id}, observed_at, data}`. Revision/version values are positive decimal strings. Page data is `{items,next_cursor}`; detail data is the explicit public node projection; graph data is `{root_id,parent,nodes,edges,truncated,omitted,expansion}`. Task pages also carry `executions`. There are no acceptance or settlement assertions, and there is no project-wide total count. Node content/provenance is deliberately readable by the project Owner; arbitrary node metadata is excluded. Unknown configured facts are not synthesized. Graph attributes every AQ write to AQ's one mutation identity; where `created_by` or `last_verified_by` is that identity and AQ's own operation journal names the owner whose dashboard operation created (operation ID = node ID) or last verified the record, the field carries that owner's email instead.
+Every success has `{contract, project:{id,name,revision,workspace_id}, observed_at, data}`. Revision/version values are positive decimal strings. Page data is `{items,next_cursor}`; detail data is the explicit public node projection; graph data is `{root_id,parent,nodes,edges,truncated,omitted,expansion}`. Task pages also carry `executions` and the open tasks' `state_counts` (below). There are no acceptance or settlement assertions, and no project-wide total of all tasks. Node content/provenance is deliberately readable by the project Owner; arbitrary node metadata is excluded. Unknown configured facts are not synthesized. Graph attributes every AQ write to AQ's one mutation identity; where `created_by` or `last_verified_by` is that identity and AQ's own operation journal names the owner whose dashboard operation created (operation ID = node ID) or last verified the record, the field carries that owner's email instead.
 
-Limits: list default 25 / max 64; q nonempty <=256 bytes and no controls; cursors <=4096 bytes. Authenticated encrypted cursors bind actor, project, project revision, workspace, kind, limit and search, expire after 30 seconds and become invalid after router restart. They do not grant access and never expose the upstream cursor. Knowledge history listing is deferred, while an exact content revision is supported.
+Limits: list default 25 / max 64; q nonempty <=256 bytes and no controls; cursors <=4096 bytes. The task list's optional `label` is described under "Label filters" below. Authenticated encrypted cursors bind actor, project, project revision, workspace, kind, limit and search, expire after 30 seconds and become invalid after router restart. They do not grant access and never expose the upstream cursor. Knowledge history listing is deferred, while an exact content revision is supported.
 
 Graph view is depth 1 with up to `limits.graph.context_relationship_limit` nodes (default and maximum 200, set through `settings.profiles.limits.set`), <=256 retained edges and a 262144-byte upstream budget. It filters cross-kind nodes/edges and reports truncation when the neighborhood cannot be represented. Nodes and edges retain exact graph-owned revisions. Full response <=1 MiB. Four running requests (twelve more wait up to 2 seconds, then 503) and a separate four-connection read pool bound this API; total handler timeout 5 seconds. Reads never hold database locks across Graph HTTP.
 
 Ordinary errors use existing AQ `{error,message}` semantics: invalid bounds 400, unauthorized human 401/403, absent project/node 404, cursor/binding/authorization drift 409, unavailable/unsupported upstream 503. AQ rechecks the human role and project binding before response delivery. No automatic fallback to mock data or machine routes exists.
 
+`task.admission.inspect` returns the task's Graph readiness and worker admission evidence. `candidate` names a task with live offer assembly. `excluded` includes a typed reason from current admission gates or a recent poll decision with its observation time. `unobserved` reports that no current gate or recent poll decision explained the lack of a candidate. Project supervisors may inspect tasks in their own project's exclusive Graph workspace.
+
 Integration requires mounting `agent_access::human::routes(&state)` inside AQ's protected human router, then publishing `human.graph.read`, `tasks.read`, `knowledge.read` v1 only for eligible Owner access with an installed Graph Runtime. Bootstrap wiring and the actual UI adapter must land together; this module alone does not enable those capabilities.
 
 ## All-project Work list
 
-`GET /api/human/work/tasks` requires an Owner and the `human.work.tasks.read` capability. It accepts `limit` (default 50, maximum 64), `q`, `state`, and an opaque `cursor`. The `human-work-task-list-1` response has `items` (task ID, workspace ID, title, lifecycle state, update time), `projects` (project ID, workspace ID, name for the items' current bindings), `unavailable_projects`, and `next_cursor`.
+`GET /api/human/work/tasks` requires an Owner and the `human.work.tasks.read` capability. It accepts `limit` (default 50, maximum 64), `q`, `state`, `sort`, an optional exact `label`, and an opaque `cursor`. The `human-work-task-list-1` response has `items` (task ID, workspace ID, title, lifecycle state, update time, and for an open task `state` and optional `reason`), `projects` (project ID, workspace ID, name for the items' current bindings), `unavailable_projects`, `next_cursor` and `state_counts` (see "Readiness on task lists").
 
-AQ sends one bounded request to Graph's `POST /v1/task-list` for each page. Graph checks the credential in each requested workspace and orders authorized task summaries by most recent update and task ID. Search and state are applied before pagination. AQ checks the current Owner and project bindings again before returning the page. Cursors expire after 15 minutes and changing the filters, project bindings, or Graph authorization restarts the list. Refresh returns the latest ordering as tasks change. Roll out the Graph endpoint and its indexes before enabling this view through AQ.
+AQ sends one bounded request to Graph's `POST /v1/task-list` for each page, plus the open-task reads below. Graph checks the credential in each requested workspace and orders authorized task summaries by most recent update and task ID. Search and state are applied before pagination. AQ checks the current Owner and project bindings again before returning the page. Cursors expire after 15 minutes and changing the filters, project bindings, or Graph authorization restarts the list. Refresh returns the latest ordering as tasks change. Roll out the Graph endpoint and its indexes before enabling this view through AQ.
+
+## Readiness on task lists (added 2026-12-12, optional fields)
+
+Both task lists (`GET /api/human/projects/{project}/tasks` and `GET /api/human/work/tasks`) show each open (active or draft) task's work state, so the Work list and the Gantt show the same state for the same task:
+
+- `state` on the row: `ready`, `running`, `waiting`, `held`, `draft`. It is the value the task's work read returns as `readiness.state`, computed by the same server code for each open task. Completed and canceled rows carry no `state`.
+- `reason` on the row (optional): `{code, count?, hold_reason?}`, the most important reason of that readiness. `waiting` gives `blockers_unsatisfied` with the number of unsatisfied prerequisites, otherwise the hierarchy code (`ancestor_draft`, `ancestor_retired`, `has_live_children`) with its count, otherwise the first readiness reason code (for example `harness_unavailable`). `held` and `running` give the first readiness reason code (`task_held` adds its `hold_reason`). `ready` and `draft` have none. A failed or incomplete readiness assessment makes a state-filtered or `sort=readiness` page and the all-project list unavailable; no additional list state is invented. A project list page in Graph's order (no `state`, no `sort=readiness`) still returns its rows and `executions` and leaves out `state`, `reason` and `state_counts`. Search hits carry no readiness.
+- `state_counts` on the page: `{ready,running,waiting,held,draft,open,complete}` over the open tasks of the whole filtered set (`q`, `label` and `state`), not only the page. The five counts sum to `open`. A readiness-state filter narrows both rows and counts. The project list writes them as decimal strings, the all-project list as integers. `complete` is false when Graph could not read every requested workspace.
+- `state` filter: the all-project list also accepts `ready`, `running`, `waiting`, `held` (`draft` was already a task state); the project list accepts `ready`, `running`, `waiting`, `held` and `draft`.
+- `sort`: `updated` (default, Graph's order) or `readiness`, which lists open tasks ready, running, waiting, held, draft, each most recently updated first. On the all-project list it cannot be combined with `state=completed` or `state=canceled`.
+
+A state filter or `sort=readiness` pages the open tasks AQ read, with an opaque cursor bound to the filter and order; counts enumerate the whole filtered set, across all Graph pages. To compute the states, AQ reads the open tasks of the filtered set from Graph's `POST /v1/task-list` (64 a request) and runs the work read's readiness for each active task, three at a time. Drafts need no reads.
+
+Live before/after list timing has not been measured: the task sandbox has no
+live dataset or baseline deployment. This remains required evidence for the PR.
+A local sandbox measurement (2026-12-13; debug build, local PostgreSQL 15, the
+`human_work` fake Graph over loopback, 500 project tasks of which 100 active,
+`GET /api/human/projects/{project}/tasks?limit=25`, 21 requests after 21 warm-up)
+gave median 29.5 ms / p95 33.8 ms without the readiness reads and median
+868 ms / p95 1069 ms with them; it is indicative only. Measure both list endpoints on the same dataset (about 500 project
+tasks and 100 open tasks across projects), with the same filters, page size,
+build profile and server resources, and report request counts and median/p95
+latency before and after. The 600-task fixture checks counts and paging without
+timing assertions; it does not establish polling performance.
+
+## Label filters
+
+On Graph versions with task label search, `q=JIRA-512` matches task title or body text or membership in the exact label. `label=JIRA-512` matches only tasks carrying that label. Both filters apply before readiness counts and state sorting.
+
+Labels are opaque strings; the examples use `group:alpha` and `group:beta`. A label selector (an exact `label` or a `label_prefix`) is 1–128 UTF-8 bytes with no control characters, Graph's own rule. AQ never trims or case-folds it; anything else is 400 before Graph is asked. Label management, colors and saved views are unchanged.
+
+- `GET /api/human/work/tasks?label=group%3Aalpha` keeps only tasks carrying that exact label. It combines with `q`, `state`, `limit` and `cursor`, and AQ sends it in the same `POST /v1/task-list` request. The response envelope is unchanged.
+- `GET /api/human/projects/{project}/tasks?label=group%3Aalpha` keeps only tasks carrying that label, with every returned row's `labels` containing it. Without `q`, AQ passes `label` to Graph's node list, so pages are full and `next_cursor` pages the filtered list. With `q`, Graph search has no label filter: AQ keeps the labelled rows of each search page, so a page can hold fewer than `limit` rows (even none) while `next_cursor` continues. The response envelope is unchanged. The knowledge list takes no `label` (400).
+- Cursors are bound to the label: a cursor used with another label, or without one, is 409. Cursors of unlabelled reads keep their earlier binding.
+- An unlabelled read behaves exactly as before, also on a Graph without label reads.
+
+A filtered read first requires the Graph capability (`GET /v1/capabilities`: `task-list.label` for the all-project list, `nodes.label` for the project list). A Graph that predates label reads answers that probe with 404, and could otherwise reject or ignore the label. AQ then returns its normal unavailable read problem (503, `{"error":"identity_unavailable","message":"Graph read unavailable"}`) rather than an unfiltered page, also when the page would be empty or every row happens to carry the label. A project list row without the requested label is also unavailable.
+
+## Label progress
+
+`GET /api/human/work/label-progress` (command `task.label_progress`, CLI `aq task label-progress`) requires an Owner. It returns `human-work-label-progress-1`: per-label task counts, story points and percent complete, with the label's live documents, across every project the Owner can see. AQ supplies the Graph workspaces itself, as the all-project Work list does: the configured projects' workspaces. The caller cannot name workspaces.
+
+| Parameter | Meaning |
+| --- | --- |
+| `project_id` | Optional project UUID. If provided, only that project contributes to progress. A missing or removed project requires a refresh (409). |
+| `label` or `label_prefix` | Exactly one is required. `label` selects one exact label; `label_prefix` selects every label starting with it, compared literally (byte prefix, `%`, `_` and `\` have no pattern meaning). |
+| `open_only` | `true` or `false` (default). When `true`, only groups with at least one draft or active task. |
+| `limit` | Groups per read, 1–100, default 50. `has_more` is true when more groups matched. |
+
+Unknown parameters are 400. AQ sends one `POST /v1/label-progress` to Graph, for example for `?label_prefix=group%3A&open_only=true&limit=100`:
+
+```json
+{"workspace_ids":["00000000-0000-0000-0000-000000000002"],"label_prefix":"group:","open_only":true,"limit":100}
+```
+
+The response for `?label=group%3Aalpha` over the shared fixture ([examples/work-label-progress/label-alpha.json](examples/work-label-progress/label-alpha.json)):
+
+```json
+{
+  "contract": "human-work-label-progress-1",
+  "groups": [
+    {
+      "label": "group:alpha",
+      "task_counts": {"draft": 2, "active": 1, "completed": 2, "canceled": 1},
+      "story_points": {"draft": 2, "active": 3, "completed": 8, "canceled": 8},
+      "unestimated_tasks": 1,
+      "document_count": 2,
+      "documents": [
+        {"id": "00000000-0000-0000-0000-0000000a0101", "workspace_id": "00000000-0000-0000-0000-000000000002", "title": "Alpha design notes", "content_type": "note"},
+        {"id": "00000000-0000-0000-0000-0000000a0102", "workspace_id": "00000000-0000-0000-0000-000000000002", "title": "Alpha rollout checklist", "content_type": "note"}
+      ],
+      "documents_truncated": false,
+      "percent_complete": {"by_count": 40.0, "by_points": 61.53846153846154}
+    }
+  ],
+  "has_more": false,
+  "unavailable_projects": 0
+}
+```
+
+- **Groups** are Graph's, unchanged: one per distinct matching label, ordered by label in byte order. `task_counts` and `story_points` always have all four states. Tasks are every non-deleted task carrying the label in the authorized workspaces (retired tasks included, as in Graph). A group may hold only documents or only canceled tasks; `open_only` excludes both. No match is `"groups":[]`.
+- **Story points** follow the AQ precedence, computed by Graph: the task's distinct labels matching `^sp:[1-9][0-9]*$`; exactly one, with a number 1–1000, is the estimate; otherwise the native `aq:story_points` (an integer 1–1000); otherwise the task is unestimated and counted in `unestimated_tasks`. `story_points` sums the estimates per state. Two distinct `sp:` labels conflict even when one is out of range.
+- **Documents** are live (not deleted, not retired) knowledge records carrying the label, `{id, workspace_id, title, content_type}`, at most 20, ordered by title in byte order then ID. `document_count` is exact; `documents_truncated` is true when it exceeds the list.
+- **`percent_complete`** is computed by AQ, once: `by_count` is `100 * completed / (draft + active + completed)` of `task_counts`, and `by_points` the same of `story_points`. Canceled tasks are excluded. Each value is a JSON number from 0 through 100, a percentage, unrounded (an IEEE double, so 8/13 is `61.53846153846154`), or `null` when its denominator is zero (for example a group of canceled or unestimated tasks only). Clients round for presentation only.
+- **`unavailable_projects`** counts projects without a configured Graph and projects whose workspace Graph did not authorize; their records are never counted.
+
+AQ checks the response against the request before returning it: each label matches the selector, groups are ordered and within `limit`, counts are consistent, and documents come only from authorized workspaces. Anything else, a Graph without the read (404), or any Graph failure is the normal unavailable read problem (503). AQ rechecks the Owner and the project bindings after the Graph read (409 when they changed). Viewers are 403.
+
+The examples in [examples/work-label-progress](examples/work-label-progress) are the fixture shared with aq-graph and aq-dashboard (copied from aq-dashboard `contracts/proposed/work-label-progress` at `9f54a24754bd2d6359799df198098d597a1d3f95`): `tasks.json` holds the Graph rows and the story-point precedence cases, and `label-alpha.json`, `prefix-group.json` (`label_prefix=group:`) and `prefix-group-open.json` (with `open_only=true`) the responses. Graph's numbers serialize as integers there; AQ's percentages are floats (`40.0`), equal as JSON numbers.
 
 ## Work view projections (G11 X8-X13)
 
@@ -65,12 +157,18 @@ These additions serve the dashboard Work view. Counts are decimal strings.
   - A current scheduler observation can put an otherwise ready task in `waiting`. The reason contains `code`, `provider`, `intelligence_class`, and `message`. The scheduler reports `swarm_concurrency_limit_reached`, `provider_removed`, or `swarm_intelligence_class_unavailable`. Task reads omit expired observations and report an active attempt through its ordinary execution state.
 
   - `startup_over_limit`, `platform_text_missing` (spec 0014 §6.1, added 2026-11-16): the last offer of this active task was refused before any attempt existed. `startup_over_limit` is `{code,bytes,limit,execution_profile,profile_limit,project_ceiling,sources?,limiting,message,recorded_at_ms}`: the startup text is `bytes` long, over `limit`, the smaller of the execution profile's `startup_context_bytes` and the startup ceiling Setting (`project_ceiling`, since 2026-11-29 `startup.ceiling_bytes` of the profiles limits, no longer the project's `context_bytes`); `limiting` is `startup_context_bytes` or `project_context_bytes`; `sources` (added 2026-11-29) is `[{source,bytes}]`, what each source of the text contributes; an owner `task.retry` overrides the refusal. `platform_text_missing` is `{code,environment,message,recorded_at_ms}`. The state is `held`. The offer path records the reason (one row per task, a rolling set) and removes it when a later offer of the task composes, so it clears at the next worker poll after the limit is raised or the text shortened. It is listed only while the task is active and no attempt holds it. With the `project_environments` feature (spec 0017 §5.4) two more codes: `environment_missing_capability` `{code,environment,missing,message,recorded_at_ms}`, no allowed environment provides every label of the task's `aq:needs` (`missing` lists those `environment`, the one the task would run in, lacks); `no_node_has_environment` `{code,environment,message,recorded_at_ms}`, the task was placed in an environment no node's unexpired inventory lists. `slot_resources_short` `{code,node_id,required,available,message,recorded_at_ms}` (added 2026-11-24): the assembled offer needs more than one slot of node `node_id` provides; `required` and `available` are `{cpu_millis,memory_bytes,disk_bytes}` and `message` names each short resource with both values. It stays until an offer of the task is published, and is written again only when the reason changes.
+  - `route_approval_missing` is `{code,message,recorded_at_ms}`. No candidate at the chosen level and role is approved for the requested risk and capabilities.
+  - `route_tool_unavailable` is `{code,tool,message,recorded_at_ms}`. A required tool lacks a matching grant or workspace. Profile approvals alone cannot grant access.
+  - `hosted_environment_identity_conflict` is `{code,environment,message,recorded_at_ms}`. The admitted environment differs from an immutable definition retained under the same name and version. AQ holds the task before Git export until an owner approves a compatible version.
+  - `hosted_workspace_capacity_unavailable` is `{code,message,recorded_at_ms}`. The hosted workspace needs Git Home and a qualified worker with the PostgreSQL 17 template ready on its current boot. This hold clears when an offer is published.
+  - **Environment worker eligibility.** Work reads recheck `no_node_has_environment` against live workers' current inventories. If workers report the requested environment and all are held or unauthorized for the project, the reason is `environment_workers_ineligible` with `environment`, `observed_at_ms`, `message`, and `capacity`. The capacity counts include reporting, draining, stopped, unauthorized, and offer-held workers. Draining and unauthorized counts can include the same worker. A worker that passes the project and machine gates clears this reason. Graph dependencies and other holds still apply.
 
   - `result_ready_no_delivery_policy`, `result_ready` (spec 0016 §7, added 2026-11-18; only from a server built with delivery by playbook): a stopped attempt holds this active task with a recorded result that no playbook has decided. This reason is `{code,attempt_id,result_id,message}`. `result_ready_no_delivery_policy` means no delivery playbook is active for the project: AQ does not complete, publish or send back a result by itself, so the result waits until one is activated. `result_ready` means a delivery playbook is active and has not decided yet. The state is `held`. It is computed on each read, listed next to the attempt's own reason, and is not recorded as a task hold.
+  - `owner_question_pending` gives the pending question's `decision_id`. AQ waits for the owner's answer before admitting a replacement, even if a parked attempt's wait has reached its deadline. The reason uses `blocker_owner: project_owner` and `wake_condition: owner_question_answered`.
 
   `held` and `reasons` were added on 2026-11-06 (QA P1-01). A reader that does not know `held` should show the task as not running.
-- **Attached execution (X12).** `execution`, and each entry of a task page's `executions`, is `{task_id,attempt_id,session_id,status,node_id,last_event_at_ms}` (`node_id` and `last_event_at_ms` added 2026-11-30: the node the attempt runs on, and the epoch-millisecond time the server last recorded an observation event of the attempt, `null` when none has arrived, so a silent granted attempt can be read as a hung launch or a quiet run; the stall ladder stops a session with an expected observation source that records nothing for the policy's `silence_bound_ms`, 60 minutes) with, since 2026-11-16 (spec 0014 §7.1), an optional `ran_with` `{role,level,provider,model,reasoning,harness,execution_profile,snapshot_digest}`: what the attempt ran with. For an attempt recorded before roles and profiles it is filled from the launch record and `snapshot_digest` is `null`; it is absent when the attempt has no such record. It is that object for the `profiled_v1` attempt holding the task in this project. Pages list only tasks that have one.
-- **History timeline (X13).** History data is `{task_id,items,next_cursor,attempts,attempts_truncated}`. Each entry of `attempts` is `{attempt_id,session_id,holds_task,status}` with the same optional `ran_with` as an attached execution. `items` are Graph history entries (25 per page): sequence, entry id, category, operation, actor, reason, time and `change`, with the entry payload excluded.
+- **Attached execution (X12).** `execution`, and each entry of a task page's `executions`, is `{task_id,attempt_id,session_id,status,node_id,last_event_at_ms,assignment_generation}` (`assignment_generation` added 2026-12-07: the generation of the attempt's launch binding, the value `result.delivery.ancestry` and `result.delivery.merged` name for the attempt's result, `null` only when the attempt's record carries none; `node_id` and `last_event_at_ms` added 2026-11-30: the node the attempt runs on, and the epoch-millisecond time the server last recorded an observation event of the attempt, `null` when none has arrived, so a silent granted attempt can be read as a hung launch or a quiet run; the stall ladder stops a session with an expected observation source that records nothing for the policy's `silence_bound_ms`, 60 minutes) with, since 2026-11-16 (spec 0014 §7.1), an optional `ran_with` `{role,level,provider,model,reasoning,harness,execution_profile,snapshot_digest}`: what the attempt ran with. For an attempt recorded before roles and profiles it is filled from the launch record and `snapshot_digest` is `null`; it is absent when the attempt has no such record. It is that object for the `profiled_v1` attempt holding the task in this project. Pages list only tasks that have one. Since 2026-12-11 (task bd9a1c5e) it also has an optional `service_provisioning`: a list of at most two reports `{report,recorded_at_ms,workspace_required,backend,services}`, `report` being `started` or `launch_closure`, holding the `service_provisioning` evidence the attempt's worker sent with that request (each service `{service,status,reason?,detail?,version?}`, `status` `provided` or `unavailable`, optional open `reason` such as `required_service_unavailable` or `postgres_capability_missing`). The first report of each kind is kept. It is the worker's claim, not server verification, and it is absent when the worker sent none. The wire member is described in `crates/aq-admission/artifacts/service-provisioning.schema.json`.
+- **History timeline (X13).** History data is `{task_id,items,next_cursor,attempts,attempts_truncated}`. Each entry of `attempts` is `{attempt_id,session_id,holds_task,status}` with the same optional `ran_with` and `service_provisioning` as an attached execution. Since 2026-12-09 (task e3a91f5c) an entry also has `started_by` `{mechanism,actor,reason,predecessor_attempt_id}`: what started the attempt, read from its recorded predecessor and the decisions made before launch. `mechanism` is `first_attempt` (the scheduler admitted the ready task), `wait_resume` (a hibernated predecessor's handoff), `task_retry` (`actor` is the principal who authorized the predecessor’s retry, with reason `owner_retry` or `resume_held`), `hold_expiry` (AQ followed the hold-expiry policy, with actor `aq.swarm` and reason `hold_expired`), `delivery_return` (the delivery playbook's `work.return`), `settlement_rework` (the default settlement policy refused the result), `automatic_replacement` (the scheduler replaced an ended attempt) or `unknown` (no launch record; `actor` is `null`). Delivery returns and settlement rework show the exact recorded reason. The scheduler’s stopped-attempt recovery policy shows `stopped_attempt_recovery` when a predecessor produced no result and a release receipt proves stop, source retention and quiescent effects. A machine handoff shows its recorded reason, such as `owner_stop`. An approved checkpoint continuation shows `checkpoint_continuation` if it has no rework reason. A result-bearing predecessor keeps its delivery custody until an explicit retry or a recorded settlement authorizes rework. Redispatch queues publication of that same result. It carries no retry authority. `not_mergeable` holds remain eligible for delivery reconciliation and require settlement or an explicit release to end. `items` are Graph history entries (25 per page): sequence, entry id, category, operation, actor, reason, time and `change`, with the entry payload excluded.
   - **Actor.** Graph records AQ's one mutation identity as the actor of every AQ write. When an owner's journalled operation confirmed the entry's Graph change set (a dashboard action, or a human task create), or the entry is the creation of a task whose ID is an owner's operation ID, `actor_id` carries that owner's email instead. Other actors are unchanged.
   - **Change.** `change` is null when AQ cannot describe the entry, otherwise `{summary,fields,edge,complete}`, derived from the Graph payload. `summary` is a short text (at most 512 characters), such as `active → completed`, `priority 0 → 5; title` or `added blocks from 3f2a1b9c`. `fields` lists `{field,from,to}` for each changed field (`title`, `body`, `acceptance_criteria`, `labels`, `priority` for metadata `aq:priority`, `role` for metadata `aq:role`, `metadata` for any other key, `task_state`, `provenance`, `content_type`, `retired`, `retirement_reason`, `successor_id`, `valid_from`, `valid_until`, `review_at`, `deleted`). `from` and `to` are strings for task state, priority, role (null when the task names none), content type, retired and deleted, and null otherwise, so record text never appears there. Lifecycle entries give the state `from` and `to`. Edge entries set `edge` to `{edge_type,direction,node_id}`: `incoming` when the task is the edge target (for `blocks`, the task is blocked by `node_id`), `outgoing` when it is the source. Revision entries compare the snapshot with the task's previous revision: from the same page, or read from Graph (`/revisions/{n}`) for the page's oldest one. When that read fails, `complete` is false and `fields` is empty. The cursor is the same encrypted, bound cursor that lists use. `attempts` holds up to 16 of the task's recorded attempts, with the holding attempt first. Validated result bodies and the latest result stay with the G6 Results feed (`GET /api/v1/results?task_id=`).
 - **Per-scope completion (X11).** Summary data is `{task_id,scope:"descendants",implementation:{total,by_state,complete},delivery}`. It counts the live task descendants in a bounded Graph tree (depth 5, limit 200, 1 MiB). `complete` is false when any level was truncated. Delivery belongs to D1, and until D1 has a human read model it is reported as `{state:"unavailable",owner:"D1"}`.
@@ -88,3 +186,44 @@ These additions serve the dashboard Work view. Counts are decimal strings.
 - `next_cursor` is the same encrypted, bound cursor as lists (actor, project, project revision, workspace, task and limit). Because comment pages are keyset positions, a comment cursor expires after 10 minutes instead of 30 seconds; it still becomes invalid after a server restart or project binding change (409: restart from the first page).
 - The read does not consult Graph: an unknown task returns an empty thread.
 - Writes are `dashboard-actions-1` kinds `task.comment.add`, `task.comment.edit` and `task.comment.delete` (see that contract). Agents add and read their own task's thread through `protocol/agent-comments/v1`.
+
+## Work hold observation
+
+Work data also reports `milestone` (boolean) and `capture_policy` (null for an
+ordinary task, otherwise the existing results-feedback `CapturePolicy` with
+its revision and capture requirements). An empty requirements list identifies
+a summary-only milestone. Clearing a milestone returns `false` and `null`.
+These fields are optional in the contract for compatibility with older reads.
+
+The owner Work response can include `data.hold_observation`, an optional
+`HumanHoldObservation` in `HumanWork`. Treat absence as unavailable and
+continue to use the existing readiness state, reasons and blockers. The
+observation describes the action currently gating progress. A confirmed
+missing branch supersedes prior check or queue evidence, and an outstanding
+owner decision supersedes automatic work waiting for that decision.
+
+Delivery evidence is scoped to the current result and holding attempt, the
+project and repository binding, and the tracked PR and head. The delivery
+driver records checks and queue entries on its existing polling path. A branch
+loss requires a successful forge ref read confirming absence. The Work
+endpoint reads the retained evidence locally in one read-only query, with a
+500 ms budget for the optional projection. Live forge observations expire
+after one minute or at the command deadline if it comes sooner. A failed
+revalidation marks retained facts stale and keeps their original event
+timestamp and deadline. Merge queue check counts are the last counts observed
+on the same PR head. Queue position is optional.
+
+A started replacement uses its recorded start time and the earlier of its
+grant and execution deadlines. Launch backoff supplies a retry time only
+while that time is in the future. An owner retry reconciliation can supply a
+check time while result capture is pending. Stalled recovery confirms that a
+retry is unscheduled and supplies `"next_retry_at_ms": null`. A missing
+schedule key means AQ has no schedule evidence to show. Result capture and
+delivery use the recorded stop and result event times. The envelope timestamp
+dates the response. AQ uses the read time for a dependency derived from that
+read's Graph context.
+
+The [pinned Work examples](examples/work-hold-observations.json) cover the
+delivery, decision, capture and recovery transitions, including expired
+evidence and a response with no observation. They use the
+[`human-graph-1` schema](schema.json).

@@ -33,12 +33,50 @@ fn valid_authority(authority: &Authority) -> bool {
 impl Request {
     pub(super) fn validate(&self) -> Result<(), Error> {
         let ok = match self {
+            #[cfg(feature = "scoped_playbooks")]
+            Self::AdmitScoped {
+                request, artifacts, ..
+            } => {
+                valid_bounded(&request.key, 256)
+                    && authorized(&request.binding, &request.entry, &request.authority)
+                    && request.authority.scope.starts_with("project:")
+                    && !artifacts.is_empty()
+                    && artifacts.iter().all(|a| {
+                        valid(&a.digest) && a.content.playbook.scope == request.authority.scope
+                    })
+            }
             Self::AdmitOnce { request, .. } => {
                 valid(&request.key)
                     && authorized(&request.binding, &request.entry, &request.authority)
             }
             Self::Admission { key } => valid_bounded(key, 256),
             Self::Binding { binding } => valid(binding),
+            Self::InstalledArtifact { digest } => valid(digest),
+            #[cfg(feature = "scoped_playbooks")]
+            Self::ReconcileProjects {
+                artifacts,
+                activations,
+                legacy,
+                ..
+            } => {
+                legacy.iter().all(|b| valid(b))
+                    && artifacts.iter().all(|a| valid(&a.digest))
+                    && activations.iter().all(|(binding, a)| {
+                        authorized(binding, &a.artifact, &a.authority)
+                            && a.authority.scope.starts_with("project:")
+                    })
+            }
+            Self::PublishBindings { set } => {
+                valid_authority(&set.authority)
+                    && set.removed.iter().all(|binding| valid(binding))
+                    && set.artifacts.iter().all(|artifact| {
+                        authorized(
+                            &artifact.content.playbook.id,
+                            &artifact.digest,
+                            &set.authority,
+                        )
+                    })
+            }
             Self::Event {
                 authenticated_producer,
                 ..
@@ -60,6 +98,13 @@ impl Request {
                 authority: a,
                 ..
             } => authorized(binding, artifact, a),
+            Self::RestoreActivate {
+                artifacts,
+                binding,
+                artifact,
+                authority: a,
+                ..
+            } => artifacts.len() <= 64 && authorized(binding, artifact, a),
             Self::ConfigureBinding {
                 binding,
                 artifact,

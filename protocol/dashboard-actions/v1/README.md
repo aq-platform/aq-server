@@ -205,15 +205,34 @@ subject revision and the single `expected_versions` entry (`task` or
   `schema.json`, which is the feature-off build's) sets what the task needs
   from its environment (Graph metadata `aq:needs`, a list of at most 32
   distinct capability labels) or clears it when `needs` is null, absent or
-  empty. It preserves other metadata keys. After a grant, only a direct owner
-  can change the needs of a successor. AQ requires current stopped-result
-  evidence and reconciled effects before the edit. The previous grant and
-  result keep their original environment. The same
-  build accepts `needs` on `task.create` and on each task of
+  empty. It accepts `{"service":"postgres"}` as an alias for the `"postgres"`
+  label and preserves other metadata keys. After a grant, AQ requires owner
+  authority, current stopped-result evidence and reconciled effects to edit
+  the needs of a successor. The previous grant and result keep their original
+  environment. The same build accepts `needs` on `task.create` and on each task of
   `task.graph.create`; a malformed list is `422`.
+
+  A project supervisor with the owner scope can describe `task.needs.set`
+  and send this command request for a task in its project. Include any
+  existing needs to keep them in the replacement list. Use the task's current
+  version and a fresh operation UUID.
+
+  ```json
+  {
+    "operation_id": "00000000-0000-4000-8000-000000000001",
+    "params": {
+      "project_id": "00000000-0000-4000-8000-000000000002",
+      "task_id": "00000000-0000-4000-8000-000000000003",
+      "expected_version": "4",
+      "needs": [{"service": "postgres"}]
+    }
+  }
+  ```
+
 - `task.route.set` puts an owner route on the task: `class` is
   `<parent>-<effort>` (for example `standard-high`), with optional `harnesses`
-  and `providers` limits. It is refused (`422`) when Settings assigns no profile
+  and `providers` limits: selection admits only a candidate on a listed
+  harness and provider, on every attempt. It is refused (`422`) when Settings assigns no profile
   to the class. `task.route.clear` removes the route and has no fields beyond
   the common ones. Both write Graph metadata `aq:route` against the expected
   task version and record the change in the route history; a stale version
@@ -226,6 +245,20 @@ subject revision and the single `expected_versions` entry (`task` or
   id, and the ordinary poll replaces the stopped attempt once the blocker
   completes. Any other hold, or no hold, is `rejected` with its reason code
   and no edge is added.
+- `task.parent.set` sets, replaces or clears (`parent_id` null or absent) the
+  parent of an existing task through Graph's `set_parent`, one atomic
+  membership change that records the edge removal and addition in Graph
+  history. It requires the action's `reason` (non-blank) and the task's
+  current `expected_version`; a stale version is a `conflict`. Before
+  anything is written it is `rejected` with a reason code when the task is not
+  in the payload's project (`task_not_in_project`), the parent is the task
+  (`parent_is_task`), the parent is missing, not a task, or in another
+  workspace or project (`parent_not_in_project`), deleted (`parent_deleted`),
+  retired (`parent_retired`), completed or canceled (`parent_closed`), or one
+  of the task's descendants (`parent_cycle`). Graph's own refusals (for
+  example the three-level depth limit) are `rejected` with `graph_rejected`.
+  Its grant is `task.create.subtask`; a project supervisor sends it like
+  `task.dependency.add`.
 - `task.activate` makes a `draft` task `active`, so the scheduler may start
   it. A task in any other state is `rejected` and nothing is written:
   reopening a completed or canceled task is not activation. A draft has never

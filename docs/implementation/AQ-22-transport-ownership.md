@@ -66,6 +66,26 @@ Successful execution launch does not qualify a transcript parser. Initial
 cumulative counters stay unknown unless their owner proves a fresh-zero or
 retained-history baseline.
 
+The observation ledger retains that owner evidence in
+`observation_counter_baselines` (migration 0219), keyed by the accounting
+counter digest. That digest binds account scope, call namespace, source
+ID/generation and counter ID/generation. Trusted owner code may call
+`aq_observation_ledger::register_verified_baseline` only after verifying the
+artifact and counters for that key; this is not a worker API or automatic
+launch qualification. Registration is immutable and identical retries are
+idempotent. Ingestion loads the evidence for an initial cumulative head under
+the existing call lock. Later samples retain the head's original baseline and
+replace its previous contribution, so a resumed stream charges only its
+increase. Without evidence, even an ordinary first sample remains unresolved.
+
+The DB regressions live in `it_access`, under `observations::cumulative`.
+The protected `ci` workflow (`.github/workflows/ci.yml`) executes them
+in `tests-shard`, named `tests (shard i/6)` for `i=1..6`, with PostgreSQL 17
+and `cargo nextest run --partition hash:i/6` from the workspace test archive.
+These full shards run on `merge_group` and pushes to `main`; the protected
+aggregate `tests` requires all shards to succeed. Pull-request fast gates
+alone do not execute these DB cases.
+
 Reparse permission requires an owned retained artifact, exact old/new registered
 parser, bounded known prior fact references and actual verified bytes. It does
 not infer retention from a live filesystem path. Recovery of a missing active

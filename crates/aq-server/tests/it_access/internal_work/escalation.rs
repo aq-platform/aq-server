@@ -436,3 +436,55 @@ async fn answered_retry_resolves_the_original_and_removes_the_attention_item() {
         assert!(matches!(refused, Err(aq_internal_work::Error::Conflict(_))));
     }
 }
+
+/// Task 7eb99e57: a failure the server recorded for a task left unrouted
+/// (spec 0011 §4 W6) has no candidate, which its diagnostic says, and a
+/// supervisor's retry of it gets time for a logged-in harness to answer,
+/// also when the run was recorded with the 1 s deadline before the fix.
+#[tokio::test]
+async fn a_retry_of_a_recorded_routing_failure_gets_time_to_answer() {
+    use aq_internal_work::{Affected, Diagnostic, RETRY_MIN_DEADLINE_MS, Reason};
+    let f = fixture().await;
+    let affected = Affected {
+        kind: "task".into(),
+        id: Uuid::new_v4().to_string(),
+        project_id: Some(Uuid::new_v4()),
+    };
+    let recorded = store::Queue::at(&f.pool, T0)
+        .record_failure(
+            store::FailureCause {
+                purpose: Purpose::RoutingClassification,
+                affected: &affected,
+                cause: "unrouted@4",
+            },
+            (Reason::DeadlineExceeded, "ready for more than 10 minutes"),
+        )
+        .await
+        .unwrap()
+        .expect("the cause is new");
+    let row = f.row(recorded).await;
+    assert_eq!(row.diagnostic(), Some(Diagnostic::RecordedFailure));
+    assert_eq!(row.request.deadline_ms, RETRY_MIN_DEADLINE_MS);
+    // As stored before the fix.
+    sqlx::query(
+        "UPDATE internal_tasks SET request=jsonb_set(request,'{deadline_ms}','1000') WHERE id=$1",
+    )
+    .bind(recorded)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    f.at(T0 + MINUTE);
+    let retry = f.service.retry(recorded, true).await.unwrap();
+    let retry = f.row(retry).await;
+    assert_eq!(retry.request.deadline_ms, RETRY_MIN_DEADLINE_MS);
+    assert_eq!(
+        retry.deadline_at_ms - retry.created_at_ms,
+        RETRY_MIN_DEADLINE_MS as i64
+    );
+    // No profile is configured here: no candidate is eligible.
+    assert_eq!(retry.diagnostic(), Some(Diagnostic::NoEligibleCandidate));
+    let shown = aq_internal_work::runs::read(&f.pool, recorded)
+        .await
+        .unwrap();
+    assert_eq!(shown["diagnostic"], "recorded_failure");
+}

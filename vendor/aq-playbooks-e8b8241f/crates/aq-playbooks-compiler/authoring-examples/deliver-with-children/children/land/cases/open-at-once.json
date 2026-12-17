@@ -1,0 +1,35 @@
+{
+  "name": "open-at-once",
+  "situation": "open at once",
+  "start": {
+    "kind": "entry",
+    "entry": "main",
+    "input": {
+      "task": "task-24",
+      "expected_head_sha": "head-1"
+    }
+  },
+  "returns": {
+    "pull_request.open": [
+      {
+        "outcome": "opened",
+        "output": {
+          "number": 1,
+          "url": "https://example.test/pull/1"
+        },
+        "at_once": true
+      }
+    ]
+  },
+  "expect": {
+    "outcome": "failed",
+    "calls": [
+      {
+        "command": "pull_request.open",
+        "input": {
+          "task": "task-24"
+        }
+      }
+    ]
+  }
+}

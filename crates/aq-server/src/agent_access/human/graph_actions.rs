@@ -46,6 +46,7 @@ pub(crate) trait GraphPayload:
     /// Subject entity type, which is also the Graph node kind ("project" for author).
     const ENTITY: &'static str;
     const ACTIVATE_SUBTREE: bool = false;
+    const CREATES_WORKSPACE: bool = false;
     fn operation_id(&self) -> Uuid;
     fn project_id(&self) -> Uuid;
     fn expected(&self) -> &str;
@@ -58,6 +59,9 @@ pub(crate) trait GraphPayload:
     /// carries execution history the scheduler will not start over.
     fn never_attempted() -> bool {
         false
+    }
+    fn reopen_unretained(&self) -> Option<Uuid> {
+        None
     }
     /// Whether no attempt may hold the task. A holding attempt would keep
     /// running, and its result could no longer be settled.
@@ -77,6 +81,14 @@ pub(crate) trait GraphPayload:
     fn roles(&self) -> Vec<&str> {
         vec![]
     }
+    fn workspace_requirements(&self) -> &[aq_project_policy::workspace::Requirement] {
+        &[]
+    }
+    /// Why the subject's current state refuses the action, as a reason code the
+    /// rejected operation records, before anything is written.
+    fn refusal(&self, _current: &Current<'_>) -> Option<&'static str> {
+        None
+    }
     fn operations(&self, current: &Current<'_>) -> ApiResult<Vec<Value>>;
     fn retirement(&self) -> Option<aq_human_work::epic_retirement::dispatch::Action<'_>> {
         None
@@ -87,6 +99,10 @@ pub(crate) trait GraphPayload:
     }
     /// The blocker a held subject waits on instead (`task.dependency.add` with `resume_held`).
     fn resume_held(&self) -> Option<Uuid> {
+        None
+    }
+    /// `task.parent.set`, whose refusals need fresh reads of the new parent.
+    fn parent_set(&self) -> Option<&TaskParentSet> {
         None
     }
 }
@@ -144,22 +160,31 @@ macro_rules! common {
 
 mod adapter;
 mod knowledge;
+mod parent;
 mod retirement;
 mod task_payloads;
 pub(super) use aq_human_work::{
-    DependencyAdd, DependencyRemove, TaskEdit, TaskReprioritize, TaskRoleSet, TaskRouteClear,
-    TaskRouteSet,
+    DependencyAdd, DependencyRemove, TaskEdit, TaskParentSet, TaskReprioritize, TaskRoleSet,
+    TaskRouteClear, TaskRouteSet,
 };
 
 /// Sets (or, with `None`, removes) one key of the task's Graph metadata. A
 /// metadata patch replaces the object, so every other key is kept.
 fn metadata_patch(c: &Current<'_>, key: &str, value: Option<Value>) -> ApiResult<Vec<Value>> {
+    metadata_patches(c, [(key, value)])
+}
+fn metadata_patches<'a>(
+    c: &Current<'_>,
+    changes: impl IntoIterator<Item = (&'a str, Option<Value>)>,
+) -> ApiResult<Vec<Value>> {
     let metadata = c.node.get("metadata").and_then(Value::as_object);
     let mut metadata = metadata.cloned().ok_or_else(ApiError::unavailable)?;
-    match value {
-        Some(value) => metadata.insert(key.into(), value),
-        None => metadata.remove(key),
-    };
+    for (key, value) in changes {
+        match value {
+            Some(value) => metadata.insert(key.into(), value),
+            None => metadata.remove(key),
+        };
+    }
     let mut patch = serde_json::Map::new();
     patch.insert("metadata".into(), Value::Object(metadata));
     Ok(update(c, patch))
@@ -175,10 +200,40 @@ pub(crate) struct TaskNeedsSet {
     pub project_id: Uuid,
     #[schemars(regex(pattern = "^[1-9][0-9]{0,18}$"))]
     pub expected_version: String,
-    /// The capability labels the task needs, stored as Graph metadata
-    /// `aq:needs`. Null, absent or empty clears them.
+    /// Replacement capability list. Use {"service":"postgres"} or "postgres"
+    /// for PostgreSQL. Null, absent or empty clears the list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub needs: Option<super::enqueue::Needs>,
+    #[schemars(length(max = 32))]
+    needs: Option<Vec<TaskNeed>>,
+    /// False opts out of the project workspace default. True restores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    use_workspace_defaults: Option<bool>,
+}
+
+#[cfg(feature = "project_environments")]
+#[derive(Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
+enum TaskNeed {
+    Capability(String),
+    Service {
+        service: aq_project_policy::workspace::Service,
+    },
+}
+
+#[cfg(feature = "project_environments")]
+impl TaskNeedsSet {
+    fn labels(&self) -> Vec<String> {
+        self.needs
+            .iter()
+            .flatten()
+            .map(|need| match need {
+                TaskNeed::Capability(label) => label.clone(),
+                TaskNeed::Service {
+                    service: aq_project_policy::workspace::Service::Postgres,
+                } => "postgres".into(),
+            })
+            .collect()
+    }
 }
 
 pub(crate) struct GraphAction<P> {
@@ -291,6 +346,8 @@ pub(crate) fn register(state: &AppState, r: &mut Registry) {
         .expect("dependency add adapter");
     r.register(GraphAction::<DependencyRemove>::new(state))
         .expect("dependency remove adapter");
+    r.register(GraphAction::<TaskParentSet>::new(state))
+        .expect("task parent set adapter");
     r.register(GraphAction::<KnowledgeAuthor>::new(state))
         .expect("knowledge author adapter");
     r.register(GraphAction::<KnowledgeCorrect>::new(state))
@@ -335,6 +392,8 @@ pub(crate) fn schemas(r: &mut Registry) {
         .expect("dependency add schema");
     r.register_schema::<GraphAction<DependencyRemove>>()
         .expect("dependency remove schema");
+    r.register_schema::<GraphAction<TaskParentSet>>()
+        .expect("task parent set schema");
     r.register_schema::<GraphAction<KnowledgeAuthor>>()
         .expect("knowledge author schema");
     r.register_schema::<GraphAction<KnowledgeCorrect>>()

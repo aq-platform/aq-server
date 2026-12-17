@@ -24,13 +24,19 @@ pub(crate) struct RefusalContext {
 pub enum AppError {
     Unauthenticated(String),
     Forbidden(String),
+    TargetShareNotGranted(String),
     CsrfRejected(String),
     IdentityUnavailable(String),
     NotFound(String),
     BadRequest(String),
     InputDeadline,
     Conflict(String),
+    ExternalSettlementRefused(&'static str, String),
+    PullRequestInterventionRefused(&'static str, String),
+    SourceObservation(aq_role_settings::refusals::SourceFailure),
     DefinitionIdentityConflict,
+    WorkspaceServiceUnavailable,
+    WorkspaceServicesUnsupported,
     RepositoryAdoptionUnavailable(&'static str),
     /// Fixed endpoint diagnostic; never includes database or terminal payloads.
     TerminalRelayFailure(&'static str),
@@ -44,7 +50,12 @@ pub enum AppError {
     EnrollmentInvalid,
     UpdateInProgress(String),
     Maintenance(String),
+    ObservationQuota(String),
     UpdatesUnavailable(String),
+    PhasePrepareUnavailable {
+        stage: &'static str,
+        cause: &'static str,
+    },
     InvalidVersion(String),
     /// A row lock timed out or deadlocked (55P03, 40P01, 40001): 503 with `Retry-After`.
     Busy,
@@ -55,7 +66,9 @@ impl AppError {
     pub fn status(&self) -> StatusCode {
         match self {
             AppError::Unauthenticated(_) => StatusCode::UNAUTHORIZED,
-            AppError::Forbidden(_) | AppError::CsrfRejected(_) => StatusCode::FORBIDDEN,
+            AppError::Forbidden(_)
+            | AppError::TargetShareNotGranted(_)
+            | AppError::CsrfRejected(_) => StatusCode::FORBIDDEN,
             AppError::IdentityUnavailable(_) | AppError::RepositoryAdoptionUnavailable(_) => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
@@ -63,7 +76,11 @@ impl AppError {
             AppError::BadRequest(_) => StatusCode::BAD_REQUEST,
             AppError::InputDeadline => StatusCode::UNPROCESSABLE_ENTITY,
             AppError::Conflict(_)
+            | AppError::ExternalSettlementRefused(..)
+            | AppError::PullRequestInterventionRefused(..)
+            | AppError::SourceObservation(_)
             | AppError::ExecutionCancelled
+            | AppError::WorkspaceServiceUnavailable
             | AppError::DefinitionIdentityConflict => StatusCode::CONFLICT,
             AppError::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             AppError::UnsupportedProtocol(_) => StatusCode::UPGRADE_REQUIRED,
@@ -72,9 +89,12 @@ impl AppError {
             }
             AppError::EnrollmentInvalid => StatusCode::BAD_REQUEST,
             AppError::UpdateInProgress(_) => StatusCode::CONFLICT,
-            AppError::Maintenance(_) | AppError::UpdatesUnavailable(_) | AppError::Busy => {
-                StatusCode::SERVICE_UNAVAILABLE
-            }
+            AppError::Maintenance(_)
+            | AppError::WorkspaceServicesUnsupported
+            | AppError::ObservationQuota(_)
+            | AppError::UpdatesUnavailable(_)
+            | AppError::PhasePrepareUnavailable { .. }
+            | AppError::Busy => StatusCode::SERVICE_UNAVAILABLE,
             AppError::InvalidVersion(_) => StatusCode::BAD_REQUEST,
             AppError::Internal | AppError::TerminalRelayFailure(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR
@@ -86,6 +106,7 @@ impl AppError {
         let (code, message) = match self {
             AppError::Unauthenticated(m) => (UNAUTHENTICATED, m.clone()),
             AppError::Forbidden(m) => (FORBIDDEN, m.clone()),
+            AppError::TargetShareNotGranted(m) => ("target_share_not_granted", m.clone()),
             AppError::CsrfRejected(m) => (CSRF_REJECTED, m.clone()),
             AppError::IdentityUnavailable(m) => (IDENTITY_UNAVAILABLE, m.clone()),
             AppError::NotFound(m) => (NOT_FOUND, m.clone()),
@@ -95,9 +116,20 @@ impl AppError {
                 aq_terminal_relay::Error::InputDeadline.to_string(),
             ),
             AppError::Conflict(m) => (CONFLICT, m.clone()),
+            AppError::ExternalSettlementRefused(code, detail)
+            | AppError::PullRequestInterventionRefused(code, detail) => (*code, detail.clone()),
+            AppError::SourceObservation(reason) => (reason.code(), reason.message().into()),
             AppError::DefinitionIdentityConflict => (
                 "admission_definition_identity_conflict",
                 "Definition identity/version already retains different bytes; publish a new definition version".into(),
+            ),
+            AppError::WorkspaceServiceUnavailable => (
+                CONFLICT,
+                "Workspace service postgres is unavailable: no live worker lists an allowed environment that provides it. Continue without this service; no request was recorded.".into(),
+            ),
+            AppError::WorkspaceServicesUnsupported => (
+                MAINTENANCE,
+                "Task workspace services require an AQ server built with project_environments".into(),
             ),
             AppError::TerminalRelayFailure(code) => (
                 *code,
@@ -121,7 +153,15 @@ impl AppError {
             ),
             AppError::UpdateInProgress(m) => (UPDATE_IN_PROGRESS, m.clone()),
             AppError::Maintenance(m) => (MAINTENANCE, m.clone()),
+            AppError::ObservationQuota(m) => (
+                "observation_quota_exhausted",
+                format!("{m}; retry the same batch after observation capacity is released or the observation limit is raised"),
+            ),
             AppError::UpdatesUnavailable(m) => (UPDATES_UNAVAILABLE, m.clone()),
+            AppError::PhasePrepareUnavailable { stage, cause } => (
+                UPDATES_UNAVAILABLE,
+                format!("phase Prepare {stage}: {cause}"),
+            ),
             AppError::InvalidVersion(m) => (INVALID_VERSION, m.clone()),
             AppError::Busy => ("overloaded", "row lock contended; retry the same operation".into()),
             AppError::Internal => (INTERNAL, "internal server error".to_string()),
@@ -150,6 +190,9 @@ impl IntoResponse for AppError {
         let mut response = (self.status(), Json(body)).into_response();
         if matches!(self, AppError::Busy) {
             (response.headers_mut()).insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+        }
+        if matches!(self, AppError::ObservationQuota(_)) {
+            (response.headers_mut()).insert(header::RETRY_AFTER, HeaderValue::from_static("30"));
         }
         response.extensions_mut().insert(context);
         response

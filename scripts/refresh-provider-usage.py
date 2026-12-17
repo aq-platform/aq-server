@@ -11,6 +11,7 @@ import datetime
 import importlib.util
 import json
 import math
+import re
 from pathlib import Path
 import subprocess
 import time
@@ -93,12 +94,42 @@ def grant_expiry(expiry):
     return timestamp.isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-def codex(cwd):
+def credits_unknown():
+    return dict(state="unknown", has_credits=None, unlimited=None, balance=None)
+
+
+def codex_credits(rate, fallback):
+    """Prepaid credit status as reported; read only, never bought or reloaded."""
+    block = rate.get("credits") if isinstance(rate, dict) else None
+    if not isinstance(block, dict) and isinstance(fallback, dict):
+        block = fallback.get("credits")
+    if not isinstance(block, dict):
+        return credits_unknown()
+    has_credits, unlimited, balance = block.get("hasCredits"), block.get("unlimited"), block.get("balance")
+    if not isinstance(has_credits, bool) or not isinstance(unlimited, bool):
+        return credits_unknown()
+    if balance is not None and not (isinstance(balance, str) and re.fullmatch(r"[0-9]{1,20}(\.[0-9]{1,10})?", balance)):
+        return credits_unknown()
+    return dict(state="known", has_credits=has_credits, unlimited=unlimited, balance=balance)
+
+
+def verify_codex_account(client, expected_email):
+    """Refuse a reading from any login other than the workers' account."""
+    if not expected_email:
+        return
+    account = (client.request("account/read", {"refreshToken": False}) or {}).get("account") or {}
+    email = account.get("email")
+    if account.get("type") != "chatgpt" or not isinstance(email, str) or email.casefold() != expected_email.casefold():
+        raise ValueError("installed Codex account differs")
+
+
+def codex(cwd, expected_email=None):
     with closing(catalog.Rpc(["codex", "app-server", "--stdio"], cwd)) as client:
         catalog.initialize_codex(client, "aq_provider_usage")
+        verify_codex_account(client, expected_email)
         value = client.request("account/rateLimits/read", {})
         rate = (value.get("rateLimitsByLimitId") or {}).get("codex") or value["rateLimits"]
-        return codex_windows(rate), codex_resets(value)
+        return codex_windows(rate), codex_resets(value), codex_credits(rate, value.get("rateLimits"))
 
 
 def codex_windows(rate):
@@ -166,15 +197,81 @@ def readable_cache(path):
     return path.is_file() and not (meta.st_mode & 0o022) and meta.st_size <= 4_194_304
 
 
+class WrongAccount(Exception):
+    pass
+
+
+def verify_antigravity_account(cwd, guard):
+    if guard:
+        try:
+            subprocess.run([guard], cwd=cwd, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           check=True, timeout=3)
+        except (OSError, subprocess.SubprocessError):
+            raise WrongAccount from None
+
+
+def antigravity(cwd, executable, guard=None):
+    """Antigravity CLI 1.5.22+ reports the shared pools under command.data."""
+    verify_antigravity_account(cwd, guard)
+    raw = subprocess.run([executable, "usage", "--json"], cwd=cwd,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL, check=True, timeout=20).stdout
+    verify_antigravity_account(cwd, guard)
+    if len(raw) > 1_048_576:
+        raise ValueError("oversized quota response")
+    return antigravity_pools(json.loads(raw), int(time.time() * 1000))
+
+
+def antigravity_pools(response, now):
+    command = response["command"]
+    if response["status"] != "SUCCESS" or command["name"] != "usage" or response.get("num_turns") != 0:
+        raise ValueError("missing quota response")
+    names = {"Gemini Models": "gemini", "Claude and GPT models": "claude_and_gpt"}
+    windows = {"weekly": ("weekly", 604800000), "5h": ("five_hour", 18000000)}
+    pools = {}
+    for group in command["data"]["groups"]:
+        pool = names.get(group["name"])
+        if not pool:
+            continue
+        if pool in pools:
+            raise ValueError("duplicate model group")
+        readings = pools[pool] = {}
+        for bucket in group["buckets"]:
+            if bucket.get("window") not in windows or "remaining_fraction" not in bucket:
+                continue
+            name, length = windows[bucket["window"]]
+            fraction = bucket["remaining_fraction"]
+            if name in readings or not usage_percentage(fraction) or fraction > 1:
+                raise ValueError("invalid quota bucket")
+            reset = datetime.datetime.fromisoformat(bucket["reset_time"].replace("Z", "+00:00"))
+            if reset.tzinfo is None:
+                raise ValueError("ambiguous quota reset")
+            at = int(reset.timestamp() * 1000)
+            if at == 0 and fraction == 1:
+                at = None
+            elif not now < at <= now + length:
+                continue
+            readings[name] = {"remaining_percent": fraction * 100, "resets_at_ms": at}
+    if not any(pools.values()):
+        raise ValueError("no current percentage quotas")
+    return {"source": "antigravity_cli_usage", "observed_at_ms": now, "pools": pools}
+
+
 def refresh(settings):
     retained = last_readings(settings.output)
     accounts, statuses = [], {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
         jobs = [(p, a, pool.submit(fetch)) for p, a, fetch in usage_sources(settings)]
         for provider, account, job in jobs:
             try:
-                accounts.append(fresh_reading(provider, account, job.result()))
+                if provider == "google":
+                    accounts.append(dict(provider=provider, account_ref=account, **job.result()))
+                else:
+                    accounts.append(fresh_reading(provider, account, job.result()))
                 statuses[provider] = "refreshed"
+            except WrongAccount:
+                statuses[provider] = "account unverified"
             except Exception:
                 previous = retained.get((provider, account))
                 if provider == "anthropic":
@@ -187,8 +284,12 @@ def refresh(settings):
 
 
 def usage_sources(settings):
-    return [("anthropic", settings.claude_account, lambda: claude(settings.cwd, settings.claude_sdk, settings.claude)),
-               ("openai", settings.codex_account, lambda: codex(settings.cwd))]
+    sources = [("anthropic", settings.claude_account, lambda: claude(settings.cwd, settings.claude_sdk, settings.claude)),
+               ("openai", settings.codex_account, lambda: codex(settings.cwd, getattr(settings, "codex_account_email", None)))]
+    if getattr(settings, "antigravity", None) and getattr(settings, "antigravity_account", None):
+        sources.append(("google", settings.antigravity_account,
+                        lambda: antigravity(settings.cwd, settings.antigravity, getattr(settings, "antigravity_guard", None))))
+    return sources
 
 
 def last_readings(output):
@@ -200,12 +301,15 @@ def last_readings(output):
 
 
 def fresh_reading(provider, account, reading):
-    windows, resets = reading
+    windows, resets, *credits = reading
     if not 1 <= len(windows) <= 16:
         raise ValueError("no windows")
     observed = int(time.time()*1000)
     resets["observed_at_ms"] = observed
-    return dict(provider=provider, account_ref=account, observed_at_ms=observed, windows=windows, reset_credits=resets)
+    result = dict(provider=provider, account_ref=account, observed_at_ms=observed, windows=windows, reset_credits=resets)
+    if credits:
+        result["prepaid_credits"] = dict(credits[0], observed_at_ms=observed)
+    return result
 
 
 def newest_claude_reading(previous, account, cache, account_id):
@@ -236,9 +340,17 @@ def main():
     parser.add_argument("--claude", default="claude")
     parser.add_argument("--claude-account", default="owner-claude-subscription")
     parser.add_argument("--codex-account", default="Codex ChatGPT")
+    parser.add_argument("--codex-account-email", help="Refuse the Codex reading unless the installed login is this ChatGPT account")
     parser.add_argument("--claude-cache", type=Path, help="Optional Claude CLI quota cache; observation timestamps are retained")
     parser.add_argument("--claude-account-id", help="Explicit account identity required for the optional quota cache")
+    parser.add_argument("--antigravity", help="Absolute path to the installed agy executable")
+    parser.add_argument("--antigravity-account", help="AQ reference mapped to this signed-in CLI account")
+    parser.add_argument("--antigravity-guard", help="Absolute path to a local account check that exits zero only on a matching CLI login")
     args = parser.parse_args()
+    if args.antigravity_guard and (not args.antigravity or not Path(args.antigravity_guard).is_absolute()):
+        parser.error("an account guard requires an absolute path and configured agy")
+    if bool(args.antigravity) != bool(args.antigravity_account) or (args.antigravity and not Path(args.antigravity).is_absolute()):
+        parser.error("supply both the absolute agy path and its AQ account reference")
     print(json.dumps(refresh(args)))
 
 

@@ -1,5 +1,6 @@
 //! Native dispatch intent survives both response loss and process restarts.
 use super::*;
+use crate::project_bindings::workspace::{Selected, creation};
 use sqlx::Row;
 
 pub(super) struct Intent {
@@ -33,16 +34,32 @@ pub(super) struct Admission<'a> {
     pub record: &'a ProjectRecord,
     pub service: &'a Value,
     pub body: &'a [u8],
+    pub recovery: Option<Reopen<'a>>,
+    pub workspace: &'a [Selected],
     #[cfg(feature = "project_environments")]
     pub needs_task: Option<(Uuid, bool)>,
 }
+#[derive(Clone, Copy)]
+pub(super) struct Reopen<'a> {
+    pub task: Uuid,
+    pub report: Uuid,
+    pub content_revision: Option<u64>,
+    pub reason: &'a str,
+}
+
 impl Admission<'_> {
-    pub(super) async fn retain(&self, state: &AppState, user: &User) -> Result<bool> {
+    pub(super) async fn retain(
+        &self,
+        state: &AppState,
+        user: &User,
+    ) -> Result<Option<&'static str>> {
         let Admission {
             id,
             record,
             service,
             body,
+            recovery,
+            workspace,
             #[cfg(feature = "project_environments")]
             needs_task,
         } = *self;
@@ -63,8 +80,21 @@ impl Admission<'_> {
             )
             .await?
             {
-                return Ok(false);
+                return Ok(Some("needs_not_writable"));
             }
+        }
+        if let Some(recovery) = recovery
+            && let Some(reason) =
+                crate::profiled_execution::settlement::recover_unretained_completion(
+                    state,
+                    &mut tx,
+                    record,
+                    (recovery.task, recovery.report, recovery.content_revision),
+                    (id, user.id, recovery.reason),
+                )
+                .await?
+        {
+            return Ok(Some(reason));
         }
         let inserted = sqlx::query(
         "INSERT INTO dashboard_graph_intents(operation_id,project_id,project_revision,project_binding,workspace_id,service_identity,idempotency_key,body)
@@ -87,9 +117,43 @@ impl Admission<'_> {
         if inserted != 1 {
             return Err(unavailable());
         }
+        creation::stage(&mut tx, record, id, workspace, creation::Journal::Dashboard).await?;
         tx.commit().await.map_err(|_| unavailable())?;
-        Ok(true)
+        Ok(None)
     }
+}
+pub(super) async fn settle_workspace(
+    state: &AppState,
+    project: Uuid,
+    operation: Uuid,
+    outcome: Outcome,
+) -> Result<Outcome> {
+    let confirmed = match outcome.disposition {
+        Disposition::Confirmed => true,
+        Disposition::Conflict | Disposition::Rejected => false,
+        Disposition::Unknown | Disposition::Pending => return Ok(outcome),
+    };
+    let task = operation.to_string();
+    if confirmed
+        && !outcome
+            .affected_entities
+            .iter()
+            .any(|entity| entity.entity_type == "task" && entity.id == task)
+    {
+        return Ok(Outcome::unknown());
+    }
+    let mut tx = state.store.pool.begin().await.map_err(|_| unavailable())?;
+    creation::finish(
+        &mut tx,
+        project,
+        operation,
+        confirmed,
+        creation::Journal::Dashboard,
+    )
+    .await
+    .map_err(|_| unavailable())?;
+    tx.commit().await.map_err(|_| unavailable())?;
+    Ok(outcome)
 }
 pub(super) async fn load(
     state: &AppState,

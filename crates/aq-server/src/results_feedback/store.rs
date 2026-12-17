@@ -472,6 +472,19 @@ async fn correct_comment(
         .bind(e.now)
         .execute(&mut **tx)
         .await?;
+    // The corrected text is new feedback on the comment's own thread revision.
+    let (report, revision): (Uuid, String) = sqlx::query_as("SELECT t.report_id,t.report_revision FROM result_comments c JOIN result_threads t ON t.id=c.thread_id WHERE c.id=$1")
+        .bind(e.id)
+        .fetch_one(&mut **tx)
+        .await?;
+    crate::checkpoint_feedback::record_comment(
+        tx,
+        e.id,
+        e.expected + 1,
+        (report, &revision),
+        e.now,
+    )
+    .await?;
     Ok(vec![existing::entity(
         "comment",
         e.id,
@@ -574,6 +587,14 @@ async fn add_comment(
         .bind(now)
         .execute(&mut **tx)
         .await?;
+    // A reply lands on its thread's revision, which add_comment just checked.
+    let (report, revision): (Uuid, String) =
+        sqlx::query_as("SELECT report_id,report_revision FROM result_threads WHERE id=$1")
+            .bind(thread)
+            .fetch_one(&mut **tx)
+            .await?;
+    crate::checkpoint_feedback::record_comment(tx, v.operation_id, 1, (report, &revision), now)
+        .await?;
     sqlx::query("INSERT INTO result_thread_follows VALUES($1,$2,$3) ON CONFLICT(thread_id,actor_id) DO UPDATE SET following=result_thread_follows.following OR excluded.following").bind(thread).bind(user.id).bind(v.follow).execute(&mut **tx).await?;
     Ok(thread)
 }
@@ -637,6 +658,9 @@ pub(super) async fn detail(state: &AppState, user: &User, p: &Pin) -> Result<Det
         vec![]
     };
     Ok(Detail {
+        presentation: crate::milestones::presentation(state, p.report)
+            .await
+            .map_err(ApiError::from)?,
         feedback_read_version: FeedbackReadVersion::V1_1,
         follow_up_submission: FollowUpSubmission::Unsupported,
         result: ResultProjection {
@@ -902,42 +926,90 @@ async fn guard_thread(
     }
     Ok(())
 }
-/// Freeze bounded feed membership before issuing a G1 cursor. Every returned
-/// item is subsequently revalidated through the native retained-report owner.
-#[allow(clippy::too_many_arguments)]
+/// The per-attempt feed's filters.
+pub(super) struct FeedFilter<'a> {
+    pub mode: &'a str,
+    pub project: Option<Uuid>,
+    pub task: Option<Uuid>,
+    pub media: &'a str,
+    pub since: Option<i64>,
+    pub until: Option<i64>,
+}
+/// A feed position: the last item's submitted time and report ID.
+pub(super) type FeedKey = (i64, Uuid);
+async fn feed_rows(
+    state: &AppState,
+    user: &User,
+    f: &FeedFilter<'_>,
+    after: Option<FeedKey>,
+    limit: usize,
+) -> Result<Vec<Pin>> {
+    let now = (state.clock)().timestamp_millis();
+    let rows=sqlx::query("SELECT p.* FROM result_revision_pins p WHERE NOT EXISTS(SELECT 1 FROM profiled_result_reports newer WHERE newer.supersedes=p.report_id) AND ($1::uuid IS NULL OR p.project_id=$1) AND ($2::uuid IS NULL OR p.task_id=$2) AND ($3::bigint IS NULL OR p.submitted_at_ms>=$3) AND ($4::bigint IS NULL OR p.submitted_at_ms<=$4) AND ($5='any' OR ($5<>'none')=EXISTS(SELECT 1 FROM result_media_intents m WHERE m.report_id=p.report_id AND m.report_revision=p.report_revision AND m.state='retained' AND m.cleanup_state='none' AND m.withheld_at_ms IS NULL AND m.retain_until_ms>$6 AND ($5='none' OR m.rendering_policy=CASE $5 WHEN 'video' THEN 'aq.mp4.passthrough-v1' ELSE 'aq.png.rgba8-srgb-v1' END))) AND ($7<>'following' OR EXISTS(SELECT 1 FROM result_follows f WHERE f.result_id=p.result_id AND f.actor_id=$8 AND f.following) OR EXISTS(SELECT 1 FROM result_thread_follows f JOIN result_threads t ON t.id=f.thread_id JOIN result_revision_pins old ON old.report_id=t.report_id WHERE old.result_id=p.result_id AND f.actor_id=$8 AND f.following)) AND ($9::bigint IS NULL OR (p.submitted_at_ms,p.report_id)<($9,$10::uuid)) ORDER BY p.submitted_at_ms DESC,p.report_id DESC LIMIT $11")
+ .bind(f.project).bind(f.task).bind(f.since).bind(f.until).bind(f.media).bind(now).bind(f.mode).bind(user.id)
+ .bind(after.map(|a| a.0)).bind(after.map(|a| a.1)).bind(limit as i64)
+ .fetch_all(&state.store.pool).await?;
+    rows.into_iter().map(Pin::decode).collect()
+}
+async fn details(state: &AppState, user: &User, pins: &[Pin]) -> Result<Vec<Detail>> {
+    let ids: Vec<Uuid> = pins.iter().map(|p| p.report).collect();
+    let rows = sqlx::query(include_str!("feed_details.sql"))
+        .bind(&ids)
+        .bind(user.id)
+        .bind((state.clock)().timestamp_millis())
+        .fetch_all(&state.store.pool)
+        .await?;
+    rows.into_iter()
+        .map(|row| serde_json::from_value(row.get("detail")).map_err(|_| ApiError::unavailable()))
+        .collect()
+}
+/// One newest-first page, paged in SQL after `after`. Returns the items and
+/// the position to continue from when more may follow.
 pub(super) async fn feed(
     state: &AppState,
     user: &User,
-    mode: &str,
-    project: Option<Uuid>,
-    task: Option<Uuid>,
-    media: &str,
-    since: Option<i64>,
-    until: Option<i64>,
-) -> Result<Vec<(Uuid, String)>> {
+    f: &FeedFilter<'_>,
+    after: Option<FeedKey>,
+    limit: usize,
+) -> Result<(Vec<Detail>, Option<FeedKey>)> {
     principal(state, user).await?;
-    let now = (state.clock)().timestamp_millis();
-    let rows=sqlx::query("SELECT p.* FROM result_revision_pins p WHERE NOT EXISTS(SELECT 1 FROM profiled_result_reports newer WHERE newer.supersedes=p.report_id) AND ($1::uuid IS NULL OR p.project_id=$1) AND ($2::uuid IS NULL OR p.task_id=$2) AND ($3::bigint IS NULL OR p.submitted_at_ms>=$3) AND ($4::bigint IS NULL OR p.submitted_at_ms<=$4) AND ($5='any' OR ($5<>'none')=EXISTS(SELECT 1 FROM result_media_intents m WHERE m.report_id=p.report_id AND m.report_revision=p.report_revision AND m.state='retained' AND m.cleanup_state='none' AND m.withheld_at_ms IS NULL AND m.retain_until_ms>$6 AND ($5='none' OR m.rendering_policy=CASE $5 WHEN 'video' THEN 'aq.mp4.passthrough-v1' ELSE 'aq.png.rgba8-srgb-v1' END))) AND ($7<>'following' OR EXISTS(SELECT 1 FROM result_follows f WHERE f.result_id=p.result_id AND f.actor_id=$8 AND f.following) OR EXISTS(SELECT 1 FROM result_thread_follows f JOIN result_threads t ON t.id=f.thread_id JOIN result_revision_pins old ON old.report_id=t.report_id WHERE old.result_id=p.result_id AND f.actor_id=$8 AND f.following)) ORDER BY p.submitted_at_ms DESC,p.report_id DESC LIMIT 1001")
- .bind(project).bind(task).bind(since).bind(until).bind(media).bind(now).bind(mode).bind(user.id).fetch_all(&state.store.pool).await?;
-    if rows.len() > 1000 {
-        return Err(ApiError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "query_scope_too_large",
-            "Narrow the project, task or time filters",
-        ));
+    if f.mode != "needs_review" {
+        let mut pins = feed_rows(state, user, f, after, limit + 1).await?;
+        let more = pins.len() > limit;
+        pins.truncate(limit);
+        let next = more
+            .then(|| pins.last().map(|p| (p.submitted, p.report)))
+            .flatten();
+        return Ok((details(state, user, &pins).await?, next));
     }
-    let mut pins = Vec::new();
-    for row in rows {
-        let p = Pin::decode(row)?;
-        if mode == "needs_review" {
-            let d = detail(state, user, &p).await?;
-            if !d.assessment.unresolved_review && d.assessment.evidence.satisfied {
-                continue;
+    // Review state is projected in batches, so scan Settings-bounded chunks.
+    let scan_limit = super::feed_settings::FeedSettings::load(&state.store.pool)
+        .await
+        .review_scan_limit;
+    let chunk = (limit + 1).max(32);
+    let mut out = Vec::new();
+    let mut position = after;
+    let mut scanned = 0;
+    loop {
+        let pins = feed_rows(state, user, f, position, chunk).await?;
+        let exhausted = pins.len() < chunk;
+        for (p, d) in pins.iter().zip(details(state, user, &pins).await?) {
+            if out.len() == limit {
+                return Ok((out, position));
+            }
+            position = Some((p.submitted, p.report));
+            scanned += 1;
+            if d.assessment.unresolved_review || !d.assessment.evidence.satisfied {
+                out.push(d);
             }
         }
-        pins.push((p.report, p.revision));
+        if exhausted {
+            return Ok((out, None));
+        }
+        if scanned >= scan_limit {
+            return Ok((out, position));
+        }
     }
-    Ok(pins)
 }
 pub(super) async fn effect_pin(state: &AppState, user: &User, id: Uuid) -> Result<Option<Pin>> {
     principal(state, user).await?;

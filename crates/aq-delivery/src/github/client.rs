@@ -67,6 +67,7 @@ impl<'a> ApiRequest<'a> {
 pub struct GitHubClient {
     http: reqwest::Client,
     base: Url,
+    pub(super) dotcom: bool,
 }
 
 /// An `http(s)` URL without credentials, query or fragment. A path prefix
@@ -107,13 +108,24 @@ impl GitHubClient {
             .timeout(timeout)
             .build()
             .map_err(|_| GitHubApiError::Transport("cannot build the HTTP client".into()))?;
-        Ok(Self { http, base })
+        let dotcom = base.as_str() == "https://api.github.com/";
+        Ok(Self { http, base, dotcom })
     }
     pub fn base(&self) -> &Url {
         &self.base
     }
     fn url(&self, path: &str) -> GitHubResult<Url> {
-        let escapes_path = path.contains("..") || path.contains(['?', '#']);
+        // GitHub's compare route uses a literal three-dot separator between
+        // object IDs. Continue to reject dot sequences in every other part.
+        let checked_path = path
+            .rsplit_once("/compare/")
+            .and_then(|(prefix, pair)| {
+                let (base, head) = pair.split_once("...")?;
+                (crate::commands::object_id(base) && crate::commands::object_id(head))
+                    .then_some(prefix)
+            })
+            .unwrap_or(path);
+        let escapes_path = checked_path.contains("..") || path.contains(['?', '#']);
         if !path.starts_with('/') || escapes_path {
             return Err(GitHubApiError::InvalidInput("invalid API path"));
         }
@@ -132,19 +144,68 @@ impl GitHubClient {
         if !api.query.is_empty() {
             url.query_pairs_mut().extend_pairs(api.query);
         }
+        let quota = match &auth {
+            Auth::Installation(token) => Some(super::rest_quota::budget(
+                self.base.as_str(),
+                token.installation_id,
+            )),
+            Auth::App(_) => None,
+        };
+        let mut budget = match &quota {
+            Some(quota) => Some(quota.lock().await),
+            None => None,
+        };
+        let cache_key = url.to_string();
+        let get = api.method == Method::GET;
+        if let Some(budget) = &mut budget {
+            budget.admit(Utc::now())?;
+            budget.sent(&api.path);
+        }
         let authorization = auth.header()?;
         let mut request = self
             .http
             .request(api.method, url)
             .header(AUTHORIZATION, authorization);
+        if get && let Some((etag, _)) = budget.as_ref().and_then(|b| b.cache.get(&cache_key)) {
+            request = request.header(reqwest::header::IF_NONE_MATCH, etag);
+        }
         if let Some(body) = api.body {
             request = request.json(body);
         }
         let response = request.send().await.map_err(transport)?;
         let status = response.status();
         let headers = response.headers().clone();
-        let bytes = response.bytes().await.map_err(transport)?;
-        if status.is_success() {
+        if let Some(budget) = &mut budget {
+            budget.observe(&headers, status.as_u16(), Utc::now());
+        }
+        let mut bytes = response.bytes().await.map_err(transport)?.to_vec();
+        if let Some(budget) = &mut budget {
+            if status == StatusCode::NOT_MODIFIED {
+                bytes = budget
+                    .cache
+                    .get(&cache_key)
+                    .ok_or_else(|| GitHubApiError::Protocol("304 without cached REST body".into()))?
+                    .1
+                    .clone();
+            } else if get && status.is_success() {
+                budget.cache.remove(&cache_key);
+                // Retain only bounded, validated JSON responses with validators.
+                if bytes.len() <= 256 * 1024
+                    && serde_json::from_slice::<serde_json::Value>(&bytes).is_ok()
+                    && let Some(etag) = headers
+                        .get(reqwest::header::ETAG)
+                        .and_then(|v| v.to_str().ok())
+                {
+                    if budget.cache.len() >= 256 {
+                        budget.cache.clear();
+                    }
+                    budget.cache.insert(cache_key, (etag.into(), bytes.clone()));
+                }
+            } else if !get {
+                budget.cache.clear();
+            }
+        }
+        if status.is_success() || status == StatusCode::NOT_MODIFIED {
             let bytes: &[u8] = if bytes.is_empty() { b"null" } else { &bytes };
             // serde's message can quote body values (a token); keep only
             // the error class and position.
@@ -157,7 +218,25 @@ impl GitHubClient {
                 ))
             });
         }
-        Err(map_error(status, &headers, &bytes, Utc::now()))
+        let error = map_error(status, &headers, &bytes, Utc::now());
+        if let (Some(budget), GitHubApiError::Retryable { reset_at }) = (&mut budget, &error) {
+            budget.retry_after(*reset_at, Utc::now());
+        }
+        // A denied request or quota hold must never be read as an empty
+        // ruleset. Only the exact subscription response on the first page
+        // of this GitHub.com endpoint is eligible for further verification.
+        if self.dotcom && get && api.path.contains("/rules/branches/")
+            && api.query.contains(&("page","1"))
+            && matches!(error, GitHubApiError::Status { status: 403, .. })
+            && serde_json::from_slice::<serde_json::Value>(&bytes).is_ok_and(|v| v==serde_json::json!({
+                "message":"Upgrade to GitHub Pro or make this repository public to enable this feature.",
+                "documentation_url":"https://docs.github.com/rest/repos/rules#get-rules-for-a-branch",
+                "status":"403"
+            }))
+        {
+            return Err(GitHubApiError::RulesUnavailable);
+        }
+        Err(error)
     }
 }
 
@@ -165,7 +244,8 @@ impl GitHubClient {
     /// One GraphQL request (`POST /graphql`; `/api/graphql` beside a GitHub
     /// Enterprise `/api/v3` base), its `data` decoded as `T`. GraphQL reports
     /// a refusal in `errors` with status 200: a rate limit comes back as
-    /// `retryable`, `NOT_FOUND` as `not_found`, anything else as `invalid`
+    /// `retryable`, `NOT_FOUND` as `not_found`, `FORBIDDEN` as status 403,
+    /// anything else as `invalid`
     /// with GitHub's messages.
     pub async fn graphql<T: DeserializeOwned>(
         &self,
@@ -207,6 +287,10 @@ impl GitHubClient {
             return Err(match error["type"].as_str() {
                 Some("RATE_LIMITED") => GitHubApiError::Retryable { reset_at: None },
                 Some("NOT_FOUND") => GitHubApiError::NotFound,
+                Some("FORBIDDEN") => GitHubApiError::Status {
+                    status: 403,
+                    message: message(&bytes),
+                },
                 _ => GitHubApiError::Invalid {
                     message: message(&bytes),
                 },
@@ -230,6 +314,21 @@ impl GitHubClient {
         mut line: impl FnMut(&str),
     ) -> GitHubResult<()> {
         let url = self.url(path)?;
+        let quota = match &auth {
+            Auth::Installation(token) => Some(super::rest_quota::budget(
+                self.base.as_str(),
+                token.installation_id,
+            )),
+            Auth::App(_) => None,
+        };
+        let mut budget = match &quota {
+            Some(quota) => Some(quota.lock().await),
+            None => None,
+        };
+        if let Some(budget) = &mut budget {
+            budget.admit(Utc::now())?;
+            budget.sent(path);
+        }
         let authorization = auth.header()?;
         let first = self
             .http
@@ -238,6 +337,10 @@ impl GitHubClient {
             .send()
             .await
             .map_err(transport)?;
+        if let Some(budget) = &mut budget {
+            budget.observe(first.headers(), first.status().as_u16(), Utc::now());
+        }
+        drop(budget);
         let mut response = if first.status().is_redirection() {
             let target = redirect_target(&first, &url)?;
             self.http.get(target).send().await.map_err(transport)?
@@ -308,7 +411,7 @@ fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 
 /// When GitHub says the limit resets: `retry-after` (seconds) takes
 /// precedence, then `x-ratelimit-reset` (epoch seconds).
-fn reset_at(headers: &HeaderMap, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+pub(super) fn reset_at(headers: &HeaderMap, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
     if let Some(secs) = header(headers, "retry-after").and_then(|v| v.parse::<i64>().ok()) {
         return Some(now + chrono::Duration::seconds(secs.max(0)));
     }

@@ -10,6 +10,12 @@ use uuid::Uuid;
 
 /// The engine and the grants of the namespace playbooks run in.
 pub trait Deployer: Send + Sync {
+    /// The immutable artifact currently selected by each requested engine binding.
+    fn active_artifacts(
+        &self,
+        bindings: &[String],
+    ) -> impl Future<Output = Result<std::collections::BTreeMap<String, Artifact>>> + Send;
+
     /// Installs the artifact; installing the same artifact again is no change.
     fn install(&self, artifact: &Artifact) -> impl Future<Output = Result<()>> + Send;
     /// The live grant the server holds for `source` (ruling R2): the one it
@@ -30,17 +36,41 @@ pub trait Deployer: Send + Sync {
         binding: &str,
         digest: &str,
     ) -> impl Future<Output = Result<()>> + Send;
+
+    /// Publish a family with the parent's grant, in one engine update.
+    fn publish_family(
+        &self,
+        source: &str,
+        artifacts: &[Artifact],
+        removed: &[String],
+    ) -> impl Future<Output = Result<()>> + Send;
 }
 
 /// Everything the runs need, on one value: the server's state.
 pub trait Server: Host + Deployer {
+    /// Only the machine listener's authenticated, in-process delegation.
+    #[cfg(feature = "scoped_playbooks")]
+    fn supervisor(&self, extensions: &axum::http::Extensions) -> Option<(Uuid, Option<Uuid>)>;
+
+    /// Send and acknowledge under the same transaction as the notice claim.
+    #[cfg(feature = "scoped_playbooks")]
+    fn compile_notice(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        project: Option<Uuid>,
+        body: &str,
+    ) -> impl Future<Output = Result<()>> + Send;
+
     /// The authoring limits in force now: read when a run starts or is
     /// checked, so a change applies to the next one.
     fn config(&self) -> impl Future<Output = Result<Config>> + Send;
     /// The catalog this server uses for this source.
     fn catalog(&self, source: &crate::SourceRecord) -> Result<aq_playbooks_model::Registry> {
         if source.id == crate::builtin::ROUTING && self.routing_host10().is_some() {
-            return crate::request::catalog_2_3();
+            let registry = crate::request::catalog_2_3()?;
+            #[cfg(feature = "scoped_playbooks")]
+            let registry = aq_playbook_host::project_facts::extend(registry);
+            return Ok(registry);
         }
         crate::request::pinned_catalog(source)
     }

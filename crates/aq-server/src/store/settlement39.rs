@@ -113,6 +113,50 @@ fn expected_catalog(supported: u32) -> Result<serde_json::Value> {
             .ok_or_else(corrupt)?,
         )?;
     }
+    if supported >= 223 {
+        let name = "wake_supervisor_followthrough";
+        let body = aq_profiled_state::sql_function_body(
+            include_str!("../../migrations/0223_supervisor_followthrough.sql"),
+            name,
+        )
+        .ok_or_else(corrupt)?;
+        let expected = expected.as_array_mut().ok_or_else(corrupt)?;
+        expected.push(serde_json::json!({"kind":"function","name":name,"body":{
+            "body":body,"args":"","returns":"trigger","language":"plpgsql","volatility":"v",
+            "kind":"f","security_definer":false,"set":false,"strict":false,"parallel":"u","config":null
+        }}));
+        for (table, trigger, events, kind) in [
+            (
+                "profiled_result_heads",
+                "followthrough_result",
+                "INSERT OR UPDATE",
+                20,
+            ),
+            (
+                "execution_attempts",
+                "followthrough_release",
+                "UPDATE OF holds_task",
+                16,
+            ),
+        ] {
+            expected.push(serde_json::json!({"kind":"trigger","name":format!("{table}.{trigger}"),"body":{
+                "definition":format!("CREATE TRIGGER {trigger} AFTER {events} ON public.{table} FOR EACH STATEMENT EXECUTE FUNCTION {name}()"),
+                "enabled":"O","type":kind,"deferrable":false,"deferred":false
+            }}));
+        }
+    }
+    if supported >= 251 {
+        let indexes: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("settlement39_work_observation_catalog.json"))
+                .map_err(|_| corrupt())?;
+        expected.as_array_mut().ok_or_else(corrupt)?.extend(indexes);
+    }
+    if supported >= 300 {
+        let indexes: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("settlement39_results_feed_catalog.json"))
+                .map_err(|_| corrupt())?;
+        expected.as_array_mut().ok_or_else(corrupt)?.extend(indexes);
+    }
     Ok(expected)
 }
 

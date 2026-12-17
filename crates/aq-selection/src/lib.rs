@@ -1,11 +1,16 @@
 //! Pure deterministic selection over bounded snapshots. No inputs confer authority.
 //! Server-owned adapters authenticate facts and recheck them at actual admission.
+pub mod antigravity_quota;
+mod automatic_options;
+pub use automatic_options::automatic_routing_options;
 mod candidate_core;
+pub use candidate_core::has_approved_candidate;
 mod credential_policy;
 pub use credential_policy::*;
 mod domain;
 mod feedback;
 pub use feedback::*;
+pub mod harness_catalog;
 mod placement;
 pub use placement::*;
 mod balancing;

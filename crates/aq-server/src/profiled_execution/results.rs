@@ -2,6 +2,7 @@
 //! clears a held task, releases source/effects, or changes the graph.
 use super::artifacts;
 mod origin;
+mod retained_source;
 use crate::{
     AppState,
     error::AppError,
@@ -14,6 +15,7 @@ use aq_admission::{
     transport::ResultReport,
 };
 use aq_profiled_state::result_reads::Stored;
+pub(super) use retained_source::repair;
 use sqlx::Row;
 use uuid::Uuid;
 fn conflict() -> AppError {
@@ -157,6 +159,8 @@ async fn record_only(
         .execute(&mut *tx)
         .await
         .map_err(db)?;
+    crate::milestones::fence(&mut tx, binding.attempt_id).await?;
+    crate::result_media::presentation::lock_budgets(&mut tx, binding.attempt_id).await?;
     crate::worker_api::lock_current_node(&mut tx, node).await?;
     let view =
         authority::load_locked(state, &mut tx, &binding.session, Policy::IdentityOnly).await?;
@@ -202,6 +206,9 @@ async fn record_only(
         .await?;
         let checkpoint =
             crate::task_workspace_resume::checkpoint_required(&mut tx, binding.attempt_id).await?;
+        if !checkpoint {
+            retained_source::bind_locked(&mut tx, report, &spec).await?;
+        }
         tx.commit().await.map_err(db)?;
         return Ok((receipt, checkpoint));
     }
@@ -215,6 +222,23 @@ async fn record_only(
     if retry_chosen || report.supersedes != head {
         return Err(conflict());
     }
+    if !report.source_receipt_ids.is_empty() {
+        let missing: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM unnest($1::uuid[]) id
+             WHERE NOT EXISTS(SELECT 1 FROM source_transfers
+                 WHERE import_operation_id=id AND attempt_id=$2 AND node_id=$3)",
+        )
+        .bind(&report.source_receipt_ids)
+        .bind(binding.attempt_id)
+        .bind(node_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db)?;
+        if !missing.is_empty() {
+            tracing::warn!(report_id = %report.report_id, attempt_id = %binding.attempt_id,
+                source_receipt_ids = ?missing, "result names unknown source import operations");
+        }
+    }
     require_report_capacity_locked(&mut tx, binding.attempt_id, bytes.len()).await?;
     let now = u64::try_from((state.clock)().timestamp_millis()).map_err(|_| conflict())?;
     let receipt = Receipt {
@@ -223,7 +247,7 @@ async fn record_only(
         report_id: report.report_id,
         binding: binding.clone(),
         report_digest: digest.clone(),
-        expected_outcome: spec.outcome_artifact,
+        expected_outcome: spec.outcome_artifact.clone(),
         stopped_receipt: stopped.artifact().map_err(|_| AppError::Internal)?,
         recorded_at_ms: now,
         disposition: Disposition::Recorded,
@@ -252,6 +276,8 @@ async fn record_only(
             .bind(&origin_pin.stopped_ack_bytes);
     }
     insert.execute(&mut *tx).await.map_err(db)?;
+    crate::result_media::presentation::attach(state, &mut tx, report.report_id, binding.attempt_id)
+        .await?;
     sqlx::query("SELECT pin_result_feedback_revision($1)")
         .bind(report.report_id)
         .execute(&mut *tx)
@@ -270,6 +296,9 @@ async fn record_only(
     let checkpoint = !view.revoked
         && view.cancellation_id.is_none()
         && super::settlement::settle_workspace_checkpoint_locked(&mut tx, &receipt).await?;
+    if !checkpoint {
+        retained_source::bind_locked(&mut tx, report, &spec).await?;
+    }
     tx.commit().await.map_err(db)?;
     Ok((receipt, checkpoint))
 }

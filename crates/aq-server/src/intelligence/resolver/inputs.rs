@@ -20,7 +20,7 @@ pub(super) async fn collect(
     )
     .await?;
     let accounting = budget::accounting(state, &request).await?;
-    let inventory = crate::provider_accounts::project(state.config.intelligence.as_deref(), time);
+    let inventory = crate::provider_accounts::project(state.intelligence().as_deref(), time);
     let (usage, _) = aq_provider_quota::shared()
         .collect(inventory.accounts, &state.config.provider_quota, time)
         .await;
@@ -28,12 +28,14 @@ pub(super) async fn collect(
         .credentials
         .iter()
         .map(|credential| {
-            let usage = usage
-                .iter()
-                .find(|u| {
-                    u.provider_id == credential.provider
-                        && u.account_ref == credential.account_reference
-                })
+            let account = usage.iter().find(|u| {
+                u.provider_id == credential.provider
+                    && u.account_ref == credential.account_reference
+            });
+            let prepaid_credits = account
+                .and_then(|u| u.prepaid_credits.as_ref())
+                .and_then(aq_provider_quota::prepaid_measurement);
+            let usage = account
                 .and_then(|u| {
                     u.windows
                         .iter()
@@ -63,6 +65,7 @@ pub(super) async fn collect(
                 provider: credential.provider.clone(),
                 account_reference: credential.account_reference.clone(),
                 usage,
+                prepaid_credits,
                 ..Default::default()
             }
         })

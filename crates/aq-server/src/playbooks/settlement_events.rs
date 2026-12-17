@@ -19,9 +19,9 @@ impl Service {
         let mut tx = self.tx().await?;
         let ns = self.namespace_locked(&mut tx).await?;
         self.runtime(&ns, owner)?;
-        let rows = sqlx::query("SELECT c.operation_id,c.outbox FROM profiled_task_completions c JOIN profiled_launches l USING(attempt_id) WHERE c.state='confirmed' AND NOT c.outbox_acknowledged AND c.workspace_id=$1 AND l.execution_spec#>>'{lifecycle,project_id}'=$2 AND NOT EXISTS(SELECT 1 FROM playbook_outbox p WHERE p.namespace_id=$3 AND p.generation=$4 AND p.producer='aq.task.settlement@1' AND p.event_id=c.operation_id) ORDER BY c.created_at_ms,c.operation_id LIMIT $5")
-            .bind(self.namespace.workspace_id)
-            .bind(self.namespace.project_id.to_string())
+        let rows = sqlx::query("SELECT c.operation_id,c.outbox,l.execution_spec#>>'{lifecycle,project_id}' AS project_id FROM profiled_task_completions c JOIN profiled_launches l USING(attempt_id) WHERE c.state='confirmed' AND NOT c.outbox_acknowledged AND ($1::uuid IS NULL OR c.workspace_id=$1) AND ($2::text IS NULL OR l.execution_spec#>>'{lifecycle,project_id}'=$2) AND NOT EXISTS(SELECT 1 FROM playbook_outbox p WHERE p.namespace_id=$3 AND p.generation=$4 AND p.producer='aq.task.settlement@1' AND p.event_id=c.operation_id) ORDER BY c.created_at_ms,c.operation_id LIMIT $5")
+            .bind((!cfg!(feature = "scoped_playbooks")).then_some(self.namespace.workspace_id))
+            .bind((!cfg!(feature = "scoped_playbooks")).then(|| self.namespace.project_id.to_string()))
             .bind(self.namespace.namespace_id)
             .bind(self.namespace.generation)
             .bind(limit as i64)
@@ -59,6 +59,13 @@ impl Service {
                 .bind(self.namespace.namespace_id).bind(self.namespace.generation).bind(&event.producer)
                 .bind(id).bind(digest).bind(sealed.version as i32).bind(sealed.key_id).bind(sealed.nonce)
                 .bind(sealed.ciphertext).bind(at).execute(&mut *tx).await?;
+        }
+        if cfg!(feature = "scoped_playbooks") {
+            for row in &rows {
+                sqlx::query("UPDATE playbook_outbox SET engine_receipt=$4 WHERE namespace_id=$1 AND generation=$2 AND event_id=$3")
+                    .bind(self.namespace.namespace_id).bind(self.namespace.generation).bind(row.get::<Uuid, _>("operation_id"))
+                    .bind(json!({"project_id":row.get::<Option<String>, _>("project_id")})).execute(&mut *tx).await?;
+            }
         }
         Self::owner(&mut tx, self.namespace.owner_user_id).await?;
         tx.commit().await?;

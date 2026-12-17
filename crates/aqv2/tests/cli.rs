@@ -121,9 +121,117 @@ fn confirmed(id: &str) -> Value {
 mod actions;
 #[path = "cli/binary.rs"]
 mod binary;
+#[path = "cli/dependencies.rs"]
+mod dependencies;
 #[path = "cli/flags.rs"]
 mod flags;
 #[path = "cli/reads.rs"]
 mod reads;
 #[path = "cli/receipts.rs"]
 mod receipts;
+
+#[tokio::test]
+async fn settings_cli_passes_markdown_revision_and_reason_and_keeps_refusal_details() {
+    let key = "global.intelligence.profiles.standard-high";
+    let markdown = "---\nid: standard-high\n---\n";
+    let mut srv = server(vec![
+        (StatusCode::OK, json!({"value":markdown,"revision":"7"})),
+        (StatusCode::CONFLICT, json!({
+            "code":"stale_revision","command":"settings.set","message":"Read the current revision",
+            "effect":"not_applied","key":key,"unit":key,"current_revision":"8",
+        })),
+    ]).await;
+    let read = aqv2::execute(srv.client.clone(), &["settings", "get", key])
+        .await
+        .unwrap();
+    assert_eq!(read["revision"], "7");
+    let seen = srv.next().await;
+    assert_eq!(seen.path, "/api/v1/commands/settings.get");
+    assert_eq!(seen.body, json!({"params":{"key":key}}));
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("level.md");
+    std::fs::write(&file, markdown).unwrap();
+    let operation = uuid::Uuid::new_v4().to_string();
+    let args = [
+        "settings",
+        "set",
+        key,
+        "--expected-revision",
+        "7",
+        "--value-file",
+        file.to_str().unwrap(),
+        "--operation-id",
+        &operation,
+        "--reason",
+        "New model",
+    ];
+    let refused = aqv2::execute(srv.client.clone(), &args).await.unwrap_err();
+    assert_eq!(aqv2::exit_code(&refused), 11);
+    assert_eq!(refused["current_revision"], "8");
+    assert_eq!(refused["operation_id"], operation);
+    let seen = srv.next().await;
+    assert_eq!(seen.path, "/api/v1/commands/settings.set");
+    assert_eq!(
+        seen.body,
+        json!({
+            "operation_id":operation,"reason":"New model",
+            "params":{"key":key,"value":markdown,"expected_revision":"7"}
+        })
+    );
+}
+
+#[tokio::test]
+async fn provider_login_import_uploads_local_file_and_returns_only_metadata() {
+    let login = json!({"auth_method": "consumer", "id_token_email": "owner@example.com",
+        "token": {"access_token": "access", "refresh_token": "refresh", "token_type": "Bearer",
+            "expiry": "2026-12-12T12:00:00Z", "expires_in": 3600}})
+    .to_string();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("login");
+    std::fs::write(&file, &login).unwrap();
+    let mut srv = server(vec![(
+        StatusCode::OK,
+        json!({"provider": "google", "version": 2}),
+    )])
+    .await;
+    let op = uuid::Uuid::new_v4().to_string();
+    let value = aqv2::execute(
+        srv.client.clone(),
+        &[
+            "provider",
+            "login",
+            "import",
+            "google",
+            "--file",
+            file.to_str().unwrap(),
+            "--operation-id",
+            &op,
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(value, json!({"provider": "google", "version": 2}));
+    let sent = srv.next().await;
+    assert_eq!(sent.path, "/api/v1/commands/provider.login.import");
+    assert_eq!(sent.body["params"]["login"], login);
+    assert_eq!(sent.body["params"]["operation_id"], op);
+    assert_eq!(sent.body["operation_id"], op);
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    assert!(
+        aqv2::execute(
+            srv.client.clone(),
+            &[
+                "provider",
+                "login",
+                "import",
+                "google",
+                "--file",
+                link.to_str().unwrap()
+            ]
+        )
+        .await
+        .is_err()
+    );
+}

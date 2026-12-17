@@ -16,6 +16,7 @@ use uuid::Uuid;
 const MAX_MANIFEST: usize = 1_048_576;
 const MAX_RETENTION: usize = 16_384;
 pub const MAX_VERIFIED_BYTES: usize = 4_194_304;
+const PROFILED_EXPORT_OWNER: &str = "aq.profiled-base-v1";
 fn file_slot() -> Result<tokio::sync::OwnedSemaphorePermit> {
     (aq_machine_control::limits::EXPORT_FILES.enter()).ok_or_else(pending)
 }
@@ -37,7 +38,7 @@ fn stamp(state: &AppState) -> Result<u64> {
         .ok_or_else(refused)
 }
 fn correlation(request: &Request) -> Value {
-    json!({"owner":"aq.profiled-base-v1","project_id":request.project_id,"project_revision":request.project_revision,"source_observation":request.source_observation})
+    json!({"owner":PROFILED_EXPORT_OWNER,"project_id":request.project_id,"project_revision":request.project_revision,"source_observation":request.source_observation})
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -214,18 +215,41 @@ async fn exchange(rt: &Runtime, request: &Value, cap: usize, timeout: Duration) 
             return Err(pending());
         }
         let response: Value = serde_json::from_slice(&frame).map_err(|_| pending())?;
-        if !successful_reply(&response, &request["request_id"])
-            || request
+        let correlated = response["protocol_version"] == 1
+            && response["request_id"] == request["request_id"]
+            && request
                 .get("operation_id")
-                .is_some_and(|id| response.get("operation_id") != Some(id))
-        {
+                .is_none_or(|id| response.get("operation_id") == Some(id));
+        if !correlated {
+            return Err(pending());
+        }
+        if !successful_reply(&response, &request["request_id"]) {
+            let code = response["error"]["code"].as_str();
+            tracing::warn!(
+                git_method = %request["operation"], git_operation = ?request.get("operation_id"),
+                handle = ?request["params"].get("handle_id"),
+                git_code = code, git_operation_state = response["operation_state"].as_str(),
+                "source export Git request refused"
+            );
+            if request["params"]["caller_correlation"]["owner"] == PROFILED_EXPORT_OWNER
+                && response["ok"] == false
+                && response["operation_state"] == "failed"
+                && code.is_some_and(|code| code != "idempotency_conflict")
+            {
+                return Err(refused());
+            }
             return Err(pending());
         }
         response.get("result").cloned().ok_or_else(pending)
     };
-    tokio::time::timeout(timeout, call)
-        .await
-        .map_err(|_| pending())?
+    tokio::time::timeout(timeout, call).await.map_err(|_| {
+        tracing::warn!(
+            git_method = %request["operation"], git_operation = ?request.get("operation_id"),
+            handle = ?request["params"].get("handle_id"),
+            timeout_ms = timeout.as_millis(), "source export Git response timed out"
+        );
+        pending()
+    })?
 }
 async fn inspect(rt: &Runtime, request: &Request) -> Result<Value> {
     let body = json!({"protocol_version":1,"request_id":format!("profiled-retention-{}",Uuid::new_v4()),"operation":"retention.inspect","repository_id":request.repository_id,"expected_binding_generation":request.binding_generation,"params":{"handle_id":request.operation_id,"limit":1},"deadline_ms":5000});
@@ -233,16 +257,25 @@ async fn inspect(rt: &Runtime, request: &Request) -> Result<Value> {
     verify_retention(request, &value)?;
     Ok(value)
 }
-/// The caller must persist a token reservation before I/O and preserve it after
-/// every error/timeout. This returns facts, not a launch/attempt/transfer wrapper.
+/// The caller must persist a token reservation before I/O and hold its owner
+/// through verification and settlement. This returns facts, not launch authority.
 pub async fn verify_export(state: &AppState, token: &ReservedExport) -> Result<VerifiedExport> {
+    let rt = runtime(state)?;
+    let bulk = rt.bulk.try_acquire().map_err(|_| pending())?;
+    verify_export_with_slot(state, token, &bulk).await
+}
+
+pub(crate) async fn verify_export_with_slot(
+    state: &AppState,
+    token: &ReservedExport,
+    _slot: &tokio::sync::SemaphorePermit<'_>,
+) -> Result<VerifiedExport> {
     let request = token.request();
     request.validate().map_err(|_| refused())?;
     if request.digest().map_err(|_| refused())? != *token.request_digest() {
         return Err(refused());
     }
     let rt = runtime(state)?;
-    let _bulk = rt.bulk.try_acquire().map_err(|_| pending())?;
     // A timed-out regular-file read keeps this slot until its OS call actually
     // returns. Cancellation cannot accumulate unbounded blocking hash workers.
     let slot = file_slot()?;
@@ -253,8 +286,8 @@ pub async fn verify_export(state: &AppState, token: &ReservedExport) -> Result<V
     if token.reserved_bytes() < max.checked_add(MAX_MANIFEST as u64).ok_or_else(refused)? {
         return Err(refused());
     }
-    let body = json!({"protocol_version":1,"request_id":format!("profiled-base-export-{}",request.operation_id),"operation":"artifact.export","repository_id":request.repository_id,"operation_id":request.operation_id,"expected_binding_generation":request.binding_generation,"params":{"source":request.base,"base":request.base,"retention_handle":request.source_retention_handle,"confirmed_prerequisites":[],"reference_only":false,"caller_correlation":correlation(request)},"deadline_ms":30000});
-    let response = exchange(&rt, &body, MAX_MANIFEST, Duration::from_secs(35)).await?;
+    let body = json!({"protocol_version":1,"request_id":format!("profiled-base-export-{}",request.operation_id),"operation":"artifact.export","repository_id":request.repository_id,"operation_id":request.operation_id,"expected_binding_generation":request.binding_generation,"params":{"source":request.base,"base":request.base,"retention_handle":request.source_retention_handle,"confirmed_prerequisites":[],"reference_only":false,"caller_correlation":correlation(request)},"deadline_ms":rt.config.git_deadline_ms});
+    let response = exchange(&rt, &body, MAX_MANIFEST, rt.git_wait()).await?;
     let observed_at_ms = stamp(state)?;
     let root = rt.config.git_root.clone();
     let request_for_read = request.clone();
@@ -263,14 +296,18 @@ pub async fn verify_export(state: &AppState, token: &ReservedExport) -> Result<V
         let _slot = slot;
         read_files(&root, &request_for_read, &response_for_read, max)
     });
-    let verified = tokio::time::timeout(Duration::from_secs(25), read)
-        .await
-        .map_err(|_| pending())?
-        .map_err(|_| pending())??;
+    let operation = request.operation_id;
+    let verified = tokio::time::timeout(Duration::from_secs(25), read).await.map_err(|_| {
+        tracing::warn!(%operation, timeout_ms = 25_000, "source export file verification timed out");
+        pending()
+    })?.map_err(|_| pending())?.inspect_err(|error| {
+        tracing::warn!(%operation, ?error, "source export file verification failed");
+    })?;
     let retention = inspect(&rt, request).await?;
     let now = stamp(state)?;
     let expires = observed_at_ms.checked_add(30_000).ok_or_else(refused)?;
     if now < observed_at_ms || now >= expires {
+        tracing::warn!(%operation, "source export verification observation expired");
         return Err(pending());
     }
     let fact = VerifiedExport {
@@ -289,6 +326,98 @@ pub async fn verify_export(state: &AppState, token: &ReservedExport) -> Result<V
     };
     fact.validate_for(token)?;
     Ok(fact)
+}
+
+/// What central Git journaled for one export operation (`operation.show`).
+/// A missing journal is reported as missing, never as proof that the
+/// operation did not happen: it justifies neither a release nor a new export.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GitReceipt {
+    Recorded {
+        status: String,
+        phase: String,
+        error: Option<Value>,
+    },
+    Missing,
+    BindingChanged,
+    /// The journaled operation is not this export.
+    Foreign,
+    Unavailable,
+}
+impl GitReceipt {
+    /// Replaying the original request under its own operation ID is Git's
+    /// idempotency contract: it returns the recorded result, or completes the
+    /// recorded intent, or performs the operation once. Indeterminate, failed,
+    /// foreign or unobservable operations are left as they are.
+    pub(crate) fn replayable(&self) -> bool {
+        match self {
+            Self::Recorded {
+                status,
+                phase,
+                error,
+            } => {
+                error.is_none()
+                    && phase != "indeterminate"
+                    && matches!(status.as_str(), "complete" | "pending")
+            }
+            Self::Missing => true,
+            _ => false,
+        }
+    }
+    pub(crate) fn json(&self) -> Value {
+        match self {
+            Self::Recorded {
+                status,
+                phase,
+                error,
+            } => json!({"status":status,"phase":phase,"error":error}),
+            Self::Missing => json!({"status":"not_journaled"}),
+            Self::BindingChanged => json!({"status":"binding_changed"}),
+            Self::Foreign => json!({"status":"foreign_operation"}),
+            Self::Unavailable => json!({"status":"unavailable"}),
+        }
+    }
+}
+/// Read-only and bounded (3 s): never dispatches or replays the export.
+pub(crate) async fn export_receipt(
+    state: &AppState,
+    operation: Uuid,
+    repository: Uuid,
+    binding_generation: u64,
+) -> GitReceipt {
+    let Ok(rt) = runtime(state) else {
+        return GitReceipt::Unavailable;
+    };
+    let request_id = json!(format!("profiled-export-receipt-{}", Uuid::new_v4()));
+    let body = json!({"protocol_version":1,"request_id":request_id,"operation":"operation.show","repository_id":repository,"expected_binding_generation":binding_generation,"params":{"target_operation_id":operation},"deadline_ms":2000});
+    let reply = tokio::time::timeout(Duration::from_secs(3), super::git_reply(&rt, &body)).await;
+    let Ok(Ok(mut reply)) = reply else {
+        return GitReceipt::Unavailable;
+    };
+    if reply["protocol_version"] != 1 || reply["request_id"] != request_id {
+        return GitReceipt::Unavailable;
+    }
+    if reply["ok"] == false {
+        return match reply["error"]["code"].as_str() {
+            Some("operation_not_found") => GitReceipt::Missing,
+            Some("binding_conflict") => GitReceipt::BindingChanged,
+            _ => GitReceipt::Unavailable,
+        };
+    }
+    if !successful_reply(&reply, &request_id) {
+        return GitReceipt::Unavailable;
+    }
+    let record = reply["result"].take();
+    let kind = record["payload"]["operation"].as_str();
+    if record["id"] != operation.to_string() || kind.is_some_and(|k| k != "artifact.export") {
+        return GitReceipt::Foreign;
+    }
+    let text = |key: &str| record[key].as_str().unwrap_or("unknown").to_owned();
+    GitReceipt::Recorded {
+        status: text("status"),
+        phase: text("phase"),
+        error: Some(record["error"].clone()).filter(|e| !e.is_null()),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -323,8 +452,9 @@ pub async fn inspect_retained(
     token: &ReservedExport,
     fact: &VerifiedExport,
 ) -> Result<RetentionObservation> {
-    let rt = runtime(state)?;
-    let _bulk = rt.bulk.try_acquire().map_err(|_| pending())?;
+    let _slot = aq_machine_control::limits::EXPORT_INSPECTIONS
+        .enter()
+        .ok_or_else(pending)?;
     inspect_retained_inner(state, token, fact).await
 }
 /// Read-only continuing-execution proof. Cold exports cannot consume this gate.
@@ -334,14 +464,36 @@ pub(crate) async fn inspect_retained_for_execution(
     token: &ReservedExport,
     fact: &VerifiedExport,
 ) -> Result<RetentionObservation> {
-    let _slot = (aq_machine_control::limits::EXPORT_INSPECTIONS.enter()).ok_or_else(pending)?;
+    tokio::time::timeout(Duration::from_secs(2), inspect_retained(state, token, fact))
+        .await
+        .map_err(|_| pending())?
+}
+
+/// The phase issuer already holds its own bounded request permit. Confirm the
+/// linked export through a metadata read even when bulk export/download is full.
+pub(crate) async fn inspect_retained_for_prepare(
+    state: &AppState,
+    token: &ReservedExport,
+    fact: &VerifiedExport,
+) -> Result<RetentionObservation> {
     tokio::time::timeout(
         Duration::from_secs(2),
         inspect_retained_inner(state, token, fact),
     )
     .await
-    .map_err(|_| pending())?
+    .map_err(|_| AppError::PhasePrepareUnavailable {
+        stage: "source_retention",
+        cause: "inspection_deadline",
+    })?
+    .map_err(|error| match error {
+        AppError::UpdatesUnavailable(_) => AppError::PhasePrepareUnavailable {
+            stage: "source_retention",
+            cause: "inspection_unavailable",
+        },
+        error => error,
+    })
 }
+
 async fn inspect_retained_inner(
     state: &AppState,
     token: &ReservedExport,
@@ -354,7 +506,8 @@ async fn inspect_retained_inner(
     let end = stamp(state)?;
     let expires = start.checked_add(30_000).ok_or_else(refused)?;
     if end < start || end >= expires {
-        return Err(refused());
+        // The observation expired. Retry the read using the same verified export.
+        return Err(pending());
     }
     let observation = RetentionObservation {
         request_digest: token.request_digest().clone(),
@@ -405,6 +558,7 @@ impl ChunkRange {
     }
 }
 /// Bounded I/O; route fences authority/retention and workers verify the whole artifact digest.
+/// The file gate lets workers download a linked base while offer exports queue for bulk I/O.
 pub(crate) async fn read_chunk(
     state: &AppState,
     linked: &LinkedExport,
@@ -417,7 +571,6 @@ pub(crate) async fn read_chunk(
         return Err(refused());
     }
     let rt = runtime(state)?;
-    let _bulk = rt.bulk.try_acquire().map_err(|_| pending())?;
     let slot = file_slot()?;
     let root = rt.config.git_root.clone();
     let fact = fact.clone();

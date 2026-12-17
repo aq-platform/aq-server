@@ -3,7 +3,7 @@
 //! An unknown `swarm.availability.set` settles without owner action once the
 //! switch moved past the generation it expected: confirmed by its receipt,
 //! a conflict without one. One nothing can settle is acknowledged by the
-//! owner: it leaves attention and keeps its disposition. Terminal receipts and
+//! owner: it is no longer pending and keeps its disposition. Terminal receipts and
 //! acknowledgements stay immutable. (`task.retry`: dashboard_task_knowledge.)
 use crate::dashboard_worker_actions::{act, availability, with_registry};
 use aq_server::dashboard_api::actions::settle::Sweep;
@@ -91,20 +91,24 @@ async fn lookup(app: &Router, id: Uuid) -> Value {
     v
 }
 
-/// The overview's attention entry for the operation, if listed.
-async fn attention(app: &Router, id: Uuid) -> Option<Value> {
+/// Whether the overview names the operation as pending. Since 2026-12-09 an
+/// uncertain operation is never an attention entry (the operations read has it).
+async fn pending(app: &Router, id: Uuid) -> bool {
     let request = Request::get("/api/v1/overview")
         .header("x-aq-dev-email", OWNER)
         .body(Body::empty())
         .unwrap();
     let (status, v) = send(app, request).await;
     assert_eq!(status, StatusCode::OK, "{v}");
-    v["data"]["attention"]
+    assert!(
+        !(v["data"]["attention"].as_array().unwrap().iter())
+            .any(|item| item["subject"]["id"] == json!(id)),
+        "{v}"
+    );
+    v["pending_operations"]
         .as_array()
         .unwrap()
-        .iter()
-        .find(|item| item["subject"]["id"] == json!(id))
-        .cloned()
+        .contains(&json!(id))
 }
 
 async fn sweep(state: &aq_server::AppState) -> usize {
@@ -130,7 +134,7 @@ async fn unknown_availability_past_its_generation_settles_to_conflict() {
     );
     assert_eq!(response["recovery"], "refresh_and_review");
     assert_eq!(acknowledged, None);
-    assert!(attention(&app, lost).await.is_none());
+    assert!(!pending(&app, lost).await);
     // The settled receipt is terminal: neither a sweep nor a lookup changes it.
     assert_eq!(sweep(&f.state).await, 0);
     assert_eq!(lookup(&app, lost).await["data"], response);
@@ -177,17 +181,13 @@ async fn unknown_availability_with_its_receipt_settles_to_confirmed() {
 }
 
 #[tokio::test]
-async fn owner_acknowledgement_clears_attention_and_keeps_the_disposition_unknown() {
+async fn owner_acknowledgement_clears_pending_and_keeps_the_disposition_unknown() {
     let (f, pool, app) = with_registry().await;
     confirmed_change(&app, true, "1").await;
     let lost = unknown_change(&app, &pool, false, "2").await;
     assert_eq!(sweep(&f.state).await, 0);
-    let item = attention(&app, lost).await.expect("listed while uncertain");
-    assert_eq!(item["kind"], "uncertain_operation");
-    assert_eq!(
-        item["action"],
-        json!({"kind":"operation.acknowledge","label":"Acknowledge","subject":item["subject"]})
-    );
+    assert!(pending(&app, lost).await, "pending while uncertain");
+    assert_eq!(lookup(&app, lost).await["data"]["disposition"], "unknown");
 
     let (status, ack) = acknowledge(&app, lost).await;
     assert_eq!(status, StatusCode::OK, "{ack}");
@@ -204,7 +204,7 @@ async fn owner_acknowledgement_clears_attention_and_keeps_the_disposition_unknow
     assert_eq!((disposition.as_str(), by), ("unknown", Some(principal)));
     assert_eq!(response["disposition"], "unknown");
     assert!(at.is_some());
-    assert!(attention(&app, lost).await.is_none());
+    assert!(!pending(&app, lost).await);
     assert_eq!(lookup(&app, lost).await["data"]["disposition"], "unknown");
 
     // A repeat returns the original acknowledgement.

@@ -158,6 +158,38 @@ async fn owner_retry_with_pending_recovery_and_unretained_source_reaches_a_bound
     sweep.await.unwrap();
     let result = result.expect("retry terminates on the first due check after its deadline");
     assert_eq!(result["reason"], "owner_retry_evidence_wait_expired");
+    // Simulate a restart after the terminal refusal. The original evidence
+    // wait is no longer due, but the live claim still needs recovery.
+    for _ in 0..2 {
+        let (stop, receiver) = tokio::sync::watch::channel(false);
+        let sweep = tokio::spawn(aq_server::profiled_execution::expiry::run(
+            x.f.state.clone(),
+            receiver,
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            loop {
+                let notice: Option<String> = sqlx::query_scalar(
+                    "SELECT m.body FROM mailbox_operations o JOIN mailbox_messages m
+                     ON m.message_id=(o.response->>'message_id')::uuid WHERE o.operation_id=$1
+                     AND o.response->>'contract'='internal-work-supervisor-notice-1'",
+                )
+                .bind(operation)
+                .fetch_optional(&pool)
+                .await
+                .unwrap();
+                if let Some(body) = notice {
+                    assert!(body.contains(&start.binding.attempt_id.to_string()));
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("recovery is handed to the supervisor after restart");
+        let _ = stop.send(true);
+        sweep.await.unwrap();
+    }
+
     let escalation = aq_human_work::owner_retry_wait(&pool, x.project(), task)
         .await
         .expect("an expired retry remains visible with its original blocker");
@@ -553,15 +585,18 @@ async fn owner_completes_a_task_by_hand_only_when_nothing_else_owns_its_outcome(
     let (managed, _) = put("active", json!({"aq:playbook_namespace":"ns"}));
     let held = x.f.selection.lineage.task_id;
     x.put(node(held, x.workspace(), "task", 3));
-    for (what, id) in [
-        ("draft", draft),
-        ("completed", done),
-        ("playbook", managed),
-        ("held", held),
+    // Each rejection names its reason code (11ea08ad: a held task was refused
+    // three times with no reason).
+    for (what, id, reason) in [
+        ("draft", draft, "task_not_active"),
+        ("completed", done, "task_not_active"),
+        ("playbook", managed, "task_managed_by_playbook"),
+        ("held", held, "task_held_by_attempt"),
     ] {
         let posts = x.posts().len();
         let (_, body) = x.act(&request(id, Some("Done by hand"))).await;
         assert_eq!(body["data"]["disposition"], "rejected", "{what}: {body}");
+        assert_eq!(body["data"]["reason"], reason, "{what}: {body}");
         assert_eq!(x.posts().len(), posts, "{what}");
     }
     // Graph refuses a parent with an open child as a conflict at the same
@@ -573,6 +608,7 @@ async fn owner_completes_a_task_by_hand_only_when_nothing_else_owns_its_outcome(
     );
     let (_, body) = x.act(&request(parent, Some("Done by hand"))).await;
     assert_eq!(body["data"]["disposition"], "rejected", "{body}");
+    assert_eq!(body["data"]["reason"], "graph_rejected", "{body}");
 }
 
 #[tokio::test]

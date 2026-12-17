@@ -53,7 +53,12 @@ pub fn read_for_lease_from(
     {
         return Err(MaterialError::Scope);
     }
-    let bytes = source_or_configured(registry, index, source)?;
+    if configured.ollama_endpoint()
+        != (lease.purpose.as_str() == aq_admission::LOCAL_ENDPOINT_PURPOSE)
+    {
+        return Err(MaterialError::Scope);
+    }
+    let bytes = issuance::lease_bytes(registry, index, source)?;
     if aq_admission::Digest::of(bytes.bytes()) != lease.material_digest
         || bytes.bytes().len() as u64 != lease.material_bytes
     {
@@ -63,7 +68,9 @@ pub fn read_for_lease_from(
 }
 
 pub(crate) use aq_intelligence_config::material::provisioning_bindings;
+pub(super) use aq_login_store::issuance;
 pub(crate) use aq_login_store::source_or_configured;
+pub use issuance::{issue_for_selection, issue_for_selection_from};
 
 #[cfg(test)]
 mod tests {
@@ -95,6 +102,7 @@ mod tests {
                 kind: Default::default(),
                 allowed_backends: aq_selection::default_allowed_backends(),
                 credential: aq_selection::AuthorizedCredential {
+                    kind: Default::default(),
                     profile: lease.credential_profile.clone(),
                     provider: lease.provider.as_str().into(),
                     account_reference: lease.account_reference.as_str().into(),
@@ -109,6 +117,7 @@ mod tests {
                 allow_enrolled_nodes: false,
                 secret_file: Some(path),
                 delivery_mode: Some(MaterialDeliveryMode::ServerMaterialV1),
+                local_endpoint: false,
             }],
             qualified_harnesses: vec![],
         }
@@ -236,6 +245,3 @@ mod tests {
         ));
     }
 }
-
-mod issuance;
-pub use issuance::{issue_for_selection, issue_for_selection_from};

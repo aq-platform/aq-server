@@ -121,8 +121,8 @@ impl Service {
             message_id: message,
             revision: 1,
             scope: aq_lifecycle_api::Scope {
-                project_id: self.namespace.project_id,
-                workspace_id: self.namespace.workspace_id,
+                project_id: self.project_id(),
+                workspace_id: self.workspace_id(),
             },
             recipient_user_id: self.namespace.owner_user_id,
             summary: body.to_string(),

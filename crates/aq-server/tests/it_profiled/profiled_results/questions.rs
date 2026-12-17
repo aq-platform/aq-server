@@ -2,6 +2,7 @@
 //! once through H4, or reaches an ended attempt's continuation as task mail.
 use super::*;
 use aq_server::agent_access::{questions, waits};
+use serde_json::Value;
 
 struct Asked {
     env: ReviewEnv,
@@ -131,7 +132,17 @@ async fn verify_answer_replay(q: &Asked) {
     )
     .await
     .unwrap_err();
-    assert_eq!(second.0, "id_conflict");
+    // Another answer won: the question is no longer at that revision.
+    assert_eq!(second.0, "stale_revision");
+    let changed = questions::answer(
+        &f.state,
+        f.actor,
+        questions::DecisionRevision::new(q.decision_id, 1),
+        questions::Submission::new(answer, "SQLite"),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(changed.0, "id_conflict");
 }
 async fn verify_wait_wakes_once(q: &Asked, pool: &sqlx::PgPool) {
     let f = &q.env.f;
@@ -221,4 +232,98 @@ async fn question_after_attempt_ended_routes_to_continuation() {
     .await
     .unwrap();
     assert_eq!(session_mail, 0);
+}
+
+/// Registered owner commands against a disposable fixture principal only.
+#[tokio::test]
+async fn registered_suspend_then_answer_preserves_pending_approval_and_result() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+    let w = Box::pin(super::waits::wait_env()).await;
+    let approval = w.decision_id;
+    let (q, _) = ask(w.env, Uuid::new_v4()).await;
+    let f = &q.env.f;
+    let pool = f.db.pool().await;
+    let result_before: Value =
+        sqlx::query_scalar("SELECT to_jsonb(r) FROM profiled_result_reports r WHERE report_id=$1")
+            .bind(q.env.report.report_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let approval_before: Value = sqlx::query_scalar(
+        "SELECT to_jsonb(d) FROM human_decision_requests d WHERE decision_id=$1",
+    )
+    .bind(approval)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let app = aq_server::build_admin_router(f.state.clone());
+    async fn command(app: &axum::Router, name: &str, body: Value) -> (StatusCode, Value) {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/api/v1/commands/{name}"))
+                    .header("x-aq-dev-email", "owner@localhost")
+                    .header("x-aq-request", "1")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+    let suspend = json!({"params":{"wait_id":q.wait_id}});
+    let (status, directive) = command(&app, "wait.suspend", suspend.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{directive}");
+    assert_eq!(
+        command(&app, "wait.suspend", suspend).await,
+        (status, directive)
+    );
+    let question = questions::show(&f.state, q.node(), q.attempt(), q.decision_id)
+        .await
+        .unwrap();
+    assert_eq!(question["state"], "pending");
+    let operation = Uuid::new_v4();
+    let answer = json!({"operation_id":operation,"params":{"operation_id":operation,"decision_id":q.decision_id,"expected_revision":"1","answer":"Use the disposable test database"}});
+    let (status, response) = command(&app, "question.answer", answer.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let (again, _) = command(&app, "question.answer", answer).await;
+    assert_eq!(again, StatusCode::OK);
+    let question = questions::show(&f.state, q.node(), q.attempt(), q.decision_id)
+        .await
+        .unwrap();
+    assert_eq!(question["state"], "answered");
+    assert_eq!(question["decision_id"], json!(q.decision_id));
+    assert_eq!(question["answer"], "Use the disposable test database");
+    let result_after: Value =
+        sqlx::query_scalar("SELECT to_jsonb(r) FROM profiled_result_reports r WHERE report_id=$1")
+            .bind(q.env.report.report_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let approval_after: Value = sqlx::query_scalar(
+        "SELECT to_jsonb(d) FROM human_decision_requests d WHERE decision_id=$1",
+    )
+    .bind(approval)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(result_before, result_after);
+    assert_eq!(approval_before, approval_after);
+    let attempts: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM execution_attempts WHERE task_id=$1")
+            .bind(f.selection.lineage.task_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        attempts, 1,
+        "commands must not manufacture replacement authority"
+    );
 }

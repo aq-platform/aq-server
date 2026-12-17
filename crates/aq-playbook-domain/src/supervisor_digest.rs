@@ -5,11 +5,22 @@
 //! means. [`store`] gathers the rows and runs the tick that delivers digests.
 use crate::{Result, delivery_store::SUPERVISOR_MESSAGE_BYTES};
 use aq_role_settings::supervisor::SupervisorLimits;
+use aq_row_retention::observation_quota::Pressure;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use uuid::Uuid;
 
+#[cfg(feature = "project_environments")]
+pub mod environment_capacity;
 pub mod store;
+
+#[derive(Clone, Copy)]
+pub struct WorkerScope<'a> {
+    pub projects: &'a aq_project_policy::ProjectConfig,
+    pub offline_after_secs: u64,
+    #[cfg(feature = "project_environments")]
+    pub boot: Option<&'a aq_environments::BootEnvironments<'a>>,
+}
 
 const MINUTE_MS: i64 = 60_000;
 const HOUR_MS: i64 = 60 * MINUTE_MS;
@@ -43,12 +54,30 @@ pub struct ActiveAttempt {
     pub project: Uuid,
     pub task: Uuid,
     pub attempt: Uuid,
+    pub node: Uuid,
     /// The newest session progress event, command or commit, else the start.
     pub active_at_ms: i64,
     /// The stall ladder's rung for the attempt, when it has an episode.
     pub stall_rung: Option<String>,
     /// Whether telemetry was enrolled, rather than merely configured.
     pub observation_enrolled: bool,
+    /// The worker last contacted AQ on the launch boot within the offline window.
+    pub worker_heartbeating: bool,
+    /// The server's terminal refusal of the attempt's current observation
+    /// source, when it has one: its records are dropped from then on.
+    pub observation_refusal: Option<ObservationRefusal>,
+}
+
+/// A recorded `observation_source_refusals` row of an attempt's newest source
+/// generation. It stands: later records of that generation are dropped, so
+/// silence after it says nothing about whether the session still runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservationRefusal {
+    /// `parser`, `binding`, `provenance` or `control_shape`.
+    pub reason: String,
+    /// The node sequence of the refused record.
+    pub sequence: i64,
+    pub refused_at_ms: i64,
 }
 
 /// Failures of one playbook step for one subject since it last succeeded.
@@ -88,7 +117,27 @@ pub struct Hold {
     pub reason: String,
     /// What groups it beyond its reason: the failed check or an agent's blocker.
     pub cause: Option<String>,
+    /// The current policy report and its scoped evidence. Never part of the wake identity.
+    pub report: Option<PolicyReport>,
     pub since_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyReport {
+    subject: Uuid,
+    read: String,
+    sample: Option<String>,
+}
+
+impl PolicyReport {
+    fn new(project: Uuid, id: Uuid, revision: &str, sample: Option<String>) -> Self {
+        let request = crate::hold_notice::result_request(id, revision);
+        Self {
+            subject: aq_stall_ladder::followthrough::holds::review_subject(project, id, "policy"),
+            read: format!("Read result.detail {request}"),
+            sample,
+        }
+    }
 }
 
 /// An attempt offered and never started: no start receipt, and its offer expired.
@@ -130,8 +179,8 @@ pub struct SupervisorState {
     /// `None` for the global supervisor.
     pub project: Option<Uuid>,
     pub label: String,
-    /// The session ID its commands are audited under.
-    pub session: Uuid,
+    /// The actor ID used for command audit across session restarts.
+    pub actor: Uuid,
     /// `None` while no controller has reported a session.
     pub phase: Option<String>,
     pub heartbeat_at_ms: Option<i64>,
@@ -150,7 +199,7 @@ pub struct SupervisorState {
 pub struct SupervisorRetries {
     pub project: Uuid,
     pub task: Uuid,
-    pub session: Uuid,
+    pub actor: Uuid,
     pub count: u64,
     pub last_ms: i64,
 }
@@ -169,20 +218,31 @@ pub struct CredentialNeedsReload {
 /// The source rows of one moment, for every project.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Sources {
+    /// Current node slot union and journal coverage, refreshed by every sweep.
+    pub worker_slots: Vec<(Uuid, String, String)>,
     pub default_branch_checks: Vec<aq_delivery::default_branch_checks::Observation>,
     pub active: Vec<ActiveAttempt>,
+    /// Recent worker ingress refusals make a lack of progress inconclusive.
+    pub telemetry_degraded: bool,
+    pub observation_quota: HashMap<Uuid, Pressure>,
+    pub quota_refused_nodes: BTreeSet<Uuid>,
     pub failures: Vec<StepFailures>,
     pub running: Vec<RunningOperation>,
     pub holds: Vec<Hold>,
+    pub escalated: Vec<Finding>,
     pub unstarted: Vec<UnstartedOffer>,
     /// Oldest first.
     pub capacity: Vec<CapacityMinute>,
+    #[cfg(feature = "project_environments")]
+    pub environments: Vec<environment_capacity::Observation>,
     /// Poll decisions in the newest scheduling minute, node ineligibility first.
     /// Counts are observations, including repeated polls, not ready tasks.
     /// The final field lists distinct observed task IDs (poll-level reasons have none).
     pub waiting: Vec<(String, i64, Vec<Uuid>)>,
     /// Last truncated Context refusals: project, task, observed time.
     pub context_truncated: Vec<(Uuid, Uuid, i64)>,
+    /// Missing retry inputs, retaining the same typed reason task.work shows.
+    pub retry_inputs: Vec<(Uuid, Uuid, i64, aq_role_settings::refusals::OfferRefusal)>,
     pub completions: Vec<Completions>,
     pub supervisors: Vec<SupervisorState>,
     pub retries: Vec<SupervisorRetries>,
@@ -202,7 +262,9 @@ pub enum Signal {
     NeverStarted,
     NoProgress,
     ObservationGap,
+    ObservationQuota,
     MergeQueue,
+    WorkerAvailability,
     IdleSlots,
     ThroughputDrop,
     RepeatedOverride,
@@ -221,7 +283,9 @@ impl Signal {
             Self::NeverStarted => "Attempts that never started",
             Self::NoProgress => "Tasks without progress",
             Self::ObservationGap => "Observation gaps",
+            Self::ObservationQuota => "Observation quota",
             Self::MergeQueue => "Merge queue and CI",
+            Self::WorkerAvailability => "Worker slot availability",
             Self::IdleSlots => "Idle slots while work is ready",
             Self::ThroughputDrop => "Throughput dropping",
             Self::RepeatedOverride => "Repeated supervisor overrides",
@@ -247,10 +311,13 @@ impl Signal {
             Self::NeverStarted => "attempts never started",
             Self::ObservationGap if one => "observation gap",
             Self::ObservationGap => "observation gaps",
+            Self::ObservationQuota if one => "observation quota finding",
+            Self::ObservationQuota => "observation quota findings",
             Self::NoProgress if one => "task without progress",
             Self::NoProgress => "tasks without progress",
             Self::MergeQueue if one => "result waiting to merge",
             Self::MergeQueue => "results waiting to merge",
+            Self::WorkerAvailability => "worker slot availability",
             Self::IdleSlots => "idle slots while work is ready",
             Self::ThroughputDrop => "throughput drop",
             Self::RepeatedOverride if one => "repeated override",
@@ -323,6 +390,7 @@ fn finding(
 /// only. The global digest holds the fleet's, those of projects
 /// without a supervisor of their own, supervisor liveness, repeated
 /// overrides, and a count line for each supervised project with findings.
+/// Missing retry inputs remain visible in both project and global digests.
 pub fn compose(scope: Scope, now: i64, settings: &Settings, sources: &Sources) -> Vec<Finding> {
     let supervised: BTreeSet<Uuid> = sources
         .supervisors
@@ -336,11 +404,35 @@ pub fn compose(scope: Scope, now: i64, settings: &Settings, sources: &Sources) -
     let mut out = Vec::new();
     project_findings(&mut out, now, settings, sources, &mine);
     if scope == Scope::Global {
+        // Keep the missing input visible globally even for a supervised project.
+        retry_input_findings(&mut out, sources, &|project| supervised.contains(&project));
+        // The project already received the original hold. Once Global owns
+        // its review, a project count alone cannot identify the stuck task.
+        out.extend(
+            sources
+                .escalated
+                .iter()
+                .filter(|f| f.project.is_some_and(|p| supervised.contains(&p)))
+                .cloned(),
+        );
         fleet_findings(&mut out, now, settings, sources);
         supervisor_findings(&mut out, now, &settings.limits, sources);
         project_counts(&mut out, now, settings, sources);
     }
     out
+}
+
+fn retry_input_findings(out: &mut Vec<Finding>, sources: &Sources, mine: &impl Fn(Uuid) -> bool) {
+    for (project, task, since, refusal) in sources.retry_inputs.iter().filter(|r| mine(r.0)) {
+        out.push(finding(
+            Signal::NoProgress,
+            refusal.code(),
+            Some(*project),
+            task.to_string(),
+            (1, *since),
+            format!("task {task}: {}", refusal.message()),
+        ));
+    }
 }
 
 fn project_findings(
@@ -351,6 +443,14 @@ fn project_findings(
     mine: &impl Fn(Uuid) -> bool,
 ) {
     default_branch_findings(out, &sources.default_branch_checks, mine);
+    #[cfg(feature = "project_environments")]
+    for observation in sources.environments.iter().filter(|r| mine(r.project)) {
+        let fleet = sources
+            .capacity
+            .last()
+            .filter(|m| now.saturating_sub(m.minute_ms) <= 2 * MINUTE_MS);
+        out.push(observation.finding(fleet));
+    }
     for &(project, task, since) in sources.context_truncated.iter().filter(|r| mine(r.0)) {
         out.push(finding(
             Signal::NoProgress, "context_truncated", Some(project), task.to_string(),
@@ -358,6 +458,7 @@ fn project_findings(
             format!("task {task}: context_truncated; readiness unknown because the last Graph Context omitted relationships (observed {since})"),
         ));
     }
+    retry_input_findings(out, sources, mine);
     let limits = &settings.limits;
     for f in sources.failures.iter().filter(|f| mine(f.project)) {
         if f.count >= limits.digest_repeat_failures {
@@ -432,14 +533,26 @@ fn project_findings(
             ),
         ));
     }
-    for h in sources.holds.iter().filter(|h| mine(h.project)) {
+    for h in sources
+        .holds
+        .iter()
+        .filter(|h| mine(h.project) && crate::hold_notice::actionable(&h.reason))
+    {
         let reason = clean(&h.reason);
-        let detail = format!(
+        let mut detail = format!(
             "task {}, attempt {}: held for {}",
             h.task,
             h.attempt,
             age(now - h.since_ms)
         );
+        if let Some(report) = &h.report {
+            detail.push_str(". ");
+            detail.push_str(&report.read);
+            if let Some(sample) = &report.sample {
+                detail.push_str(". ");
+                detail.push_str(sample);
+            }
+        }
         let (signal, cause) = if UNSTARTED_HOLDS.contains(&h.reason.as_str()) {
             (Signal::NeverStarted, reason)
         } else {
@@ -475,8 +588,30 @@ fn project_findings(
         }
     }
     for a in sources.active.iter().filter(|a| mine(a.project)) {
+        let quota_blocked = observation_quota_finding(out, a, sources);
         if reached(now, a.active_at_ms, limits.digest_no_progress_ms) {
-            if !a.observation_enrolled {
+            if let Some(r) = &a.observation_refusal {
+                out.push(refused_observations(a, r, now));
+                continue;
+            }
+            if quota_blocked {
+                continue;
+            }
+            if sources.telemetry_degraded {
+                out.push(finding(
+                    Signal::ObservationGap,
+                    "telemetry_ingress_refused",
+                    Some(a.project),
+                    a.task.to_string(),
+                    (1, a.active_at_ms),
+                    format!(
+                        "task {}, attempt {}: worker telemetry degraded; progress is unknown",
+                        a.task, a.attempt
+                    ),
+                ));
+                continue;
+            }
+            if !a.observation_enrolled && !a.worker_heartbeating {
                 out.push(finding(
                     Signal::ObservationGap,
                     "no_observation_source",
@@ -484,6 +619,22 @@ fn project_findings(
                     a.task.to_string(),
                     (1, a.active_at_ms),
                     format!("task {}, attempt {}: observation gap (no_observation_source); progress is unknown", a.task, a.attempt),
+                ));
+                continue;
+            }
+            if !a.observation_enrolled {
+                out.push(finding(
+                    Signal::NoProgress,
+                    "no harness activity observed on a heartbeating worker",
+                    Some(a.project),
+                    a.task.to_string(),
+                    (1, a.active_at_ms),
+                    format!(
+                        "Task {} attempt {} has had no observed harness activity for {} while the worker continues to heartbeat.",
+                        a.task,
+                        a.attempt,
+                        age(now - a.active_at_ms)
+                    ),
                 ));
                 continue;
             }
@@ -509,6 +660,74 @@ fn project_findings(
     for c in sources.completions.iter().filter(|c| mine(c.project)) {
         throughput(out, Some(c.project), (c.recent, c.baseline), limits);
     }
+}
+
+fn observation_quota_finding(out: &mut Vec<Finding>, a: &ActiveAttempt, sources: &Sources) -> bool {
+    let pressure = sources.observation_quota.get(&a.node).copied();
+    let refused = sources.quota_refused_nodes.contains(&a.node);
+    let exhausted = refused || pressure.is_some_and(Pressure::exhausted);
+    if exhausted || pressure.is_some() {
+        let detail = if let Some(p) = pressure {
+            format!(
+                "{} {} in use, {} retained, limit {}",
+                p.used, p.resource, p.retained, p.limit
+            )
+        } else {
+            "a recent observation upload exceeded the available quota".to_owned()
+        };
+        let (cause, effect) = if exhausted {
+            (
+                "observation_quota_exhausted",
+                "Observation delivery may be delayed",
+            )
+        } else {
+            (
+                "observation_quota_released",
+                "Finished attempts released quota for live observations",
+            )
+        };
+        out.push(finding(
+            Signal::ObservationQuota,
+            cause,
+            Some(a.project),
+            a.task.to_string(),
+            (1, a.active_at_ms),
+            format!(
+                "task {}, attempt {}, node {}: {detail}. {effect}.",
+                a.task, a.attempt, a.node
+            ),
+        ));
+    }
+    exhausted
+}
+
+/// An attempt whose observation source the server refused: an observation
+/// gap with the refusal's reason, not a task without progress. A parser
+/// refusal names the worker's parser drift and the deploy-time check.
+fn refused_observations(a: &ActiveAttempt, r: &ObservationRefusal, now: i64) -> Finding {
+    let reason = clean(&r.reason);
+    let hint = if reason == "parser" {
+        "; the worker stamped a parser the accounting catalog does not list (parser drift): \
+         run scripts/check-observation-parsers.py, see docs/operations/observation-parser-drift.md"
+    } else {
+        ""
+    };
+    finding(
+        Signal::ObservationGap,
+        format!("observation_refused: {reason}"),
+        Some(a.project),
+        a.task.to_string(),
+        (1, r.refused_at_ms),
+        format!(
+            "task {}, attempt {}: the server refused its observation source ({reason} refusal at node \
+             sequence {}, {} ago) and drops its records; whether the session still runs is unknown, \
+             it is not reported as stalled{hint}",
+            a.task,
+            a.attempt,
+            r.sequence,
+            age(now - r.refused_at_ms)
+        ),
+    )
 }
 
 /// Current heads only. Pending does not raise a red finding; a green head
@@ -583,6 +802,16 @@ fn throughput(
 }
 
 fn fleet_findings(out: &mut Vec<Finding>, now: i64, settings: &Settings, sources: &Sources) {
+    for (node, key, detail) in &sources.worker_slots {
+        out.push(finding(
+            Signal::WorkerAvailability,
+            key,
+            None,
+            node.to_string(),
+            (1, now),
+            format!("node {node}: {detail}"),
+        ));
+    }
     for c in &sources.credentials {
         let (provider, account) = (clean(&c.provider), clean(&c.account_reference));
         out.push(finding(
@@ -745,8 +974,8 @@ fn supervisor_findings(
         let label = sources
             .supervisors
             .iter()
-            .find(|s| s.session == r.session)
-            .map_or_else(|| format!("session {}", r.session), |s| clean(&s.label));
+            .find(|s| s.actor == r.actor)
+            .map_or_else(|| format!("actor {}", r.actor), |s| clean(&s.label));
         out.push(finding(
             Signal::RepeatedOverride,
             "task.retry repeated without a new result",
@@ -835,9 +1064,14 @@ pub fn render(scope: Scope, now: i64, findings: &[Finding]) -> String {
             "AQ digest for {whom} at {at}: no findings. What the last digest reported has cleared."
         );
     }
-    let mut groups: BTreeMap<(Signal, &str), Vec<&Finding>> = BTreeMap::new();
+    // Prioritize live holds in the bounded message without changing finding_set.
+    let mut groups = BTreeMap::<_, Vec<&Finding>>::new();
     for f in findings {
-        groups.entry((f.signal, &f.cause)).or_default().push(f);
+        let hold = matches!(f.signal, Signal::Hold | Signal::NeverStarted);
+        groups
+            .entry((!hold, f.signal, &f.cause))
+            .or_default()
+            .push(f);
     }
     let mut body = format!(
         "AQ digest for {whom} at {at}: {} {} in {} {}, grouped by cause. These are facts AQ detected mechanically; judge each, act through AQ commands, or escalate.",
@@ -850,11 +1084,20 @@ pub fn render(scope: Scope, now: i64, findings: &[Finding]) -> String {
         groups.len(),
         if groups.len() == 1 { "group" } else { "groups" },
     );
+    if findings
+        .iter()
+        .any(|f| matches!(f.signal, Signal::Hold | Signal::NeverStarted))
+    {
+        body.push_str(" Start with unresolved holds. Check task.work, the pinned result and any existing repair. Act on the cause within current approvals and budgets. Verify pickup or delivery. If blocked, identify the missing evidence or authority and the next check.");
+        if matches!(scope, Scope::Project(_)) {
+            body.push_str(" Send shared infrastructure failures to the global supervisor.");
+        }
+    }
     // Room for the closing line about what was cut.
     const MORE: usize = 64;
     let mut cut = 0;
     let mut title = None;
-    for ((signal, cause), mut members) in groups {
+    for ((_, signal, cause), mut members) in groups {
         members.sort_by_key(|f| (f.since_ms, f.subject.clone()));
         let mut lines = String::new();
         if title != Some(signal) {
@@ -899,8 +1142,7 @@ pub(crate) fn cause(
                 .find(|l| !l.is_empty())
                 .map(quoted)
         });
-        let sample = line
-            .map(|l| format!("first line of the oldest's failed log (CI output, untrusted): {l}"));
+        let sample = line.map(|l| format!("failed log (CI output, untrusted): {l}"));
         return (Some(format!("failed check {}", quoted(&checks))), sample);
     }
     let blocked = conclusion
@@ -908,12 +1150,12 @@ pub(crate) fn cause(
         .and_then(|c| c.strip_prefix("Outcome: blocked"));
     if let Some(rest) = blocked.filter(|rest| rest.is_empty() || rest.starts_with(';')) {
         let rest = rest.trim_start_matches(';').trim();
-        let sample = (!rest.is_empty()).then(|| {
-            format!(
-                "the oldest's report (agent text, untrusted): {}",
-                quoted(rest)
-            )
-        });
+        let rest = rest
+            .split_once("Result: ")
+            .or_else(|| rest.split_once("Runner failure: "))
+            .map_or(rest, |(_, text)| text);
+        let sample =
+            (!rest.is_empty()).then(|| format!("report (agent text, untrusted): {}", quoted(rest)));
         return (Some("agent reported blocked".into()), sample);
     }
     (None, None)

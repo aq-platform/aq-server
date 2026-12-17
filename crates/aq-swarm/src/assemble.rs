@@ -139,7 +139,7 @@ pub struct SwarmInput {
 mod holds;
 mod machines;
 mod nodes;
-pub use holds::{history_reason, hold, launch_overdue_reasons, task_hold_reasons};
+pub use holds::{history_reason, hold, launch_overdue_reasons, sandbox_hold, task_hold_reasons};
 
 struct Built<'a> {
     key: String,
@@ -210,6 +210,7 @@ pub fn assemble(input: SwarmInput) -> Result<Swarm, TimeError> {
         waiting: SwarmWaiting {
             reasons,
             agents: Vec::new(),
+            admission_capacity: Vec::new(),
         },
     })
 }

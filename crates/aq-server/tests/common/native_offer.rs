@@ -20,10 +20,110 @@ use std::sync::{
     Arc,
     atomic::{AtomicU8, Ordering},
 };
+use std::{collections::BTreeMap, path::Path, sync::Mutex};
 use tower::ServiceExt;
 use uuid::Uuid;
 /// The commit the synthetic aq-git peer creates for every `candidate.create`.
 pub const HANDOFF_CANDIDATE: &str = "6666666666666666666666666666666666666666";
+pub const GIT_BUSY_AFTER_EXPORT: u8 = 19;
+pub const EXPIRE_EXPORT_INSPECTION: u8 = 21;
+#[derive(Default)]
+pub struct ExportJournal {
+    pub deadlines: AtomicU8,
+    pub fail_inspection_after: AtomicU8,
+    records: Mutex<BTreeMap<Uuid, ExportRecord>>,
+}
+
+struct ExportRecord {
+    payload: Value,
+    calls: usize,
+    builds: usize,
+    deadline_ms: u64,
+    result: Option<Value>,
+}
+
+impl ExportJournal {
+    pub fn counts(&self) -> (usize, usize, usize) {
+        let records = self.records.lock().unwrap();
+        (
+            records.len(),
+            records.values().map(|r| r.calls).sum(),
+            records.values().map(|r| r.builds).sum(),
+        )
+    }
+
+    fn begin(&self, id: Uuid, request: &Value) -> Option<Value> {
+        let payload = json!({"operation":request["operation"],"repository_id":request["repository_id"],
+            "expected_binding_generation":request["expected_binding_generation"],"params":request["params"]});
+        let mut records = self.records.lock().unwrap();
+        let record = records.entry(id).or_insert_with(|| ExportRecord {
+            payload: payload.clone(),
+            calls: 0,
+            builds: 0,
+            deadline_ms: request["deadline_ms"].as_u64().unwrap(),
+            result: None,
+        });
+        record.calls += 1;
+        if record.payload != payload {
+            return Some(json!({"refused":{"code":"idempotency_conflict",
+                "message":"operation ID already has another payload","details":{},"retry":"manual"}}));
+        }
+        record.result.clone()
+    }
+
+    pub fn deadline_ms(&self, id: Uuid) -> u64 {
+        self.records.lock().unwrap()[&id].deadline_ms
+    }
+
+    pub fn show(&self, id: Uuid) -> Value {
+        let records = self.records.lock().unwrap();
+        let Some(r) = records.get(&id) else {
+            return json!({"refused":{"code":"operation_not_found","message":"operation not found",
+                "details":{},"retry":"manual"}});
+        };
+        let (status, generation) = if r.result.is_some() {
+            ("complete", 2)
+        } else {
+            ("pending", 1)
+        };
+        json!({"version":1,"id":id,"status":status,"phase":"intent","generation":generation,
+            "error":null,"payload":r.payload,"result":r.result})
+    }
+
+    fn complete(&self, id: Uuid, root: &Path, producer: Uuid, request: &Value) -> Value {
+        let dir = root.join("artifacts").join(id.to_string());
+        create_git_directory(&dir);
+        let bundle = b"synthetic bytes, not a qualified Git bundle";
+        let params = &request["params"];
+        let manifest = json!({"format_version":1,"repository_id":request["repository_id"],
+            "repository_identity":"synthetic-native-repository",
+            "binding_generation":request["expected_binding_generation"],"transfer_id":id,
+            "object_format":"sha1","base":params["base"],"source":params["source"],
+            "prerequisites":[],"bundle_size":bundle.len(),"bundle_sha256":Digest::of(bundle),
+            "producer_installation_id":producer,"reference_only":false,
+            "caller_correlation":params["caller_correlation"]});
+        write_git_file(dir.join("objects.bundle"), bundle);
+        write_git_file(
+            dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        );
+        let result = json!({"artifact_handle":id,"retention_handle":id,"manifest":manifest});
+        let mut records = self.records.lock().unwrap();
+        let record = records.get_mut(&id).unwrap();
+        record.builds += 1;
+        record.result = Some(result.clone());
+        result
+    }
+}
+
+fn take_fault(counter: &AtomicU8) -> bool {
+    counter
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+        .is_ok()
+}
+
+/// Graph reports a complete context and an empty, ready blocker aggregate.
+pub const READY_WITHOUT_BLOCKERS: u8 = 20;
 pub struct Case {
     pub env: SelectionFixture,
     pub request: Poll,
@@ -31,6 +131,9 @@ pub struct Case {
     pub controlled_clock: Option<Arc<std::sync::atomic::AtomicI64>>,
     pub observation_entered: Arc<tokio::sync::Semaphore>,
     pub observation_resume: Arc<tokio::sync::Semaphore>,
+    pub refused_retention: Arc<std::sync::Mutex<Option<(Uuid, u32)>>>,
+    pub export_journal: Arc<ExportJournal>,
+    source_pins: Arc<Mutex<BTreeMap<Uuid, String>>>,
     /// A second ready task of lower priority, listed in modes 7 and 13 (and on a second page in mode 11). Mode 8 closes the task; mode 10 completes it.
     /// Modes 14-16 truncate the task's Context, which omits its 120 or more
     /// blockers: Graph's aggregate says all are complete (14), that
@@ -49,6 +152,28 @@ impl Drop for Case {
         for t in &self.tasks {
             t.abort();
         }
+    }
+}
+impl Case {
+    pub async fn pin_source(&mut self, commit: String) -> Uuid {
+        let handle = Uuid::new_v4();
+        self.source_pins
+            .lock()
+            .unwrap()
+            .insert(handle, commit.clone());
+        let config = Arc::make_mut(&mut self.env.env.state.config);
+        let profiled = Arc::make_mut(config.profiled_execution.as_mut().unwrap());
+        profiled.revision += 1;
+        let policy = &mut profiled.projects[0];
+        policy.retention_handle = handle;
+        policy.source = aq_admission::SourceSelection::Immutable {
+            object: aq_admission::ObjectId {
+                format: aq_admission::ObjectFormat::Sha1,
+                hex: commit,
+            },
+        };
+        policies::install(&self.env.env.state).await.unwrap();
+        handle
     }
 }
 /// The one incomplete blocker Graph's aggregate names for `task` in mode 15.
@@ -72,21 +197,32 @@ pub async fn setup() -> Case {
 
 /// Add one project with its own Graph workspace and task, sharing the fixture repository.
 pub async fn setup_projects(additional: Option<aq_selection::TaskLineage>) -> Case {
-    setup_with(additional, false, None).await
+    setup_with(additional, false, None, None, false).await
 }
 
 pub async fn setup_with_secondary_provider() -> Case {
-    Box::pin(setup_with(None, true, None)).await
+    Box::pin(setup_with(None, true, None, None, false)).await
 }
 
 pub async fn setup_with_task_body(body: &str) -> Case {
-    Box::pin(setup_with(None, false, Some(body))).await
+    Box::pin(setup_with(None, false, Some(body), None, false)).await
+}
+
+pub async fn setup_with_policy(policy: &str) -> Case {
+    Box::pin(setup_with(None, false, None, Some(policy), false)).await
+}
+
+#[cfg(feature = "project_environments")]
+pub async fn setup_hosted_workspace() -> Case {
+    Box::pin(setup_with(None, false, None, None, true)).await
 }
 
 async fn setup_with(
     additional: Option<aq_selection::TaskLineage>,
     secondary: bool,
     body: Option<&str>,
+    policy: Option<&str>,
+    hosted_workspace: bool,
 ) -> Case {
     let mut env = selection::selection_fixture_with_secondary(secondary).await;
     let pool = env.env.pool.clone();
@@ -239,13 +375,17 @@ async fn setup_with(
             } else if uri.path().ends_with(&format!("/nodes/{second_task}")) {
                 second
             } else if uri.path().ends_with(&format!("/nodes/{task}/readiness"))
-                && [14, 15].contains(&mode)
+                && matches!(mode, 14 | 15 | READY_WITHOUT_BLOCKERS)
             {
-                // Graph's blocker aggregate: 120 completed blockers, plus one
-                // open one in mode 15. Other modes answer no aggregate.
+                // Mode 16 deliberately falls through to the invalid response.
                 let open: Vec<Uuid> = (mode == 15).then(|| open_blocker(task)).into_iter().collect();
-                json!({"ready":open.is_empty(),"total_blockers":120 + open.len(),"satisfied_blockers":120,
+                let completed = if mode == READY_WITHOUT_BLOCKERS { 0 } else { 120 };
+                json!({"ready":open.is_empty(),"total_blockers":completed + open.len(),"satisfied_blockers":completed,
                     "unsatisfied_blocker_ids":open,"unsatisfied_blockers_truncated":false})
+            } else if uri.path().ends_with(&format!("/nodes/{task}/relationships"))
+                && mode == READY_WITHOUT_BLOCKERS
+            {
+                json!({"items":[],"next_cursor":null,"total":0})
             } else if uri.path().ends_with(&format!("/nodes/{task}/relationships"))
                 && mode == 14
             {
@@ -304,7 +444,7 @@ async fn setup_with(
         .await
         .unwrap(),
     ));
-    let policy_body = "Synthetic owner policy: scoped read and mandatory review.";
+    let policy_body = policy.unwrap_or("Synthetic owner policy: scoped read and mandatory review.");
     env.env.body["policy"] = json!({"identity":"native-test-policy","revision":"1","digest":Digest::of(policy_body.as_bytes())});
     env.env.app = aq_server::build_admin_router(env.env.state.clone());
     let (status, body) = selection::call(
@@ -320,7 +460,7 @@ async fn setup_with(
         "native-test-runtime-qualification",
         "Synthetic runtime evidence",
     );
-    let capabilities = [
+    let mut capabilities = [
         "aq.profiled-launch",
         "aq.terminal",
         "aq.harness.startup-context",
@@ -333,6 +473,15 @@ async fn setup_with(
         version: 1,
     })
     .collect::<Vec<_>>();
+    if hosted_workspace {
+        let container = aq_selection::ConfinementMode::Container.capability();
+        let capability = aq_session_protocol::Capability {
+            id: aq_admission::Text::new(container).unwrap(),
+            version: 1,
+        };
+        capabilities.push(capability.clone());
+        env.input.node.harnesses[0].capabilities.push(capability);
+    }
     let features = vec![
         Feature::ArtifactTransferV1,
         Feature::ServerMaterialV1,
@@ -383,7 +532,7 @@ async fn setup_with(
                 Some(aq_server::intelligence::config::MaterialDeliveryMode::ServerMaterialV1);
         }
     }
-    config.intelligence = Some(Arc::new(intelligence.load().unwrap()));
+    selection::replace_startup_registry(&mut config, intelligence.load().unwrap());
     let mut projects = vec![ProjectPolicy {
         project_id: env.lineage.project_id,
         enabled: true,
@@ -431,7 +580,7 @@ async fn setup_with(
     config.profiled_execution = Some(Arc::new(ProfiledConfig {
         revision: 1,
         qualified_runtimes: vec![QualifiedRuntime {
-            backend_kind: None,
+            backend_kind: hosted_workspace.then_some(aq_selection::BackendKind::DockerLocal),
             runtime: runtime.clone(),
             qualification: runtime_q,
             capabilities: capabilities.clone(),
@@ -480,13 +629,12 @@ async fn setup_with(
     assert_eq!(response.status(), 200);
     let git = env.env._dir.path().join("native-git");
     let socket = env.env._dir.path().join("native-git.sock");
-    std::fs::create_dir_all(&git).unwrap();
+    create_git_directory(&git);
     let producer = Uuid::new_v4();
-    std::fs::write(
+    write_git_file(
         git.join("format.json"),
         json!({"format_version":1,"installation_id":producer}).to_string(),
-    )
-    .unwrap();
+    );
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
     let root = git.clone();
     // Retained handles the peer created: export transfers and handoff
@@ -500,17 +648,52 @@ async fn setup_with(
     let retention_inspections = Arc::new(AtomicU8::new(0));
     let inspection_entered = observation_entered.clone();
     let inspection_resume = observation_resume.clone();
+    let refused_retention = Arc::new(std::sync::Mutex::new(None::<(Uuid, u32)>));
+    let refused_by_peer = refused_retention.clone();
+    let export_journal = Arc::new(ExportJournal::default());
+    let peer_journal = export_journal.clone();
+    let source_pins = Arc::new(Mutex::new(BTreeMap::from([(handle, "a".repeat(40))])));
+    let peer_pins = source_pins.clone();
     tasks.push(tokio::spawn(async move{use tokio::io::{AsyncBufReadExt,AsyncWriteExt,BufReader};loop{let (stream,_)=listener.accept().await.unwrap();let root=root.clone();let retained=retained.clone();let export_clock=export_clock.clone();let export_mode=export_mode.clone();
         let retention_inspections = retention_inspections.clone();
         let inspection_entered = inspection_entered.clone();
         let inspection_resume = inspection_resume.clone();
+        let refused_by_peer = refused_by_peer.clone();
+        let journal = peer_journal.clone();
+        let pins = peer_pins.clone();
         tokio::spawn(async move{
-        let mut reader=BufReader::new(stream);let mut line=vec![];reader.read_until(b'\n',&mut line).await.unwrap();let r:Value=serde_json::from_slice(&line).unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = Vec::new();
+        reader.read_until(b'\n',&mut line).await.unwrap();
+        // A sibling owner can refuse after this connection opens, before a
+        // complete observation request is sent.
+        if line.last() != Some(&b'\n') {
+            return;
+        }
+        let r: Value = serde_json::from_slice(&line).unwrap();
+        let refused_handle = r["operation"] == "retention.inspect"
+            && refused_by_peer.lock().unwrap().as_mut().is_some_and(|(id, count)| {
+                let matches = r["params"]["handle_id"] == json!(id);
+                *count += u32::from(matches);
+                matches
+            });
+        let export_inspection = r["operation"] == "retention.inspect"
+            && r["request_id"].as_str().is_some_and(|id| id.starts_with("profiled-retention-"));
+        // Fail every linked-export inspection in mode 17, or just the first in mode 18.
+        let fail_inspection = export_inspection
+            && (journal.fail_inspection_after
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)) == Ok(1)
+                || export_mode.load(Ordering::SeqCst) == 17
+                || export_mode.compare_exchange(18, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok());
+        if export_inspection
+            && export_mode.compare_exchange(EXPIRE_EXPORT_INSPECTION, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+        {
+            export_clock.fetch_add(30_000, Ordering::SeqCst);
+        }
         // The first observation verifies the export; the second fences the
         // assembled offer after its final selection and before publication.
         if export_mode.load(Ordering::SeqCst) == 13
-            && r["operation"] == "retention.inspect"
-            && r["request_id"].as_str().is_some_and(|id| id.starts_with("profiled-retention-"))
+            && export_inspection
             && retention_inspections.fetch_add(1, Ordering::SeqCst) == 1
         {
             inspection_entered.add_permits(1);
@@ -521,9 +704,44 @@ async fn setup_with(
             "repo.show"=>json!({"repository_id":repository,"binding_generation":1,"identity":"synthetic-native-repository","mode":"central","object_format":"sha1"}),
             "repo.retain_ref"=>json!({"ref":r["params"]["ref"],"head":{"algorithm":"sha1","hex":"a".repeat(40)},"retention_handle":handle,"synced_at_ms":export_clock.load(Ordering::SeqCst)}),
             "repo.observation"=>{let at=export_clock.load(Ordering::SeqCst);json!({"observation_id":Uuid::new_v4(),"started_at_ms":at-1,"completed_at_ms":at,"binding_generation":1,"covered_refs":["refs/heads/main"],"last_refresh_error":null,"refs":{"refs/heads/main":"a".repeat(40)}})},
-            "inspect"=>{let hex=if r["params"]["oid"]["hex"]==HANDOFF_CANDIDATE{HANDOFF_CANDIDATE.to_owned()}else{"a".repeat(40)};json!({"oid":{"algorithm":"sha1","hex":hex},"tree":{"algorithm":"sha1","hex":"b".repeat(40)}})},
-            "retention.inspect"=>{let id=r["params"]["handle_id"].as_str().unwrap();if id==handle.to_string(){json!({"version":1,"id":handle,"repository_id":repository,"binding_generation":1,"generation":1,"state":"active","refs":[{"name":"refs/aq-git/checkpoints/synthetic","oid":"a".repeat(40)}],"release_operation":null,"release_reason":null})}else if let Some((true,oid))=retained.lock().unwrap().get(id).cloned(){json!({"version":1,"id":id,"repository_id":repository,"binding_generation":1,"generation":1,"state":"active","refs":[{"name":format!("refs/aq-git/candidates/{id}/prefix/0"),"oid":oid}],"release_operation":null,"release_reason":null})}else{let oid=retained.lock().unwrap().get(id).map_or_else(||"a".repeat(40),|(_,oid)|oid.clone());json!({"version":1,"id":id,"repository_id":repository,"binding_generation":1,"generation":1,"resource":"transfer","refs":[{"name":format!("refs/aq-git/transfers/{id}"),"oid":oid}],"state":"active","dependencies":[],"release_operation":null,"release_reason":null})}},
-            "artifact.export"=>{if export_mode.load(Ordering::SeqCst)==9 {export_clock.fetch_add(16000,Ordering::SeqCst);}let op=r["operation_id"].as_str().unwrap();retained.lock().unwrap().insert(op.to_owned(),(false,r["params"]["base"]["hex"].as_str().unwrap().to_owned()));let dir=root.join("artifacts").join(op);std::fs::create_dir_all(&dir).unwrap();let bundle=b"synthetic bytes, not a qualified Git bundle";let manifest=json!({"format_version":1,"repository_id":repository,"repository_identity":"synthetic-native-repository","binding_generation":1,"transfer_id":op,"object_format":"sha1","base":r["params"]["base"],"source":r["params"]["source"],"prerequisites":[],"bundle_size":bundle.len(),"bundle_sha256":Digest::of(bundle),"producer_installation_id":producer,"reference_only":false,"caller_correlation":r["params"]["caller_correlation"]});std::fs::write(dir.join("objects.bundle"),bundle).unwrap();std::fs::write(dir.join("manifest.json"),serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();json!({"artifact_handle":op,"retention_handle":op,"manifest":manifest})},
+            "inspect" if export_mode.load(Ordering::SeqCst) == GIT_BUSY_AFTER_EXPORT
+                && !retained.lock().unwrap().is_empty() =>
+                json!({"refused":{"code":"overloaded","message":"Git reads busy","details":{},"retry":"safe_same_operation"}}),
+            "inspect" => {
+                let oid = r["params"]["oid"]["hex"].as_str().unwrap();
+                let hex = if oid == HANDOFF_CANDIDATE || pins.lock().unwrap().values().any(|pin| pin == oid) {
+                    oid.to_owned()
+                } else {
+                    "a".repeat(40)
+                };
+                json!({"oid":{"algorithm":"sha1","hex":hex},"tree":{"algorithm":"sha1","hex":"b".repeat(40)}})
+            },
+            "retention.inspect" if fail_inspection => json!({"refused":{"code":"overloaded",
+                "message":"private peer reply detail","details":{},"retry":"safe_same_operation"}}),
+            "retention.inspect" if refused_handle => json!({"refused":{"code":"unavailable","message":"private peer reply detail","retry":"same_operation"}}),
+            "retention.inspect"=>{let id=r["params"]["handle_id"].as_str().unwrap();if let Some(oid)=id.parse::<Uuid>().ok().and_then(|id| pins.lock().unwrap().get(&id).cloned()){json!({"version":1,"id":id,"repository_id":repository,"binding_generation":1,"generation":1,"state":"active","refs":[{"name":"refs/aq-git/checkpoints/synthetic","oid":oid}],"release_operation":null,"release_reason":null})}else if let Some((true,oid))=retained.lock().unwrap().get(id).cloned(){json!({"version":1,"id":id,"repository_id":repository,"binding_generation":1,"generation":1,"state":"active","refs":[{"name":format!("refs/aq-git/candidates/{id}/prefix/0"),"oid":oid}],"release_operation":null,"release_reason":null})}else{let oid=retained.lock().unwrap().get(id).map_or_else(||"a".repeat(40),|(_,oid)|oid.clone());json!({"version":1,"id":id,"repository_id":repository,"binding_generation":1,"generation":1,"resource":"transfer","refs":[{"name":format!("refs/aq-git/transfers/{id}"),"oid":oid}],"state":"active","dependencies":[],"release_operation":null,"release_reason":null})}},
+            "artifact.export" => {
+                let id = serde_json::from_value(r["operation_id"].clone()).unwrap();
+                if let Some(replay) = journal.begin(id, &r) {
+                    replay
+                } else if take_fault(&journal.deadlines) {
+                    inspection_entered.add_permits(1);
+                    tokio::time::timeout(std::time::Duration::from_secs(10), inspection_resume.acquire())
+                        .await.expect("resume export deadline").unwrap().forget();
+                    json!({"refused":{"code":"deadline_exceeded",
+                        "message":"request deadline expired waiting for coordination",
+                        "details":null,"retry":"safe_same_operation"}})
+                } else {
+                    if export_mode.load(Ordering::SeqCst) == 9 {
+                        export_clock.fetch_add(16000,Ordering::SeqCst);
+                    }
+                    retained.lock().unwrap().insert(id.to_string(),
+                        (false,r["params"]["base"]["hex"].as_str().unwrap().to_owned()));
+                    journal.complete(id, &root, producer, &r)
+                }
+            },
+            "operation.show" => journal.show(serde_json::from_value(
+                r["params"]["target_operation_id"].clone()).unwrap()),
             // Spec 0007 S7: the predecessor's saved checkpoint becomes a ready candidate.
             "candidate.create"=>{let op=r["operation_id"].clone();retained.lock().unwrap().insert(op.as_str().unwrap().to_owned(),(true,HANDOFF_CANDIDATE.to_owned()));json!({"candidate_id":op,"state":"ready","candidate":{"algorithm":"sha1","hex":HANDOFF_CANDIDATE},"clean_prefix":{"algorithm":"sha1","hex":HANDOFF_CANDIDATE},"retention_handle":op,"conflict_step":null,"conflicting_paths":[],"conflict_path_count":0,"conflict_paths_truncated":false})},
             // Spec 0016 §5.1: a branch of the fake git-HTTP repository
@@ -534,7 +752,11 @@ async fn setup_with(
             "ref.delete"=>{assert_eq!(r["params"]["remote"],false,"{r}");let bare=root.join("git-http-repositories").join(repository.to_string());let name=r["params"]["ref"].as_str().unwrap();let had=std::process::Command::new("git").arg("-C").arg(&bare).args(["rev-parse","--verify","-q",name]).output().unwrap().status.success();if had{assert!(std::process::Command::new("git").arg("-C").arg(&bare).args(["update-ref","-d",name]).status().unwrap().success());}let outcome=if had{"deleted"}else{"already_absent"};json!({"outcome":outcome,"ref":name,"old":null,"remote":{"requested":false,"outcome":"not_requested"},"local":{"outcome":outcome},"acknowledged_at":"2026-01-01T00:00:00Z"})},
             other=>panic!("unexpected private Git operation {other}"),
         };
-        let mut response=match result.get("refused") {Some(error)=>json!({"protocol_version":1,"request_id":r["request_id"],"ok":false,"error":error}),None=>json!({"protocol_version":1,"request_id":r["request_id"],"ok":true,"result":result})};if let Some(op)=r.get("operation_id"){response["operation_id"]=op.clone();}let mut bytes=serde_json::to_vec(&response).unwrap();bytes.push(b'\n');if let Err(error)=reader.into_inner().write_all(&bytes).await {
+        let mut response=match result.get("refused") {Some(error)=>json!({"protocol_version":1,"request_id":r["request_id"],"ok":false,"error":error}),None=>json!({"protocol_version":1,"request_id":r["request_id"],"ok":true,"result":result})};if let Some(op)=r.get("operation_id"){response["operation_id"]=op.clone();
+            if r["operation"] == "artifact.export" {
+                response["operation_state"] = journal.show(serde_json::from_value(op.clone()).unwrap())["status"].clone();
+            }
+        }let mut bytes=serde_json::to_vec(&response).unwrap();bytes.push(b'\n');if let Err(error)=reader.into_inner().write_all(&bytes).await {
             // A real refusal cancels sibling observations and closes its UDS.
             // Expected cancellation is not a successful response or peer panic.
             assert!(matches!(error.kind(),std::io::ErrorKind::BrokenPipe|std::io::ErrorKind::ConnectionReset),"unexpected synthetic Git response failure");
@@ -576,6 +798,9 @@ async fn setup_with(
         controlled_clock: None,
         observation_entered,
         observation_resume,
+        refused_retention,
+        export_journal,
+        source_pins,
         second_task,
         metadata,
         graph_url: format!("http://{addr}"),
@@ -712,6 +937,28 @@ pub async fn post_retrying(
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
 }
+// The source reader checks every member of the simulated Git installation.
+fn create_git_directory(path: &std::path::Path) {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .unwrap();
+}
+
+fn write_git_file(path: std::path::PathBuf, bytes: impl AsRef<[u8]>) {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .unwrap();
+    file.write_all(bytes.as_ref()).unwrap();
+}
+
 pub async fn poll(c: &Case) -> (axum::http::StatusCode, Value) {
     let r = post(
         &c.env.env.state,
@@ -731,7 +978,11 @@ pub async fn poll(c: &Case) -> (axum::http::StatusCode, Value) {
 /// Until then the slot is taken, so a further poll starts no assembly of its own.
 /// A test that reads such a record after a poll, or counts polls, waits here first.
 pub async fn assembled(c: &Case) {
-    while aq_machine_control::offer_assembly::enter(c.env.env.node, 1).is_none() {
+    assembled_in_slot(c, 1).await;
+}
+
+pub async fn assembled_in_slot(c: &Case, slot: u32) {
+    while aq_machine_control::offer_assembly::enter(c.env.env.node, slot).is_none() {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
 }

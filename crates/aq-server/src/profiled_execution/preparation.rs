@@ -113,9 +113,8 @@ pub(super) async fn locked(
     let decision: Decision = serde_json::from_value(raw).map_err(|_| refused())?;
     resolver::fence_for_preparation(state, tx, &decision, binding).await?;
     let selection = decision.outcome.resolved.ok_or_else(|| refused())?;
-    if offer.manifest.credentials.len() != 1
-        || offer.manifest.credentials[0].credential_profile != selection.choice.credential_profile
-        || offer.manifest.credentials[0].purpose.as_str() != "model-authentication"
+    if offer.manifest.credentials != selection.choice.manifest_credentials()
+        || aq_admission::local_ollama(&offer.manifest) != selection.choice.is_local_ollama()
     {
         return Err(refused());
     }
@@ -338,7 +337,7 @@ async fn issue_material(
     expiry: u64,
     backend_kind: Option<aq_selection::BackendKind>,
 ) -> Result<MaterialLease, AppError> {
-    let registry = state.config.intelligence.clone().ok_or_else(|| refused())?;
+    let registry = state.intelligence().ok_or_else(|| refused())?;
     let selection = selection.clone();
     let binding = binding.clone();
     let head = super::login_refresh::newest_source(

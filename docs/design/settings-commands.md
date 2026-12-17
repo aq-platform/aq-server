@@ -133,7 +133,7 @@ G can reach through the bridge. No P can reach any of these routes by command.
 | Default slots for new nodes | `node_slot_default` (singleton) | Revision, compare-and-swap. Shares `worker_setting_operations` | **none** (same route, `default/node-slots`) | `global.workers.default_slots` |
 | Owner availability switch | `owner_availability` (singleton, generation) | Generation plus operation ID | action `swarm.availability.set` | `global.availability` |
 | Notification routes (recipient, endpoint key, enabled, retry policy, project or workspace scope) | `notification_routes` (≤128) | `expected_revision + 1`. `notification_operations` | **none** in the catalog; `aq-notify route` CLI; owner role only | `global.notifications.routes.<route_id>` |
-| Supervisors: enabled, intelligence level and candidate | `supervisor_controls` (per conversation; `approved_by`) | Integer revision. `supervisor_control_operations` (≤4096) | `supervisor.list`, `supervisor.set` | `global.supervisors.<conversation_id>`, and `project.<id>.supervisor` for a project supervisor |
+| Supervisors: enabled, intelligence level and candidate | `supervisor_controls` (per conversation; `approved_by`) | Integer revision. `supervisor_control_operations` keyed by operation ID | `supervisor.list`, `supervisor.set` | `global.supervisors.<conversation_id>`, and `project.<id>.supervisor` for a project supervisor |
 | Credentials registry: credential profiles, versions, `needs_reload` | `intelligence_registry`, `intelligence_credential_definitions`, `credential_material_revisions` (digests only), `credential_login_states` | Config revision; material versions | `intelligence.registry.show`, `provider.accounts`; `provider.credential.reload`, `.report_rejection` | `global.credentials.<profile>`: **presence only** (§6.4) |
 
 ### 3.3 Project settings
@@ -151,7 +151,8 @@ These stay where they are and get no key:
 
 - **Controls.** These are actions with a reason and side effects, not
   configuration, so they keep their commands:
-  - project: `project.pause`, `project.resume`, `project.disable`
+  - project: `project.pause`, `project.resume`, `project.disable`,
+    `project.delete`
   - machines: `worker.start`, `worker.stop`, `worker.drain`
   - server: `server.restart`, `server.deploy`
   - supervisors: `supervisor.restart`

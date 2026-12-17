@@ -48,6 +48,7 @@ pub async fn run(path: &Path) -> Result<()> {
         }
     }
     // Retain proof and revoke even if a database outage overlaps shutdown.
+    let mut reported = None;
     loop {
         match holds_lease(&mut lease, &database_url, &lease_key).await {
             Ok(true) => (),
@@ -57,10 +58,19 @@ pub async fn run(path: &Path) -> Result<()> {
                 continue;
             }
         }
-        match controller.stop(now()).await {
-            Ok(true) => return Ok(()),
-            _ => tokio::time::sleep(Duration::from_millis(750)).await,
+        if matches!(controller.stop(now()).await, Ok(true)) {
+            return Ok(());
         }
+        // Each new obstacle is printed once: process IDs and fixed text only.
+        let pending = controller.stop_pending().map(str::to_owned);
+        if pending.is_some() && pending != reported {
+            eprintln!(
+                "Supervisor stop waiting: {}",
+                pending.as_deref().unwrap_or_default()
+            );
+        }
+        reported = pending;
+        tokio::time::sleep(Duration::from_millis(750)).await;
     }
 }
 fn now() -> u64 {

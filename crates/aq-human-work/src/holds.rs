@@ -14,8 +14,18 @@ pub async fn holding_executions(
     }
     let rows = sqlx::query(
         "SELECT e.task_id,e.attempt_id,e.session_id,e.node_id,COALESCE(h.state->>'status',e.state->>'status','unknown') AS status, \
-         (SELECT max(o.recorded_at_ms) FROM observation_events o WHERE o.attempt_id=e.attempt_id) AS last_event_at_ms \
+         COALESCE((e.state#>>'{offer,binding,assignment_generation}')::BIGINT,(e.state#>>'{offer,attempt,generation}')::BIGINT) AS assignment_generation, \
+         (SELECT max(o.recorded_at_ms) FROM observation_events o WHERE o.attempt_id=e.attempt_id) AS last_event_at_ms, \
+         CASE WHEN q.reason='harness_silence' THEN q.held || jsonb_build_object( \
+            'reason',q.reason,'detected_at_ms',q.created_at_ms,'stop',h.state->'stop', \
+            'retention',h.state->'retention','retained_commit',COALESCE( \
+                (SELECT p.head FROM delivery_pushed_results p WHERE p.attempt_id=e.attempt_id \
+                 AND 'aq.git-task-ref/'||p.report_id::text=h.state#>>'{retention,receipt,id}'), \
+                (SELECT t.receipt#>>'{source,hex}' FROM source_transfers t WHERE t.attempt_id=e.attempt_id \
+                 AND t.state='retained' AND 'aq.git-import-receipt/'||t.import_operation_id::text=h.state#>>'{retention,receipt,id}') \
+            )) END AS stall \
          FROM execution_attempts e LEFT JOIN profiled_authority_hot h USING(attempt_id) \
+         LEFT JOIN stall_quarantines q USING(attempt_id) \
          WHERE e.task_id=ANY($1) AND e.kind='profiled_v1' AND e.holds_task \
          AND e.state->'offer'->'manifest'->'bindings'->>'project_id'=$2 \
          ORDER BY e.task_id,e.attempt_id LIMIT 65",
@@ -26,6 +36,10 @@ pub async fn holding_executions(
     .await?;
     // Spec 0014 §7.1: what each attempt ran with, from its own record.
     let ran_with = aq_role_settings::attempts::ran_with_rows(pool, &rows).await;
+    let ids = rows.iter().map(|row| row.try_get("attempt_id"));
+    let services =
+        crate::service_provisioning::by_attempt(pool, &ids.collect::<Result<Vec<Uuid>, _>>()?)
+            .await?;
     rows.iter()
         .map(|row| {
             let attempt: Uuid = row.try_get("attempt_id")?;
@@ -38,9 +52,18 @@ pub async fn holding_executions(
                 // none yet), so a hung launch can be told from a quiet run.
                 "node_id": row.try_get::<Uuid, _>("node_id")?,
                 "last_event_at_ms": row.try_get::<Option<i64>, _>("last_event_at_ms")?,
+                // The launch binding's generation: what `result.delivery.ancestry` and
+                // `result.delivery.merged` name for this attempt's result.
+                "assignment_generation": row.try_get::<Option<i64>, _>("assignment_generation")?,
             });
+            if let Some(stall) = row.try_get::<Option<Value>, _>("stall")? {
+                execution["stall"] = stall;
+            }
             if let Some(summary) = ran_with.get(&attempt) {
                 execution["ran_with"] = json!(summary);
+            }
+            if let Some(reports) = services.get(&attempt) {
+                execution["service_provisioning"] = reports.clone();
             }
             Ok(execution)
         })
@@ -143,10 +166,20 @@ pub async fn recorded_hold(
     project: Uuid,
     task: Uuid,
     current: Option<&aq_machine_control::holds::Current>,
+    execution: &Value,
 ) -> Option<Value> {
     let h = current?;
     let phrase = aq_machine_control::holds::phrase(&h.reason);
-    let shown = task_hold(h.attempt_id, &h.status, &h.reason, &phrase);
+    let mut shown = task_hold(h.attempt_id, &h.status, &h.reason, &phrase);
+    if h.reason == "stall_quarantined"
+        && execution["stall"]["reason"] == "harness_silence"
+        && execution["stall"]["task_claim"] == json!(h.attempt_id)
+    {
+        shown["code"] = json!("harness_silence");
+        shown["message"] = json!(
+            "AQ requested a stop after the harness went silent. The attempt still holds the task. An explicit retry can proceed once AQ verifies the stop, retained source and quiescent effects."
+        );
+    }
     if aq_machine_control::holds::is_budget_hold(&h.reason)
         && let Some(evidence) = delivery::budget_evidence(pool, project, task, h.attempt_id).await
     {
@@ -177,10 +210,16 @@ pub fn task_hold(attempt_id: Uuid, status: &str, code: &str, phrase: &str) -> Va
 
 /// A delivery hold has a result and reason even after the playbook has ended.
 pub fn delivery_hold(hold: &Hold, result: Uuid, reason: &str, evidence: Option<&str>) -> Value {
+    use aq_playbook_domain::delivery_decisions::{ACTORLESS_LINEAGE, OWNER_DRAFT};
     let why = match reason {
+        OWNER_DRAFT => "the task branch has an owner draft pull request",
+        ACTORLESS_LINEAGE => "the attempt is a retry without an owner or supervisor action",
         "returns_exhausted" => "the delivery playbook reached its repair-return limit",
         "publish_conflict" => "the forge branch could not be published under the recorded lease",
         "publication_stuck" => "the host stopped retrying a publication it could not prove or send",
+        "publication_refused" => {
+            "the host stopped a publication refused before dispatch the Settings-bounded number of times"
+        }
         _ => "the delivery playbook held the recorded result",
     };
     let mut shown = task_hold(
@@ -190,7 +229,13 @@ pub fn delivery_hold(hold: &Hold, result: Uuid, reason: &str, evidence: Option<&
         &format!("{why} for result {result}"),
     );
     shown["result_id"] = json!(result);
-    if reason == "returns_exhausted" {
+    if matches!(reason, OWNER_DRAFT | ACTORLESS_LINEAGE) {
+        shown["blocker_owner"] = json!("project_owner");
+        shown["wake_condition"] = json!("owner_retry_authorized");
+        shown["message"] = json!(format!(
+            "Delivery is holding result {result} because {why}. The project owner or a supervisor can authorize a retry or request publication of this result."
+        ));
+    } else if reason == "returns_exhausted" {
         shown["blocker_owner"] = json!("project_owner");
         shown["wake_condition"] = json!("owner_retry_authorized");
         shown["message"] = json!(format!(
@@ -200,7 +245,13 @@ pub fn delivery_hold(hold: &Hold, result: Uuid, reason: &str, evidence: Option<&
         shown["blocker_owner"] = json!("project_owner");
         shown["wake_condition"] = json!("owner_publication_redispatch");
         shown["message"] = json!(format!(
-            "Delivery stopped retrying the publication of result {result}: its dispatch was refused as reconciliation_required the Settings-bounded number of times (delivery-limits.publication_refusal_limit) and AQ could not prove the push never landed. Inspect it with result.publication.show; the owner or the global supervisor can run result.publication.redispatch for this result to push the same commit once more under the recorded lease."
+            "Delivery stopped retrying the publication of result {result}: its dispatch was refused as reconciliation_required the Settings-bounded number of times (delivery-limits.publication_refusal_limit) and AQ could not prove the push never landed. Inspect it with result.publication.show. The owner, global supervisor or project supervisor can run result.publication.redispatch for this result to publish the same commit once more under the recorded lease."
+        ));
+    } else if reason == "publication_refused" {
+        shown["blocker_owner"] = json!("project_owner");
+        shown["wake_condition"] = json!("owner_publication_redispatch");
+        shown["message"] = json!(format!(
+            "Delivery stopped the publication of result {result}: it was refused before dispatch with the same reason the Settings-bounded number of times (delivery-limits.publication_refusal_limit), and the result is no longer announced. Inspect it with result.publication.show. The owner, global supervisor or project supervisor can run result.publication.redispatch for this result to lift the hold and publish it again."
         ));
     } else if reason == "publish_conflict" {
         shown["blocker_owner"] = json!("repository_maintainer");
@@ -390,7 +441,11 @@ pub async fn owner_retry_wait(pool: &PgPool, project: Uuid, task: Uuid) -> Optio
             refusal.as_deref(),
         );
     }
-    let (owner, wake, message) = match (owner_available, reason.as_deref()) {
+    let gap = reason
+        .as_deref()
+        .and_then(aq_machine_control::failed_checkpoint::Gap::from_code)
+        .filter(|_| owner_available);
+    let waiting = match (owner_available, reason.as_deref()) {
         (false, _) => (
             "project_owner",
             "original_retry_authority_restored",
@@ -422,6 +477,8 @@ pub async fn owner_retry_wait(pool: &PgPool, project: Uuid, task: Uuid) -> Optio
             "AQ will resume the original retry approval at its scheduled check.",
         ),
     };
+    let (owner, wake, message) =
+        gap.map_or(waiting, aq_machine_control::failed_checkpoint::Gap::explain);
     Some(
         json!({"code":"owner_retry_pending","operation_id":operation,"attempt_id":predecessor,
         "hold_reason":reason,"message":message,"blocker_owner":owner,
@@ -438,10 +495,21 @@ pub(crate) fn retry_escalation(
     refusal: Option<&str>,
 ) -> Option<Value> {
     (disposition == "rejected" && refusal == Some("owner_retry_evidence_wait_expired")).then(|| {
+        // A failed checkpoint's missing proof stays named, with who acts on it, within the
+        // 512-character message bound.
+        let message = match reason
+            .as_deref()
+            .and_then(aq_machine_control::failed_checkpoint::Gap::from_code)
+        {
+            Some(gap) => {
+                let (owner, _, next) = gap.explain();
+                format!("The owner retry expired; the original attempt still holds the task and another approval alone cannot resolve it. Missing proof ({owner}): {next}")
+            }
+            None => "The owner retry expired before the original attempt's evidence could be reconciled. The AQ operator must review its stopped result, effects and source retention, including any Graph completion conflict. The original attempt still holds the task; another retry approval alone cannot resolve missing evidence.".to_owned(),
+        };
         json!({"code":"owner_retry_evidence_wait_expired","operation_id":operation,
             "attempt_id":predecessor,"hold_reason":reason,"blocker_owner":"aq_operator",
-            "wake_condition":"original_retry_evidence_reviewed",
-            "message":"The owner retry expired before the original attempt's evidence could be reconciled. The AQ operator must review its stopped result, effects and source retention, including any Graph completion conflict. The original attempt still holds the task; another retry approval alone cannot resolve missing evidence."})
+            "wake_condition":"original_retry_evidence_reviewed","message":message})
     })
 }
 

@@ -4,14 +4,8 @@ use crate::protocol::{ErrorCode, valid_commit};
 use std::path::Path;
 use tokio::process::Command;
 
-/// Whether `commit` is `main_ref` or one of its ancestors. `fetch` first
-/// updates `origin`, so a commit merged a moment ago is known.
-pub async fn is_on_main(
-    repository: &Path,
-    main_ref: &str,
-    commit: &str,
-    fetch: bool,
-) -> Result<(), ErrorCode> {
+/// Whether `commit` is at or behind the freshly fetched `origin` branch.
+pub async fn is_on_main(repository: &Path, main_ref: &str, commit: &str) -> Result<(), ErrorCode> {
     if !valid_commit(commit) {
         return Err(ErrorCode::InvalidCommit);
     }
@@ -28,12 +22,32 @@ pub async fn is_on_main(
             .kill_on_drop(true);
         command
     };
-    if fetch {
-        // A failed fetch is not a refusal: the commit may already be known.
-        let _ = git(&["fetch", "--quiet", "origin"]).status().await;
+    let branch = main_ref
+        .strip_prefix("refs/remotes/origin/")
+        .or_else(|| main_ref.strip_prefix("origin/"))
+        .or_else(|| main_ref.strip_prefix("refs/heads/"))
+        .unwrap_or(main_ref);
+    let tracking_ref = format!("refs/remotes/origin/{branch}");
+    let refspec = format!("+refs/heads/{branch}:{tracking_ref}");
+    // Specify both refs so a narrow or mirror clone's fetch mapping cannot
+    // leave the ancestry check pointed at a stale ref.
+    let fetched = git(&[
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "--refmap=",
+        "origin",
+        &refspec,
+    ])
+    .status()
+    .await
+    .map_err(|_| ErrorCode::FetchFailed)?;
+    if !fetched.success() {
+        return Err(ErrorCode::FetchFailed);
     }
     let known = format!("{commit}^{{commit}}");
-    let on_main = git(&["merge-base", "--is-ancestor", &known, main_ref])
+    let on_main = git(&["merge-base", "--is-ancestor", &known, &tracking_ref])
         .status()
         .await
         .map_err(|_| ErrorCode::NotOnMain)?;
@@ -62,38 +76,74 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_ancestors_of_main_pass() {
+    async fn refreshes_stale_origin_main_before_checking_ancestors() {
+        let forge = tempfile::tempdir().unwrap();
+        let upstream = forge.path();
+        git(upstream, &["init", "--quiet", "-b", "main"]);
+        git(
+            upstream,
+            &["commit", "--quiet", "--allow-empty", "-m", "one"],
+        );
+        let one = git(upstream, &["rev-parse", "HEAD"]);
+        git(upstream, &["checkout", "--quiet", "-b", "side"]);
+        git(
+            upstream,
+            &["commit", "--quiet", "--allow-empty", "-m", "side"],
+        );
+        let side = git(upstream, &["rev-parse", "HEAD"]);
+        git(upstream, &["checkout", "--quiet", "main"]);
+
+        let checkout = tempfile::tempdir().unwrap();
+        let path = checkout.path();
+        git(path, &["clone", "--quiet", upstream.to_str().unwrap(), "."]);
+        git(
+            path,
+            &[
+                "config",
+                "remote.origin.fetch",
+                "+refs/heads/side:refs/remotes/origin/side",
+            ],
+        );
+        git(
+            upstream,
+            &["commit", "--quiet", "--allow-empty", "-m", "two"],
+        );
+        let two = git(upstream, &["rev-parse", "HEAD"]);
+
+        let main_ref = "refs/remotes/origin/main";
+        assert_eq!(git(path, &["rev-parse", main_ref]), one);
+        assert_eq!(is_on_main(path, main_ref, &two).await, Ok(()));
+        assert_eq!(git(path, &["rev-parse", main_ref]), two);
+        assert_eq!(is_on_main(path, "origin/main", &one).await, Ok(()));
+        assert_eq!(
+            is_on_main(path, "main", &side).await,
+            Err(ErrorCode::NotOnMain)
+        );
+        assert_eq!(
+            is_on_main(path, main_ref, &"0".repeat(40)).await,
+            Err(ErrorCode::NotOnMain)
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_failure_refuses_even_a_cached_ancestor() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path();
         git(path, &["init", "--quiet", "-b", "main"]);
         git(path, &["commit", "--quiet", "--allow-empty", "-m", "one"]);
         let one = git(path, &["rev-parse", "HEAD"]);
-        git(path, &["commit", "--quiet", "--allow-empty", "-m", "two"]);
-        let two = git(path, &["rev-parse", "HEAD"]);
-        git(path, &["checkout", "--quiet", "-b", "side", &one]);
-        git(path, &["commit", "--quiet", "--allow-empty", "-m", "side"]);
-        let side = git(path, &["rev-parse", "HEAD"]);
+        git(path, &["update-ref", "refs/remotes/origin/main", &one]);
 
-        assert_eq!(is_on_main(path, "main", &one, false).await, Ok(()));
-        assert_eq!(is_on_main(path, "main", &two, false).await, Ok(()));
-        assert_eq!(
-            is_on_main(path, "main", &side, false).await,
-            Err(ErrorCode::NotOnMain)
-        );
-        assert_eq!(
-            is_on_main(path, "main", &"0".repeat(40), false).await,
-            Err(ErrorCode::NotOnMain)
-        );
         for bad in ["main", "HEAD~1", "--all", &one[..12]] {
             assert_eq!(
-                is_on_main(path, "main", bad, false).await,
+                is_on_main(path, "origin/main", bad).await,
                 Err(ErrorCode::InvalidCommit),
                 "{bad}"
             );
         }
         assert_eq!(
-            is_on_main(&path.join("missing"), "main", &one, false).await,
-            Err(ErrorCode::NotOnMain)
+            is_on_main(path, "origin/main", &one).await,
+            Err(ErrorCode::FetchFailed)
         );
     }
 }

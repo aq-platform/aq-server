@@ -200,6 +200,7 @@ async fn configure_native_inventory(
                 kind: Default::default(),
                 allowed_backends: aq_selection::default_allowed_backends(),
                 credential: AuthorizedCredential {
+                    kind: Default::default(),
                     profile: choice.credential_profile.clone(),
                     provider: choice.provider.clone(),
                     account_reference: choice.account_reference.clone(),
@@ -214,6 +215,7 @@ async fn configure_native_inventory(
                 allow_enrolled_nodes: false,
                 secret_file: Some(path.to_path_buf()),
                 delivery_mode: Some(MaterialDeliveryMode::ServerMaterialV1),
+                local_endpoint: false,
             }],
             qualified_harnesses: vec![],
         }

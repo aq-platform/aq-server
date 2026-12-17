@@ -103,7 +103,7 @@ impl Runtime {
     fn git_wait(&self) -> Duration {
         Duration::from_millis(self.config.git_deadline_ms + 5_000)
     }
-    pub(crate) fn bulk(&self) -> &Semaphore {
+    pub fn bulk(&self) -> &Semaphore {
         &self.bulk
     }
 }
@@ -134,6 +134,14 @@ pub fn machine_routes(state: AppState) -> Router<AppState> {
 pub fn admin_routes() -> Router<AppState> {
     Router::new()
         .route("/api/source-bases/provision", post(provision_base))
+        .route(
+            "/api/projects/{project}/source-transfers/{transfer}",
+            get(finalize::observe),
+        )
+        .route(
+            "/api/projects/{project}/source-transfers/{transfer}/reconcile",
+            post(finalize::reconcile),
+        )
         .layer(DefaultBodyLimit::max(16384))
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -170,17 +178,30 @@ fn chunk_size() -> usize {
 mod base;
 mod confirmation;
 mod finalize;
+mod reconciliation;
 use aq_delivery::source_transport::{GitManifest, RetentionRecord, successful_reply};
 mod upload;
 use base::{base_download, base_status, provision_base};
-pub(crate) use confirmation::first_confirmed_locked;
 pub use confirmation::{RecordedSourceConfirmation, load_confirmed_locked};
+pub(crate) use confirmation::{first_confirmed_locked, first_for_report_locked};
 use finalize::finalize;
 use upload::{begin, chunk, status};
 
 // Legacy export and import use the same bounded wire protocol. Callers choose
 // the fixed operation and turn uncertain outcomes into their original retry response.
 async fn artifact_exchange(rt: &Runtime, request: &Value) -> anyhow::Result<Value> {
+    let reply = git_reply(rt, request).await?;
+    anyhow::ensure!(
+        successful_reply(&reply, &request["request_id"])
+            && reply["operation_id"] == request["operation_id"],
+        "unconfirmed aq-git artifact operation"
+    );
+    reply
+        .get("result")
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("missing aq-git artifact result"))
+}
+async fn git_reply(rt: &Runtime, request: &Value) -> anyhow::Result<Value> {
     let mut stream = tokio::net::UnixStream::connect(&rt.config.git_socket).await?;
     let mut bytes = serde_json::to_vec(request)?;
     bytes.push(b'\n');
@@ -194,16 +215,7 @@ async fn artifact_exchange(rt: &Runtime, request: &Value) -> anyhow::Result<Valu
         frame.len() <= 1024 * 1024 && frame.last() == Some(&b'\n'),
         "invalid aq-git artifact frame"
     );
-    let reply: Value = serde_json::from_slice(&frame)?;
-    anyhow::ensure!(
-        successful_reply(&reply, &request["request_id"])
-            && reply["operation_id"] == request["operation_id"],
-        "unconfirmed aq-git artifact operation"
-    );
-    reply
-        .get("result")
-        .cloned()
-        .ok_or_else(|| anyhow::anyhow!("missing aq-git artifact result"))
+    Ok(serde_json::from_slice(&frame)?)
 }
 async fn authenticate_upload(s: &AppState, headers: &HeaderMap) -> Result<AuthenticatedNode> {
     crate::delegated_permits::runtime::authenticate_runner(
@@ -310,19 +322,33 @@ struct Transfer {
     manifest_offset: u64,
     bundle_offset: u64,
     state: String,
+    dispatch_intent: bool,
+    staging_released: bool,
     receipt: Option<CentralRetentionReceipt>,
 }
 async fn transfer(tx: &mut Transaction<'_, Postgres>, node: Uuid, id: Uuid) -> Result<Transfer> {
-    let r=sqlx::query("SELECT manifest::text AS manifest,import_operation_id,manifest_offset,bundle_offset,state,receipt::text AS receipt FROM source_transfers WHERE transfer_id=$1 AND node_id=$2 FOR UPDATE").bind(id).bind(node).fetch_optional(&mut **tx).await.map_err(internal)?.ok_or_else(||AppError::NotFound("source transfer not found".into()))?;
+    let r=sqlx::query("SELECT manifest,attempt_id,repository_id,artifact_id,import_operation_id,manifest_offset,bundle_offset,state,dispatch_intent,staging_released,receipt FROM source_transfers WHERE transfer_id=$1 AND node_id=$2 FOR UPDATE").bind(id).bind(node).fetch_optional(&mut **tx).await.map_err(internal)?.ok_or_else(||AppError::NotFound("source transfer not found".into()))?;
+    let manifest: TransferManifest = serde_json::from_value(r.get("manifest")).map_err(internal)?;
+    let op: Uuid = r.get("import_operation_id");
+    if manifest.transfer_id != id
+        || manifest.artifact_id != r.get::<Uuid, _>("artifact_id")
+        || manifest.source.repository_id != r.get::<Uuid, _>("repository_id")
+        || manifest.attempt.attempt_id != r.get::<Uuid, _>("attempt_id")
+        || op.is_nil()
+    {
+        return Err(conflict("stored source transfer identity mismatch"));
+    }
     Ok(Transfer {
-        manifest: serde_json::from_str(r.get("manifest")).map_err(internal)?,
-        op: r.get("import_operation_id"),
+        manifest,
+        op,
         manifest_offset: r.get::<i64, _>("manifest_offset") as u64,
         bundle_offset: r.get::<i64, _>("bundle_offset") as u64,
         state: r.get("state"),
+        dispatch_intent: r.get("dispatch_intent"),
+        staging_released: r.get("staging_released"),
         receipt: r
-            .get::<Option<&str>, _>("receipt")
-            .map(serde_json::from_str)
+            .get::<Option<Value>, _>("receipt")
+            .map(serde_json::from_value)
             .transpose()
             .map_err(internal)?,
     })

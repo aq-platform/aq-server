@@ -92,6 +92,12 @@ pub enum Command {
     /// Inspect an operation by ID after an uncertain outcome.
     #[command(subcommand)]
     Operation(crate::typed::Operation),
+    /// Read and change revisioned settings.
+    #[command(subcommand)]
+    Settings(crate::typed::Settings),
+    /// Import a provider CLI login from this machine.
+    #[command(subcommand)]
+    Provider(crate::provider::Provider),
     /// Try an environment recipe of your project on a builder (spec 0017).
     #[cfg(feature = "project_environments")]
     #[command(subcommand)]
@@ -103,7 +109,7 @@ pub enum Command {
     /// Any other command by its CLI tokens (commands.json `cli`), e.g. `task graph show`.
     #[command(external_subcommand)]
     External(Vec<String>),
-    /// Owner: task overview and lists (admin listener).
+    /// Owner: task overview, lists, cancel and retry, and cross-project dependencies (admin listener).
     #[command(subcommand)]
     Tasks(Tasks),
     /// Owner: review decisions.
@@ -150,6 +156,9 @@ pub enum Tasks {
     /// Release a task whose attempt has settled for a replacement attempt (`task.retry`).
     /// On a task a budget holds this overrides the budget; give `--reason`.
     Retry(TaskChange),
+    /// Cross-project dependencies: list, show, add, remove.
+    #[command(subcommand, after_help = crate::dependencies::EXAMPLES)]
+    Dependencies(crate::dependencies::Dependencies),
 }
 #[derive(Args)]
 pub struct TaskChange {
@@ -164,7 +173,7 @@ pub struct TaskChange {
     #[arg(long)]
     pub reason: Option<String>,
 }
-fn revision(value: &str) -> Result<String, String> {
+pub(crate) fn revision(value: &str) -> Result<String, String> {
     let ok = !value.is_empty()
         && value.len() <= 19
         && !value.starts_with('0')
@@ -256,6 +265,18 @@ pub enum Messages {
 pub struct Chat {
     #[arg(long)]
     pub once: Option<String>,
+    /// List open owner decisions in supervisor chat.
+    #[arg(long, conflicts_with_all = ["once", "decision"])]
+    pub decisions: bool,
+    /// Reply to the selected owner decision with the text from --once.
+    #[arg(long, requires_all = ["once", "decision_revision"])]
+    pub decision: Option<uuid::Uuid>,
+    /// Revision shown when listing decisions.
+    #[arg(long, requires = "decision", value_parser = clap::value_parser!(i64).range(1..))]
+    pub decision_revision: Option<i64>,
+    /// Keep this ID and repeat the same reply to retry after interruption.
+    #[arg(long, requires = "decision")]
+    pub operation_id: Option<uuid::Uuid>,
     #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..=3600))]
     pub timeout: u64,
     #[command(flatten)]

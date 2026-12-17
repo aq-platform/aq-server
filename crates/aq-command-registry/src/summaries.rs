@@ -8,6 +8,9 @@ pub const PLACEHOLDER_SUMMARY: &str = "Dashboard action (protocol/dashboard-acti
 
 pub fn action_summary(kind: &str) -> Option<&'static str> {
     Some(match kind {
+        "task.milestone.set" => {
+            "Set or clear a task milestone and its required image or video captures"
+        }
         "comment.revise" => {
             "Add a corrected revision to a result comment (earlier revisions are kept)"
         }
@@ -45,6 +48,9 @@ pub fn action_summary(kind: &str) -> Option<&'static str> {
         "playbook.run.cancel" => "Request cancellation of a playbook run",
         "playbook.run.start" => "Start a run of the active playbook on a binding",
         "question.answer" => "Answer an agent's question to the owner",
+        "question.comment_decide" => {
+            "Approve a checkpoint question, record requested changes or ask one clarifying question from the owner's exact Results comment revision"
+        }
         "result.comment" => "Comment on a result revision",
         "result.evidence_waive" => "Waive a result's missing evidence, with a reason",
         "result.follow" => "Follow or unfollow a result",
@@ -69,13 +75,16 @@ fn task_and_worker_summary(kind: &str) -> Option<&'static str> {
             "Make one task block another; with resume_held, a task held at a limit waits on it instead"
         }
         "task.dependency.remove" => "Remove a blocking dependency between two tasks",
+        "task.parent.set" => {
+            "Set, replace or clear an existing task's parent (a live, open task of the same project), with a reason"
+        }
         "task.edit" => "Edit a task's title, body, acceptance criteria, labels or story points",
         "task.reopen" => {
-            "Make a completed or canceled task schedulable again, if it never had an attempt"
+            "Reopen an unattempted task, or recover a completed task by naming its unretained result and giving a reason"
         }
         "task.reprioritize" => "Set a task's priority (higher runs first)",
         "task.retry" => {
-            "Release a task whose attempt has settled for a replacement attempt; overrides a budget hold and records the reason; with fresh, starts a task held by a changed project binding from the current source"
+            "Release a settled attempt for replacement; with enqueue=true, explicitly allow delivery after a supervisor dequeue; with fresh, use current source after a changed binding or unpublished delivery. Local fast-forward recovery supplies the retained patch and original criteria to one integration attempt; result.integration.check records its separate CI receipt"
         }
         "task.needs.set" => {
             "Set or clear a task’s environment capabilities before admission or after stopped work is reconciled"

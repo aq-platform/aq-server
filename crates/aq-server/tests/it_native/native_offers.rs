@@ -4,7 +4,7 @@ use aq_admission::{
     Digest,
     control::{ControlReply, decode_reply},
 };
-use common::native_offer::{poll, poll_offered, setup};
+use common::native_offer::{assembled, poll, poll_offered, setup};
 use http_body_util::BodyExt;
 use serde_json::Value;
 use std::sync::atomic::Ordering;
@@ -21,6 +21,8 @@ mod git_author;
 mod git_grant;
 #[path = "native_offers/handoff.rs"]
 mod handoff;
+#[path = "native_offers/hibernation.rs"]
+mod hibernation;
 #[path = "native_offers/history_caps.rs"]
 mod history_caps;
 #[path = "native_offers/holds.rs"]
@@ -31,8 +33,13 @@ mod launches;
 mod lost;
 #[path = "native_offers/placement.rs"]
 mod placement;
+#[cfg(feature = "research_loops")]
+#[path = "native_offers/project_execution.rs"]
+mod project_execution;
 #[path = "native_offers/routed.rs"]
 mod routed;
+#[path = "native_offers/source_export_pressure.rs"]
+mod source_export_pressure;
 #[path = "native_offers/truncated_context.rs"]
 mod truncated_context;
 
@@ -768,6 +775,7 @@ async fn swarm_zero_limit_waits_without_claiming_task_then_same_ready_task_is_ad
         .unwrap();
     for _ in 0..2 {
         let (status, body) = poll(&c).await;
+        assembled(&c).await;
         assert_eq!(
             status, 200,
             "capacity is an ordinary retryable poll: {body}"

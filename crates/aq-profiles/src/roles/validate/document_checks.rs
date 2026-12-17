@@ -19,6 +19,7 @@ pub(super) struct Report<'a> {
 impl Report<'_> {
     pub(super) fn add(&mut self, field: &str, message: impl Into<String>) {
         self.problems.push(Problem {
+            reason: None,
             document: self.document.clone(),
             field: field.into(),
             message: message.into(),
@@ -160,6 +161,11 @@ fn check_candidate(r: &mut Report<'_>, c: &super::super::Candidate, field: &str)
         }
     }
     r.harnesses(field, &c.harnesses);
+    if let Some(approval) = &c.routing
+        && let Err(problem) = approval.check(&c.harnesses)
+    {
+        r.add(field, problem);
+    }
     check_candidate_harnesses(r, c, field);
 }
 fn check_candidate_harnesses(r: &mut Report<'_>, c: &super::super::Candidate, field: &str) {
@@ -168,6 +174,20 @@ fn check_candidate_harnesses(r: &mut Report<'_>, c: &super::super::Candidate, fi
         .iter()
         .filter(|h| HARNESSES.contains(&h.as_str()))
     {
+        let wrong_local_route = harness == "opencode"
+            && crate::roles::magnitude::reserved(&c.model)
+            && (c.provider != "ollama" || !crate::roles::magnitude::valid(&c.model));
+        if wrong_local_route || !crate::roles::model_allowed(harness, &c.model) {
+            r.problems.push(Problem {
+                document: r.document.clone(),
+                field: field.into(),
+                message: format!("model `{}` is not allowed for harness `{harness}`", c.model),
+                reason: Some(ProblemReason::ModelNotAllowed {
+                    model: c.model.clone(),
+                    harness: harness.clone(),
+                }),
+            });
+        }
         if !harness_supports(harness, &c.reasoning) {
             r.add(
                 field,
@@ -199,7 +219,9 @@ pub(super) fn check_execution(r: &mut Report<'_>, profile: &Execution) {
 }
 fn check_credentials(r: &mut Report<'_>, profile: &Execution) {
     for harness in &profile.harnesses {
-        if !profile.credentials.contains_key(harness) {
+        // OpenCode can use the node-local Ollama route without a credential.
+        // OpenAI candidates still require one at selection time.
+        if harness != "opencode" && !profile.credentials.contains_key(harness) {
             r.add(
                 "## Credentials",
                 format!("names no credential for harness `{harness}`"),

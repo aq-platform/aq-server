@@ -86,6 +86,38 @@ fn the_wait_is_bounded_by_the_longest_check_wait_setting() {
 }
 
 #[tokio::test]
+async fn a_legacy_wait_holds_explicitly_when_the_owner_moves_the_pr_head() {
+    let git = FakeGit::start(healthy);
+    let (delivery, mock) = delivery(&git).await;
+    mock.reply(
+        200,
+        vec![],
+        pull(
+            7,
+            json!({"head":{"ref":format!("aq/{TASK}"),"sha":sha('b')}}),
+        ),
+    );
+    let run = delivery
+        .step(
+            FrozenCommand::new(
+                Uuid::new_v4(),
+                "pull_request.await_checks",
+                &json!({"pull_request":7,"result_head":sha('a'),"deadline_at_ms":5000}),
+            ),
+            &target(),
+            1000,
+        )
+        .await
+        .unwrap();
+    let held = done(run.step.expect("a changed head must not silently wait"));
+    assert_eq!(held.outcome, "conflict");
+    assert_eq!(held.diagnostic, Some(crate::commands::PR_HEAD_HOLD));
+    assert!(held.detail.unwrap().contains("Retry delivery"));
+    assert!(run.observed.unwrap().checks_head.is_none());
+    assert!(git.operations().is_empty());
+}
+
+#[tokio::test]
 async fn a_check_poll_requires_a_frozen_head_and_tracked_base_for_a_behind_repair() {
     let git = FakeGit::start(healthy);
     let (delivery, mock) = delivery(&git).await;
@@ -110,6 +142,7 @@ async fn a_check_poll_requires_a_frozen_head_and_tracked_base_for_a_behind_repai
 
     let behind = || pull(7, json!({"mergeable_state": "behind"}));
     mock.reply(200, vec![], behind());
+    mock.reply(503, vec![], json!({"message":"comparison unavailable"}));
     assert!(poll_result(&delivery, 7, &sha('b')).await.is_none());
     mock.reply(200, vec![], behind());
     assert!(poll_of(&delivery, 1_000, 5_000).await.completion.is_none());
@@ -121,6 +154,15 @@ async fn a_check_poll_requires_a_frozen_head_and_tracked_base_for_a_behind_repai
     );
     poll(&mock, current.clone(), retargeted, runs(&[]));
     assert!(poll_result(&delivery, 7, &sha('a')).await.is_none());
+
+    // A different head merged between the two reads. This wait is over.
+    let merged = pull(
+        7,
+        json!({"state":"closed","merged":true,"head":{"ref":format!("aq/{TASK}"),"sha":sha('b')}}),
+    );
+    poll(&mock, current.clone(), merged, runs(&[]));
+    let closed = poll_result(&delivery, 7, &sha('a')).await.unwrap();
+    assert_eq!((closed.outcome, closed.diagnostic), ("closed", None));
 
     let advanced = pull(7, json!({"base": {"ref": "main", "sha": sha('d')}}));
     poll(
@@ -211,4 +253,40 @@ async fn a_missing_required_check_waits_until_the_deadline() {
     poll(&mock, pull(7, json!({})), pull(7, json!({})), others());
     let c = step(&delivery, 5_000, 5_000).await.unwrap();
     assert_eq!(c.outcome, "timeout");
+}
+
+#[tokio::test]
+async fn private_pull_without_ci_gets_a_visible_reason_and_a_finite_wait() {
+    let git = FakeGit::start(healthy);
+    let (mut app, mock) = app().await;
+    app.client.dotcom = true;
+    mock.token("ghs_cmd", Utc::now() + Span::hours(1));
+    let delivery = Delivery::new(git.git(), Arc::new(app));
+    for now in [4_999, 5_000] {
+        mock.reply(200, vec![], pull(7, json!({})));
+        super::super::pulls::private::no_ci(&mock);
+        let poll = poll_of(&delivery, now, 5_000).await;
+        let seen = poll.observed.unwrap();
+        assert!(
+            seen.checks_log
+                .unwrap()
+                .tail
+                .contains("pull_request workflow")
+        );
+        if now < 5_000 {
+            assert_eq!(seen.checks_state, "pending");
+            assert!(poll.completion.is_none());
+        } else {
+            assert_eq!(seen.checks_state, "failed");
+            let c = poll.completion.unwrap();
+            assert_eq!(c.outcome, "failed");
+            assert_eq!(c.diagnostic, Some("github_checks_unavailable"));
+            assert!(
+                c.output["names"][0]
+                    .as_str()
+                    .unwrap()
+                    .contains("Enable Actions")
+            );
+        }
+    }
 }

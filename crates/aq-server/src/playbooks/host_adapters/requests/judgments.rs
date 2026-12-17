@@ -26,7 +26,7 @@ impl Service {
             .await?;
         let profile = ports.judgments.as_ref().and_then(|provider| {
             provider
-                .credential_profile(self.namespace.workspace_id, self.namespace.project_id)
+                .credential_profile(self.workspace_id(), self.project_id())
                 .map(|profile| (provider.clone(), profile))
         });
         if let Some(refusal) = admission.refused(profile.is_some(), stale)? {
@@ -67,7 +67,7 @@ impl Service {
         let Ok(task) = Uuid::parse_str(text(subject, "id")?) else {
             return Ok(false);
         };
-        let Some(node) = ports.graph.node(self.namespace.workspace_id, task).await? else {
+        let Some(node) = ports.graph.node(self.workspace_id(), task).await? else {
             return Ok(false);
         };
         Ok(node_version(&node)? != revision_of(subject)?)

@@ -32,6 +32,8 @@ def test_production_tunnel_and_vault_preserve_access_boundary():
         assert "no-new-privileges:true" in service["security_opt"]
     assert services["cloudflared"]["environment"]["TUNNEL_TOKEN_FILE"] == "/run/secrets/tunnel_token"
     assert services["server"]["environment"]["AQ_DEPLOYMENT"] == "production"
+    # Temporary stack mitigation (task 53ef2c08); see compose.yaml.
+    assert services["server"]["environment"]["RUST_MIN_STACK"] == "8388608"
     assert document["networks"]["database"]["internal"]
     vault = tomllib.loads((ROOT / "vault.production.example/config.toml").read_text())
     assert vault["environment"] == "production"
@@ -45,6 +47,7 @@ def test_development_overlay_excludes_production_credentials_and_initializers():
     services = config("compose.dev.yaml")["services"]
     assert "prod-state-init" not in services and "server-db-init" not in services
     assert services["server"]["environment"]["AQ_DEPLOYMENT"] == "development"
+    assert services["server"]["environment"]["RUST_MIN_STACK"] == "8388608"
     assert [secret["source"] for secret in services["server"]["secrets"]] == ["postgres_password"]
     assert "prod-state-init" not in services["aq-git"]["depends_on"]
     for service in ("server", "aq-git"):

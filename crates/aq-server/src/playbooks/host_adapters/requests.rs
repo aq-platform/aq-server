@@ -65,7 +65,7 @@ impl Service {
             EffectReceipt::new(&accepted.outcome, &accepted.output),
         )
         .await?;
-        Operations(&self.namespace)
+        Operations(&self.execution_namespace())
             .record(
                 &mut tx,
                 operation,
@@ -86,7 +86,7 @@ impl Service {
         db: impl PgExecutor<'_>,
         id: Uuid,
     ) -> Result<Option<Operation>> {
-        Operations(&self.namespace).load(db, id).await
+        Operations(&self.execution_namespace()).load(db, id).await
     }
 
     /// Completes a running operation exactly once: the retained completion and
@@ -126,7 +126,7 @@ impl Service {
             .completion
             .validate(&payload)
             .map_err(|_| Error::Unknown)?;
-        if !Operations(&self.namespace)
+        if !Operations(&self.execution_namespace())
             .complete(tx, operation, &result, self.now()?, note)
             .await?
         {

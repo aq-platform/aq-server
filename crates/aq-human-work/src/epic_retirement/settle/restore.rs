@@ -4,8 +4,15 @@ impl Restore {
         ids_valid([self.operation_id, self.project_id, self.registration_id]) && self.revision >= 1
     }
     /// Undelete the registration's own closure gate at its guarded revision
-    /// through Graph restoration, then verify it again: restoration never
-    /// carries a verification badge forward.
+    /// through Graph restoration, add its registration parent-child edge from
+    /// the epic again, then verify it again: restoration never carries a
+    /// verification badge forward. Graph's restoration of a tombstone does
+    /// not reactivate the epic's incoming edge (a827402b left the gate an
+    /// orphan), so the batch adds it under an identity of this undeletion.
+    ///
+    /// A gate whose content changed after the guarded revision is refused
+    /// with [`NEWER_CONTENT`] (see [`Restore::newer`]): restoring would
+    /// discard that content silently.
     pub fn plan(
         &self,
         reg: &Registration,
@@ -26,17 +33,39 @@ impl Restore {
         validate_tombstone(reg, tombstone)?;
         self.validate_snapshot(reg, snapshot)?;
         validate_links(reg, snapshot)?;
+        require(newer(tombstone, snapshot).is_none(), NEWER_CONTENT)?;
         let deleted = version(tombstone)?;
+        let edge = Uuid::new_v5(
+            &reg.id,
+            format!(
+                "parent-child/{}/{}/restored/{deleted}",
+                reg.epic, reg.closure
+            )
+            .as_bytes(),
+        );
         Ok(vec![
             guard(&reg.node),
             guard(epic),
             json!({"op":"restore_node","id":reg.closure,"expected_version":deleted,"revision":self.revision,"include_lifecycle":true}),
+            json!({"op":"add_edge","id":edge,"edge_type":"parent-child","source":reg.epic,"target":reg.closure,
+                "source_revision":null,"target_revision":null}),
             verify(
                 reg.closure,
-                deleted + 1,
+                deleted + 2,
                 vec![task_evidence(reg.epic, "epic")],
             ),
         ])
+    }
+    /// The gate content a restore of this revision would discard: the
+    /// tombstone's revision when its planning content differs from the
+    /// guarded snapshot's (an edit after verification), with the revision
+    /// the request names.
+    pub fn newer(&self, gate: GateRevision<'_>) -> Option<Newer> {
+        let current = newer(gate.tombstone, gate.snapshot)?;
+        Some(Newer {
+            revision: self.revision,
+            current,
+        })
     }
     fn validate_snapshot(&self, reg: &Registration, snapshot: &Value) -> Result<(), Refusal> {
         let guarded = json!({"aq:project_id":reg.project,"aq:human_actor_id":reg.actor,
@@ -67,11 +96,27 @@ fn validate_tombstone(reg: &Registration, tombstone: &Value) -> Result<(), Refus
         "only the registration's deleted closure gate can be restored",
     )
 }
+/// Planning content a restore writes back. Lifecycle (draft, undeleted) is
+/// restored on purpose; verification and provenance are given again.
+const CONTENT: [&str; 6] = [
+    "title",
+    "body",
+    "acceptance_criteria",
+    "labels",
+    "metadata",
+    "content_type",
+];
+/// The tombstone's revision when its content is not the snapshot's.
+fn newer(tombstone: &Value, snapshot: &Value) -> Option<i64> {
+    let node = &snapshot["node"];
+    CONTENT
+        .iter()
+        .any(|key| tombstone[*key] != node[*key])
+        .then(|| tombstone["content_revision"].as_i64().unwrap_or_default())
+}
+/// The gate's single epic relationship. Its identity is the registration's
+/// edge, or the one a restore added after a deletion removed it.
 fn validate_links(reg: &Registration, snapshot: &Value) -> Result<(), Refusal> {
-    let edge = Uuid::new_v5(
-        &reg.id,
-        format!("parent-child/{}/{}", reg.epic, reg.closure).as_bytes(),
-    );
     let links: Vec<_> = snapshot["links"]
         .as_array()
         .ok_or("the revision has no relationship snapshot")?
@@ -80,7 +125,6 @@ fn validate_links(reg: &Registration, snapshot: &Value) -> Result<(), Refusal> {
         .collect();
     require(
         links.len() == 1
-            && links[0]["id"] == json!(edge)
             && links[0]["edge_type"] == "parent-child"
             && links[0]["source"] == json!(reg.epic)
             && links[0]["target"] == json!(reg.closure),

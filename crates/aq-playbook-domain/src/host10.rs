@@ -110,6 +110,8 @@ impl PullRequestFacts {
 /// present in the answer; `Default` is "the task has no result yet".
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ResultFacts {
+    /// The milestone has executive text and satisfies its capture policy.
+    pub milestone_handin_complete: bool,
     /// The outcome the agent reported, or `""`.
     pub outcome: String,
     /// The result differs from `base`.
@@ -135,6 +137,7 @@ impl ResultFacts {
             .and_then(PullRequestFacts::normalized);
         json!({
             "outcome": truncate(&self.outcome, OUTCOME_BYTES),
+            "milestone_handin_complete": self.milestone_handin_complete,
             "changed": self.changed,
             "branch": truncate(&self.branch, BRANCH_BYTES),
             "head": truncate(&self.head, OBJECT_BYTES),
@@ -151,12 +154,17 @@ impl ResultFacts {
 /// `checks_head` is 2.8.0's and `failed_checks_head` 2.9.0's, so an older
 /// catalog's answer leaves them out.
 pub fn for_catalog(mut output: Value, version: &str) -> Value {
-    if version != "2.9.0"
+    if version != "2.12.0"
+        && let Some(facts) = output["facts"].as_object_mut()
+    {
+        facts.remove("milestone_handin_complete");
+    }
+    if !matches!(version, "2.9.0" | "2.12.0")
         && let Some(facts) = output["facts"].as_object_mut()
     {
         facts.remove("failed_checks_head");
     }
-    if !matches!(version, "2.8.0" | "2.9.0")
+    if !matches!(version, "2.8.0" | "2.9.0" | "2.12.0")
         && let Some(pull_request) = output["facts"]["pull_request"].as_object_mut()
     {
         pull_request.remove("checks_head");
@@ -248,13 +256,82 @@ pub fn result_ready_due(
     now_ms: i64,
     repeat_ms: i64,
 ) -> bool {
+    result_ready_wake(e, result, facts, now_ms, repeat_ms).is_none()
+}
+
+/// Why a pending result is not announced now, and what makes it due again.
+/// Every result the dispatcher looks at and does not announce has one, so a
+/// pass with results waiting and none due always says what it waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wake {
+    /// The run of the last announcement is queued, fanning out or running:
+    /// due when it finishes (or, for an operator-queued publication, at the
+    /// run bound, see [`announcement_held`]).
+    RunFinishes,
+    /// Announced under the same facts: due again at `at_ms` (decision repeat).
+    Repeat { at_ms: i64 },
+    /// The latest publication of the same head and lease was rejected: due
+    /// again at `at_ms` (hold follow-up interval).
+    RejectionBackoff { at_ms: i64 },
+}
+
+impl Wake {
+    /// The reason, as diagnostics name it.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Wake::RunFinishes => "run_unfinished",
+            Wake::Repeat { .. } => "repeat_interval",
+            Wake::RejectionBackoff { .. } => "publication_rejected",
+        }
+    }
+    /// When it is due again by the clock; `None` waits for the run's end.
+    pub fn at_ms(self) -> Option<i64> {
+        match self {
+            Wake::RunFinishes => None,
+            Wake::Repeat { at_ms } | Wake::RejectionBackoff { at_ms } => Some(at_ms),
+        }
+    }
+}
+
+/// [`result_ready_due`]'s reason: `None` when `result` is due now, else what
+/// it waits for.
+pub fn result_ready_wake(
+    e: &ResultEmission,
+    result: Uuid,
+    facts: &str,
+    now_ms: i64,
+    repeat_ms: i64,
+) -> Option<Wake> {
     if e.emitted_result != Some(result) {
-        return true;
+        return None;
     }
     if e.run_unfinished {
-        return false;
+        return Some(Wake::RunFinishes);
     }
-    e.emitted_facts.as_deref() != Some(facts) || now_ms - e.emitted_at_ms >= repeat_ms
+    if e.emitted_facts.as_deref() != Some(facts) {
+        return None;
+    }
+    let at_ms = e.emitted_at_ms.saturating_add(repeat_ms);
+    (now_ms < at_ms).then_some(Wake::Repeat { at_ms })
+}
+
+/// Whether the last `aq.work.result_ready` for a result, still outstanding on
+/// record (queued, fanning out, or a run of it not in the engine's run
+/// history), holds the result back. It does for as long as it is outstanding,
+/// except when `bounded`: fanout completed or an operator queued first
+/// publication, and no run has requested publication yet. Such a run
+/// holds the result only within `run_bound_ms` (Settings' longest check wait
+/// and decision repeat) of the send, because its end may never reach the run
+/// history (an engine restart, a rolling history) and the queued publication
+/// would then never be dispatched. The dispatch fence still allows one push.
+pub fn announcement_held(
+    outstanding: bool,
+    emitted_at_ms: i64,
+    now_ms: i64,
+    run_bound_ms: i64,
+    bounded: bool,
+) -> bool {
+    outstanding && (!bounded || now_ms.saturating_sub(emitted_at_ms) < run_bound_ms)
 }
 
 /// The ids an `aq.work.result_ready` event carries.
@@ -266,14 +343,6 @@ pub struct ResultReady {
     pub result_id: Uuid,
     /// The task's version.
     pub version: i64,
-}
-
-impl ResultReady {
-    /// Whether the command names this event's task and report.
-    pub fn names_result(&self, input: &Value) -> bool {
-        input["task"] == self.task_id.to_string()
-            && input["result_id"] == self.result_id.to_string()
-    }
 }
 
 /// A project's environments as a routing document chooses among them (spec
@@ -299,6 +368,24 @@ impl Environments {
         (!missing.is_empty())
             .then(|| json!({"environment": environment, "allowed": true, "missing": missing}))
     }
+    /// If the router did not choose a particular environment, one allowed
+    /// definition must still cover the whole set. Keep the choice open so
+    /// placement can honor the profile pin, retained source and live inventory.
+    pub fn route_refusal(&self, pinned: Option<&str>, needs: &[String]) -> Option<Value> {
+        if let Some(name) = pinned {
+            return self.refusal(name, needs);
+        }
+        if needs.is_empty()
+            || self
+                .allowed
+                .iter()
+                .any(|(_, provided)| needs.iter().all(|n| provided.contains(n)))
+        {
+            return None;
+        }
+        Some(json!({"unplaceable": true, "needs": needs}))
+    }
+
     /// What a `not_offered` task is asked about again on: the Settings
     /// offers and these environments.
     pub fn offers_digest(&self, options: &aq_routing::classify::Options) -> String {
@@ -327,6 +414,17 @@ pub fn needs(metadata: &Value) -> Vec<String> {
     let needs = metadata["aq:needs"].as_array().into_iter().flatten();
     let needs: std::collections::BTreeSet<&str> = needs.filter_map(Value::as_str).collect();
     needs.into_iter().map(str::to_owned).collect()
+}
+
+/// Match the browser service added by the offer compiler. Other qualification
+/// labels such as shared_code describe a candidate, not environment services.
+#[cfg(feature = "project_environments")]
+pub fn route_needs(metadata: &Value, capabilities: &[String]) -> Vec<String> {
+    let mut required = needs(metadata);
+    if capabilities.iter().any(|c| c == "browser") && !required.iter().any(|n| n == "browser") {
+        required.push("browser".into());
+    }
+    required
 }
 
 /// Catalog 2.5.0 (spec 0017 §6.4): `aq.environment.base_changed {project}`.
@@ -435,6 +533,50 @@ mod tests {
     }
 
     #[test]
+    fn a_result_not_due_always_has_a_wake_condition_in_the_future() {
+        let (result, other) = ids();
+        let repeat = 120_000;
+        for run_unfinished in [false, true] {
+            for emitted_result in [None, Some(result), Some(other)] {
+                for emitted_facts in [None, Some("a"), Some("b")] {
+                    for now in [0, 1_000, 120_999, 121_000, 10_000_000] {
+                        let e = ResultEmission {
+                            emitted_result,
+                            emitted_at_ms: 1_000,
+                            emitted_facts: emitted_facts.map(Into::into),
+                            run_unfinished,
+                        };
+                        let wake = result_ready_wake(&e, result, "a", now, repeat);
+                        assert_eq!(
+                            wake.is_none(),
+                            result_ready_due(&e, result, "a", now, repeat)
+                        );
+                        if let Some(at) = wake.and_then(Wake::at_ms) {
+                            assert!(at > now, "{e:?} at {now}: wakes at {at}");
+                        }
+                    }
+                }
+            }
+        }
+        let sent = ResultEmission {
+            emitted_result: Some(result),
+            emitted_at_ms: 1_000,
+            emitted_facts: Some("a".into()),
+            run_unfinished: false,
+        };
+        assert_eq!(
+            result_ready_wake(&sent, result, "a", 2_000, repeat),
+            Some(Wake::Repeat { at_ms: 121_000 })
+        );
+        let busy = ResultEmission {
+            run_unfinished: true,
+            ..sent
+        };
+        let wake = result_ready_wake(&busy, result, "a", 2_000, repeat).unwrap();
+        assert_eq!((wake.reason(), wake.at_ms()), ("run_unfinished", None));
+    }
+
+    #[test]
     fn nothing_is_sent_while_a_run_for_the_result_is_unfinished() {
         let (result, _) = ids();
         let busy = ResultEmission {
@@ -452,6 +594,27 @@ mod tests {
             ..busy
         };
         assert!(result_ready_due(&ended, result, "b", 1_001, 120_000));
+    }
+
+    #[test]
+    fn only_an_operator_queued_announcement_is_held_within_the_run_bound() {
+        let bound = 3_720_000;
+        // Nothing outstanding holds nothing.
+        assert!(!announcement_held(false, 1_000, 1_001, bound, true));
+        assert!(!announcement_held(false, 1_000, 1_001, bound, false));
+        // Without an operator's queued publication an outstanding run holds
+        // the result as before, however long ago it was sent.
+        assert!(announcement_held(true, 1_000, i64::MAX, bound, false));
+        // A queued first publication no run requested is held only within the bound.
+        assert!(announcement_held(
+            true,
+            1_000,
+            1_000 + bound - 1,
+            bound,
+            true
+        ));
+        assert!(!announcement_held(true, 1_000, 1_000 + bound, bound, true));
+        assert!(!announcement_held(true, 1_000, i64::MAX, bound, true));
     }
 
     #[test]
@@ -522,6 +685,7 @@ mod tests {
             main_head: "m".repeat(40),
             returns: 2,
             pull_request: Some(pull_request()),
+            milestone_handin_complete: true,
         };
         let some = for_catalog(read_output(task, 3, &work, &result), "2.3.0");
         observed.validate(&some).unwrap();
@@ -843,6 +1007,183 @@ mod tests {
         assert!(!aq_playbook_host::accepts_command(&host10, &changed));
     }
 
+    /// Catalog 2.11.0 is 2.10.0 with the research loop commands and events
+    /// added: its fixtures agree with its registry, its compatibility section
+    /// with the fingerprints, and every other contract and event is 2.10.0's.
+    /// With the feature `research_loops` a namespace of an older 2.x catalog
+    /// takes exactly the added contracts; without it, none of them.
+    #[test]
+    fn catalog_2_11_0_fixtures_agree_with_its_registry() {
+        const BATCH: &str = "research.batch.start";
+        const COMMANDS: [&str; 4] = [
+            BATCH,
+            "research.loop.stop",
+            "research.policy.revise",
+            "research.round.start",
+        ];
+        const EVENTS: [&str; 2] = ["aq.research.batch_completed", "aq.research.round_started"];
+        let (registry, v2_10) = (vendored("2.11.0"), vendored("2.10.0"));
+        let root = format!(
+            "{}/../../vendor/aq-host-catalog-2.11.0",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let read = |name: &str| -> Value {
+            serde_json::from_str(&std::fs::read_to_string(format!("{root}/{name}")).unwrap())
+                .unwrap()
+        };
+        let (fixtures, manifest) = (read("fixtures.json"), read("manifest.json"));
+        let cases = fixtures["cases"].as_array().unwrap();
+        assert!(cases.len() >= 16);
+        for (i, case) in cases.iter().enumerate() {
+            let contract = &registry.commands[case["contract"].as_str().unwrap()];
+            let schema = &contract.outcomes[case["outcome"].as_str().unwrap()];
+            let valid = schema.validate(&case["value"]).is_ok();
+            assert_eq!(valid, case["valid"].as_bool().unwrap(), "case {i}");
+        }
+        // The manifest's fingerprint is the catalog's, and it supersedes 2.10.0.
+        let fingerprint = aq_playbook_host::model::digest(&("2.11.0", &registry)).unwrap();
+        assert_eq!(manifest["fingerprint"], fingerprint);
+        assert_eq!(manifest["version"], "2.11.0");
+        let v2_10_fingerprint = aq_playbook_host::model::digest(&("2.10.0", &v2_10)).unwrap();
+        assert_eq!(manifest["supersedes"]["fingerprint"], v2_10_fingerprint);
+        assert_eq!(manifest["commands_added"], json!(COMMANDS));
+        assert_eq!(manifest["events_added"], json!(EVENTS));
+        // The compatibility section: the added contracts, and every other one
+        // byte-identical to 2.10.0's.
+        let compatibility = &fixtures["compatibility"];
+        assert_eq!(compatibility["base"]["version"], "2.10.0");
+        assert_eq!(compatibility["base"]["fingerprint"], v2_10_fingerprint);
+        for name in COMMANDS {
+            let added = &compatibility["added_commands"][name];
+            let contract = &registry.commands[name];
+            assert_eq!(
+                added["fingerprint"],
+                contract.fingerprint().unwrap(),
+                "{name}"
+            );
+            assert_eq!(added["capabilities"], json!([name]), "{name}");
+            assert_eq!(contract.version, "1.0.0", "{name}");
+            assert!(!v2_10.commands.contains_key(name), "{name}");
+        }
+        for name in EVENTS {
+            let added = &compatibility["added_events"][name];
+            let contract = &registry.events[name];
+            assert_eq!(
+                added["fingerprint"],
+                contract.fingerprint().unwrap(),
+                "{name}"
+            );
+            assert!(!v2_10.events.contains_key(name), "{name}");
+        }
+        let unchanged = compatibility["unchanged_commands"].as_object().unwrap();
+        assert_eq!(unchanged.len() + COMMANDS.len(), registry.commands.len());
+        for (name, contract) in &v2_10.commands {
+            assert_eq!(&registry.commands[name], contract, "{name}");
+            assert_eq!(unchanged[name], contract.fingerprint().unwrap(), "{name}");
+        }
+        let unchanged = compatibility["unchanged_events"].as_object().unwrap();
+        assert_eq!(unchanged.len() + EVENTS.len(), registry.events.len());
+        for (name, contract) in &v2_10.events {
+            assert_eq!(&registry.events[name], contract, "{name}");
+            assert_eq!(unchanged[name], contract.fingerprint().unwrap(), "{name}");
+        }
+        // research.batch.start is long-running exactly like
+        // pull_request.await_checks: `accepted {handle}`, then one completion
+        // that its own event carries, `finished` or `timed_out` with one output.
+        let batch = &registry.commands[BATCH];
+        let checks = &registry.commands["pull_request.await_checks"];
+        let asynchronous = batch.asynchronous.as_ref().unwrap();
+        let like = checks.asynchronous.as_ref().unwrap();
+        assert_eq!(batch.outcomes["accepted"], checks.outcomes["accepted"]);
+        assert_eq!(
+            (
+                &asynchronous.correlation_field,
+                &asynchronous.reconciliation_command
+            ),
+            (&like.correlation_field, &like.reconciliation_command)
+        );
+        assert_eq!(asynchronous.completion_event, EVENTS[0]);
+        assert_eq!(batch.outcomes["finished"], batch.outcomes["timed_out"]);
+        let event = &registry.events[EVENTS[0]].payload;
+        let output = cases[2]["value"].clone();
+        for outcome in ["finished", "timed_out"] {
+            let value = json!({"outcome": outcome, "output": output});
+            asynchronous.completion.validate(&value).unwrap();
+            event.validate(&value).unwrap();
+        }
+        assert!(
+            asynchronous
+                .completion
+                .validate(&json!({"outcome": "refused", "output": {"reason": "loop_stopped"}}))
+                .is_err()
+        );
+        // Scores are integers in millionths: no float fits, an i64 does.
+        let mut scored = output.clone();
+        scored["best_score"] = json!(i64::MIN);
+        scored["top"] = json!([{"task": "t", "score": i64::MAX}]);
+        batch.outcomes["finished"].validate(&scored).unwrap();
+        scored["top"] = json!([{"task": "t", "score": 1.5}]);
+        assert!(batch.outcomes["finished"].validate(&scored).is_err());
+        // max_items, items_from and score are optional in the schema.
+        let input = json!({"loop": "l", "batch": "b", "stage": "plan", "deadline_ms": 60000,
+            "run": {"title": "t", "body": "b", "acceptance_criteria": "c"}});
+        batch.input.validate(&input).unwrap();
+        // The round event is a trigger: nothing correlates it.
+        let round = &registry.events[EVENTS[1]];
+        assert!(round.correlation_fields.is_empty());
+        round
+            .payload
+            .validate(
+                &json!({"project": "p", "loop": "l", "round": 0, "best_score": null,
+                "best_task": null, "rounds_since_improvement": 0}),
+            )
+            .unwrap();
+        // Acceptance by a namespace pinned to an older catalog.
+        // A mail namespace has no operation.get to reconcile a batch with.
+        let (host10, mail) = (
+            CatalogProfile::Host10.registry(),
+            CatalogProfile::Mail1.registry(),
+        );
+        assert!(!mail.commands.contains_key("operation.get"));
+        for name in COMMANDS {
+            let contract = &registry.commands[name];
+            assert_eq!(
+                aq_playbook_host::accepts_command(&host10, contract),
+                cfg!(feature = "research_loops"),
+                "{name}"
+            );
+            assert!(
+                !aq_playbook_host::accepts_command(&mail, contract),
+                "{name}"
+            );
+            let mut changed = contract.clone();
+            changed.version = "1.0.1".into();
+            assert!(
+                !aq_playbook_host::accepts_command(&host10, &changed),
+                "{name}"
+            );
+        }
+        for name in EVENTS {
+            let contract = &registry.events[name];
+            assert_eq!(
+                aq_playbook_host::accepts_event(&host10, contract),
+                cfg!(feature = "research_loops"),
+                "{name}"
+            );
+            assert!(!aq_playbook_host::accepts_event(&mail, contract), "{name}");
+            let mut changed = contract.clone();
+            changed.version = "1.0.1".into();
+            assert!(
+                !aq_playbook_host::accepts_event(&host10, &changed),
+                "{name}"
+            );
+        }
+        // A namespace's own events are accepted as before.
+        for contract in host10.events.values() {
+            assert!(aq_playbook_host::accepts_event(&host10, contract));
+        }
+    }
+
     #[test]
     fn final_message_is_the_text_of_the_attempts_final_message_comment() {
         let attempt = Uuid::new_v4();
@@ -863,4 +1204,22 @@ mod tests {
         let empty = format!("Final message of attempt {attempt}:\n\n```text\n\n```\n");
         assert_eq!(final_message(&empty, attempt), None);
     }
+}
+
+#[test]
+#[cfg(feature = "project_environments")]
+fn implicit_browser_qualification_must_fit_alongside_declared_needs() {
+    let needs = route_needs(
+        &json!({"aq:needs":["node"]}),
+        &["browser".into(), "shared_code".into()],
+    );
+    assert_eq!(needs, ["node", "browser"]);
+    let mut envs = Environments {
+        default: "base".into(),
+        allowed: vec![("base".into(), vec!["node".into()])],
+    };
+    assert!(envs.route_refusal(None, &needs).is_some());
+    envs.allowed.push(("web".into(), needs.clone()));
+    assert!(envs.route_refusal(None, &needs).is_none());
+    assert!(envs.route_refusal(Some("base"), &needs).is_some());
 }

@@ -15,7 +15,9 @@ pub struct FailureCause<'a> {
 }
 
 impl FailureCause<'_> {
-    fn request(&self, detail: &str) -> Request {
+    /// The request of the recorded run: what a retry asks a model, with
+    /// [`crate::RETRY_MIN_DEADLINE_MS`] to answer it.
+    pub(crate) fn request(&self, detail: &str) -> Request {
         Request {
             purpose: self.purpose,
             instructions: format!(
@@ -28,7 +30,7 @@ impl FailureCause<'_> {
             },
             blocking: false,
             affected: self.affected.clone(),
-            deadline_ms: *crate::DEADLINE_MS.start(),
+            deadline_ms: crate::RETRY_MIN_DEADLINE_MS,
             max_output_bytes: 4096,
             escalate: true,
             profile_override: None,
@@ -194,21 +196,35 @@ impl Queue<'_> {
         failure: (Reason, &str),
     ) -> Result<Option<Uuid>> {
         let Self { pool, now_ms } = self;
-        let request = subject.request(failure.1);
+        let mut tx = pool.begin().await?;
+        let result = subject.record_in(&mut tx, now_ms, failure).await?;
+        tx.commit().await?;
+        Ok(result)
+    }
+}
+
+impl FailureCause<'_> {
+    /// Record the escalation in the same transaction as the failure that caused it.
+    pub async fn record_in(
+        self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        now_ms: i64,
+        failure: (Reason, &str),
+    ) -> Result<Option<Uuid>> {
+        let request = self.request(failure.1);
         let FailureCause {
             purpose,
             affected,
             cause,
-        } = subject;
+        } = self;
         request.validate()?;
-        let mut tx = pool.begin().await?;
         // One writer per item and cause, so two servers record it once.
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
             .bind(format!(
                 "aq.internal-work.failure/{}/{}/{cause}",
                 affected.kind, affected.id
             ))
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         let known: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM internal_tasks WHERE affected_kind=$1 AND affected_id=$2
@@ -219,7 +235,7 @@ impl Queue<'_> {
         .bind(&affected.id)
         .bind(to_text(&purpose))
         .bind(cause)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
         if known {
             return Ok(None);
@@ -239,9 +255,8 @@ impl Queue<'_> {
     .bind(&affected.kind)
     .bind(&affected.id)
     .bind(affected.project_id)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
-        tx.commit().await?;
         Ok(Some(id))
     }
 }

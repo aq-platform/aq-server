@@ -1,6 +1,22 @@
 use super::Hold;
+use aq_profiled_state::replacement_sql::{OWNER_QUESTION_PENDING, pending_owner_question};
 use serde_json::{Value, json};
+use sqlx::PgPool;
 use uuid::Uuid;
+
+pub async fn owner_question_wait(
+    pool: &PgPool,
+    scope: (Uuid, Uuid),
+    task: Uuid,
+) -> Result<Option<Value>, aq_machine_control::Error> {
+    let mut conn = pool.acquire().await?;
+    let question = pending_owner_question(&mut conn, task, Some(scope)).await?;
+    Ok(question.map(|decision_id| {
+        json!({"code":OWNER_QUESTION_PENDING,"decision_id":decision_id,
+            "blocker_owner":"project_owner","wake_condition":"owner_question_answered",
+            "message":format!("AQ is waiting for an answer to owner question {decision_id} before starting a replacement attempt.")})
+    }))
+}
 
 /// Graph's aggregate of every live `blocks` edge that targets a task
 /// (`GET .../nodes/{id}/readiness`), independent of any Context bound.
@@ -52,8 +68,9 @@ impl BlockerSummary {
     }
     /// The blockers of `blockers` (from a bounded Context) settled by this
     /// aggregate, plus every unsatisfied blocker the Context left out, named by
-    /// id with an unknown edge. A blocker whose source the Context did not hold
-    /// is satisfied unless named here (when the named list was not truncated).
+    /// id with an unknown edge. The complete list of open blockers
+    /// supersedes the earlier Context observation. A partial list only
+    /// establishes the state of the blockers it names.
     pub fn settle(&self, blockers: Vec<Value>, limit: usize) -> Vec<Value> {
         let open: std::collections::BTreeSet<String> =
             self.unsatisfied.iter().map(Uuid::to_string).collect();
@@ -63,7 +80,7 @@ impl BlockerSummary {
                 let named = b["id"].as_str().is_some_and(|id| open.contains(id));
                 if named {
                     b["satisfied"] = json!(false);
-                } else if b["satisfied"].is_null() && !self.unsatisfied_truncated {
+                } else if !self.unsatisfied_truncated {
                     b["satisfied"] = json!(true);
                 }
                 b
@@ -107,7 +124,8 @@ impl TaskDependencies {
 /// Work-view readiness. The state is the first match of: the task's own
 /// `draft`, `completed` or `canceled` state; `running` while the holding
 /// attempt executes; `held` when it has stopped but keeps the task claim, or
-/// an active task has a server-side hold ([`crate::task_hold`]); `waiting` for an
+/// an active task has a server-side hold such as a harness-silence stop
+/// ([`crate::task_hold`]); `waiting` for an
 /// unsatisfied blocker or a hierarchy relationship ([`crate::hierarchy`]) that keeps
 /// the task out of the runnable queue; `unknown` for a truncated Context;
 /// otherwise `ready`. `reasons` explains a stopped attempt's hold in any
@@ -137,23 +155,24 @@ pub fn readiness(
     }) {
         held.retain(|reason| reason["wake_condition"] != "owner_retry_authorized");
     }
-    if held
-        .iter()
-        .any(|reason| reason["wake_condition"] == "owner_retry_authorized")
-    {
+    if held.iter().any(|reason| {
+        reason["wake_condition"] == "owner_retry_authorized"
+            || reason["code"] == OWNER_QUESTION_PENDING
+    }) {
         held.retain(|reason| reason["code"] != "replacement_facts_ready");
     }
-    let closed_launch = held.iter().any(|reason| {
+    let execution_held = held.iter().any(|reason| {
         matches!(
             reason["code"].as_str(),
             Some(
                 "closure_does_not_prove_nonstart"
                     | "closed_launch_settlement_pending"
                     | "launch_overdue"
+                    | "harness_silence"
             )
         )
     });
-    let running = !closed_launch && hold.is_some_and(Hold::running);
+    let running = !execution_held && hold.is_some_and(Hold::running);
     let state = dependencies.state(task_state, running, hold.is_some() || !held.is_empty());
     let TaskDependencies {
         blockers,

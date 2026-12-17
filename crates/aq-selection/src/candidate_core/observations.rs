@@ -37,7 +37,9 @@ fn matching_observations<'a>(
 ) -> Result<BTreeMap<String, &'a AvailabilityObservation>> {
     let mut groups = BTreeMap::<String, &AvailabilityObservation>::new();
     for observation in input.observations {
-        if !input.target.accepts_source(&observation.source) {
+        if observation.antigravity_quota.is_some()
+            || !input.target.accepts_source(&observation.source)
+        {
             continue;
         }
         if !scope_matches(&observation.scope, credential, model, &input.target) {
@@ -151,6 +153,9 @@ impl AvailabilityObservation {
         } else {
             self.cooldown_until_ms
         };
+        if let Some(reading) = self.antigravity_quota {
+            return current.min(self.expires_at_ms).min(reading.resets_at_ms);
+        }
         [self.expires_at_ms, effective_age]
             .into_iter()
             .filter(|&time| time > now_ms)

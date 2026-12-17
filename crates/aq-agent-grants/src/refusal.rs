@@ -32,9 +32,16 @@ pub enum RefusalCode {
     Overloaded,
     /// The request names an agent API version this server does not speak.
     UnsupportedApiVersion,
+    UnknownSetting,
+    SettingForbidden,
+    SecretSetting,
+    StaleRevision,
+    InvalidSetting,
+    OperationConflict,
+    ReadOnlySetting,
 }
 /// Every code, in the published order.
-pub const CODES: [RefusalCode; 14] = [
+pub const CODES: [RefusalCode; 21] = [
     RefusalCode::GrantMissing,
     RefusalCode::ScopeDenied,
     RefusalCode::OwnerOnly,
@@ -49,6 +56,13 @@ pub const CODES: [RefusalCode; 14] = [
     RefusalCode::Internal,
     RefusalCode::Overloaded,
     RefusalCode::UnsupportedApiVersion,
+    RefusalCode::UnknownSetting,
+    RefusalCode::SettingForbidden,
+    RefusalCode::SecretSetting,
+    RefusalCode::StaleRevision,
+    RefusalCode::InvalidSetting,
+    RefusalCode::OperationConflict,
+    RefusalCode::ReadOnlySetting,
 ];
 impl RefusalCode {
     pub fn as_str(self) -> &'static str {
@@ -67,6 +81,13 @@ impl RefusalCode {
             Self::Internal => "internal",
             Self::Overloaded => "overloaded",
             Self::UnsupportedApiVersion => "unsupported_api_version",
+            Self::UnknownSetting => "unknown_setting",
+            Self::SettingForbidden => "setting_forbidden",
+            Self::SecretSetting => "secret_setting",
+            Self::StaleRevision => "stale_revision",
+            Self::InvalidSetting => "invalid_setting",
+            Self::OperationConflict => "operation_conflict",
+            Self::ReadOnlySetting => "read_only_setting",
         }
     }
     /// The closed agent-access-1 `ErrorResponse` code that carries this
@@ -83,6 +104,11 @@ impl RefusalCode {
             Self::SessionRevoked => "session_revoked",
             Self::SessionExpired => "session_expired",
             Self::UnsupportedApiVersion => "unsupported_api_version",
+            Self::UnknownSetting
+            | Self::StaleRevision
+            | Self::InvalidSetting
+            | Self::OperationConflict => "invalid_request",
+            Self::SettingForbidden | Self::SecretSetting | Self::ReadOnlySetting => "scope_denied",
         }
     }
     /// The refusal for an agent-access authentication error code. Only a
@@ -101,8 +127,9 @@ impl RefusalCode {
     pub fn status(self) -> u16 {
         match self {
             Self::SessionRevoked | Self::SessionExpired | Self::Unauthorized => 401,
-            Self::UnknownCommand => 404,
-            Self::InvalidRequest => 400,
+            Self::UnknownCommand | Self::UnknownSetting => 404,
+            Self::InvalidRequest | Self::InvalidSetting => 400,
+            Self::StaleRevision | Self::OperationConflict => 409,
             Self::Internal => 500,
             Self::Overloaded => 503,
             Self::UnsupportedApiVersion => 426,

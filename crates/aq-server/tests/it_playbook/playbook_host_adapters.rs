@@ -350,6 +350,53 @@ async fn host11_activates_only_subtrees_of_ensured_tasks_and_retains_counts() {
     );
 }
 
+// Decisions stay project-scoped in the installation routing namespace: while
+// the operator pauses the host project, the namespace still initializes but an
+// answer is refused and the decision stays open; once the project is enabled
+// again the same answer is accepted.
+#[tokio::test]
+async fn a_paused_host_project_refuses_decision_answers_until_it_is_enabled() {
+    let f = common::profiled::fixture().await;
+    common::profiled::insert(&f).await;
+    let lineage = &f.selection.lineage;
+    let (workspace, project) = (lineage.workspace_id, lineage.project_id);
+    let profile = CatalogProfile::Host11;
+    let mut h = host_with_profile(&f.state, f.actor, workspace, project, profile).await;
+    h.service.installation_routing = true;
+    let decision = h
+        .run(&h.intent(
+            "decision",
+            "decision.request",
+            json!({"subject":{"id":lineage.task_id,"revision":1}, "question":"Ship it?",
+                "choices":["approved","rejected"], "responders":[format!("user:{}", f.actor)],
+                "expires_at_ms":h.now + 4000}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(decision.outcome, "accepted");
+    let handle = serde_json::from_value(decision.output["handle"].clone()).unwrap();
+    let pool = f.db.pool().await;
+    let enabled = |on: bool| {
+        sqlx::query("UPDATE project_execution_bindings SET revision=revision+1,binding=jsonb_set(binding,'{enabled}',to_jsonb($2::boolean)) WHERE project_id=$1")
+            .bind(project)
+            .bind(on)
+    };
+    enabled(false).execute(&pool).await.unwrap();
+    h.service.initialize(f.actor).await.unwrap();
+    let refused = h.service.answer_decision(f.actor, handle, "approved", None);
+    assert!(matches!(refused.await, Err(Error::Forbidden)));
+    let open: String =
+        sqlx::query_scalar("SELECT status FROM playbook_host_operations WHERE operation_id=$1")
+            .bind(handle)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(open, "running");
+    enabled(true).execute(&pool).await.unwrap();
+    let answer = h.service.answer_decision(f.actor, handle, "approved", None);
+    assert_eq!(answer.await.unwrap().outcome, "approved");
+}
+
 #[tokio::test]
 async fn work_ensure_is_idempotent_by_key() {
     let (f, h) = profiled_host().await;

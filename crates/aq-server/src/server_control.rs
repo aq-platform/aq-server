@@ -31,6 +31,8 @@ use sqlx::{PgPool, Row, postgres::PgRow};
 use std::{sync::OnceLock, time::Duration};
 use uuid::Uuid;
 
+mod release_checks;
+
 /// Serializes the guard check and the insert of a request.
 const LOCK: i64 = 215_001;
 const SETTLE_EVERY: Duration = Duration::from_secs(5);
@@ -57,6 +59,10 @@ pub fn routes() -> Router<AppState> {
         .route("/api/server/restart", post(restart))
         .route("/api/server/deploy", post(deploy))
         .route("/api/server/operations", get(operations))
+        .route(
+            "/api/server/release-checks/{commit}",
+            get(release_checks::read),
+        )
 }
 
 const COLUMNS: &str = "operation_id,kind,commit_sha,previous_commit,reason,requested_by,requested_via,requested_at_ms,deadline_ms,boot_id,state,error_code,detail,finished_at_ms,settled_boot_id";
@@ -165,47 +171,36 @@ async fn restart(
     RequireOwner(user): RequireOwner,
     parts: Parts,
     crate::admin_api::ApiJson(body): crate::admin_api::ApiJson<RestartBody>,
-) -> Response {
-    let via = via(&parts);
+) -> Result<(StatusCode, Json<Value>), Failure> {
     let call = Call {
         kind: Kind::Restart,
         operation_id: body.operation_id,
         commit: None,
         reason: body.reason,
         actor: user.id,
-        via,
+        via: via(&parts),
     };
-    answer(submit(&state, call).await)
+    submit(&state, call).await
 }
 async fn deploy(
     AxumState(state): AxumState<AppState>,
     RequireOwner(user): RequireOwner,
     parts: Parts,
     crate::admin_api::ApiJson(body): crate::admin_api::ApiJson<DeployBody>,
-) -> Response {
-    let via = via(&parts);
+) -> Result<(StatusCode, Json<Value>), Failure> {
     let call = Call {
         kind: Kind::Deploy,
         operation_id: body.operation_id,
         commit: Some(body.commit),
         reason: body.reason,
         actor: user.id,
-        via,
+        via: via(&parts),
     };
-    answer(submit(&state, call).await)
+    submit(&state, call).await
 }
 /// The owner bridge adds the approving owner as an extension.
 fn via(parts: &Parts) -> &'static str {
-    match aq_supervisor_control::read::delegated(&parts.extensions) {
-        Some(_) => "supervisor",
-        None => "owner",
-    }
-}
-fn answer(result: Result<(StatusCode, Value), Failure>) -> Response {
-    match result {
-        Ok((status, body)) => (status, Json(body)).into_response(),
-        Err(failure) => failure.into_response(),
-    }
+    aq_supervisor_control::read::delegated(&parts.extensions).map_or("owner", |_| "supervisor")
 }
 
 async fn operations(
@@ -224,19 +219,11 @@ async fn operations(
     ))
 }
 
-fn limits_of(settings: &aq_role_settings::supervisor::SupervisorLimits) -> Limits {
-    Limits {
-        restart_enabled: settings.server_restart_enabled == 1,
-        deploy_enabled: settings.server_deploy_enabled == 1,
-        cooldown_ms: settings.server_control_cooldown_ms,
-    }
-}
-
-async fn facts(pool: &PgPool) -> Result<Facts, sqlx::Error> {
+async fn facts(db: impl sqlx::PgExecutor<'_>) -> Result<Facts, sqlx::Error> {
     let (open, last): (Option<Uuid>, Option<i64>) = sqlx::query_as(
         "SELECT (SELECT operation_id FROM server_operations WHERE state='requested'),(SELECT max(requested_at_ms) FROM server_operations WHERE state<>'refused')",
     )
-    .fetch_one(pool)
+    .fetch_one(db)
     .await?;
     Ok(Facts {
         open,
@@ -298,7 +285,7 @@ async fn refuse(
     }
 }
 
-async fn submit(state: &AppState, call: Call) -> Result<(StatusCode, Value), Failure> {
+async fn submit(state: &AppState, call: Call) -> Result<(StatusCode, Json<Value>), Failure> {
     let pool = &state.store.pool;
     let now_ms = (state.clock)().timestamp_millis();
     let reason = call.reason.trim();
@@ -325,7 +312,7 @@ async fn submit(state: &AppState, call: Call) -> Result<(StatusCode, Value), Fai
             && row.get::<Option<String>, _>("commit_sha") == call.commit
             && row.get::<Uuid, _>("requested_by") == call.actor;
         return if same {
-            Ok((StatusCode::OK, view(&row)))
+            Ok((StatusCode::OK, Json(view(&row))))
         } else {
             Err(Failure::App(AppError::Conflict(
                 "the operation_id was used for another request".into(),
@@ -343,7 +330,11 @@ async fn submit(state: &AppState, call: Call) -> Result<(StatusCode, Value), Fai
     let (settings, _) = aq_role_settings::supervisor_limits(pool)
         .await
         .map_err(|_| Failure::App(AppError::Internal))?;
-    let limits = limits_of(&settings);
+    let limits = Limits {
+        restart_enabled: settings.server_restart_enabled == 1,
+        deploy_enabled: settings.server_deploy_enabled == 1,
+        cooldown_ms: settings.server_control_cooldown_ms,
+    };
     let admit = |facts: Facts| guard::admit(call.kind, limits, facts, now_ms);
     if let Err(r) = admit(facts(pool).await.map_err(db)?) {
         return Err(refuse(pool, &call, now_ms, r.code, r.message, r.retry_after_ms).await);
@@ -354,10 +345,13 @@ async fn submit(state: &AppState, call: Call) -> Result<(StatusCode, Value), Fai
                 "[host_control] names no repository to check the commit against".to_string();
             return Err(refuse(pool, &call, now_ms, ErrorCode::NotConfigured, message, None).await);
         };
-        if let Err(code) =
-            ancestry::is_on_main(repository, &host.main_ref, commit, host.fetch).await
-        {
-            let message = format!("{commit} is not an ancestor of {}", host.main_ref);
+        let main_ref = &host.main_ref;
+        if let Err(code) = ancestry::is_on_main(repository, main_ref, commit).await {
+            let message = if code == ErrorCode::FetchFailed {
+                format!("could not refresh {main_ref} from origin")
+            } else {
+                format!("{commit} is not an ancestor of {main_ref}")
+            };
             return Err(refuse(pool, &call, now_ms, code, message, None).await);
         }
     }
@@ -370,17 +364,7 @@ async fn submit(state: &AppState, call: Call) -> Result<(StatusCode, Value), Fai
         .await
         .map_err(db)?;
     // Again under the lock: another request may have been admitted since.
-    let (open, last): (Option<Uuid>, Option<i64>) = sqlx::query_as(
-        "SELECT (SELECT operation_id FROM server_operations WHERE state='requested'),(SELECT max(requested_at_ms) FROM server_operations WHERE state<>'refused')",
-    )
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(db)?;
-    let locked = Facts {
-        open,
-        last_requested_at_ms: last,
-    };
-    if let Err(r) = admit(locked) {
+    if let Err(r) = admit(facts(&mut *tx).await.map_err(db)?) {
         tx.rollback().await.map_err(db)?;
         return Err(refuse(pool, &call, now_ms, r.code, r.message, r.retry_after_ms).await);
     }
@@ -449,7 +433,7 @@ async fn submit(state: &AppState, call: Call) -> Result<(StatusCode, Value), Fai
         .fetch_one(pool)
         .await
         .map_err(db)?;
-    Ok((StatusCode::ACCEPTED, view(&row)))
+    Ok((StatusCode::ACCEPTED, Json(view(&row))))
 }
 
 /// Gives an open operation its outcome. True when this call did, so exactly
@@ -507,8 +491,18 @@ pub async fn settle_open(state: &AppState, boot: &Boot) -> Result<Option<Uuid>, 
         }
         Ok(None) => return Ok(None),
     };
+    let (settled, error, detail) = (outcome.state, outcome.error, outcome.detail.clone());
     if !end(pool, operation, outcome, now_ms, boot.id).await? {
         return Ok(None);
+    }
+    // The receipt detail (for a failed step: the command, its exit and the
+    // redacted tail of its output) also goes to the server log.
+    let error = error.map(ErrorCode::as_str);
+    match settled {
+        State::Succeeded => tracing::info!(%operation, %detail, "server operation succeeded"),
+        _ => {
+            tracing::warn!(%operation, state = settled.as_str(), error, %detail, "server operation did not succeed")
+        }
     }
     notify(state, pool, operation).await;
     Ok(Some(operation))
@@ -603,6 +597,15 @@ pub async fn run(state: AppState, mut stop: tokio::sync::watch::Receiver<bool>) 
         }
         if let Err(error) = settle_open(&state, boot()).await {
             tracing::warn!(%error, "cannot settle a server operation");
+        }
+        if state
+            .config
+            .host_control
+            .as_ref()
+            .is_some_and(|c| c.exec_socket.is_some())
+            && let Err(error) = crate::host_exec::settle_expired(&state.store.pool).await
+        {
+            tracing::warn!(%error, "cannot settle expired host.exec calls");
         }
         let trimmed = sqlx::query("DELETE FROM server_operations WHERE state<>'requested' AND operation_id NOT IN (SELECT operation_id FROM server_operations ORDER BY requested_at_ms DESC LIMIT $1)")
             .bind(KEEP)

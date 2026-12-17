@@ -4,6 +4,12 @@ pub(super) fn reads(project: &str) -> Vec<(&'static str, String, Value, bool)> {
         ("worker.list", "/api/workers".to_string(), json!({}), true),
         ("server.status", "/api/status".to_string(), json!({}), true),
         (
+            "server.release_checks",
+            format!("/api/server/release-checks/{}", "a".repeat(40)),
+            json!({"commit": "a".repeat(40)}),
+            true,
+        ),
+        (
             "project.show",
             format!("/api/projects/{project}"),
             json!({"project_id":project}),
@@ -34,20 +40,8 @@ pub(super) fn reads(project: &str) -> Vec<(&'static str, String, Value, bool)> {
             false,
         ),
         (
-            "intelligence.list",
-            "/api/settings/intelligence-profiles".to_string(),
-            json!({}),
-            false,
-        ),
-        (
             "intelligence.registry.show",
             "/api/intelligence/registry".to_string(),
-            json!({}),
-            false,
-        ),
-        (
-            "routing.document.show",
-            "/api/settings/routing-document".to_string(),
             json!({}),
             false,
         ),
@@ -61,6 +55,11 @@ pub(super) fn mutations(project: &str) -> Vec<(&'static str, String, Value)> {
             json!({"project_id":project,"expected_revision":999_999}),
         ),
         (
+            "project.delete",
+            format!("/api/projects/{project}/delete"),
+            json!({"project_id":project,"expected_revision":999_999,"reason":"test"}),
+        ),
+        (
             "attempt.cancel",
             format!("/api/execution/attempts/{}/cancel", Uuid::from_u128(77)),
             json!({"attempt_id":Uuid::from_u128(77),"reason":"test"}),
@@ -72,11 +71,6 @@ pub(super) fn mutations(project: &str) -> Vec<(&'static str, String, Value)> {
                 Uuid::from_u128(77)
             ),
             json!({"attempt_id":Uuid::from_u128(77),"reason":"test"}),
-        ),
-        (
-            "supervisor.set",
-            format!("/api/supervisors/{}/control", Uuid::from_u128(78)),
-            json!({"conversation_id":Uuid::from_u128(78),"expected_revision":1,"enabled":false}),
         ),
         (
             "notification.retry",
@@ -136,7 +130,6 @@ impl Route {
 pub(super) fn registry() -> Vec<Route> {
     let run = Uuid::from_u128(90);
     let mut routes = sources();
-    routes.extend(internal_settings(run));
     routes.extend(internal_runs(run));
     routes.extend(routing(run));
     routes.extend(playbook_controls(run));
@@ -185,35 +178,19 @@ fn sources() -> Vec<Route> {
         )
         .with_path("source_id"),
         Route::new(
+            "playbook.source.restore",
+            "POST",
+            "/api/playbooks/sources/absent/restore".to_string(),
+            json!({"source_id":"absent","run":1,"expected_artifact":"absent"}),
+        )
+        .with_path("source_id"),
+        Route::new(
             "playbook.source.remove",
             "DELETE",
             "/api/playbooks/sources/absent".to_string(),
             json!({"source_id":"absent"}),
         )
         .with_path("source_id"),
-    ]
-}
-fn internal_settings(run: Uuid) -> Vec<Route> {
-    vec![
-        Route::new(
-            "internal.settings.show",
-            "GET",
-            "/api/settings/internal-work".to_string(),
-            json!({}),
-        ),
-        Route::new(
-            "internal.settings.set",
-            "POST",
-            "/api/settings/internal-work".to_string(),
-            json!({"operation_id":Uuid::nil(),"expected_revision":"0","expected_catalog_revision":"0","overrides":{}}),
-        ),
-        Route::new(
-            "internal.settings.operation.show",
-            "GET",
-            format!("/api/settings/internal-work/operations/{run}"),
-            json!({"operation_id":run}),
-        )
-        .with_path("operation_id"),
     ]
 }
 fn internal_runs(run: Uuid) -> Vec<Route> {
@@ -256,18 +233,6 @@ fn internal_runs(run: Uuid) -> Vec<Route> {
 }
 fn routing(run: Uuid) -> Vec<Route> {
     vec![
-        Route::new(
-            "routing.show",
-            "GET",
-            "/api/settings/routing".to_string(),
-            json!({}),
-        ),
-        Route::new(
-            "routing.set",
-            "POST",
-            "/api/settings/routing".to_string(),
-            json!({"enabled":false}),
-        ),
         Route::new(
             "task.route.history",
             "GET",

@@ -84,6 +84,22 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "/api/observations/sessions/{attempt}/usage",
         &[("attempt", "attempt_id")],
     ))),
+    CommandSpec {
+        supervisor: Some(Route::get(
+            "/v1/supervisor/conversations/{conversation}/telemetry",
+            &[("conversation", "conversation_id")],
+        )),
+        ..read(
+            "session.supervisor.telemetry",
+            "dashboard.read",
+            TargetRule::Own,
+            "Read a supervisor conversation's recorded wake, turn, usage and lifecycle telemetry. Events include nullable cause_at_ms in Unix epoch milliseconds from recorded wake metadata; missing timestamps are not inferred. No message bodies",
+        )
+        .with_owner(Some(Route::get(
+            "/api/human/conversations/{conversation}/telemetry",
+            &[("conversation", "conversation_id")],
+        )))
+    },
     read(
         "terminal.show",
         "dashboard.read",
@@ -213,6 +229,26 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         &[("id", "project_id")],
     ))),
     read(
+        "project.admission.capacity",
+        "dashboard.read",
+        P,
+        "Live admission artifact pressure and settlement candidates for one project",
+    )
+    .with_owner(Some(Route::get(
+        "/api/projects/{id}/admission-capacity",
+        &[("id", "project_id")],
+    ))),
+    read(
+        "attempt.activity",
+        "dashboard.read",
+        P,
+        "Fresh activity evidence for this project's own task attempts before you nudge or stop one: last provider progress and observation with their ages, terminal output and peer contact times (never progress; a live peer without telemetry is running_unobserved, not a stall), an ingest refusal of the newest observation source, declared waits, nudges, stop and replacement start. The worker slot and boot ID identify the original assignment for diagnosis. Without a filter, the attempts holding a task; with task_id, that task's attempts",
+    )
+    .with_owner(Some(Route::get(
+        "/api/projects/{project}/attempt-activity",
+        &[("project", "project_id")],
+    ))),
+    read(
         "project.revision.show",
         "dashboard.read",
         P,
@@ -244,6 +280,13 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "The server's version, health and update state, this boot (control.boot_id, control.booted_at_ms), the deployed commit and the state of server.restart and server.deploy (control)",
         "/api/status",
     ),
+    read(
+        "server.release_checks",
+        "dashboard.read",
+        TargetRule::Own,
+        "Whether a commit of the configured AQ Server release may be deployed: the exact repository, push event, branch, commit, workflow, run id and conclusion of each required GitHub Actions workflow (ci.yml and server-image.yml on main by default), read through the server's GitHub App with no credential exposed. state is qualified only when every required run succeeded, pending until each has finished, and failed, cancelled or superseded otherwise; runs for a pull request, another branch or another commit are listed as ignored and never qualify. rollout cross-checks the deployed commit and any open or last server.deploy; ready_to_deploy is true only when nothing blocks (not_ready says what does). Read-only: deploying stays server.deploy",
+    )
+    .with_owner(Some(Route::get("/api/server/release-checks/{commit}", &[]))),
     owner(
         "supervisor.list",
         "dashboard.read",
@@ -255,12 +298,6 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "dashboard.read",
         "Sessions the owner started by hand, with the workers, slots and projects to start one on",
         "/api/manual-agents",
-    ),
-    owner(
-        "intelligence.list",
-        "dashboard.read",
-        "The intelligence profiles (levels): each document with its candidates",
-        "/api/settings/intelligence-profiles",
     ),
     owner(
         "intelligence.registry.show",

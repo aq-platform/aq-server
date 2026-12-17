@@ -24,8 +24,8 @@ type Now = (String, u64, BTreeMap<String, Value>);
 
 /// What the host says each source's Markdown, revision and facts are now.
 #[derive(Clone)]
-struct Host {
-    pool: PgPool,
+pub(super) struct Host {
+    pub(super) pool: PgPool,
     now: Arc<Mutex<BTreeMap<String, Now>>>,
     /// Read the pool too, as the server's host does (Settings, options).
     reads_pool: bool,
@@ -33,6 +33,8 @@ struct Host {
     engine: Arc<Mutex<Engine>>,
     /// A registered source's document is the stored one, as on the server.
     stored: bool,
+    pub(super) runner:
+        Option<Arc<aq_playbook_host::runner::Engine<aq_playbook_host::runner::MemoryStorage>>>,
 }
 
 /// A fake engine and grant store: it records installs, grants and activations.
@@ -54,9 +56,44 @@ struct Engine {
 }
 
 impl authoring::Deployer for Host {
+    async fn active_artifacts(
+        &self,
+        bindings: &[String],
+    ) -> authoring::Result<BTreeMap<String, authoring::model::Artifact>> {
+        #[cfg(feature = "scoped_playbooks")]
+        if self.runner.is_none() {
+            let rows: Vec<(String, sqlx::types::Json<authoring::model::Artifact>)> =
+                sqlx::query_as(
+                    "SELECT s.binding,r.artifact FROM playbook_sources s
+                 JOIN playbook_authoring_runs r ON r.source_id=s.id AND r.active
+                 WHERE s.binding=ANY($1) AND s.deleted_at_ms IS NULL",
+                )
+                .bind(bindings)
+                .fetch_all(&self.pool)
+                .await?;
+            return Ok(rows
+                .into_iter()
+                .map(|(binding, artifact)| (binding, artifact.0))
+                .collect());
+        }
+        let state = self.runner.as_ref().unwrap().snapshot().unwrap();
+        Ok(bindings
+            .iter()
+            .filter_map(|binding| {
+                let activation = state.bindings.get(binding)?;
+                Some((
+                    binding.clone(),
+                    state.artifacts[&activation.artifact].clone(),
+                ))
+            })
+            .collect())
+    }
     async fn install(&self, artifact: &authoring::model::Artifact) -> authoring::Result<()> {
         let mut engine = self.engine.lock().unwrap();
         engine.installed.insert(artifact.digest.clone());
+        if let Some(runner) = &self.runner {
+            runner.install(artifact.clone()).unwrap();
+        }
         Ok(())
     }
     async fn ensure_grant(
@@ -84,7 +121,7 @@ impl authoring::Deployer for Host {
         engine.revoked.push(source.into());
         Ok(())
     }
-    async fn activate(&self, _: &str, binding: &str, digest: &str) -> authoring::Result<()> {
+    async fn activate(&self, _source: &str, binding: &str, digest: &str) -> authoring::Result<()> {
         let doomed = self.engine.lock().unwrap().delete_during_activation.take();
         if let Some(run) = doomed {
             let delete =
@@ -102,8 +139,30 @@ impl authoring::Deployer for Host {
             engine.installed.contains(digest),
             "activated before install"
         );
+        if let Some(runner) = &self.runner {
+            let (actor, capabilities) = &engine.grants[_source];
+            runner
+                .activate(
+                    binding,
+                    digest,
+                    aq_playbook_host::runner::Authority {
+                        actor: actor.to_string(),
+                        scope: "project".into(),
+                        capabilities: capabilities.clone(),
+                    },
+                )
+                .unwrap();
+        }
         engine.activations.push((binding.into(), digest.into()));
         Ok(())
+    }
+    async fn publish_family(
+        &self,
+        _: &str,
+        _: &[authoring::model::Artifact],
+        _: &[String],
+    ) -> authoring::Result<()> {
+        panic!("family publication is tested against the server's real driver")
     }
 }
 
@@ -124,6 +183,30 @@ fn clock_ms() -> i64 {
 }
 
 impl authoring::Server for Host {
+    #[cfg(feature = "scoped_playbooks")]
+    fn supervisor(&self, extensions: &axum::http::Extensions) -> Option<(Uuid, Option<Uuid>)> {
+        aq_supervisor_control::read::delegated_supervisor(extensions)
+            .map(|s| (s.actor_id, s.project_id))
+    }
+
+    #[cfg(feature = "scoped_playbooks")]
+    async fn compile_notice(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        project: Option<Uuid>,
+        body: &str,
+    ) -> authoring::Result<()> {
+        sqlx::query("CREATE TABLE IF NOT EXISTS test_compile_notices (project_id UUID, body TEXT)")
+            .execute(&mut **tx)
+            .await?;
+        sqlx::query("INSERT INTO test_compile_notices(project_id,body) VALUES($1,$2)")
+            .bind(project)
+            .bind(body)
+            .execute(&mut **tx)
+            .await?;
+        Ok(())
+    }
+
     async fn config(&self) -> authoring::Result<authoring::Config> {
         Ok(authoring::Config {
             keep_finished_runs: 3,
@@ -205,6 +288,7 @@ async fn setup() -> (TestDb, Host) {
         reads_pool: false,
         engine: Arc::default(),
         stored: false,
+        runner: None,
     };
     (db, host)
 }
@@ -225,6 +309,7 @@ fn routing() -> SourceRecord {
         events: names(&["aq.work.route_needed", "aq.judgment.assessed"]),
         capabilities: names(&["work.read", "work.route", "judgment.assess"]),
         facts: vec!["routing_options".into(), "structure".into()],
+        callees: vec![],
         revision: 0,
     }
 }
@@ -241,6 +326,7 @@ fn triage(binding: &str) -> SourceRecord {
         events: names(&["aq.judgment.assessed"]),
         capabilities: names(&["work.read", "judgment.assess"]),
         facts: vec![],
+        callees: vec![],
         revision: 0,
     }
 }
@@ -312,7 +398,7 @@ async fn tasks(pool: &PgPool, id: Uuid) -> i64 {
 // ---- Workspace, save, take effect, rollback (plan tasks C3, C4) ----
 
 /// A file of the engine's worked example `notify-when-ready`.
-fn example(path: &str) -> &'static str {
+pub(super) fn example(path: &str) -> &'static str {
     let path = format!("notify-when-ready/{path}");
     let files = authoring::compiler::docs::example_files();
     files.into_iter().find(|(p, _)| *p == path).unwrap().1
@@ -340,6 +426,7 @@ fn notify() -> SourceRecord {
         events: names(&["aq.work.changed"]),
         capabilities: names(&["message.send", "work.read"]),
         facts: vec![],
+        callees: vec![],
         revision: 0,
     }
 }
@@ -361,13 +448,13 @@ fn reworded(n: u64) -> String {
 }
 
 /// What a fake agent leaves in `out/outcome.json` after `aq-playbooks save`.
-fn saved_outcome() -> Value {
+pub(super) fn saved_outcome() -> Value {
     json!({"kind": "saved", "draft": serde_json::from_str::<Value>(example("draft.json")).unwrap(),
         "cases": example_cases(), "artifact": format!("sha256:{}", "0".repeat(64)),
         "facts_digest": format!("sha256:{}", "0".repeat(64))})
 }
 
-fn answered(answer: Value) -> aq_internal_work::Outcome {
+pub(super) fn answered(answer: Value) -> aq_internal_work::Outcome {
     aq_internal_work::Outcome::Answered {
         answer,
         provider: "anthropic".into(),
@@ -443,13 +530,13 @@ impl axum::response::IntoResponse for Refused {
     }
 }
 
-struct Api(axum::Router);
+pub(super) struct Api(axum::Router);
 impl Api {
-    fn new(host: &Host) -> Self {
+    pub(super) fn new(host: &Host) -> Self {
         let routes = authoring::http::routes::<Host, Owner, Refused>();
         Api(routes.with_state(host.clone()))
     }
-    async fn call(&self, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
+    pub(super) async fn call(&self, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
         use http_body_util::BodyExt;
         use tower::ServiceExt;
         let request = axum::http::Request::builder()
@@ -472,11 +559,11 @@ impl Api {
     }
 }
 
-const SOURCES: &str = "/api/playbooks/sources";
+pub(super) const SOURCES: &str = "/api/playbooks/sources";
 
 /// A host whose registered documents are the stored ones, with the facts
 /// the worked example reads.
-async fn api() -> (TestDb, Host, Api) {
+pub(super) async fn api() -> (TestDb, Host, Api) {
     let (db, mut host) = setup().await;
     host.stored = true;
     host.document(NOTIFY).set("", 0, notify_facts());
@@ -526,4 +613,10 @@ mod recovery;
 mod registration;
 mod requests;
 mod results;
+mod scoped;
+#[cfg(feature = "scoped_playbooks")]
+mod scoped_feedback;
+#[cfg(feature = "scoped_playbooks")]
+mod scoped_supervision;
+mod settings_sources;
 mod supersession;

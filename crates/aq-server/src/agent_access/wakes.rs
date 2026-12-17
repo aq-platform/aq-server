@@ -191,19 +191,17 @@ pub async fn schedule(state: &AppState, limit: i64) -> Result<Scheduled> {
     } else {
         BTreeMap::new()
     };
-    let priority = |project: Uuid| {
-        state
-            .config
-            .profiled_execution
-            .as_ref()
-            .and_then(|c| c.projects.iter().find(|p| p.project_id == project))
-            .map_or(0, |p| p.priority)
-    };
+    let priorities: BTreeMap<_, _> =
+        crate::profiled_execution::config::effective::projects(state, pool)
+            .await?
+            .into_iter()
+            .map(|project| (project.project_id, project.priority))
+            .collect();
     let candidates: Vec<fairness::Candidate> = queues
         .keys()
         .map(|&project_id| fairness::Candidate {
             project_id,
-            priority: priority(project_id),
+            priority: priorities.get(&project_id).copied().unwrap_or_default(),
         })
         .collect();
     let order = fairness::order(&candidates, &served, now);
@@ -370,6 +368,56 @@ fn remaining_budget(
     (retries, elapsed)
 }
 
+/// Same original-task ledger as wake admission; attaching never resets budgets.
+pub(crate) async fn continuation_budget(
+    tx: &mut Transaction<'_, Postgres>,
+    wait: Uuid,
+    binding: &wire::Binding,
+    now: u64,
+) -> Result<lc::RemainingBudgets> {
+    let created: i64 = sqlx::query_scalar("SELECT created_at_ms FROM agent_waits WHERE wait_id=$1")
+        .bind(wait)
+        .fetch_one(&mut **tx)
+        .await?;
+    let failures: Option<i32> =
+        sqlx::query_scalar("SELECT launch_failures FROM agent_wait_wakes WHERE wait_id=$1")
+            .bind(wait)
+            .fetch_optional(&mut **tx)
+            .await?;
+    let budget = lineage_budget(tx, binding.task_id, failures.unwrap_or(0), created, now).await?;
+    if budget.elapsed == 0 || budget.retries == 0 {
+        return Err(WaitError("budget_exhausted"));
+    }
+    Ok(lc::RemainingBudgets {
+        lineage_id: binding.lineage_id,
+        policy: artifact(
+            "aq-server-replacement-policy",
+            wire::Digest::of(
+                format!(
+                    "replacement:{}:{}",
+                    budget.limits.max_wake_attempts, budget.limits.max_wake_lineage_elapsed_ms
+                )
+                .as_bytes(),
+            ),
+        ),
+        ledger_checkpoint: artifact(
+            "aq-native-continuation-ledger",
+            wire::Digest::of(
+                format!(
+                    "{}:{}:{}:{now}",
+                    binding.task_id,
+                    budget.started,
+                    failures.unwrap_or(0)
+                )
+                .as_bytes(),
+            ),
+        ),
+        remaining_failure_retries: budget.retries,
+        remaining_elapsed_ms: budget.elapsed,
+        cost: lc::CostBudget::NotConfigured,
+    })
+}
+
 /// Admit one wake in one transaction. Every early return commits the
 /// recorded disposition; only the winner insert makes the wake running.
 async fn admit_one(state: &AppState, intent: Uuid, now: u64) -> Result<Step> {
@@ -434,7 +482,9 @@ async fn admit_one(state: &AppState, intent: Uuid, now: u64) -> Result<Step> {
         tx.commit().await?;
         return Ok(Step::Cancelled);
     }
-    let superseded: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM profiled_task_completions WHERE task_id=$1 AND state='confirmed') OR EXISTS(SELECT 1 FROM execution_attempts WHERE task_id=$1 AND holds_task AND attempt_id<>$2)")
+    let superseded: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM profiled_task_completions WHERE task_id=$1 AND state='confirmed')
+        OR EXISTS(SELECT 1 FROM profiled_auto_settlements WHERE task_id=$1 AND disposition='confirmed' AND evidence ? 'checkpoint')
+        OR EXISTS(SELECT 1 FROM execution_attempts WHERE task_id=$1 AND holds_task AND attempt_id<>$2)")
         .bind(task_id)
         .bind(predecessor_attempt)
         .fetch_one(&mut *tx)
@@ -450,6 +500,20 @@ async fn admit_one(state: &AppState, intent: Uuid, now: u64) -> Result<Step> {
         .await?;
         tx.commit().await?;
         return Ok(Step::Superseded);
+    }
+    if crate::checkpoint_feedback::recovery::blocks_wait_resume(&mut tx, wait_id)
+        .await
+        .map_err(|_| WaitError("internal"))?
+    {
+        hold(
+            &mut tx,
+            intent,
+            crate::checkpoint_feedback::recovery::BLOCKED,
+            now,
+        )
+        .await?;
+        tx.commit().await?;
+        return Ok(Step::Held);
     }
     let stored = load_stored(&mut tx, wait_id, true)
         .await?

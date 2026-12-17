@@ -168,6 +168,12 @@ fn stored_selection_defaults(value: Option<serde_json::Value>) -> Result<Selecti
 pub async fn settings(pool: &PgPool) -> Result<Settings> {
     read_settings(&mut *pool.acquire().await?, Lock::None).await
 }
+pub async fn profiled_project_limit(conn: &mut PgConnection) -> Result<usize> {
+    Ok(read_settings(conn, Lock::Share)
+        .await?
+        .limits
+        .profiled_projects as usize)
+}
 async fn read_snapshot(conn: &mut PgConnection, digest: &str) -> Result<Option<Snapshot>> {
     let bytes: Option<Vec<u8>> =
         sqlx::query_scalar("SELECT snapshot FROM role_snapshots WHERE digest=$1")
@@ -185,12 +191,12 @@ pub async fn snapshot(pool: &PgPool, digest: &str) -> Result<Option<Snapshot>> {
     read_snapshot(&mut *pool.acquire().await?, digest).await
 }
 /// The snapshot new work launches with. `None` until a valid set was stored.
-pub async fn active_snapshot(pool: &PgPool) -> Result<Option<Active>> {
+pub async fn active_snapshot<'e>(executor: impl sqlx::PgExecutor<'e>) -> Result<Option<Active>> {
     // One statement, so the revision and the snapshot belong together.
     let row = sqlx::query(
         "SELECT r.revision,s.digest,s.snapshot FROM role_settings r JOIN role_snapshots s ON s.digest=r.active_digest WHERE r.singleton",
     )
-    .fetch_optional(pool)
+    .fetch_optional(executor)
     .await?;
     let Some(row) = row else {
         return Ok(None);
@@ -270,7 +276,9 @@ async fn activate(
 }
 
 mod mutation;
-pub use mutation::{apply, apply_referenced};
+pub mod settings_backend;
+mod values;
+pub use mutation::{apply, apply_referenced, save_delivery_document_in};
 
 /// Create or replace one document. `expected_revision` is the document's
 /// revision as last read, 0 when it does not exist yet.

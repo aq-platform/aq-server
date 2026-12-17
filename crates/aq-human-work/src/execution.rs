@@ -14,7 +14,8 @@ pub struct Execution {
 /// `task.retry`: the owner releases a settled attempt for a replacement attempt. With `fresh`
 /// the task instead starts from the project's current pinned source under the current binding,
 /// a first attempt rather than a replacement; only for a task held by
-/// `replacement_project_revision_changed`.
+/// `replacement_project_revision_changed`. `enqueue` explicitly authorizes delivery
+/// after a supervisor dequeue, once this retry is confirmed.
 #[derive(Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TaskRetry {
@@ -24,6 +25,9 @@ pub struct TaskRetry {
     pub expected_version: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fresh: bool,
+    /// Explicitly allow delivery to enqueue after a recorded supervisor dequeue.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub enqueue: bool,
 }
 
 /// `task.activate`: a draft task becomes schedulable.
@@ -57,8 +61,8 @@ pub struct TaskComplete {
     pub expected_version: String,
 }
 
-/// `task.reopen`: a completed or canceled task that never had an attempt
-/// becomes schedulable again.
+/// `task.reopen`: reopen a completed or canceled task. Recovery of an
+/// attempted task additionally pins its confirmed, unretained result.
 #[derive(Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TaskReopen {
@@ -66,6 +70,8 @@ pub struct TaskReopen {
     pub project_id: Uuid,
     #[schemars(regex(pattern = "^[1-9][0-9]{0,18}$"))]
     pub expected_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unretained_result_id: Option<Uuid>,
 }
 
 #[derive(Clone, Serialize, Deserialize, JsonSchema)]

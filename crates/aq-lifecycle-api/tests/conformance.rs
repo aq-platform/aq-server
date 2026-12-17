@@ -2,6 +2,78 @@
 mod support;
 use aq_lifecycle_api::*;
 use support::*;
+
+#[test]
+fn continuation_lookup_requires_an_explicit_identity() {
+    use aq_lifecycle_api::server::{ContinuationIdentity, ContinuationLookup, ContinuationRequest};
+
+    let fixtures = support::server::fixtures();
+    let lookup: ContinuationLookup =
+        serde_json::from_value(fixtures["continuation_lookup"].clone()).unwrap();
+    let found: ContinuationIdentity =
+        serde_json::from_value(fixtures["continuation_identity"].clone()).unwrap();
+    let attach: ContinuationRequest =
+        serde_json::from_value(fixtures["continuation_request"].clone()).unwrap();
+    assert_eq!(found.continuation_id, Some(attach.continuation_id));
+    assert_eq!(lookup.successor, attach.successor);
+    assert_eq!(lookup.fresh_offer_digest, attach.fresh_offer_digest);
+
+    let ordinary: ContinuationIdentity =
+        serde_json::from_value(fixtures["continuation_identity_without_handoff"].clone()).unwrap();
+    assert_eq!(ordinary.continuation_id, None);
+    assert!(serde_json::from_str::<ContinuationIdentity>("{}").is_err());
+}
+
+#[test]
+fn server_input_fence_and_fixture_conformance() {
+    use aq_lifecycle_api::{
+        server::{EffectsRequest, EffectsResponse},
+        worker_lifecycle as lc,
+    };
+    let fixtures = support::server::fixtures();
+    let packet: lc::Packet = serde_json::from_value(fixtures["checkpoint"].clone()).unwrap();
+    packet.validate().unwrap();
+    let lc::Message::Checkpoint(checkpoint) = packet.body.message else {
+        panic!("checkpoint fixture");
+    };
+    let request: EffectsRequest =
+        serde_json::from_value(fixtures["effects_request"].clone()).unwrap();
+    request.validate_checkpoint(&checkpoint).unwrap();
+    let mut changed = request.clone();
+    changed.operation_ids.clear();
+    assert!(changed.validate_checkpoint(&checkpoint).is_err());
+    changed = request.clone();
+    changed.fence.binding.attempt_generation += 1;
+    assert!(changed.validate_checkpoint(&checkpoint).is_err());
+    changed = request.clone();
+    changed.fence.continuation.generation += 1;
+    assert!(changed.validate_checkpoint(&checkpoint).is_err());
+    changed = request.clone();
+    changed.fence.checkpoint_digest = Digest::of(b"changed checkpoint");
+    assert!(changed.validate_checkpoint(&checkpoint).is_err());
+    changed = request.clone();
+    changed.operation_ids.push(changed.operation_ids[0]);
+    assert!(changed.validate_checkpoint(&checkpoint).is_err());
+    let response: EffectsResponse =
+        serde_json::from_value(fixtures["effects_reconciled"].clone()).unwrap();
+    assert_eq!(response.fence, request.fence);
+    let lc::EffectsObservation::Reconciled { receipt } = response.observation else {
+        panic!("reconciled fixture");
+    };
+    assert_eq!(receipt.digest, canonical_digest(&request).unwrap());
+    assert_eq!(
+        fixtures,
+        serde_json::from_str::<serde_json::Value>(include_str!(
+            "../artifacts/server-fixtures.json"
+        ))
+        .unwrap()
+    );
+    assert_eq!(
+        aq_lifecycle_api::server::schemas(),
+        serde_json::from_str::<serde_json::Value>(include_str!("../artifacts/server-schemas.json"))
+            .unwrap()
+    );
+}
 #[test]
 fn fixtures_and_schema_drift() {
     let f = fixtures();

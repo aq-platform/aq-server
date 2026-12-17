@@ -15,10 +15,19 @@ type Result<T> = std::result::Result<T, Error>;
 pub struct Service {
     pub(crate) pool: PgPool,
     pub(crate) owner: Auth,
+    list_pool: PgPool,
 }
 impl Service {
     pub fn new(pool: PgPool, owner: Auth) -> Self {
-        Self { pool, owner }
+        Self {
+            list_pool: pool.clone(),
+            pool,
+            owner,
+        }
+    }
+    pub fn with_list_pool(mut self, pool: PgPool) -> Self {
+        self.list_pool = pool;
+        self
     }
     pub fn routes<S: Clone + Send + Sync + 'static>(&self) -> Router<S> {
         let routes = Router::new()
@@ -32,7 +41,9 @@ impl Service {
                 get(operation),
             );
 
-        let routes = routes.merge(crate::global_tools::routes());
+        let routes = routes
+            .merge(crate::global_tools::routes())
+            .merge(crate::panes::routes());
         routes
             .layer(DefaultBodyLimit::max(16384))
             .with_state(self.clone())
@@ -75,16 +86,18 @@ pub async fn resolve_stored(
     profile: &Value,
 ) -> Result<std::result::Result<String, String>> {
     let resolved = aq_manual_sessions::intelligence::resolve_stored(pool, profile).await?;
-    Ok(resolved.and_then(|digest| {
-        if supports_profile(profile) {
-            Ok(digest)
-        } else {
-            Err("its candidate is unsupported by the supervisor; choose a level".into())
-        }
-    }))
+    Ok(resolved.and_then(|digest| supported_digest(profile, digest)))
 }
 
-async fn choices(pool: &PgPool) -> Result<Vec<Value>> {
+fn supported_digest(profile: &Value, digest: String) -> std::result::Result<String, String> {
+    if supports_profile(profile) {
+        Ok(digest)
+    } else {
+        Err("its candidate is unsupported by the supervisor; choose a level".into())
+    }
+}
+
+pub(crate) async fn choices(pool: &PgPool) -> Result<Vec<Value>> {
     Ok(aq_manual_sessions::intelligence::choices(pool)
         .await?
         .into_iter()
@@ -94,7 +107,7 @@ async fn choices(pool: &PgPool) -> Result<Vec<Value>> {
 
 /// What a control stores of a choice: the level and the candidate, and no
 /// snapshot. It is resolved against the active snapshot when read or started.
-fn stored(mut choice: Value) -> Value {
+pub(crate) fn stored(mut choice: Value) -> Value {
     if let Some(fields) = choice.as_object_mut() {
         fields.remove("snapshot_digest");
     }
@@ -103,28 +116,49 @@ fn stored(mut choice: Value) -> Value {
 async fn list(State(s): State<Service>, headers: HeaderMap) -> Result<Json<Value>> {
     (s.owner)(headers).await?;
 
-    let rows: Vec<Value> = {
-        let (limits, _) = aq_role_settings::supervisor_limits(&s.pool)
-            .await
-            .map_err(|_| {
-                Error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "Supervisor Settings unavailable",
-                )
-            })?;
-        sqlx::query_scalar("SELECT jsonb_build_object('id',c.conversation_id,'actor_id',c.actor_id,'project_id',i.project_id,'label',COALESCE(p.label,'Global supervisor'),'enabled',c.enabled,'revision',c.revision,'profile',c.profile,'phase',CASE WHEN NOT c.enabled AND (r.phase IS NULL OR r.phase='stopped') THEN 'stopped' WHEN r.heartbeat_at_ms IS NULL OR r.heartbeat_at_ms<$1 THEN 'unavailable' WHEN r.last_error IS NOT NULL THEN 'degraded' ELSE r.phase END,'stage',COALESCE(r.last_restart_reason,r.phase,'Supervisor service is unavailable'),'observed_at_ms',r.heartbeat_at_ms,'generation',NULL,'session_id',c.session_id,'last_error',r.last_error,'running_since_ms',CASE WHEN r.phase='running' THEN r.started_at_ms END,'restarts',COALESCE(r.restarts,0),'unread_count',(SELECT count(*) FROM mailbox_messages m LEFT JOIN supervisor_inbox_receipts receipt USING(message_id) WHERE m.thread_id=i.inbox_id AND receipt.disposition IS DISTINCT FROM 'read'),'open_findings',COALESCE((SELECT jsonb_array_length(d.findings) FROM supervisor_digests d WHERE d.conversation_id=c.conversation_id ORDER BY composed_at_ms DESC LIMIT 1),0),'last_command',(SELECT to_jsonb(a) FROM supervisor_actions a WHERE a.conversation_id=c.conversation_id ORDER BY recorded_at_ms DESC,audit_id DESC LIMIT 1)) FROM supervisor_controls c JOIN supervisor_conversation_ids i USING(conversation_id) LEFT JOIN project_supervisor_conversations p USING(conversation_id) LEFT JOIN supervisor_sessions r USING(conversation_id) ORDER BY i.project_id IS NOT NULL,p.label,c.conversation_id")
-            .bind(chrono::Utc::now().timestamp_millis().saturating_sub(limits.heartbeat_stale_ms as i64)).fetch_all(&s.pool).await?
-    };
-    let profiles = choices(&s.pool).await?;
-    // A stored choice is resolved against the active snapshot on every read:
-    // a supervisor whose level is gone, or no longer lists its candidate,
-    // keeps its control and says why it is not running.
-    let mut rows = rows;
+    let pool = &s.list_pool;
+    let (limits, _) = aq_role_settings::supervisor_limits(pool)
+        .await
+        .map_err(|_| {
+            Error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Supervisor Settings unavailable",
+            )
+        })?;
+    let stale = chrono::Utc::now()
+        .timestamp_millis()
+        .saturating_sub(limits.heartbeat_stale_ms as i64);
+    let started = std::time::Instant::now();
+    let result = sqlx::query_scalar(include_str!("list.sql"))
+        .bind(stale)
+        .fetch_all(pool)
+        .await;
+    if result.is_err() || started.elapsed().as_millis() >= 250 {
+        tracing::warn!(
+            job = "supervisor_list",
+            statement = "supervisor.list",
+            elapsed_ms = started.elapsed().as_millis(),
+            failed = result.is_err(),
+            "supervisor list query slow or deferred"
+        );
+    }
+    let mut rows: Vec<Value> = result?;
+    use aq_manual_sessions::intelligence::{active_snapshot, snapshot_choices, stored_choice};
+    let active = active_snapshot(pool).await?;
+    let snapshot = active.as_ref().map(|a| &a.snapshot);
+    let profiles: Vec<_> = snapshot
+        .map(snapshot_choices)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(supports_profile)
+        .collect();
     for row in &mut rows {
-        if row["profile"].is_null() {
+        let profile = &row["profile"];
+        if profile.is_null() {
             continue;
         }
-        let resolved = resolve_stored(&s.pool, &row["profile"]).await?;
+        let resolved =
+            stored_choice(snapshot, profile).and_then(|digest| supported_digest(profile, digest));
         if let Err(reason) = resolved {
             row["unavailable_reason"] = json!(reason);
         }
@@ -168,12 +202,6 @@ async fn control(
     if let Some(receipt) = replay_control(&mut tx, v.operation_id, actor, &request).await? {
         return Ok(Json(receipt));
     }
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM supervisor_control_operations")
-        .fetch_one(&mut *tx)
-        .await?;
-    if count >= 4096 {
-        return Err(conflict("Supervisor control history needs maintenance"));
-    }
     let current = sqlx::query(
         "SELECT revision,profile FROM supervisor_controls WHERE conversation_id=$1 FOR UPDATE",
     )
@@ -186,27 +214,87 @@ async fn control(
             "Supervisor settings changed; refresh before retrying",
         ));
     }
+    if v.enabled && deleted_project(&mut tx, id).await? {
+        return Err(conflict("The supervisor's project is deleted"));
+    }
     let profile = resolve_control_profile(&s.pool, &v, &current).await?;
     if v.enabled && profile.is_null() {
         return Err(invalid("Choose a supervisor intelligence profile"));
     }
     let at = chrono::Utc::now().timestamp_millis();
     let receipt = json!({"operation_id":v.operation_id,"conversation_id":id,"revision":v.expected_revision+1,"enabled":v.enabled,"profile":profile});
-    let approved: Option<Uuid> =
-        sqlx::query_scalar("SELECT id FROM users WHERE id=$1 AND role='owner' FOR SHARE")
-            .bind(actor)
-            .fetch_optional(&mut *tx)
-            .await?;
-    if approved.is_none() {
+    if !owner_approves(&mut tx, actor).await? {
         return Err(Error(
             StatusCode::FORBIDDEN,
             "Current owner authorization is required",
         ));
     }
-    sqlx::query("UPDATE supervisor_controls SET enabled=$2,revision=$3,profile=$4,approved_by=$5,updated_at_ms=$6 WHERE conversation_id=$1").bind(id).bind(v.enabled).bind((v.expected_revision+1)as i64).bind(if profile.is_null(){None}else{Some(profile)}).bind(actor).bind(at).execute(&mut *tx).await?;
-    sqlx::query("INSERT INTO supervisor_control_operations(operation_id,actor_id,request,receipt,created_at_ms) VALUES($1,$2,$3,$4,$5)").bind(v.operation_id).bind(actor).bind(request).bind(&receipt).bind(at).execute(&mut *tx).await?;
+    let change = ControlChange {
+        id,
+        enabled: v.enabled,
+        revision: v.expected_revision as i64 + 1,
+        profile: &profile,
+        actor,
+        operation_id: v.operation_id,
+        request: &request,
+        receipt: &receipt,
+        at_ms: at,
+    };
+    store_control(&mut tx, change).await?;
     tx.commit().await?;
     Ok(Json(receipt))
+}
+
+/// `project.delete` stopped the supervisor of a deleted project for good.
+pub(crate) async fn deleted_project(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    id: Uuid,
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM project_supervisor_conversations p JOIN project_execution_bindings b USING(project_id) WHERE p.conversation_id=$1 AND to_jsonb(b)->>'deleted' IS NOT NULL)")
+        .bind(id)
+        .fetch_one(&mut **tx)
+        .await
+}
+
+/// Whether `actor` is an owner now; the share lock holds that until commit.
+pub(crate) async fn owner_approves(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    actor: Uuid,
+) -> sqlx::Result<bool> {
+    let approved: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM users WHERE id=$1 AND role='owner' FOR SHARE")
+            .bind(actor)
+            .fetch_optional(&mut **tx)
+            .await?;
+    Ok(approved.is_some())
+}
+
+/// One applied control change and its receipt row.
+pub(crate) struct ControlChange<'a> {
+    pub id: Uuid,
+    pub enabled: bool,
+    pub revision: i64,
+    pub profile: &'a Value,
+    /// The approving owner.
+    pub actor: Uuid,
+    pub operation_id: Uuid,
+    pub request: &'a Value,
+    pub receipt: &'a Value,
+    pub at_ms: i64,
+}
+
+pub(crate) async fn store_control(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    change: ControlChange<'_>,
+) -> sqlx::Result<()> {
+    let profile = (!change.profile.is_null()).then_some(change.profile);
+    sqlx::query("UPDATE supervisor_controls SET enabled=$2,revision=$3,profile=$4,approved_by=$5,updated_at_ms=$6 WHERE conversation_id=$1")
+        .bind(change.id).bind(change.enabled).bind(change.revision).bind(profile)
+        .bind(change.actor).bind(change.at_ms).execute(&mut **tx).await?;
+    sqlx::query("INSERT INTO supervisor_control_operations(operation_id,actor_id,request,receipt,created_at_ms) VALUES($1,$2,$3,$4,$5)")
+        .bind(change.operation_id).bind(change.actor).bind(change.request).bind(change.receipt)
+        .bind(change.at_ms).execute(&mut **tx).await?;
+    Ok(())
 }
 pub(crate) async fn replay_control(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,

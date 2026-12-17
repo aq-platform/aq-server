@@ -5,6 +5,10 @@ use std::time::Duration;
 use tokio::sync::watch;
 use uuid::Uuid;
 
+/// Disposable cursor for project-filtered checkpoint recovery pages.
+#[cfg(feature = "test-support")]
+pub use crate::checkpoint_feedback::recovery::Sweep as CheckpointRecoverySweep;
+
 const PAGE: i64 = 8;
 #[derive(Default)]
 pub struct Sweep {
@@ -72,6 +76,22 @@ impl ReworkSweep {
         }
         Ok(progress)
     }
+}
+
+/// Backfill one completed attempt per tick. The report cursor supplies no proof.
+pub async fn check_completed_facts(
+    state: &AppState,
+    after: &mut Option<Uuid>,
+) -> Result<(), AppError> {
+    let report = super::settlement::delivered_without_facts(state, *after, 1)
+        .await?
+        .into_iter()
+        .next();
+    *after = report;
+    if let Some(report) = report {
+        super::settlement::record_delivered_facts(state, report).await?;
+    }
+    Ok(())
 }
 /// B5b/AQ-08: settles held granted attempts the worker closed before Started
 /// (`LaunchClosedAwaitingSettlement`). The closure settlement owner re-checks
@@ -154,16 +174,80 @@ pub async fn check_graph_completion(
     Ok(())
 }
 
+/// Check one due recovery without entering the worker offer path.
+pub async fn check_attempt_recovery(state: &AppState) -> Result<(), AppError> {
+    crate::agent_access::human::task_execution::recovery_notice::deliver(state).await
+}
+
+/// Run one restart-safe page of checkpoint evaluations.
+pub async fn check_checkpoint_recovery(state: &AppState) -> Result<(), AppError> {
+    crate::checkpoint_feedback::recovery::Sweep::default()
+        .tick(state)
+        .await
+}
+
 /// Central-only housekeeping. No new scheduler, external service, or worker
 /// connection is required. Shutdown can cancel an uncertain close; its atomic
 /// owner receipt, not this cursor, remains authoritative on the next startup.
-pub async fn run(state: AppState, mut stop: watch::Receiver<bool>) {
+pub async fn run(state: AppState, stop: watch::Receiver<bool>) {
+    // A slow source read must not delay expiry, retry or delivery for other tasks.
+    // Keep one cursor and one in-flight page. Shutdown drops any outstanding read.
+    #[cfg(feature = "project_environments")]
+    let placement_state = state.clone();
+    #[cfg(feature = "project_environments")]
+    let placements = async move {
+        let mut scan = crate::agent_access::human::placement::Sweep::default();
+        let mut ticks = tokio::time::interval(Duration::from_secs(3));
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticks.tick().await;
+            if let Err(error) = scan.tick(&placement_state).await {
+                tracing::warn!(?error, "placement scan deferred");
+            }
+        }
+    };
+    #[cfg(not(feature = "project_environments"))]
+    let placements = std::future::pending::<()>();
+    let offer_state = state.clone();
+    let refresh_offer_waits = async {
+        let mut sweep = crate::agent_access::human::offer_waits::Sweep::default();
+        let mut ticks = tokio::time::interval(Duration::from_secs(1));
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticks.tick().await;
+            if let Err(error) = sweep.tick(&offer_state).await {
+                tracing::debug!(?error, "offer prerequisite wait sweep deferred");
+            }
+        }
+    };
+    let checkpoint_state = state.clone();
+    let evaluate_checkpoints = async {
+        let mut sweep = crate::checkpoint_feedback::recovery::Sweep::default();
+        let mut ticks = tokio::time::interval(Duration::from_secs(3));
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticks.tick().await;
+            if let Err(error) = sweep.tick(&checkpoint_state).await {
+                tracing::debug!(?error, "checkpoint recovery sweep deferred");
+            }
+        }
+    };
+    tokio::select! {
+        _ = evaluate_checkpoints => {},
+        _ = refresh_offer_waits => {},
+        _ = placements => {},
+        _ = run_housekeeping(state, stop) => {},
+    }
+}
+
+async fn run_housekeeping(state: AppState, mut stop: watch::Receiver<bool>) {
     let profiled = state.config.profiled_execution.is_some();
     let retry_checks = state.agent_access.is_some();
     let mut sweep = Sweep::default();
     let mut rework = ReworkSweep::default();
     let mut closures = ClosureSweep::default();
     let mut graph_completion = None;
+    let mut completed_facts = None;
     let mut terminations = crate::agent_access::human::task_termination::Sweep::default();
     let retry_reads = crate::agent_access::human::ReadRuntime::new(&state);
     let mut uncertain = crate::dashboard_api::actions::settle::Sweep::default();
@@ -179,15 +263,26 @@ pub async fn run(state: AppState, mut stop: watch::Receiver<bool>) {
         }
         tick_count = tick_count.wrapping_add(1);
         // Independent of admission, staging capacity and worker availability.
+        if (tick_count == 1 || tick_count.is_multiple_of(60))
+            && let Err(error) = super::source_exports::deletions::requeue_late_bundles(&state).await
+        {
+            tracing::warn!(?error, "aq-git bundle inventory reconciliation deferred");
+        }
         if let Err(error) = super::source_exports::orphans::reconcile(&state, false, "reaper").await
         {
-            tracing::warn!(?error, "source export orphan reconciliation deferred");
+            tracing::warn!(?error, "source export reconciliation deferred");
         }
         if retry_checks && tick_count.is_multiple_of(3) {
             let retry =
                 crate::agent_access::human::task_execution::check_retry(&state, &retry_reads);
             if let Ok(Err(error)) = tokio::time::timeout(Duration::from_secs(8), retry).await {
                 tracing::debug!(?error, "owner task retry check deferred");
+            }
+        }
+        if (retry_checks || profiled) && (tick_count == 1 || tick_count.is_multiple_of(3)) {
+            let recovery = check_attempt_recovery(&state);
+            if let Ok(Err(error)) = tokio::time::timeout(Duration::from_secs(4), recovery).await {
+                tracing::warn!(?error, "held attempt recovery handoff deferred");
             }
         }
         if tick_count.is_multiple_of(UNCERTAIN_SWEEP_EVERY) {
@@ -199,10 +294,26 @@ pub async fn run(state: AppState, mut stop: watch::Receiver<bool>) {
         if !profiled {
             continue;
         }
+        // Results waiting on a publication destination another operation held:
+        // resumed (detached) once it is released, and after a restart.
+        if let Some(delivery) = state.delivery() {
+            let resume = super::settlement::publication::resume_waiters(&state, &delivery);
+            if let Ok(Err(error)) = tokio::time::timeout(Duration::from_secs(4), resume).await {
+                tracing::debug!(?error, "publication destination waiter sweep deferred");
+            }
+        }
         if tick_count.is_multiple_of(3) {
             let _ = tokio::time::timeout(Duration::from_secs(4), terminations.tick(&state)).await;
         }
         if tick_count.is_multiple_of(REWORK_SWEEP_EVERY) {
+            if let Ok(Err(error)) = tokio::time::timeout(
+                Duration::from_secs(4),
+                check_completed_facts(&state, &mut completed_facts),
+            )
+            .await
+            {
+                tracing::debug!(?error, "completed attempt facts deferred");
+            }
             tokio::select! {
                 biased;
                 _ = stop.wait_for(|value| *value) => return,

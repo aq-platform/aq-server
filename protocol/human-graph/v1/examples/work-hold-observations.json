@@ -1,0 +1,832 @@
+{
+  "delivery": [
+    {
+      "contract": "human-graph-1",
+      "project": {
+        "id": "00000000-0000-0000-0000-000000000001",
+        "name": "Contract fixture",
+        "revision": "1",
+        "workspace_id": "00000000-0000-0000-0000-000000000002"
+      },
+      "observed_at": "2026-12-01T00:00:04Z",
+      "data": {
+        "task_id": "00000000-0000-0000-0000-000000000003",
+        "task_state": "active",
+        "version": "4",
+        "role": {
+          "id": "developer",
+          "source": "project_default"
+        },
+        "readiness": {
+          "state": "held",
+          "blockers": [],
+          "complete": true,
+          "reasons": [
+            {
+              "code": "attempt_stopped_not_released",
+              "attempt_id": "00000000-0000-0000-0000-000000000004",
+              "status": "finished",
+              "message": "The stopped attempt still holds the task."
+            }
+          ]
+        },
+        "parent": null,
+        "execution": {
+          "task_id": "00000000-0000-0000-0000-000000000003",
+          "attempt_id": "00000000-0000-0000-0000-000000000004",
+          "session_id": "00000000-0000-0000-0000-000000000005",
+          "status": "finished",
+          "node_id": "00000000-0000-0000-0000-000000000006",
+          "last_event_at_ms": 1767225600000,
+          "assignment_generation": 1
+        },
+        "routing": {
+          "state": "routed",
+          "route": {
+            "class": "standard-high",
+            "harnesses": [],
+            "providers": [
+              "anthropic"
+            ],
+            "prefer": [],
+            "lane": "backend",
+            "prefer_providers": [
+              "anthropic"
+            ],
+            "prefer_harnesses": [],
+            "provider_intent": "any",
+            "source": "owner",
+            "policy_digest": null
+          },
+          "since_ms": 1793000000000
+        },
+        "hold_observation": {
+          "code": "checks_running",
+          "freshness": "current",
+          "blocker_owner": "ci",
+          "observed_at_ms": 1796083203000,
+          "implementation_finished_at_ms": 1796083201000,
+          "valid_until_ms": 1796083263000,
+          "checks": {
+            "passed": 8,
+            "total": 10
+          },
+          "pr_url": "https://forge.example/aq/repo/pull/42"
+        }
+      }
+    },
+    {
+      "contract": "human-graph-1",
+      "project": {
+        "id": "00000000-0000-0000-0000-000000000001",
+        "name": "Contract fixture",
+        "revision": "1",
+        "workspace_id": "00000000-0000-0000-0000-000000000002"
+      },
+      "observed_at": "2026-12-01T00:00:12Z",
+      "data": {
+        "task_id": "00000000-0000-0000-0000-000000000003",
+        "task_state": "active",
+        "version": "4",
+        "role": {
+          "id": "developer",
+          "source": "project_default"
+        },
+        "readiness": {
+          "state": "held",
+          "blockers": [],
+          "complete": true,
+          "reasons": [
+            {
+              "code": "attempt_stopped_not_released",
+              "attempt_id": "00000000-0000-0000-0000-000000000004",
+              "status": "finished",
+              "message": "The stopped attempt still holds the task."
+            }
+          ]
+        },
+        "parent": null,
+        "execution": {
+          "task_id": "00000000-0000-0000-0000-000000000003",
+          "attempt_id": "00000000-0000-0000-0000-000000000004",
+          "session_id": "00000000-0000-0000-0000-000000000005",
+          "status": "finished",
+          "node_id": "00000000-0000-0000-0000-000000000006",
+          "last_event_at_ms": 1767225600000,
+          "assignment_generation": 1
+        },
+        "routing": {
+          "state": "routed",
+          "route": {
+            "class": "standard-high",
+            "harnesses": [],
+            "providers": [
+              "anthropic"
+            ],
+            "prefer": [],
+            "lane": "backend",
+            "prefer_providers": [
+              "anthropic"
+            ],
+            "prefer_harnesses": [],
+            "provider_intent": "any",
+            "source": "owner",
+            "policy_digest": null
+          },
+          "since_ms": 1793000000000
+        },
+        "hold_observation": {
+          "code": "merge_queued",
+          "freshness": "current",
+          "blocker_owner": "merge_queue",
+          "observed_at_ms": 1796083211000,
+          "implementation_finished_at_ms": 1796083201000,
+          "valid_until_ms": 1796083271000,
+          "checks": {
+            "passed": 10,
+            "total": 10
+          },
+          "queue_position": 3,
+          "pr_url": "https://forge.example/aq/repo/pull/42"
+        }
+      }
+    },
+    {
+      "contract": "human-graph-1",
+      "project": {
+        "id": "00000000-0000-0000-0000-000000000001",
+        "name": "Contract fixture",
+        "revision": "1",
+        "workspace_id": "00000000-0000-0000-0000-000000000002"
+      },
+      "observed_at": "2026-12-01T00:00:14Z",
+      "data": {
+        "task_id": "00000000-0000-0000-0000-000000000003",
+        "task_state": "active",
+        "version": "4",
+        "role": {
+          "id": "developer",
+          "source": "project_default"
+        },
+        "readiness": {
+          "state": "held",
+          "blockers": [],
+          "complete": true,
+          "reasons": [
+            {
+              "code": "attempt_stopped_not_released",
+              "attempt_id": "00000000-0000-0000-0000-000000000004",
+              "status": "finished",
+              "message": "The stopped attempt still holds the task."
+            }
+          ]
+        },
+        "parent": null,
+        "execution": {
+          "task_id": "00000000-0000-0000-0000-000000000003",
+          "attempt_id": "00000000-0000-0000-0000-000000000004",
+          "session_id": "00000000-0000-0000-0000-000000000005",
+          "status": "finished",
+          "node_id": "00000000-0000-0000-0000-000000000006",
+          "last_event_at_ms": 1767225600000,
+          "assignment_generation": 1
+        },
+        "routing": {
+          "state": "routed",
+          "route": {
+            "class": "standard-high",
+            "harnesses": [],
+            "providers": [
+              "anthropic"
+            ],
+            "prefer": [],
+            "lane": "backend",
+            "prefer_providers": [
+              "anthropic"
+            ],
+            "prefer_harnesses": [],
+            "provider_intent": "any",
+            "source": "owner",
+            "policy_digest": null
+          },
+          "since_ms": 1793000000000
+        },
+        "hold_observation": {
+          "code": "branch_missing",
+          "freshness": "current",
+          "blocker_owner": "repository_maintainer",
+          "observed_at_ms": 1796083213000,
+          "implementation_finished_at_ms": 1796083201000,
+          "valid_until_ms": 1796083273000,
+          "pr_url": "https://forge.example/aq/repo/pull/42"
+        }
+      }
+    }
+  ],
+  "approval_and_dependency": [
+    {
+      "contract": "human-graph-1",
+      "project": {
+        "id": "00000000-0000-0000-0000-000000000001",
+        "name": "Contract fixture",
+        "revision": "1",
+        "workspace_id": "00000000-0000-0000-0000-000000000002"
+      },
+      "observed_at": "2026-12-01T00:00:03Z",
+      "data": {
+        "task_id": "00000000-0000-0000-0000-000000000003",
+        "task_state": "active",
+        "version": "4",
+        "role": {
+          "id": "developer",
+          "source": "project_default"
+        },
+        "readiness": {
+          "state": "waiting",
+          "blockers": [
+            {
+              "edge_id": "00000000-0000-0000-0000-000000000009",
+              "id": "00000000-0000-0000-0000-000000000008",
+              "title": "Dependency",
+              "task_state": "active",
+              "satisfied": false
+            }
+          ],
+          "complete": true,
+          "reasons": []
+        },
+        "parent": null,
+        "execution": null,
+        "routing": {
+          "state": "routed",
+          "route": {
+            "class": "standard-high",
+            "harnesses": [],
+            "providers": [
+              "anthropic"
+            ],
+            "prefer": [],
+            "lane": "backend",
+            "prefer_providers": [
+              "anthropic"
+            ],
+            "prefer_harnesses": [],
+            "provider_intent": "any",
+            "source": "owner",
+            "policy_digest": null
+          },
+          "since_ms": 1793000000000
+        },
+        "hold_observation": {
+          "code": "owner_approval",
+          "freshness": "current",
+          "blocker_owner": "project_owner",
+          "observed_at_ms": 1796083202000,
+          "decision_id": "00000000-0000-0000-0000-000000000007",
+          "decision_kind": "playbook"
+        }
+      }
+    },
+    {
+      "contract": "human-graph-1",
+      "project": {
+        "id": "00000000-0000-0000-0000-000000000001",
+        "name": "Contract fixture",
+        "revision": "1",
+        "workspace_id": "00000000-0000-0000-0000-000000000002"
+      },
+      "observed_at": "2026-12-01T00:00:04Z",
+      "data": {
+        "task_id": "00000000-0000-0000-0000-000000000003",
+        "task_state": "active",
+        "version": "4",
+        "role": {
+          "id": "developer",
+          "source": "project_default"
+        },
+        "readiness": {
+          "state": "waiting",
+          "blockers": [
+            {
+              "edge_id": "00000000-0000-0000-0000-000000000009",
+              "id": "00000000-0000-0000-0000-000000000008",
+              "title": "Dependency",
+              "task_state": "active",
+              "satisfied": false
+            }
+          ],
+          "complete": true,
+          "reasons": []
+        },
+        "parent": null,
+        "execution": null,
+        "routing": {
+          "state": "routed",
+          "route": {
+            "class": "standard-high",
+            "harnesses": [],
+            "providers": [
+              "anthropic"
+            ],
+            "prefer": [],
+            "lane": "backend",
+            "prefer_providers": [
+              "anthropic"
+            ],
+            "prefer_harnesses": [],
+            "provider_intent": "any",
+            "source": "owner",
+            "policy_digest": null
+          },
+          "since_ms": 1793000000000
+        },
+        "hold_observation": {
+          "code": "task_dependency",
+          "freshness": "current",
+          "blocker_owner": "project_owner",
+          "observed_at_ms": 1796083204000,
+          "dependency_task_id": "00000000-0000-0000-0000-000000000008"
+        }
+      }
+    }
+  ],
+  "capture_and_delivery": [
+    {
+      "contract": "human-graph-1",
+      "project": {
+        "id": "00000000-0000-0000-0000-000000000001",
+        "name": "Contract fixture",
+        "revision": "1",
+        "workspace_id": "00000000-0000-0000-0000-000000000002"
+      },
+      "observed_at": "2026-12-01T00:00:01.500000Z",
+      "data": {
+        "task_id": "00000000-0000-0000-0000-000000000003",
+        "task_state": "active",
+        "version": "4",
+        "role": {
+          "id": "developer",
+          "source": "project_default"
+        },
+        "readiness": {
+          "state": "held",
+          "blockers": [],
+          "complete": true,
+          "reasons": [
+            {
+              "code": "attempt_stopped_not_released",
+              "attempt_id": "00000000-0000-0000-0000-000000000004",
+              "status": "finished",
+              "message": "The stopped attempt still holds the task."
+            },
+            {
+              "code": "stopped_result_recovery_pending",
+              "attempt_id": "00000000-0000-0000-0000-000000000004",
+              "blocker_owner": "aq_worker",
+              "wake_condition": "stopped_result_reconciled",
+              "message": "The worker is reconciling the stopped result."
+            }
+          ]
+        },
+        "parent": null,
+        "execution": {
+          "task_id": "00000000-0000-0000-0000-000000000003",
+          "attempt_id": "00000000-0000-0000-0000-000000000004",
+          "session_id": "00000000-0000-0000-0000-000000000005",
+          "status": "finished",
+          "node_id": "00000000-0000-0000-0000-000000000006",
+          "last_event_at_ms": 1767225600000,
+          "assignment_generation": 1
+        },
+        "routing": {
+          "state": "routed",
+          "route": {
+            "class": "standard-high",
+            "harnesses": [],
+            "providers": [
+              "anthropic"
+            ],
+            "prefer": [],
+            "lane": "backend",
+            "prefer_providers": [
+              "anthropic"
+            ],
+            "prefer_harnesses": [],
+            "provider_intent": "any",
+            "source": "owner",
+            "policy_digest": null
+          },
+          "since_ms": 1793000000000
+        },
+        "hold_observation": {
+          "code": "result_capture",
+          "freshness": "current",
+          "blocker_owner": "aq_worker",
+          "observed_at_ms": 1796083201000,
+          "implementation_finished_at_ms": 1796083201000
+        }
+      }
+    },
+    {
+      "contract": "human-graph-1",
+      "project": {
+        "id": "00000000-0000-0000-0000-000000000001",
+        "name": "Contract fixture",
+        "revision": "1",
+        "workspace_id": "00000000-0000-0000-0000-000000000002"
+      },
+      "observed_at": "2026-12-01T00:00:02.500000Z",
+      "data": {
+        "task_id": "00000000-0000-0000-0000-000000000003",
+        "task_state": "active",
+        "version": "4",
+        "role": {
+          "id": "developer",
+          "source": "project_default"
+        },
+        "readiness": {
+          "state": "held",
+          "blockers": [],
+          "complete": true,
+          "reasons": [
+            {
+              "code": "attempt_stopped_not_released",
+              "attempt_id": "00000000-0000-0000-0000-000000000004",
+              "status": "finished",
+              "message": "The stopped attempt still holds the task."
+            }
+          ]
+        },
+        "parent": null,
+        "execution": {
+          "task_id": "00000000-0000-0000-0000-000000000003",
+          "attempt_id": "00000000-0000-0000-0000-000000000004",
+          "session_id": "00000000-0000-0000-0000-000000000005",
+          "status": "finished",
+          "node_id": "00000000-0000-0000-0000-000000000006",
+          "last_event_at_ms": 1767225600000,
+          "assignment_generation": 1
+        },
+        "routing": {
+          "state": "routed",
+          "route": {
+            "class": "standard-high",
+            "harnesses": [],
+            "providers": [
+              "anthropic"
+            ],
+            "prefer": [],
+            "lane": "backend",
+            "prefer_providers": [
+              "anthropic"
+            ],
+            "prefer_harnesses": [],
+            "provider_intent": "any",
+            "source": "owner",
+            "policy_digest": null
+          },
+          "since_ms": 1793000000000
+        },
+        "hold_observation": {
+          "code": "delivery_pending",
+          "freshness": "current",
+          "blocker_owner": "aq_delivery",
+          "observed_at_ms": 1796083202000,
+          "implementation_finished_at_ms": 1796083201000,
+          "successful_result_id": "00000000-0000-0000-0000-000000000006"
+        }
+      }
+    }
+  ],
+  "recovery": [
+    {
+      "contract": "human-graph-1",
+      "project": {
+        "id": "00000000-0000-0000-0000-000000000001",
+        "name": "Contract fixture",
+        "revision": "1",
+        "workspace_id": "00000000-0000-0000-0000-000000000002"
+      },
+      "observed_at": "2026-12-01T00:00:06Z",
+      "data": {
+        "task_id": "00000000-0000-0000-0000-000000000003",
+        "task_state": "active",
+        "version": "4",
+        "role": {
+          "id": "developer",
+          "source": "project_default"
+        },
+        "readiness": {
+          "state": "running",
+          "blockers": [],
+          "complete": true,
+          "reasons": []
+        },
+        "parent": null,
+        "execution": {
+          "task_id": "00000000-0000-0000-0000-000000000003",
+          "attempt_id": "00000000-0000-0000-0000-000000000004",
+          "session_id": "00000000-0000-0000-0000-000000000005",
+          "status": "granted",
+          "node_id": "00000000-0000-0000-0000-000000000006",
+          "last_event_at_ms": 1767225600000,
+          "assignment_generation": 1
+        },
+        "routing": {
+          "state": "routed",
+          "route": {
+            "class": "standard-high",
+            "harnesses": [],
+            "providers": [
+              "anthropic"
+            ],
+            "prefer": [],
+            "lane": "backend",
+            "prefer_providers": [
+              "anthropic"
+            ],
+            "prefer_harnesses": [],
+            "provider_intent": "any",
+            "source": "owner",
+            "policy_digest": null
+          },
+          "since_ms": 1793000000000
+        },
+        "hold_observation": {
+          "code": "recovery_running",
+          "freshness": "current",
+          "blocker_owner": "aq_worker",
+          "observed_at_ms": 1796083205000,
+          "valid_until_ms": 1796083235000,
+          "recovery_session_id": "00000000-0000-0000-0000-000000000005"
+        }
+      }
+    },
+    {
+      "contract": "human-graph-1",
+      "project": {
+        "id": "00000000-0000-0000-0000-000000000001",
+        "name": "Contract fixture",
+        "revision": "1",
+        "workspace_id": "00000000-0000-0000-0000-000000000002"
+      },
+      "observed_at": "2026-12-01T00:00:08Z",
+      "data": {
+        "task_id": "00000000-0000-0000-0000-000000000003",
+        "task_state": "active",
+        "version": "4",
+        "role": {
+          "id": "developer",
+          "source": "project_default"
+        },
+        "readiness": {
+          "state": "held",
+          "blockers": [],
+          "complete": true,
+          "reasons": [
+            {
+              "code": "launch_retry_backoff",
+              "attempt_id": "00000000-0000-0000-0000-000000000004",
+              "blocker_owner": "aq_scheduler",
+              "wake_condition": "launch_retry_backoff_elapsed",
+              "next_check_at_ms": 1796083237000,
+              "message": "AQ will recheck worker placement after the backoff."
+            }
+          ]
+        },
+        "parent": null,
+        "execution": null,
+        "routing": {
+          "state": "routed",
+          "route": {
+            "class": "standard-high",
+            "harnesses": [],
+            "providers": [
+              "anthropic"
+            ],
+            "prefer": [],
+            "lane": "backend",
+            "prefer_providers": [
+              "anthropic"
+            ],
+            "prefer_harnesses": [],
+            "provider_intent": "any",
+            "source": "owner",
+            "policy_digest": null
+          },
+          "since_ms": 1793000000000
+        },
+        "hold_observation": {
+          "code": "recovery_retry_scheduled",
+          "freshness": "current",
+          "blocker_owner": "aq_scheduler",
+          "observed_at_ms": 1796083207000,
+          "next_retry_at_ms": 1796083237000,
+          "recovery_session_id": "00000000-0000-0000-0000-000000000005"
+        }
+      }
+    },
+    {
+      "contract": "human-graph-1",
+      "project": {
+        "id": "00000000-0000-0000-0000-000000000001",
+        "name": "Contract fixture",
+        "revision": "1",
+        "workspace_id": "00000000-0000-0000-0000-000000000002"
+      },
+      "observed_at": "2026-12-01T00:00:39Z",
+      "data": {
+        "task_id": "00000000-0000-0000-0000-000000000003",
+        "task_state": "active",
+        "version": "4",
+        "role": {
+          "id": "developer",
+          "source": "project_default"
+        },
+        "readiness": {
+          "state": "held",
+          "blockers": [],
+          "complete": true,
+          "reasons": [
+            {
+              "code": "task_held",
+              "attempt_id": "00000000-0000-0000-0000-000000000004",
+              "status": "finished",
+              "hold_reason": "stall_quarantined",
+              "message": "Recovery requires intervention."
+            }
+          ]
+        },
+        "parent": null,
+        "execution": null,
+        "routing": {
+          "state": "routed",
+          "route": {
+            "class": "standard-high",
+            "harnesses": [],
+            "providers": [
+              "anthropic"
+            ],
+            "prefer": [],
+            "lane": "backend",
+            "prefer_providers": [
+              "anthropic"
+            ],
+            "prefer_harnesses": [],
+            "provider_intent": "any",
+            "source": "owner",
+            "policy_digest": null
+          },
+          "since_ms": 1793000000000
+        },
+        "hold_observation": {
+          "code": "recovery_stalled",
+          "freshness": "current",
+          "blocker_owner": "project_owner",
+          "observed_at_ms": 1796083238000,
+          "next_retry_at_ms": null
+        }
+      }
+    }
+  ],
+  "stale_and_unavailable": [
+    {
+      "contract": "human-graph-1",
+      "project": {
+        "id": "00000000-0000-0000-0000-000000000001",
+        "name": "Contract fixture",
+        "revision": "1",
+        "workspace_id": "00000000-0000-0000-0000-000000000002"
+      },
+      "observed_at": "2026-12-01T00:01:30Z",
+      "data": {
+        "task_id": "00000000-0000-0000-0000-000000000003",
+        "task_state": "active",
+        "version": "4",
+        "role": {
+          "id": "developer",
+          "source": "project_default"
+        },
+        "readiness": {
+          "state": "held",
+          "blockers": [],
+          "complete": true,
+          "reasons": [
+            {
+              "code": "attempt_stopped_not_released",
+              "attempt_id": "00000000-0000-0000-0000-000000000004",
+              "status": "finished",
+              "message": "The stopped attempt still holds the task."
+            }
+          ]
+        },
+        "parent": null,
+        "execution": {
+          "task_id": "00000000-0000-0000-0000-000000000003",
+          "attempt_id": "00000000-0000-0000-0000-000000000004",
+          "session_id": "00000000-0000-0000-0000-000000000005",
+          "status": "finished",
+          "node_id": "00000000-0000-0000-0000-000000000006",
+          "last_event_at_ms": 1767225600000,
+          "assignment_generation": 1
+        },
+        "routing": {
+          "state": "routed",
+          "route": {
+            "class": "standard-high",
+            "harnesses": [],
+            "providers": [
+              "anthropic"
+            ],
+            "prefer": [],
+            "lane": "backend",
+            "prefer_providers": [
+              "anthropic"
+            ],
+            "prefer_harnesses": [],
+            "provider_intent": "any",
+            "source": "owner",
+            "policy_digest": null
+          },
+          "since_ms": 1793000000000
+        },
+        "hold_observation": {
+          "code": "merge_queued",
+          "freshness": "stale",
+          "blocker_owner": "merge_queue",
+          "observed_at_ms": 1796083211000,
+          "implementation_finished_at_ms": 1796083201000,
+          "valid_until_ms": 1796083271000,
+          "checks": {
+            "passed": 10,
+            "total": 10
+          },
+          "queue_position": 3,
+          "pr_url": "https://forge.example/aq/repo/pull/42"
+        }
+      }
+    },
+    {
+      "contract": "human-graph-1",
+      "project": {
+        "id": "00000000-0000-0000-0000-000000000001",
+        "name": "Contract fixture",
+        "revision": "1",
+        "workspace_id": "00000000-0000-0000-0000-000000000002"
+      },
+      "observed_at": "2026-11-06T00:00:00Z",
+      "data": {
+        "task_id": "00000000-0000-0000-0000-000000000003",
+        "task_state": "active",
+        "version": "4",
+        "role": {
+          "id": "developer",
+          "source": "project_default"
+        },
+        "readiness": {
+          "state": "held",
+          "blockers": [],
+          "complete": true,
+          "reasons": [
+            {
+              "code": "cancelled_attempt_holds_task",
+              "attempt_id": "00000000-0000-0000-0000-000000000004",
+              "status": "finished",
+              "message": "The attempt was cancelled and has stopped, but it still holds the task: a cancelled attempt keeps its retained source for a replacement (B4). The claim is released when the task is retried or the owner abandons the attempt."
+            }
+          ]
+        },
+        "parent": null,
+        "execution": {
+          "task_id": "00000000-0000-0000-0000-000000000003",
+          "attempt_id": "00000000-0000-0000-0000-000000000004",
+          "session_id": "00000000-0000-0000-0000-000000000005",
+          "status": "finished",
+          "node_id": "00000000-0000-0000-0000-000000000006",
+          "last_event_at_ms": 1767225600000,
+          "assignment_generation": 1
+        },
+        "routing": {
+          "state": "routed",
+          "route": {
+            "class": "standard-high",
+            "harnesses": [],
+            "providers": [
+              "anthropic"
+            ],
+            "prefer": [],
+            "lane": "backend",
+            "prefer_providers": [
+              "anthropic"
+            ],
+            "prefer_harnesses": [],
+            "provider_intent": "any",
+            "source": "owner",
+            "policy_digest": null
+          },
+          "since_ms": 1793000000000
+        }
+      }
+    }
+  ]
+}

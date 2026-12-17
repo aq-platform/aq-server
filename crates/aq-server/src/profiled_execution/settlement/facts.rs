@@ -40,6 +40,7 @@ pub(super) struct Gathered {
     pub checks: Vec<CheckVerdict>,
     pub check_evidence: Vec<Value>,
     pub delivery_state: DeliveryState,
+    pub landing: Option<Value>,
 }
 
 /// Gathers only server-owned facts. The caller holds the report lock.
@@ -57,9 +58,19 @@ pub(super) async fn gather_locked(
     )
     .await?;
     let source = gather_source_locked(tx, r, enrolled).await?;
-    let (checks, check_evidence) = gather_checks_locked(tx, r, source.pin.as_ref()).await?;
-    let delivery_state =
-        delivery_state_locked(tx, r.report.binding.attempt_id, source.pin.as_ref()).await?;
+    let landing = match &source.pin {
+        Some((op, head, true)) if !enrolled => {
+            super::publication::ancestry::current_landing(state, tx, r, *op, head).await?
+        }
+        _ => None,
+    };
+    let (checks, check_evidence) =
+        gather_checks_locked(tx, r, source.pin.as_ref(), landing.as_ref()).await?;
+    let delivery_state = if landing.is_some() {
+        DeliveryState::Published
+    } else {
+        delivery_state_locked(tx, r.report.binding.attempt_id, source.pin.as_ref()).await?
+    };
     Ok(Gathered {
         view,
         source: source.pin,
@@ -67,6 +78,7 @@ pub(super) async fn gather_locked(
         checks,
         check_evidence,
         delivery_state,
+        landing,
     })
 }
 
@@ -75,18 +87,21 @@ async fn gather_source_locked(
     r: &results::RecordedResult,
     enrolled: bool,
 ) -> Result<SourceFacts> {
-    // Spec 0016 §5.1: the source is the task ref, confirmed at the reported
-    // head when the report was recorded; the report id keys its evidence.
     if !enrolled {
         return gather_confirmed_source_locked(tx, r).await;
     }
-    if let Some(pushed) = aq_delivery::git_grant::pushed_of(&mut **tx, r.report.report_id)
-        .await
-        .map_err(db)?
-    {
+    let retained: Option<(Uuid, String)> = sqlx::query_as(
+        "SELECT COALESCE(source_receipt_id,report_id),head FROM delivery_pushed_results
+         WHERE report_id=$1 AND head IS NOT NULL",
+    )
+    .bind(r.report.report_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db)?;
+    if let Some((operation, head)) = retained {
         let start = &r.spec.source.resolved_object.hex;
         let base = aq_machine_control::lineage_base(tx, r.spec.task.task_id, start).await?;
-        return Ok(SourceFacts::retained(r.report.report_id, pushed.head, base));
+        return Ok(SourceFacts::retained(operation, head, base));
     }
     Ok(SourceFacts::default())
 }
@@ -129,10 +144,12 @@ async fn gather_checks_locked(
     tx: &mut Transaction<'_, Postgres>,
     r: &results::RecordedResult,
     source: Option<&SourcePin>,
+    landing: Option<&Value>,
 ) -> Result<(Vec<CheckVerdict>, Vec<Value>)> {
     let attempt = r.report.binding.attempt_id;
     let mut checks = Vec::with_capacity(r.outcome.required_checks.len());
     let mut check_evidence = Vec::with_capacity(r.outcome.required_checks.len());
+    let integration = aq_delivery::local_integration::required_check();
     for check in &r.outcome.required_checks {
         let verdict = match source {
             None => CheckVerdict::Missing,
@@ -148,8 +165,20 @@ async fn gather_checks_locked(
                 }
             }
         };
+        let mut evidence = json!({"id":check.id.as_str(),"validator_digest":check.validator.digest.as_str(),"verdict":verdict});
+        let verdict = if verdict == CheckVerdict::Missing
+            && check == &integration
+            && let Some(landing) = landing
+        {
+            evidence["verdict"] = json!(CheckVerdict::Passed);
+            evidence["landing_operation_id"] = landing["operation_id"].clone();
+            evidence["published_head"] = landing["published_head"].clone();
+            CheckVerdict::Passed
+        } else {
+            verdict
+        };
         checks.push(verdict);
-        check_evidence.push(json!({"id":check.id.as_str(),"validator_digest":check.validator.digest.as_str(),"verdict":verdict}));
+        check_evidence.push(evidence);
     }
     Ok((checks, check_evidence))
 }
@@ -208,24 +237,34 @@ impl Gathered {
 pub async fn record_facts(state: &AppState, report_id: Uuid) -> Result<Value> {
     let mut tx = super::automatic::begin(state).await?;
     let r = results::load_locked(state, &mut tx, report_id).await?;
+    let facts = record_facts_locked(state, &mut tx, &r).await?;
+    tx.commit().await.map_err(db)?;
+    Ok(facts)
+}
+
+pub(crate) async fn record_facts_locked(
+    state: &AppState,
+    tx: &mut Transaction<'_, Postgres>,
+    r: &results::RecordedResult,
+) -> Result<Value> {
+    let report_id = r.report.report_id;
     // The same per-report lock as a playbook's decision on this result.
-    aq_profiled_state::result_reads::lock_settlement(&mut tx, report_id)
+    aq_profiled_state::result_reads::lock_settlement(tx, report_id)
         .await
         .map_err(db)?;
-    if !super::super::has_delivery_grant(&mut *tx, r.report.binding.attempt_id).await? {
+    if !super::super::has_delivery_grant(&mut **tx, r.report.binding.attempt_id).await? {
         return Err(conflict());
     }
-    let g = gather_locked(state, &mut tx, &r, true).await?;
+    let g = gather_locked(state, tx, r, true).await?;
     // H5: a parked predecessor is suspended, its report neither success nor failure.
-    let suspended =
-        crate::hibernation::suspended_hold(&mut tx, r.report.binding.attempt_id).await?;
+    let suspended = crate::hibernation::suspended_hold(tx, r.report.binding.attempt_id).await?;
     let suspended = suspended
         .map(|(reason, evidence)| json!({"reason": reason, "suspension": evidence["suspension"]}));
     let facts = json!({
         "suspended": suspended,
         "report": r.receipt_artifact,
         "outcome": r.report.outcome,
-        "accepted": g.accepted(&r),
+        "accepted": g.accepted(r),
         "source": g.source_evidence(),
         "lineage_unknown": g.lineage_unknown,
         "checks": g.check_evidence,
@@ -238,10 +277,9 @@ pub async fn record_facts(state: &AppState, report_id: Uuid) -> Result<Value> {
         .bind(task)
         .bind(&facts)
         .bind(time)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .map_err(db)?;
-    tx.commit().await.map_err(db)?;
     Ok(facts)
 }
 

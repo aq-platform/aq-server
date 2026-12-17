@@ -6,9 +6,13 @@ pub mod feedback_contract;
 pub mod overview;
 pub mod result_metadata;
 pub mod review_view;
+pub mod slot_availability;
+pub mod supervisor_activity;
+pub mod supervisor_inbox;
 pub mod swarm_contract;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+pub use slot_availability::*;
 pub use swarm_contract::*;
 use uuid::Uuid;
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -247,7 +251,7 @@ pub struct Profile {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProcessObservation {
-    /// One of `unknown`, `awaiting`, `working`, `quiet`, `stale`, `ended`
+    /// One of `unknown`, `awaiting`, `working`, `quiet`, `stale`, `degraded`, `ended`
     /// (`aq_stall_ladder::freshness::State`), decided from the attempt's
     /// observation ledger with the stall ladder's own windows.
     pub state: String,
@@ -255,8 +259,8 @@ pub struct ProcessObservation {
     pub observed_at: Timestamp,
     pub fresh_until: Timestamp,
     /// Why, for the states that need saying: `no_observation_source`
-    /// (unknown), `no_observation_within_grace` (stale) or
-    /// `no_progress_within_evidence_window` (quiet).
+    /// (unknown), `no_observation_within_grace` (stale),
+    /// `telemetry_ingress_refused` (degraded) or `no_progress_within_evidence_window` (quiet).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// When the server last recorded an observation event of the attempt.
@@ -379,6 +383,12 @@ pub struct Overview {
     #[serde(default)]
     pub sources: Vec<SourceObservation>,
 }
+/// Kinds an attention entry can have. Since 2026-12-09 the list carries the
+/// decisions the owner answers (`decision`, `question`) and
+/// `sandbox_admission_deferred`, whose threshold is an owner Setting.
+/// `blocked`, `failed`, `uncertain_operation`, `worker_offline` and
+/// `internal_work` stay valid values for older clients and filters, but no
+/// entry has them: those records stay on their own reads.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AttentionKind {
@@ -421,6 +431,43 @@ pub struct AttentionItem {
     /// controls.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dismissible: bool,
+    /// The open owner question behind a `question` entry. Absent for other kinds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<AttentionQuestion>,
+}
+/// An open owner question as the attention list shows it. The entry's
+/// `project` is the question's project and `subject` its decision; answering
+/// it (`question.answer`) removes the entry.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AttentionQuestion {
+    /// The task the question is about. Absent for a question about no task,
+    /// such as one a supervisor asks about a worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<Uuid>,
+    /// The question, as asked.
+    pub text: String,
+    /// The answer choices, in order: a choice question's options, else the
+    /// choices of a supervisor's escalation of this revision. Empty for a
+    /// free-text question nobody offered choices for.
+    pub choices: Vec<String>,
+    /// The choice the escalating supervisor recommends, when there is one.
+    pub recommended_choice: Option<String>,
+}
+impl AttentionKind {
+    /// Whether entries of this kind belong in the list. Failures, blocked work,
+    /// offline workers and uncertain operations are nothing the owner answers:
+    /// they stay on their own reads (internal work, Work, workers, operations).
+    pub fn listed(&self) -> bool {
+        !matches!(
+            self,
+            Self::Blocked
+                | Self::Failed
+                | Self::UncertainOperation
+                | Self::WorkerOffline
+                | Self::InternalWork
+        )
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -500,8 +547,61 @@ pub struct ProviderUsage {
     pub windows: Vec<QuotaWindow>,
     pub preferred_window_id: Option<String>,
     pub availability_ref: Option<EntityRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub antigravity_quota_pools: Vec<AntigravityQuotaPool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset_credits: Option<ResetCredits>,
+    /// Prepaid credit balance, independent of banked resets and of the
+    /// included windows. Read only; never purchased or reloaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepaid_credits: Option<PrepaidCredits>,
+    /// The owner's credit preference for this account, when one is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credit_preference: Option<CreditPreferenceStatus>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AntigravityQuotaPool {
+    pub id: String,
+    pub label: String,
+    pub weekly: AntigravityQuotaWindow,
+    pub five_hour: AntigravityQuotaWindow,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AntigravityQuotaWindow {
+    #[schemars(range(min = 0.0, max = 100.0))]
+    pub remaining_percent: Option<f64>,
+    pub resets_at: Option<Timestamp>,
+    pub observation: Option<Observation>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PrepaidCredits {
+    /// `known` only with an explicit `has_credits` and `unlimited` report.
+    pub state: ResetCreditState,
+    pub has_credits: Option<bool>,
+    pub unlimited: Option<bool>,
+    /// Decimal balance exactly as reported, when stated.
+    pub balance: Option<String>,
+    pub observation: Observation,
+}
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CreditPreferenceReason {
+    /// Fresh positive balance: the account stays preferred past its included limit.
+    Active,
+    PolicyExpired,
+    BalanceMissing,
+    BalanceStale,
+    BalanceExhausted,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CreditPreferenceStatus {
+    pub ends_at: Timestamp,
+    /// Why selection does or does not prefer the account now.
+    pub selection_reason: CreditPreferenceReason,
 }
 /// X1/X2 installation capacity: slot load, per-node placement eligibility and
 /// per-account provider availability. Owner-only and installation-wide.
@@ -563,6 +663,9 @@ pub struct Eligibility {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NodeSlots {
+    /// Worker source coverage and reasons; absent in older server responses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub availability: Option<SlotAvailabilityObservation>,
     pub total: Option<u32>,
     pub occupied: u32,
     pub idle: Option<u32>,
@@ -834,13 +937,28 @@ pub enum QuestionState {
     Pending,
     Answered,
 }
-/// How a recorded answer reached the agent: the waiting attempt's H4 wait, or
-/// task-addressed mail for the continuation when the asking attempt had ended.
+/// How a recorded answer reached the asker: the waiting attempt's H4 wait,
+/// task-addressed mail for an ended attempt, a verified technical handoff, or
+/// the asking supervisor's inbox for a supervisor question.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum QuestionDelivery {
     Wait,
-    TaskMail { message_id: Uuid },
+    TaskMail {
+        message_id: Uuid,
+    },
+    SupervisorInbox {
+        message_id: Uuid,
+    },
+    TechnicalHandoff {
+        project_id: Uuid,
+        task_id: Uuid,
+        comment_id: Uuid,
+        revision: String,
+        source_comment_id: Uuid,
+        source_revision: String,
+        sha256: String,
+    },
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -853,7 +971,9 @@ pub struct QuestionItem {
     pub state: QuestionState,
     pub project_id: Uuid,
     pub workspace_id: Uuid,
-    pub task_id: Uuid,
+    /// The task the question is about; null for a supervisor question that
+    /// names no task.
+    pub task_id: Option<Uuid>,
     /// Graph task title; null when the graph is unavailable to this read.
     #[schemars(length(max = 4096))]
     pub task_title: Option<String>,
@@ -867,6 +987,105 @@ pub struct QuestionItem {
     pub answer: Option<String>,
     pub answered_at_ms: Option<u64>,
     pub delivery: Option<QuestionDelivery>,
+    /// A choice question's creator-defined options in display order; null for
+    /// a free-text question. Older servers omit it.
+    #[serde(default)]
+    #[schemars(length(min = 2, max = 10))]
+    pub options: Option<Vec<QuestionOption>>,
+    /// The chosen `options[].option_id` once a choice question is answered
+    /// (`answer` then holds its label); null otherwise.
+    #[serde(default)]
+    #[schemars(regex(pattern = "^[a-z0-9][a-z0-9_-]{0,63}$"))]
+    pub selected_option_id: Option<String>,
+    /// The one exact result revision this question is linked to, if any.
+    #[serde(default)]
+    pub result: Option<QuestionResultLink>,
+    /// Set for a checkpoint question: the result revision it was bound to when
+    /// it was asked, and the Results comment that answered it, if one did.
+    /// Null for an ordinary question.
+    #[serde(default)]
+    pub checkpoint: Option<QuestionCheckpoint>,
+    /// The supervisor that asked; null for an agent's question. Its inbox
+    /// receives the answer.
+    #[serde(default)]
+    pub asked_by: Option<QuestionAsker>,
+    /// The `options[].option_id` the asking supervisor recommends.
+    #[serde(default)]
+    #[schemars(regex(pattern = "^[a-z0-9][a-z0-9_-]{0,63}$"))]
+    pub recommended_option_id: Option<String>,
+    /// The supervisor's short reason for its recommendation.
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 300))]
+    pub recommendation_reason: Option<String>,
+}
+/// The supervisor that asked a question.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum QuestionAsker {
+    GlobalSupervisor,
+    ProjectSupervisor,
+}
+/// Who may approve a checkpoint question: the supervisor from the owner's
+/// unambiguous Results comment, or only the owner's own answer.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckpointSignoff {
+    Comment,
+    Explicit,
+}
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckpointCommentOutcome {
+    Approved,
+    ChangesRequested,
+}
+/// The result revision a checkpoint question asks the owner to review.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct QuestionCheckpoint {
+    /// The Results aggregate (`/api/v1/results/{result_id}`).
+    pub result_id: Uuid,
+    /// The exact report of the reviewed revision.
+    pub report_id: Uuid,
+    #[schemars(regex(pattern = "^[0-9a-f]{64}$"))]
+    pub revision: String,
+    pub signoff: CheckpointSignoff,
+    /// The answer a supervisor recorded from a Results comment; null when the
+    /// question is pending or the owner answered it directly.
+    pub comment_answer: Option<CheckpointCommentAnswer>,
+}
+/// Who said what: the immutable comment revision, its human author, the
+/// acting supervisor (null when the owner acted directly) and the outcome.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CheckpointCommentAnswer {
+    pub operation_id: Uuid,
+    pub outcome: CheckpointCommentOutcome,
+    pub comment_id: Uuid,
+    #[schemars(regex(pattern = "^[1-9][0-9]{0,18}$"))]
+    pub comment_revision: String,
+    pub author_id: Uuid,
+    pub acting_user_id: Uuid,
+    pub supervisor_actor_id: Option<Uuid>,
+    pub recorded_at_ms: u64,
+}
+/// One creator-defined choice of a question.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct QuestionOption {
+    #[schemars(regex(pattern = "^[a-z0-9][a-z0-9_-]{0,63}$"))]
+    pub option_id: String,
+    /// The button text and, once chosen, the recorded answer (1..200 bytes).
+    #[schemars(length(min = 1, max = 200))]
+    pub label: String,
+}
+/// The link from a question to one exact result revision.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct QuestionResultLink {
+    pub result_id: Uuid,
+    #[schemars(regex(pattern = "^[0-9a-f]{64}$"))]
+    pub revision: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -902,6 +1121,9 @@ pub enum Response {
     AttentionDismissal(attention::AttentionDismissal),
     QuestionInbox(QuestionInboxPage),
     QuestionDetail(Box<QuestionInboxDetail>),
+    SupervisorActivity(Box<supervisor_activity::SupervisorActivity>),
+    SupervisorInbox(Box<supervisor_inbox::SupervisorInboxPage>),
+    SupervisorInboxBody(Box<supervisor_inbox::SupervisorInboxBody>),
 }
 pub fn schema() -> serde_json::Value {
     serde_json::to_value(schemars::schema_for!(Response)).expect("static schema")
@@ -930,3 +1152,9 @@ impl Default for OperationRetention {
 }
 
 pub mod release_manifest;
+
+#[cfg(unix)]
+pub mod files;
+
+#[cfg(unix)]
+pub mod bundle;

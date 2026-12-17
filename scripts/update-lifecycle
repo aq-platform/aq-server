@@ -15,6 +15,8 @@
 set -euo pipefail
 shopt -s inherit_errexit
 
+now() { date -u +%s.%N; }
+SUITE_T0=$(now)
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 PROJECT=aq-suite-$(python3 -c 'import uuid; print(uuid.uuid4().hex[:12])')
 REGISTRY_NAME=$PROJECT-registry
@@ -39,6 +41,10 @@ ROOT=$(mktemp -d "${TMPDIR:-/tmp}/aq-update-lifecycle.XXXXXX")
 UPDATER=$ROOT/updater-target/debug/aq-updater
 EVIDENCE_DIR=${AQ_UPDATE_EVIDENCE_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/aq-update-evidence.XXXXXX")}
 mkdir -p "$EVIDENCE_DIR"
+# Wall times of every step, background job and wait, and the whole suite
+# (kind, name, start, end, seconds). Kept with the evidence, pass or fail.
+TIMINGS=$EVIDENCE_DIR/timings.tsv
+printf 'kind\tname\tstart_utc\tend_utc\tseconds\n' >"$TIMINGS"
 STATE=$ROOT/state
 SPOOL=$STATE/spool
 BACKUPS=$ROOT/backups
@@ -63,9 +69,27 @@ AQ_SECRETS_DIR=$SECRETS
 EOF
 
 say() { echo "update-lifecycle: $*"; }
+
+# record KIND NAME START END: one timings row (START and END from `now`).
+record() {
+  local utc='+%Y-%m-%dT%H:%M:%S.%1NZ'
+  printf '%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$(date -u -d "@$3" "$utc")" "$(date -u -d "@$4" "$utc")" \
+    "$(awk -v a="$3" -v b="$4" 'BEGIN { printf "%.1f", b - a }')" >>"$TIMINGS"
+}
+STEP_T0=
+end_step() {
+  [ -z "$STEP_T0" ] || record step "$STEP" "$STEP_T0" "$(now)"
+  STEP_T0=
+}
 step() {
+  end_step
   STEP=$1
+  STEP_T0=$(now)
   say "== $1"
+}
+print_timings() {
+  say "wall times in seconds ($TIMINGS):"
+  awk -F '\t' 'NR > 1 { printf "update-lifecycle:   %8s  %-10s %s\n", $5, $1, $2 }' "$TIMINGS"
 }
 fail() {
   echo "update-lifecycle: $*" >&2
@@ -96,14 +120,57 @@ updater() {
   timeout -k 30 600 "$UPDATER" --config "$CONFIG" "$@" </dev/null 2>>"$UPDATER_LOG"
 }
 
+# Independent preparation (the host aq-updater build, the worker image) runs
+# in the background while the server images build in the foreground.
+# bg NAME COMMAND...: run COMMAND (a function or program) in a subshell, with
+# its output in $LOG_DIR/NAME.log. The subshell (errexit on, traps reset)
+# writes its end time to $LOG_DIR/NAME.done only when COMMAND succeeded.
+declare -A BG_PIDS=() BG_T0=()
+bg() {
+  local name=$1
+  shift
+  BG_T0[$name]=$(now)
+  (
+    "$@"
+    now >"$LOG_DIR/$name.done"
+  ) >>"$LOG_DIR/$name.log" 2>&1 </dev/null &
+  BG_PIDS[$name]=$!
+  say "  started $name in the background (log $LOG_DIR/$name.log)"
+}
+# bg_wait NAME: wait for a background job; fail the suite if it failed.
+bg_wait() {
+  local name=$1 rc=0 t0
+  t0=$(now)
+  wait "${BG_PIDS[$name]}" || rc=$?
+  unset "BG_PIDS[$name]"
+  if [ "$rc" -ne 0 ] || [ ! -s "$LOG_DIR/$name.done" ]; then
+    tail -30 "$LOG_DIR/$name.log" >&2
+    fail "background $name failed (exit $rc)"
+  fi
+  record background "$name" "${BG_T0[$name]}" "$(cat "$LOG_DIR/$name.done")"
+  record wait "$name" "$t0" "$(now)"
+}
+# kill_tree PID: stop PID and its descendants, children first (a docker
+# build client cancels its build on SIGTERM).
+kill_tree() {
+  local child
+  for child in $(pgrep -P "$1" 2>/dev/null); do kill_tree "$child"; done
+  kill -TERM "$1" 2>/dev/null
+}
+
 cleanup() {
-  local rc=$?
+  local rc=$? pid
   set +e
   if [ -n "$BG_PID" ]; then
     kill -9 "$BG_PID" 2>/dev/null
     wait "$BG_PID" 2>/dev/null
   fi
+  for pid in "${BG_PIDS[@]}"; do kill_tree "$pid"; done
+  for pid in "${BG_PIDS[@]}"; do wait "$pid" 2>/dev/null; done
+  end_step
+  record total "suite (exit $rc)" "$SUITE_T0" "$(now)"
   if [ "$rc" -ne 0 ]; then
+    print_timings >&2
     echo "update-lifecycle: FAIL at step: $STEP" >&2
     echo "--- last 40 server log lines ---" >&2
     if [ -f "$STATE/release.env" ]; then
@@ -175,9 +242,10 @@ WORKER_ARCHIVE_SHA256=$(python3 -c 'import json,sys; print(json.load(open(sys.ar
 # (no ThinLTO, low optimization; Cargo.toml [profile.ci-image]).
 IMAGE_PROFILE=${AQ_IMAGE_CARGO_PROFILE:-ci-image}
 
-# build TARGET TAG CONTEXT VERSION: a Dockerfile target, stamped for VERSION.
+# build TARGET TAG CONTEXT VERSION [LOG]: a Dockerfile target, stamped for
+# VERSION. Output goes to LOG (default $BUILD_LOG).
 build() {
-  local dockerfile=$REPO/Dockerfile revision=suite-$4 version=$4
+  local dockerfile=$REPO/Dockerfile revision=suite-$4 version=$4 log=${5:-$BUILD_LOG}
   if [ "$1" = worker ]; then
     dockerfile=$REPO/Dockerfile.worker
     revision=$WORKER_REVISION
@@ -188,25 +256,32 @@ build() {
     --build-arg "AQ_WORKER_ARCHIVE_SHA256=$WORKER_ARCHIVE_SHA256" \
     --build-arg "AQ_STATE_FORMAT=$STATE_FORMAT" --build-arg "AQ_PROTOCOL_MAX=$PROTOCOL_MAX" \
     --build-arg "CARGO_PROFILE=$IMAGE_PROFILE" \
-    -t "$2" "$3" >>"$BUILD_LOG" 2>&1 || {
-    tail -30 "$BUILD_LOG" >&2
+    -t "$2" "$3" >>"$log" 2>&1 || {
+    tail -30 "$log" >&2
     fail "docker build --target $1 for $4 failed"
   }
   IMAGES+=("$2")
 }
 
-# worker_image TAG CONTEXT VERSION: the worker image. Every release uses the same
-# pinned worker candidate (revision, version and archive), so the image is
-# built once and later releases tag that same image.
+# The worker image. Every release uses the same pinned worker candidate
+# (revision, version and archive), so the image is built once and each
+# release tags that same image. Its build shares nothing with the server
+# builds but the git stages (already cached by then) and the crates registry
+# cache mount, so it starts in the background once image A's build has
+# downloaded and unpacked the shared crates, and overlaps the B and C0 builds,
+# whose critical path is mostly the single-threaded aq-server compile.
+# start_worker_image TAG CONTEXT: start the build of TAG.
 WORKER_IMAGE=
-worker_image() {
-  if [ -z "$WORKER_IMAGE" ]; then
-    build worker "$1" "$2" "$3"
-    WORKER_IMAGE=$1
-  else
-    docker tag "$WORKER_IMAGE" "$1" >>"$BUILD_LOG" 2>&1 || fail "docker tag $WORKER_IMAGE $1 failed"
-    IMAGES+=("$1")
-  fi
+start_worker_image() {
+  WORKER_IMAGE=$1
+  # Listed now, so that teardown removes it even if the suite stops first.
+  IMAGES+=("$1")
+  bg worker-image build worker "$1" "$2" "$WORKER_VERSION" "$LOG_DIR/worker-image.log"
+}
+# worker_tag TAG: tag the built worker image as TAG.
+worker_tag() {
+  docker tag "$WORKER_IMAGE" "$1" >>"$BUILD_LOG" 2>&1 || fail "docker tag $WORKER_IMAGE $1 failed"
+  IMAGES+=("$1")
 }
 
 # push TAG: prints the pushed image's digest-pinned reference.
@@ -260,11 +335,10 @@ publish_release() {
   say "  release $version: server $server"
 }
 
-# release_from CONTEXT VERSION: build, push and publish a working release.
-release_from() {
-  local ctx=$1 version=$2 server worker
-  build server "$REGISTRY/agent-q-server:$version" "$ctx" "$version"
-  worker_image "$REGISTRY/agent-q-worker:$version" "$ctx" "$version"
+# publish_built VERSION: push a working release's built server and worker
+# images, then publish its manifest.
+publish_built() {
+  local version=$1 server worker
   server=$(push "$REGISTRY/agent-q-server:$version")
   worker=$(push "$REGISTRY/agent-q-worker:$version")
   publish_release "$version" "$REGISTRY/agent-q-server:$version" "$server" "$worker"
@@ -404,12 +478,15 @@ dc_down >>"$COMPOSE_LOG" 2>&1 || true
 docker rm -fv "$REGISTRY_NAME" >/dev/null 2>&1 || true
 say "  work dir $ROOT (logs in $LOG_DIR)"
 
-step "build aq-updater with the test verifier"
-CARGO_TARGET_DIR="$ROOT/updater-target" cargo build --locked --manifest-path "$REPO/Cargo.toml" -p aq-updater --features test-verifier \
-  >>"$BUILD_LOG" 2>&1 || {
-  tail -30 "$BUILD_LOG" >&2
-  fail "cargo build -p aq-updater failed"
+step "start the aq-updater build with the test verifier (background)"
+# Its first use is the signing key, after image A. Its resolution of the
+# whole workspace also fills the host's crates index, which versioned_copy's
+# offline `cargo update` needs, so that waits for this build.
+build_updater() {
+  CARGO_TARGET_DIR="$ROOT/updater-target" cargo build --locked --manifest-path "$REPO/Cargo.toml" \
+    -p aq-updater --features test-verifier
 }
+bg updater-build build_updater
 
 step "start a uniquely named throwaway registry on a free loopback port"
 REGISTRY_READY=0
@@ -448,6 +525,15 @@ PY
 done
 [ "$REGISTRY_READY" = 1 ] || fail "cannot allocate a registry port reachable by client and Docker daemon"
 say "  assigned registry $REGISTRY (client and daemon verified)"
+
+step "image A: server 0.1.0, from the repository"
+build server "$REGISTRY/agent-q-server:0.1.0" "$REPO" 0.1.0
+
+step "start the worker image build (pinned candidate, background)"
+start_worker_image "$REGISTRY/agent-q-worker:0.1.0" "$REPO"
+
+step "wait for the aq-updater build"
+bg_wait updater-build
 
 step "write the production-shaped vault, secrets, signing key and updater config"
 mkdir -p "$VAULT" "$SECRETS" "$BACKUPS"
@@ -511,17 +597,13 @@ kind = "test_key"
 public_key_hex = "$(tr -d '\n' <"$KEYS/public.hex")"
 EOF
 
-step "release 0.1.0 (image A, from the repository)"
-release_from "$REPO" 0.1.0
-
-step "release 0.1.1 (image B, from a copy bumped to 0.1.1)"
+step "image B: server 0.1.1, from a copy bumped to 0.1.1"
 B_CTX=$(versioned_copy 0.1.1)
-release_from "$B_CTX" 0.1.1
+build server "$REGISTRY/agent-q-server:0.1.1" "$B_CTX" 0.1.1
 
-step "release 0.1.2 (broken image C, built FROM C0)"
+step "image C: broken 0.1.2, built FROM C0 (server 0.1.2, from a copy bumped to 0.1.2)"
 C0_CTX=$(versioned_copy 0.1.2)
 build server "$REGISTRY/agent-q-server:0.1.2-c0" "$C0_CTX" 0.1.2
-worker_image "$REGISTRY/agent-q-worker:0.1.2" "$C0_CTX" 0.1.2
 # compose.yaml replaces the image's command, so a broken CMD alone would be
 # ignored: C also wraps the binary so that `serve` reads a missing vault.
 # The healthcheck, readiness and manifest subcommands pass through.
@@ -540,6 +622,19 @@ CMD ["serve", "--vault", "/missing"]
 EOF
   fail "cannot build broken image C"
 IMAGES+=("$REGISTRY/agent-q-server:0.1.2")
+
+step "wait for the worker image and tag it for 0.1.1 and 0.1.2"
+bg_wait worker-image
+worker_tag "$REGISTRY/agent-q-worker:0.1.1"
+worker_tag "$REGISTRY/agent-q-worker:0.1.2"
+
+step "release 0.1.0 (image A): push and publish"
+publish_built 0.1.0
+
+step "release 0.1.1 (image B): push and publish"
+publish_built 0.1.1
+
+step "release 0.1.2 (broken image C, built FROM C0): push and publish"
 C_SERVER=$(push "$REGISTRY/agent-q-server:0.1.2")
 C_WORKER=$(push "$REGISTRY/agent-q-worker:0.1.2")
 # C's manifest describes C0's binary, which C runs.
@@ -755,5 +850,8 @@ teardown >>"$COMPOSE_LOG" 2>&1 || true
   fail "suite volumes left behind"
 [ -z "$(docker ps -aq --filter "name=^${REGISTRY_NAME}\$")" ] || fail "registry left behind"
 [ ! -e "$ROOT" ] || fail "$ROOT left behind"
+end_step
+record total suite "$SUITE_T0" "$(now)"
+print_timings
 echo "update-lifecycle: PASS"
 say "evidence $EVIDENCE_DIR"

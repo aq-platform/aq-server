@@ -116,6 +116,33 @@ impl<'a> NewEntry<'a> {
     ) -> Result<(Operation, bool), ApiError> {
         let response =
             serde_json::to_value(&self.operation).map_err(|_| ApiError::unavailable())?;
+        let retry_intent = match (&self.operation.scope, self.kind) {
+            (Scope::Project { project_id }, "task.retry") => {
+                use crate::profiled_execution::policy_retry;
+                let mut intent =
+                    serde_json::to_value(self.request).map_err(|_| ApiError::invalid())?;
+                let task = self
+                    .request
+                    .subject
+                    .id
+                    .parse()
+                    .map_err(|_| ApiError::invalid())?;
+                let expected = self.request.payload["expected_version"]
+                    .as_str()
+                    .ok_or_else(ApiError::invalid)?;
+                if !admitted(&state.store.pool, self.operation.operation_id).await?
+                    && let Some(approval) =
+                        policy_retry::observe_approval(state, *project_id, task, expected)
+                            .await
+                            .map_err(|_| ApiError::unavailable())?
+                {
+                    intent[aq_machine_control::owner_retry::POLICY_APPROVAL_KEY] =
+                        serde_json::to_value(approval).map_err(|_| ApiError::unavailable())?;
+                }
+                Some((*project_id, intent))
+            }
+            _ => None,
+        };
         let mut tx = transaction(&state.store.pool).await?;
         let expires = match &admission {
             Some(agent) => Some(
@@ -128,18 +155,31 @@ impl<'a> NewEntry<'a> {
         if !self.insert(&mut tx, principal, response).await? {
             return Ok((self.previous(&mut tx, principal).await?, false));
         }
-        if self.kind == "task.retry"
-            && let Scope::Project { project_id } = &self.operation.scope
-        {
+        if let Some((project_id, intent)) = retry_intent {
             aq_machine_control::owner_retry::admit(
                 &mut tx,
                 self.operation.operation_id,
-                *project_id,
+                project_id,
                 &self.request.subject.id,
-                serde_json::to_value(self.request).map_err(|_| ApiError::invalid())?,
+                intent,
                 self.at,
             )
             .await?;
+            #[cfg(feature = "supervisor_full_access")]
+            if let Ok(expected) = crate::stall::followthrough::RECOVERY
+                .try_with(|recovery| (recovery.operation, recovery.attempt))
+                && expected.0 == self.operation.operation_id
+            {
+                let predecessor: Option<Uuid> = sqlx::query_scalar(
+                    "SELECT predecessor FROM owner_task_retry_intents WHERE operation_id=$1",
+                )
+                .bind(self.operation.operation_id)
+                .fetch_one(&mut *tx)
+                .await?;
+                if predecessor != Some(expected.1) {
+                    return Err(ApiError::for_status(StatusCode::CONFLICT));
+                }
+            }
         }
         self.reserve(&mut tx, principal, admission.and_then(|a| a.reservation))
             .await?;
@@ -227,7 +267,8 @@ impl AgentAdmission<'_> {
             .map_err(agent_error)?;
         grant_store::lock_operation(tx, operation).await?;
         let legacy: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM agent_graph_operations WHERE operation_id=$1)",
+            "SELECT EXISTS(SELECT 1 FROM agent_graph_operations WHERE operation_id=$1)
+                 OR EXISTS(SELECT 1 FROM task_workspace_request_operations WHERE operation_id=$1)",
         )
         .bind(operation)
         .fetch_one(&mut **tx)

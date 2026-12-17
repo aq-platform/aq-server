@@ -11,17 +11,17 @@ synthetic owned SQL projection responses, never evidence of a native process.
 
 Session identities are historical immutable bindings. Overview counts come from
 bounded owner observations; missing owners produce unknown counts and explicit
-partial coverage. `needs_you` counts the returned attention items (decisions,
-failed results, offline workers, workers that have deferred sandbox admission for
-longer than the Settings value `node-limits` `admission_deferral_attention_ms`
-(kind `sandbox_admission_deferred`), uncertain operations,
-and failed internal work a supervisor could not fix: its subject is the affected
-item, or `{type: "internal_run", id: <run>}` with `impact` naming the affected
-item when the dashboard cannot open that item by id); it is unknown while the
-decision owner is unavailable and estimated while any source is partial. The
-decision count alone is the `reviews` source total. In the all-projects view
-every enrolled offline worker is attention; one without recorded work in a
-listed project has `project: null`. Session activity remains unknown until its owning projection
+partial coverage. `needs_you` counts the returned attention items (owner
+decision 2026-12-09): pending review decisions, open owner questions (kind `question`, see "Needs you" below), and workers that
+have deferred sandbox admission for longer than the Settings value `node-limits`
+`admission_deferral_attention_ms` (kind `sandbox_admission_deferred`). Failed
+results, failed internal work, blocked tasks, offline workers and uncertain
+operations are not attention entries and do not count. They stay on their own
+reads: results, internal work runs, Work, `/api/workers` and operations, and the
+envelope's `pending_operations` still names uncertain operations. `needs_you` is
+unknown while the decision owner is unavailable and estimated while any source
+is partial. The decision count alone is the `reviews` source total.
+Session activity remains unknown until its owning projection
 is connected. Authorization
 revision is a decimal cache partition derived from current role and a bounded
 visibility set, not a database revision. A changed partition refuses cursor
@@ -136,6 +136,11 @@ unexpired node credential bindings for the account's profiles: `unknown` with
 `no_fresh_node_report` when no live node reports one. Nothing here grants placement.
 `/api/workers` rows carry the latest storage report flattened (`disk_*_bytes`,
 `preserved_*`, `storage_used_bps`, `storage_observed_at`), absent when unreported.
+Rows of nodes with an observation ledger carry `observation_quota`: `events` and
+`retained_bytes` (`used`: what admission counts, ended attempts excluded;
+`retained`; `limit` from Settings `observation-limits`), `sources` (`used`, `limit`)
+and `next_release` (`attempt_id`, `events`, `bytes`, `when: "attempt_end"`: the live
+attempt whose end releases the most), `null` when no live attempt holds any.
 
 `swarm.read@1` advertises owner-only GET `/api/v1/swarm` (`swarm.json`); `limit`
 and `cursor` are refused. The read groups worker nodes into machines. Nodes that
@@ -153,10 +158,42 @@ fell in that window (`samples_15m` is 0). Samples are stored at most once per
 5 s per node. `agent_max` is the sum of the node slot
 totals, and absent when any total is unknown.
 
+Owner deployment automation reads `GET /api/v1/swarm/allocations`. Its
+all-authorized envelope contains `data.owner_availability` and
+`data.machines[]`, with each machine's `id`, `control`, and `nodes[]`.
+Each node has `node_id`, `boot_id`, `health`, `last_seen_at`,
+`worker_version`, `capability_observed_at`, `slot_availability`,
+`allocation`, and `fresh_until`. Allocation schema version 1 counts
+unreleased compute claims and every non-stopped manual session, including
+pending sessions. The journal can also contain worker-local recovery holds.
+Use evidence only while the envelope and target node are fresh and the
+journal confirms the node's current boot. A null allocation means evidence
+is unavailable for that node. HTTP 503 means the snapshot could not be read
+in full. A worker replacement must defer for missing or expired evidence,
+active claims, manual sessions, or local recovery holds.
+The server tracing target `aq_server::swarm_read=debug` records the stages
+of both reads, with elapsed milliseconds and the stage outcome.
+
+Live allocations: each node's optional `allocation` reports `schema_version: 1`,
+`compute_claims`, `manual_sessions` and `observed_at` (UTC). Missing allocation
+means unknown; an observed zero is authoritative. Compute claims count every
+attempt still holding compute, including legacy and unbound claims, and exclude
+released compute even while result settlement continues. Manual sessions count
+all sessions without a stop time, **including pending sessions**. Rollout callers
+must treat either nonzero count as busy; pending sessions do not yet consume a
+scheduler slot. The counts are node-wide even under a project scope.
+
+`slots.occupied` and `slots.idle` retain scheduling semantics: occupied slots
+are the union of server claims and fresh worker unavailable-slot reports.
+A compute claim may overlap a recovery hold on the same slot. Thus ten local
+holds can have zero allocations (recovery only), or one compute claim (busy),
+with the same occupied count. Unbound or legacy claims block the whole node.
+
 Slot-holding attempts (additive, 2026-11-17): a node's `agents` lists every
-attempt that holds a slot on it, not only the running ones, so the rows of a
-node equal its `slots.occupied` (both count `execution_attempts.holds_task`).
-They differ only when more than 128 attempts hold a slot (the 128 most recent
+attempt that holds a slot on it, not only the running ones. Agent rows and
+`slots.occupied` can differ due to local holds, manual sessions, released compute,
+and unbound claims.
+They also differ when more than 128 attempts hold a slot (the 128 most recent
 are listed and `coverage.reason` says so) or under a project scope, which lists
 that project's attempts while `slots` stay node-wide. Each row carries `phase`:
 `starting` (offered, preparing or granted; the agent has not started), `running`
@@ -184,6 +221,32 @@ slots, so neither appears as a hold.
 `history_cap_reached` (spec 0008) says that a live sealed-history cap holds new offers.
 On a node it applies to that node; in `waiting.reasons`, a message starting
 `Project <id>:` applies to one project and one starting `Server:` to all.
+For admission artifact holds, `waiting.admission_capacity` gives the project and
+server usage and how many artifacts or bytes must leave before another offer fits.
+The global view includes each project's candidate count. A project-scoped read
+also lists up to 64 live attempts by potential release. A candidate's releasable
+usage is the charge that would leave if its attempt became inactive in that
+snapshot. An artifact still pinned by
+another live attempt or an active offer stage stays charged. The response includes
+stop and claim state, recorded protected delivery evidence, and current hold
+references. The supervisor can advance a stopped Git-granted result through
+ancestry settlement when the existing protected delivery checks pass. Worker
+polls still decide when a new offer fits.
+`project.admission.capacity` always returns this numeric view for one project.
+When neither admission artifact cap holds it, both budgets have zero
+`artifacts_needed` and `bytes_needed`, and the candidate list is empty. A poll's
+previous `project_history_capacity_hold` decision can outlive that pressure;
+the next poll evaluates the current usage. That reason also covers other history
+caps; this view reports admission artifacts only.
+
+`recent_unattached` counts uploads with no launch link, for ten minutes from
+their creation (inclusive at the ten-minute boundary). When nonzero,
+`recent_unattached_expires_at_ms` gives the first millisecond when all those
+current uploads age out. Reads and task completion do not restart the window.
+Artifacts linked only to settled attempts stop counting immediately; any live
+attempt or unexpired open offer stage keeps its pins charged independently.
+These are accounting rules: bytes and retention receipts are not deleted or
+released, and preserved or owner-held artifacts retain their existing protection.
 `history_rate_limited` is unused: no server sends it since the offer and worker report
 rate limits were removed on 2026-11-13. It stays in the schema for compatibility.
 `tasks_held` (R6, `waiting.reasons` only) says a project has tasks that a server-side hold
@@ -226,11 +289,45 @@ current identity, state, project and limit for five minutes; any change returns
 graph `task_title` (null when the graph is unavailable to the read), the exact
 question, `asked_at_ms` and `expires_at_ms`. `answer`, `answered_at_ms` and
 `delivery` are null while pending and all set once answered; `delivery` is
-`{kind: wait}` when the answer woke the waiting attempt, or
-`{kind: task_mail, message_id}` when it was queued for the continuation.
+`{kind: wait}` when the answer woke the waiting attempt,
+`{kind: task_mail, message_id}` when it was queued for the continuation, or
+`{kind: technical_handoff, project_id, task_id, comment_id, revision,
+source_comment_id, source_revision, sha256}` when the supervisor reconciler
+delivered a verified evidence comment. The project, task, comment and revision
+identify the receiving thread and its receipt.
 `questions.answer@1` is enabled with `dashboard.actions` and names the
 dashboard-actions-1 kind `question.answer`. Fixtures:
 `question-inbox-{open,closed}.json` and `question-detail.json`.
+
+`questions.dismiss@1` allows an owner to dismiss a pending supervisor
+question from their open list and Overview. The
+[dismissal contract](../../../docs/api/attention-dismissal.md) defines
+the `supervisor_question:<decision_id>:<project_id>` ID, eligibility and
+revision checks. `GET /api/questions/decisions?state=open&dismissed_only=true`
+returns only that owner's hidden pending questions in the same page format.
+Cursors are bound to the selected list. Closed, result-linked and direct
+reads are unchanged. Clearing a `question:` reminder alone leaves Decisions
+and its count unchanged.
+
+`questions.result_link@1` (enabled with `questions.read`) adds three item
+fields, null for a free-text question without a link (older servers omit
+them): `options`, the 2..10 creator-defined `{option_id, label}` in display
+order; `selected_option_id`, the chosen option once a choice question is
+answered (`answer` then holds its label); and `result`, the one exact result
+revision the question is linked to, `{result_id, revision}`. The list takes
+`result_id` with `result_revision` (both or neither; 422 otherwise) and then
+returns only questions linked to exactly that revision; the cursor is bound to
+the filter. A choice question is answered with `question.answer` payload
+`{operation_id, expected_revision, option_id}`.
+
+Supervisor questions (migration 254) add three item fields, null for an
+agent's question (older servers omit them): `asked_by`
+(`global_supervisor` or `project_supervisor`), `recommended_option_id`, one of
+`options[].option_id`, and `recommendation_reason`. Their `task_id` is null
+when the supervisor named no task. The owner may answer a supervisor question
+with `answer` (free text) instead of `option_id`; `selected_option_id` then
+stays null. Its `delivery` is `{kind: supervisor_inbox, message_id}`: the
+answer went to the asking supervisor's inbox.
 
 Provider usage may include `reset_credits` per account. Its state is `known`,
 `unknown`, or `unavailable`; a known count of zero is distinct from a null
@@ -252,13 +349,28 @@ capacity facts, not proof that an unknown attempt stopped or permission to launc
 
 ## Needs you: View All and clearing
 
-The overview counts attention entries of every kind, while the decision inbox
-contains only decision records. Ten failed-result notifications can therefore
-produce a Needs you count of ten with an empty decision inbox. View All must use
-the attention read below, preserving each item's subject link and supported
-action, rather than treating the decision inbox as the complete attention list.
-The contract tests reproduce this case and cover pagination beyond 25 entries,
-filtered totals, and clearing without hiding an unresolved decision.
+The overview counts the decisions the owner answers: pending review decisions
+from the decision inbox and open owner questions from the question inbox
+(`/api/questions/decisions?state=open`, including questions a supervisor
+escalated). View All must use the attention read below, preserving each item's
+subject link and supported action, rather than treating either inbox as the
+complete attention list. The contract tests cover pagination beyond 25
+entries, filtered totals and protection for unresolved review decisions.
+
+A `question` entry has `subject` `{type: "question", id: <decision_id>,
+revision: <decision_revision>}`, the question's `project`, the question text as
+`reason`, `since` the time it was asked, and `action` `question.answer` (see
+`questions.answer@1`). Its `question` object names `task_id`, `text`, `choices`
+(a choice question's option labels in order, else the choices of a supervisor's
+`supervisor.owner_escalate` of that revision, else empty) and
+`recommended_choice` (the escalating supervisor's recommendation, else null).
+`task_id` is omitted when the question is about no task (a supervisor may ask
+without naming one, 2026-12-10); a client must not require it.
+The `questions` source reports the coverage of this read: at most 100 open
+questions of the listed projects, oldest asked first. A question row the server
+cannot read is left out, and the source is then partial with reason
+`unreadable_questions_skipped`. Answering the question
+removes the entry and lowers `needs_you` by one.
 
 `GET /api/v1/attention[?scope=…&kind=…&limit=1..100&cursor=…]` returns the
 whole overview attention list, paged (`Envelope<AttentionPage>`, capability
@@ -268,15 +380,120 @@ the same owners and with the same cleared-entry filter, so the overview
 `kind` (exact, estimated or unknown with the same rule as `needs_you`; unknown,
 never zero, while the decision owner is unavailable), and `sources` carries the
 overview's per-source coverage so a partial list is not read as complete. Order
-is fixed (decisions, questions, uncertain operations, blocked, failed, internal
-work, offline workers; then id). The cursor is the last returned entry's sort
+is fixed (decisions, questions, then other kinds; then id). The `kind` filter
+still accepts the kinds that no longer have entries (`blocked`, `failed`,
+`uncertain_operation`, `worker_offline`, `internal_work`) and returns none. The cursor is the last returned entry's sort
 key, so it stays valid when entries are resolved or cleared between requests;
 a malformed cursor or unknown `kind` is a 422. A non-owner receives the same
 hidden overview coverage (`owner_visibility_required`) with an unknown total.
 
-An entry with `dismissible: true` may be cleared with
-`POST /api/v1/attention/{attention_id}/dismiss`, supplying the item's
-`subject.revision` as `expected_revision`. The capability is `attention.dismiss`
-(owner only). The [published dismissal contract](../../../docs/api/attention-dismissal.md)
+Pending review decisions stay visible. Owners with `attention.dismiss`
+can clear an Overview reminder with `dismissible: true` using
+`POST /api/v1/attention/{attention_id}/dismiss` and `subject.revision` as
+`expected_revision`. Clearing a question reminder leaves the question pending. The [published dismissal contract](../../../docs/api/attention-dismissal.md)
 describes revision conflicts, stable replay responses, protected review gates,
 and persistence. The former `/attention/dismissals` mutation is no longer exposed.
+
+## Supervisor activity
+
+`GET /api/supervisors/{conversation_id}/activity` (command `supervisor.activity`,
+grant `dashboard.read`, served by aq-supervisor-control `activity.rs`) returns
+`SupervisorActivity` (`api_version` `supervisor-activity-1`, fixture
+`supervisor-activity.json`): what the global supervisor or one project
+supervisor is doing now, for the owner chat. The owner reads every
+conversation. Through the owner bridge (`/v1/supervisor/owner/…`) the global
+supervisor reads every conversation, and a project supervisor reads only its
+own project's conversation: the global conversation and another project's are
+403, an unknown conversation 404. Conversation IDs come from `GET /api/supervisors`.
+
+| Field | Meaning |
+| --- | --- |
+| `scope` | `{kind: global_supervisor \| project_supervisor, conversation_id, project_id}`; `project_id` is null for the global supervisor |
+| `session_instance_id` | the current supervisor session instance; null with no session. A new instance is a restart: drop earlier activity |
+| `phase` | the session phase the controller recorded (`starting`, `running`, `restarting`, `stopping`, `stopped`, `crashlooping`), or null |
+| `activity` | `reading`, `thinking`, `running_tool`, `working`, `idle`, `disconnected` or `unknown` |
+| `tool_name` | only with `running_tool`, and only a name on the server allowlist (registered command names and the `gh` proxy); otherwise null |
+| `observed_at_ms` | the time of the observation backing `activity` |
+| `freshness`, `fresh_until_ms` | `fresh` until the heartbeat plus `heartbeat_stale_ms` (Settings `supervisor`, default 120 s); then `stale`; `disconnected` past twice that |
+| `source` | `native_event`, `heartbeat` (controller phase and idle observation) or `inferred` (a command the server recorded) |
+| `recent_actions` | at most 10 commands the supervisor issued, newest first: `{command_name, at_ms, outcome: ok \| refused \| failed}` |
+
+Rules, first match wins:
+
+1. No session, a disabled supervisor, or phase `stopping`, `stopped` or
+   `crashlooping`: `disconnected`. A heartbeat older than twice
+   `heartbeat_stale_ms`: `disconnected`; older than `heartbeat_stale_ms`:
+   `unknown` with `stale`.
+2. Phase `starting` or `restarting`: `working` (heartbeat).
+3. The newest observation after the last idle heartbeat and within
+   `heartbeat_stale_ms`: a native event (`thinking`, `running_tool`, `idle`,
+   else `working`), a committed input read/post, or a recorded command.
+   A successful nonempty `message.inbox`, `message.body`, or explicit `read`
+   acknowledgement within 15 s is `reading`; a committed supervisor post is
+   `idle` until the next heartbeat. An unfinished `gh` call is `running_tool`;
+   any other command is `working`. Input observations and posts must be from the
+   current session. Admission audit records alone never imply consumption or
+   a successful post. Empty/failed reads and delivery-only acknowledgements
+   do not refresh the consumption observation. Migration 0238 adds one nullable
+   timestamp on the session row, written in the same transaction as input reads.
+4. Otherwise the heartbeat: `idle` when the controller observed the CLI idle
+   (`observed_at_ms` is when it went idle), else `working`.
+
+No feed records native session events for supervisors yet, so `thinking` and
+`source: native_event` are not produced today; the projection never infers
+them. AQ commands record no completion, so only the `gh` proxy (which records
+its exit code) can show `running_tool`. `recent_actions` reuses the
+`supervisor.inspect` action rows and keeps only the name (null when not on the
+allowlist), the time and the outcome: `refused` for an authorization refusal,
+`failed` for a recorded non-zero exit, otherwise `ok` (admitted, no failure
+reported). The read never returns terminal content, notes, command arguments,
+targets, request or operation IDs, or message text, and it is not progress.
+
+## Supervisor inbox
+
+`GET /api/supervisors/{conversation_id}/inbox?limit&cursor` (command
+`supervisor.inbox`) and `GET /api/supervisors/{conversation_id}/inbox/{message_id}?offset&max_bytes`
+(command `supervisor.inbox.body`), grant `supervisor.control`, served by
+aq-supervisor-control `panes.rs` and typed by aq-dashboard-contract
+`supervisor_inbox.rs`, return `SupervisorInboxPage` and `SupervisorInboxBody`
+(`api_version` `supervisor-inbox-1`, fixtures `supervisor-inbox.json` and
+`supervisor-inbox-body.json`). They back the dashboard supervisor Inbox tab.
+The owner reads every conversation. Through the owner bridge
+(`/v1/supervisor/owner/…`) the global supervisor reads every conversation and
+a project supervisor is refused (403), because the paths name no project.
+Conversation IDs come from `GET /api/supervisors`. Neither read marks mail
+read, acknowledges it or moves the supervisor's delivery cursors, and neither
+returns a URL: the dashboard builds both paths from the conversation ID and
+the `message_id` of a list item.
+
+The list is newest first (`created_at_ms`, then `message_id`). `limit` is 1
+to 100 (default 25). `cursor` is the opaque `next_cursor` of the previous page,
+which is null on the last page. Each item has these fields:
+
+| Field | Meaning |
+| --- | --- |
+| `message_id`, `thread_id` | the message and its mailbox thread: the conversation for owner mail, the supervisor's inbox thread for internal mail |
+| `stream` | `owner` (the owner's mail in the conversation) or `internal` (notices, digests, nudges, mail from other supervisors and task sessions) |
+| `sender` | `{kind: owner}`, `{kind: global_supervisor, conversation_id}`, `{kind: project_supervisor, conversation_id, project_id, project_name}`, `{kind: task_session, project_id, task_id, project_name}`, `{kind: system, component}` or `{kind: unknown}`. `project_name` is the project binding's name, null when it has none. The server resolves the sender from the stored mail and never guesses: anything it cannot place is `unknown` |
+| `created_at_ms` | when the server stored the message |
+| `subject` | the first non-blank line, at most 120 bytes |
+| `body`, `body_bytes`, `body_truncated`, `body_next_offset` | the whole body, or its first bytes (at most 2048, cut on a character boundary) with `body_truncated: true`. `body_bytes` is the UTF-8 length of the whole body. `body_next_offset` is the `offset` to read the rest from with `truncated`, otherwise null |
+| `read` | `acknowledgment.state == read` |
+| `delivery` | `{state: delivered \| pending \| unknown}`: `delivered` once the supervisor session's recorded delivery cursor for the stream reached the message (the controller handed it to the session, or the supervisor read it through `message.inbox`), `pending` before that, `unknown` when no session was ever recorded |
+| `acknowledgment` | `{state: unacknowledged \| received \| read, at_ms}`: the supervisor's own `message.ack`. `at_ms` is null while `unacknowledged`. It is independent of `delivery`: delivered mail may be unacknowledged |
+| `attachments` | at most 4, in upload order: `{attachment_id, name, media_type, size_bytes}` (names and metadata only, no content) |
+
+The body read returns the UTF-8 body bytes `[offset, offset + len(body))` of
+one message: `{conversation_id, message_id, body_bytes, offset, body, next_offset}`.
+`next_offset` is null once the chunk reaches the end. `offset` defaults to 0
+and `max_bytes` (1024 to 16384) to 16384. A mailbox body is at most 16384
+bytes, so a read without parameters returns the whole body. Chunks are cut on
+character boundaries, so continue from the returned `next_offset` (or
+`body_next_offset`), never from a computed one.
+
+| Status | When |
+| --- | --- |
+| 400 | an unknown query parameter, `max_bytes` outside 1024 to 16384, a negative `offset`, an `offset` past `body_bytes` or inside a UTF-8 character, or malformed paging (`limit` outside 1 to 100, a cursor the server did not write) |
+| 401 | no current owner |
+| 403 | a project supervisor through the owner bridge |
+| 404 | an unknown conversation, or a message that is not this supervisor's mail (owner mail in its conversation or its inbox thread), including another supervisor's message |

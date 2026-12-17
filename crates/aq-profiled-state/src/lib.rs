@@ -8,6 +8,7 @@ pub mod inline_artifact;
 pub mod reconciliation;
 pub mod source_export;
 pub mod task_content;
+pub mod terminal_retention;
 use aq_session_protocol::{ArtifactRef, ProfiledGrant, ProfiledOffer, Validate};
 use aq_worker_protocol::{GraphBinding, SourceBinding};
 use serde::{Deserialize, Serialize};

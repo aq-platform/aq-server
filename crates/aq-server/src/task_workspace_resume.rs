@@ -2,79 +2,44 @@
 //! A fresh admission re-evaluates the reviewed scope and worker capability.
 use crate::error::{AppError, db};
 use serde_json::Value;
-use sqlx::{PgConnection, PgPool, Row};
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 pub(crate) const HEADER: &str = "aq-workspace-expansion";
 pub(crate) const VERSION: &str = "1";
 pub(crate) const SERVER_UNSUPPORTED: &str = "workspace_expansion_server_unsupported";
-pub(crate) const UNSUPPORTED: &str = "workspace_expansion_worker_unsupported";
 pub(crate) const CHANGED: &str = "workspace_expansion_offer_scope_changed";
 pub(crate) const REQUESTED: &str = "workspace_expansion_requested";
 pub(crate) const CHECKPOINT: &str = "workspace_expansion_checkpoint_pending";
-
-async fn supported(connection: &mut PgConnection) -> Result<bool, AppError> {
-    sqlx::query_scalar("SELECT to_regclass('task_workspace_offer_fences') IS NOT NULL")
-        .fetch_one(connection)
+#[cfg(feature = "project_environments")]
+pub(crate) use aq_playbook_domain::workspace_scope::hosted_environment;
+pub(crate) use aq_playbook_domain::workspace_scope::{Scope, UNSUPPORTED};
+#[cfg(feature = "project_environments")]
+pub(crate) async fn hosted_definition_conflict(
+    state: &crate::AppState,
+    environment: &str,
+) -> Result<bool, AppError> {
+    aq_environments::hosted::hosted_definition_conflict(&state.store.pool, environment)
+        .await
+        .map_err(db)
+}
+#[cfg(feature = "project_environments")]
+pub(crate) async fn hosted_template_ready<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+    node: Uuid,
+    boot: Uuid,
+    project: Uuid,
+    definition: &aq_admission::ArtifactRef,
+) -> Result<bool, AppError> {
+    aq_environments::hosted::hosted_template_ready(executor, node, boot, project, definition)
         .await
         .map_err(db)
 }
 
-#[derive(Clone)]
-pub(crate) struct Scope {
-    pub evidence: Value,
-    blocker: Option<&'static str>,
-    requires_workspace: bool,
-    supported: bool,
-}
-
-impl Scope {
-    pub(crate) fn blocker(&self, capable: bool) -> Option<&'static str> {
-        self.blocker.or_else(|| {
-            if self.requires_workspace && !capable {
-                Some(UNSUPPORTED)
-            } else if !cfg!(feature = "project_environments") && self.has_services() {
-                Some("workspace_expansion_service_capability_unavailable")
-            } else {
-                None
-            }
-        })
-    }
-
-    pub(crate) fn requires_workspace(&self) -> bool {
-        self.requires_workspace
-    }
-
-    fn has_services(&self) -> bool {
-        self.evidence["services"]
-            .as_array()
-            .is_some_and(|services| !services.is_empty())
-    }
-
-    #[cfg(feature = "project_environments")]
-    pub(crate) fn service_needs(&self) -> impl Iterator<Item = &str> {
-        self.evidence["services"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-    }
-
-    #[cfg(feature = "project_environments")]
-    pub(crate) fn apply_service_needs(&self, metadata: &mut Value) {
-        if !self.has_services() {
-            return;
-        }
-        use aq_project_policy::environments::{NEEDS_KEY, needs};
-        let mut labels = needs(metadata);
-        labels.extend(self.service_needs().map(str::to_owned));
-        labels.sort_unstable();
-        labels.dedup();
-        if !metadata.is_object() {
-            *metadata = serde_json::json!({});
-        }
-        metadata[NEEDS_KEY] = serde_json::json!(labels);
-    }
+async fn supported(connection: &mut PgConnection) -> Result<bool, AppError> {
+    aq_playbook_domain::workspace_scope::supported(connection)
+        .await
+        .map_err(db)
 }
 
 /// Index-only membership prefilter for one bounded Graph ready page.
@@ -159,12 +124,82 @@ pub(crate) async fn work_reason(
     ))
 }
 
+/// The scope an offer is sealed with. With project environments a requested
+/// service stays in it whether or not a node provides it now: placement then
+/// waits for a node that lists a providing environment
+/// (`no_node_has_environment`) instead of offering the task without it.
 pub(crate) async fn scope_at_poll(
-    pool: &PgPool,
+    state: &crate::AppState,
     project: Uuid,
     task: Uuid,
 ) -> Result<Scope, AppError> {
-    scope(&mut *pool.acquire().await.map_err(db)?, project, task).await
+    #[cfg_attr(feature = "project_environments", allow(unused_mut))]
+    let mut scope = scope(
+        &mut *state.store.pool.acquire().await.map_err(db)?,
+        project,
+        task,
+    )
+    .await?;
+    // Without project environments no node can provide a service.
+    #[cfg(not(feature = "project_environments"))]
+    scope.services.clear();
+    Ok(scope)
+}
+
+/// Only unexpired worker inventories are evidence that a service can run.
+#[cfg(feature = "project_environments")]
+pub(crate) async fn available_services(
+    state: &crate::AppState,
+    binding: &aq_project_policy::ProjectBinding,
+) -> Result<std::collections::BTreeSet<String>, AppError> {
+    let catalog = crate::profiled_execution::definitions::catalog(state, &state.store.pool).await?;
+    aq_environments::live_services(
+        &state.store.pool,
+        &catalog,
+        aq_environments::WorkerScope {
+            binding,
+            projects: &state.config.projects,
+            offline_after_secs: state.config.workers.offline_after_secs,
+            harnesses: None,
+        },
+        (state.clock)().timestamp_millis(),
+    )
+    .await
+    .map_err(db)
+}
+
+#[cfg(not(feature = "project_environments"))]
+pub(crate) async fn available_services(
+    _state: &crate::AppState,
+    _binding: &aq_project_policy::ProjectBinding,
+) -> Result<std::collections::BTreeSet<String>, AppError> {
+    Ok(Default::default())
+}
+
+pub(crate) async fn service_status(
+    state: &crate::AppState,
+    project: Uuid,
+    task: Uuid,
+) -> Result<Value, AppError> {
+    let scope = scope_at_poll(state, project, task).await?;
+    let mut live = std::collections::BTreeSet::new();
+    if !scope.services.is_empty() {
+        let binding = crate::project_bindings::current(state, project).await?;
+        live = available_services(state, &binding.binding).await?;
+    }
+    let requested = &scope.evidence["services"];
+    let (available, unavailable): (Vec<_>, Vec<_>) = requested
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .partition(|s| scope.services.iter().any(|a| a == s) && live.contains(*s));
+    Ok(
+        serde_json::json!({"requested":requested,"available":available,
+        "unavailable":unavailable,"message": if unavailable.is_empty() { None } else {
+            Some("Requested workspace services are unavailable: no live worker lists an allowed environment providing them. AQ offers the task once a node runs an environment that provides them.")
+        }}),
+    )
 }
 
 pub(crate) async fn scope(
@@ -172,72 +207,25 @@ pub(crate) async fn scope(
     project: Uuid,
     task: Uuid,
 ) -> Result<Scope, AppError> {
-    if !supported(connection).await? {
-        return Ok(Scope {
-            evidence: serde_json::json!({"sources":[],"services":[]}),
-            blocker: None,
-            requires_workspace: false,
-            supported: false,
-        });
-    }
-    let row = sqlx::query(
-        "WITH sources AS (
-             SELECT s.*, p.project_id IS NOT NULL
-                 AND p.binding->>'enabled'='true'
-                 AND p.revision=s.project_revision
-                 AND p.binding->>'repository_id'=s.repository_id::text
-                 AND p.binding->>'repository_binding_generation'=s.binding_generation::text
-                 AS current_binding
-             FROM task_workspace_sources s
-             LEFT JOIN project_execution_bindings p ON p.project_id=s.target_project_id
-             WHERE s.home_project_id=$1 AND s.task_id=$2
-         ), services AS (
-             SELECT service FROM task_workspace_services WHERE home_project_id=$1 AND task_id=$2
-         )
-         SELECT
-             jsonb_build_object('sources',COALESCE((
-                 SELECT jsonb_agg(to_jsonb(s)-'current_binding' ORDER BY s.target_project_id)
-                 FROM sources s WHERE s.state='approved'
-             ),'[]'::jsonb),'services',COALESCE((
-                 SELECT jsonb_agg(service ORDER BY service) FROM services
-             ),'[]'::jsonb)) AS evidence,
-             EXISTS(SELECT 1 FROM task_workspace_creations
-                    WHERE home_project_id=$1 AND task_id=$2) AS creation_pending,
-             EXISTS(SELECT 1 FROM sources WHERE state='denied') AS denied,
-             EXISTS(SELECT 1 FROM sources WHERE state='pending') AS pending,
-             EXISTS(SELECT 1 FROM sources WHERE state='approved' AND current_binding IS NOT TRUE) AS stale,
-             EXISTS(SELECT 1 FROM sources) OR EXISTS(SELECT 1 FROM services) AS required",
-    )
-    .bind(project)
-    .bind(task)
-    .fetch_one(connection)
-    .await
-    .map_err(db)?;
-    Ok(Scope {
-        evidence: row.get("evidence"),
-        blocker: match (
-            row.get("creation_pending"),
-            row.get("denied"),
-            row.get("pending"),
-            row.get("stale"),
-        ) {
-            (true, _, _, _) => Some("workspace_creation_pending"),
-            (_, true, _, _) => Some("workspace_expansion_approval_denied"),
-            (_, _, true, _) => Some("workspace_expansion_approval_pending"),
-            (_, _, _, true) => Some("workspace_expansion_binding_stale"),
-            _ => None,
-        },
-        requires_workspace: row.get("required"),
-        supported: true,
-    })
+    aq_playbook_domain::workspace_scope::scope(connection, project, task)
+        .await
+        .map_err(db)
 }
 
 pub(crate) async fn freeze(
     connection: &mut PgConnection,
     attempt: Uuid,
-    scope: Scope,
+    mut scope: Scope,
 ) -> Result<(), AppError> {
     if scope.requires_workspace {
+        if scope.read_only_git {
+            use aq_project_policy::workspace::{Requirement, Service};
+            scope.evidence["read_only_git"] = Value::Bool(true);
+            scope.evidence["task_needs"] = serde_json::json!([Requirement::Service {
+                service: Service::Postgres,
+            }]);
+        }
+        scope.evidence["available_services"] = serde_json::json!(scope.services);
         sqlx::query("INSERT INTO task_workspace_offer_fences(attempt_id,scope) VALUES($1,$2)")
             .bind(attempt)
             .bind(scope.evidence)
@@ -255,19 +243,28 @@ pub(crate) async fn still_current(
     attempt: Uuid,
     capable: bool,
 ) -> Result<Option<&'static str>, AppError> {
-    let current = scope(connection, project, task).await?;
+    let mut current = scope(connection, project, task).await?;
     if !current.supported {
         return Ok(None);
     }
-    if let Some(blocker) = current.blocker(capable) {
-        return Ok(Some(blocker));
-    }
-    let offered: Option<Value> =
+    let mut offered: Option<Value> =
         sqlx::query_scalar("SELECT scope FROM task_workspace_offer_fences WHERE attempt_id=$1")
             .bind(attempt)
             .fetch_optional(connection)
             .await
             .map_err(db)?;
+    // Inventory changes affect the next offer, not an attempt already offered.
+    if let Some(frozen) = offered.as_mut().and_then(Value::as_object_mut) {
+        if let Some(available) = frozen.remove("available_services") {
+            current.services = serde_json::from_value(available).map_err(|_| AppError::Internal)?;
+        }
+        current.read_only_git = frozen.remove("read_only_git") == Some(Value::Bool(true));
+        current.requires_workspace |= current.read_only_git;
+        frozen.remove("task_needs");
+    }
+    if let Some(blocker) = current.blocker(capable) {
+        return Ok(Some(blocker));
+    }
     let matches = offered
         .as_ref()
         .map_or(!current.requires_workspace, |offered| {

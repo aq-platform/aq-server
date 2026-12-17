@@ -1,14 +1,18 @@
 //! Owner-started persistent sessions. Queue tasks and their authority are separate.
 mod api;
+pub use api::settings::ManualSlots;
 mod attempt;
 mod conversation;
 mod diagnostics;
+pub use diagnostics::{held_slot as held_slot_diagnostics, recovery as receipt_recovery};
 mod history;
 mod host;
 pub mod intelligence;
 pub mod logins;
 mod management;
+pub mod settings_backend;
 mod stream;
+pub mod terminal_stream;
 
 mod supervisor;
 mod terminal;
@@ -64,6 +68,9 @@ pub type ComputeWitness = for<'a, 'c> fn(
     &'a mut sqlx::Transaction<'c, sqlx::Postgres>,
     Uuid,
 ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
+pub type ProjectSources = BTreeMap<Uuid, Value>;
+type LoadProjectSources =
+    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<ProjectSources>> + Send>> + Send + Sync>;
 pub type Result<T> = std::result::Result<T, Error>;
 pub struct Error(pub StatusCode, pub &'static str);
 impl Error {
@@ -112,7 +119,8 @@ pub struct Service {
     pub owner: Auth,
     pub node: Auth,
     /// Only explicitly configured project source policies may be launched.
-    pub sources: Arc<BTreeMap<Uuid, Value>>,
+    pub sources: Arc<ProjectSources>,
+    load_project_sources: Option<LoadProjectSources>,
     runtime: Runtime,
     subject: Subject,
     origin: Option<(String, bool)>,
@@ -123,7 +131,7 @@ impl Service {
     pub fn new(
         pool: PgPool,
         Authentication { owner, node }: Authentication,
-        sources: BTreeMap<Uuid, Value>,
+        sources: ProjectSources,
         runtime: Runtime,
     ) -> Self {
         Self {
@@ -131,12 +139,23 @@ impl Service {
             owner,
             node,
             sources: Arc::new(sources),
+            load_project_sources: None,
             runtime,
             subject: Subject::Manual,
             origin: None,
             login_materials: None,
             compute_witness: None,
         }
+    }
+    pub fn load_project_sources(mut self, load: LoadProjectSources) -> Self {
+        self.load_project_sources = Some(load);
+        self
+    }
+    async fn project_sources(&self) -> Result<Arc<ProjectSources>> {
+        if let Some(load) = &self.load_project_sources {
+            return Ok(Arc::new(load().await?));
+        }
+        Ok(self.sources.clone())
     }
     pub fn compute_witness(mut self, witness: ComputeWitness) -> Self {
         self.compute_witness = Some(witness);

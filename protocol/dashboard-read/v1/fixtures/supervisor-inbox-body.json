@@ -1,0 +1,9 @@
+{
+  "api_version": "supervisor-inbox-1",
+  "conversation_id": "5b1f0c3e-7a2d-4e6b-9c8f-1d2e3f4a5b6c",
+  "message_id": "3a2b1c0d-9e8f-4a7b-8c6d-5e4f3a2b1c0d",
+  "body_bytes": 2600,
+  "offset": 2048,
+  "body": " retries ended without a verdict. The review of the catalogue import has waited on the same reviewer for three days; two retries ended without a verdict. The review of the catalogue import has waited on the same reviewer for three days; two retries ended without a verdict. The review of the catalogue import has waited on the same reviewer for three days; two retries ended without a verdict. The review of the catalogue import has waited on the same reviewer for three days; two retries ended without a verdict. The review of the catalogue import has",
+  "next_offset": null
+}

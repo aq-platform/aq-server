@@ -106,7 +106,7 @@ impl WorkerBundle {
         h.manifest.bundle_digest = m.bundle_sha256;
         h.manifest.bundle_bytes = m.bundle_size;
     }
-    pub(super) async fn retain(self, h: &Harness) -> Value {
+    pub(super) async fn upload(&self, h: &Harness) {
         h.upload_manifest().await;
         let path = format!(
             "/v1/execution/sources/{}/bundle?operation_id={}&offset=0&digest={}",
@@ -117,13 +117,17 @@ impl WorkerBundle {
         assert_eq!(
             h.request(
                 Request::put(&path).header("content-type", "application/octet-stream"),
-                self.bytes,
+                self.bytes.clone(),
                 Some(&h.token)
             )
             .await
             .0,
             StatusCode::OK
         );
+    }
+
+    pub(super) async fn retain(self, h: &Harness) -> Value {
+        self.upload(h).await;
         let (code, receipt) = h
             .json("/v1/execution/sources/finalize", h.status_body())
             .await;

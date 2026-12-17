@@ -68,6 +68,20 @@ git_socket = "/run/aq-git/central.sock"
 [updates]
 spool_dir = "/updater"
 
+# Owner notifications to Discord (supervisor owner escalations and attention
+# episodes). The webhook URL is a credential: keep it only in the secret file,
+# an owner-only regular file (mode 0600, owned by the server UID 10001, one
+# link) in the vault directory. A missing file leaves the destination
+# unavailable, which escalations report. Raise `revision` when the file
+# changes. Each project then needs a route (POST /api/notifications/routes)
+# naming endpoint_key "discord-owner"; see docs/operations/supervisors.md.
+# [notifications]
+# revision = 1
+# [[notifications.endpoints]]
+# key = "discord-owner"
+# revision = 1
+# secret_file = "/vault/discord-owner-webhook"
+
 # Intelligence registry (optional; shown for the docker-local Claude and Codex
 # executors). Keep it commented until the values below are your installation's.
 #
@@ -138,16 +152,31 @@ spool_dir = "/updater"
 # "server_material_v1", and docker-local among its allowed backends.
 #
 # Observation sources (the accounting catalog). One entry per (provider,
-# harness) the installation runs. Without an entry the server enrolls no
-# observation source for that harness's sessions: their records are refused,
-# `observation_events` stays empty and stall detection cannot tell a working
-# session from a stuck one (the server warns at startup and on each offer).
+# harness) the installation runs; the worker stamps provider "anthropic" on
+# `claude` sessions and "openai" on `codex` sessions, so those are the pairs
+# to list. Without an entry the launch carries no observation source module,
+# the worker logs "no observation store or catalog entry" and the session
+# reports no_observation_source: `observation_events` stays empty and stall
+# detection cannot tell a working session from a stuck one. The server warns
+# at startup and on each such launch (platform.diagnostics), and
+# `intelligence.registry.show` lists this catalog under `observation_catalog`
+# with the parser digests it authorizes and these warnings.
 # `reference` and `layout.policy` are the owner's names for this policy; the
 # worker derives the session's source identity from `reference`, which the
 # launch delivers. `parsers[].parser` and `category_claim` must equal the
 # parser reference the worker's observation engine stamps on its events, digest
 # included: the digests below are aq-worker feat/observation-rolling-and-resume
 # (crates/aq-observation-engine) and change when its parser sources change.
+# A worker release whose digest is not listed has every session's source
+# refused (reason `parser`). Check a release against this table before
+# deploying it, and add a new digest only after qualifying it against the
+# selected CLI: scripts/check-observation-parsers.py and
+# docs/operations/observation-parser-drift.md. Use the release manifest for the
+# deployed worker. The checker matches the exact provider and harness, and
+# authorize prints the complete source block if that pair is missing. The
+# pinned worker 0.5.1 computes Codex digest cc88934723d19e09..., which the
+# Codex example below does not authorize. It also lists the exact parser
+# from worker 05b2ca9a, checked against its recorded Codex 0.166.0 rollout.
 # The store's own control records (gap, source change, fence) need no entry:
 # they are admitted by kind.
 # No `complete_accounting_evidence`: usage from these parsers is recorded as
@@ -168,4 +197,4 @@ spool_dir = "/updater"
 # harness = "codex"
 # reference = { id = "aq.accounting.source/openai-codex", version = "1", digest = "cc53012efa6d7e3261f1340fe802957071478a3a53752c9bd5ad51ddeb3afa66" }
 # layout = { policy = { id = "aq.accounting.layout/openai-codex", version = "1", digest = "aaf8d0c5919f5b6a6dc4f0af60a2c381b493943256b0b17180de9a782fd7f819" }, input_includes_cache_read = true, input_includes_cache_write = false, output_includes_reasoning = true }
-# parsers = [{ parser = { id = "codex-rollout-67f0994", version = "0.0.1-engine", digest = "feadbbde6a051b5f839c6592b92f3fdf04b42a609a2beb14aef2e832f5373b22" }, category_claim = { id = "codex-rollout-67f0994", version = "0.0.1-engine", digest = "feadbbde6a051b5f839c6592b92f3fdf04b42a609a2beb14aef2e832f5373b22" }, priority = 1 }]
+# parsers = [{ parser = { id = "codex-rollout-67f0994", version = "0.0.1-engine", digest = "feadbbde6a051b5f839c6592b92f3fdf04b42a609a2beb14aef2e832f5373b22" }, category_claim = { id = "codex-rollout-67f0994", version = "0.0.1-engine", digest = "feadbbde6a051b5f839c6592b92f3fdf04b42a609a2beb14aef2e832f5373b22" }, priority = 1 }, { parser = { id = "codex-rollout-67f0994", version = "0.0.1-engine", digest = "a6855e88540d36fff894720f6ee66abd805689fdd7b4823f5ae4d272e343e901" }, category_claim = { id = "codex-rollout-67f0994", version = "0.0.1-engine", digest = "a6855e88540d36fff894720f6ee66abd805689fdd7b4823f5ae4d272e343e901" }, priority = 1 }]
