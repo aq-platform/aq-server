@@ -538,15 +538,25 @@ pub async fn compile(
         policy_retry,
     })
 }
-#[cfg(feature = "project_environments")]
-async fn hosted_unavailable(state: &AppState, task: Uuid, project: Uuid) -> AppError {
-    crate::role_settings::offer_refused(
-        state,
-        task,
-        project,
-        &refusals::OfferRefusal::HostedWorkspaceCapacityUnavailable,
+pub(super) async fn hosted_unavailable(state: &AppState, task: Uuid, project: Uuid) -> AppError {
+    let refusal = refusals::OfferRefusal::HostedWorkspaceCapacityUnavailable;
+    // First-placement preflight owns the fleet-wide observation. It skips
+    // every task with attempt history, including a never-granted attempt.
+    let has_history = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT FROM execution_attempts WHERE task_id=$1)",
     )
+    .bind(task)
+    .fetch_one(&state.store.pool)
     .await
+    .inspect_err(
+        |error| tracing::warn!(%task, %error, "could not check hosted workspace attempt history"),
+    )
+    .unwrap_or(false);
+    if has_history {
+        crate::role_settings::offer_refused(state, task, project, &refusal).await
+    } else {
+        AppError::Conflict(refusal.refusal())
+    }
 }
 /// This node does not list `environment`: another node may take the task, or,
 /// when no node lists it, the task waits with that reason (spec 0017 §5.4).

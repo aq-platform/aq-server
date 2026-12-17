@@ -1472,16 +1472,17 @@ async fn offers(
                 continue;
             }
         }
+        let hosted_workspace_enabled = cfg!(feature = "project_environments")
+            && enrolled
+            && state.source_retention.is_some()
+            && state
+                .config
+                .delivery
+                .as_ref()
+                .is_some_and(|d| d.git_http_socket.is_some());
         if workspace.read_only_git
-            && (!cfg!(feature = "project_environments")
+            && (!hosted_workspace_enabled
                 || !supports_workspace
-                || !enrolled
-                || state.source_retention.is_none()
-                || state
-                    .config
-                    .delivery
-                    .as_ref()
-                    .is_none_or(|d| d.git_http_socket.is_none())
                 || runtime.backend_kind != Some(aq_selection::BackendKind::DockerLocal)
                 || !modes.contains(&aq_selection::ConfinementMode::Container.capability())
                 || state
@@ -1492,8 +1493,17 @@ async fn offers(
                     != Some(&request.identity.boot_id))
         {
             let refusal = OfferRefusal::HostedWorkspaceCapacityUnavailable;
-            crate::role_settings::offer_refused(state, task.task_id, policy.project_id, &refusal)
+            if !hosted_workspace_enabled {
+                crate::role_settings::offer_refused(
+                    state,
+                    task.task_id,
+                    policy.project_id,
+                    &refusal,
+                )
                 .await;
+            } else {
+                compose::hosted_unavailable(state, task.task_id, policy.project_id).await;
+            }
             diagnostics.record(Some(task.task_id), refusal.code());
             skipped.insert(task.task_id);
             continue;
@@ -2138,15 +2148,11 @@ async fn offers(
                 }
                 #[cfg(feature = "project_environments")]
                 publication::Outcome::HostedWorkspaceUnavailable => {
-                    let refusal = OfferRefusal::HostedWorkspaceCapacityUnavailable;
-                    crate::role_settings::offer_refused(
-                        state,
-                        task.task_id,
-                        policy.project_id,
-                        &refusal,
-                    )
-                    .await;
-                    diagnostics.record(Some(task.task_id), refusal.code());
+                    compose::hosted_unavailable(state, task.task_id, policy.project_id).await;
+                    diagnostics.record(
+                        Some(task.task_id),
+                        OfferRefusal::HostedWorkspaceCapacityUnavailable.code(),
+                    );
                     skipped.insert(task.task_id);
                     return Ok(false);
                 }
