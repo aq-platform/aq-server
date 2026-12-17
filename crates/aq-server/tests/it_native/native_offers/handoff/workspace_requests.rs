@@ -64,6 +64,11 @@ async fn setup(share: Option<&str>) -> Fixture {
     target_binding["project_id"] = json!(target);
     target_binding["name"] = json!("Shared source");
     target_binding["repository_id"] = json!(repository);
+    // The Graph peer serves the home task only. This sibling supplies source,
+    // so it must not offer that task under a different project's policy.
+    target_binding["allowed_node_ids"] = json!([]);
+    target_binding["allowed_worker_groups"] = json!([]);
+    target_binding["allow_enrolled_nodes"] = json!(false);
     target_binding["ceilings"]["permissions"] = json!(share.map(|operation| {
         json!({"operation":operation,"scope_reference":format!("project:{}", c.env.lineage.project_id)})
     }).into_iter().collect::<Vec<_>>());
