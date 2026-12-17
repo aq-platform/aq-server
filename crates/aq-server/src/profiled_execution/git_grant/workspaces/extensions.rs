@@ -1,0 +1,627 @@
+//! Assumed peer contract: `inspect(oid)` may return `source_inventory_v1`.
+//! Missing inventory means legacy Git. A present inventory is complete and
+//! bound to the inspected revision; it never contains URLs or credentials.
+use super::*;
+use aq_delivery::source_checks::{Repository, hex40};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+pub(crate) const LFS: &str = "lfs_v1";
+pub(crate) const SUBMODULE: &str = "submodule_v1";
+const MAX_MANIFEST: u64 = 64 * 1024 * 1024;
+const CHUNK: u64 = 32768;
+
+// Source capabilities are advertised using the existing capability records.
+// The legacy required-capability allowlist remains unchanged: source needs are
+// sealed in the workspace fence and checked separately at each grant boundary.
+fn core_capabilities(
+    caps: &[aq_session_protocol::Capability],
+) -> Vec<aq_session_protocol::Capability> {
+    caps.iter()
+        .filter(|c| !matches!(c.id.as_str(), LFS | SUBMODULE))
+        .cloned()
+        .collect()
+}
+pub(crate) fn validate_advertised(caps: &[aq_session_protocol::Capability]) -> Result<(), String> {
+    aq_session_protocol::require_capabilities(&[], caps)
+        .map_err(|_| "invalid capability records")?;
+    let core = core_capabilities(caps);
+    aq_session_protocol::require_capabilities(&core, &core)
+        .map_err(|_| "invalid runtime capabilities".into())
+}
+pub(crate) fn validate_registration(
+    request: &aq_admission::transport::Register,
+) -> Result<(), String> {
+    validate_advertised(&request.capabilities)?;
+    let mut legacy = request.clone();
+    legacy.capabilities = core_capabilities(&request.capabilities);
+    aq_admission::transport::TransportDocument::Register(legacy)
+        .validate()
+        .map_err(|_| "invalid runtime registration".into())
+}
+pub(crate) fn require_runtime(
+    required: &[aq_session_protocol::Capability],
+    advertised: &[aq_session_protocol::Capability],
+) -> Result<(), String> {
+    validate_advertised(required)?;
+    validate_advertised(advertised)?;
+    aq_session_protocol::require_capabilities(
+        &core_capabilities(required),
+        &core_capabilities(advertised),
+    )
+    .map_err(|_| "qualified runtime capability mismatch".into())
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Lfs {
+    pub repository_id: Uuid,
+    pub binding_generation: u64,
+    pub checkout_head: String,
+    pub manifest_sha256: String,
+    pub manifest_size: u64,
+}
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Submodule {
+    pub parent_repository_id: Uuid,
+    pub parent_commit: String,
+    pub modules_blob_oid: String,
+    pub path: String,
+    pub gitlink_oid: String,
+}
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Extensions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lfs_v1: Option<Lfs>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submodule_v1: Option<Submodule>,
+}
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Plan {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_lfs_v1: Option<Lfs>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub siblings: BTreeMap<Uuid, Extensions>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Inventory {
+    repository_id: Uuid,
+    binding_generation: u64,
+    checkout_head: String,
+    #[serde(default)]
+    lfs_v1: Option<Lfs>,
+    submodules: Vec<Child>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Child {
+    repository_id: Uuid,
+    binding_generation: u64,
+    #[serde(rename = "submodule_v1")]
+    link: Submodule,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Manifest {
+    repository_id: Uuid,
+    binding_generation: u64,
+    checkout_head: String,
+    entries: Vec<Entry>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Entry {
+    path: String,
+    mode: String,
+    blob_oid: String,
+    sha256: String,
+    size: u64,
+}
+fn digest(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+fn path(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 4096
+        && !s.contains(['\\', '\0', '\n', '\r'])
+        && s.split('/')
+            .all(|s| !s.is_empty() && s != "." && s != ".." && !s.eq_ignore_ascii_case(".git"))
+}
+fn inventory(value: &Value, repo: Repository, head: &str) -> Result<Option<Inventory>, AppError> {
+    if !aq_delivery::source_checks::commit_matches(value, head) {
+        return Err(stale());
+    }
+    let Some(value) = value.get("source_inventory_v1") else {
+        return Ok(None);
+    };
+    let i: Inventory = serde_json::from_value(value.clone()).map_err(|_| stale())?;
+    if i.repository_id != repo.id
+        || i.binding_generation != repo.generation
+        || i.checkout_head != head
+    {
+        return Err(stale());
+    }
+    if let Some(lfs) = &i.lfs_v1
+        && (lfs.repository_id != repo.id
+            || lfs.binding_generation != repo.generation
+            || lfs.checkout_head != head
+            || !digest(&lfs.manifest_sha256)
+            || lfs.manifest_size == 0
+            || lfs.manifest_size > MAX_MANIFEST)
+    {
+        return Err(stale());
+    }
+    let mut paths = BTreeSet::new();
+    let mut children = BTreeSet::new();
+    for child in &i.submodules {
+        let l = &child.link;
+        if l.parent_repository_id != repo.id
+            || l.parent_commit != head
+            || !hex40(&l.modules_blob_oid)
+            || !hex40(&l.gitlink_oid)
+            || !path(&l.path)
+            || !paths.insert(&l.path)
+            || !children.insert(child.repository_id)
+            || child.binding_generation == 0
+        {
+            return Err(stale());
+        }
+    }
+    Ok(Some(i))
+}
+impl Plan {
+    pub(crate) fn required(&self) -> Vec<aq_session_protocol::Capability> {
+        let mut ids = Vec::new();
+        if self.primary_lfs_v1.is_some() || self.siblings.values().any(|s| s.lfs_v1.is_some()) {
+            ids.push(LFS);
+        }
+        if self.siblings.values().any(|s| s.submodule_v1.is_some()) {
+            ids.push(SUBMODULE);
+        }
+        ids.into_iter()
+            .map(|id| aq_session_protocol::Capability {
+                id: aq_session_protocol::Text::new(id).expect("fixed capability"),
+                version: 1,
+            })
+            .collect()
+    }
+    pub(crate) fn has_resources(&self) -> bool {
+        !self.required().is_empty()
+    }
+    pub(crate) fn require(&self, caps: &[aq_session_protocol::Capability]) -> Result<(), AppError> {
+        let valid = aq_session_protocol::require_capabilities(&[], caps).is_ok()
+            && self
+                .required()
+                .iter()
+                .all(|required| caps.contains(required));
+        if valid {
+            Ok(())
+        } else {
+            Err(AppError::Conflict(
+                "workspace source feature unsupported".into(),
+            ))
+        }
+    }
+    pub(crate) fn manifests(&self) -> impl Iterator<Item = &Lfs> {
+        self.primary_lfs_v1
+            .iter()
+            .chain(self.siblings.values().filter_map(|s| s.lfs_v1.as_ref()))
+    }
+}
+async fn inspect(state: &AppState, repo: Repository, head: &str) -> Result<Value, AppError> {
+    let rt = state.source_retention.as_ref().ok_or_else(unavailable)?;
+    aq_delivery::offer_source::read(
+        &rt.config.git_socket,
+        repo,
+        "inspect",
+        json!({"oid":{"algorithm":"sha1","hex":head}}),
+    )
+    .await
+    .map_err(|_| unavailable())
+}
+/// Approved siblings are the only possible children. Gitlink OIDs, never child
+/// branch names, select their checkout; undeclared or recursive children refuse.
+pub(crate) async fn discover(
+    state: &AppState,
+    source: &Observation,
+    checkout: Option<&str>,
+    sources: &[Source],
+    generation: i64,
+) -> Result<Plan, AppError> {
+    let a = &source.admission;
+    let repo = Repository {
+        id: a.repository_id,
+        generation: a.repository_binding_generation,
+    };
+    let body: Value = serde_json::from_slice(&source.bytes).map_err(|_| stale())?;
+    let head = checkout.unwrap_or(&a.resolved_object.hex);
+    let inspected = if head == a.resolved_object.hex {
+        body["evidence"]["commit_inspection"].clone()
+    } else {
+        inspect(state, repo, head).await?
+    };
+    let primary = inventory(&inspected, repo, head)?;
+    let mut heads = BTreeMap::new();
+    for s in sources {
+        heads.insert(
+            s.target_project_id,
+            source_head(&state.store.pool, s, generation).await?,
+        );
+    }
+    let mut plan = primary_plan(primary, sources, &heads)?;
+    for s in sources {
+        let repo = Repository {
+            id: s.repository_id,
+            generation: s.binding_generation as u64,
+        };
+        let head = heads.get(&s.target_project_id).ok_or_else(stale)?;
+        add_sibling(&mut plan, s, head, &inspect(state, repo, head).await?)?;
+    }
+    if serde_json::to_vec(&plan)
+        .map_err(|_| AppError::Internal)?
+        .len()
+        > 16_384
+    {
+        return Err(stale());
+    }
+    Ok(plan)
+}
+async fn source_head(pool: &PgPool, source: &Source, generation: i64) -> Result<String, AppError> {
+    if source.access == "read" {
+        return Ok(source.commit_oid.clone());
+    }
+    match previous_head(pool, source, generation)
+        .await
+        .map_err(crate::error::db)?
+    {
+        Some(Some(head)) if hex40(&head) => Ok(head),
+        None => Ok(source.commit_oid.clone()),
+        _ => Err(stale()),
+    }
+}
+fn primary_plan(
+    primary: Option<Inventory>,
+    sources: &[Source],
+    heads: &BTreeMap<Uuid, String>,
+) -> Result<Plan, AppError> {
+    let mut plan = Plan::default();
+    if let Some(i) = primary {
+        plan.primary_lfs_v1 = i.lfs_v1;
+        for child in i.submodules {
+            let s = sources
+                .iter()
+                .find(|s| {
+                    s.repository_id == child.repository_id
+                        && s.binding_generation as u64 == child.binding_generation
+                        && heads.get(&s.target_project_id) == Some(&child.link.gitlink_oid)
+                        && matches!(s.access.as_str(), "read" | "write")
+                })
+                .ok_or_else(stale)?;
+            plan.siblings
+                .entry(s.target_project_id)
+                .or_default()
+                .submodule_v1 = Some(child.link);
+        }
+    }
+    Ok(plan)
+}
+fn add_sibling(plan: &mut Plan, s: &Source, head: &str, reply: &Value) -> Result<(), AppError> {
+    let repo = Repository {
+        id: s.repository_id,
+        generation: s.binding_generation as u64,
+    };
+    if let Some(i) = inventory(reply, repo, head)? {
+        if !i.submodules.is_empty() {
+            return Err(stale());
+        }
+        if let Some(lfs) = i.lfs_v1 {
+            plan.siblings.entry(s.target_project_id).or_default().lfs_v1 = Some(lfs);
+        }
+    }
+    Ok(())
+}
+/// Assumed private source-transfer operation. Chunks echo every immutable
+/// descriptor field plus offset and bytes; no upstream locator is forwarded.
+pub(crate) async fn manifest(state: &AppState, lfs: &Lfs) -> Result<Vec<u8>, AppError> {
+    let rt = state.source_retention.as_ref().ok_or_else(unavailable)?;
+    manifest_from(&rt.config.git_socket, lfs).await
+}
+async fn manifest_from(socket: &std::path::Path, lfs: &Lfs) -> Result<Vec<u8>, AppError> {
+    if lfs.manifest_size == 0 || lfs.manifest_size > MAX_MANIFEST {
+        return Err(stale());
+    }
+    let repo = Repository {
+        id: lfs.repository_id,
+        generation: lfs.binding_generation,
+    };
+    let mut bytes = Vec::new();
+    while (bytes.len() as u64) < lfs.manifest_size {
+        let offset = bytes.len() as u64;
+        let count = CHUNK.min(lfs.manifest_size - offset);
+        let response = aq_delivery::offer_source::read(
+            socket,
+            repo,
+            "source.lfs_manifest",
+            json!({"descriptor":lfs,"offset":offset,"limit":count}),
+        )
+        .await
+        .map_err(|_| unavailable())?;
+        if response["descriptor"] != serde_json::to_value(lfs).map_err(|_| stale())?
+            || response["offset"] != offset
+        {
+            return Err(stale());
+        }
+        let chunk: Vec<u8> =
+            serde_json::from_value(response["bytes"].clone()).map_err(|_| stale())?;
+        if chunk.len() as u64 != count {
+            return Err(stale());
+        }
+        bytes.extend(chunk);
+    }
+    verify_manifest(lfs, &bytes)?;
+    Ok(bytes)
+}
+fn verify_manifest(lfs: &Lfs, bytes: &[u8]) -> Result<(), AppError> {
+    if bytes.len() as u64 != lfs.manifest_size
+        || aq_admission::Digest::of(bytes).as_str() != lfs.manifest_sha256
+    {
+        return Err(stale());
+    }
+    let m: Manifest = serde_json::from_slice(bytes).map_err(|_| stale())?;
+    if m.repository_id != lfs.repository_id
+        || m.binding_generation != lfs.binding_generation
+        || m.checkout_head != lfs.checkout_head
+        || m.entries.is_empty()
+    {
+        return Err(stale());
+    }
+    let mut paths = BTreeSet::new();
+    for e in m.entries {
+        if !path(&e.path)
+            || !paths.insert(e.path)
+            || !matches!(e.mode.as_str(), "100644" | "100755")
+            || !hex40(&e.blob_oid)
+            || !digest(&e.sha256)
+            || e.size > i64::MAX as u64
+        {
+            return Err(stale());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn stored(db: &mut PgConnection, attempt: Uuid) -> Result<Plan, AppError> {
+    let exists: bool =
+        sqlx::query_scalar("SELECT to_regclass('task_workspace_offer_fences') IS NOT NULL")
+            .fetch_one(&mut *db)
+            .await
+            .map_err(crate::error::db)?;
+    if !exists {
+        return Ok(Plan::default());
+    }
+    let value: Option<Value> = sqlx::query_scalar(
+        "SELECT scope->'source_extensions' FROM task_workspace_offer_fences WHERE attempt_id=$1",
+    )
+    .bind(attempt)
+    .fetch_optional(db)
+    .await
+    .map_err(crate::error::db)?
+    .flatten();
+    value
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| stale())
+        .map(Option::unwrap_or_default)
+}
+fn selected_environment<'a>(
+    harnesses: &'a [aq_selection::InstalledHarness],
+    selected: &aq_session_protocol::HarnessSettings,
+) -> Option<&'a aq_selection::InstalledHarness> {
+    harnesses.iter().find(|h| {
+        h.harness == selected.harness.as_str()
+            && h.cli_version == selected.cli_version.as_str()
+            && h.adapter == selected.adapter
+            && h.environment == selected.environment
+    })
+}
+/// Recheck the current boot, qualified runtime and live environment inventory.
+/// Missing/stale capability evidence refuses the entire supplemental grant.
+pub(crate) async fn fence_locked(
+    state: &AppState,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    attempt: Uuid,
+    node: Uuid,
+) -> Result<Plan, AppError> {
+    let plan = stored(tx, attempt).await?;
+    if !plan.has_resources() {
+        return Ok(plan);
+    }
+    let row = sqlx::query("SELECT n.state->'identity'->>'boot_id' AS boot, n.state->'native' AS native, l.launch_manifest->'harness' AS harness, l.execution_spec->'source' AS source FROM execution_nodes n JOIN execution_attempts a ON a.node_id=n.node_id JOIN profiled_launches l USING(attempt_id) WHERE a.attempt_id=$1 AND a.node_id=$2 FOR SHARE OF n,a,l")
+        .bind(attempt).bind(node).fetch_optional(&mut **tx).await.map_err(crate::error::db)?.ok_or_else(unauthorized)?;
+    let boot: String = row.try_get("boot").map_err(crate::error::db)?;
+    let boot = Uuid::parse_str(&boot).map_err(|_| stale())?;
+    let runtime =
+        super::super::super::registration::current_runtime_locked(state, tx, node, boot).await?;
+    let admitted =
+        super::super::super::registration::admitted_runtime_locked(tx, node, boot).await?;
+    plan.require(&admitted.request.capabilities)?;
+    let config = state
+        .config
+        .profiled_execution
+        .as_ref()
+        .ok_or_else(unavailable)?;
+    let qualified = config
+        .qualified_runtimes
+        .iter()
+        .find(|q| q.runtime == runtime.runtime && q.qualification == runtime.qualification)
+        .ok_or_else(stale)?;
+    plan.require(&qualified.capabilities)?;
+    let source: Value = row.try_get("source").map_err(crate::error::db)?;
+    let grant = aq_delivery::git_grant::live(&state.store.pool, attempt, node)
+        .await
+        .map_err(|_| unavailable())?;
+    let primary_repository: Uuid =
+        serde_json::from_value(source["repository_id"].clone()).map_err(|_| stale())?;
+    let primary_head = match &grant {
+        Some(grant) if grant.repository_id == primary_repository => {
+            grant.lease.as_deref().unwrap_or(&grant.base)
+        }
+        None => source["resolved_object"]["hex"]
+            .as_str()
+            .ok_or_else(stale)?,
+        _ => return Err(stale()),
+    };
+    if let Some(lfs) = &plan.primary_lfs_v1
+        && (primary_repository != lfs.repository_id
+            || primary_head != lfs.checkout_head
+            || source["repository_binding_generation"] != lfs.binding_generation)
+    {
+        return Err(stale());
+    }
+    let selected: aq_session_protocol::HarnessSettings =
+        serde_json::from_value(row.try_get("harness").map_err(crate::error::db)?)
+            .map_err(|_| stale())?;
+    let inventory: Value = sqlx::query_scalar(
+        "SELECT snapshot FROM intelligence_node_snapshots WHERE node_id=$1 FOR SHARE",
+    )
+    .bind(node)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(crate::error::db)?;
+    let snapshot: aq_selection::CapabilitySnapshot =
+        serde_json::from_value(inventory).map_err(|_| stale())?;
+    let now = (state.clock)().timestamp_millis().max(0) as u64;
+    if snapshot.target
+        != (aq_selection::ExecutionTarget::Worker {
+            node_id: node,
+            boot_id: boot,
+        })
+        || snapshot.observed_at_ms > now
+        || snapshot.expires_at_ms <= now
+    {
+        return Err(stale());
+    }
+    let harness = selected_environment(&snapshot.harnesses, &selected).ok_or_else(stale)?;
+    plan.require(&harness.capabilities)?;
+    let loaded = state.intelligence().ok_or_else(unavailable)?;
+    let qualified =
+        super::super::super::definitions::qualified(state, tx, &loaded.config.qualified_harnesses)
+            .await?;
+    let admitted_harness = qualified
+        .iter()
+        .find(|h| {
+            h.harness == harness.harness
+                && h.cli_version == harness.cli_version
+                && h.adapter == harness.adapter
+                && h.environment == harness.environment
+                && h.qualification == harness.qualification
+        })
+        .ok_or_else(stale)?;
+    plan.require(&admitted_harness.capabilities)?;
+    // Every child must still be an approved member with its original permission
+    // and exact pin. The surrounding scope fence checks revision and binding.
+    let a = attempt_locked(tx, attempt, node)
+        .await
+        .map_err(crate::error::db)?
+        .ok_or_else(unauthorized)?;
+    let binding_current: bool = sqlx::query_scalar("SELECT revision=$2 AND binding->>'enabled'='true' AND binding->>'repository_id'=$3 AND binding->>'repository_binding_generation'=$4 FROM project_execution_bindings WHERE project_id=$1 FOR SHARE")
+        .bind(a.home_project_id).bind(source["project_revision"].as_i64().ok_or_else(stale)?)
+        .bind(primary_repository.to_string()).bind(source["repository_binding_generation"].as_u64().ok_or_else(stale)?.to_string())
+        .fetch_one(&mut **tx).await.map_err(crate::error::db)?;
+    if !binding_current {
+        return Err(stale());
+    }
+    let sources = checked_scope(tx, attempt, &a).await?.0;
+    let enrolled = frozen_locked(tx, attempt).await.map_err(crate::error::db)?;
+    for (project, ext) in &plan.siblings {
+        let s = sources
+            .iter()
+            .find(|s| s.target_project_id == *project)
+            .ok_or_else(stale)?;
+        let head = if let Some(frozen) = enrolled
+            .iter()
+            .find(|g| g.source.target_project_id == *project)
+        {
+            if frozen.source != *s {
+                return Err(stale());
+            }
+            frozen.checkout_head.clone()
+        } else {
+            source_head(&state.store.pool, s, a.generation).await?
+        };
+        if let Some(link) = &ext.submodule_v1
+            && (head != link.gitlink_oid
+                || link.parent_repository_id != a.home_repository
+                || link.parent_commit != primary_head)
+        {
+            return Err(stale());
+        }
+        if let Some(lfs) = &ext.lfs_v1
+            && (lfs.repository_id != s.repository_id
+                || lfs.binding_generation != s.binding_generation as u64
+                || lfs.checkout_head != head)
+        {
+            return Err(stale());
+        }
+    }
+    Ok(plan)
+}
+/// Manifest verification is required before issuing or renewing authority as
+/// well as before returning transfer bytes. Receipts keep descriptors only.
+pub(crate) async fn verify_attempt(
+    state: &AppState,
+    attempt: Uuid,
+    node: Uuid,
+) -> Result<(), AppError> {
+    let mut tx = state.store.pool.begin().await.map_err(crate::error::db)?;
+    let plan = fence_locked(state, &mut tx, attempt, node).await?;
+    tx.commit().await.map_err(crate::error::db)?;
+    for lfs in plan.manifests() {
+        manifest(state, lfs).await?;
+    }
+    let mut tx = state.store.pool.begin().await.map_err(crate::error::db)?;
+    if fence_locked(state, &mut tx, attempt, node).await? != plan {
+        return Err(stale());
+    }
+    tx.commit().await.map_err(crate::error::db)
+}
+pub(super) async fn transfer(
+    State(state): State<AppState>,
+    Path((attempt, repository, digest)): Path<(Uuid, Uuid, String)>,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
+    let node = crate::worker_api::authenticate_context(&state, &headers).await?;
+    let mut tx = state.store.pool.begin().await.map_err(crate::error::db)?;
+    crate::worker_api::lock_current_node(&mut tx, &node).await?;
+    let plan = fence_locked(&state, &mut tx, attempt, node.id()).await?;
+    let descriptor = plan
+        .manifests()
+        .find(|l| l.repository_id == repository && l.manifest_sha256 == digest)
+        .cloned()
+        .ok_or_else(unauthorized)?;
+    tx.commit().await.map_err(crate::error::db)?;
+    let bytes = manifest(&state, &descriptor).await?;
+    let mut tx = state.store.pool.begin().await.map_err(crate::error::db)?;
+    crate::worker_api::lock_current_node(&mut tx, &node).await?;
+    if fence_locked(&state, &mut tx, attempt, node.id()).await? != plan {
+        return Err(stale());
+    }
+    tx.commit().await.map_err(crate::error::db)?;
+    Ok((
+        [
+            ("content-type", "application/json"),
+            ("cache-control", "no-store"),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+#[cfg(test)]
+mod tests;

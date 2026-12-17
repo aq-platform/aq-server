@@ -1,6 +1,6 @@
 //! Native admission wire on the machine listener; no legacy fixture decoder.
 use crate::{AppState, error::AppError};
-use aq_admission::transport::{TransportDocument, decode_transport};
+use aq_admission::transport::TransportDocument;
 use axum::{
     Json, Router,
     body::Bytes,
@@ -20,13 +20,16 @@ async fn register(
     body: Bytes,
 ) -> Result<Json<TransportDocument>, AppError> {
     let auth = crate::worker_api::authenticate_context(&state, &headers).await?;
-    let TransportDocument::Register(request) = decode_transport(&body)
-        .map_err(|_| AppError::BadRequest("invalid native registration document".into()))?
+    let TransportDocument::Register(request) =
+        serde_json::from_slice::<TransportDocument>(&body)
+            .map_err(|_| AppError::BadRequest("invalid native registration document".into()))?
     else {
         return Err(AppError::BadRequest(
             "expected native registration document".into(),
         ));
     };
+    super::git_grant::workspaces::extensions::validate_registration(&request)
+        .map_err(|_| AppError::BadRequest("invalid native registration document".into()))?;
     Ok(Json(TransportDocument::Register(
         super::registration::register_slots(
             &state,

@@ -908,6 +908,23 @@ async fn offers(
             diagnostics.record(Some(binding.task_id), reason);
             return Ok(page);
         }
+        let mut tx = state.store.pool.begin().await.map_err(db)?;
+        if super::super::git_grant::workspaces::extensions::fence_locked(
+            state,
+            &mut tx,
+            offer.binding.attempt_id,
+            auth.id(),
+        )
+        .await
+        .is_err()
+        {
+            diagnostics.record(
+                Some(binding.task_id),
+                "workspace_source_feature_unsupported",
+            );
+            return Ok(page);
+        }
+        tx.commit().await.map_err(db)?;
         page.server_time_ms = native.native.offered.clock.server_time_ms;
         page.offers.push(native);
         page.validate_for(request)
@@ -2050,6 +2067,9 @@ async fn offers(
                     })
                 })
                 .await?;
+                if let Some(reason) = built.workspace.blocker(supports_workspace) {
+                    return Err(refused(reason));
+                }
                 if !built
                     .native
                     .offered

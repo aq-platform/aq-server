@@ -817,3 +817,6 @@ mod try_ref {
         );
     }
 }
+
+#[path = "git_grant/source_inventories.rs"]
+mod source_inventories;

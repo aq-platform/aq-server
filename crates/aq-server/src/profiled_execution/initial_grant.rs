@@ -157,6 +157,13 @@ async fn locked(
     request: &Prepare,
 ) -> Result<Locked, AppError> {
     crate::worker_api::lock_current_node(tx, auth).await?;
+    super::git_grant::workspaces::extensions::fence_locked(
+        state,
+        tx,
+        request.binding.attempt_id,
+        auth.id(),
+    )
+    .await?;
     let runtime =
         registration::current_runtime_locked(state, tx, auth.id(), request.identity.boot_id)
             .await?;
@@ -494,6 +501,12 @@ pub async fn prepare(
     let mut tx = begin(state).await?;
     let before = locked(state, &mut tx, auth, request).await?;
     tx.commit().await.map_err(db)?;
+    super::git_grant::workspaces::extensions::verify_attempt(
+        state,
+        request.binding.attempt_id,
+        auth.id(),
+    )
+    .await?;
     let graph = graph::observe(state, &before.graph, &before.decision).await?;
     let retention = crate::source_retention::profiled_base::inspect_retained(
         state,

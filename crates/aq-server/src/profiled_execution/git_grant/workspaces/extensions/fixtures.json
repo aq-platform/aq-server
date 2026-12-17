@@ -1,0 +1,354 @@
+{
+  "ordinary": {
+    "issue": {
+      "workspaces": [
+        {
+          "project_id": "00000000-0000-0000-0000-000000000014",
+          "project_revision": 3,
+          "binding_generation": 7,
+          "access": "read",
+          "checkout_head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "endpoint": "/v1/git/workspaces/00000000-0000-0000-0000-000000000014/00000000-0000-0000-0000-00000000000b",
+          "repository_id": "00000000-0000-0000-0000-00000000000b",
+          "base": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "task_ref": "refs/heads/aq/00000000-0000-0000-0000-000000000002",
+          "lease": null,
+          "update_from_main": false
+        },
+        {
+          "project_id": "00000000-0000-0000-0000-000000000015",
+          "project_revision": 3,
+          "binding_generation": 7,
+          "access": "read",
+          "checkout_head": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "endpoint": "/v1/git/workspaces/00000000-0000-0000-0000-000000000015/00000000-0000-0000-0000-00000000000c",
+          "repository_id": "00000000-0000-0000-0000-00000000000c",
+          "base": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "task_ref": "refs/heads/aq/00000000-0000-0000-0000-000000000002",
+          "lease": null,
+          "update_from_main": false
+        }
+      ],
+      "read_only_git": true,
+      "services": [
+        {
+          "service": "postgres"
+        }
+      ]
+    },
+    "resume": {
+      "workspaces": [
+        {
+          "project_id": "00000000-0000-0000-0000-000000000014",
+          "project_revision": 3,
+          "binding_generation": 7,
+          "access": "read",
+          "checkout_head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "endpoint": "/v1/git/workspaces/00000000-0000-0000-0000-000000000014/00000000-0000-0000-0000-00000000000b",
+          "repository_id": "00000000-0000-0000-0000-00000000000b",
+          "base": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "task_ref": "refs/heads/aq/00000000-0000-0000-0000-000000000002",
+          "lease": null,
+          "update_from_main": false
+        },
+        {
+          "project_id": "00000000-0000-0000-0000-000000000015",
+          "project_revision": 3,
+          "binding_generation": 7,
+          "access": "read",
+          "checkout_head": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "endpoint": "/v1/git/workspaces/00000000-0000-0000-0000-000000000015/00000000-0000-0000-0000-00000000000c",
+          "repository_id": "00000000-0000-0000-0000-00000000000c",
+          "base": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "task_ref": "refs/heads/aq/00000000-0000-0000-0000-000000000002",
+          "lease": null,
+          "update_from_main": false
+        }
+      ],
+      "read_only_git": true,
+      "services": [
+        {
+          "service": "postgres"
+        }
+      ]
+    }
+  },
+  "primary_lfs": {
+    "issue": {
+      "workspaces": [
+        {
+          "project_id": "00000000-0000-0000-0000-000000000014",
+          "project_revision": 3,
+          "binding_generation": 7,
+          "access": "read",
+          "checkout_head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "endpoint": "/v1/git/workspaces/00000000-0000-0000-0000-000000000014/00000000-0000-0000-0000-00000000000b",
+          "repository_id": "00000000-0000-0000-0000-00000000000b",
+          "base": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "task_ref": "refs/heads/aq/00000000-0000-0000-0000-000000000002",
+          "lease": null,
+          "update_from_main": false
+        },
+        {
+          "project_id": "00000000-0000-0000-0000-000000000015",
+          "project_revision": 3,
+          "binding_generation": 7,
+          "access": "read",
+          "checkout_head": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "endpoint": "/v1/git/workspaces/00000000-0000-0000-0000-000000000015/00000000-0000-0000-0000-00000000000c",
+          "repository_id": "00000000-0000-0000-0000-00000000000c",
+          "base": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "task_ref": "refs/heads/aq/00000000-0000-0000-0000-000000000002",
+          "lease": null,
+          "update_from_main": false
+        }
+      ],
+      "read_only_git": true,
+      "services": [
+        {
+          "service": "postgres"
+        }
+      ],
+      "primary_lfs_v1": {
+        "repository_id": "00000000-0000-0000-0000-00000000000a",
+        "binding_generation": 7,
+        "checkout_head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "manifest_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "manifest_size": 1234
+      }
+    },
+    "resume": {
+      "workspaces": [
+        {
+          "project_id": "00000000-0000-0000-0000-000000000014",
+          "project_revision": 3,
+          "binding_generation": 7,
+          "access": "read",
+          "checkout_head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "endpoint": "/v1/git/workspaces/00000000-0000-0000-0000-000000000014/00000000-0000-0000-0000-00000000000b",
+          "repository_id": "00000000-0000-0000-0000-00000000000b",
+          "base": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "task_ref": "refs/heads/aq/00000000-0000-0000-0000-000000000002",
+          "lease": null,
+          "update_from_main": false
+        },
+        {
+          "project_id": "00000000-0000-0000-0000-000000000015",
+          "project_revision": 3,
+          "binding_generation": 7,
+          "access": "read",
+          "checkout_head": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "endpoint": "/v1/git/workspaces/00000000-0000-0000-0000-000000000015/00000000-0000-0000-0000-00000000000c",
+          "repository_id": "00000000-0000-0000-0000-00000000000c",
+          "base": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "task_ref": "refs/heads/aq/00000000-0000-0000-0000-000000000002",
+          "lease": null,
+          "update_from_main": false
+        }
+      ],
+      "read_only_git": true,
+      "services": [
+        {
+          "service": "postgres"
+        }
+      ],
+      "primary_lfs_v1": {
+        "repository_id": "00000000-0000-0000-0000-00000000000a",
+        "binding_generation": 7,
+        "checkout_head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "manifest_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "manifest_size": 1234
+      }
+    }
+  },
+  "child": {
+    "issue": {
+      "workspaces": [
+        {
+          "project_id": "00000000-0000-0000-0000-000000000014",
+          "project_revision": 3,
+          "binding_generation": 7,
+          "access": "read",
+          "checkout_head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "endpoint": "/v1/git/workspaces/00000000-0000-0000-0000-000000000014/00000000-0000-0000-0000-00000000000b",
+          "repository_id": "00000000-0000-0000-0000-00000000000b",
+          "base": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "task_ref": "refs/heads/aq/00000000-0000-0000-0000-000000000002",
+          "lease": null,
+          "update_from_main": false,
+          "submodule_v1": {
+            "parent_repository_id": "00000000-0000-0000-0000-00000000000a",
+            "parent_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "modules_blob_oid": "cccccccccccccccccccccccccccccccccccccccc",
+            "path": "deps/shared",
+            "gitlink_oid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          }
+        },
+        {
+          "project_id": "00000000-0000-0000-0000-000000000015",
+          "project_revision": 3,
+          "binding_generation": 7,
+          "access": "read",
+          "checkout_head": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "endpoint": "/v1/git/workspaces/00000000-0000-0000-0000-000000000015/00000000-0000-0000-0000-00000000000c",
+          "repository_id": "00000000-0000-0000-0000-00000000000c",
+          "base": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "task_ref": "refs/heads/aq/00000000-0000-0000-0000-000000000002",
+          "lease": null,
+          "update_from_main": false
+        }
+      ],
+      "read_only_git": true,
+      "services": [
+        {
+          "service": "postgres"
+        }
+      ]
+    },
+    "resume": {
+      "workspaces": [
+        {
+          "project_id": "00000000-0000-0000-0000-000000000014",
+          "project_revision": 3,
+          "binding_generation": 7,
+          "access": "read",
+          "checkout_head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "endpoint": "/v1/git/workspaces/00000000-0000-0000-0000-000000000014/00000000-0000-0000-0000-00000000000b",
+          "repository_id": "00000000-0000-0000-0000-00000000000b",
+          "base": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "task_ref": "refs/heads/aq/00000000-0000-0000-0000-000000000002",
+          "lease": null,
+          "update_from_main": false,
+          "submodule_v1": {
+            "parent_repository_id": "00000000-0000-0000-0000-00000000000a",
+            "parent_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "modules_blob_oid": "cccccccccccccccccccccccccccccccccccccccc",
+            "path": "deps/shared",
+            "gitlink_oid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          }
+        },
+        {
+          "project_id": "00000000-0000-0000-0000-000000000015",
+          "project_revision": 3,
+          "binding_generation": 7,
+          "access": "read",
+          "checkout_head": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "endpoint": "/v1/git/workspaces/00000000-0000-0000-0000-000000000015/00000000-0000-0000-0000-00000000000c",
+          "repository_id": "00000000-0000-0000-0000-00000000000c",
+          "base": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "task_ref": "refs/heads/aq/00000000-0000-0000-0000-000000000002",
+          "lease": null,
+          "update_from_main": false
+        }
+      ],
+      "read_only_git": true,
+      "services": [
+        {
+          "service": "postgres"
+        }
+      ]
+    }
+  },
+  "child_lfs": {
+    "issue": {
+      "workspaces": [
+        {
+          "project_id": "00000000-0000-0000-0000-000000000014",
+          "project_revision": 3,
+          "binding_generation": 7,
+          "access": "write",
+          "checkout_head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "endpoint": "/v1/git/workspaces/00000000-0000-0000-0000-000000000014/00000000-0000-0000-0000-00000000000b",
+          "repository_id": "00000000-0000-0000-0000-00000000000b",
+          "base": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "task_ref": "refs/heads/aq/00000000-0000-0000-0000-000000000002",
+          "lease": null,
+          "update_from_main": false,
+          "submodule_v1": {
+            "parent_repository_id": "00000000-0000-0000-0000-00000000000a",
+            "parent_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "modules_blob_oid": "cccccccccccccccccccccccccccccccccccccccc",
+            "path": "deps/shared",
+            "gitlink_oid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "lfs_v1": {
+            "repository_id": "00000000-0000-0000-0000-00000000000b",
+            "binding_generation": 7,
+            "checkout_head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "manifest_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "manifest_size": 1234
+          }
+        },
+        {
+          "project_id": "00000000-0000-0000-0000-000000000015",
+          "project_revision": 3,
+          "binding_generation": 7,
+          "access": "read",
+          "checkout_head": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "endpoint": "/v1/git/workspaces/00000000-0000-0000-0000-000000000015/00000000-0000-0000-0000-00000000000c",
+          "repository_id": "00000000-0000-0000-0000-00000000000c",
+          "base": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "task_ref": "refs/heads/aq/00000000-0000-0000-0000-000000000002",
+          "lease": null,
+          "update_from_main": false
+        }
+      ],
+      "read_only_git": true,
+      "services": [
+        {
+          "service": "postgres"
+        }
+      ]
+    },
+    "resume": {
+      "workspaces": [
+        {
+          "project_id": "00000000-0000-0000-0000-000000000014",
+          "project_revision": 3,
+          "binding_generation": 7,
+          "access": "write",
+          "checkout_head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "endpoint": "/v1/git/workspaces/00000000-0000-0000-0000-000000000014/00000000-0000-0000-0000-00000000000b",
+          "repository_id": "00000000-0000-0000-0000-00000000000b",
+          "base": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "task_ref": "refs/heads/aq/00000000-0000-0000-0000-000000000002",
+          "lease": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "update_from_main": false,
+          "submodule_v1": {
+            "parent_repository_id": "00000000-0000-0000-0000-00000000000a",
+            "parent_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "modules_blob_oid": "cccccccccccccccccccccccccccccccccccccccc",
+            "path": "deps/shared",
+            "gitlink_oid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "lfs_v1": {
+            "repository_id": "00000000-0000-0000-0000-00000000000b",
+            "binding_generation": 7,
+            "checkout_head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "manifest_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "manifest_size": 1234
+          }
+        },
+        {
+          "project_id": "00000000-0000-0000-0000-000000000015",
+          "project_revision": 3,
+          "binding_generation": 7,
+          "access": "read",
+          "checkout_head": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "endpoint": "/v1/git/workspaces/00000000-0000-0000-0000-000000000015/00000000-0000-0000-0000-00000000000c",
+          "repository_id": "00000000-0000-0000-0000-00000000000c",
+          "base": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "task_ref": "refs/heads/aq/00000000-0000-0000-0000-000000000002",
+          "lease": null,
+          "update_from_main": false
+        }
+      ],
+      "read_only_git": true,
+      "services": [
+        {
+          "service": "postgres"
+        }
+      ]
+    }
+  }
+}
