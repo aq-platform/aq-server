@@ -46,4 +46,4 @@ WITH released AS (
 )
 INSERT INTO task_revision_refusal_releases(task_id,project_id,refusal)
 SELECT task_id,project_id,refusal FROM released;
-UPDATE meta SET value='300' WHERE key='state_format_version';
+UPDATE meta SET value='301' WHERE key='state_format_version';
