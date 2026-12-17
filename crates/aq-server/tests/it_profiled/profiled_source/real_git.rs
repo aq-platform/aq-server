@@ -9,6 +9,16 @@ use actual_git_owner::{Owner, git};
 #[tokio::test]
 #[ignore = "requires explicitly pinned aq-git and Git executables; run with --ignored --nocapture"]
 async fn named_main_admits_the_exact_external_commit_before_retained_recovery() {
+    qualify_admission(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires explicitly pinned aq-git and Git executables; run with --ignored --nocapture"]
+async fn unchanged_main_refreshes_before_retained_recovery_admission() {
+    qualify_admission(true).await;
+}
+
+async fn qualify_admission(refresh_unchanged: bool) {
     actual_git_owner::verify_pins();
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
@@ -56,7 +66,28 @@ async fn named_main_admits_the_exact_external_commit_before_retained_recovery() 
     common::set_source_limits(&pool, 4_194_304, 1_048_576).await;
     let repository = frozen.project.binding.repository_id;
     let mut owner = Owner::start(root, "central").await;
-    owner
+    // The socket path can exist before the foreground service accepts clients.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if tokio::net::UnixStream::connect(&owner.socket).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("foreground Git owner must accept connections");
+    let capabilities = owner.call(repository, "capabilities", json!({})).await;
+    println!("RETAINED_RECOVERY_ENTRY capabilities={capabilities}");
+    assert!(
+        capabilities["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|operation| operation == "repo.retain_ref"),
+        "qualified Git binary must advertise named-ref retention"
+    );
+    let registration = owner
         .call(
             repository,
             "repo.register",
@@ -67,6 +98,7 @@ async fn named_main_admits_the_exact_external_commit_before_retained_recovery() 
             }),
         )
         .await;
+    println!("RETAINED_RECOVERY_ENTRY binding={registration}");
     f.state.source_retention = Some(Arc::new(
         Runtime::new(SourceRetentionConfig {
             keep_per_task: 2,
@@ -114,6 +146,34 @@ async fn named_main_admits_the_exact_external_commit_before_retained_recovery() 
         "RETAINED_RECOVERY_ENTRY admission_error={:?}",
         admitted.as_ref().err()
     );
+    let refreshed = if refresh_unchanged {
+        let limits = aq_role_settings::delivery::DeliveryLimits {
+            main_freshness_ms: 1_000,
+            ..Default::default()
+        };
+        let edit =
+            aq_role_settings::Writer::new(&pool, f.actor, chrono::Utc::now().timestamp_millis())
+                .edit(0, Uuid::new_v4());
+        aq_role_settings::save_delivery_limits(edit, &limits)
+            .await
+            .unwrap();
+        // The concurrent edit becomes the next admission's exact source.
+        let next = source::observe(&f.state, &frozen, &policy, false)
+            .await
+            .unwrap();
+        assert_eq!(next.admission.resolved_object.hex, target);
+        // Refresh the same remote head after the configured freshness window.
+        // A live retention handle does not make an old sync observation fresh.
+        tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+        let next = source::observe(&f.state, &frozen, &policy, false).await;
+        println!(
+            "RETAINED_RECOVERY_ENTRY unchanged_main_admission_error={:?}",
+            next.as_ref().err()
+        );
+        Some(next)
+    } else {
+        None
+    };
     owner.stop().await;
     // Admission cannot change main or the retained work. No recovery attempt
     // or settlement can be claimed until this real boundary succeeds.
@@ -129,4 +189,10 @@ async fn named_main_admits_the_exact_external_commit_before_retained_recovery() 
         panic!("real named-main admission is required before supervisor recovery: {error:?}")
     });
     assert_eq!(observed.admission.resolved_object.hex, source);
+    if let Some(refreshed) = refreshed {
+        let observed = refreshed.unwrap_or_else(|error| {
+            panic!("unchanged named-main refresh must admit retained recovery: {error:?}")
+        });
+        assert_eq!(observed.admission.resolved_object.hex, target);
+    }
 }
