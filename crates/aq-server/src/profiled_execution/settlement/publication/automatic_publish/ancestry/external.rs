@@ -90,6 +90,7 @@ pub(crate) async fn settle_external(
         &frozen.git,
         &frozen.original_head,
         &q.published_head,
+        None,
     )
     .await?
     {
@@ -263,7 +264,10 @@ async fn admit(
     let (original_head, publication) =
         if crate::profiled_execution::has_delivery_grant(&mut **tx, attempt).await? {
             if crate::task_workspace_delivery::has_scope(state, tx, attempt, project, task).await? {
-                return Err(refused("workspace_target_acceptance_required"));
+                return Err(AppError::ExternalSettlementRefused(
+                    "workspace_target_acceptance_required",
+                    crate::task_workspace_delivery::TARGET_ACCEPTANCE_REQUIRED.into(),
+                ));
             }
             let identity = aq_delivery::retained_publication::identity(
                 &mut **tx,

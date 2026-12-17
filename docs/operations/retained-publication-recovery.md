@@ -656,6 +656,13 @@ host CI watcher for an AQ-managed repository. A supervisor cannot decide a
 task whose policy requires the owner's review. AQ confirms the original
 source retention and reconciles the attempt's effects before recording a decision.
 
+If later text edits overlap the delivered change, the refusal lists the
+reviewable paths. Compare each edit with the criteria on the named main.
+If the work survives, repeat the independent acceptance with a fresh operation
+ID and `reviewed_paths` mapping each listed path to the evidence. Keep the
+actual delivery range. AQ records both patch hashes and the path evidence.
+Reverts, removed files and unreadable changes cannot use this review.
+
 The accepted decision records the attempt's disposition
 (`superseded_by_independent_delivery`) together with the task's guarded Graph
 completion. The attempt keeps its claim until the Graph receipt releases it,

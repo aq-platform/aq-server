@@ -19,21 +19,12 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex},
-};
+use std::sync::Arc;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 type Result<T> = std::result::Result<T, ApiError>;
-#[derive(Clone)]
-struct Snapshot {
-    expires: u64,
-    pins: Vec<(Uuid, String)>,
-}
 struct Runtime {
     codec: CursorCodec,
-    snapshots: Mutex<HashMap<Uuid, Snapshot>>,
     permits: Semaphore,
 }
 impl Runtime {
@@ -41,10 +32,12 @@ impl Runtime {
         Self {
             permits: Semaphore::new(8),
             codec: CursorCodec::default(),
-            snapshots: Mutex::new(HashMap::new()),
         }
     }
 }
+/// How long a Results cursor stays valid. Pages are keyset positions, so a
+/// cursor holds no server memory.
+const CURSOR_TTL_MS: u64 = 15 * 60 * 1000;
 pub fn routes() -> Router<AppState> {
     let feedback = Router::new()
         .route(
@@ -58,7 +51,9 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/feedback-links", post(link))
         .route("/api/v1/feedback-tasks/{id}", get(draft_status))
         .route("/api/v1/feedback-tasks/{id}/recover", post(recover))
-        .route("/api/v1/results/{id}/evidence-waivers", post(waiver));
+        .route("/api/v1/results/{id}/evidence-waivers", post(waiver))
+        .route("/api/v1/results/highlights", get(highlights))
+        .route("/api/v1/results/progress", get(progress));
     with_feed(feedback)
 }
 pub(crate) fn with_feed(routes: Router<AppState>) -> Router<AppState> {
@@ -110,16 +105,18 @@ fn limit(page: &Page) -> Result<u16> {
     }
     Ok(n)
 }
-fn binding(user: &User, p: &Page, resource: String) -> Result<Binding> {
+fn partition(user: &User) -> Result<String> {
     // Full current identity partitions cursors, not only the stable user UUID.
     use sha2::Digest;
-    let partition = hex::encode(sha2::Sha256::digest(
+    Ok(hex::encode(sha2::Sha256::digest(
         serde_json::to_vec(&json!([user.role, user.email, user.issuer, user.subject]))
             .map_err(|_| store::invalid())?,
-    ));
+    )))
+}
+fn binding(user: &User, p: &Page, resource: String) -> Result<Binding> {
     Ok(Binding {
         principal: user.id,
-        authorization_partition: partition,
+        authorization_partition: partition(user)?,
         scope: json!({"scope":p.scope,"project_id":p.project_id}),
         filters: json!(p),
         sort: "submitted_desc_id_desc".into(),
@@ -165,72 +162,35 @@ async fn feed(
     }
     let bind = binding(&user, &page, "results".into())?;
     let now = (state.clock)().timestamp_millis() as u64;
-    let (snapshot, id, start) = if let Some(token) = &page.cursor {
-        let pos = runtime
-            .codec
-            .decode(token, &bind, now)
-            .map_err(cursor_error)?;
-        let id = pos.snapshot.parse::<Uuid>().map_err(|_| store::invalid())?;
-        let snapshots = runtime
-            .snapshots
-            .lock()
-            .map_err(|_| ApiError::unavailable())?;
-        let snapshot = snapshots
-            .get(&id)
-            .filter(|s| s.expires > now)
-            .cloned()
-            .ok_or_else(|| {
-                cursor_error(crate::dashboard_api::cursor::CursorError::RestartRequired)
-            })?;
-        (
-            snapshot,
-            id,
-            pos.position
-                .parse::<usize>()
-                .map_err(|_| store::invalid())?,
-        )
-    } else {
-        let pins = store::feed(
-            &state,
-            &user,
-            mode,
-            page.project_id,
-            page.task_id,
-            page.media.as_deref().unwrap_or("any"),
-            page.since_ms,
-            page.until_ms,
-        )
-        .await?;
-        let expires = now + 300000;
-        (Snapshot { expires, pins }, Uuid::new_v4(), 0)
+    let after = page
+        .cursor
+        .as_deref()
+        .map(|token| {
+            let pos = runtime
+                .codec
+                .decode(token, &bind, now)
+                .map_err(cursor_error)?;
+            key(&pos.position)
+        })
+        .transpose()?;
+    let filter = store::FeedFilter {
+        mode,
+        project: page.project_id,
+        task: page.task_id,
+        media: page.media.as_deref().unwrap_or("any"),
+        since: page.since_ms,
+        until: page.until_ms,
     };
-    if start > snapshot.pins.len() {
-        return Err(store::invalid());
-    }
-    let end = (start + usize::from(bind.page_size)).min(snapshot.pins.len());
-    let mut items = Vec::new();
-    for (id, rev) in &snapshot.pins[start..end] {
-        let p = store::pin(&state, *id, Some(rev)).await?;
-        items.push(store::detail(&state, &user, &p).await?);
-    }
-    let next = if end < snapshot.pins.len() {
-        let token = runtime
-            .codec
-            .encode(bind.position(&id.to_string(), &end.to_string(), now..snapshot.expires))
-            .map_err(cursor_error)?;
-        let mut snapshots = runtime
-            .snapshots
-            .lock()
-            .map_err(|_| ApiError::unavailable())?;
-        snapshots.retain(|_, s| s.expires > now);
-        if !snapshots.contains_key(&id) && snapshots.len() >= 128 {
-            return Err(ApiError::for_status(StatusCode::TOO_MANY_REQUESTS));
-        }
-        snapshots.insert(id, snapshot);
-        Some(token)
-    } else {
-        None
-    };
+    let (items, more) =
+        store::feed(&state, &user, &filter, after, usize::from(bind.page_size)).await?;
+    let next = more
+        .map(|(at, id)| {
+            runtime
+                .codec
+                .encode(bind.position("keyset", &format!("{at}:{id}"), now..now + CURSOR_TTL_MS))
+                .map_err(cursor_error)
+        })
+        .transpose()?;
     store::principal(&state, &user).await?;
     let scope = page
         .project_id
@@ -240,6 +200,123 @@ async fn feed(
         &state,
         scope,
         json!({"items":items,"next_cursor":next}),
+    )))
+}
+/// Parses a keyset position `"<ms>:<uuid>"`.
+fn key(position: &str) -> Result<(i64, Uuid)> {
+    let (at, id) = position.split_once(':').ok_or_else(store::invalid)?;
+    Ok((
+        at.parse().map_err(|_| store::invalid())?,
+        id.parse().map_err(|_| store::invalid())?,
+    ))
+}
+#[derive(Deserialize, Serialize, Default)]
+#[serde(deny_unknown_fields)]
+struct FeedScope {
+    scope: Option<String>,
+    project_id: Option<Uuid>,
+    limit: Option<u16>,
+    #[serde(skip_serializing)]
+    cursor: Option<String>,
+}
+impl FeedScope {
+    /// `scope=project` (or a bare `project_id`) names one project;
+    /// `all_authorized` or nothing names every project.
+    fn project(&self) -> Result<Option<Uuid>> {
+        match (self.scope.as_deref(), self.project_id) {
+            (None | Some("project"), Some(id)) if !id.is_nil() => Ok(Some(id)),
+            (None | Some("all_authorized"), None) => Ok(None),
+            _ => Err(store::invalid()),
+        }
+    }
+    fn envelope_scope(project: Option<Uuid>) -> Scope {
+        project
+            .map(|project_id| Scope::Project { project_id })
+            .unwrap_or(Scope::AllAuthorized)
+    }
+}
+/// Stored highlight cards, newest first, one indexed query per page.
+async fn highlights(
+    State(state): State<AppState>,
+    RequireOwner(user): RequireOwner,
+    Extension(runtime): Extension<Arc<Runtime>>,
+    query: std::result::Result<Query<FeedScope>, axum::extract::rejection::QueryRejection>,
+) -> Result<Json<Envelope<HighlightsPage>>> {
+    let Query(q) = query.map_err(|_| store::invalid())?;
+    let project = q.project()?;
+    let limit = q.limit.unwrap_or(20);
+    if !(1..=100).contains(&limit) {
+        return Err(store::invalid());
+    }
+    store::principal(&state, &user).await?;
+    let bind = Binding {
+        principal: user.id,
+        authorization_partition: partition(&user)?,
+        scope: json!({"project_id":project}),
+        filters: json!({}),
+        sort: "delivered_desc_id_desc".into(),
+        page_size: limit,
+        resource: "results-highlights".into(),
+    };
+    let now = (state.clock)().timestamp_millis() as u64;
+    let after = q
+        .cursor
+        .as_deref()
+        .map(|token| {
+            let pos = runtime
+                .codec
+                .decode(token, &bind, now)
+                .map_err(cursor_error)?;
+            key(&pos.position)
+        })
+        .transpose()?;
+    let mut items = super::highlights::highlights(&state.store.pool, project, after, limit + 1)
+        .await
+        .map_err(ApiError::from)?;
+    let next_cursor = if items.len() > usize::from(limit) {
+        items.truncate(usize::from(limit));
+        let last = items.last().ok_or_else(ApiError::unavailable)?;
+        let position = format!("{}:{}", last.delivered_at_ms, last.id);
+        Some(
+            runtime
+                .codec
+                .encode(bind.position("keyset", &position, now..now + CURSOR_TTL_MS))
+                .map_err(cursor_error)?,
+        )
+    } else {
+        None
+    };
+    Ok(Json(envelope(
+        &state,
+        FeedScope::envelope_scope(project),
+        HighlightsPage { items, next_cursor },
+    )))
+}
+/// Spec progress per project + label, read with one aggregate query.
+async fn progress(
+    State(state): State<AppState>,
+    RequireOwner(user): RequireOwner,
+    query: std::result::Result<Query<FeedScope>, axum::extract::rejection::QueryRejection>,
+) -> Result<Json<Envelope<ProgressPage>>> {
+    let Query(q) = query.map_err(|_| store::invalid())?;
+    let project = q.project()?;
+    if q.limit.is_some() || q.cursor.is_some() {
+        return Err(store::invalid());
+    }
+    store::principal(&state, &user).await?;
+    let settings = super::feed_settings::FeedSettings::load(&state.store.pool).await;
+    let items = super::highlights::progress(
+        &state.store.pool,
+        project,
+        (state.clock)().timestamp_millis(),
+        settings.progress_window_ms,
+    )
+    .await
+    .map_err(ApiError::from)?;
+    Ok(Json(envelope(
+        &state,
+        FeedScope::envelope_scope(project),
+        ProgressPage { items },
     )))
 }
 pub async fn detail(

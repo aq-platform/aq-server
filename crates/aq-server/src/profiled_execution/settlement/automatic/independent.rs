@@ -43,6 +43,9 @@ pub(crate) struct Decision {
     pub delivered_head: String,
     pub commands: Vec<CiCommand>,
     pub acceptance: BTreeMap<String, String>,
+    // Preserve the request digest for decisions recorded before path review.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reviewed_paths: BTreeMap<String, String>,
     pub reason: String,
 }
 
@@ -64,6 +67,7 @@ impl Decision {
             || !has_evidence(&self.reason)
             || self.acceptance.is_empty()
             || self.acceptance.len() > 32
+            || self.reviewed_paths.values().any(|text| !has_evidence(text))
         {
             return Err(AppError::BadRequest(
                 "a fresh operation ID, the exact attempt and generation, the task version, three exact commit IDs, executed CI commands, criterion evidence and a reason are required".into(),
@@ -200,6 +204,10 @@ async fn eligible_locked(
         .bind(attempt)
         .bind(task)
         .bind(report)
+        .bind(s.project)
+        .bind(d.map(|d| d.delivered_head.as_str()))
+        .bind(matches!(r.report.outcome, ProcessOutcome::Failed))
+        .bind(aq_playbook_domain::delivery_decisions::NOT_DELIVERABLE)
         .fetch_one(&mut **tx)
         .await
         .map_err(db)?;
@@ -218,11 +226,7 @@ async fn eligible_locked(
     {
         return Err(refused("another settlement path owns the attempt"));
     }
-    if crate::task_workspace_delivery::has_scope(state, tx, attempt, s.project, task).await? {
-        return Err(refused(
-            "workspace delivery requires its own target acceptance",
-        ));
-    }
+    check_workspace(state, tx, r).await?;
     // The task's policy names the human owner as its reviewer: a supervisor
     // cannot give that approval, the owner's own decision is it.
     if supervisor && r.outcome.review == aq_admission::outcome::ReviewRequirement::HumanOwner {
@@ -374,23 +378,9 @@ async fn fence_actor(
     tx: &mut Transaction<'_, Postgres>,
     actor: &super::super::actor::ActorPin,
 ) -> Result<()> {
-    #[cfg(feature = "supervisor_full_access")]
-    if aq_supervisor_control::owner::fence(tx, now(state)? as u64)
+    actor
+        .fence_delegation(tx, (state.clock)().timestamp_millis())
         .await
-        .map_err(|e| match e.0 {
-            axum::http::StatusCode::UNAUTHORIZED => AppError::InvalidCredential(e.1.into()),
-            axum::http::StatusCode::FORBIDDEN => AppError::Forbidden(e.1.into()),
-            _ => unavailable(),
-        })?
-        .is_some_and(|owner| owner.id != actor.id())
-    {
-        return Err(AppError::Forbidden(
-            "supervisor owner authorization changed".into(),
-        ));
-    }
-    #[cfg(not(feature = "supervisor_full_access"))]
-    let _ = state;
-    actor.fence(tx).await
 }
 
 /// `result.delivery.independent.show`: the recorded decision and its
@@ -472,10 +462,14 @@ pub(crate) async fn accept(
         d.delivered_head.as_str(),
         d.published_head.as_str(),
     );
-    let change =
-        super::super::publication::ancestry::verify_delivered_change(state, &frozen.git(), range)
-            .await?
-            .map_err(|(reason, detail)| refused(&format!("{reason}: {detail}")))?;
+    let change = super::super::publication::ancestry::verify_delivered_change(
+        state,
+        &frozen.git(),
+        range,
+        &d.reviewed_paths,
+    )
+    .await?
+    .map_err(|(reason, detail)| refused(&format!("{reason}: {detail}")))?;
     let observed = observe_reviewed_overlap_task(state, &r).await?;
     if observed.version != d.task_version {
         return Err(refused(&format!(
@@ -668,6 +662,21 @@ pub(crate) async fn drive(state: &AppState, report: Uuid) -> Result<AutoSettleme
     }
 }
 
+async fn check_workspace(
+    state: &AppState,
+    tx: &mut Transaction<'_, Postgres>,
+    r: &results::RecordedResult,
+) -> Result<()> {
+    // A read-only checkout isn't another delivery. Validate every changed
+    // target, including Home, under the normal workspace locks.
+    if !crate::task_workspace_delivery::gate(state, tx, r, false).await? {
+        return Err(refused(
+            crate::task_workspace_delivery::TARGET_ACCEPTANCE_REQUIRED,
+        ));
+    }
+    Ok(())
+}
+
 /// Fence a send after restart or after Graph confirms the original request is absent.
 pub(super) async fn send_fences(
     state: &AppState,
@@ -697,6 +706,7 @@ pub(super) async fn send_fences(
     if gated || crate::task_workspace_resume::checkpoint_required(tx, attempt).await? {
         return Err(refused("an owner decision is pending"));
     }
+    check_workspace(state, tx, r).await?;
     let receipt = recorded(tx, r.report.report_id)
         .await?
         .ok_or_else(unavailable)?;

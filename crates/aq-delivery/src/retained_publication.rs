@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
 pub(crate) mod resume;
+pub mod stale;
 type Result<T> = std::result::Result<T, DeliveryError>;
 pub const MERGE_IN_FLIGHT: &str = "merge_in_flight";
 pub const MISSING_RESULT: &str = "exact retained result not found";
@@ -303,7 +304,8 @@ pub const QUEUED_ATTEMPT_RELEASED: &str = "attempt_released";
 /// any, and why it can no longer be carried. Only an announcement of a pending
 /// result carries such a request: one whose attempt holds the task and that has
 /// no delivery decision (`aq_playbook_domain::delivery_store`). An outside merge
-/// supersedes the request instead ([`superseded_first`]).
+/// supersedes the request instead ([`superseded_first`]), and a request the
+/// published exact commit made stale is resolved ([`stale`]).
 pub async fn queued_first(
     db: &mut PgConnection,
     report: Uuid,
@@ -324,7 +326,8 @@ pub async fn queued_first(
          FROM retained_publication_redispatch_requests q
          WHERE q.report_id=$1 AND q.publication_operation_id IS NULL
            AND NOT EXISTS(SELECT 1 FROM retained_publication_dispatches d WHERE d.report_id=q.report_id)
-           AND NOT EXISTS(SELECT 1 FROM delivery_external_merges x WHERE x.report_id=q.report_id)",
+           AND NOT EXISTS(SELECT 1 FROM delivery_external_merges x WHERE x.report_id=q.report_id)
+           AND NOT EXISTS(SELECT 1 FROM retained_publication_stale_markers s WHERE s.marker_id=q.operation_id)",
     )
     .bind(report)
     .fetch_optional(db)
@@ -361,19 +364,11 @@ pub async fn in_flight(
     Ok(in_flight_operation(db, report, superseded).await?.is_some())
 }
 
-/// The operation holding publication authority, used to identify the recovery blocker.
-/// A dispatch can consume the queued first request before its Git answer is known.
-/// Keep that dispatch visible when evaluating retirement against an external merge.
-/// A merge can leave its host row running after the forge effect is proven.
-/// Preserve any outstanding admission approval before clearing that blocker.
-pub async fn in_flight_operation(
-    db: &mut PgConnection,
-    report: Uuid,
-    superseded: Option<Uuid>,
-) -> sqlx::Result<Option<Uuid>> {
-    sqlx::query_scalar(
-        "SELECT operation_id FROM (
-         SELECT o.operation_id FROM playbook_host_operations o
+/// Every marker that can hold the publication fence of result `$1` (`$2`: an
+/// unissued first retry an exact external merge superseded). Each is the ID of a
+/// running delivery operation of the result, of a publication request no dispatch
+/// consumed yet, or of a dispatch kept visible against an external merge.
+const ACTIVE_MARKERS: &str = "SELECT o.operation_id FROM playbook_host_operations o
            WHERE o.request#>>'{result_ready,result_id}'=$1::text AND o.status='running'
            AND (o.command_name IN ('branch.publish','branch.renumber_migrations')
                 OR o.command_name LIKE 'pull_request.%')
@@ -411,9 +406,27 @@ pub async fn in_flight_operation(
            JOIN retained_publication_redispatch_requests q USING(report_id)
            JOIN delivery_external_merges x USING(report_id)
            WHERE p.report_id=$1 AND q.publication_operation_id IS NULL
-             AND q.request->'identity'=x.receipt->'identity'
-         ) active ORDER BY operation_id LIMIT 1",
-    )
+             AND q.request->'identity'=x.receipt->'identity'";
+
+/// The operation holding publication authority, used to identify the recovery blocker.
+/// A dispatch can consume the queued first request before its Git answer is known.
+/// Keep that dispatch visible when evaluating retirement against an external merge.
+/// A merge can leave its host row running after the forge effect is proven.
+/// Preserve any outstanding admission approval before clearing that blocker.
+/// A marker the exact published commit makes stale ([`stale`]) is resolved
+/// first, with its audit record, and no longer holds the fence.
+pub async fn in_flight_operation(
+    db: &mut PgConnection,
+    report: Uuid,
+    superseded: Option<Uuid>,
+) -> sqlx::Result<Option<Uuid>> {
+    stale::resolve(&mut *db, report).await?;
+    sqlx::query_scalar(&format!(
+        "SELECT operation_id FROM ({ACTIVE_MARKERS}) active
+         WHERE NOT EXISTS(SELECT 1 FROM retained_publication_stale_markers s
+                          WHERE s.marker_id=active.operation_id AND s.report_id=$1)
+         ORDER BY operation_id LIMIT 1"
+    ))
     .bind(report)
     .bind(superseded)
     .fetch_optional(db)

@@ -26,5 +26,6 @@ WHERE a.attempt_id=$1 AND a.task_id=$2 AND a.holds_task AND r.report_id=$3
   AND NOT EXISTS(SELECT FROM task_workspace_git_grants WHERE attempt_id=$1)
   AND NOT EXISTS(SELECT FROM environment_try_refs WHERE attempt_id=$1)
   AND NOT EXISTS(SELECT FROM execution_attempts other WHERE other.task_id=$2
-                 AND other.attempt_id NOT IN ($1,prev.attempt_id))
+                 AND other.attempt_id NOT IN ($1,prev.attempt_id)
+                 AND (other.holds_task OR NOT profiled_never_granted_valid(other.attempt_id)))
 FOR SHARE OF g,d,p,pg

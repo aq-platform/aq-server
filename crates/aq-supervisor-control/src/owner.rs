@@ -95,8 +95,17 @@ async fn project_body(
         // The library reads its scope from the database, never a supplied project id.
         return Ok(body);
     }
-    if method == Method::GET && uri.path() == "/api/playbooks/inspection/admissions" {
+    if method == Method::GET
+        && matches!(
+            uri.path(),
+            "/api/playbooks/inspection/admissions" | "/api/playbooks/inspection/runs"
+        )
+    {
         *uri = crate::read::narrow_uri(uri, project, false).ok_or_else(refusal)?;
+        return Ok(body);
+    }
+    if project_playbook_driver(method, uri.path()) {
+        // The handler scopes the answer to the delegated supervisor's project.
         return Ok(body);
     }
     if uri.path() == "/api/manual-agents" || uri.path().starts_with("/api/manual-agents/") {
@@ -139,6 +148,17 @@ async fn project_body(
         }
     }
     Ok(body)
+}
+
+/// `playbook.status` and `playbook.driver.recover` (task 95309e37). Their
+/// handlers answer a project supervisor for its own project only: the status
+/// without the engine's global held events, the recovery of its own
+/// project's held results without the engine's global recovery.
+fn project_playbook_driver(method: &Method, path: &str) -> bool {
+    matches!(
+        (method, path),
+        (&Method::GET, "/api/playbooks/status") | (&Method::POST, "/api/playbooks/recover")
+    )
 }
 
 fn workspace_withdrawal(method: &Method, path: &str) -> bool {
