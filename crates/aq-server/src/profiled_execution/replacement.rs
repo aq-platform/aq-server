@@ -469,7 +469,6 @@ async fn release_in(
             "unpublished delivery hold changed".into(),
         ));
     }
-<<<<<<< HEAD
     if fresh.is_some_and(|f| f.hold_code == aq_machine_control::fresh::RETRY_PATCH_HOLD)
         && super::policy_retry::retry_assessment(&mut tx, task, Assessment::Replace(locked.clone()))
             .await?
@@ -477,8 +476,6 @@ async fn release_in(
     {
         return Err(AppError::Conflict("retry patch hold changed".into()));
     }
-    if locked.predecessor != replacement.predecessor {
-=======
     if locked.predecessor != replacement.predecessor
         || (owner_operation.is_some()
             && aq_machine_control::owner_retry::predecessor(&mut tx, task)
@@ -486,7 +483,6 @@ async fn release_in(
                 .map_err(internal)?
                 != Some(locked.predecessor))
     {
->>>>>>> refs/remotes/central/main
         return Err(AppError::Conflict("replacement predecessor changed".into()));
     }
     if fresh.is_none() && owner_operation.is_none() {

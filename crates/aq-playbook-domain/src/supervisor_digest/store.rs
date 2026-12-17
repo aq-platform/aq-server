@@ -104,7 +104,7 @@ LEFT JOIN result_revision_pins p ON w.reason='policy' AND p.report_id=r.report_i
 WHERE w.project_id IS NOT NULL
 UNION ALL
 SELECT f.project_id,f.task_id,(f.refusal->>'predecessor')::uuid,
-       f.refusal->>'code',f.recorded_at_ms,NULL,NULL,NULL
+       f.refusal->>'code',f.recorded_at_ms,NULL,NULL,NULL,NULL,NULL
 FROM task_offer_refusals f
 WHERE f.refusal->>'code'='retry_patch_exceeds_budget'
  AND NOT EXISTS(SELECT 1 FROM execution_attempts a WHERE a.task_id=f.task_id AND a.holds_task)

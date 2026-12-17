@@ -22,13 +22,12 @@ pub enum OfferRefusal {
     },
     /// A bounded Graph Context omitted relationships; no offer can be composed.
     ContextTruncated,
-<<<<<<< HEAD
     /// Retained retry evidence does not fit the configured startup budget.
     RetryPatchExceedsBudget {
         predecessor: Uuid,
         bytes: u64,
         limit: u64,
-=======
+    },
     /// A schema-3 node cannot serve the selected CLI from a verified bundle.
     NodeHarnessBundleUnavailable {
         machine: String,
@@ -40,7 +39,6 @@ pub enum OfferRefusal {
         node_id: Uuid,
         provider: String,
         model: String,
->>>>>>> refs/remotes/central/main
     },
     /// The assembled startup text is `bytes` long; `limit` is the smaller of
     /// the execution profile's `startup_context_bytes` (`profile_limit`) and
@@ -320,12 +318,9 @@ impl OfferRefusal {
         match self {
             Self::PolicyRetryInputMissing { .. } => "policy_retry_input_missing",
             Self::ContextTruncated => "context_truncated",
-<<<<<<< HEAD
             Self::RetryPatchExceedsBudget { .. } => "retry_patch_exceeds_budget",
-=======
             Self::NodeHarnessBundleUnavailable { .. } => "node_harness_bundle_unavailable",
             Self::NodeOpenCodeRouteUnavailable { .. } => "node_opencode_route_unavailable",
->>>>>>> refs/remotes/central/main
             Self::StartupOverLimit { .. } => "startup_over_limit",
             Self::PlatformTextMissing { .. } => "platform_text_missing",
             Self::DeliveryAncestry { .. } => "delivery_ancestry_wait",

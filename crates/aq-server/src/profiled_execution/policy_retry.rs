@@ -690,7 +690,11 @@ pub(crate) async fn retry_assessment(
     .fetch_one(&mut *conn)
     .await
     .map_err(db)?;
-    if held && active(conn, task, replacement.predecessor).await?.is_some() {
+    if held
+        && active(conn, task, Some(replacement.predecessor))
+            .await?
+            .is_some()
+    {
         return Ok(super::replacement::Assessment::Blocked(
             aq_machine_control::fresh::RETRY_PATCH_HOLD,
         ));

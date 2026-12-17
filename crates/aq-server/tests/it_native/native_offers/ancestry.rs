@@ -1669,18 +1669,6 @@ async fn a_fresh_retry_is_accepted_when_the_last_base_lacks_a_blocker_merge() {
 /// The e2f7ae48 shape: ready, no own attempts, completed blockers with retained results.
 /// The built-in retry custody check is enabled; blockers must never become predecessors.
 #[tokio::test]
-<<<<<<< HEAD
-async fn policy_hold_retry_carries_the_exact_failed_patch_to_one_successor() {
-    policy_hold_retry(false).await;
-}
-
-#[tokio::test]
-async fn oversized_policy_retry_is_visible_and_can_start_fresh_from_the_published_branch() {
-    policy_hold_retry(true).await;
-}
-
-async fn policy_hold_retry(oversized: bool) {
-=======
 async fn policy_retry_input_does_not_apply_to_a_never_attempted_ready_task() {
     let mut f = Fixture::new(true, false).await;
     f.single_blocker.store(true, Ordering::SeqCst);
@@ -1707,7 +1695,6 @@ async fn policy_retry_input_does_not_apply_to_a_never_attempted_ready_task() {
 
 #[tokio::test]
 async fn policy_retry_missing_input_names_the_key_and_check_in_refusal_work_and_digest() {
->>>>>>> refs/remotes/central/main
     let mut f = Fixture::new(true, false).await;
     super::holds::owner_actions(&mut f.case).await;
     crate::common::roles::save(
@@ -1845,10 +1832,6 @@ async fn pushed_result_fixture() -> (Fixture, NativeOffer) {
         &crate::common::roles::execution(32768),
     )
     .await;
-    if oversized {
-        *f.retry_patch.lock().unwrap() = PATCH.repeat(200);
-    }
-    let expected_patch = f.retry_patch.lock().unwrap().clone();
     let first = f.offer().await;
     assert_eq!(f.granted_base(&first).await.as_deref(), Some(OLD));
     f.task_heads
@@ -2127,7 +2110,20 @@ async fn result_ready_is_not_repeated_after_attempt_authority_ends() {
 
 #[tokio::test]
 async fn policy_hold_retry_carries_the_exact_failed_patch_to_one_successor() {
+    policy_hold_retry(false).await;
+}
+
+#[tokio::test]
+async fn oversized_policy_retry_is_visible_and_can_start_fresh_from_the_published_branch() {
+    policy_hold_retry(true).await;
+}
+
+async fn policy_hold_retry(oversized: bool) {
     let (mut f, first, report) = policy_held_failure().await;
+    if oversized {
+        *f.retry_patch.lock().unwrap() = PATCH.repeat(200);
+    }
+    let expected_patch = f.retry_patch.lock().unwrap().clone();
     let pool = f.case.env.env.pool.clone();
     let project = f.case.env.lineage.project_id;
     let task = f.case.env.lineage.task_id;
@@ -2259,6 +2255,8 @@ async fn policy_hold_retry_carries_the_exact_failed_patch_to_one_successor() {
             now,
             &settings.limits,
             WorkerScope {
+                #[cfg(feature = "project_environments")]
+                boot: None,
                 projects: &state.config.projects,
                 offline_after_secs: state.config.workers.offline_after_secs,
             },

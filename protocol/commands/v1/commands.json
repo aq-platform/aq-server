@@ -17019,11 +17019,7 @@
           }
         }
       },
-<<<<<<< HEAD
-      "summary": "Release a task whose attempt has settled for a replacement attempt; overrides a budget hold and records the reason; with fresh, starts from current source after a changed binding or unpublished delivery, or discards an oversized retained retry patch and resumes the published task branch",
-=======
-      "summary": "Release a settled attempt for replacement; with enqueue=true, explicitly allow delivery after a supervisor dequeue; with fresh, use current source after a changed binding or unpublished delivery. Local fast-forward recovery supplies the retained patch and original criteria to one integration attempt; result.integration.check records its separate CI receipt",
->>>>>>> refs/remotes/central/main
+      "summary": "Release a settled attempt for replacement; with enqueue=true, explicitly allow delivery after a supervisor dequeue; with fresh, use current source after a changed binding or unpublished delivery, or discard an oversized retained retry patch and resume the published task branch. Local fast-forward recovery supplies the retained patch and original criteria to one integration attempt; result.integration.check records its separate CI receipt",
       "target": {
         "rule": "subject"
       }
