@@ -226,6 +226,77 @@ impl Case {
 }
 
 #[tokio::test]
+async fn independent_accept_uses_complete_path_evidence_without_binary_patches() {
+    use path_proof::{Evidence, LaterPath};
+
+    let c = Box::pin(Case::new()).await;
+    let held = &c.held;
+    let env = &held.env;
+    super::super::replacement::seed_agent_binding(env, &read_only_profile()).await;
+    env.recovery.cas.store(true, Ordering::SeqCst);
+    let shown = c.show().await;
+    let decision = c.decision(&shown["basis"]);
+
+    // Both patch reads refuse. The original deadline is the typed aq-git
+    // response, not a transport timeout. No patch can rescue a bad path proof.
+    let original = (held.base.clone(), DELIVERED.into());
+    for (later, evidence, code) in [
+        (LaterPath::Edited, Evidence::Complete, "deadline_exceeded"),
+        (LaterPath::Intact, Evidence::Missing, "limit_exceeded"),
+        (LaterPath::Intact, Evidence::Truncated, "deadline_exceeded"),
+        (LaterPath::Intact, Evidence::TruncatedDiff, "limit_exceeded"),
+    ] {
+        path_proof::history_at(held, DELIVERED, later, evidence);
+        {
+            let mut refusals = held.git.patch_refusals.lock().unwrap();
+            refusals.insert(original.clone(), code);
+            refusals.insert((DELIVERED.into(), MAIN.into()), "limit_exceeded");
+        }
+        c.refuses(decision.clone(), observed::UNVERIFIABLE).await;
+    }
+
+    path_proof::history_at(held, DELIVERED, LaterPath::Intact, Evidence::Complete);
+    let offset = held.git.requests.lock().unwrap().len();
+    let (status, accepted) = c.call(Some(decision.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{accepted}");
+    let change = &accepted["receipt"]["provenance"]["change"];
+    assert!(change.get("original_sha256").is_none(), "{change}");
+    assert!(change.get("later_sha256").is_none(), "{change}");
+    let proof = &change["later_path_proof"];
+    assert_eq!(proof["kind"], "original_paths_v1");
+    assert_eq!(proof["base"], json!(held.base));
+    assert_eq!(proof["original_head"], DELIVERED);
+    assert_eq!(proof["published_head"], MAIN);
+    let entries = proof["entries"].as_object().unwrap();
+    assert_eq!(entries.len(), 9, "{proof}");
+    assert_eq!(entries[&hex::encode("exec")]["mode"], "100755");
+    assert_eq!(entries[&hex::encode("link")]["mode"], "120000");
+    assert!(entries[&hex::encode("deleted")].is_null());
+
+    {
+        let requests = held.git.requests.lock().unwrap();
+        let requests = &requests[offset..];
+        assert!(requests.iter().any(|r| r["operation"] == "diff"));
+        assert!(
+            requests
+                .iter()
+                .any(|r| { r["operation"] == "tree" && r["params"]["entry"]["encoding"] == "hex" })
+        );
+        assert!(
+            requests.iter().all(|r| r["operation"] != "diff.patch"),
+            "{requests:?}"
+        );
+    }
+    assert_eq!(accepted["settlement"]["disposition"], "confirmed");
+    let (status, replayed) = c.call(Some(decision)).await;
+    assert_eq!(status, StatusCode::OK, "{replayed}");
+    assert_eq!(replayed, accepted);
+    assert_eq!(c.decisions().await, 1);
+    assert_eq!(env.writes.load(Ordering::SeqCst), 1);
+    assert!(!env.holds_task().await);
+}
+
+#[tokio::test]
 async fn same_head_sync_refresh_during_independent_accept_settles_once() {
     let c = Box::pin(Case::new()).await;
     let env = &c.held.env;
