@@ -293,7 +293,7 @@ async fn scoped_upgrade_keeps_all_changes_in_the_store_transaction() {
 #[tokio::test]
 async fn results_feed_upgrade_starts_empty_and_reopens() {
     use aq_server::test_support::{TestDb, migrate_profile};
-    const HIGHLIGHTS_FORMAT: u32 = 299;
+    const HIGHLIGHTS_FORMAT: u32 = 300;
     let db = TestDb::create().await;
     let pool = db.pool().await;
     // The preceding schema must still attest successfully without the new
