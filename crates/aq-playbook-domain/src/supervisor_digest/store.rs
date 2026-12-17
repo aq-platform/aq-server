@@ -55,13 +55,18 @@ WHERE a.holds_task AND a.kind='profiled_v1' AND l.execution_spec#>>'{lifecycle,p
  AND NOT EXISTS(SELECT 1 FROM task_holds_current h WHERE h.task_id=a.task_id)
 ORDER BY active_at_ms NULLS FIRST,a.attempt_id LIMIT $1";
 
-/// Failures of each step for each subject since that step last succeeded for it.
+/// Failures since the last success. A released attempt's old refusals are
+/// history, even when a new attempt holds the same task. Keep failures
+/// without a matching attempt, including operations outside delivery.
 const FAILURES: &str = "
 SELECT n.project_id,o.command_name,o.subject_id,
  o.status||COALESCE(': '||(o.output->>'reason'),'') AS cause,
  count(*) AS failures,min(o.completed_at_ms) AS first_ms,max(o.completed_at_ms) AS last_ms
 FROM playbook_host_operations o JOIN playbook_namespaces n ON n.namespace_id=o.namespace_id
 WHERE o.status=ANY($1) AND o.completed_at_ms IS NOT NULL
+ AND NOT EXISTS(SELECT 1 FROM execution_attempts a
+  WHERE a.attempt_id::text=o.request#>>'{result_ready,attempt_id}' AND a.task_id::text=o.subject_id
+  AND NOT a.holds_task)
  AND o.completed_at_ms>COALESCE((SELECT max(ok.completed_at_ms) FROM playbook_host_operations ok
   WHERE ok.namespace_id=o.namespace_id AND ok.command_name=o.command_name AND ok.subject_id=o.subject_id
   AND ok.status<>'running' AND NOT (ok.status=ANY($1))),0)
@@ -149,12 +154,12 @@ FROM c WHERE project_id IS NOT NULL GROUP BY project_id ORDER BY project_id";
 /// Every enabled supervisor with its session, unread delivered mail, newest
 /// command, and since when its digests carry the same non-empty finding set.
 const SUPERVISORS: &str = "
-SELECT i.conversation_id,i.project_id,COALESCE(p.label,'global') AS label,c.session_id,
+SELECT i.conversation_id,i.project_id,COALESCE(p.label,'global') AS label,c.actor_id,
  s.phase,s.heartbeat_at_ms,COALESCE(s.restarts,0) AS restarts,s.last_error,
  (SELECT min(m.created_at_ms) FROM mailbox_messages m WHERE m.thread_id=i.inbox_id AND m.cursor<=s.inbox_cursor
   AND (m.sender->>'kind' IS DISTINCT FROM 'system' OR m.sender->>'component' IS DISTINCT FROM 'delivery_wait')
   AND NOT EXISTS(SELECT 1 FROM supervisor_inbox_receipts r WHERE r.message_id=m.message_id)) AS unread_since_ms,
- (SELECT max(a.recorded_at_ms) FROM command_audit a WHERE a.caller_kind='supervisor' AND a.caller_id=c.session_id) AS last_command_ms,
+ (SELECT max(a.recorded_at_ms) FROM command_audit a WHERE a.caller_kind='supervisor' AND a.caller_id=c.actor_id) AS last_command_ms,
  d.unchanged_since_ms
 FROM supervisor_conversation_ids i JOIN supervisor_controls c ON c.conversation_id=i.conversation_id
 LEFT JOIN project_supervisor_conversations p ON p.conversation_id=i.conversation_id
@@ -171,7 +176,7 @@ LEFT JOIN LATERAL (
 WHERE c.enabled
 ORDER BY i.project_id NULLS FIRST,i.conversation_id";
 
-/// Retries of one task by one supervisor session since the task's newest result.
+/// Retries of one task by one supervisor actor since the task's newest result.
 const RETRIES: &str = "
 SELECT r.project_id,r.task_id,a.caller_id,count(DISTINCT a.operation_id) AS retries,max(a.recorded_at_ms) AS last_ms
 FROM command_audit a JOIN owner_task_retry_intents r ON r.operation_id=a.operation_id
@@ -421,7 +426,7 @@ pub async fn gather(
                 conversation: row.try_get("conversation_id")?,
                 project: row.try_get("project_id")?,
                 label: row.try_get("label")?,
-                session: row.try_get("session_id")?,
+                actor: row.try_get("actor_id")?,
                 phase: row.try_get("phase")?,
                 heartbeat_at_ms: row.try_get("heartbeat_at_ms")?,
                 restarts: count(&row, "restarts")?,
@@ -440,7 +445,7 @@ pub async fn gather(
             Ok(SupervisorRetries {
                 project: row.try_get("project_id")?,
                 task: row.try_get("task_id")?,
-                session: row.try_get("caller_id")?,
+                actor: row.try_get("caller_id")?,
                 count: count(&row, "retries")?,
                 last_ms: row.try_get("last_ms")?,
             })

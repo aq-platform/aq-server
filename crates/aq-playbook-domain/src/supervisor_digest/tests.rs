@@ -29,7 +29,7 @@ fn supervisor(project: Option<Uuid>, label: &str) -> SupervisorState {
         conversation: id(0x900 + project.map_or(0, |p| p.as_u128())),
         project,
         label: label.into(),
-        session: id(0x800 + project.map_or(0, |p| p.as_u128())),
+        actor: id(0x800 + project.map_or(0, |p| p.as_u128())),
         phase: Some("running".into()),
         heartbeat_at_ms: Some(NOW),
         restarts: 0,
@@ -447,7 +447,7 @@ fn repeated_overrides_are_found_at_the_setting_in_the_global_digest() {
         retries: vec![SupervisorRetries {
             project: P,
             task: id(1),
-            session: id(0x800 + P.as_u128()),
+            actor: id(0x800 + P.as_u128()),
             count,
             last_ms: NOW - MINUTE_MS,
         }],
@@ -1173,4 +1173,30 @@ fn policy_report_is_scoped_to_the_held_result_and_does_not_change_wake_identity(
         finding_set(&local).unwrap(),
         finding_set(&project(&data)).unwrap()
     );
+}
+
+#[test]
+fn global_holds_reach_the_supervisor_before_long_failure_history() {
+    let stalled = finding(
+        Signal::Hold,
+        "policy",
+        Some(P),
+        id(13).to_string(),
+        (1, NOW),
+        "Read result.detail for the retained attempt".into(),
+    );
+    let noisy = finding(
+        Signal::RepeatedFailure,
+        "refused",
+        Some(P),
+        "step",
+        (10, NOW),
+        "failed".repeat(SUPERVISOR_MESSAGE_BYTES),
+    );
+    let items = [noisy, stalled];
+    let body = render(Scope::Global, NOW, &items);
+    assert!(body.contains("Read result.detail"));
+    assert!(body.contains("Verify pickup or delivery"));
+    assert!(!body.contains("Send shared infrastructure failures to the global supervisor"));
+    assert!(body.len() <= SUPERVISOR_MESSAGE_BYTES);
 }
