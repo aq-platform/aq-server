@@ -2565,6 +2565,72 @@ async fn a_task_level_hold_is_rechecked_even_after_a_verified_claim_release() {
     assert_eq!(attempts(&c).await, 1);
 }
 
+/// A completed upstream project can leave a waiter whose Graph blockers have
+/// cleared but whose own placement is still held, even without a current claim.
+#[tokio::test]
+async fn pickup_respects_a_current_task_hold_after_claim_release() {
+    use serde_json::json;
+    let (c, predecessor) = failed_once(None).await;
+    let (pool, state) = (&c.env.env.pool, &c.env.env.state);
+    let task = c.env.lineage.task_id;
+    assert!(!holds_claim(&c, predecessor).await);
+    c.mode
+        .store(native_offer::READY_WITHOUT_BLOCKERS, Ordering::SeqCst);
+    let now = (state.clock)();
+    let ms = now.timestamp_millis();
+    let id = Uuid::new_v4();
+    let finding = json!({
+        "id":id,"cause":{"mechanism":"delivery_event","stage":"attempt","task":Uuid::new_v4(),
+            "project":Uuid::new_v4(),"subject":Uuid::new_v4(),"state":"result_ready",
+            "since_ms":ms-2,"expected_by_ms":ms-1},
+        "owner":{"kind":"global_supervisor"},"status":{"kind":"resolved","at_ms":ms},
+        "affected":{},"tracked_waiters":{(task.to_string()):c.env.lineage.project_id},
+        "evidence":[],"next_action":"","next_check_ms":ms,"opened_at_ms":ms-1,
+        "failed_mechanisms":[],"actions":[],"notices":0,"escalations":0,
+        "resolution_notified":true
+    });
+    sqlx::query(
+        "INSERT INTO supervisor_followthrough(singleton,ledger) VALUES(true,$1)
+                 ON CONFLICT(singleton) DO UPDATE SET ledger=excluded.ledger",
+    )
+    .bind(json!({"format":1,"findings":{(id.to_string()):finding},"outbox":[]}))
+    .execute(pool)
+    .await
+    .unwrap();
+
+    holds::hold(
+        pool,
+        decision(&c, "replacement_project_revision_changed", 1),
+        now,
+    )
+    .await;
+    for expected in ["resolved", "verifying"] {
+        aq_server::stall::followthrough::sweep(state, &axum::Router::new())
+            .await
+            .unwrap();
+        let row: Value = sqlx::query_scalar(
+            "SELECT ledger->'findings'->$1 FROM supervisor_followthrough WHERE singleton",
+        )
+        .bind(id.to_string())
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(row["status"]["kind"], expected, "{row}");
+        assert_eq!(
+            row["tracked_waiters"][task.to_string()],
+            json!(c.env.lineage.project_id)
+        );
+        if expected == "resolved" {
+            assert!(row["affected"].as_object().unwrap().is_empty());
+            // Simulate clearing the independent gate. The next sweep must
+            // still check for a real start even without a live dependency edge.
+            holds::clear_closed(pool, task, now).await;
+        } else {
+            assert_eq!(row["affected"][task.to_string()]["state"], "ready");
+        }
+    }
+}
+
 #[tokio::test]
 async fn grouped_review_only_exposes_the_waiting_tasks_schedule() {
     use serde_json::json;
