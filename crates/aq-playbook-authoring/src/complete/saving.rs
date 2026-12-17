@@ -106,30 +106,27 @@ pub(super) async fn saved<S: Server>(s: &S, run: &Run, now: Now, claim: Claim) -
     #[cfg(feature = "scoped_playbooks")]
     let pending_claim = serde_json::to_value(&claim).map_err(|_| Error::Corrupt)?;
     let checked = bounded(deadline, move || {
-<<<<<<< HEAD
         let mut results = vec![];
-        let checked = check_set(
-            &config,
-            claim,
-            &inputs,
-            &calls,
-            previous_children,
-            &owner_tests,
-            &mut results,
-        );
+        let checked = (|| {
+            let active = inputs.previous.as_ref().map(|a| &a.content.registry);
+            preserve_route_contract(&inputs.record, active, &inputs.catalog)?;
+            let checked = check_set_required(
+                &config,
+                claim,
+                &inputs,
+                &calls,
+                previous_children,
+                accepted,
+                (&owner_tests, &mut results),
+            )?;
+            preserve_route_contract(
+                &inputs.record,
+                active,
+                &checked.parent.artifact.content.registry,
+            )?;
+            Ok(checked)
+        })();
         Ok((checked, results))
-=======
-        let active = inputs.previous.as_ref().map(|a| &a.content.registry);
-        preserve_route_contract(&inputs.record, active, &inputs.catalog)?;
-        let checked =
-            check_set_accepted(&config, claim, &inputs, &calls, previous_children, accepted)?;
-        preserve_route_contract(
-            &inputs.record,
-            active,
-            &checked.parent.artifact.content.registry,
-        )?;
-        Ok(checked)
->>>>>>> refs/remotes/central/main
     })
     .await;
     let checked = match checked {
@@ -366,43 +363,68 @@ fn check_set(
     inputs: &save::Inputs,
     calls: &crate::calls::Context,
     previous: Vec<family::PreviousChild>,
-    owner_tests: &[crate::owner_tests::OwnerTest],
-    results: &mut crate::owner_tests::Results,
 ) -> std::result::Result<Checked, save::Refusal> {
-    check_set_accepted(config, claim, inputs, calls, previous, vec![])
+    check_set_required(
+        config,
+        claim,
+        inputs,
+        calls,
+        previous,
+        vec![],
+        (&[], &mut vec![]),
+    )
 }
 
+#[cfg(all(test, feature = "scoped_playbooks"))]
 fn check_set_accepted(
     config: &Config,
     claim: Claim,
     inputs: &save::Inputs,
     calls: &crate::calls::Context,
     previous: Vec<family::PreviousChild>,
+    accepted: Vec<Value>,
+) -> std::result::Result<Checked, save::Refusal> {
+    let owner_tests = (&[][..], &mut vec![]);
+    check_set_required(
+        config,
+        claim,
+        inputs,
+        calls,
+        previous,
+        accepted,
+        owner_tests,
+    )
+}
+
+/// Checks a save: owner tests first, then each child and the parent.
+fn check_set_required(
+    config: &Config,
+    claim: Claim,
+    inputs: &save::Inputs,
+    calls: &crate::calls::Context,
+    previous: Vec<family::PreviousChild>,
     _accepted: Vec<Value>,
+    (owner_tests, results): (
+        &[crate::owner_tests::OwnerTest],
+        &mut crate::owner_tests::Results,
+    ),
 ) -> std::result::Result<Checked, save::Refusal> {
     #[cfg(feature = "scoped_playbooks")]
     let (mut claim, mut inputs) = (claim, inputs.clone());
     #[cfg(feature = "scoped_playbooks")]
     let inputs = &mut inputs;
     if claim.children.is_empty() {
-<<<<<<< HEAD
         let ws = save::workspace(&claim.draft, inputs, calls)?;
         let artifact = draft::seal(&ws)
             .map_err(|faults| save::Refusal::new(save::DOES_NOT_CHECK, save::first(&faults)))?;
+        // Owner tests run on the agent's own cases, before any case is
+        // accepted, so a failing owner test is refused, never asked.
         crate::owner_tests::check(owner_tests, &[(&artifact, &claim.cases)], config, results)?;
+        #[cfg(feature = "scoped_playbooks")]
+        save::accept_cases(&artifact, &[], &mut claim.cases, inputs, config, &_accepted)?;
         save::verify(&artifact, &ws.catalog, inputs)?;
         calls.verify_interfaces(&inputs.record, &artifact)?;
-        let parent = save::check_cases(artifact, &claim.cases, inputs, config)?;
-=======
-        #[cfg(feature = "scoped_playbooks")]
-        {
-            let ws = save::workspace(&claim.draft, inputs, calls)?;
-            let artifact = draft::seal(&ws)
-                .map_err(|faults| save::Refusal::new(save::DOES_NOT_CHECK, save::first(&faults)))?;
-            save::accept_cases(&artifact, &[], &mut claim.cases, inputs, config, &_accepted)?;
-        }
-        let parent = save::check_saved_inner(&claim.draft, &claim.cases, inputs, config, calls)?;
->>>>>>> refs/remotes/central/main
+        let parent = save::check_cases(artifact, &[], &claim.cases, inputs, config)?;
         return Ok(Checked {
             parent,
             children: vec![],

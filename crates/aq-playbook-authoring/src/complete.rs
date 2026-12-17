@@ -5,13 +5,8 @@
 //! restart: [`tick`] finds what is unfinished.
 use crate::{
     Ended, Error, Finished, Result, Run, Server, SourceKind, SourceRecord, facts_digest, finish,
-<<<<<<< HEAD
-    in_flight, now_ms, request, requested, running, running_for_task, runs, source_digest, store,
-    stranded, task_for,
-=======
-    in_flight, now_ms, record_digest, request, running, running_for_task, runs, source_digest,
-    store, stranded, task_for,
->>>>>>> refs/remotes/central/main
+    in_flight, now_ms, request, running, running_for_task, runs, source_digest, store, stranded,
+    task_for,
 };
 #[cfg(feature = "scoped_playbooks")]
 pub mod defaults;
@@ -467,6 +462,12 @@ async fn switch(s: &impl Server, source: &str, selection: Selection<'_>) -> Resu
                 expected_artifact,
                 &source_digest(&markdown),
                 &facts_digest(&facts),
+                // Owner tests are authoring inputs: restore only onto the same set.
+                &crate::owner_tests::record_digest(
+                    &record,
+                    &crate::owner_tests::list(pool, source).await?,
+                    crate::owner_tests::revision(pool, source).await?,
+                ),
             )
             .await?;
             (run, artifact)

@@ -282,11 +282,11 @@ pub(crate) fn check(
                     "Owner test “{}” for {}: {problem}",
                     test.name, test.playbook
                 );
-                refusal.get_or_insert_with(|| save::Refusal {
-                    owner: message.clone(),
-                    detail: message,
-                    code: Some(format!("owner_test_failed:{}:{}", test.playbook, test.name)),
-                    regressed: vec![],
+                refusal.get_or_insert_with(|| {
+                    let mut refused = save::Refusal::new(&message, message.clone());
+                    refused.code =
+                        Some(format!("owner_test_failed:{}:{}", test.playbook, test.name));
+                    refused
                 });
                 json!({"passed":false,"problem":problem})
             }

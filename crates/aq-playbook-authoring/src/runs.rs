@@ -183,6 +183,8 @@ pub(crate) async fn requested_by<H: Host>(
         // The first save adds this binding to its own callable catalog.
         // Compare against the pre-save catalog only for deduplication of an
         // active save. Running and explicit compiles retain the full record.
+        let owner_tests = crate::owner_tests::list(pool, source).await?;
+        let owner_tests_revision = crate::owner_tests::revision(pool, source).await?;
         let before_self_activation = (cfg!(feature = "scoped_playbooks")
             && record.callees.contains(&record.binding))
         .then(|| {
@@ -190,7 +192,7 @@ pub(crate) async fn requested_by<H: Host>(
             previous
                 .callees
                 .retain(|binding| binding != &record.binding);
-            record_digest(&previous)
+            crate::owner_tests::record_digest(&previous, &owner_tests, owner_tests_revision)
         });
         let read = Read {
             before_self_activation,
@@ -198,11 +200,7 @@ pub(crate) async fn requested_by<H: Host>(
                 .map_err(|_| Error::Host(format!("{source} has an out-of-range revision")))?,
             source: source_digest(&markdown),
             facts: facts_digest(&facts),
-            record: crate::owner_tests::record_digest(
-                &record,
-                &crate::owner_tests::list(pool, source).await?,
-                crate::owner_tests::revision(pool, source).await?,
-            ),
+            record: crate::owner_tests::record_digest(&record, &owner_tests, owner_tests_revision),
         };
         if let Some(run) = record_read(
             pool,
@@ -436,9 +434,6 @@ pub(crate) async fn finish_in(
     .bind(cfg!(feature = "scoped_playbooks"))
     .execute(&mut *conn)
     .await?;
-<<<<<<< HEAD
-    if let Some(code) = &finished.refusal_code {
-=======
     #[cfg(feature = "scoped_playbooks")]
     if finished.status == Ended::Saved {
         crate::library::supervision::saved(conn, &source).await?;
@@ -452,8 +447,7 @@ pub(crate) async fn finish_in(
     {
         crate::library::supervision::exhausted(conn, &source, now_ms()).await?;
     }
-    if let Some(code) = finished.refusal_code {
->>>>>>> refs/remotes/central/main
+    if let Some(code) = &finished.refusal_code {
         sqlx::query("UPDATE playbook_authoring_runs SET refusal_code=$2 WHERE id=$1")
             .bind(run)
             .bind(code)

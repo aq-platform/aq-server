@@ -2091,7 +2091,6 @@ fn published_workspace_withdraw_matches_registry() {
 }
 
 #[test]
-<<<<<<< HEAD
 fn owner_test_commands_publish_schemas_and_forward_scoped_routes() {
     let registry = Registry::new(&actions()).unwrap();
     let test = Uuid::from_u128(42).to_string();
@@ -2133,7 +2132,10 @@ fn owner_test_commands_publish_schemas_and_forward_scoped_routes() {
             "/api/playbooks/sources/routing/tests".into()
         };
         assert_eq!(forwarded.uri, expected);
-=======
+    }
+}
+
+#[test]
 fn supervisor_telemetry_is_discoverable_and_forwards_its_window() {
     let registry = Registry::new(&actions()).unwrap();
     let name = "session.supervisor.telemetry";
@@ -2432,6 +2434,5 @@ fn scoped_library_forwards_the_same_typed_requests_through_both_bridges() {
             show.forward(&show.supervisor.unwrap(), &request(bad), None)
                 .is_err()
         );
->>>>>>> refs/remotes/central/main
     }
 }

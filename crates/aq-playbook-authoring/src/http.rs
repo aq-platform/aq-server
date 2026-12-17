@@ -47,17 +47,16 @@ where
             post(rollback::<S, O, E>),
         )
         .route(
-<<<<<<< HEAD
+            "/api/playbooks/sources/{id}/restore",
+            post(restore::<S, O, E>),
+        )
+        .route(
             "/api/playbooks/sources/{id}/tests",
             get(tests_list::<S, O, E>).post(tests_add::<S, O, E>),
         )
         .route(
             "/api/playbooks/sources/{id}/tests/{test_id}",
             get(tests_show::<S, O, E>).delete(tests_remove::<S, O, E>),
-=======
-            "/api/playbooks/sources/{id}/restore",
-            post(restore::<S, O, E>),
->>>>>>> refs/remotes/central/main
         )
         .layer(DefaultBodyLimit::max(BODY_BYTES))
         .route(

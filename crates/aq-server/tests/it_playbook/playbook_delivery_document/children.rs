@@ -250,7 +250,16 @@ async fn fixture(
     let routing = authoring::builtin::routing();
     authoring::ensure_builtin(pool, &routing).await.unwrap();
 
-<<<<<<< HEAD
+    (state, driver, app, url)
+}
+
+#[tokio::test]
+async fn a_builtin_source_saves_calls_replaces_and_rolls_back_its_children() {
+    let c = setup().await;
+    let (state, driver, app, url) = fixture(&c).await;
+    let (pool, actor) = (&c.env.env.pool, c.env.actor);
+    let service = driver.service.clone();
+    let routing = authoring::builtin::routing();
     authored(&state, actor, FIRST).await;
     // This exact case has no parent call stub: it can only pass on primary.
     let exact = cases("primary", None).remove(0);
@@ -266,19 +275,6 @@ async fn fixture(
     assert_eq!(status, 200, "{required}");
     let current = show(&app).await;
     let run = Uuid::parse_str(current["latest"]["internal_task_id"].as_str().unwrap()).unwrap();
-=======
-    (state, driver, app, url)
-}
-
-#[tokio::test]
-async fn a_builtin_source_saves_calls_replaces_and_rolls_back_its_children() {
-    let c = setup().await;
-    let (state, driver, app, url) = fixture(&c).await;
-    let (pool, actor) = (&c.env.env.pool, c.env.actor);
-    let service = driver.service.clone();
-    let routing = authoring::builtin::routing();
-    let run = authored(&state, actor, FIRST).await;
->>>>>>> refs/remotes/central/main
     authoring::completed(&state, run, &answered(outcome(true, false)))
         .await
         .unwrap();
