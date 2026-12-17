@@ -65,6 +65,10 @@ pub async fn attempts(db: &mut PgConnection, task: Uuid, room: usize) -> Result<
     Ok((listed > 0).then_some(text))
 }
 
+pub(crate) fn result_request(result: Uuid, revision: &str) -> serde_json::Value {
+    serde_json::json!({"params":{"result_id":result,"revision":revision}})
+}
+
 /// A notice with the shared facts appended: the attempts, the commands, and
 /// last the failed check's redacted log tail, cut to what the supervisor's
 /// mailbox accepts so that a long log never costs the notice itself.
@@ -92,8 +96,7 @@ pub async fn complete(
             .fetch_optional(&mut *db)
             .await?;
             if let Some(revision) = revision {
-                let request =
-                    serde_json::json!({"params":{"result_id":result,"revision":revision}});
+                let request = result_request(result, &revision);
                 body.push_str(&format!("\n\nRead the exact recorded result and its checks using result.detail with this command request: {request}."));
             }
             delivery_store::held_check_log(db, result).await?

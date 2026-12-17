@@ -127,6 +127,34 @@ async fn a_priority_or_route_edit_during_delivery_does_not_block_completion() {
     assert_eq!(env.writes.load(Ordering::SeqCst), 1);
 }
 
+/// Scoped playbooks S8 gained an incoming dependency during protected delivery.
+/// A stale write here would freeze the refusal even after the prerequisite finished.
+#[tokio::test]
+async fn verified_merge_waits_for_a_new_prerequisite_before_its_first_write() {
+    let env = compare_and_set_env().await;
+    env.recovery.edit_task(|node| {
+        node["content_revision"] = json!(node["content_revision"].as_u64().unwrap() + 1);
+    });
+    {
+        let mut graph = env.recovery.context.lock().unwrap();
+        let mut prerequisite = graph["node"].clone();
+        prerequisite["id"] = json!(Uuid::new_v4());
+        graph["edges"] = json!([{"id":Uuid::new_v4(),"workspace_id":prerequisite["workspace_id"],
+            "source":prerequisite["id"],"target":graph["node"]["id"],"edge_type":"blocks",
+            "description":null,"source_revision":null,"target_revision":null,"version":1,
+            "deleted":false,"created_at":"2026-11-01T00:00:00Z"}]);
+        graph["nodes"] = json!([prerequisite]);
+    }
+    assert_eq!(complete(&env).await, Settled::Pending);
+    assert!(env.holds_task().await);
+    assert_eq!(env.writes.load(Ordering::SeqCst), 0);
+    env.recovery.context.lock().unwrap()["nodes"][0]["task_state"] = json!("completed");
+    assert_eq!(complete(&env).await, Settled::Completed);
+    assert_eq!(complete(&env).await, Settled::Completed);
+    assert_eq!(env.writes.load(Ordering::SeqCst), 1);
+    assert!(!env.holds_task().await);
+}
+
 #[tokio::test]
 async fn a_content_edit_during_delivery_still_refuses_with_a_version_conflict_once() {
     let env = compare_and_set_env().await;
