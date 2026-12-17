@@ -95,6 +95,13 @@ fn supervisors_settle_a_policy_held_multi_repo_alternate_merge() {
         .await
         .unwrap();
         assert_eq!(held["state"], "held");
+        assert_eq!(
+            settlement::complete_by_playbook(state, c.id.report_id)
+                .await
+                .unwrap(),
+            aq_playbook_domain::delivery_decisions::Settled::Pending
+        );
+        c.unsettled().await;
         for command in [
             "result.delivery.correction.show",
             "result.delivery.independent.show",
@@ -131,6 +138,40 @@ fn supervisors_settle_a_policy_held_multi_repo_alternate_merge() {
         sqlx::query("UPDATE task_holds SET cleared_at=now(),cleared_by='owner_override' WHERE comment_id=$1")
             .bind(hold).execute(&c.pool).await.unwrap();
 
+        let env = &c.held.env;
+        env.recovery.write_status.store(503, Ordering::SeqCst);
+        let (status, pending) = supervised(&router, &project, MERGED, params.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{pending}");
+        assert_eq!(pending["replay"]["state"], "held");
+        assert_eq!(env.writes.load(Ordering::SeqCst), 1);
+        assert!(env.holds_task().await);
+
+        sqlx::query("UPDATE task_holds SET cleared_at=NULL,cleared_by=NULL WHERE comment_id=$1")
+            .bind(hold)
+            .execute(&c.pool)
+            .await
+            .unwrap();
+        env.recovery.write_status.store(200, Ordering::SeqCst);
+        let advance_to_graph_check = || async {
+            let next: i64 = sqlx::query_scalar(
+                "SELECT next_graph_check_at_ms FROM profiled_auto_settlements WHERE report_id=$1",
+            )
+            .bind(c.id.report_id)
+            .fetch_one(&c.pool)
+            .await
+            .unwrap();
+            env.f.time.store(next, Ordering::SeqCst);
+        };
+        advance_to_graph_check().await;
+        let (status, refusal) = supervised(&router, &global, MERGED, params.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{refusal}");
+        assert!(refusal.to_string().contains("owner decision"), "{refusal}");
+        assert_eq!(env.writes.load(Ordering::SeqCst), 1);
+        assert!(env.holds_task().await);
+        sqlx::query("UPDATE task_holds SET cleared_at=now(),cleared_by='owner_override' WHERE comment_id=$1")
+            .bind(hold).execute(&c.pool).await.unwrap();
+        advance_to_graph_check().await;
+
         let (status, settled) = supervised(&router, &project, MERGED, params.clone()).await;
         assert_eq!(status, StatusCode::OK, "{settled}");
         assert_eq!(settled["replay"]["state"], "completed", "{settled}");
@@ -159,6 +200,8 @@ fn supervisors_settle_a_policy_held_multi_repo_alternate_merge() {
         assert_eq!(status, StatusCode::OK, "{repeated}");
         assert_eq!(repeated["replay"]["state"], "completed");
         assert_eq!(repeated["receipt"], recorded["receipt"]);
-        assert_eq!(c.held.env.writes.load(Ordering::SeqCst), 1);
+        assert_eq!(env.writes.load(Ordering::SeqCst), 2);
+        let bodies = env.bodies.lock().unwrap();
+        assert_eq!(bodies[0], bodies[1]);
     });
 }

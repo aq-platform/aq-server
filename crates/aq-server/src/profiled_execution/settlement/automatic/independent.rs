@@ -196,11 +196,6 @@ async fn eligible_locked(
     if !view.stopped || !matches!(hot.stop, Stop::Stopped { .. }) {
         return Err(refused("the attempt is live or has no confirmed stop"));
     }
-    if crate::task_workspace_delivery::has_scope(state, tx, attempt, s.project, task).await? {
-        return Err(refused(
-            crate::task_workspace_delivery::TARGET_ACCEPTANCE_REQUIRED,
-        ));
-    }
     let blocked: Option<String> = sqlx::query_scalar(include_str!("independent_blockers.sql"))
         .bind(attempt)
         .bind(task)
@@ -227,10 +222,7 @@ async fn eligible_locked(
     {
         return Err(refused("another settlement path owns the attempt"));
     }
-<<<<<<< HEAD
-=======
     check_workspace(state, tx, r).await?;
->>>>>>> refs/remotes/central/main
     // The task's policy names the human owner as its reviewer: a supervisor
     // cannot give that approval, the owner's own decision is it.
     if supervisor && r.outcome.review == aq_admission::outcome::ReviewRequirement::HumanOwner {
@@ -671,7 +663,7 @@ async fn check_workspace(
     // target, including Home, under the normal workspace locks.
     if !crate::task_workspace_delivery::gate(state, tx, r, false).await? {
         return Err(refused(
-            "workspace delivery requires its own target acceptance",
+            crate::task_workspace_delivery::TARGET_ACCEPTANCE_REQUIRED,
         ));
     }
     Ok(())

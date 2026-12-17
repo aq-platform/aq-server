@@ -909,7 +909,18 @@ async fn dispatch(
         // Older default-policy intents may have crossed the Graph boundary
         // before the effect check existed. Look for their receipt first.
         // Authoritative absence allows a resend only with current owner facts.
-        let decided_by = row.get::<Value, _>("evidence")["decided_by"].clone();
+        let evidence: Value = row.get("evidence");
+        let decided_by = &evidence["decided_by"];
+        let workspace_target = evidence["workspace_target_acceptance"].is_string();
+        if workspace_target {
+            aq_delivery::admission_holds::Task {
+                project: result.spec.lifecycle.project_id,
+                task: result.spec.task.task_id,
+            }
+            .lock(&mut tx)
+            .await
+            .map_err(db)?;
+        }
         if let Some(key) = checkpoint::key(row) {
             let r = results::load_locked(state, &mut tx, report_id).await?;
             let current = graph_completion::lock_row(&mut tx, report_id)
@@ -927,7 +938,7 @@ async fn dispatch(
             sqlx::query("UPDATE profiled_auto_settlements SET evidence=jsonb_set(evidence,'{checkpoint}',$2)
                          WHERE report_id=$1")
                 .bind(report_id).bind(checked).execute(&mut *tx).await.map_err(db)?;
-        } else if decided_by != "playbook" {
+        } else if workspace_target || decided_by != "playbook" {
             let r = results::load_locked(state, &mut tx, report_id).await?;
             let current = graph_completion::lock_row(&mut tx, report_id)
                 .await
@@ -938,7 +949,29 @@ async fn dispatch(
             {
                 return status(&current);
             }
-            let reason = if decided_by == independent::DECIDED_BY {
+            let reason = if workspace_target {
+                reviewed_overlap_owner_gates(&mut tx, &r).await?;
+                let view = locked_identity(state, &mut tx, &r).await?;
+                if !r.is_current_report_head
+                    || !view.holds_task
+                    || !view.stopped
+                    || view.revoked
+                    || view.cancellation_id.is_some()
+                    || !aq_playbook_domain::delivery_decisions::merge_holds_allow(
+                        &mut tx,
+                        r.spec.task.task_id,
+                        report_id,
+                    )
+                    .await
+                    .map_err(|_| unavailable())?
+                    || !crate::task_workspace_delivery::gate(state, &mut tx, &r, false).await?
+                {
+                    return status(&current);
+                }
+                deliverable::refusal(&mut tx, &r, false)
+                    .await?
+                    .map(|why| why.as_str())
+            } else if decided_by == independent::DECIDED_BY {
                 independent::send_fences(state, &mut tx, &r).await?;
                 None
             } else if crate::source_retention::first_confirmed_locked(&mut tx, &r)
@@ -1078,11 +1111,8 @@ async fn playbook_locked<'a>(
     state: &'a AppState,
     report_id: Uuid,
     require_grant: bool,
-<<<<<<< HEAD
-    admission: Option<aq_delivery::admission_holds::Task>,
-=======
     allow_verified_merge: bool,
->>>>>>> refs/remotes/central/main
+    admission: Option<aq_delivery::admission_holds::Task>,
 ) -> Result<(
     Transaction<'a, Postgres>,
     results::RecordedResult,
@@ -1202,6 +1232,7 @@ pub(super) enum CompletionBasis<'a> {
         identity: &'a aq_delivery::retained_publication::Identity,
         merge: &'a aq_delivery::external_merge::Recorded,
         reference: &'a str,
+        actor: &'a super::actor::ActorPin,
     },
 }
 
@@ -1210,6 +1241,7 @@ pub(crate) async fn complete_workspace_target(
     identity: &aq_delivery::retained_publication::Identity,
     merge: &aq_delivery::external_merge::Recorded,
     reference: &str,
+    actor: &super::actor::ActorPin,
 ) -> Result<Settled> {
     complete_at(
         state,
@@ -1220,6 +1252,7 @@ pub(crate) async fn complete_workspace_target(
             identity,
             merge,
             reference,
+            actor,
         },
     )
     .await
@@ -1238,7 +1271,6 @@ pub(super) async fn complete_at(
         AutoDisposition::Prepared | AutoDisposition::Possible => Settled::Pending,
         AutoDisposition::Held | AutoDisposition::ReworkRequired => Settled::Stale,
     };
-<<<<<<< HEAD
     let review = match basis {
         CompletionBasis::Review(operation) => Some(operation),
         _ => None,
@@ -1253,12 +1285,14 @@ pub(super) async fn complete_at(
         }
         _ => None,
     };
-    let (mut tx, r, existing, fenced) =
-        playbook_locked(state, report_id, review.is_none(), admission).await?;
-=======
-    let (mut tx, r, existing, fenced) =
-        playbook_locked(state, report_id, review.is_none(), true).await?;
->>>>>>> refs/remotes/central/main
+    let (mut tx, r, existing, fenced) = playbook_locked(
+        state,
+        report_id,
+        review.is_none(),
+        admission.is_none(),
+        admission,
+    )
+    .await?;
     // The playbook replays an independent decision's frozen completion; it
     // never holds or prepares another one for the original result.
     if independent::recorded(&mut tx, report_id).await?.is_some() {
@@ -1283,8 +1317,34 @@ pub(super) async fn complete_at(
         return Ok(Settled::Pending);
     }
     let prior = existing.as_ref().map(status).transpose()?;
+    let workspace_receipt_pending = prior.as_ref().is_some_and(|s| {
+        s.disposition == AutoDisposition::Possible
+            && s.evidence["workspace_target_acceptance"].is_string()
+    });
+    // An announced replay can reach work.complete before the policy-held
+    // alternate merge has been verified for workspace target acceptance.
+    if matches!(basis, CompletionBasis::Playbook)
+        && prior
+            .as_ref()
+            .is_none_or(|s| s.disposition != AutoDisposition::Possible)
+        && deliverable::guards(prior.as_ref(), fenced)
+        && crate::task_workspace_delivery::policy_held_alternate(&mut tx, report_id).await?
+        && crate::task_workspace_delivery::has_scope(
+            state,
+            &mut tx,
+            r.report.binding.attempt_id,
+            r.spec.lifecycle.project_id,
+            r.spec.task.task_id,
+        )
+        .await?
+    {
+        return Ok(Settled::Pending);
+    }
     if let CompletionBasis::WorkspaceTarget {
-        merge, reference, ..
+        merge,
+        reference,
+        actor,
+        ..
     } = basis
         && let Some(admission) = admission
         && deliverable::guards(prior.as_ref(), fenced)
@@ -1325,9 +1385,13 @@ pub(super) async fn complete_at(
             state, &mut tx, &r, merge, reference,
         )
         .await?
+            || !crate::task_workspace_delivery::gate(state, &mut tx, &r, false).await?
         {
             return Ok(Settled::Pending);
         }
+        actor
+            .fence_delegation(&mut tx, (state.clock)().timestamp_millis())
+            .await?;
     }
     if let Some(actor) = recovery
         && prior
@@ -1351,6 +1415,7 @@ pub(super) async fn complete_at(
         return Ok(Settled::Pending);
     }
     if correction.is_none()
+        && !workspace_receipt_pending
         && prior
             .as_ref()
             .is_none_or(|s| s.disposition != AutoDisposition::Confirmed)
@@ -1382,7 +1447,8 @@ pub(super) async fn complete_at(
     if verified_squash && deliverable::guards(prior.as_ref(), fenced) {
         require_squash_eligible(&mut tx, &r).await?;
     }
-    if deliverable::guards(prior.as_ref(), fenced)
+    if !workspace_receipt_pending
+        && deliverable::guards(prior.as_ref(), fenced)
         && let Some(cause) = deliverable::refusal(&mut tx, &r, correction.is_some()).await?
     {
         return deliverable::hold(state, tx, &r, prior.as_ref(), cause).await;
@@ -1414,7 +1480,9 @@ pub(super) async fn complete_at(
         }
         _ => {}
     }
-    if !crate::task_workspace_delivery::gate(state, &mut tx, &r, false).await? {
+    if admission.is_none()
+        && !crate::task_workspace_delivery::gate(state, &mut tx, &r, false).await?
+    {
         return Ok(Settled::Pending);
     }
     if let Some(receipt) = &correction {
@@ -1506,11 +1574,8 @@ pub async fn return_by_playbook(
 }
 
 async fn return_once(state: &AppState, report_id: Uuid, reason: &str) -> Result<Settled> {
-<<<<<<< HEAD
-    let (mut tx, r, existing, fenced) = playbook_locked(state, report_id, true, None).await?;
-=======
-    let (mut tx, r, existing, fenced) = playbook_locked(state, report_id, true, false).await?;
->>>>>>> refs/remotes/central/main
+    let (mut tx, r, existing, fenced) =
+        playbook_locked(state, report_id, true, false, None).await?;
     if reviewed_revision::receipt(&mut tx, report_id)
         .await?
         .is_some()

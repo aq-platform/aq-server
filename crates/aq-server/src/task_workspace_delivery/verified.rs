@@ -2,6 +2,22 @@
 use super::*;
 use aq_delivery::external_merge::Recorded;
 
+pub(crate) async fn policy_held_alternate(
+    db: &mut PgConnection,
+    report_id: Uuid,
+) -> Result<bool, AppError> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM delivery_decisions d
+          JOIN delivery_external_merges m ON m.report_id=d.result_id AND m.task_id=d.task_id
+          WHERE d.result_id=$1 AND d.decision='held' AND d.reason='policy'
+            AND m.receipt#>>'{merged,fit}'='alternate_branch')",
+    )
+    .bind(report_id)
+    .fetch_one(db)
+    .await
+    .map_err(crate::error::db)
+}
+
 fn home_target<'a>(plan: &'a Plan, merge: &Recorded, reference: &str) -> Option<&'a Source> {
     plan.sources.get(&plan.home).filter(|source| {
         source.changed && source.head == merge.result_head && source.merge_ref() == Some(reference)

@@ -24,7 +24,10 @@ SELECT CASE
                    AND m.attempt_id=$1 AND m.task_id=$2 AND m.project_id=$4
                    AND m.expected_head_sha=p.head AND ($5::text IS NULL OR m.merge_sha=$5)))
      OR EXISTS(SELECT 1 FROM delivery_ancestry_receipts WHERE report_id=$3)
-     THEN 'this result already has a verified delivery; settle it through that path'
+     THEN CASE WHEN EXISTS(SELECT 1 FROM delivery_external_merges x WHERE x.report_id=$3
+                      AND x.receipt#>>'{merged,fit}'='alternate_branch')
+          THEN 'this result already has a verified delivery; replay result.delivery.merged'
+          ELSE 'this result already has a verified delivery; settle it through that path' END
    WHEN EXISTS(SELECT 1 FROM delivery_decisions WHERE result_id=$3 AND decision<>'held')
      THEN 'the result already has a delivery decision'
    WHEN EXISTS(SELECT 1 FROM profiled_auto_settlements WHERE report_id=$3

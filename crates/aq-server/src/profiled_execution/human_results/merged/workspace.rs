@@ -17,15 +17,7 @@ async fn candidate(
     tx: &mut Transaction<'_, Postgres>,
     id: &Identity,
 ) -> Result<bool> {
-    let held: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM delivery_decisions WHERE result_id=$1 AND task_id=$2
-                       AND decision='held' AND reason='policy')",
-    )
-    .bind(id.report_id)
-    .bind(id.task_id)
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(db)?;
+    let held = workspaces::policy_held_alternate(tx, id.report_id).await?;
     Ok(held && workspaces::has_scope(state, tx, id.attempt_id, id.project_id, id.task_id).await?)
 }
 
@@ -204,7 +196,7 @@ pub(super) async fn settle(
         tx.commit().await.map_err(db)?;
     }
 
-    settlement::complete_workspace_target(state, id, &frozen.merge, &frozen.main.reference)
+    settlement::complete_workspace_target(state, id, &frozen.merge, &frozen.main.reference, actor)
         .await
         .map(Some)
 }

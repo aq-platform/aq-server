@@ -14,7 +14,7 @@ use uuid::Uuid;
 pub(crate) use node::routes as worker_routes;
 pub(crate) use owner::routes as admin_routes;
 pub(crate) use readiness::merge_wait;
-pub(crate) use verified::{accept_home_merge, home_merge_accepted};
+pub(crate) use verified::{accept_home_merge, home_merge_accepted, policy_held_alternate};
 
 pub(crate) const TARGET_ACCEPTANCE_REQUIRED: &str = "workspace delivery requires target acceptance. Replay result.delivery.merged for a verified alternate-branch merge";
 
