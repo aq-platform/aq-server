@@ -505,9 +505,35 @@ async fn policy_held_merge_with_a_read_only_checkout_can_be_reviewed_once() {
     );
     assert!(env.holds_task().await);
     assert_eq!(c.show().await["basis"], basis);
+    // A follow-up preserved this query but rewrote the same line. An
+    // automatic verdict or evidence for any other path is insufficient.
+    let repo = Repo::new();
+    let base = repo.write("dashboard.sql", "SELECT false;\n").commit();
+    let delivered = repo.write("dashboard.sql", "SELECT true;\n").commit();
+    let main = repo
+        .write("dashboard.sql", "SELECT true AS ready;\n")
+        .commit();
+    let (_, later) = repo.history(&base, &delivered, &main);
+    c.held
+        .git
+        .patches
+        .lock()
+        .unwrap()
+        .insert((DELIVERED.into(), MAIN.into()), later);
+    c.refuses(decision.clone(), "reviewed_paths").await;
+    let mut decision = decision;
+    decision["reviewed_paths"] = json!({"README":"Wrong path"});
+    c.refuses(decision.clone(), "dashboard.sql").await;
+    decision["reviewed_paths"] =
+        json!({"dashboard.sql":"The query still returns true, now aliased as ready."});
     for _ in 0..2 {
         let (status, reply) = c.call(Some(decision.clone())).await;
         assert_eq!(status, StatusCode::OK, "{reply}");
+        let proof = &reply["receipt"]["provenance"]["change"];
+        assert_eq!(proof["reviewed_paths"], decision["reviewed_paths"]);
+        for key in ["original_sha256", "later_sha256"] {
+            assert!(proof[key].as_str().is_some_and(|v| !v.is_empty()));
+        }
         assert_eq!(reply["settlement"]["disposition"], "confirmed", "{reply}");
     }
     assert_eq!(c.decisions().await, 1);
@@ -817,6 +843,9 @@ async fn independent_delivery_refuses_stale_unrelated_or_gated_evidence() {
         .lock()
         .unwrap()
         .insert(key.clone(), later);
+    let mut reviewed = decision.clone();
+    reviewed["reviewed_paths"] = json!({"dashboard.sql":"Cannot override a revert"});
+    c.refuses(reviewed, "delivered_change_reverted").await;
     c.refuses(decision.clone(), "delivered_change_reverted")
         .await;
     c.held
