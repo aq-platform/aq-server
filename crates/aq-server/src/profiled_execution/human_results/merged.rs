@@ -3,10 +3,9 @@
 //! opened and merged outside delivery. The server reads the task branch's
 //! merged pull request or a named recovery pull request on the forge, verifies
 //! it against the exact retained identity ([`aq_delivery::external_merge::verify`]) and records
-//! the merge once per result under the same fences as settlement. It pushes,
-//! merges, settles and approves nothing: the delivery playbook replays its
-//! publication, pull request, checks and merge against the recorded merge and
-//! decides `work.complete` itself, with every gate it has.
+//! the merge once per result under the same fences as settlement. The playbook
+//! ordinarily replays it. A policy-held alternate-branch merge can also drive
+//! guarded workspace target acceptance.
 use super::*;
 use crate::playbooks::host_adapters::{DeliveryOps, ServerDelivery};
 use crate::profiled_execution::results::RecordedResult;
@@ -22,6 +21,8 @@ use axum::routing::post;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::{Postgres, Transaction};
+
+mod workspace;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -87,14 +88,7 @@ async fn record(
             crate::profiled_execution::results::load_locked(&s, &mut tx, id.report_id).await?;
         assignment(&result, &q)?;
         actor.fence(&mut tx).await?;
-        return commit_replay(
-            tx,
-            &id,
-            q.operation_id,
-            receipt,
-            (s.clock)().timestamp_millis(),
-        )
-        .await;
+        return commit_replay(&s, tx, &id, q.operation_id, receipt, &actor).await;
     }
     if let Some(settled) = settle_recorded(&s, &id, &q).await? {
         return Ok(Json(settled));
@@ -148,7 +142,7 @@ async fn record(
         .await
         .map_err(error)?
     {
-        return commit_replay(tx, &id, q.operation_id, receipt, now).await;
+        return commit_replay(&s, tx, &id, q.operation_id, receipt, &actor).await;
     }
     let hold = eligible_attempt(&mut tx, &id).await?;
     let receipt = external_merge::record(
@@ -166,7 +160,7 @@ async fn record(
             .bind(id.report_id).bind(id.task_id).bind(PUBLICATION_HOLD)
             .execute(&mut *tx).await.map_err(db)?;
     }
-    commit_replay(tx, &id, q.operation_id, receipt, now).await
+    commit_replay(&s, tx, &id, q.operation_id, receipt, &actor).await
 }
 
 /// For an expired delivery hold: record the merge of the task branch's own
@@ -287,11 +281,12 @@ async fn settle_recorded(s: &AppState, id: &Identity, q: &Report) -> Result<Opti
 }
 
 async fn commit_replay(
+    state: &AppState,
     mut tx: Transaction<'_, Postgres>,
     id: &Identity,
     requested: Uuid,
     receipt: Value,
-    now: i64,
+    actor: &ActorPin,
 ) -> Result<Json<Value>> {
     if receipt["identity"] != json!(id) {
         return Err(refused(
@@ -300,11 +295,35 @@ async fn commit_replay(
     }
     let operation =
         serde_json::from_value(receipt["operation_id"].clone()).map_err(|_| AppError::Internal)?;
-    let replay = external_replays::schedule(&mut tx, operation, now)
+    let now = (state.clock)().timestamp_millis();
+    let mut replay = external_replays::schedule(&mut tx, operation, now)
         .await
         .map_err(db)?;
     tx.commit().await.map_err(db)?;
-    Ok(Json(external_replays::answer(requested, receipt, replay)))
+    let workspace = if receipt["merged"]["fit"] == "alternate_branch" {
+        Box::pin(workspace::settle(state, id, operation, actor)).await?
+    } else {
+        None
+    };
+    if workspace.is_some() {
+        let mut conn = state.store.pool.acquire().await.map_err(db)?;
+        replay = external_replays::schedule(&mut conn, operation, now)
+            .await
+            .map_err(db)?;
+    }
+    let mut answer = external_replays::answer(requested, receipt, replay);
+    if let Some(settled) = workspace {
+        use aq_playbook_domain::delivery_decisions::Settled;
+        answer["workspace_settlement"] = json!(settled);
+        answer["next"] = json!(match settled {
+            _ if answer["replay"]["state"] == "completed" =>
+                "The workspace result is settled through target acceptance.",
+            Settled::Pending =>
+                "Workspace settlement is pending. Replay result.delivery.merged to retry it.",
+            _ => "Inspect the current task and attempt for the workspace settlement disposition.",
+        });
+    }
+    Ok(Json(answer))
 }
 
 /// The exact current result of a stopped Git-granted attempt that still holds

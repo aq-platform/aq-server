@@ -383,6 +383,10 @@ impl Case {
 }
 
 #[cfg(feature = "supervisor_full_access")]
+#[path = "alternate_integration/workspace_target.rs"]
+mod workspace_target;
+
+#[cfg(feature = "supervisor_full_access")]
 #[test]
 fn supervisor_reviews_the_alternate_integration_and_restores_worker_admission() {
     common::on_large_stack(supervisor_recovery);

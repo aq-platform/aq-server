@@ -71,4 +71,26 @@ impl ActorPin {
         }
         Ok(())
     }
+
+    pub(crate) async fn fence_delegation(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        _now_ms: i64,
+    ) -> Result<(), AppError> {
+        #[cfg(feature = "supervisor_full_access")]
+        if aq_supervisor_control::owner::fence(tx, _now_ms as u64)
+            .await
+            .map_err(|e| match e.0 {
+                axum::http::StatusCode::UNAUTHORIZED => AppError::InvalidCredential(e.1.into()),
+                axum::http::StatusCode::FORBIDDEN => AppError::Forbidden(e.1.into()),
+                _ => super::owner::unavailable(),
+            })?
+            .is_some_and(|owner| owner.id != self.id())
+        {
+            return Err(AppError::Forbidden(
+                "supervisor owner authorization changed".into(),
+            ));
+        }
+        self.fence(tx).await
+    }
 }

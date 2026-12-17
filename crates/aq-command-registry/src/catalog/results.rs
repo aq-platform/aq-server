@@ -29,7 +29,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     owner_write(
         "result.delivery.merged",
         "result.delivery.merged",
-        "Record a Git-granted retained result's external merge into the protected base. AQ verifies the task branch's merge or a named pull request from another branch that carried the exact retained commit into synced main. The delivery playbook can replay the recorded merge.",
+        "Record a Git-granted retained result's external merge into the protected base. AQ verifies the task branch's merge or a named pull request from another branch that carried the exact retained commit into synced main. Replay this command to settle a policy-held workspace result through Home target acceptance after passing CI.",
         post_route(
             "/api/projects/{project_id}/results/{report_id}/revisions/{revision}/delivery/merged",
             &[],

@@ -13,7 +13,7 @@ pub(super) fn key(row: &sqlx::postgres::PgRow) -> Option<Key> {
 }
 
 pub(crate) async fn complete(state: &AppState, key: Key, report: Uuid) -> Result<()> {
-    let (mut tx, r, existing, fenced) = playbook_locked(state, report, false).await?;
+    let (mut tx, r, existing, fenced) = playbook_locked(state, report, false, None).await?;
     if let Some(row) = &existing {
         let prior = status(row)?;
         if prior.disposition == AutoDisposition::Possible && self::key(row) == Some(key) {

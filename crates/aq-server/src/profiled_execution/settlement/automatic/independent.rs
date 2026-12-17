@@ -196,6 +196,11 @@ async fn eligible_locked(
     if !view.stopped || !matches!(hot.stop, Stop::Stopped { .. }) {
         return Err(refused("the attempt is live or has no confirmed stop"));
     }
+    if crate::task_workspace_delivery::has_scope(state, tx, attempt, s.project, task).await? {
+        return Err(refused(
+            crate::task_workspace_delivery::TARGET_ACCEPTANCE_REQUIRED,
+        ));
+    }
     let blocked: Option<String> = sqlx::query_scalar(include_str!("independent_blockers.sql"))
         .bind(attempt)
         .bind(task)
@@ -217,11 +222,6 @@ async fn eligible_locked(
             .map_err(db)?
     {
         return Err(refused("another settlement path owns the attempt"));
-    }
-    if crate::task_workspace_delivery::has_scope(state, tx, attempt, s.project, task).await? {
-        return Err(refused(
-            "workspace delivery requires its own target acceptance",
-        ));
     }
     // The task's policy names the human owner as its reviewer: a supervisor
     // cannot give that approval, the owner's own decision is it.
@@ -374,23 +374,9 @@ async fn fence_actor(
     tx: &mut Transaction<'_, Postgres>,
     actor: &super::super::actor::ActorPin,
 ) -> Result<()> {
-    #[cfg(feature = "supervisor_full_access")]
-    if aq_supervisor_control::owner::fence(tx, now(state)? as u64)
+    actor
+        .fence_delegation(tx, (state.clock)().timestamp_millis())
         .await
-        .map_err(|e| match e.0 {
-            axum::http::StatusCode::UNAUTHORIZED => AppError::InvalidCredential(e.1.into()),
-            axum::http::StatusCode::FORBIDDEN => AppError::Forbidden(e.1.into()),
-            _ => unavailable(),
-        })?
-        .is_some_and(|owner| owner.id != actor.id())
-    {
-        return Err(AppError::Forbidden(
-            "supervisor owner authorization changed".into(),
-        ));
-    }
-    #[cfg(not(feature = "supervisor_full_access"))]
-    let _ = state;
-    actor.fence(tx).await
 }
 
 /// `result.delivery.independent.show`: the recorded decision and its

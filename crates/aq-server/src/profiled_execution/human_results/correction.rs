@@ -255,7 +255,21 @@ async fn eligible(
     managed: bool,
 ) -> Result<RecordedResult> {
     if !managed {
-        return super::merged::eligible(state, tx, id).await.map(|(_, r)| r);
+        let (_, result) = super::merged::eligible(state, tx, id).await?;
+        if crate::task_workspace_delivery::has_scope(
+            state,
+            tx,
+            id.attempt_id,
+            id.project_id,
+            id.task_id,
+        )
+        .await?
+        {
+            return Err(refused(
+                crate::task_workspace_delivery::TARGET_ACCEPTANCE_REQUIRED,
+            ));
+        }
+        return Ok(result);
     }
     let r = super::super::results::load_locked(state, tx, id.report_id).await?;
     if managed_review::identity(tx, &r, id.project_id, id.repository_id, &id.revision).await? != *id
@@ -359,7 +373,7 @@ async fn retain(
     .await?
     {
         return Err(refused(
-            "workspace delivery requires its own target acceptance",
+            crate::task_workspace_delivery::TARGET_ACCEPTANCE_REQUIRED,
         ));
     }
     let superseded = if kind == Kind::Correction {

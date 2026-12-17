@@ -1048,6 +1048,23 @@ async fn confirm_dispatch_locked(
         if current.get::<Value, _>("evidence")["independent_delivery"].is_string() {
             independent::confirmed_locked(tx, report_id, time).await?;
         }
+        if current.get::<Value, _>("evidence")["workspace_target_acceptance"].is_string() {
+            use aq_playbook_domain::delivery_decisions::{Decision, record};
+            record(
+                tx,
+                &Decision {
+                    task: current.get("task_id"),
+                    result: report_id,
+                    decision: "completed",
+                    reason: None,
+                    detail: None,
+                    update_from_main: None,
+                },
+                time,
+            )
+            .await
+            .map_err(|_| AppError::Internal)?;
+        }
     }
     Ok(())
 }
@@ -1061,6 +1078,7 @@ async fn playbook_locked<'a>(
     state: &'a AppState,
     report_id: Uuid,
     require_grant: bool,
+    admission: Option<aq_delivery::admission_holds::Task>,
 ) -> Result<(
     Transaction<'a, Postgres>,
     results::RecordedResult,
@@ -1068,6 +1086,9 @@ async fn playbook_locked<'a>(
     bool,
 )> {
     let mut tx = begin(state).await?;
+    if let Some(admission) = admission {
+        admission.lock(&mut tx).await.map_err(db)?;
+    }
     let r = results::load_locked(state, &mut tx, report_id).await?;
     if require_grant && !has_delivery_grant(&mut *tx, r.report.binding.attempt_id).await? {
         return Err(conflict());
@@ -1102,7 +1123,7 @@ async fn playbook_locked<'a>(
 /// it has no source receipt) never completes its task, on any of these paths
 /// ([`deliverable`]): it is held with `delivery_result_not_deliverable`.
 pub async fn complete_by_playbook(state: &AppState, report_id: Uuid) -> Result<Settled> {
-    complete_at(state, report_id, None, None, None, false).await
+    complete_at(state, report_id, None, None, CompletionBasis::Playbook).await
 }
 
 /// The squash receipt supplies delivery evidence for a successful result.
@@ -1147,7 +1168,46 @@ pub(crate) async fn complete_reviewed_revision(
     report_id: Uuid,
     review: Uuid,
 ) -> Result<Settled> {
-    complete_at(state, report_id, None, None, Some(review), false).await
+    complete_at(
+        state,
+        report_id,
+        None,
+        None,
+        CompletionBasis::Review(review),
+    )
+    .await
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum CompletionBasis<'a> {
+    Playbook,
+    Review(Uuid),
+    Squash,
+    WorkspaceTarget {
+        identity: &'a aq_delivery::retained_publication::Identity,
+        merge: &'a aq_delivery::external_merge::Recorded,
+        reference: &'a str,
+    },
+}
+
+pub(crate) async fn complete_workspace_target(
+    state: &AppState,
+    identity: &aq_delivery::retained_publication::Identity,
+    merge: &aq_delivery::external_merge::Recorded,
+    reference: &str,
+) -> Result<Settled> {
+    complete_at(
+        state,
+        identity.report_id,
+        None,
+        None,
+        CompletionBasis::WorkspaceTarget {
+            identity,
+            merge,
+            reference,
+        },
+    )
+    .await
 }
 
 pub(super) async fn complete_at(
@@ -1155,8 +1215,7 @@ pub(super) async fn complete_at(
     report_id: Uuid,
     observed: Option<aq_admission::TaskRevision>,
     recovery: Option<&super::actor::ActorPin>,
-    review: Option<Uuid>,
-    verified_squash: bool,
+    basis: CompletionBasis<'_>,
 ) -> Result<Settled> {
     let settled = |s: &AutoSettlement| match s.disposition {
         AutoDisposition::Confirmed => Settled::Completed,
@@ -1164,7 +1223,22 @@ pub(super) async fn complete_at(
         AutoDisposition::Prepared | AutoDisposition::Possible => Settled::Pending,
         AutoDisposition::Held | AutoDisposition::ReworkRequired => Settled::Stale,
     };
-    let (mut tx, r, existing, fenced) = playbook_locked(state, report_id, review.is_none()).await?;
+    let review = match basis {
+        CompletionBasis::Review(operation) => Some(operation),
+        _ => None,
+    };
+    let verified_squash = matches!(basis, CompletionBasis::Squash);
+    let admission = match basis {
+        CompletionBasis::WorkspaceTarget { identity, .. } => {
+            Some(aq_delivery::admission_holds::Task {
+                project: identity.project_id,
+                task: identity.task_id,
+            })
+        }
+        _ => None,
+    };
+    let (mut tx, r, existing, fenced) =
+        playbook_locked(state, report_id, review.is_none(), admission).await?;
     // The playbook replays an independent decision's frozen completion; it
     // never holds or prepares another one for the original result.
     if independent::recorded(&mut tx, report_id).await?.is_some() {
@@ -1189,6 +1263,52 @@ pub(super) async fn complete_at(
         return Ok(Settled::Pending);
     }
     let prior = existing.as_ref().map(status).transpose()?;
+    if let CompletionBasis::WorkspaceTarget {
+        merge, reference, ..
+    } = basis
+        && let Some(admission) = admission
+        && deliverable::guards(prior.as_ref(), fenced)
+        && prior
+            .as_ref()
+            .is_none_or(|s| s.disposition != AutoDisposition::Possible)
+    {
+        reviewed_overlap_owner_gates(&mut tx, &r).await?;
+        use aq_delivery::retained_publication as publication;
+        publication::lock_publication(&mut tx, report_id)
+            .await
+            .map_err(db)?;
+        let superseded = publication::superseded_first(&mut tx, report_id)
+            .await
+            .map_err(db)?
+            .map(|(operation, _)| operation);
+        if let Some(operation) = publication::in_flight_operation(&mut tx, report_id, superseded)
+            .await
+            .map_err(db)?
+        {
+            let reason = publication::in_flight_reason(&mut tx, operation)
+                .await
+                .map_err(db)?;
+            return Err(AppError::Conflict(reason));
+        }
+        let revision = aq_delivery::admission_holds::Revision {
+            result_id: Some(report_id),
+            pull_request: i64::try_from(merge.pull_request).ok(),
+            published_head: Some(merge.result_head.clone()),
+        };
+        let (blocked, _) = admission.gate(&mut tx, &revision, true).await.map_err(db)?;
+        if blocked {
+            return Err(AppError::Conflict(
+                "delivery admission requires an explicit release".into(),
+            ));
+        }
+        if !crate::task_workspace_delivery::home_merge_accepted(
+            state, &mut tx, &r, merge, reference,
+        )
+        .await?
+        {
+            return Ok(Settled::Pending);
+        }
+    }
     if let Some(actor) = recovery
         && prior
             .as_ref()
@@ -1289,15 +1409,7 @@ pub(super) async fn complete_at(
         else {
             return Ok(Settled::Pending);
         };
-        return Box::pin(complete_at(
-            state,
-            report_id,
-            Some(task),
-            recovery,
-            review,
-            verified_squash,
-        ))
-        .await;
+        return Box::pin(complete_at(state, report_id, Some(task), recovery, basis)).await;
     };
     let task = rebase::expected_for(&r, &observed).clone();
     let (decided_by, decision) = if managed {
@@ -1307,6 +1419,9 @@ pub(super) async fn complete_at(
     };
     let mut evidence = json!({"policy_actor": ACTOR, "decided_by": decided_by,
         "decision": decision, "report": r.receipt_artifact});
+    if let CompletionBasis::WorkspaceTarget { merge, .. } = basis {
+        evidence["workspace_target_acceptance"] = json!(merge.operation_id);
+    }
     if task != r.spec.task {
         evidence["expected_task"] = json!(task);
     }
@@ -1348,7 +1463,7 @@ pub async fn return_by_playbook(
 }
 
 async fn return_once(state: &AppState, report_id: Uuid, reason: &str) -> Result<Settled> {
-    let (mut tx, r, existing, fenced) = playbook_locked(state, report_id, true).await?;
+    let (mut tx, r, existing, fenced) = playbook_locked(state, report_id, true, None).await?;
     if reviewed_revision::receipt(&mut tx, report_id)
         .await?
         .is_some()
