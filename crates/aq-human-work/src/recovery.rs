@@ -45,6 +45,7 @@ fn action(reason: &str) -> &'static str {
     match reason {
         DRAFT_REVIEW => "review_draft_after_receipt_reconciliation",
         "upstream" => "review_prerequisite",
+        "pickup" => "verify_pickup",
         "merged_graph_version_conflict" => "review_merged_work_against_current_task_version",
         "merged_policy_review" => "review_policy_for_verified_merge",
         "replacement_project_revision_changed" => "review_project_revision",
@@ -60,7 +61,7 @@ fn action(reason: &str) -> &'static str {
     }
 }
 
-type Review = (String, String, i64, Option<i64>, Option<i64>);
+type Review = (String, String, i64, Option<i64>, Option<i64>, bool);
 
 pub async fn read(
     pool: &PgPool,
@@ -78,17 +79,6 @@ pub async fn read(
     let merged = row
         .as_ref()
         .and_then(|r| r.get::<Option<String>, _>("merged"));
-    // Match the same hold, report or stopped attempt as followthrough::holds::review.
-    // A previous escalation for this task alone conveys no current assignment.
-    let review_key = if readiness["state"] == "held" {
-        row.as_ref().map(|r| {
-            let identity: Uuid = r.get("identity");
-            let reason = merged.as_deref().unwrap_or_else(|| r.get("reason"));
-            (review_subject(project, identity, reason), reason)
-        })
-    } else {
-        draft_subject(project, readiness).map(|id| (id, DRAFT_REVIEW))
-    };
     let mut attempt = row.as_ref().and_then(|r| {
         let next = time(r.get("next_check_at_ms"))?;
         let mut value = json!({
@@ -122,11 +112,37 @@ pub async fn read(
         Some(value)
     });
     // Escalating a review does not replace a worker, delivery or owner handoff.
-    if (readiness["state"] != "held" && review_key.is_none())
-        || attempt.as_ref().is_some_and(|v| {
-            v["owner"] != "project_supervisor" || v.get("owner_decision").is_some()
-        })
+    if attempt
+        .as_ref()
+        .is_some_and(|v| v["owner"] != "project_supervisor" || v.get("owner_decision").is_some())
     {
+        return Ok(attempt);
+    }
+    let held = readiness["state"] == "held";
+    let unscheduled = held && attempt.is_none();
+    let ready_for_pickup = readiness["state"] == "ready" && attempt.is_none();
+    let hold: Option<(Uuid, String, Option<i64>)> = if unscheduled {
+        sqlx::query_as(include_str!("recovery/hold.sql"))
+            .bind(project)
+            .bind(task)
+            .fetch_optional(pool)
+            .await?
+    } else {
+        None
+    };
+    // Match the same hold, report or stopped attempt as followthrough::holds::review.
+    let review_key = if let Some((identity, reason, _)) = &hold {
+        Some((review_subject(project, *identity, reason), reason.as_str()))
+    } else if held {
+        row.as_ref().map(|r| {
+            let identity: Uuid = r.get("identity");
+            let reason = merged.as_deref().unwrap_or_else(|| r.get("reason"));
+            (review_subject(project, identity, reason), reason)
+        })
+    } else {
+        draft_subject(project, readiness).map(|id| (id, DRAFT_REVIEW))
+    };
+    if !held && review_key.is_none() && !ready_for_pickup {
         return Ok(attempt);
     }
     let review: Option<Review> = sqlx::query_as(include_str!("recovery/review_schedule.sql"))
@@ -134,9 +150,11 @@ pub async fn read(
         .bind(task.to_string())
         .bind(review_key.as_ref().map(|k| &k.0))
         .bind(review_key.as_ref().map(|k| k.1))
+        .bind(unscheduled)
+        .bind(ready_for_pickup)
         .fetch_optional(pool)
         .await?;
-    if let Some((owner, reason, ms, since, reviewed)) = review
+    if let Some((owner, reason, ms, since, reviewed, direct)) = review
         && (attempt.is_none() || merged.is_some() || owner == "global_supervisor")
         && let Some(next) = time(ms)
     {
@@ -151,6 +169,9 @@ pub async fn read(
         }
         if v.get("blocked_since").is_none() {
             stamp(v, "blocked_since", since);
+        }
+        if direct && let Some((_, _, progress)) = hold {
+            stamp(v, "last_progress_at", progress);
         }
     }
     Ok(attempt)

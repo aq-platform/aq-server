@@ -339,8 +339,14 @@ async fn global_follows_up_only_after_escalation_and_receipt() {
         .unwrap();
         tick(&pool, now).await;
         let (_, mail) = digest_wake(&pool, global, now, &mut cursor).await;
+        let body = mail.unwrap_or_default();
         assert_eq!(
-            mail.unwrap_or_default().contains(&task.to_string()),
+            body.contains("You own escalated holds through pickup"),
+            matches!(i, 6 | 13),
+            "global instruction at interval {i}"
+        );
+        assert_eq!(
+            body.contains(&task.to_string()),
             matches!(i, 6 | 13),
             "global interval {i}"
         );

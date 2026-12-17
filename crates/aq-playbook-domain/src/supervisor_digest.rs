@@ -1089,8 +1089,9 @@ pub fn render(scope: Scope, now: i64, findings: &[Finding]) -> String {
         .any(|f| matches!(f.signal, Signal::Hold | Signal::NeverStarted))
     {
         body.push_str(" Start with unresolved holds. Check task.work, the pinned result and any existing repair. Act on the cause within current approvals and budgets. Verify pickup or delivery. If blocked, identify the missing evidence or authority and the next check.");
-        if matches!(scope, Scope::Project(_)) {
-            body.push_str(" Send shared infrastructure failures to the global supervisor.");
+        match scope {
+            Scope::Project(_) => body.push_str(" Send shared infrastructure failures to the global supervisor."),
+            Scope::Global => body.push_str(" You own escalated holds through pickup. Reading or acknowledging this digest does not advance a task. If a repair made no progress, try a different authorized approach or record the exact external dependency and when to recheck it. Continue with the other holds."),
         }
     }
     // Room for the closing line about what was cut.

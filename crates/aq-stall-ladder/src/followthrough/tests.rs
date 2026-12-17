@@ -1,6 +1,7 @@
 use super::catalog::{HEAD_IN_MAIN, RETAINED_PATCH};
 use super::*;
 
+mod model;
 mod pickup;
 mod terminal;
 
@@ -1338,6 +1339,9 @@ fn protected_holds_get_bounded_review_without_retry_or_notice_loops() {
     assert!(step(&mut ledger, &obs, &p).is_empty());
     assert!(ledger.findings[&id].actions.is_empty());
     assert!(ledger.findings[&id].next_check_ms > obs.now_ms);
+    // An older ledger can name Project even after Global was notified.
+    ledger.findings.get_mut(&id).unwrap().owner = Actor::ProjectSupervisor(SERVER);
+    let mut ledger = Ledger::from_bytes(&ledger.to_bytes()).unwrap();
     obs.transitions.clear();
     obs.tasks.push(TaskView {
         project: SERVER,
@@ -1355,7 +1359,10 @@ fn protected_holds_get_bounded_review_without_retry_or_notice_loops() {
     obs.now_ms += p.pickup_ms;
     assert!(matches!(
         step(&mut ledger, &obs, &p).as_slice(),
-        [Effect::Notify { .. }]
+        [Effect::Notify {
+            to: Actor::GlobalSupervisor,
+            ..
+        }]
     ));
     obs.now_ms += p.pickup_ms;
     assert!(step(&mut ledger, &obs, &p).is_empty());
