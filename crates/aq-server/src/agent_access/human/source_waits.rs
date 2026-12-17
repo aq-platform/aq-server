@@ -59,7 +59,8 @@ pub(super) async fn refresh(
         Ok(Err(_)) => Some(SourceFailure::InvalidObservation),
         Err(_) => Some(SourceFailure::GitReadBusy),
     };
-    // Do not clear a failure for a different binding or a concurrent offer.
+    // A concurrent settings edit invalidates this observation. Let the next
+    // poll evaluate current settings without retaining a revision-change hold.
     let current = crate::project_bindings::current(state, binding.project_id).await?;
     let failure = if serde_json::to_value(&current.binding).map_err(|_| unavailable())?
         != serde_json::to_value(binding).map_err(|_| unavailable())?
@@ -68,7 +69,12 @@ pub(super) async fn refresh(
     } else {
         failure
     };
-    if let Some(reason) = failure {
+    if let Some(reason) = failure.filter(|r| {
+        !matches!(
+            r,
+            SourceFailure::BindingChanged | SourceFailure::PolicyChanged
+        )
+    }) {
         let same_reason = reason == previous;
         let next = serde_json::to_value(OfferRefusal::SourceObservation {
             reason,

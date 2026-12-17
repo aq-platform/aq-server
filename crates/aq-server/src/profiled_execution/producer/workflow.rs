@@ -1649,7 +1649,7 @@ async fn offers(
             _ => false,
         };
         let retained = retained.filter(|_| !fresh_base);
-        // Past the fence, a newer revision differs only in placement: export it again.
+        // Export retained source again under the current settings.
         let repin = (retained.as_ref().map(|r| r.token().request().clone()))
             .filter(|r| r.project_revision != compiled.frozen.project.revision);
         let mut export_owner = None;

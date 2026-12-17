@@ -316,3 +316,79 @@ async fn owner_holds_keep_their_start_time_on_claim_release_and_refuse_new_attem
         .bind(attempt).bind(task).bind(Uuid::new_v4()).execute(&mut *conn).await.unwrap();
     assert_eq!(holds::owner_gate(&mut conn, task).await.unwrap(), None);
 }
+
+#[tokio::test]
+async fn revision_holds_are_released_with_a_receipt_without_releasing_attempt_claims() {
+    // Keep the upgrade boundary in sync with the migration renumbering script.
+    const REVISION_HOLDS_FORMAT: u32 = 302;
+    let db = TestDb::create().await;
+    let pool = db.pool().await;
+    migrate_profile(&pool, REVISION_HOLDS_FORMAT - 1)
+        .await
+        .unwrap();
+    let project = Uuid::new_v4();
+    let task = Uuid::new_v4();
+    let attempt = lost_hold(&pool, project, task, false).await;
+    let comment = Uuid::new_v4();
+    sqlx::query("INSERT INTO task_holds(comment_id,task_id,attempts,project_id,reason,attempt_id,comment_body,held_at) VALUES($1,$2,1,$3,'replacement_project_revision_changed',$4,'legacy revision hold',now())")
+        .bind(comment).bind(task).bind(project).bind(attempt)
+        .execute(&pool).await.unwrap();
+    let other = Uuid::new_v4();
+    let other_attempt = lost_hold(&pool, project, other, false).await;
+    sqlx::query("INSERT INTO task_holds(comment_id,task_id,attempts,project_id,reason,attempt_id,comment_body,held_at) VALUES($1,$2,1,$3,'lineage_retry_budget_exhausted',$4,'budget hold',now())")
+        .bind(Uuid::new_v4()).bind(other).bind(project).bind(other_attempt)
+        .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO task_offer_refusals(task_id,project_id,refusal,recorded_at_ms) VALUES($1,$2,$3,1)")
+        .bind(task).bind(project)
+        .bind(json!({"code":"source_observation","reason":"binding_changed"}))
+        .execute(&pool).await.unwrap();
+    migrate_profile(&pool, REVISION_HOLDS_FORMAT).await.unwrap();
+    let refusals: i64 = sqlx::query_scalar("SELECT count(*) FROM task_offer_refusals")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(refusals, 0);
+    let source_receipts: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM task_revision_refusal_releases WHERE task_id=$1")
+            .bind(task)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(source_receipts, 1);
+    let holds: Vec<Uuid> = sqlx::query_scalar("SELECT task_id FROM task_holds_current")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(holds, [other]);
+    let receipt: (Uuid, Uuid, Uuid, String) = sqlx::query_as(
+        "SELECT comment_id,task_id,attempt_id,reason FROM task_revision_hold_releases",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        receipt,
+        (comment, task, attempt, "reevaluate_current_settings".into())
+    );
+    let claims: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM execution_attempts WHERE holds_task")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        claims, 2,
+        "stop and effect reconciliation still own claim release"
+    );
+    assert!(
+        sqlx::query("DELETE FROM task_revision_hold_releases")
+            .execute(&pool)
+            .await
+            .is_err()
+    );
+    migrate_profile(&pool, REVISION_HOLDS_FORMAT).await.unwrap();
+    let receipts: i64 = sqlx::query_scalar("SELECT count(*) FROM task_revision_hold_releases")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(receipts, 1);
+}

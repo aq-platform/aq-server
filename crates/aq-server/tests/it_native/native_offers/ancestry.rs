@@ -1067,13 +1067,11 @@ async fn delayed_main_retain(race: RetainRace) {
             "{relevant:?}"
         );
     }
-    let refusal = match race {
-        RetainRace::Unchanged | RetainRace::ExpiredObservation => None,
-        RetainRace::BindingChanged => Some("binding_changed"),
-        RetainRace::PolicyChanged => Some("policy_changed"),
-    };
-    if let Some(reason) = refusal {
-        f.check_source_refusal(reason).await;
+    if matches!(race, RetainRace::BindingChanged | RetainRace::PolicyChanged) {
+        assert!(
+            f.refusal().await.is_none(),
+            "settings races never become readiness holds"
+        );
         assert_eq!(f.affected_attempts().await, 0);
         assert!(f.operations("artifact.export").is_empty());
     } else {

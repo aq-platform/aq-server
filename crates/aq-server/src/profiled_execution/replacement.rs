@@ -172,16 +172,13 @@ async fn assess_on(
     )
 }
 
-/// Scheduling assessment against the current project binding revision. A
-/// successor reuses the predecessor's export, whose request pins the project
-/// revision it was offered under; source observation refuses any other
-/// revision. Such a lineage is reported blocked here, so one unreplaceable
-/// task cannot fail the whole poll and starve the project's other tasks.
+/// Assess replacement safety. The offer pipeline composes and selects against
+/// current settings, and fences concurrent mutations when publishing the offer.
 pub async fn assess_task_for_revision(
     state: &AppState,
     task: Uuid,
     now: u64,
-    project_revision: u64,
+    _project_revision: u64,
 ) -> Result<Assessment, AppError> {
     let assessment = assess_task(state, task, now).await?;
     if assessment
@@ -190,21 +187,7 @@ pub async fn assess_task_for_revision(
     {
         return Ok(Assessment::Blocked("closed_launch_settlement_pending"));
     }
-    if let Assessment::Blocked(code) = assessment
-        && aq_machine_control::holds::is_budget_hold(code)
-    {
-        let mut conn = state.store.pool.acquire().await.map_err(internal)?;
-        let closing = assess_on(&mut conn, task, now, assess_for_fresh_start, false).await?;
-        let fenced = sql::fence_revision(&mut *conn, closing, project_revision)
-            .await
-            .map_err(internal)?;
-        if matches!(fenced, Assessment::Blocked(aq_machine_control::fresh::HOLD)) {
-            return Ok(fenced);
-        }
-    }
-    sql::fence_revision(&state.store.pool, assessment, project_revision)
-        .await
-        .map_err(internal)
+    Ok(assessment)
 }
 /// The hold the offer path records for `task` ([`assess_task_for_revision`]), if any: why an
 /// owner retry cannot simply release it.
@@ -248,6 +231,15 @@ pub(crate) async fn override_with_retry(
     let at = (state.clock)();
     let now = u64::try_from(o.recorded_at_ms).map_err(internal)?;
     let mut tx = state.store.pool.begin().await.map_err(internal)?;
+    // Explicit mutations keep their optimistic concurrency check. A stale
+    // caller gets a conflict; scheduling never turns it into a task hold.
+    if crate::project_bindings::current_locked(&mut tx, project)
+        .await?
+        .revision
+        != project_revision
+    {
+        return Err(AppError::Conflict("project_revision_changed".into()));
+    }
     let known = (holds::is_budget_hold(code) || code == "stall_quarantined")
         && holds::has_overrides(&mut tx).await.map_err(internal)?;
     let anchored = !o.attempt_id.is_nil();
@@ -273,9 +265,6 @@ pub(crate) async fn override_with_retry(
     (o.attempt_id, o.hold_code) = (attempt, code.into());
     (holds::record_override(&mut tx, task, &o, at).await).map_err(internal)?;
     let again = assess_task_in(&mut tx, task, now).await?;
-    let again = sql::fence_revision(&mut *tx, again, project_revision)
-        .await
-        .map_err(internal)?;
     if anchored
         && again
             .replacement()
