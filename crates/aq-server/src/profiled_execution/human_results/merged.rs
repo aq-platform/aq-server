@@ -23,7 +23,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::{Postgres, Transaction};
 
-mod workspace;
+pub(super) mod workspace;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -24,18 +24,18 @@ fn home_target<'a>(plan: &'a Plan, merge: &Recorded, reference: &str) -> Option<
     })
 }
 
-pub(crate) async fn home_merge_accepted(
+pub(crate) async fn accepted_main_head(
     state: &AppState,
     tx: &mut Transaction<'_, Postgres>,
     result: &RecordedResult,
     merge: &Recorded,
     reference: &str,
-) -> Result<bool, AppError> {
+) -> Result<Option<String>, AppError> {
     let Some(plan) = load(state, tx, result).await? else {
-        return Ok(false);
+        return Ok(None);
     };
     let Some(source) = home_target(&plan, merge, reference) else {
-        return Ok(false);
+        return Ok(None);
     };
     let evidence: Option<String> = sqlx::query_scalar(
         "SELECT evidence FROM task_workspace_target_acceptance
@@ -56,7 +56,8 @@ pub(crate) async fn home_merge_accepted(
     .map_err(crate::error::db)?;
     Ok(evidence
         .and_then(|value| serde_json::from_str::<serde_json::Value>(&value).ok())
-        .is_some_and(|proof| proof["merge_sha"] == merge.merge_sha && proof["main_ci"] == "passed"))
+        .filter(|proof| proof["merge_sha"] == merge.merge_sha && proof["main_ci"] == "passed")
+        .and_then(|proof| proof["main_head"].as_str().map(str::to_owned)))
 }
 
 pub(crate) async fn accept_home_merge(

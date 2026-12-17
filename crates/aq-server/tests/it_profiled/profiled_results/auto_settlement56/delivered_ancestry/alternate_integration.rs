@@ -257,7 +257,7 @@ impl Case {
         c
     }
 
-    /// Serve `retained head..MAIN` as `later`'s history.
+    /// Serve `retained head..current main` as `later`'s history.
     fn later(&self, later: Later) {
         let main = &self.mains[match later {
             Later::Intact => "intact",
@@ -267,12 +267,13 @@ impl Case {
         let bytes = self
             .repo
             .git(&["diff", "--binary", "--full-index", &self.original, main]);
-        self.held
-            .git
-            .patches
-            .lock()
-            .unwrap()
-            .insert((self.id.head.clone(), MAIN.into()), bytes);
+        self.held.git.patches.lock().unwrap().insert(
+            (
+                self.id.head.clone(),
+                self.forge.lock().unwrap().main.clone(),
+            ),
+            bytes,
+        );
     }
 
     fn path(&self) -> String {
