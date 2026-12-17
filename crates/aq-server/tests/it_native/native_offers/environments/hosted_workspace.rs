@@ -159,6 +159,100 @@ async fn a_project_default_holds_without_same_boot_postgres_capacity() {
     assert_eq!(count, 0);
 }
 
+#[tokio::test]
+#[cfg(feature = "supervisor_full_access")]
+async fn ineligible_hosted_polls_preserve_missing_capability_until_review() {
+    use super::needs;
+    use aq_role_settings::refusals;
+    use aq_server::{agent_access::human::placement::Sweep, stall::followthrough};
+    use std::sync::atomic::Ordering;
+
+    const MISSING: &str = "environment_missing_capability";
+    let mut c = setup().await;
+    let pool = c.env.env.pool.clone();
+    let task = c.env.lineage.task_id;
+    let (node, boot) = (c.request.identity.node_id, c.request.identity.boot_id);
+    let clock = c.env.env.time.clone();
+    let since = clock.load(Ordering::SeqCst);
+    let mut sweep = Sweep::default();
+    ready(&c, json!([TEMPLATE])).await;
+    republish(&c).await;
+    needs(&c, &["python"]);
+    sweep.tick(&c.env.env.state).await.unwrap();
+    let original = refusals::shown(&pool, task).await.unwrap();
+    assert_eq!(original["code"], MISSING, "{original}");
+    assert_eq!(original["missing"], json!(["python"]), "{original}");
+    assert_eq!(original["recorded_at_ms"], since, "{original}");
+
+    Arc::make_mut(&mut c.env.env.state.config)
+        .projects
+        .hosted_git_postgres_nodes
+        .remove(&node);
+    let mut decisions = aq_server::test_support::scheduling_decisions(&mut c.env.env.state);
+    for elapsed in [1_000, 2_000] {
+        clock.store(since + elapsed, Ordering::SeqCst);
+        let reason = workspace_refused(&mut c, MISSING).await;
+        assert!(decisions().contains(&(Some(task), HOLD.to_owned())));
+        let persisted = refusals::shown(&pool, task).await;
+        assert_eq!(persisted.as_ref(), Some(&original));
+        assert_eq!(reason, original);
+        sweep.tick(&c.env.env.state).await.unwrap();
+    }
+
+    // Review is due from the original observation even though the polls are newer.
+    let due = since + 30 * 60_000 + 1;
+    clock.store(due, Ordering::SeqCst);
+    c.mode
+        .store(native_offer::READY_WITHOUT_BLOCKERS, Ordering::SeqCst);
+    crate::common::supervisor::session_token(&pool, None, due as u64 - 1).await;
+    followthrough::sweep(&c.env.env.state, &axum::Router::new())
+        .await
+        .unwrap();
+    let work = super::full_work(&c, task).await;
+    let recovery = &work["readiness"]["recovery"];
+    assert_eq!(recovery["owner"], "global_supervisor", "{work}");
+    assert_eq!(recovery["action"], "verify_environment_and_worker");
+    assert_eq!(
+        chrono::DateTime::parse_from_rfc3339(recovery["blocked_since"].as_str().unwrap())
+            .unwrap()
+            .timestamp_millis(),
+        since
+    );
+    assert!(recovery["next_check_at"].is_string(), "{work}");
+
+    // The worker can serve the edited task once its qualified boot and current
+    // reports are available. Eligibility changes without another offer poll.
+    needs(&c, &[]);
+    Arc::make_mut(&mut c.env.env.state.config)
+        .projects
+        .hosted_git_postgres_nodes
+        .insert(node, boot);
+    let response = native_offer::post(
+        &c.env.env.state,
+        &c.env.env.credential,
+        "/v1/worker/heartbeat",
+        json!({"worker_version":"fixture","protocol_version":1})
+            .to_string()
+            .into_bytes(),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    sqlx::query(
+        "UPDATE intelligence_node_snapshots SET snapshot=snapshot ||
+         jsonb_build_object('observed_at_ms',$2::bigint,'expires_at_ms',$2::bigint + 30000)
+         WHERE node_id=$1",
+    )
+    .bind(node)
+    .bind(due)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sweep.tick(&c.env.env.state).await.unwrap();
+    assert!(refusals::shown(&pool, task).await.is_none());
+    let work = super::full_work(&c, task).await;
+    assert_eq!(work["readiness"]["state"], "ready", "{work}");
+}
+
 const REPAIR: &str = include_str!("../../../../migrations/0296_hosted_postgres_identity.sql");
 const IMAGE: &str = "sha256:c98986ae16192f8e74589c8e65b45542dc99c028cb5c0d346ab83377ac1d6629";
 const REPAIRED: &str = "postgres17-canary@3";
