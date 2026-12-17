@@ -289,3 +289,27 @@ async fn scoped_upgrade_keeps_all_changes_in_the_store_transaction() {
         .unwrap();
     assert_eq!(last as u32, STATE_FORMAT_VERSION);
 }
+
+#[tokio::test]
+async fn results_feed_upgrade_starts_empty_and_reopens() {
+    use aq_server::test_support::{TestDb, migrate_profile};
+    const HIGHLIGHTS_FORMAT: u32 = 300;
+    let db = TestDb::create().await;
+    let pool = db.pool().await;
+    // The preceding schema must still attest successfully without the new
+    // profiled_result_reports index, which arrives with the highlights schema.
+    migrate_profile(&pool, HIGHLIGHTS_FORMAT - 1).await.unwrap();
+    migrate_profile(&pool, HIGHLIGHTS_FORMAT).await.unwrap();
+    migrate_profile(&pool, HIGHLIGHTS_FORMAT).await.unwrap();
+    let cards: i64 = sqlx::query_scalar("SELECT count(*) FROM result_highlights")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(cards, 0);
+    // Startup must continue to attest the index used by the per-attempt feed.
+    sqlx::query("DROP INDEX result_reports_supersedes")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(migrate_profile(&pool, HIGHLIGHTS_FORMAT).await.is_err());
+}
