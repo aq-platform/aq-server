@@ -31,6 +31,15 @@ async fn post(
 
 #[tokio::test]
 async fn receipt_inventory_reads_real_phase_wire_and_separate_release_facts() {
+    on_heap(|| inventory_case(false)).await;
+}
+
+#[tokio::test]
+async fn receipt_inventory_matches_only_an_unchanged_reports_own_prepared_head() {
+    on_heap(|| inventory_case(true)).await;
+}
+
+async fn inventory_case(unchanged: bool) {
     use aq_admission::Digest;
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     let f = Box::pin(terminal::prepared_terminal()).await;
@@ -68,11 +77,20 @@ async fn receipt_inventory_reads_real_phase_wire_and_separate_release_facts() {
         binding: binding.clone(),
         report_id: Uuid::new_v4(),
         supersedes: None,
-        outcome: ProcessOutcome::Success,
+        outcome: if unchanged {
+            ProcessOutcome::Failed
+        } else {
+            ProcessOutcome::Success
+        },
         stop: stop.original.evidence.clone(),
         source_receipt_ids: vec![],
         pending_effect_ids: vec![],
-        conclusion: Label::new("Inventory fixture result").unwrap(),
+        conclusion: Label::new(if unchanged {
+            "Outcome: blocked; Changes: none; Copied: none; No browser"
+        } else {
+            "Inventory fixture result"
+        })
+        .unwrap(),
     };
     let result_digest = Digest::of(&serde_json::to_vec(&report).unwrap());
     let req = json!({"contract":"receipt-inventory-v2","machine_id":"inventory-fixture","node_id":node_id,
@@ -129,8 +147,8 @@ async fn receipt_inventory_reads_real_phase_wire_and_separate_release_facts() {
             .fetch_one(&env.pool)
             .await
             .unwrap();
-    sqlx::query("INSERT INTO delivery_git_grants(attempt_id,repository_id,base,task_ref) VALUES($1,$2,$3,$4)")
-        .bind(binding.attempt_id).bind(Uuid::new_v4()).bind("1".repeat(40)).bind(format!("refs/heads/aq/{task_id}"))
+    sqlx::query("INSERT INTO delivery_git_grants(attempt_id,repository_id,base,task_ref,lease) VALUES($1,$2,$3,$4,$5)")
+        .bind(binding.attempt_id).bind(Uuid::new_v4()).bind("1".repeat(40)).bind(format!("refs/heads/aq/{task_id}")).bind("2".repeat(40))
         .execute(&env.pool).await.unwrap();
     let auth = terminal::auth(&f).await;
     on_heap(|| results::record(&env.state, &auth, &report))
@@ -140,6 +158,27 @@ async fn receipt_inventory_reads_real_phase_wire_and_separate_release_facts() {
     assert_eq!(done["status"], "complete");
     assert_eq!(done["handoff"]["state"], "delivered");
     assert_eq!(done, inventory(&app, &env.credential, &req).await);
+    let mut pushed = req.clone();
+    pushed["items"][0]["result"]["pushed_ref"] = json!(format!("refs/heads/aq/{task_id}"));
+    pushed["items"][0]["result"]["pushed_head"] = json!("2".repeat(40));
+    let matching = inventory(&app, &env.credential, &pushed).await;
+    if unchanged {
+        assert_eq!(matching, done);
+    } else {
+        assert_eq!(matching["refusal"], "digest_mismatch");
+    }
+    for (key, value) in [
+        ("pushed_ref", json!("refs/heads/other")),
+        ("pushed_head", json!("1".repeat(40))),
+        ("body_digest", json!(Digest::of(b"modified"))),
+    ] {
+        let mut bad = pushed.clone();
+        bad["items"][0]["result"][key] = value;
+        assert_eq!(
+            inventory(&app, &env.credential, &bad).await["refusal"],
+            "digest_mismatch"
+        );
+    }
     let mut wrong_head = req.clone();
     wrong_head["items"][0]["result"]["report_id"] = json!(Uuid::new_v4());
     assert_eq!(
