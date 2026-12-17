@@ -319,7 +319,7 @@ async fn owner_holds_keep_their_start_time_on_claim_release_and_refuse_new_attem
 
 #[tokio::test]
 async fn revision_holds_are_released_with_a_receipt_without_releasing_attempt_claims() {
-    const RELEASE_REVISION_HOLDS_FORMAT: u32 = 301;
+    const RELEASE_REVISION_HOLDS_FORMAT: u32 = 302;
     let db = TestDb::create().await;
     let pool = db.pool().await;
     migrate_profile(&pool, RELEASE_REVISION_HOLDS_FORMAT - 1)
