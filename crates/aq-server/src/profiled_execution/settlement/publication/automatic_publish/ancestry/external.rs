@@ -90,6 +90,7 @@ pub(crate) async fn settle_external(
         &frozen.git,
         &frozen.original_head,
         &q.published_head,
+        None,
     )
     .await?
     {

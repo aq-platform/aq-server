@@ -43,6 +43,9 @@ pub(crate) struct Decision {
     pub delivered_head: String,
     pub commands: Vec<CiCommand>,
     pub acceptance: BTreeMap<String, String>,
+    // Preserve the request digest for decisions recorded before path review.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reviewed_paths: BTreeMap<String, String>,
     pub reason: String,
 }
 
@@ -64,6 +67,7 @@ impl Decision {
             || !has_evidence(&self.reason)
             || self.acceptance.is_empty()
             || self.acceptance.len() > 32
+            || self.reviewed_paths.values().any(|text| !has_evidence(text))
         {
             return Err(AppError::BadRequest(
                 "a fresh operation ID, the exact attempt and generation, the task version, three exact commit IDs, executed CI commands, criterion evidence and a reason are required".into(),
@@ -472,10 +476,14 @@ pub(crate) async fn accept(
         d.delivered_head.as_str(),
         d.published_head.as_str(),
     );
-    let change =
-        super::super::publication::ancestry::verify_delivered_change(state, &frozen.git(), range)
-            .await?
-            .map_err(|(reason, detail)| refused(&format!("{reason}: {detail}")))?;
+    let change = super::super::publication::ancestry::verify_delivered_change(
+        state,
+        &frozen.git(),
+        range,
+        &d.reviewed_paths,
+    )
+    .await?
+    .map_err(|(reason, detail)| refused(&format!("{reason}: {detail}")))?;
     let observed = observe_reviewed_overlap_task(state, &r).await?;
     if observed.version != d.task_version {
         return Err(refused(&format!(
