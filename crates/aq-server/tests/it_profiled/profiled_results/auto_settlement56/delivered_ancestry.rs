@@ -1374,3 +1374,5 @@ mod external_settlement;
 mod path_proof;
 #[path = "delivered_ancestry/squash.rs"]
 mod squash;
+#[path = "delivered_ancestry/stale_publication.rs"]
+mod stale_publication;
