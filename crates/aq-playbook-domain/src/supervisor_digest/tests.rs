@@ -1214,3 +1214,59 @@ fn global_holds_reach_the_supervisor_before_long_failure_history() {
     assert!(!body.contains("Send shared infrastructure failures to the global supervisor"));
     assert!(body.len() <= SUPERVISOR_MESSAGE_BYTES);
 }
+
+#[test]
+fn global_digest_puts_a_complete_pinned_read_in_the_inline_prefix() {
+    let report = PolicyReport::new(R, id(91), &"b".repeat(64), None);
+    let read = report.read.clone();
+    let mut holds: Vec<_> = (1..=40)
+        .map(|n| Hold {
+            project: R,
+            task: id(n),
+            attempt: id(100 + n),
+            reason: if n <= 20 {
+                "lineage_retry_budget_exhausted".into()
+            } else {
+                "policy".into()
+            },
+            cause: None,
+            report: None,
+            since_ms: NOW - MINUTE_MS,
+        })
+        .collect();
+    holds.push(Hold {
+        project: R,
+        task: id(41),
+        attempt: id(141),
+        reason: "policy".into(),
+        cause: None,
+        report: Some(report),
+        since_ms: NOW,
+    });
+    let sources = Sources { holds, ..sources() };
+    let body = render(Scope::Global, NOW, &global(&sources));
+    let read_start = body.find(&read).unwrap();
+    let prefix = serde_json::to_string(&body[..read_start + read.len()]).unwrap();
+    // The controller counts JSON escapes against the available inline body bytes.
+    assert!(prefix.len() <= 1400, "read ends at byte {}", prefix.len());
+    assert_eq!(body.matches(&read).count(), 1);
+    assert!(read_start < body.find("lineage_retry_budget_exhausted").unwrap());
+    assert_eq!(body.matches("\n\nHolds:").count(), 1);
+    assert_eq!(body.matches("\npolicy (21):").count(), 1);
+    assert_eq!(
+        body.matches("\nlineage_retry_budget_exhausted (20):")
+            .count(),
+        1
+    );
+    for n in 1..=41 {
+        assert_eq!(
+            body.matches(&format!("\n- task {}, attempt ", id(n)))
+                .count(),
+            1
+        );
+    }
+
+    let scope = Scope::Project(R);
+    let project = render(scope, NOW, &compose(scope, NOW, &settings(), &sources));
+    assert!(project.find("lineage_retry_budget_exhausted").unwrap() < project.find(&read).unwrap());
+}
