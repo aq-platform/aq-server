@@ -275,26 +275,37 @@ async fn verify_survival(
         repository_id: git.repository_id,
         binding_generation: git.binding_generation,
     };
-    let read = |base: &str, target: &str| {
-        let (base, target) = (base.to_owned(), target.to_owned());
-        async move {
-            let range = CommitRange {
-                base: &base,
-                target: &target,
-            };
-            diff_patch::read(socket, repository, range, MAX_PATCH_BYTES).await
-        }
+    let range = CommitRange {
+        base,
+        target: original_head,
     };
-    let original = read(base, original_head).await;
+    // For independent delivery, exact tree entries can prove the entire
+    // change survived without materializing binary patches. Keep the normal
+    // patch and overlap review for any inconclusive or contested comparison.
+    if review.is_some_and(BTreeMap::is_empty)
+        && let Ok(Some(proof)) =
+            diff_patch::unchanged_paths(socket, repository, range, published_head).await
+    {
+        return Ok(Verdict::Delivered {
+            patches: json!({"later_path_proof":proof}),
+        });
+    }
+    let original = diff_patch::read(socket, repository, range, MAX_PATCH_BYTES).await;
     let later = if integrated_head == published_head {
         Ok(None)
     } else {
-        read(integrated_head, published_head).await.map(Some)
+        let later = CommitRange {
+            base: integrated_head,
+            target: published_head,
+        };
+        diff_patch::read(socket, repository, later, MAX_PATCH_BYTES)
+            .await
+            .map(Some)
     };
     let (original, later) = match (original, later) {
         (Ok(original), Ok(later)) => (original, later),
-        (Ok(original), Err(PatchError::LimitExceeded { .. })) => {
-            return match diff_patch::unchanged_paths(socket, repository, &original, published_head)
+        (Ok(original), Err(PatchError::LimitExceeded { .. })) if !original.bytes.is_empty() => {
+            return match diff_patch::unchanged_paths(socket, repository, range, published_head)
                 .await
             {
                 Ok(Some(proof)) => Ok(Verdict::Delivered {
