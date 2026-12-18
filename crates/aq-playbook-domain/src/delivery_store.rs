@@ -831,6 +831,7 @@ async fn recover_held_delivery(
             // and the playbook's merge records that merge's evidence and completes the task.
             match commands.pull_request_at(&target, pr, accepted).await {
                 Ok(Some(seen)) if seen.state == aq_delivery::PullRequestState::Merged => {
+                    aq_delivery::commands::record_queue(db, project, pr, None, now_ms, 0).await;
                     return Ok(true);
                 }
                 // Seen open and unmerged since the hold: an owner retry may replace it
@@ -838,8 +839,12 @@ async fn recover_held_delivery(
                 Ok(Some(seen)) if seen.state == aq_delivery::PullRequestState::Open => {
                     sqlx::query("UPDATE delivery_pull_requests SET state='open',updated_at_ms=$3 WHERE task_id=$1 AND number=$2")
                         .bind(task).bind(pr as i64).bind(now_ms).execute(&mut *db).await?;
+                    if row.get::<bool, _>("manually_removed") {
+                        commands.observe_held_queue(db, project, &target, &seen, now_ms, limits.decision_repeat_ms).await;
+                    }
                 }
-                _ => {}
+                Ok(_) => aq_delivery::commands::record_queue(db, project, pr, None, now_ms, 0).await,
+                Err(_) => {}
             }
             if row.get::<bool, _>("queue_gate") || row.get::<bool, _>("manually_removed") {
                 return Ok(false);

@@ -25,6 +25,7 @@ mod renumber;
 pub mod repair;
 mod work_observation;
 pub use renumber::{RENUMBER_TIMEOUT, RenumberScope};
+pub use work_observation::record_queue;
 mod requeue;
 mod retired;
 pub use retired::{REFUSAL_HOLD, RetiredPullRequest, finished_elsewhere, retirement};
