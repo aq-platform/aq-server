@@ -1448,6 +1448,7 @@ async fn offers(
         if workspace.read_only_git {
             let environment = crate::task_workspace_resume::hosted_environment(
                 &record.binding.allowed_environments,
+                &metadata,
             );
             if record
                 .binding
