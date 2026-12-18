@@ -61,6 +61,101 @@
       }
     },
     {
+      "name": "checkpoint coverage with causes",
+      "request": {
+        "protocol_version": 1,
+        "operation": "source.lfs_checkpoint",
+        "repository_id": "33333333-3333-4333-8333-333333333333",
+        "expected_binding_generation": 1,
+        "params": {
+          "checkpoint": {
+            "attempt_id": "11111111-1111-4111-8111-111111111111",
+            "operation_id": "22222222-2222-4222-8222-222222222222",
+            "task_ref": "refs/heads/aq/44444444-4444-4444-8444-444444444444",
+            "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          }
+        },
+        "deadline_ms": 5000
+      },
+      "reply": {
+        "protocol_version": 1,
+        "ok": true,
+        "result": {
+          "checkpoint": {
+            "attempt_id": "11111111-1111-4111-8111-111111111111",
+            "operation_id": "22222222-2222-4222-8222-222222222222",
+            "task_ref": "refs/heads/aq/44444444-4444-4444-8444-444444444444",
+            "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "missing": [
+            {
+              "sha256": "fbbab289f7f94b25736c58be46a994c441fd02552cc6022352e3d86d2fab7c83",
+              "size": 1048576
+            },
+            {
+              "sha256": "1b9c85b5c8df1a268097a1025205d65da5b1c0511bb8d8a5c0d4df0a0405c926",
+              "size": 1048586
+            }
+          ],
+          "objects": [
+            {
+              "sha256": "fbbab289f7f94b25736c58be46a994c441fd02552cc6022352e3d86d2fab7c83",
+              "size": 1048576
+            },
+            {
+              "sha256": "1b9c85b5c8df1a268097a1025205d65da5b1c0511bb8d8a5c0d4df0a0405c926",
+              "size": 1048586
+            }
+          ],
+          "failures": [
+            {
+              "sha256": "1b9c85b5c8df1a268097a1025205d65da5b1c0511bb8d8a5c0d4df0a0405c926",
+              "size": 1048586,
+              "cause": "corrupt"
+            },
+            {
+              "sha256": "fbbab289f7f94b25736c58be46a994c441fd02552cc6022352e3d86d2fab7c83",
+              "size": 1048576,
+              "cause": "denied"
+            }
+          ]
+        }
+      },
+      "note": "At acknowledgement the peer states why a range object is not verified centrally: a central copy that failed size or SHA-256 verification is corrupt, an object the repository's central credential profile may not read is denied. Every failure is also listed in missing; a missing object without a failure is missing."
+    },
+    {
+      "name": "binding generation changed",
+      "request": {
+        "protocol_version": 1,
+        "operation": "source.lfs_checkpoint",
+        "repository_id": "33333333-3333-4333-8333-333333333333",
+        "expected_binding_generation": 1,
+        "params": {
+          "checkpoint": {
+            "attempt_id": "11111111-1111-4111-8111-111111111111",
+            "operation_id": "22222222-2222-4222-8222-222222222222",
+            "task_ref": "refs/heads/aq/44444444-4444-4444-8444-444444444444",
+            "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          }
+        },
+        "deadline_ms": 5000
+      },
+      "reply": {
+        "protocol_version": 1,
+        "ok": false,
+        "error": {
+          "code": "binding_generation_mismatch",
+          "message": "the repository binding changed",
+          "details": {},
+          "retry": "refresh_inputs"
+        }
+      },
+      "note": "The central binding moved past the expected generation. The server refuses acknowledgement naming the repository, generation, range and checkpoint operation, and keeps the receipt and the pushed work."
+    },
+    {
       "name": "checkpoint upload",
       "request": {
         "protocol_version": 1,
@@ -134,6 +229,44 @@
           ]
         }
       }
+    },
+    {
+      "name": "retained revision object",
+      "request": {
+        "protocol_version": 1,
+        "operation": "source.lfs_object",
+        "repository_id": "33333333-3333-4333-8333-333333333333",
+        "expected_binding_generation": 1,
+        "params": {
+          "sha256": "1b9c85b5c8df1a268097a1025205d65da5b1c0511bb8d8a5c0d4df0a0405c926",
+          "size": 1048586,
+          "checkpoint": {
+            "attempt_id": "11111111-1111-4111-8111-111111111111",
+            "operation_id": "22222222-2222-4222-8222-222222222222",
+            "task_ref": "refs/heads/aq/44444444-4444-4444-8444-444444444444",
+            "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          }
+        },
+        "deadline_ms": 5000
+      },
+      "body": "exactly size raw object bytes after the reply line, then EOF",
+      "reply": {
+        "protocol_version": 1,
+        "ok": true,
+        "result": {
+          "checkpoint": {
+            "attempt_id": "11111111-1111-4111-8111-111111111111",
+            "operation_id": "22222222-2222-4222-8222-222222222222",
+            "task_ref": "refs/heads/aq/44444444-4444-4444-8444-444444444444",
+            "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "sha256": "1b9c85b5c8df1a268097a1025205d65da5b1c0511bb8d8a5c0d4df0a0405c926",
+          "size": 1048586
+        }
+      },
+      "note": "A successor or backup restore reads an object of a retained checkpoint receipt's exact range (a reverted intermediate revision included) from central custody. The peer verifies the range and object membership itself and never contacts the upstream for it."
     }
   ],
   "http": [
