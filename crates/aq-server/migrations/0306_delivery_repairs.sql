@@ -27,4 +27,4 @@ ALTER TABLE delivery_branch_refreshes ADD COLUMN repair_head TEXT
     CHECK (repair_head ~ '^[0-9a-f]{40}$');
 ALTER TABLE delivery_pull_requests ADD COLUMN repair_checked_at_ms BIGINT NOT NULL DEFAULT 0;
 
-UPDATE meta SET value='305' WHERE key='state_format_version';
+UPDATE meta SET value='306' WHERE key='state_format_version';

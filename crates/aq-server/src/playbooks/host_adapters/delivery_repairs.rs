@@ -44,7 +44,7 @@ struct Repair {
 pub(crate) fn supported(_state: &crate::AppState) -> bool {
     #[cfg(feature = "test-support")]
     {
-        const FORMAT: u32 = 305;
+        const FORMAT: u32 = 306;
         if _state.store.fixture_profile.is_some_and(|v| v < FORMAT) {
             return false;
         }
