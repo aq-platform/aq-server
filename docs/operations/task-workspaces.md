@@ -111,6 +111,16 @@ same boot.
 AQ holds tasks with `hosted_workspace_capacity_unavailable` while these
 requirements cannot be met.
 
+A poll from a node lacking one of these components records a poll decision
+naming it, for example `hosted_workspace_node_not_qualified` or
+`hosted_workspace_template_not_ready_on_boot`. For a retried task, that poll
+records the hold only when no other node is admitted. Admission reserves no
+slot. `task.admission.inspect` reports each node's `available_slots` from its
+latest polls. It reports `hosted_workspace_no_idle_slot` when every admitted
+node is busy. In that case, wait for a slot or add a qualified node instead of
+changing qualification. See
+`docs/investigations/hosted-workspace-placement-refusal.md`.
+
 ### Resolve a PostgreSQL environment identity conflict
 
 An offer held with `hosted_environment_identity_conflict` references a
