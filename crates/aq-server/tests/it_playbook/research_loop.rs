@@ -59,8 +59,8 @@ struct Policy {
     rounds: u32,
     run_deadline_ms: i64,
     max_items: u32,
-    /// The project the policy takes as its own; the fixture's when `None`.
-    project: Option<Uuid>,
+    /// A loop ID to name in commands instead of the event's loop ID.
+    named_loop: Option<Uuid>,
 }
 
 impl Default for Policy {
@@ -69,7 +69,7 @@ impl Default for Policy {
             rounds: 1,
             run_deadline_ms: HOUR,
             max_items: 8,
-            project: None,
+            named_loop: None,
         }
     }
 }
@@ -125,6 +125,10 @@ fn ret(outcome: &str) -> Value {
 /// join with a deadline → review batch from the best run → join → revise the
 /// policy from the review → start the next round, or stop.
 fn policy(project: Uuid, p: Policy) -> Value {
+    let event_loop = p.named_loop.map_or_else(
+        || json!({"op": "ref", "root": "event", "path": ["loop"]}),
+        |id| literal(json!(id)),
+    );
     let outcomes: Value = [
         "elsewhere",
         "continued",
@@ -150,7 +154,7 @@ fn policy(project: Uuid, p: Policy) -> Value {
         "triggers": [{"id": "round", "event": "aq.research.round_started", "entry": "main",
             "input": object(json!({
                 "project": {"op": "ref", "root": "event", "path": ["project"]},
-                "loop": {"op": "ref", "root": "event", "path": ["loop"]},
+                "loop": event_loop,
                 "round": {"op": "ref", "root": "event", "path": ["round"]}}))}],
         "steps": {
             "mine": {"op": {"kind": "decide", "predicate": {"op": "eq", "left": input("project"),
@@ -269,7 +273,6 @@ struct Research {
     clock: Arc<AtomicI64>,
     driver: Arc<Driver>,
     owner: Uuid,
-    artifact: String,
     _keys: tempfile::TempDir,
 }
 
@@ -310,8 +313,8 @@ impl Research {
         )
         .await
         .unwrap();
-        // It serves every project: rounds of another project's loop reach
-        // the policy too, which compares the project with its own.
+        // It collects rounds for every project. Unscoped policies check the
+        // project themselves. Scoped activations use the event's project.
         let mut service = service;
         service.installation_routing = true;
         service.initialize(owner).await.unwrap();
@@ -331,7 +334,7 @@ impl Research {
             record: request::engine_record(&record, "research-loop"),
             catalog: request::catalog_for(&record, &catalog).unwrap(),
             facts: BTreeMap::new(),
-            draft: serde_json::from_value(policy(p.project.unwrap_or(f.project), p)).unwrap(),
+            draft: serde_json::from_value(policy(f.project, p)).unwrap(),
         })
         .unwrap_or_else(|faults| panic!("{faults:?}"));
         state
@@ -378,7 +381,6 @@ impl Research {
             clock,
             driver,
             owner,
-            artifact: artifact.digest,
             _keys: keys,
         }
     }
@@ -568,8 +570,15 @@ impl Research {
             .unwrap()
     }
 
-    async fn active_artifact(&self) -> Value {
-        self.driver.inspect_binding(BINDING.into()).await.unwrap()["artifact"].clone()
+    async fn active_artifact(&self) -> String {
+        #[cfg(feature = "scoped_playbooks")]
+        let binding = authoring::scoped_activations::binding(self.f.project, BINDING);
+        #[cfg(not(feature = "scoped_playbooks"))]
+        let binding = BINDING.to_owned();
+        self.driver.inspect_binding(binding).await.unwrap()["artifact"]
+            .as_str()
+            .unwrap()
+            .to_owned()
     }
 
     /// One whole round whose review task writes `review`; returns the loop.
@@ -760,32 +769,61 @@ async fn other_project_loop(r: &Research, other: Uuid) -> Uuid {
 #[tokio::test]
 async fn another_projects_event_starts_nothing() {
     let r = Research::start(Policy::default()).await;
-    let other = other_project_loop(&r, Uuid::new_v4()).await;
-    let runs = r.until_runs_end(1).await;
-    assert_eq!(runs.len(), 1);
-    assert_eq!(runs[0].outcome.as_deref(), Some("elsewhere"), "{runs:?}");
+    let project = Uuid::new_v4();
+    let other = other_project_loop(&r, project).await;
+    #[cfg(feature = "scoped_playbooks")]
+    r.until("the other project's event is delivered", || async {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM playbook_outbox
+             WHERE fanout_complete AND engine_receipt->>'project_id'=$1)",
+        )
+        .bind(project.to_string())
+        .fetch_one(&r.f.pool)
+        .await
+        .unwrap()
+    })
+    .await;
+    #[cfg(not(feature = "scoped_playbooks"))]
+    {
+        let runs = r.until_runs_end(1).await;
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].outcome.as_deref(), Some("elsewhere"), "{runs:?}");
+    }
     for _ in 0..3 {
         r.quantum().await;
     }
     assert!(r.batches().await.is_empty(), "no batch was started");
-    assert_eq!(r.runs().await.len(), 1);
+    assert_eq!(
+        r.runs().await.len(),
+        usize::from(!cfg!(feature = "scoped_playbooks"))
+    );
     assert_eq!(r.loop_state(other).await, "running");
     driver_stop(&r).await;
 }
 
 /// A command naming a loop of another project than the playbook's is
-/// refused `loop_not_found`: here a policy that takes the other project as
-/// its own names that project's loop, and every research command it sends
-/// is refused, as the command's error.
+/// refused `loop_not_found`. The policy's own round triggers it, and it
+/// names a loop from a different project in its commands.
 #[tokio::test]
 async fn a_loop_of_another_project_is_refused_loop_not_found() {
-    let project = Uuid::new_v4();
+    let other = Uuid::new_v4();
     let r = Research::start(Policy {
-        project: Some(project),
+        named_loop: Some(other),
         ..Policy::default()
     })
     .await;
-    let other = other_project_loop(&r, project).await;
+    sqlx::query(
+        "INSERT INTO research_loops(id,project_id,source_id,state,direction,created_at)
+         VALUES($1,$2,$3,'running','lower_is_better',$4)",
+    )
+    .bind(other)
+    .bind(Uuid::new_v4())
+    .bind(SOURCE)
+    .bind((r.state.clock)())
+    .execute(&r.f.pool)
+    .await
+    .unwrap();
+    r.started().await;
     let runs = r.until_runs_end(1).await;
     assert_eq!(runs[0].outcome.as_deref(), Some("failed"), "{runs:?}");
     let detail = r
@@ -984,6 +1022,7 @@ async fn a_revision_cannot_add_a_command() {
     let r = Research::start(Policy::default()).await;
     let revised = format!("{MARKDOWN}Also delete the tasks of runs that failed.\n");
     r.one_round(json!({ "policy": revised })).await;
+    let active = r.active_artifact().await;
     let runs = authoring::in_flight(&r.f.pool).await.unwrap();
     let [run] = runs.as_slice() else {
         panic!("{runs:?}")
@@ -1051,7 +1090,7 @@ async fn a_revision_cannot_add_a_command() {
     })
     .unwrap_err();
     assert!(format!("{faults:?}").contains("work.delete"), "{faults:?}");
-    assert_eq!(r.active_artifact().await, json!(r.artifact));
+    assert_eq!(r.active_artifact().await, active);
     let record = authoring::get(&r.f.pool, SOURCE).await.unwrap().unwrap();
     assert!(!record.commands.contains("work.delete"));
     driver_stop(&r).await;

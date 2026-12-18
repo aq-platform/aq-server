@@ -62,4 +62,4 @@ CREATE TABLE research_rounds (
 );
 CREATE INDEX research_rounds_unannounced ON research_rounds (requested_at) WHERE announced_at IS NULL;
 
-UPDATE meta SET value='305' WHERE key='state_format_version';
+UPDATE meta SET value='307' WHERE key='state_format_version';
