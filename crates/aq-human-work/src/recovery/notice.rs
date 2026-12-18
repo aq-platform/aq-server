@@ -72,7 +72,7 @@ pub fn action(blocker: &str, delivery: bool) -> Option<Action> {
         "delivery_policy_held" => (
             "project_supervisor",
             "review_delivery_policy",
-            "Check the retained result, pull request, required checks and delivery decision. Reconcile the existing publication or identify the exact outstanding policy decision. Preserve the claim and approvals. Do not start a new attempt.",
+            "Review task.work, the retained result and any decisions. Reconcile any existing publication or repair first. For a stopped failure with verified saved work and a clear way forward, use task.retry within existing authority and budgets. Verify pickup with attempt.activity. Respect cancellation and provider safeguards. Escalate only the specific missing evidence or authority.",
         ),
         code if holds::is_budget_hold(code) => (
             "project_supervisor",
@@ -90,4 +90,29 @@ pub fn action(blocker: &str, delivery: bool) -> Option<Action> {
         name,
         request,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::action;
+
+    #[test]
+    fn policy_review_points_to_retained_work_without_granting_a_retry() {
+        let policy = action("delivery_policy_held", false).unwrap();
+        assert_eq!(policy.owner, "project_supervisor");
+        assert_eq!(policy.name, "review_delivery_policy");
+        assert!(policy.request.contains("task.retry"));
+        for blocker in [
+            "missed_source_handoff",
+            "replacement_effects_unreconciled",
+            "replacement_delivery_effects_pending",
+        ] {
+            assert!(
+                !action(blocker, false)
+                    .unwrap()
+                    .request
+                    .contains("task.retry")
+            );
+        }
+    }
 }
