@@ -106,8 +106,9 @@ recording its result head for resume.
 
 `workspaces::extensions::tests` pins issue/resume JSON, independent capabilities,
 substitution rejection, large inventories, chunked transfer, and disposable Git
-history. It constructs LFS pointer blobs directly (git-lfs is unavailable in the
-sandbox), comparing the asset bytes with `sha256sum` independently. The native
+history. It constructs LFS pointer blobs directly and checks the asset bytes
+with `sha256sum`. When Git LFS is installed, the same test checks its clean
+filter output against those pointers. The native
 initial-grant source inventory tests run publication, preparation, authenticated
 transfer, checkpoint upload, return replanning and renewal over disposable PostgreSQL state. Existing hosted-workspace
 and workspace handoff tests cover services and ordinary sibling views. Protected

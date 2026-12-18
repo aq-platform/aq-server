@@ -433,6 +433,10 @@ fn disposable_lfs_pointer_length_digest_and_history_are_exact() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
     git(dir, &["init", "-b", "main"], None);
+    let has_lfs = Command::new("git")
+        .args(["lfs", "version"])
+        .output()
+        .is_ok_and(|output| output.status.success());
     std::fs::create_dir(dir.join("design")).unwrap();
     std::fs::write(
         dir.join("design/.gitattributes"),
@@ -461,6 +465,14 @@ fn disposable_lfs_pointer_length_digest_and_history_are_exact() {
             "version https://git-lfs.github.com/spec/v1\noid sha256:{digest}\nsize {}\n",
             bytes.len()
         );
+        if has_lfs {
+            let cleaned = git(
+                dir,
+                &["lfs", "clean", "--", "design/brand logo.bin"],
+                Some(&bytes),
+            );
+            assert_eq!(cleaned, pointer.trim_end());
+        }
         let blob = git(
             dir,
             &["hash-object", "-w", "--stdin"],

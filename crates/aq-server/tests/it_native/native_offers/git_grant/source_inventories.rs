@@ -734,6 +734,42 @@ async fn returned_grant_replans_after_main_introduces_lfs_and_keeps_returned_wor
         grant(&c).await.unwrap().original.grant.grant_id,
         prepared.original.grant.grant_id
     );
+
+    let source = format!("/v1/git/grants/{attempt}/workspaces/lfs/{repository}");
+    let manifest_sha256 = descriptor["manifest_sha256"].as_str().unwrap();
+    let manifest = format!("{source}/{manifest_sha256}");
+    let object_sha256 = Digest::of(&asset);
+    let object = format!(
+        "{source}/{}/object?binding_generation=1&checkout_head={merged}&size={}",
+        object_sha256.as_str(),
+        asset.len()
+    );
+    let update_main = |head| git(&bare, &["update-ref", "refs/heads/main", head]);
+    for expected_reads in 0..=1 {
+        update_main(&merged);
+        for path in [&manifest, &object] {
+            let (status, body) = get(&c.case, path).await;
+            assert_eq!(status, 409, "{}", String::from_utf8_lossy(&body));
+            let refusal: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(refusal["error"], "workspace_source_unavailable");
+        }
+        assert_eq!(
+            c.case
+                .lfs_peer
+                .reads
+                .load(std::sync::atomic::Ordering::SeqCst),
+            expected_reads
+        );
+        if expected_reads == 0 {
+            update_main(&upstream);
+            let (status, bytes) = get(&c.case, &manifest).await;
+            assert_eq!(status, 200);
+            assert_eq!(Digest::of(&bytes).as_str(), manifest_sha256);
+            let (status, bytes) = get(&c.case, &object).await;
+            assert_eq!(status, 200);
+            assert_eq!(bytes, asset);
+        }
+    }
 }
 
 #[tokio::test]

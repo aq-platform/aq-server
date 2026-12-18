@@ -81,6 +81,18 @@ pub(super) async fn current(
     node: &AuthenticatedNode,
     attempt: Uuid,
 ) -> Result<Plan, AppError> {
+    let plan = current_authority(state, node, attempt).await?;
+    if let Some(returned) = &plan.returned {
+        returned.verify(state).await?;
+    }
+    Ok(plan)
+}
+
+async fn current_authority(
+    state: &AppState,
+    node: &AuthenticatedNode,
+    attempt: Uuid,
+) -> Result<Plan, AppError> {
     let mut tx = state.store.pool.begin().await.map_err(crate::error::db)?;
     crate::worker_api::lock_current_node(&mut tx, node).await?;
     let plan = fence_locked(state, &mut tx, attempt, node.id()).await?;
@@ -188,7 +200,12 @@ pub(in super::super) async fn transfer(
                     return Ok(None);
                 };
                 let bytes = stream.read().await?;
-                if current(&state, &node, attempt).await.ok().as_ref() != Some(&plan) {
+                if current_authority(&state, &node, attempt)
+                    .await
+                    .ok()
+                    .as_ref()
+                    != Some(&plan)
+                {
                     return Err(io::Error::other("workspace source authority changed"));
                 }
                 let next = (stream.remaining > 0).then_some(stream);
