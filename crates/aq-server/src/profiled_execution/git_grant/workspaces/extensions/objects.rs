@@ -66,6 +66,68 @@ impl Plan {
         }
         Ok(bytes)
     }
+
+    /// Before a parent is acknowledged, confirm that central storage holds
+    /// every object of each admitted inventory (base, read-only siblings and
+    /// pinned children) and record one custody receipt per exact manifest.
+    /// Verified bytes are reused; each source keeps its own receipt.
+    pub(crate) async fn retain_inventories(
+        &self,
+        state: &AppState,
+        attempt: Uuid,
+    ) -> Result<(), AppError> {
+        use crate::source_retention::lfs as custody;
+        for descriptor in self.manifests() {
+            let fence = custody::fence(&state.store.pool).await?;
+            let (_, m) = manifest(state, descriptor).await?;
+            let request = serde_json::to_value(descriptor).map_err(|_| AppError::Internal)?;
+            let failure = lfs::check(command_socket(state)?, identity(descriptor), request)
+                .await
+                .map_err(|_| {
+                    AppError::WorkspaceSource(problem(
+                        descriptor,
+                        &m.entries[0],
+                        "central LFS verification unavailable",
+                    ))
+                })?;
+            if let Some(failure) = failure {
+                let entry = m
+                    .entries
+                    .iter()
+                    .find(|e| e.sha256 == failure.sha256 && e.size == failure.size)
+                    .ok_or_else(stale)?;
+                return Err(AppError::WorkspaceSource(problem(
+                    descriptor,
+                    entry,
+                    failure.cause.message(),
+                )));
+            }
+            let objects: Vec<lfs::ObjectId> = m
+                .entries
+                .iter()
+                .map(|e| lfs::ObjectId {
+                    sha256: e.sha256.clone(),
+                    size: e.size,
+                })
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let now = u64::try_from((state.clock)().timestamp_millis()).map_err(|_| stale())?;
+            custody::Receipt {
+                attempt_id: attempt,
+                repository_id: descriptor.repository_id,
+                binding_generation: descriptor.binding_generation,
+                head: &descriptor.checkout_head,
+                source: custody::Source::Inventory {
+                    manifest_sha256: &descriptor.manifest_sha256,
+                },
+                objects: &objects,
+            }
+            .record(&state.store.pool, fence, now)
+            .await?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]

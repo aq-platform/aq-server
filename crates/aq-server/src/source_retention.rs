@@ -21,7 +21,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::{Postgres, Row, Transaction};
+use sqlx::{PgPool, Postgres, Row, Transaction};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -419,3 +419,5 @@ pub mod profiled_base;
 pub mod result_retention;
 
 pub mod gc;
+
+pub(crate) mod lfs;
