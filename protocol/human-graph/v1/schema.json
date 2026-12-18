@@ -348,6 +348,27 @@
                           "missing"
                         ],
                         "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "code": {
+                            "const": "hosted_workspace_no_idle_slot"
+                          },
+                          "nodes": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": {
+                              "type": "string",
+                              "format": "uuid"
+                            }
+                          }
+                        },
+                        "required": [
+                          "code",
+                          "nodes"
+                        ],
+                        "additionalProperties": false
                       }
                     ]
                   }
@@ -429,7 +450,7 @@
         "additionalProperties": false
       },
       "HumanHostedWorkspace": {
-        "description": "Present when the task needs its project's hosted Git history and PostgreSQL 17 workspace. `git_home` is the server's side (source retention, Git HTTP, delivery enrollment). Each node eligible for the project lists its inventory boot and freshness and four components: `inventory` (an unexpired report from the registered, online boot without an offer hold), `qualified_boot` (the operator's multi-UID rootless qualification maps the node to this boot), `docker_local_bind_paths` (the node's latest poll on this boot had the DockerLocal runtime, container confinement and workspace bind paths; process-local evidence) and `postgres_template` (an allowed, admitted PostgreSQL 17 environment listed with container confinement and its template ready on this boot). A component that is not ready names its `evidence`. `admitted` is true only when every component is ready.",
+        "description": "Present when the task needs its project's hosted Git history and PostgreSQL 17 workspace. `git_home` is the server's side (source retention, Git HTTP, delivery enrollment). Each node eligible for the project lists its inventory boot and freshness and four components: `inventory` (an unexpired report from the registered, online boot without an offer hold), `qualified_boot` (the operator's multi-UID rootless qualification maps the node to this boot), `docker_local_bind_paths` (the node's latest poll on this boot had the DockerLocal runtime, container confinement and workspace bind paths; process-local evidence) and `postgres_template` (an allowed, admitted PostgreSQL 17 environment listed with container confinement and its template ready on this boot). A component that is not ready names its `evidence`. `admitted` is true only when every component is ready. Admission reserves no slot: `available_slots` is the most available slots any slot of the node advertised in its latest poll on this boot within the online window (process-local evidence, observed at `slots_observed_at_ms`); zero means no slot is idle.",
         "type": "object",
         "properties": {
           "environment": {
@@ -477,6 +498,13 @@
                   "items": {
                     "$ref": "#/components/schemas/HumanHostedWorkspaceComponent"
                   }
+                },
+                "available_slots": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "slots_observed_at_ms": {
+                  "type": "integer"
                 }
               },
               "required": [

@@ -53,6 +53,12 @@ enum Reason {
     HostedWorkspaceUnavailable {
         missing: Vec<&'static str>,
     },
+    /// Nodes are admitted for the hosted workspace, but the latest poll of
+    /// every slot of each admitted node advertised no idle slot (or none
+    /// polled on its boot recently). Admission alone reserves no slot.
+    HostedWorkspaceNoIdleSlot {
+        nodes: Vec<Uuid>,
+    },
 }
 
 pub(super) async fn read(
@@ -102,6 +108,10 @@ pub(super) async fn read(
         }
     } else if aq_machine_control::offer_assembly::current(project, task).is_some() {
         Admission::Candidate
+    } else if let Some(nodes) = hosted.as_ref().and_then(hosted::Report::without_idle_slot) {
+        Admission::Excluded {
+            reason: Reason::HostedWorkspaceNoIdleSlot { nodes },
+        }
     } else {
         // Polling is bounded and the diagnostic stream is best effort. A
         // missing decision cannot establish current worker eligibility.
@@ -336,6 +346,25 @@ mod hosted {
             }
             #[cfg(not(feature = "project_environments"))]
             Some(vec!["git_home"])
+        }
+
+        /// The admitted nodes when none of them advertised an idle slot in
+        /// its latest polls; `None` when one did or none is admitted.
+        pub(super) fn without_idle_slot(&self) -> Option<Vec<Uuid>> {
+            #[cfg(feature = "project_environments")]
+            {
+                let admitted: Vec<&Node> = self.nodes.iter().filter(|n| n.admitted).collect();
+                if admitted.is_empty()
+                    || admitted
+                        .iter()
+                        .any(|n| n.available_slots.is_some_and(|slots| slots > 0))
+                {
+                    return None;
+                }
+                Some(admitted.iter().map(|n| n.node_id).collect())
+            }
+            #[cfg(not(feature = "project_environments"))]
+            None
         }
     }
 

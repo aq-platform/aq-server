@@ -830,6 +830,18 @@ pub(super) async fn poll_slot(
         next_after: None,
     };
     let diagnostics = PollDiagnostics::new(state, request);
+    // Hosted workspace evidence: an admitted node may have no idle slot.
+    if auth.id() == request.identity.node_id {
+        aq_machine_control::worker_runtime::polled(
+            auth.id(),
+            aq_machine_control::worker_runtime::SlotPoll {
+                boot: request.identity.boot_id,
+                slot,
+                available: request.available.slots,
+                observed_at_ms: page.server_time_ms as i64,
+            },
+        );
+    }
     // Zero-capacity polls deliver cancellation without depending on inventory.
     if request.available.slots == 0 {
         // A node whose inventory the server last refused advertises nothing to offer
@@ -1549,29 +1561,63 @@ async fn offers(
             }
         }
         let hosted_workspace_enabled = cfg!(feature = "project_environments") && git_enabled;
-        if workspace.hosted_postgres
-            && (!hosted_workspace_enabled
-                || !history_available
-                || state
-                    .config
-                    .projects
-                    .hosted_git_postgres_nodes
-                    .get(&auth.id())
-                    != Some(&request.identity.boot_id))
-        {
-            let refusal = OfferRefusal::HostedWorkspaceCapacityUnavailable;
+        // Each cause has its own decision, in the order and with the evidence
+        // names of `task.admission.inspect`.
+        let qualified_boot = state
+            .config
+            .projects
+            .hosted_git_postgres_nodes
+            .get(&auth.id());
+        let hosted_shortfall = if !workspace.hosted_postgres {
+            None
+        } else if !hosted_workspace_enabled {
+            Some(compose::HostedShortfall::Task(
+                "hosted_workspace_git_home_unavailable",
+            ))
+        } else if qualified_boot.is_none() {
+            Some(compose::HostedShortfall::Node(
+                "hosted_workspace_node_not_qualified",
+            ))
+        } else if qualified_boot != Some(&request.identity.boot_id) {
+            Some(compose::HostedShortfall::Node(
+                "hosted_workspace_qualified_boot_differs",
+            ))
+        } else if runtime.backend_kind != Some(aq_selection::BackendKind::DockerLocal) {
+            Some(compose::HostedShortfall::Node(
+                "hosted_workspace_backend_not_docker_local",
+            ))
+        } else if !modes.contains(&aq_selection::ConfinementMode::Container.capability()) {
+            Some(compose::HostedShortfall::Node(
+                "hosted_workspace_container_confinement_unavailable",
+            ))
+        } else if !supports_workspace {
+            Some(compose::HostedShortfall::Node(
+                "hosted_workspace_bind_paths_unadvertised",
+            ))
+        } else {
+            None
+        };
+        if let Some(shortfall) = hosted_shortfall {
             if !hosted_workspace_enabled {
                 crate::role_settings::offer_refused(
                     state,
                     task.task_id,
                     policy.project_id,
-                    &refusal,
+                    &OfferRefusal::HostedWorkspaceCapacityUnavailable,
                 )
                 .await;
             } else {
-                compose::hosted_unavailable(state, task.task_id, policy.project_id).await;
+                compose::hosted_unavailable(
+                    state,
+                    &record.binding,
+                    auth.id(),
+                    task.task_id,
+                    &metadata,
+                    shortfall,
+                )
+                .await;
             }
-            diagnostics.record(Some(task.task_id), refusal.code());
+            diagnostics.record(Some(task.task_id), shortfall.code());
             skipped.insert(task.task_id);
             continue;
         }
@@ -1623,6 +1669,13 @@ async fn offers(
                 if reason.node_wide() {
                     return Ok(page);
                 }
+                skipped.insert(task.task_id);
+                continue;
+            }
+            // A hosted workspace shortfall names its cause; any hold is recorded.
+            Err(AppError::Conflict(reason)) if compose::hosted_code(&reason).is_some() => {
+                let code = compose::hosted_code(&reason).unwrap_or("composition_refused");
+                diagnostics.record(Some(task.task_id), code);
                 skipped.insert(task.task_id);
                 continue;
             }
@@ -2031,6 +2084,12 @@ async fn offers(
                     skipped.insert(task.task_id);
                     return Ok(false);
                 }
+                Err(AppError::Conflict(reason)) if compose::hosted_code(&reason).is_some() => {
+                    let code = compose::hosted_code(&reason).unwrap_or("composition_refused");
+                    diagnostics.record(Some(task.task_id), code);
+                    skipped.insert(task.task_id);
+                    return Ok(false);
+                }
                 Err(AppError::Conflict(reason)) if not_offered(&reason) => {
                     diagnostics.record(Some(task.task_id), "composition_refused");
                     skipped.insert(task.task_id);
@@ -2239,11 +2298,19 @@ async fn offers(
                 }
                 #[cfg(feature = "project_environments")]
                 publication::Outcome::HostedWorkspaceUnavailable => {
-                    compose::hosted_unavailable(state, task.task_id, policy.project_id).await;
-                    diagnostics.record(
-                        Some(task.task_id),
-                        OfferRefusal::HostedWorkspaceCapacityUnavailable.code(),
+                    let shortfall = compose::HostedShortfall::Node(
+                        "hosted_workspace_template_not_ready_on_boot",
                     );
+                    compose::hosted_unavailable(
+                        state,
+                        &record.binding,
+                        auth.id(),
+                        task.task_id,
+                        &metadata,
+                        shortfall,
+                    )
+                    .await;
+                    diagnostics.record(Some(task.task_id), shortfall.code());
                     skipped.insert(task.task_id);
                     return Ok(false);
                 }

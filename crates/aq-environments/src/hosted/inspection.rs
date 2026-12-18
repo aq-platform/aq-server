@@ -8,6 +8,10 @@
 //! runtime with container confinement and workspace bind paths advertised by
 //! the node's latest poll on that boot, and the admitted PostgreSQL 17
 //! template ready on that boot.
+//!
+//! Admission does not reserve a slot. Each node also reports the slots its
+//! latest polls on that boot advertised, so a qualified node with no idle
+//! slot is visible next to its admission.
 use super::{Catalog, PgPool, Uuid, WorkerScope, hosted_template_ready};
 use aq_machine_control::worker_runtime;
 use serde::Serialize;
@@ -73,6 +77,13 @@ pub struct NodeEvidence {
     /// Every component is ready: the offer path may admit the task here.
     pub admitted: bool,
     pub components: Vec<Component>,
+    /// The most available slots any slot of the node advertised in its latest
+    /// poll on this boot within the online window. Zero: no slot is idle.
+    /// Absent: no such poll in this server process.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub available_slots: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slots_observed_at_ms: Option<i64>,
 }
 
 /// node, inventory boot, observed and expiry times, harnesses, registered boot, online.
@@ -184,7 +195,13 @@ pub async fn inspect(
         )
         .await?;
         let components = vec![inventory, qualification, docker, template];
+        let polls: Vec<_> = worker_runtime::slot_polls(node)
+            .into_iter()
+            .filter(|p| Some(p.boot) == boot && p.observed_at_ms >= online_after)
+            .collect();
         nodes.push(NodeEvidence {
+            available_slots: polls.iter().map(|p| p.available).max(),
+            slots_observed_at_ms: polls.iter().map(|p| p.observed_at_ms).max(),
             node_id: node,
             boot_id: boot,
             qualified_boot_id: qualified,
