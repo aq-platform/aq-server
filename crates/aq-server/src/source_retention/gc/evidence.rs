@@ -5,9 +5,12 @@
 //! both on the [`TARGET`] log target and both carrying the sweep, task and
 //! transfer UUIDs plus the aq-git request and operation UUIDs. Times are
 //! cumulative milliseconds from the start of that call or checkpoint, so the
-//! last recorded mark shows which stage consumed the budget. Fields are fixed:
-//! UUIDs, fixed stage and outcome names, millisecond counts and a reply byte
-//! count. Request and reply payloads, refs, object IDs, error text, credentials
+//! last recorded mark shows which stage consumed the budget. A call's
+//! `deadline_ms` is how long aq-server waits for the reply and its
+//! `git_deadline_ms` the budget the request gave aq-git: a reply after the
+//! latter but before the former is aq-git's own answer to an overrun. Fields
+//! are fixed: UUIDs, fixed stage and outcome names, millisecond counts and a
+//! reply byte count. Request and reply payloads, refs, object IDs, error text, credentials
 //! and filesystem paths are never recorded. Elapsed time uses tokio's clock,
 //! so tests with paused time observe exact values.
 use super::*;
@@ -71,7 +74,10 @@ pub struct GitCall {
     pub operation: &'static str,
     pub request_id: Option<Uuid>,
     pub operation_id: Option<Uuid>,
+    /// How long this call waits locally for aq-git's reply.
     pub deadline: Duration,
+    /// The budget the request gave aq-git (`deadline_ms`), when it carries one.
+    pub git_deadline: Option<Duration>,
     started: Instant,
     pub stage: Stage,
     pub connected: Option<Duration>,
@@ -102,6 +108,7 @@ impl GitCall {
             request_id: uuid_field(request, "request_id"),
             operation_id: uuid_field(request, "operation_id"),
             deadline,
+            git_deadline: request["deadline_ms"].as_u64().map(Duration::from_millis),
             started: Instant::now(),
             stage: Stage::Admission,
             connected: None,
@@ -210,6 +217,7 @@ impl GitCall {
                     replied_ms = %Ms(self.replied),
                     elapsed_ms = %Ms(Some(self.elapsed)),
                     deadline_ms = %Ms(Some(self.deadline)),
+                    git_deadline_ms = %Ms(self.git_deadline),
                     "source retention GC git call"
                 )
             };

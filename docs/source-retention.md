@@ -240,7 +240,22 @@ positive. Open tasks never expire through this policy.
 Each release first inspects the handle, then durably records its exact generation,
 refs, reason and operation UUID in `source_retention_releases`. Retries preserve
 that request after socket uncertainty. Only a matching confirmed release records
-`released_at` and the response. Import receipts and release records leave with
+`released_at` and the response.
+
+The inspection gives aq-git 5 s. The release gives aq-git 10 s, which is aq-git
+0.2.0's whole budget for `retention.release` (it caps longer requests). The
+sweep waits 5 s beyond either budget for aq-git's own answer. Releasing a
+transfer handle reads every record of aq-git's operation journal, so its cost
+grows with that journal, not with bundle size: about 1.6 s for 50,000 records
+and 6.4 s for 200,000 with aq-git 0.2.0 on a local disk. When a release
+overruns its budget, aq-git answers `deadline_exceeded` and keeps the operation
+pending. A replay with the same budget repeats the same scan and never
+converges. A saved release request is therefore replayed with the current
+budget. Its request ID, operation UUID and parameters are unchanged, and aq-git
+does not count `deadline_ms` in an operation's identity. The saved row itself
+is not rewritten, so intents recorded with the earlier 5 s budget complete on
+the next sweep without a manual replay. A journal that needs more than 10 s per
+release can only be fixed in aq-git. Import receipts and release records leave with
 their task's run records ([spec 0008](specs/0008-sealed-history-retention.md)
 phase B, following
 [architecture 0006](architecture/0006-records-are-rolling.md); pending: today
@@ -273,7 +288,9 @@ For `git_call`:
   `admission`, `connect`, `dispatch` (request write), `reply` (waiting for
   aq-git) and `confirm` (checking the reply). The marks are `connected_ms`,
   `dispatched_ms`, `first_byte_ms` and `replied_ms`. `elapsed_ms` is the whole
-  call and `deadline_ms` its fixed 5000 ms bound.
+  call, `deadline_ms` how long the server waits for the reply (the budget
+  plus 5000 ms) and `git_deadline_ms` the budget the request gave aq-git
+  (5000 ms for an inspection, 10000 ms for a release).
 - `reply` shows whether aq-git answered: `none` (no byte arrived), `partial`
   (bytes but no complete frame) or `complete`.
 - `outcome` is `confirmed`, `busy` (bulk capacity was full, so no call was
@@ -283,7 +300,9 @@ For `git_call`:
 
 `outcome=timed_out stage=reply reply=none` with a small `dispatched_ms` means
 aq-git accepted the connection and the request but sent nothing within the
-deadline. `stage=connect` means the connection itself did not complete.
+wait. `outcome=unconfirmed` with `replied_ms` past `git_deadline_ms` is
+usually aq-git's own `deadline_exceeded` after an overrun. The release
+operation stays pending in aq-git and the next sweep replays it. `stage=connect` means the connection itself did not complete.
 `reply=partial` means aq-git started to answer and did not finish.
 
 For `checkpoint`, `intent` is `created` (this sweep recorded the release
@@ -297,4 +316,4 @@ protected checkpoints show `done`. The largest gap between consecutive marks,
 or between the last mark and `elapsed_ms`, shows which step used the time.
 
 This evidence records timings only. It does not identify a cause, and it does
-not change the deadline, authority checks, retries or the release records.
+not change the budgets, authority checks, retries or the release records.
