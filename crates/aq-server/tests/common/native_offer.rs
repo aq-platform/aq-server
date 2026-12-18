@@ -749,13 +749,22 @@ async fn setup_with(
             },
             "inspect" => {
                 let oid = r["params"]["oid"]["hex"].as_str().unwrap();
-                let hex = if oid == HANDOFF_CANDIDATE || pins.lock().unwrap().values().any(|pin| pin == oid) {
+                let repo = serde_json::from_value::<Uuid>(r["repository_id"].clone()).unwrap();
+                // aq-git also hosts the task refs served over Git HTTP, so a
+                // commit pushed there (a successor's lease) inspects as itself.
+                let hosted = root.join("git-http-repositories").join(repo.to_string());
+                let pushed = hosted.is_dir()
+                    && std::process::Command::new("git")
+                        .arg("--git-dir").arg(&hosted)
+                        .args(["cat-file", "-e", &format!("{oid}^{{commit}}")])
+                        .status()
+                        .is_ok_and(|s| s.success());
+                let hex = if oid == HANDOFF_CANDIDATE || pushed || pins.lock().unwrap().values().any(|pin| pin == oid) {
                     oid.to_owned()
                 } else {
                     "a".repeat(40)
                 };
                 let mut reply = json!({"oid":{"algorithm":"sha1","hex":hex},"tree":{"algorithm":"sha1","hex":"b".repeat(40)}});
-                let repo = serde_json::from_value::<Uuid>(r["repository_id"].clone()).unwrap();
                 if let Some(inventory) = inventories.lock().unwrap().get(&(repo, oid.into())) {
                     reply["oid"]["hex"] = json!(oid);
                     reply["source_inventory_v1"] = inventory.clone();
