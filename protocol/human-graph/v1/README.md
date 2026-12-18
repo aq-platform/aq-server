@@ -155,6 +155,16 @@ A completed task that cannot be measured is counted in `completed.unmeasured`, b
 
 The response for `?label=group%3Aalpha` over the fixture [examples/work-label-durations/tasks.json](examples/work-label-durations/tasks.json) (Graph rows and histories) is [examples/work-label-durations/label-alpha.json](examples/work-label-durations/label-alpha.json); aq-server's tests compare a read with it and check it against the schema. In that fixture task `…d0001` waited as a draft for an hour, `…d0002` was reopened, `…d0003` has no estimate and `…d0004` was created completed (`no_recorded_start`).
 
+## Project durations
+
+`GET /api/human/work/project-durations?project_id=...` returns `human-work-project-durations-1`. The dedicated route selects project-wide history for the Work page's ETA fallback. The command is `task.project_durations` (`aq task project-durations --project-id <uuid>`). Consumers can pin the `contract` value and use the [response schema](project-durations.schema.json).
+
+The only parameter is the required, nonzero `project_id` UUID. Missing, invalid, duplicate and unknown parameters return 400, including `label`, `label_prefix` and `scope`. The read uses the same Owner and project binding checks as [label durations](#label-durations). Viewers receive 403. A project outside the Owner's scope or an ownership or binding change during the read returns 409. A project without a configured Graph or a failed Graph read returns 503.
+
+Every non-deleted task in the project's Graph workspace is eligible, including retired and unlabeled tasks. AQ pages Graph's `GET /v1/workspaces/{w}/nodes?kind=task&include_retired=true` in pages of 200 and validates each row's kind, workspace and identity. The read returns 503 for more than 2000 tasks or inconsistent Graph data.
+
+The response includes `contract`, `project_id` and the same `remaining`, `completed`, `aggregate` and `samples` fields, units and lifecycle rules as [label durations](#label-durations). AQ counts all completed tasks and reads the histories of up to 100, selected by most recent update. `completed.not_read` counts completions beyond that limit. The aggregate covers the measured samples. With no measurable history, `samples` is empty, `aggregate.sample_count` is zero, and duration averages, date ranges and per-point values are null. See the [project response example](examples/work-label-durations/project.json) with an unlabeled task and a retired task carrying a different label.
+
 ## Work view projections (G11 X8-X13)
 
 These additions serve the dashboard Work view. Counts are decimal strings.

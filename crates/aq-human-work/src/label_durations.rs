@@ -1,13 +1,11 @@
-//! Completed-task durations and remaining story points of one label in one
-//! project (`human-work-label-durations-1`), the input of the Work page's
-//! time-remaining estimate.
+//! Completed-task durations and remaining story points for the Work page's
+//! time-remaining estimate. Each read covers one project's Graph workspace.
 //!
-//! Membership is label progress's: every non-deleted task (retired included)
-//! that carries the exact label, here in one project's Graph workspace. A
-//! task's start and completion come only from the lifecycle entries Graph
-//! recorded in its history (`created` and `transitioned`), never from
-//! `updated_at`, attempts or revisions. The contract is documented in
-//! `protocol/human-graph/v1/README.md` ("Label durations").
+//! Membership includes every non-deleted task (retired included), with an
+//! exact label match for the label read. A task's start and completion come
+//! only from the task's `created` and `transitioned` lifecycle entries.
+//! Both reads are documented in
+//! `protocol/human-graph/v1/README.md` ("Label durations" and "Project durations").
 use super::task_list::{Error, Owner, ProjectBinding, projects};
 use chrono::{DateTime, SecondsFormat, Utc};
 use futures_util::{StreamExt, stream};
@@ -19,7 +17,8 @@ use std::{future::Future, pin::Pin};
 use uuid::Uuid;
 
 pub const CONTRACT: &str = "human-work-label-durations-1";
-/// Labelled tasks one read enumerates; a larger label is unavailable.
+pub const PROJECT_CONTRACT: &str = "human-work-project-durations-1";
+/// Tasks one read enumerates before the read becomes unavailable.
 pub const MAX_TASKS: usize = 2000;
 /// Graph node list page size (Graph's maximum).
 const NODE_PAGE: usize = 200;
@@ -42,6 +41,20 @@ impl Query {
     /// Validates the parameters without reading anything.
     pub fn check(&self) -> Result<(), Error> {
         (!self.project_id.is_nil() && super::valid_label(&self.label))
+            .then_some(())
+            .ok_or(Error::Invalid)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectQuery {
+    project_id: Uuid,
+}
+
+impl ProjectQuery {
+    pub fn check(&self) -> Result<(), Error> {
+        (!self.project_id.is_nil())
             .then_some(())
             .ok_or(Error::Invalid)
     }
@@ -103,7 +116,15 @@ pub struct Reply {
     durations: Durations,
 }
 
-/// What one label's tasks in one workspace say.
+#[derive(Serialize, Debug)]
+pub struct ProjectReply {
+    contract: &'static str,
+    project_id: Uuid,
+    #[serde(flatten)]
+    durations: Durations,
+}
+
+/// Remaining and completed work for the selected tasks.
 #[derive(Serialize, Debug, PartialEq)]
 pub struct Durations {
     pub remaining: Remaining,
@@ -123,7 +144,7 @@ pub struct Remaining {
 
 #[derive(Serialize, Debug, PartialEq)]
 pub struct Completed {
-    /// Completed tasks carrying the label.
+    /// Completed tasks in the read's scope.
     pub tasks: u64,
     /// Completed tasks with a sample (`samples.len()`).
     pub measured: u64,
@@ -181,7 +202,7 @@ pub fn estimate(node: &Value) -> Option<u16> {
     })
 }
 
-/// A labelled task from Graph's node list.
+/// A task from Graph's node list.
 #[derive(Debug, Clone)]
 struct Task {
     id: Uuid,
@@ -206,15 +227,12 @@ fn task_state(v: &Value) -> Option<&'static str> {
 }
 
 /// A node list row that answers the request, or None.
-fn task(row: &Value, workspace: Uuid, label: &str) -> Option<Task> {
-    let labelled = row["labels"]
-        .as_array()?
-        .iter()
-        .any(|l| l.as_str() == Some(label));
+fn task(row: &Value, workspace: Uuid, label: Option<&str>) -> Option<Task> {
+    let labels = row["labels"].as_array()?;
     let fits = row["workspace_id"].as_str()?.parse::<Uuid>().ok()? == workspace
         && row["kind"] == "task"
         && row["deleted"] == false
-        && labelled;
+        && label.is_none_or(|label| labels.iter().any(|l| l.as_str() == Some(label)));
     fits.then_some(())?;
     Some(Task {
         id: row["id"].as_str()?.parse().ok()?,
@@ -354,18 +372,22 @@ pub fn aggregate(samples: &[Sample]) -> Aggregate {
     }
 }
 
-/// Every labelled task of the workspace, from Graph's label-filtered node list.
-async fn tasks(graph: &impl Graph, workspace: Uuid, label: &str) -> Result<Vec<Task>, Error> {
+/// Tasks in the workspace, optionally filtered by an exact label at Graph.
+async fn tasks(
+    graph: &impl Graph,
+    workspace: Uuid,
+    label: Option<&str>,
+) -> Result<Vec<Task>, Error> {
     let mut found = Vec::new();
     let mut seen = BTreeSet::new();
     let mut cursor: Option<String> = None;
     loop {
-        let mut query: Params = vec![
-            ("kind".into(), "task".into()),
-            ("label".into(), label.into()),
+        let mut query: Params = vec![("kind".into(), "task".into())];
+        query.extend(label.map(|label| ("label".into(), label.into())));
+        query.extend([
             ("include_retired".into(), "true".into()),
             ("limit".into(), NODE_PAGE.to_string()),
-        ];
+        ]);
         query.extend(cursor.take().map(|c| ("cursor".into(), c)));
         let page = graph
             .get(
@@ -433,11 +455,11 @@ async fn measure_task(graph: &impl Graph, workspace: Uuid, t: &Task) -> Measured
     }
 }
 
-/// Remaining work and completed-task durations of `label` in `workspace`.
-pub async fn durations(
+/// Remaining work and completed-task durations in the selected scope.
+async fn durations(
     graph: &impl Graph,
     workspace: Uuid,
-    label: &str,
+    label: Option<&str>,
 ) -> Result<Durations, Error> {
     let mut tasks = tasks(graph, workspace, label).await?;
     let remaining = remaining(&tasks);
@@ -478,11 +500,7 @@ pub async fn durations(
     })
 }
 
-/// [`durations`] in one of the owner's projects. `graph` performs one Graph
-/// GET and checks the body against the named upstream schema. A project the
-/// owner no longer has (before or after the Graph reads) is `Changed`; a
-/// project without a configured Graph, any Graph failure or an inconsistent
-/// response is `Unavailable`.
+/// Duration history for one exact label in an owner's project.
 pub async fn read(
     pool: &PgPool,
     owner: Owner<'_>,
@@ -490,11 +508,46 @@ pub async fn read(
     graph: &impl Graph,
 ) -> Result<Reply, Error> {
     query.check()?;
+    let durations =
+        read_durations(pool, owner, query.project_id, Some(&query.label), graph).await?;
+    Ok(Reply {
+        contract: CONTRACT,
+        project_id: query.project_id,
+        label: query.label,
+        durations,
+    })
+}
+
+/// Duration history for one owner's project across all labels.
+pub async fn read_project(
+    pool: &PgPool,
+    owner: Owner<'_>,
+    query: ProjectQuery,
+    graph: &impl Graph,
+) -> Result<ProjectReply, Error> {
+    query.check()?;
+    let durations = read_durations(pool, owner, query.project_id, None, graph).await?;
+    Ok(ProjectReply {
+        contract: PROJECT_CONTRACT,
+        project_id: query.project_id,
+        durations,
+    })
+}
+
+/// A project the owner no longer has (before or after the Graph reads) is
+/// `Changed`. A missing Graph binding or an inconsistent response is `Unavailable`.
+async fn read_durations(
+    pool: &PgPool,
+    owner: Owner<'_>,
+    project_id: Uuid,
+    label: Option<&str>,
+    graph: &impl Graph,
+) -> Result<Durations, Error> {
     let scoped = || async {
         projects(pool, &owner)
             .await?
             .into_iter()
-            .find(|p| p.id == query.project_id)
+            .find(|p| p.id == project_id)
             .ok_or(Error::Changed)
     };
     let project = scoped().await?;
@@ -502,16 +555,11 @@ pub async fn read(
     let workspace = ProjectBinding::workspaces(std::slice::from_ref(&project))
         .pop_first()
         .ok_or(Error::Unavailable)?;
-    let durations = durations(graph, workspace, &query.label).await?;
+    let durations = durations(graph, workspace, label).await?;
     if scoped().await? != project {
         return Err(Error::Changed);
     }
-    Ok(Reply {
-        contract: CONTRACT,
-        project_id: query.project_id,
-        label: query.label,
-        durations,
-    })
+    Ok(durations)
 }
 
 #[cfg(test)]

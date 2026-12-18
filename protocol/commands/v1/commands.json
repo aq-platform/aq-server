@@ -17324,6 +17324,66 @@
     {
       "cli": [
         "task",
+        "project-durations"
+      ],
+      "grant": "dashboard.read",
+      "kind": "read",
+      "name": "task.project_durations",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:2450b1a802c2a3728505adc8b453c09070887a45805c331c8b5fdad3fa77e832",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/human/work/project-durations"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:2450b1a802c2a3728505adc8b453c09070887a45805c331c8b5fdad3fa77e832",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/owner/api/human/work/project-durations"
+          }
+        }
+      },
+      "summary": "Completed-task durations and remaining story points across one project",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "task",
         "reopen"
       ],
       "grant": "task.reopen",

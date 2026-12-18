@@ -1,4 +1,4 @@
-//! The label durations read (`human-work-label-durations-1`) over a fake Graph
+//! The label and project duration reads over a fake Graph
 //! seeded with `protocol/human-graph/v1/examples/work-label-durations`.
 use super::labels::{all_capabilities, assert_unavailable, owner, send, serve};
 use super::*;
@@ -10,6 +10,12 @@ const ALPHA: &str = include_str!(
 );
 const SCHEMA: &str =
     include_str!("../../../../../protocol/human-graph/v1/label-durations.schema.json");
+const PROJECT_SCHEMA: &str =
+    include_str!("../../../../../protocol/human-graph/v1/project-durations.schema.json");
+const PROJECT: &str = include_str!(
+    "../../../../../protocol/human-graph/v1/examples/work-label-durations/project.json"
+);
+const PROJECT_PATH: &str = "/api/human/work/project-durations";
 
 /// Serves the fixture's tasks, in the test project's workspace, with their
 /// recorded histories newest first.
@@ -107,4 +113,97 @@ async fn label_durations_are_unavailable_without_label_filtered_node_lists() {
         owner(&x, &path(project, "group%3Aalpha")).await,
         "no capability",
     );
+}
+
+#[tokio::test]
+async fn project_durations_match_the_published_example_and_schema() {
+    // The project read works against Graph without the label-list capability.
+    let x = serve(|_| Router::new()).await;
+    seed(&x);
+    let project = x.f.selection.lineage.project_id;
+    for (n, labels, points, retired, start, end) in [
+        (0xd0008, json!([]), json!(4), false, "09:30:00", "10:30:00"),
+        (
+            0xd0009,
+            json!(["group:beta"]),
+            Value::Null,
+            true,
+            "10:30:00",
+            "11:00:00",
+        ),
+    ] {
+        let id = Uuid::from_u128(n);
+        let mut row = task(id, x.w(), "Project history", "completed");
+        row["labels"] = labels;
+        row["retired"] = json!(retired);
+        row["metadata"] = json!({"aq:story_points": points});
+        x.graph.nodes.lock().unwrap().insert(id, row);
+        let mut started = history_entry(1, "lifecycle", "created", json!({"to": "active"}));
+        started["created_at"] = json!(format!("2026-11-02T{start}Z"));
+        let mut completed =
+            history_entry(2, "lifecycle", "transitioned", json!({"to": "completed"}));
+        completed["created_at"] = json!(format!("2026-11-02T{end}Z"));
+        x.graph.histories.lock().unwrap().insert(
+            id,
+            json!({"items": [completed, started], "next_cursor": null}),
+        );
+    }
+    let (status, body) = owner(&x, &format!("{PROJECT_PATH}?project_id={project}")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let schema: Value = serde_json::from_str(PROJECT_SCHEMA).unwrap();
+    assert!(aq_agent_api::check(&schema, &schema, &body), "{body}");
+    let mut expected: Value = serde_json::from_str(PROJECT).unwrap();
+    expected["project_id"] = json!(project);
+    assert_eq!(body, expected);
+}
+
+#[tokio::test]
+async fn project_durations_require_one_owned_project_and_allow_empty_history() {
+    let x = serve(|_| Router::new()).await;
+    let project = x.f.selection.lineage.project_id;
+    let read = format!("{PROJECT_PATH}?project_id={project}");
+    for invalid in [
+        PROJECT_PATH.to_owned(),
+        format!("{PROJECT_PATH}?project_id={}", Uuid::nil()),
+        format!("{read}&project_id={project}"),
+        format!("{read}&label=*"),
+        format!("{read}&scope=project"),
+    ] {
+        let (status, body) = owner(&x, &invalid).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}: {body}");
+    }
+    let (status, body) = owner(&x, &format!("{PROJECT_PATH}?project_id={}", Uuid::new_v4())).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    sqlx::query("INSERT INTO users(id,email,role,issuer,subject,created_at) VALUES($1,'viewer@localhost','viewer','dev','viewer@localhost',now())")
+        .bind(Uuid::new_v4()).execute(&x.pool().await).await.unwrap();
+    let (status, _) = send(&x.app, &read, "viewer@localhost").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, empty) = owner(&x, &read).await;
+    assert_eq!(status, StatusCode::OK, "{empty}");
+    let schema: Value = serde_json::from_str(PROJECT_SCHEMA).unwrap();
+    assert!(aq_agent_api::check(&schema, &schema, &empty), "{empty}");
+    assert_eq!(empty["completed"]["tasks"], 0);
+    assert_eq!(empty["aggregate"]["sample_count"], 0);
+    assert_eq!(empty["aggregate"]["mean_duration_seconds"], Value::Null);
+    assert_eq!(empty["aggregate"]["seconds_per_point"], Value::Null);
+    assert_eq!(empty["samples"], json!([]));
+
+    let id = Uuid::new_v4();
+    x.graph
+        .nodes
+        .lock()
+        .unwrap()
+        .insert(id, task(id, x.w(), "No recorded history", "completed"));
+    x.graph
+        .histories
+        .lock()
+        .unwrap()
+        .insert(id, json!({"items": [], "next_cursor": null}));
+    let (status, body) = owner(&x, &read).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["completed"]["tasks"], 1);
+    assert_eq!(body["completed"]["unmeasured"]["no_recorded_completion"], 1);
+    assert_eq!(body["aggregate"], empty["aggregate"]);
+    assert_eq!(body["samples"], json!([]));
 }
