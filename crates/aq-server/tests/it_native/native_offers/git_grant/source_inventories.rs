@@ -145,9 +145,11 @@ async fn setup_feature_offer_with(
                 (project, repository)
             };
             sqlx::query("INSERT INTO task_workspace_sources(home_project_id,task_id,target_project_id,project_revision,repository_id,binding_generation,commit_oid,access,state) VALUES($1,$2,$3,1,$4,1,$5,$6,'approved')")
-                .bind(case.env.lineage.project_id).bind(case.env.lineage.task_id).bind(project).bind(repository).bind(&primary_head).bind(if child { "write" } else { "read" }).execute(&case.env.env.pool).await.unwrap();
+                .bind(case.env.lineage.project_id).bind(case.env.lineage.task_id).bind(project).bind(repository).bind(&primary_head).bind("read").execute(&case.env.env.pool).await.unwrap();
             install_inventory(&case, repository, &primary_head, vec![], child);
             if child {
+                case.retain_fixture_child(project, repository, &primary_head)
+                    .await;
                 links.push(json!({"repository_id":repository,"binding_generation":1,"submodule_v1":{"parent_repository_id":primary,"parent_commit":primary_head,"modules_blob_oid":"d".repeat(40),"path":"deps/shared","gitlink_oid":primary_head}}));
                 mapped.push(super::submodule_mappings::Child {
                     project,
@@ -395,7 +397,7 @@ async fn child_lfs_and_ordinary_read_only_source_preserve_source_permissions() {
         .find(|s| s.get("submodule_v1").is_some())
         .unwrap();
     assert!(child.get("lfs_v1").is_some());
-    assert_eq!(child["access"], "write");
+    assert_eq!(child["access"], "read");
     assert_eq!(child["checkout_head"], child["submodule_v1"]["gitlink_oid"]);
     assert!(
         sources
@@ -405,7 +407,7 @@ async fn child_lfs_and_ordinary_read_only_source_preserve_source_permissions() {
     // Altering the source permission invalidates the entire grant, not just
     // that source's extension.
     let id: Uuid = serde_json::from_value(child["project_id"].clone()).unwrap();
-    sqlx::query("UPDATE task_workspace_sources SET access='read' WHERE target_project_id=$1")
+    sqlx::query("UPDATE task_workspace_sources SET access='write' WHERE target_project_id=$1")
         .bind(id)
         .execute(&c.case.env.env.pool)
         .await

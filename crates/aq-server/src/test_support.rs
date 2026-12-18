@@ -500,3 +500,38 @@ pub fn install_plugin_discovery(
         ))
         .expect("plugin discovery installed once");
 }
+
+/// Exercise the checkpoint custody owner with disposable real repositories.
+#[cfg(feature = "test-support")]
+pub async fn checkpoint_child_receipts(
+    state: &crate::AppState,
+    project: Uuid,
+    task: Uuid,
+    repository: aq_delivery::source_checks::Repository,
+    commit: &str,
+    retain: bool,
+) -> Result<Vec<serde_json::Value>, crate::error::AppError> {
+    use crate::profiled_execution::git_grant::workspaces::extensions::checkpoint_children;
+    use crate::source_retention::profiled_base::workspace::children::Parent;
+    checkpoint_children(
+        state,
+        Parent {
+            project,
+            task,
+            repository,
+            commit,
+        },
+        retain,
+    )
+    .await
+}
+
+#[cfg(feature = "test-support")]
+pub async fn release_settled_child_receipts(
+    state: &crate::AppState,
+    task: Uuid,
+) -> Result<(), crate::error::AppError> {
+    use crate::source_retention::profiled_base::workspace::children;
+    children::collect(state, task).await?;
+    children::reconcile(state).await
+}

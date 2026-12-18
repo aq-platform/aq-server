@@ -1,5 +1,6 @@
 //! SBX24: release settled task checkpoints through aq-git's guarded API.
 //! Historical import receipts are retained. Never delete aq-git's files here.
+use super::profiled_base::workspace::children;
 use super::*;
 use chrono::{DateTime, Utc};
 use evidence::{Checkpoint, Correlation, Disposition, GitCall, Intent, Step};
@@ -114,6 +115,7 @@ impl Sweep {
                 }
             }
         }
+        children::reconcile(state).await?;
         Ok(released)
     }
 }
@@ -169,6 +171,7 @@ async fn collect_task(
         }
         count += 1;
     }
+    children::collect(state, task).await?;
     Ok(count)
 }
 

@@ -31,28 +31,46 @@ impl Plan {
     pub(crate) async fn verify_objects(&self, state: &AppState) -> Result<SourceBytes, AppError> {
         let mut bytes = SourceBytes::default();
         for descriptor in self.manifests() {
-            let (_, m) = manifest(state, descriptor).await?;
-            let request = serde_json::to_value(descriptor).map_err(|_| AppError::Internal)?;
-            let failure = lfs::check(command_socket(state)?, identity(descriptor), request)
-                .await
-                .map_err(|_| {
-                    AppError::WorkspaceSource(problem(
+            let (_, m) = self.manifest(state, descriptor).await?;
+            if let Some(scope) = self.asset_scopes.get(&descriptor.repository_id) {
+                let mut objects = BTreeSet::new();
+                for entry in &m.entries {
+                    if objects.insert(&entry.sha256) {
+                        // aq-git verifies the durable file before emitting a raw stream header.
+                        registered::open_object(state, descriptor, scope, None, entry)
+                            .await
+                            .map_err(|_| {
+                                AppError::WorkspaceSource(problem(
+                                    descriptor,
+                                    entry,
+                                    "aq-git could not verify the retained object",
+                                ))
+                            })?;
+                    }
+                }
+            } else {
+                let request = serde_json::to_value(descriptor).map_err(|_| AppError::Internal)?;
+                let failure = lfs::check(command_socket(state)?, identity(descriptor), request)
+                    .await
+                    .map_err(|_| {
+                        AppError::WorkspaceSource(problem(
+                            descriptor,
+                            &m.entries[0],
+                            "central LFS verification unavailable",
+                        ))
+                    })?;
+                if let Some(failure) = failure {
+                    let entry = m
+                        .entries
+                        .iter()
+                        .find(|e| e.sha256 == failure.sha256 && e.size == failure.size)
+                        .ok_or_else(stale)?;
+                    return Err(AppError::WorkspaceSource(problem(
                         descriptor,
-                        &m.entries[0],
-                        "central LFS verification unavailable",
-                    ))
-                })?;
-            if let Some(failure) = failure {
-                let entry = m
-                    .entries
-                    .iter()
-                    .find(|e| e.sha256 == failure.sha256 && e.size == failure.size)
-                    .ok_or_else(stale)?;
-                return Err(AppError::WorkspaceSource(problem(
-                    descriptor,
-                    entry,
-                    failure.cause.message(),
-                )));
+                        entry,
+                        failure.cause.message(),
+                    )));
+                }
             }
             // Each source has its own cache authority. Multiple copies of an
             // object in one checkout share cached bytes but each uses disk.
@@ -150,7 +168,7 @@ pub(in super::super) async fn transfer(
     if !digest(&sha256) {
         return Err(unauthorized());
     }
-    let (_, m) = manifest(&state, descriptor).await?;
+    let (_, m) = plan.manifest(&state, descriptor).await?;
     let entry = m
         .entries
         .iter()
@@ -159,28 +177,40 @@ pub(in super::super) async fn transfer(
     if current(&state, &node, attempt).await? != plan {
         return Err(stale());
     }
-    let peer = lfs::open(
-        command_socket(&state)?,
-        identity(descriptor),
-        serde_json::to_value(descriptor).map_err(|_| AppError::Internal)?,
-        &sha256,
-        request.size,
-    )
-    .await
-    .map_err(|_| {
-        AppError::WorkspaceSource(problem(descriptor, entry, "central LFS stream unavailable"))
-    })?;
-    if current(&state, &node, attempt).await? != plan {
-        return Err(stale());
-    }
-    let reader = match peer {
-        lfs::Object::Bytes(reader) => reader,
-        lfs::Object::Refused(cause) => {
-            return Err(AppError::WorkspaceSource(problem(
-                descriptor,
-                entry,
-                cause.message(),
-            )));
+    let reader = if let Some(scope) = plan.asset_scopes.get(&repository) {
+        registered::open_object(&state, descriptor, scope, Some(attempt), entry)
+            .await
+            .map_err(|_| {
+                AppError::WorkspaceSource(problem(
+                    descriptor,
+                    entry,
+                    "aq-git could not verify the retained object",
+                ))
+            })?
+    } else {
+        let peer = lfs::open(
+            command_socket(&state)?,
+            identity(descriptor),
+            serde_json::to_value(descriptor).map_err(|_| AppError::Internal)?,
+            &sha256,
+            request.size,
+        )
+        .await
+        .map_err(|_| {
+            AppError::WorkspaceSource(problem(descriptor, entry, "central LFS stream unavailable"))
+        })?;
+        if current(&state, &node, attempt).await? != plan {
+            return Err(stale());
+        }
+        match peer {
+            lfs::Object::Bytes(reader) => reader,
+            lfs::Object::Refused(cause) => {
+                return Err(AppError::WorkspaceSource(problem(
+                    descriptor,
+                    entry,
+                    cause.message(),
+                )));
+            }
         }
     };
     let stream = VerifiedStream {
