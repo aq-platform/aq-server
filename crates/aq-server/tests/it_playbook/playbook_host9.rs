@@ -219,6 +219,7 @@ mod adapters {
     #[derive(Default)]
     pub(super) struct FakeGraph {
         pub nodes: Mutex<BTreeMap<Uuid, Value>>,
+        pub repairs: Mutex<Vec<Value>>,
         /// The graph gateway does not answer (as `GatewayGraph` after its
         /// 3 s call timeout): every read is an unknown outcome.
         pub unavailable: std::sync::atomic::AtomicBool,
@@ -231,8 +232,21 @@ mod adapters {
             }
             Ok(self.nodes.lock().unwrap().get(&id).cloned())
         }
-        async fn mutate(&self, _: Uuid, _: Value) -> Result<(u16, Value)> {
-            Err(Error::Invalid)
+        async fn mutate(&self, _: Uuid, body: Value) -> Result<(u16, Value)> {
+            if !body["idempotency_key"]
+                .as_str()
+                .is_some_and(|key| key.starts_with("aq-delivery-repair-"))
+            {
+                return Err(Error::Invalid);
+            }
+            let mut repairs = self.repairs.lock().unwrap();
+            if !repairs.contains(&body) {
+                let repair = &body["operations"][0];
+                let id = serde_json::from_value(repair["id"].clone()).unwrap();
+                self.nodes.lock().unwrap().insert(id, repair.clone());
+                repairs.push(body);
+            }
+            Ok((200, json!({})))
         }
     }
     impl FakeGraph {
@@ -3434,6 +3448,7 @@ mod delivery {
             publisher_receipt: Mutex<Option<Uuid>>,
             open_validation_failed: Mutex<bool>,
             dependencies_unmet: Mutex<bool>,
+            repair_branch: Mutex<Option<String>>,
             queue: Mutex<Option<queue_recovery::Queue>>,
         }
         #[async_trait::async_trait]
@@ -3537,6 +3552,21 @@ mod delivery {
         }
         #[async_trait::async_trait]
         impl GitHubAdapter for Fake {
+            async fn delivery_pull_request(
+                &self,
+                repo: &GitHubRepository,
+                pr: u64,
+            ) -> GitHubResult<Option<aq_delivery::TaskPullRequest>> {
+                let branch = self.repair_branch.lock().unwrap().clone();
+                let Some(branch) = branch else {
+                    return Ok(None);
+                };
+                Ok(Some(aq_delivery::TaskPullRequest {
+                    head_branch: branch.trim_start_matches("refs/heads/").into(),
+                    pull_request: self.pull_request(repo, pr).await?,
+                    merge_sha: None,
+                }))
+            }
             async fn branch_has_draft(&self, _: &GitHubRepository, _: &str) -> GitHubResult<bool> {
                 Ok(*self.owner_draft.lock().unwrap())
             }
@@ -3859,6 +3889,7 @@ mod delivery {
                 publisher_receipt: Mutex::default(),
                 open_validation_failed: Mutex::default(),
                 dependencies_unmet: Mutex::default(),
+                repair_branch: Mutex::default(),
                 queue: Mutex::default(),
             });
             // By value: the port of a shared (cloned) service is not replaced.
@@ -3954,6 +3985,168 @@ mod delivery {
                     .bind(h.clock()).execute(&mut *tx).await.unwrap();
             }
             tx.commit().await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn fix_forward_links_one_repair_after_pause_and_resumes_the_original_after_green() {
+            let (h, forge) = harness().await;
+            let (attempt, task, result, branch) = seed_recoverable_hold(&h, "checks_failed").await;
+            seed_held_pull_request(&h, (attempt, task, result)).await;
+            let pool = h.pool().await;
+            let project = h.scope.project_id;
+            *forge.repair_branch.lock().unwrap() = Some(branch.clone());
+            *forge.checks.lock().unwrap() = (ChecksState::Failed, vec!["lint".into()]);
+            h.graph.nodes.lock().unwrap().get_mut(&task).unwrap()["acceptance_criteria"] =
+                json!("Preserve the original behavior.");
+            let pause = |state: Option<Value>| {
+                sqlx::query(
+                    "UPDATE project_execution_bindings
+                   SET paused=$2, binding=jsonb_set(binding,'{repository_id}',to_jsonb($3::uuid))
+                   WHERE project_id=$1",
+                )
+                .bind(project)
+                .bind(state)
+                .bind(Uuid::from_u128(1))
+            };
+            pause(Some(json!({"reason":"owner pause"})))
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE delivery_pull_requests
+                    SET checks_head=$2,checks_log_head=$2,checks_log_tail=$3,checks_failed='[\"lint\"]'
+                    WHERE task_id=$1")
+                .bind(task).bind(oid('a')).bind("FAIL [0.005s] tests::policy")
+                .execute(&pool).await.unwrap();
+            sqlx::query("UPDATE playbook_host_operations SET status='failed' WHERE command_name='pull_request.await_checks'")
+                .execute(&pool).await.unwrap();
+            let repair_count =
+                || sqlx::query_scalar::<_, i64>("SELECT count(*) FROM delivery_repairs");
+            h.later(120_000);
+            assert_eq!(h.asked().await, 0);
+            assert_eq!(repair_count().fetch_one(&pool).await.unwrap(), 0);
+
+            pause(None).execute(&pool).await.unwrap();
+            assert_eq!(h.asked().await, 0);
+            assert_eq!(repair_count().fetch_one(&pool).await.unwrap(), 1);
+            assert_eq!(h.asked().await, 0);
+            let repair: Uuid =
+                sqlx::query_scalar("SELECT repair_task FROM delivery_repairs WHERE linked")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            {
+                let calls = h.graph.repairs.lock().unwrap();
+                assert_eq!(calls.len(), 1);
+                let node = &calls[0]["operations"][0];
+                let edge = &calls[0]["operations"][1];
+                assert_eq!(
+                    node["acceptance_criteria"],
+                    "Preserve the original behavior."
+                );
+                let body = node["body"].as_str().unwrap();
+                for evidence in [branch.as_str(), &oid('a'), "tests::policy", "PR #7"] {
+                    assert!(body.contains(evidence));
+                }
+                assert_eq!(
+                    (
+                        edge["source"].clone(),
+                        edge["target"].clone(),
+                        edge["edge_type"].clone()
+                    ),
+                    (json!(repair), json!(task), json!("blocks"))
+                );
+            }
+            h.later(120_000);
+            assert_eq!(h.asked().await, 0);
+            assert_eq!(repair_count().fetch_one(&pool).await.unwrap(), 1);
+
+            // Model the repair's successful publication receipt and Graph
+            // completion. The original result and claim are still in place.
+            sqlx::query(
+                "UPDATE delivery_repairs SET finished=TRUE,published_head=$2 WHERE repair_task=$1",
+            )
+            .bind(repair)
+            .bind(oid('e'))
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query("INSERT INTO delivery_branch_refreshes(task_id,project_id,repository_id,result_head,from_head,
+                        base_head,merged_head,repair_head,refreshes,queued_at_ms,seen_at_ms,requested_at_ms)
+                        VALUES($1,$2,$3,$4,$4,$5,$6,$6,1,$7,$7,$7)")
+                .bind(task).bind(project).bind(Uuid::from_u128(1))
+                .bind(oid('a')).bind(oid('b')).bind(oid('e')).bind(h.clock())
+                .execute(&pool).await.unwrap();
+            *forge.pr_head.lock().unwrap() = oid('e');
+            *forge.checks.lock().unwrap() = (ChecksState::Pending, vec![]);
+            h.later(120_000);
+            assert_eq!(h.asked().await, 0);
+            *forge.checks.lock().unwrap() = (ChecksState::Passed, vec![]);
+            h.later(120_000);
+            assert_eq!(h.asked().await, 1);
+            assert_eq!(
+                h.events().await,
+                [json!({"task_id":task,"attempt_id":attempt,
+                "project_id":project,"result_id":result,"version":3})]
+            );
+            let (holds, retained): (bool,String) = sqlx::query_as(
+                "SELECT a.holds_task,p.head FROM execution_attempts a JOIN delivery_pushed_results p USING(attempt_id)
+                 WHERE a.attempt_id=$1 AND p.report_id=$2",
+            ).bind(attempt).bind(result).fetch_one(&pool).await.unwrap();
+            assert!(holds);
+            assert_eq!(retained, oid('a'));
+        }
+
+        #[tokio::test]
+        async fn fix_forward_exhaustion_raises_one_owner_decision_for_merge_group_failure() {
+            let (h, forge) = harness().await;
+            let (attempt, task, result, branch) =
+                seed_recoverable_hold(&h, "returns_exhausted").await;
+            seed_held_pull_request(&h, (attempt, task, result)).await;
+            let pool = h.pool().await;
+            let repo = Uuid::from_u128(1);
+            let project = h.scope.project_id;
+            *forge.repair_branch.lock().unwrap() = Some(branch);
+            sqlx::query("UPDATE project_execution_bindings SET binding=jsonb_set(binding,'{repository_id}',to_jsonb($2::uuid)) WHERE project_id=$1")
+                .bind(project).bind(repo).execute(&pool).await.unwrap();
+            sqlx::query("UPDATE delivery_pull_requests SET checks_head=$2,checks_log_head=$2,
+                    checks_log_tail='FAIL [0.01s] tests::combined',checks_failed='[\"lint\"]' WHERE task_id=$1")
+                .bind(task).bind(oid('a')).execute(&pool).await.unwrap();
+            let op = Uuid::new_v4();
+            sqlx::query("INSERT INTO playbook_host_operations(operation_id,namespace_id,generation,intent_id,
+                command_name,subject_id,subject_revision,request,status,output,created_at_ms,completed_at_ms)
+                SELECT $1,namespace_id,generation,$1::uuid::text,'pull_request.merge',subject_id,
+                subject_revision,request || jsonb_build_object('answer_note','merge_group_failed'),
+                'conflict','{}',created_at_ms+1,completed_at_ms+1
+                FROM playbook_host_operations WHERE command_name='pull_request.await_checks'")
+                .bind(op).execute(&pool).await.unwrap();
+            let attempts = [Uuid::new_v4(), Uuid::new_v4()];
+            for (i, repair) in attempts.iter().enumerate() {
+                sqlx::query("INSERT INTO delivery_repairs(repair_task,original_task,original_result,project_id,
+                    repository_id,repository_generation,pull_request,failing_head,failure,graph_request,created_at_ms,linked,finished)
+                    VALUES($1,$2,$3,$4,$5,1,7,$6,$7,'{}',$8,TRUE,TRUE)")
+                    .bind(repair).bind(task).bind(result).bind(project).bind(repo)
+                    .bind(oid(if i == 0 { 'c' } else { 'd' }))
+                    .bind(json!({"source":"merge_group","names":["lint"],"log":"FAIL [0.01s] tests::combined","required":["lint"]}))
+                    .bind(h.clock()-100+i as i64).execute(&pool).await.unwrap();
+            }
+            h.later(120_000);
+            assert_eq!(h.asked().await, 0);
+            let decision = Uuid::new_v5(&attempts[1], b"owner-decision");
+            let pending = || {
+                sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM question_decisions WHERE decision_id=$1 AND task_id=$2 AND state='pending')",
+            ).bind(decision).bind(task)
+            };
+            assert!(pending().fetch_one(&pool).await.unwrap());
+            h.later(120_000);
+            assert_eq!(h.asked().await, 0);
+            assert!(pending().fetch_one(&pool).await.unwrap());
+            let count: i64 = sqlx::query_scalar("SELECT count(*) FROM delivery_repairs")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(count, 2);
+            assert!(h.graph.repairs.lock().unwrap().is_empty());
         }
 
         #[tokio::test]

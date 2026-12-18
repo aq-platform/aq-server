@@ -143,6 +143,9 @@ pub trait DeliveryOps: Send + Sync {
     ) -> Result<MergeReadiness> {
         Ok(MergeReadiness::Proceed)
     }
+    async fn repair_pending(&self, _db: &mut PgConnection, _result: Uuid) -> Result<bool> {
+        Ok(false)
+    }
     /// The title and body of the task's pull request.
     async fn pull_request_text(&self, workspace: Uuid, task: Uuid) -> Result<(String, String)>;
 }

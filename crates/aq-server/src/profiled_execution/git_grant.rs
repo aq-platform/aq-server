@@ -29,6 +29,16 @@ pub(super) async fn offer(
         ));
     };
     let git = SocketGit::new(&retention.config.git_socket);
+    if let Some(grant) = crate::playbooks::host_adapters::delivery_repairs::grant(
+        state,
+        &source.admission,
+        task,
+        &git,
+    )
+    .await?
+    {
+        return Ok(grant);
+    }
     let grant =
         aq_delivery::git_grant::offer(&state.store.pool, &git, &source.admission, task).await;
     grant.map_err(|error| {

@@ -22,6 +22,7 @@ pub use run::FrozenCommand;
 mod git;
 mod host;
 mod renumber;
+pub mod repair;
 mod work_observation;
 pub use renumber::{RENUMBER_TIMEOUT, RenumberScope};
 mod requeue;
