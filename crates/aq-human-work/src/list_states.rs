@@ -37,7 +37,7 @@ pub fn is_readiness_filter(filter: &str) -> bool {
 /// `waiting` names the unsatisfied prerequisites first
 /// (`blockers_unsatisfied`), then the hierarchy code, then the first
 /// readiness reason (such as a swarm or harness wait). `held` and `running` name the first readiness reason; a `task_held` hold also carries
-/// its `hold_reason`.
+/// its `hold_reason`. A live queue observation takes precedence on held rows.
 pub fn reason(readiness: &Value) -> Option<Value> {
     let first_reason = || {
         let r = readiness["reasons"].as_array()?.first()?;
@@ -67,6 +67,9 @@ pub fn reason(readiness: &Value) -> Option<Value> {
             }
             first_reason()
         }
+        "held" if readiness["merge_queued_until_ms"].is_i64() => Some(json!({
+            "code":"merge_queued", "valid_until_ms":readiness["merge_queued_until_ms"]
+        })),
         "held" | "running" => first_reason(),
         _ => None,
     }

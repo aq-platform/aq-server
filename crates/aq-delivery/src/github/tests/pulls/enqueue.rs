@@ -188,3 +188,32 @@ async fn independent_readback_preserves_draft_and_closed_refusals() {
         assert_eq!(requests(&mock), [graphql(), req("GET", "/pulls/615")]);
     }
 }
+
+#[tokio::test]
+async fn held_queue_membership_requires_live_entry_on_same_open_pr_head_and_base() {
+    let (app, mock) = ready().await;
+    mock.reply(200, vec![], pull(615, json!({"draft": false})));
+    let rest = app.pull_request(&repo(), 615).await.unwrap();
+    for (sha, base, state, entry, expected) in [
+        (head(), "main", "OPEN", entry(false), Some(1)),
+        (head(), "main", "OPEN", entry(true), Some(1)),
+        (moved(), "main", "OPEN", entry(true), None),
+        (head(), "other", "OPEN", entry(false), None),
+        (head(), "main", "MERGED", entry(false), None),
+        (head(), "main", "OPEN", Value::Null, None),
+    ] {
+        let mut response = look(&sha, entry);
+        let pr = &mut response["data"]["repository"]["pullRequest"];
+        pr["baseRefName"] = json!(base);
+        pr["state"] = json!(state);
+        mock.reply(200, vec![], response);
+        let member = app.queue_membership(&repo(), &rest).await.unwrap();
+        assert_eq!(member.is_some(), expected.is_some());
+        assert_eq!(member.and_then(|m| m.position), expected);
+    }
+    assert!(mock.seen().iter().all(|req| {
+        !req.body["query"]
+            .as_str()
+            .is_some_and(|q| q.contains("mutation"))
+    }));
+}

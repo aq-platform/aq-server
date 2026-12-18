@@ -125,12 +125,13 @@ impl QueueEntrySnapshot {
         self.head_commit
             .as_ref()
             .filter(|commit| commit.oid == head)?;
-        Some(QueueEntry {
-            position: self
-                .position
-                .filter(|position| *position > 0)
-                .map(|p| p as u64),
-        })
+        Some(self.entry())
+    }
+
+    fn entry(&self) -> QueueEntry {
+        QueueEntry {
+            position: self.position.filter(|p| *p > 0).map(|p| p as u64),
+        }
     }
 }
 #[derive(Deserialize)]
@@ -145,6 +146,17 @@ enum Since<'a> {
     Removed(&'a QueueEvent),
 }
 impl QueuedPull {
+    // Match the independent REST observation to the live GraphQL PR. As
+    // with confirm_enqueue, headCommit can be null or the group commit.
+    pub(super) fn membership(&self, head: &str, base: &str) -> Option<QueueEntry> {
+        if self.is_draft || !self.is_merge_queue_enabled || !self.at(head, base) {
+            return None;
+        }
+        self.merge_queue_entry
+            .as_ref()
+            .map(QueueEntrySnapshot::entry)
+    }
+
     fn validate_enqueue(&self, head: &str) -> GitHubResult<()> {
         if self.is_draft {
             return Err(GitHubApiError::PullRequestDraft);
@@ -425,6 +437,7 @@ impl MergeTarget<'_> {
             && let Some(entry) = queued.merge_queue_entry.as_ref()
         {
             observation.queue_entry = entry.at_head(self.head);
+            observation.queue_membership = queued.membership(self.head, self.base);
         }
         Ok(Some(outcome))
     }
