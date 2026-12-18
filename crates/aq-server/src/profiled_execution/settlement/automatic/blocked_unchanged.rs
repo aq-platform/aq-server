@@ -64,9 +64,8 @@ pub(super) async fn receipt(
         .map(|(receipt, _)| receipt))
 }
 
-/// Recheck the receipt under the release locks. The base alone can authorize
-/// only a proven staging refusal. An inherited checkout must carry its head
-/// into the retry plan so any prior work remains part of the patch.
+/// Recheck the exact unchanged checkout under the release locks. An inherited
+/// checkout must carry its head into the retry plan to preserve prior work.
 pub(crate) async fn retry_export(
     state: &AppState,
     tx: &mut Transaction<'_, Postgres>,
@@ -103,10 +102,7 @@ pub(crate) async fn retry_export(
     }
     Ok(verify(state, tx, r, &view, Some(operation))
         .await?
-        .filter(|(verified, lease)| {
-            verified == receipt
-                && (lease.is_some() || r.report.conclusion.as_str() == GIT_COPY_BOUND)
-        }))
+        .filter(|(verified, _)| verified == receipt))
 }
 
 async fn verify(
@@ -195,8 +191,9 @@ async fn verify(
             AND NOT g.update_from_main
             AND b.operation_id=$7 AND e.operation_id=$7 AND b.retention_handle=$8 AND b.node_id=$9
             AND e.state='verified' AND e.released_at_ms IS NULL
-            AND NOT EXISTS(SELECT FROM execution_attempts WHERE task_id=$3 AND attempt_id<>$1
-                    AND (g.lease IS NULL OR holds_task))
+            -- An unheld offer proven never granted could not have changed the checkout.
+            AND NOT EXISTS(SELECT FROM execution_attempts a WHERE a.task_id=$3 AND a.attempt_id<>$1
+                    AND (a.holds_task OR (g.lease IS NULL AND NOT profiled_never_granted_valid(a.attempt_id))))
             AND NOT EXISTS(SELECT FROM delivery_pushed_results WHERE attempt_id=$1)
             AND NOT EXISTS(SELECT FROM source_transfers WHERE attempt_id=$1)
             AND NOT EXISTS(SELECT FROM task_workspace_git_grants WHERE attempt_id=$1
