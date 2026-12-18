@@ -62,6 +62,27 @@ pub async fn revoke(pool: &PgPool, conversation: Uuid, now: u64) -> Result<(), E
     Ok(())
 }
 
+/// Write-locks the session row of the live lease `token` before the caller
+/// authenticates a request that updates that row in the same transaction.
+///
+/// Authentication holds the session row `FOR SHARE` until the request commits.
+/// Two requests that each hold that share lock and then update the row wait on
+/// each other until one of them times out, so a writer takes the stronger lock
+/// first: concurrent writers of one session then queue instead of deadlocking.
+/// An unknown, expired or revoked token locks nothing; authentication refuses it.
+pub async fn lock_for_update(
+    tx: &mut Transaction<'_, Postgres>,
+    token: &str,
+    now: u64,
+) -> std::result::Result<(), sqlx::Error> {
+    let Ok(now) = i64::try_from(now) else {
+        return Ok(());
+    };
+    sqlx::query("SELECT 1 FROM supervisor_session_credentials k JOIN supervisor_sessions s USING(conversation_id) WHERE k.token_digest=$1 AND k.revoked_at_ms IS NULL AND k.expires_at_ms>$2 AND k.instance_id=s.instance_id FOR NO KEY UPDATE OF s")
+        .bind(digest(token)).bind(now).fetch_optional(&mut **tx).await?;
+    Ok(())
+}
+
 pub(crate) async fn authenticate(
     tx: &mut Transaction<'_, Postgres>,
     token: &str,
