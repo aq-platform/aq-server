@@ -56,4 +56,4 @@ CREATE TABLE lfs_object_releases (
     PRIMARY KEY (repository_id, sha256)
 );
 CREATE INDEX lfs_object_releases_pending ON lfs_object_releases (operation_id) WHERE state = 'releasing';
-UPDATE meta SET value='311' WHERE key='state_format_version';
+UPDATE meta SET value='312' WHERE key='state_format_version';
