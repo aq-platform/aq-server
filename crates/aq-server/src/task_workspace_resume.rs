@@ -17,6 +17,7 @@ pub(crate) use aq_playbook_domain::workspace_scope::hosted_environment;
 #[derive(Clone)]
 pub(crate) struct Scope {
     base: aq_playbook_domain::workspace_scope::Scope,
+    pub history: aq_delivery::git_grant::history::History,
     pub extensions: crate::profiled_execution::git_grant::workspaces::extensions::Plan,
 }
 impl std::ops::Deref for Scope {
@@ -243,6 +244,7 @@ pub(crate) async fn scope(
         .map_err(db)?;
     Ok(Scope {
         base,
+        history: Default::default(),
         extensions: Default::default(),
     })
 }
@@ -254,8 +256,12 @@ pub(crate) async fn freeze(
 ) -> Result<(), AppError> {
     if scope.requires_workspace || scope.extensions.has_resources() {
         if scope.read_only_git {
-            use aq_project_policy::workspace::{Requirement, Service};
             scope.evidence["read_only_git"] = Value::Bool(true);
+            scope.evidence["home_history"] =
+                serde_json::to_value(&scope.history).map_err(|_| AppError::Internal)?;
+        }
+        if scope.hosted_postgres {
+            use aq_project_policy::workspace::{Requirement, Service};
             scope.evidence["task_needs"] = serde_json::json!([Requirement::Service {
                 service: Service::Postgres,
             }]);
@@ -281,6 +287,7 @@ pub(crate) async fn still_current(
     task: Uuid,
     attempt: Uuid,
     capable: bool,
+    supports_history: bool,
 ) -> Result<Option<&'static str>, AppError> {
     let mut current = scope(connection, project, task).await?;
     if !current.supported {
@@ -299,6 +306,15 @@ pub(crate) async fn still_current(
         }
         current.read_only_git = frozen.remove("read_only_git") == Some(Value::Bool(true));
         current.requires_workspace |= current.read_only_git;
+        if let Some(history) = frozen.remove("home_history")
+            && !supports_history
+            && (!frozen.contains_key("task_needs")
+                || history["branches"]
+                    .as_object()
+                    .is_some_and(|pins| !pins.is_empty()))
+        {
+            return Ok(Some("git_history_unsupported"));
+        }
         frozen.remove("task_needs");
         if let Some(plan) = frozen.remove("source_extensions") {
             current.extensions = serde_json::from_value(plan).map_err(|_| AppError::Internal)?;
@@ -321,7 +337,7 @@ pub(crate) async fn fence_start(
     task: Uuid,
     attempt: Uuid,
 ) -> Result<(), AppError> {
-    match still_current(connection, project, task, attempt, true).await? {
+    match still_current(connection, project, task, attempt, true, true).await? {
         Some(reason) => Err(AppError::Conflict(reason.into())),
         None => Ok(()),
     }

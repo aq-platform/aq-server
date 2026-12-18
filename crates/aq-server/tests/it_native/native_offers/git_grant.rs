@@ -101,12 +101,23 @@ pub(super) async fn granted_offer(c: &mut Case, fake: &FakeGitHttp) -> (NativeOf
 
 /// `GET /v1/git/grants/<attempt>` with `credential`.
 async fn get_grant(c: &Case, credential: &str, attempt: Uuid) -> (u16, serde_json::Value) {
+    get_grant_with_history(c, credential, attempt, false).await
+}
+
+pub(super) async fn get_grant_with_history(
+    c: &Case,
+    credential: &str,
+    attempt: Uuid,
+    history: bool,
+) -> (u16, serde_json::Value) {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
-    let request = axum::http::Request::get(format!("/v1/git/grants/{attempt}"))
-        .header("authorization", format!("Bearer {credential}"))
-        .body(axum::body::Body::empty())
-        .unwrap();
+    let mut request = axum::http::Request::get(format!("/v1/git/grants/{attempt}"))
+        .header("authorization", format!("Bearer {credential}"));
+    if history {
+        request = request.header("AQ-Git-History", "1");
+    }
+    let request = request.body(axum::body::Body::empty()).unwrap();
     let router = aq_server::build_worker_router(c.env.env.state.clone());
     let response = router.oneshot(request).await.unwrap();
     let status = response.status().as_u16();

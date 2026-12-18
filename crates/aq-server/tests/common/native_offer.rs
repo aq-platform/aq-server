@@ -143,6 +143,7 @@ pub struct Case {
     pub second_task: Uuid,
     /// The task's Graph metadata (outside mode 5). A Graph `update_node` replaces it.
     pub metadata: Arc<std::sync::Mutex<Value>>,
+    pub labels: Arc<std::sync::Mutex<Vec<String>>>,
     /// The synthetic Graph peer's base URL.
     pub graph_url: String,
     /// Each `add_edge` the synthetic Graph peer committed.
@@ -277,6 +278,8 @@ async fn setup_with(
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let peer_mode = mode.clone();
+    let labels = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let peer_labels = labels.clone();
     let metadata = Arc::new(std::sync::Mutex::new(json!({})));
     let (peer_metadata, written) = (metadata.clone(), metadata.clone());
     let observation_entered = Arc::new(tokio::sync::Semaphore::new(0));
@@ -308,6 +311,7 @@ async fn setup_with(
         let mut node = node.clone();
         let other = other.clone();
         node["metadata"] = peer_metadata.lock().unwrap().clone();
+        node["labels"] = json!(*peer_labels.lock().unwrap());
         let second = second.clone();
         let mode = peer_mode.load(Ordering::SeqCst);
         let entered = peer_entered.clone();
@@ -860,6 +864,7 @@ async fn setup_with(
         lfs_manifests,
         second_task,
         metadata,
+        labels,
         graph_url: format!("http://{addr}"),
         edges,
         tasks,

@@ -345,6 +345,35 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
     } else {
         None
     };
+    let ready_node = ready
+        .items
+        .iter()
+        .find(|r| &r.revision == task)
+        .map(|r| &r.node)
+        .ok_or_else(|| refused("ready task metadata missing"))?;
+    let optional_history = workspace.history.optional_history;
+    workspace.history = match super::super::git_grant::history::offer(
+        state,
+        &source,
+        ready_node,
+        &compiled.effective,
+        workspace.read_only_git && git.is_some(),
+    )
+    .await
+    {
+        Ok(history) => history,
+        Err(tool) => {
+            let reason = aq_role_settings::refusals::OfferRefusal::RouteToolUnavailable { tool };
+            return Err(crate::role_settings::offer_refused(
+                state,
+                task.task_id,
+                source.admission.project_id,
+                &reason,
+            )
+            .await);
+        }
+    };
+    workspace.history.optional_history = optional_history;
     {
         let sources: Vec<super::super::git_grant::workspaces::Source> =
             serde_json::from_value(workspace.evidence["sources"].clone())
