@@ -278,6 +278,10 @@ async fn command(
         super::deletions::requeue_late_bundles(&state).await
     };
     let mut report = reconcile(&state, body.dry_run, &owner.id.to_string()).await?;
+    report["transfer_retentions"] = serde_json::to_value(
+        crate::source_retention::gc::exports::reconcile(&state, body.dry_run).await?,
+    )
+    .map_err(|_| AppError::Internal)?;
     if let Err(error) = inventory {
         report["bundle_deletions"]["inventory_error"] = json!(error.to_string());
     }

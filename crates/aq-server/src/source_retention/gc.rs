@@ -6,6 +6,7 @@ use evidence::{Checkpoint, Correlation, Disposition, GitCall, Intent, Step};
 use tokio::sync::watch;
 
 pub mod evidence;
+pub mod exports;
 
 /// Budget sent with a retention inspection: one aq-git metadata record read.
 const INSPECT_DEADLINE: Duration = Duration::from_secs(5);
@@ -339,7 +340,10 @@ pub async fn run(state: AppState, mut stop: watch::Receiver<bool>) {
             _ = ticks.tick() => {}
         }
         // Spec 0017 §6.2: ended attempts' try refs leave aq-git, beside GC.
-        let tick = sweep.tick(&state);
+        let tick = async {
+            exports::reconcile(&state, false).await?;
+            sweep.tick(&state).await
+        };
         #[cfg(feature = "project_environments")]
         let tick = {
             let git = state.source_retention.as_ref();
