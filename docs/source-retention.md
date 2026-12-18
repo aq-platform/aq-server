@@ -222,6 +222,75 @@ results, with no hosted-production, performance or power-loss claim.
 
 # Settled task cleanup (SBX24)
 
+## Finding: finished attempts and transfer retentions (2026-12-18)
+
+An aq-git `resource: transfer` is used for both input base exports and uploaded
+checkpoints. Attempt `status: finished` alone does not authorize either release.
+The reported count of 15 active handles cannot identify their owners or prove
+that all 15 are leaks; match each handle to `profiled_source_exports.operation_id`
+or `source_transfers.artifact_id` first. This sandbox has no deployment data.
+Legacy owner-provisioned bases (`source_retention/base.rs`, `source_bases`) are
+a separate path and are not collected by the native export queue described here.
+
+**Native input exports had a leak.** `source_retention/profiled_base.rs::verify_export_with_slot`
+creates an `artifact.export` whose retention handle is the export operation UUID.
+`profiled_execution/source_exports/orphans.rs::reconcile` released its SQL staging
+reservation, and `source_exports/deletions.rs::drain` deleted `objects.bundle`,
+but neither released the aq-git transfer ref. Bundle deletion is not Git retention
+release. Such refs could survive indefinitely and continue to block a binding
+change with `binding_in_use`.
+
+For these native exports, the release trigger is terminal SQL export release,
+after all consumers pass `profiled_source_export_protected` (migration 0307): no live task/attempt,
+confirmed source custody, and no outstanding replacement dependency. Normal
+settlement clears the task claim after Graph confirmation
+(`profiled_execution/settlement/completion.rs::refresh_settled_attempt`). This
+keeps input exports through execution, delivery and settlement; shared replacement
+inputs wait for every consumer. Failed, unlinked offer exports use their existing
+orphan/owner release rules instead.
+
+Migration 0312 queues existing SQL-released exports and journals future releases.
+`source_retention/gc/exports.rs::reconcile` drains eight due entries at startup
+and on each minute's GC tick. It takes the original export owner lock, rechecks
+consumer protection, waits for a completed central export operation, inspects
+the exact repository/binding/handle/base ref, and persists a guarded release
+request before dispatch. A lost response replays that same operation; only a
+matching confirmed reply records release. Missing, pending, foreign or uncertain
+export operations and mismatched inspections remain deferred. It releases the
+export's own operation UUID, never the source's upstream `source_retention_handle`.
+
+**Checkpoint retention is intentional.** `source_retention/gc.rs::{SETTLED,
+task_protected,release_reason,retained_checkpoints}` implements the task-level
+policy below. Finishing an attempt, acknowledging its result or deleting its
+bundle is not the checkpoint release trigger. With defaults, even a settled task
+keeps its newest two checkpoint handles for 30 days. Binding changes can remain
+blocked by these intentional retentions, other live attempts or other Git pins.
+
+### Reconciling existing leaked input-export retentions
+
+After upgrading, the migration backfill and ordinary GC reconcile the backlog
+without SQL edits or direct deletion of aq-git files. The owner can also invoke
+`source.exports.orphans` (`POST /api/source-exports/orphans`) with
+`{"dry_run":true}` to inspect `transfer_retentions.candidates`, then
+`{"dry_run":false}` to apply the same guarded release path. This command also
+performs its existing SQL orphan and bundle reconciliation. Each page contains
+at most eight due retentions; deferred entries retry after 60 seconds so they do
+not starve later pages. Review `released` and `deferred`, and the durable
+`source_export_retention_releases` request/response/released_at audit. A dry run
+does no retention Git I/O. Do not infer physical object reclamation from a
+confirmed ref release: aq-git owns object GC.
+
+The regression `profiled_source_exports::bundles::linked_bundle_waits_for_terminal_custody_after_claim_release`
+covers protected custody, durable intent, a lost reply, replay and historical
+manifest reads. `migrated_transfer_retention_backlog_releases_with_the_same_guards`
+covers pre-upgrade releases and a live exporter lock.
+`transfer_retention_defers_pending_exports_mismatched_refs_and_unconfirmed_replies`
+covers deferred exports and refusal to record unconfirmed releases. Existing
+`profiled_results::settlement_owner39::source_retention_gc` tests cover the
+separate checkpoint policy.
+
+## Checkpoint policy
+
 When source retention is configured, the server sweeps settled tasks on startup
 and every minute, eight tasks per tick. Confirmed human or automatic task
 completion, or server-owned `published` delivery evidence, makes a task eligible.
