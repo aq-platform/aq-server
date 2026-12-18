@@ -60,3 +60,65 @@ and workspace handoff tests cover services and ordinary sibling views. Protected
 CI discovers these tests in the existing library and `it_native` binaries; the
 feature configuration also runs the hosted-environment cases. Actual multi-service
 worker launch/decoding is owned by the separate worker task.
+
+## Direct child mounts (Git submodules M7)
+
+Children are decided by the server, not by the peer. `source_inventory_v1`
+reports facts of the exact commit only:
+
+* `submodules[]`: every mode-160000 entry as `submodule_v1` (`path`,
+  `gitlink_oid`, `modules_blob_oid`, parent identity). `repository_id` and
+  `binding_generation` are now optional peer statements; when present they
+  must agree with the server's mapping.
+* optional `modules_v1`: `{"blob_oid","text"}`, the committed `.gitmodules`
+  (at most 16 KiB). The server checks the Git blob SHA-1 of `text` against
+  `blob_oid` and every gitlink's `modules_blob_oid`, then parses it itself.
+* optional `path_conflicts[]`: non-directory tree entries (for example
+  symlinks) on a declared path or its ancestors.
+
+An owner maps a literal parent path and the reviewed declaration identity
+(SHA-256 of the canonical `{name, path, keys}`, URL included) to a registered
+child project, repository and binding generation:
+`POST /api/projects/{parent}/submodules`, listed by `GET`, revoked by
+`DELETE /api/projects/{parent}/submodules/{mapping}`, and validated against
+one exact parent commit by `POST /api/projects/{parent}/submodules/check`
+(each declared path, its declaration identity, mapping and outcome). A mapping
+requires the child binding's standing `workspace.share.read` (or `write`) for
+the parent; no per-run request or question is created. A declared URL or
+`update` setting never authorizes anything and is never run.
+
+Source preparation (offer assembly) resolves every declared gitlink of the
+selected parent commit. Each mapped child becomes one standing approved
+read-only task source pinned at the gitlink (`task_workspace_submodule_sources`
+records its mapping), so the existing fence, grant list, bundle transfer and
+resume paths serve it. A change to those rows makes the next poll replan
+(`workspace_expansion_offer_scope_changed`). Refusals happen before any
+checkout and are recorded as the task's offer refusal `submodule_source` with
+`cause` (`submodule_unregistered`, `submodule_unauthorized`,
+`submodule_revision_unavailable`, `submodule_layout_unsupported`,
+`submodule_metadata_changed`), `path`, `required_oid`, `source`, `service`
+and `action`; an unchanged refusal is not recorded again, so its
+`recorded_at_ms` is the last change. Mapping changes clear these refusals and
+the node skip memory so waiting work is assessed again on the next poll; the
+skip memory otherwise expires after 25 s.
+
+Revocation: removing a mapping removes its standing task sources in the same
+transaction. A changed child binding (share removed, disabled, rebound) no
+longer matches the pinned revision, so the live grant list, initial grant and
+renewal refuse, and the next assignment prunes and re-derives the source from
+current authority.
+
+Return with `update_from_main`: when the lease's inventory does not cover
+main's (a new or moved gitlink, changed declarations, a new LFS rule, or LFS
+entries the lease lacks), the plan carries a fence-only `merge_v1` guard. The
+primary Git grant is still served so the node can merge and keep the candidate
+on the task branch, but the workspace grant, initial grant and renewal refuse,
+so the stale plan never launches. The next assignment starts from the
+candidate the server reads from aq-git itself and plans its exact inventory.
+
+`workspaces::submodules::tests` cover parsing, identity, layout refusals and
+a disposable Git parent pinning child A while child main moves to B.
+`native_offers::git_grant::submodule_mappings` covers six mappings, distinct
+refusals, recheck after mapping, revocation and the merge guard over
+PostgreSQL. A real worker merging main and pushing the candidate is covered
+by the worker task and the repository's automated checks, not here.

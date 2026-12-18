@@ -93,6 +93,7 @@ reqwest.workspace = true
 serde.workspace = true
 semver.workspace = true
 serde_json.workspace = true
+sha1.workspace = true
 sha2.workspace = true
 sqlx.workspace = true
 sqlx-postgres.workspace = true

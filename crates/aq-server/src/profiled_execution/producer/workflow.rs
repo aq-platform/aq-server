@@ -2154,6 +2154,27 @@ async fn offers(
                     skipped.insert(task.task_id);
                     return Ok(false);
                 }
+                // Source preparation changed the task's standing child
+                // sources: the next poll replans from the changed scope.
+                Err(AppError::Conflict(reason))
+                    if reason == crate::task_workspace_resume::CHANGED =>
+                {
+                    diagnostics.record(Some(task.task_id), crate::task_workspace_resume::CHANGED);
+                    skipped.insert(task.task_id);
+                    return Ok(false);
+                }
+                // A recorded, actionable refusal (for example a child source
+                // the parent commit cannot mount): skip only this task.
+                Err(AppError::Conflict(reason)) if not_offered(&reason) => {
+                    let code = if reason.starts_with("offer_refused submodule_source") {
+                        "submodule_source"
+                    } else {
+                        "offer_refused"
+                    };
+                    diagnostics.record(Some(task.task_id), code);
+                    skipped.insert(task.task_id);
+                    return Ok(false);
+                }
                 result => result?,
             };
             aq_machine_control::recent::forget(auth.id()).await;

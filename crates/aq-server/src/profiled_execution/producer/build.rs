@@ -352,9 +352,10 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         workspace.extensions = super::super::git_grant::workspaces::extensions::discover(
             state,
             &source,
-            git.as_ref().and_then(|g| g.lease.as_deref()),
+            git.as_ref(),
             &sources,
             generation as i64,
+            task.task_id,
         )
         .await?;
         if workspace.extensions.has_resources() {
