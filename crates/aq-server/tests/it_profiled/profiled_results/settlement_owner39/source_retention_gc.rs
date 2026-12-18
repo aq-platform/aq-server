@@ -216,3 +216,186 @@ async fn check_release_audit(pool: &sqlx::PgPool) {
         assert_eq!(row.get::<Value, _>("response")["state"], "released");
     }
 }
+
+#[derive(Clone, Default)]
+struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+impl std::io::Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+    type Writer = Captured;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+impl Captured {
+    /// Evidence lines written since the last call.
+    fn take(&self) -> (String, Vec<String>) {
+        let log = String::from_utf8(std::mem::take(&mut *self.0.lock().unwrap())).unwrap();
+        let lines = log
+            .lines()
+            .filter(|l| l.contains(aq_server::source_retention::gc::evidence::TARGET))
+            .map(str::to_owned)
+            .collect();
+        (log, lines)
+    }
+}
+fn field<'a>(line: &'a str, name: &str) -> &'a str {
+    let start = line
+        .find(&format!(" {name}="))
+        .unwrap_or_else(|| panic!("{name} missing from {line}"))
+        + name.len()
+        + 2;
+    let value = line[start..].split(' ').next().unwrap();
+    value.trim_matches('"')
+}
+fn millis(line: &str, name: &str) -> bool {
+    field(line, name).parse::<u64>().is_ok()
+}
+
+/// Correlated lifecycle evidence across a lost release reply and the replay of
+/// its saved intent, through the actual sweep, SQL intent and fake aq-git peer.
+/// Real elapsed values are only checked for presence; their exact values are
+/// covered with a paused clock in `source_retention::gc::evidence::tests`.
+#[tokio::test]
+async fn source_retention_gc_evidence_correlates_intent_and_git_calls() {
+    let c = Box::pin(setup()).await;
+    let pool = c.env.f.db.pool().await;
+    seed_history(&pool, c.env.operation).await;
+    let dir = tempfile::tempdir().unwrap();
+    let config: SourceRetentionConfig = toml::from_str(&format!(
+        "staging_root='{}'\ngit_root='{}'\ngit_socket='{}'",
+        dir.path().join("staging").display(),
+        dir.path().join("git").display(),
+        dir.path().join("git.sock").display(),
+    ))
+    .unwrap();
+    let mut state = c.env.f.state.clone();
+    state.source_retention = Some(Arc::new(Runtime::new(config.clone()).unwrap()));
+    let listener = tokio::net::UnixListener::bind(&config.git_socket).unwrap();
+    let mut git = RetentionPeer::new(&pool).await;
+    let requests = git.requests.clone();
+    let peer = tokio::spawn(async move { git.serve(listener).await });
+    check_protected_until_confirmation(&c, &state, &requests).await;
+
+    let captured = Captured::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(captured.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::INFO)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    // Lost release reply: inspection and intent complete, the reply never arrives.
+    assert_eq!(Sweep::default().tick(&state).await.unwrap(), 0);
+    let (first_log, first) = captured.take();
+    assert_eq!(first.len(), 3, "{first_log}");
+    let [inspect, release, checkpoint] = [&first[0], &first[1], &first[2]];
+    let sweep = field(checkpoint, "sweep");
+    let transfer = field(checkpoint, "transfer");
+    let operation = field(checkpoint, "operation_id");
+    for line in &first {
+        assert_eq!(
+            (field(line, "sweep"), field(line, "transfer")),
+            (sweep, transfer)
+        );
+        assert_eq!(field(line, "task"), field(checkpoint, "task"));
+    }
+    assert_eq!(
+        [inspect, release].map(|l| field(l, "operation")),
+        ["retention.inspect", "retention.release"]
+    );
+    assert_eq!(
+        [inspect, release].map(|l| field(l, "outcome")),
+        ["confirmed", "closed"]
+    );
+    assert_eq!(
+        [inspect, release].map(|l| field(l, "reply")),
+        ["complete", "none"]
+    );
+    assert_eq!(field(release, "operation_id"), operation);
+    assert!(release.contains(" WARN ") && millis(release, "dispatched_ms"));
+    assert!(
+        millis(release, "replied_ms"),
+        "aq-git closed without a reply"
+    );
+    assert_eq!(field(release, "first_byte_ms"), "-");
+    assert_eq!(
+        ["intent", "step", "disposition", "release_replied_ms"].map(|f| field(checkpoint, f)),
+        ["created", "release", "deferred", "-"]
+    );
+    for mark in [
+        "inspected_ms",
+        "intent_recorded_ms",
+        "intent_confirmed_ms",
+        "authority_checked_ms",
+        "elapsed_ms",
+    ] {
+        assert!(millis(checkpoint, mark), "{mark} in {checkpoint}");
+    }
+    let recorded: Uuid = sqlx::query_scalar(
+        "SELECT operation_id FROM source_retention_releases WHERE transfer_id=$1",
+    )
+    .bind(Uuid::parse_str(transfer).unwrap())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        recorded.to_string(),
+        operation,
+        "evidence names the durable intent"
+    );
+    let deferred = first_log
+        .lines()
+        .find(|l| l.contains("source retention GC deferred"))
+        .unwrap();
+    assert!(deferred.contains(sweep) && deferred.contains("elapsed_ms="));
+
+    // The next sweep replays the saved intent, then releases two more.
+    assert_eq!(Sweep::default().tick(&state).await.unwrap(), 3);
+    let (log, second) = captured.take();
+    let checkpoints: Vec<_> = second
+        .iter()
+        .filter(|l| field(l, "event") == "checkpoint")
+        .collect();
+    assert_eq!(checkpoints.len(), 3, "{log}");
+    assert_eq!(
+        second.len(),
+        3 + 1 + 2 * 2,
+        "replay skips inspection: {log}"
+    );
+    let replay = checkpoints[0];
+    assert_ne!(field(replay, "sweep"), sweep);
+    assert_eq!(
+        ["transfer", "operation_id", "intent", "step", "disposition"].map(|f| field(replay, f)),
+        [transfer, operation, "saved", "done", "released"]
+    );
+    assert_eq!(field(replay, "inspected_ms"), "-");
+    assert!(millis(replay, "release_replied_ms") && millis(replay, "recorded_ms"));
+    for line in &checkpoints[1..] {
+        assert_eq!(
+            ["intent", "disposition"].map(|f| field(line, f)),
+            ["created", "released"]
+        );
+    }
+    for line in second.iter().filter(|l| field(l, "event") == "git_call") {
+        assert_eq!(
+            ["outcome", "reply", "stage"].map(|f| field(line, f)),
+            ["confirmed", "complete", "confirm"]
+        );
+    }
+    let socket_dir = dir.path().display().to_string();
+    for text in [&first_log, &log] {
+        assert!(!text.contains(&socket_dir), "no filesystem paths: {text}");
+        assert!(!text.contains("refs/aq-git"), "no refs: {text}");
+    }
+    peer.abort();
+    c.env.peer.abort();
+    c._graph.abort();
+}

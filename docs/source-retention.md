@@ -249,3 +249,52 @@ The server never deletes aq-git store paths. Reconstructible cache eviction stay
 with aq-git: `repo.cache-evict` is worker-only and explicitly refuses central
 retained pools. This sweep therefore invokes `retention.release`, leaving object
 reclamation to aq-git's lifecycle rather than attempting central cache eviction.
+
+## Reading GC timing evidence
+
+Every sweep tick gets a sweep UUID. The sweep logs on the target
+`aq_server::source_retention::gc::evidence`: one `git_call` event for each
+aq-git call (`retention.inspect`, `retention.release`) and one `checkpoint`
+event for each checkpoint it acts on. A failed task still logs
+`source retention GC deferred` with the same `sweep` and the task's `elapsed_ms`.
+Successful events are `INFO`; timeouts, failures and deferrals are `WARN`.
+The fields are UUIDs, fixed names, whole milliseconds and a reply byte count.
+Payloads, refs, object IDs, error text, credentials and paths are never logged.
+
+Join events on `sweep`, `task` and `transfer`. `operation_id` is the release
+operation UUID stored in `source_retention_releases`. `request_id` is the
+aq-git wire request ID, so aq-git logs that record it can be joined too. All
+`*_ms` values count from the start of that call or checkpoint. `-` means the
+stage was not reached.
+
+For `git_call`:
+
+- `stage` is the stage in flight when the call ended. The stages are
+  `admission`, `connect`, `dispatch` (request write), `reply` (waiting for
+  aq-git) and `confirm` (checking the reply). The marks are `connected_ms`,
+  `dispatched_ms`, `first_byte_ms` and `replied_ms`. `elapsed_ms` is the whole
+  call and `deadline_ms` its fixed 5000 ms bound.
+- `reply` shows whether aq-git answered: `none` (no byte arrived), `partial`
+  (bytes but no complete frame) or `complete`.
+- `outcome` is `confirmed`, `busy` (bulk capacity was full, so no call was
+  made), `failed` (I/O error at `stage`), `closed` (aq-git closed without a
+  byte), `invalid` (bad frame), `unconfirmed` (a reply arrived but did not
+  confirm the request) or `timed_out`.
+
+`outcome=timed_out stage=reply reply=none` with a small `dispatched_ms` means
+aq-git accepted the connection and the request but sent nothing within the
+deadline. `stage=connect` means the connection itself did not complete.
+`reply=partial` means aq-git started to answer and did not finish.
+
+For `checkpoint`, `intent` is `created` (this sweep recorded the release
+request), `existing` (another sweep recorded it first) or `saved` (an earlier
+sweep recorded it and it is replayed unchanged, so there is no inspection). The
+marks are `inspected_ms`, `intent_recorded_ms`, `intent_confirmed_ms`,
+`authority_checked_ms`, `release_replied_ms` and `recorded_ms`. `step` names the
+step in flight when a `disposition=deferred` checkpoint stopped: `inspect`,
+`intent`, `intent_confirm`, `authority`, `release` or `record`. Released and
+protected checkpoints show `done`. The largest gap between consecutive marks,
+or between the last mark and `elapsed_ms`, shows which step used the time.
+
+This evidence records timings only. It does not identify a cause, and it does
+not change the deadline, authority checks, retries or the release records.
