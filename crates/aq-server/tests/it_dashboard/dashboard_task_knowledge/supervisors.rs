@@ -500,3 +500,5 @@ async fn dependency_add_checks_project_scope_for_owner_and_supervisor() {
         assert_eq!(x.posts()[0]["operations"][0]["target"], json!(task));
     }
 }
+
+mod cross_project;

@@ -24,7 +24,7 @@ impl<P: GraphPayload> GraphAction<P> {
             ApiError::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "blocker_not_in_project",
-                "This action adds a local dependency. For a blocker in another project, use the cross-project dependencies endpoint.",
+                "This action adds a local dependency. For a blocker in another project, use task.dependency.cross_project.add.",
             )
         } else {
             error
@@ -164,6 +164,12 @@ impl<P: GraphPayload> ActionKind for GraphAction<P> {
         let rt = runtime(state).map_err(ApiError::from)?;
         if !intent.matches(&operation.scope, &record, rt) {
             return Ok(Some(Outcome::unknown()));
+        }
+        if intent.cross_dependency {
+            return cross_project::reconcile(state, user, &record, rt, intent)
+                .await
+                .map(Some)
+                .map_err(ApiError::from);
         }
         // Graph scopes receipts by actor/workspace/operation/key and checks the
         // payload hash before executing. Replay the retained bytes, including
