@@ -35,4 +35,4 @@ CREATE TABLE task_workspace_submodule_sources (
         REFERENCES task_workspace_sources(home_project_id, task_id, target_project_id) ON DELETE CASCADE
 );
 CREATE INDEX task_workspace_submodule_sources_mapping ON task_workspace_submodule_sources(mapping_id);
-UPDATE meta SET value='307' WHERE key='state_format_version';
+UPDATE meta SET value='308' WHERE key='state_format_version';
