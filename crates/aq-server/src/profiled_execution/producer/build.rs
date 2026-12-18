@@ -345,6 +345,22 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
     } else {
         None
     };
+    let metadata = ready
+        .items
+        .iter()
+        .find(|r| &r.revision == task)
+        .map(|r| &r.node["metadata"])
+        .ok_or_else(|| refused("ready task metadata missing"))?;
+    workspace.history = super::super::git_grant::history::offer(
+        state,
+        &source,
+        metadata,
+        &compiled.effective,
+        workspace.read_only_git && git.is_some(),
+    )
+    .await?;
+    workspace.history.optional_history = workspace.read_only_git && !workspace.hosted_postgres
+        && workspace.history.branches.is_empty() && metadata.get("aq:git_branches").is_none();
     {
         let sources: Vec<super::super::git_grant::workspaces::Source> =
             serde_json::from_value(workspace.evidence["sources"].clone())

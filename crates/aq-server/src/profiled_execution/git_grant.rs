@@ -11,6 +11,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
 use uuid::Uuid;
 
+pub(crate) mod history;
 pub(crate) mod workspaces;
 
 fn socket(state: &AppState) -> Option<&std::path::Path> {
@@ -82,11 +83,23 @@ async fn grant(
     State(state): State<AppState>,
     Path(attempt): Path<Uuid>,
     headers: axum::http::HeaderMap,
-) -> Result<axum::Json<GitGrant>, AppError> {
+) -> Result<axum::Json<serde_json::Value>, AppError> {
     let node = crate::worker_api::authenticate_context(&state, &headers).await?;
     workspaces::extensions::verify_attempt(&state, attempt, node.id()).await?;
     match aq_delivery::git_grant::lookup(&state.store.pool, attempt, node.id()).await {
-        Ok(Lookup::Granted(grant)) => Ok(axum::Json(grant)),
+        Ok(Lookup::Granted(grant)) => {
+            let mut body = serde_json::to_value(grant).map_err(|_| AppError::Internal)?;
+            // Old workers reject unknown fields. Only negotiate the extension on Home.
+            if headers.get("aq-git-history").is_some_and(|v| v == "1") {
+                let history = aq_delivery::git_grant::history::frozen(&state.store.pool, attempt)
+                    .await
+                    .map_err(|_| AppError::Maintenance("Git history unavailable".into()))?;
+                body["allow_merge"] = serde_json::json!(history.allow_merge);
+                body["optional_history"] = serde_json::json!(history.optional_history);
+                body["branches"] = serde_json::json!(history.branches);
+            }
+            Ok(axum::Json(body))
+        }
         Ok(Lookup::Absent) => Err(AppError::NotFound("no git grant".into())),
         Ok(Lookup::WrongNode) => Err(AppError::Forbidden("git grant node mismatch".into())),
         Err(_) => Err(AppError::Maintenance("git grants unavailable".into())),

@@ -28,7 +28,10 @@ async fn failed_git_staging(
             JOIN attempt_service_provisioning s USING(attempt_id)
             WHERE l.attempt_id=$1 AND started.node_id=$2 AND stopped.node_id=$2
               AND l.graph_task_observation#>'{native_offer,workspace_required}'='true'::jsonb
-              AND f.scope='{"read_only_git":true,"sources":[],"services":[],
+              AND (NOT (f.scope ? 'home_history') OR f.scope->'home_history' IN (
+                  '{"allow_merge":true,"optional_history":false,"branches":{}}'::jsonb,
+                  '{"allow_merge":false,"optional_history":false,"branches":{}}'::jsonb))
+              AND f.scope-'home_history'='{"read_only_git":true,"sources":[],"services":[],
                 "task_needs":[{"service":"postgres"}],"available_services":["postgres"]}'::jsonb
               AND s.report='started' AND (s.evidence #- '{services,0,detail}')=
                 '{"workspace_required":true,"backend":"docker_local","services":[

@@ -17,6 +17,7 @@ pub(crate) use aq_playbook_domain::workspace_scope::hosted_environment;
 #[derive(Clone)]
 pub(crate) struct Scope {
     base: aq_playbook_domain::workspace_scope::Scope,
+    pub history: aq_delivery::git_grant::history::History,
     pub extensions: crate::profiled_execution::git_grant::workspaces::extensions::Plan,
 }
 impl std::ops::Deref for Scope {
@@ -243,6 +244,7 @@ pub(crate) async fn scope(
         .map_err(db)?;
     Ok(Scope {
         base,
+        history: Default::default(),
         extensions: Default::default(),
     })
 }
@@ -255,6 +257,8 @@ pub(crate) async fn freeze(
     if scope.requires_workspace || scope.extensions.has_resources() {
         if scope.read_only_git {
             scope.evidence["read_only_git"] = Value::Bool(true);
+            scope.evidence["home_history"] =
+                serde_json::to_value(&scope.history).map_err(|_| AppError::Internal)?;
         }
         if scope.hosted_postgres {
             use aq_project_policy::workspace::{Requirement, Service};
@@ -301,6 +305,7 @@ pub(crate) async fn still_current(
         }
         current.read_only_git = frozen.remove("read_only_git") == Some(Value::Bool(true));
         current.requires_workspace |= current.read_only_git;
+        frozen.remove("home_history");
         frozen.remove("task_needs");
         if let Some(plan) = frozen.remove("source_extensions") {
             current.extensions = serde_json::from_value(plan).map_err(|_| AppError::Internal)?;
