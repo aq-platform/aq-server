@@ -46,6 +46,12 @@ pub async fn renew(
     // Changed-content operations fail before any external observation work.
     history::lookup(&mut tx, auth.id(), request).await?;
     tx.commit().await.map_err(|_| unavailable())?;
+    super::super::git_grant::workspaces::extensions::verify_attempt(
+        state,
+        request.binding.attempt_id,
+        auth.id(),
+    )
+    .await?;
     let observed = observations::collect(state, &before).await?;
     let mut tx = begin(state).await?;
     let mut after = pinned::load_locked(state, &mut tx, auth, request).await?;

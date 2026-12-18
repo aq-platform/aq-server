@@ -134,6 +134,8 @@ pub struct Case {
     pub refused_retention: Arc<std::sync::Mutex<Option<(Uuid, u32)>>>,
     pub export_journal: Arc<ExportJournal>,
     source_pins: Arc<Mutex<BTreeMap<Uuid, String>>>,
+    pub source_inventories: Arc<Mutex<BTreeMap<(Uuid, String), Value>>>,
+    pub lfs_manifests: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
     /// A second ready task of lower priority, listed in modes 7 and 13 (and on a second page in mode 11). Mode 8 closes the task; mode 10 completes it.
     /// Modes 14-16 truncate the task's Context, which omits its 120 or more
     /// blockers: Graph's aggregate says all are complete (14), that
@@ -197,32 +199,36 @@ pub async fn setup() -> Case {
 
 /// Add one project with its own Graph workspace and task, sharing the fixture repository.
 pub async fn setup_projects(additional: Option<aq_selection::TaskLineage>) -> Case {
-    setup_with(additional, false, None, None, false).await
+    setup_with(additional, false, None, None, false, false).await
 }
 
 pub async fn setup_with_secondary_provider() -> Case {
-    Box::pin(setup_with(None, true, None, None, false)).await
+    Box::pin(setup_with(None, true, None, None, false, false)).await
 }
 
 pub async fn setup_with_task_body(body: &str) -> Case {
-    Box::pin(setup_with(None, false, Some(body), None, false)).await
+    Box::pin(setup_with(None, false, Some(body), None, false, false)).await
 }
 
 pub async fn setup_with_policy(policy: &str) -> Case {
-    Box::pin(setup_with(None, false, None, Some(policy), false)).await
+    Box::pin(setup_with(None, false, None, Some(policy), false, false)).await
 }
 
 #[cfg(feature = "project_environments")]
 pub async fn setup_hosted_workspace() -> Case {
-    Box::pin(setup_with(None, false, None, None, true)).await
+    Box::pin(setup_with(None, false, None, None, true, false)).await
 }
 
+pub async fn setup_source_features() -> Case {
+    Box::pin(setup_with(None, false, None, None, false, true)).await
+}
 async fn setup_with(
     additional: Option<aq_selection::TaskLineage>,
     secondary: bool,
     body: Option<&str>,
     policy: Option<&str>,
     hosted_workspace: bool,
+    source_features: bool,
 ) -> Case {
     let mut env = selection::selection_fixture_with_secondary(secondary).await;
     let pool = env.env.pool.clone();
@@ -482,6 +488,22 @@ async fn setup_with(
         capabilities.push(capability.clone());
         env.input.node.harnesses[0].capabilities.push(capability);
     }
+    if source_features {
+        for id in ["lfs_v1", "submodule_v1"] {
+            let capability = aq_session_protocol::Capability {
+                id: aq_admission::Text::new(id).unwrap(),
+                version: 1,
+            };
+            capabilities.push(capability.clone());
+            env.input.node.harnesses[0].capabilities.push(capability);
+        }
+        sqlx::query("UPDATE intelligence_node_snapshots SET snapshot=$2 WHERE node_id=$1")
+            .bind(env.env.node)
+            .bind(serde_json::to_value(&env.input.node).unwrap())
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
     let features = vec![
         Feature::ArtifactTransferV1,
         Feature::ServerMaterialV1,
@@ -526,6 +548,9 @@ async fn setup_with(
     let mut config = (*env.env.state.config).clone();
     let mut intelligence = config.intelligence.as_ref().unwrap().config.clone();
     intelligence.revision += 1;
+    if source_features {
+        intelligence.qualified_harnesses = env.input.node.harnesses.clone();
+    }
     for c in &mut intelligence.credentials {
         if c.allowed_node_ids.contains(&env.env.node) {
             c.delivery_mode =
@@ -654,6 +679,10 @@ async fn setup_with(
     let peer_journal = export_journal.clone();
     let source_pins = Arc::new(Mutex::new(BTreeMap::from([(handle, "a".repeat(40))])));
     let peer_pins = source_pins.clone();
+    let source_inventories = Arc::new(Mutex::new(BTreeMap::<(Uuid, String), Value>::new()));
+    let lfs_manifests = Arc::new(Mutex::new(BTreeMap::<String, Vec<u8>>::new()));
+    let peer_inventories = source_inventories.clone();
+    let peer_manifests = lfs_manifests.clone();
     tasks.push(tokio::spawn(async move{use tokio::io::{AsyncBufReadExt,AsyncWriteExt,BufReader};loop{let (stream,_)=listener.accept().await.unwrap();let root=root.clone();let retained=retained.clone();let export_clock=export_clock.clone();let export_mode=export_mode.clone();
         let retention_inspections = retention_inspections.clone();
         let inspection_entered = inspection_entered.clone();
@@ -661,6 +690,8 @@ async fn setup_with(
         let refused_by_peer = refused_by_peer.clone();
         let journal = peer_journal.clone();
         let pins = peer_pins.clone();
+        let inventories = peer_inventories.clone();
+        let manifests = peer_manifests.clone();
         tokio::spawn(async move{
         let mut reader = BufReader::new(stream);
         let mut line = Vec::new();
@@ -707,14 +738,38 @@ async fn setup_with(
             "inspect" if export_mode.load(Ordering::SeqCst) == GIT_BUSY_AFTER_EXPORT
                 && !retained.lock().unwrap().is_empty() =>
                 json!({"refused":{"code":"overloaded","message":"Git reads busy","details":{},"retry":"safe_same_operation"}}),
+            "source.lfs_manifest" => {
+                let descriptor = &r["params"]["descriptor"];
+                let digest = descriptor["manifest_sha256"].as_str().unwrap();
+                let offset = r["params"]["offset"].as_u64().unwrap() as usize;
+                let count = r["params"]["limit"].as_u64().unwrap() as usize;
+                let manifests = manifests.lock().unwrap();
+                let bytes = &manifests[digest];
+                json!({"descriptor":descriptor,"offset":offset,"bytes":bytes.get(offset..(offset+count).min(bytes.len())).unwrap_or_default()})
+            },
             "inspect" => {
                 let oid = r["params"]["oid"]["hex"].as_str().unwrap();
-                let hex = if oid == HANDOFF_CANDIDATE || pins.lock().unwrap().values().any(|pin| pin == oid) {
+                let repo = serde_json::from_value::<Uuid>(r["repository_id"].clone()).unwrap();
+                // aq-git also hosts the task refs served over Git HTTP, so a
+                // commit pushed there (a successor's lease) inspects as itself.
+                let hosted = root.join("git-http-repositories").join(repo.to_string());
+                let pushed = hosted.is_dir()
+                    && std::process::Command::new("git")
+                        .arg("--git-dir").arg(&hosted)
+                        .args(["cat-file", "-e", &format!("{oid}^{{commit}}")])
+                        .status()
+                        .is_ok_and(|s| s.success());
+                let hex = if oid == HANDOFF_CANDIDATE || pushed || pins.lock().unwrap().values().any(|pin| pin == oid) {
                     oid.to_owned()
                 } else {
                     "a".repeat(40)
                 };
-                json!({"oid":{"algorithm":"sha1","hex":hex},"tree":{"algorithm":"sha1","hex":"b".repeat(40)}})
+                let mut reply = json!({"oid":{"algorithm":"sha1","hex":hex},"tree":{"algorithm":"sha1","hex":"b".repeat(40)}});
+                if let Some(inventory) = inventories.lock().unwrap().get(&(repo, oid.into())) {
+                    reply["oid"]["hex"] = json!(oid);
+                    reply["source_inventory_v1"] = inventory.clone();
+                }
+                reply
             },
             "retention.inspect" if fail_inspection => json!({"refused":{"code":"overloaded",
                 "message":"private peer reply detail","details":{},"retry":"safe_same_operation"}}),
@@ -801,6 +856,8 @@ async fn setup_with(
         refused_retention,
         export_journal,
         source_pins,
+        source_inventories,
+        lfs_manifests,
         second_task,
         metadata,
         graph_url: format!("http://{addr}"),
