@@ -554,17 +554,46 @@ async fn observe_binding(h: &RetryHistory) {
 }
 
 async fn export_history(conclusion: &str) -> RetryHistory {
-    checkout_history(conclusion, None).await
+    checkout_history(conclusion, Checkout::Fresh).await
 }
 
-async fn checkout_history(conclusion: &str, inherited: Option<&str>) -> RetryHistory {
+enum Checkout<'a> {
+    Fresh,
+    AfterExpiredOffer,
+    Inherited(&'a str),
+}
+
+async fn checkout_history(conclusion: &str, checkout: Checkout<'_>) -> RetryHistory {
     use super::super::super::blocked_unchanged;
     let (mut f, report, served) = Box::pin(blocked_unchanged::with_context(conclusion, true)).await;
     blocked_unchanged::hosted(&f, &report).await;
     let source = blocked_unchanged::link_base(&f, &report, &served).await;
     let checkpoint = f.profiled.source.base.hex.clone();
     *served.at.lock().unwrap() = Some(checkpoint.clone());
-    if let Some(head) = inherited {
+    if matches!(checkout, Checkout::AfterExpiredOffer) {
+        let pool = f.db.pool().await;
+        let prior = Uuid::new_v4();
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SET LOCAL session_replication_role=replica")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        super::super::recovery_lineage::earlier_launch(
+            &mut tx,
+            report.binding.attempt_id,
+            prior,
+            1,
+        )
+        .await;
+        tx.commit().await.unwrap();
+        // An unheld offer alone is insufficient. The server must verify its closure.
+        let facts = settlement::record_replacement_facts(&f.state, report.report_id)
+            .await
+            .unwrap();
+        assert!(!facts.source_retained);
+        crate::replacement_source::close_never_granted(&f, &pool, prior).await;
+    }
+    if let Checkout::Inherited(head) = checkout {
         let pool = f.db.pool().await;
         let attempt = report.binding.attempt_id;
         let check = async || {
@@ -628,7 +657,7 @@ async fn checkout_history(conclusion: &str, inherited: Option<&str>) -> RetryHis
         .await
         .unwrap();
     assert!(facts.source_retained && facts.effects_quiescent);
-    if inherited.is_some() {
+    if matches!(checkout, Checkout::Inherited(_)) {
         // Supply the stopped, released authority history used by replacement.
         let mut tx = f.db.pool().await.begin().await.unwrap();
         sqlx::query("SET LOCAL session_replication_role=replica")
@@ -771,12 +800,54 @@ async fn export_retry_rechecks_git_under_lock_and_only_a_new_owner_approval_can_
 }
 
 #[tokio::test]
-async fn export_retry_refuses_another_report_even_with_a_retained_base() {
+async fn export_retry_refuses_a_blocked_report_if_the_task_ref_moved() {
     let h = Box::pin(export_history(
         "Outcome: blocked; Changes: none; Copied: none; missing input",
     ))
     .await;
+    h.shown_head(Some("c".repeat(40)));
     Box::pin(refused_export_retry(&h)).await;
+}
+
+#[tokio::test]
+async fn unchanged_blocked_retry_after_an_expired_offer_requires_owner_approval() {
+    let h = Box::pin(checkout_history(
+        "Outcome: blocked; Changes: none; Copied: none; Codex exit 0; Result: missing prerequisite",
+        Checkout::AfterExpiredOffer,
+    ))
+    .await;
+    assert!(h.env.holds_task().await);
+    let untouched: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM delivery_decisions WHERE result_id=$1 AND decision='held' AND reason='policy')
+         AND NOT EXISTS(SELECT FROM task_limit_overrides WHERE task_id=$2)
+         AND NOT EXISTS(SELECT FROM profiled_replacement_releases WHERE task_id=$2)
+         AND NOT EXISTS(SELECT FROM profiled_auto_settlements WHERE report_id=$1)"
+    ).bind(h.result).bind(h.task).fetch_one(&h.pool).await.unwrap();
+    assert!(untouched);
+    let operation = Uuid::new_v4();
+    for _ in 0..2 {
+        let (_, body) = h.retry(operation).await;
+        assert_eq!(body["data"]["disposition"], "confirmed", "{body}");
+    }
+    let plan: Value = sqlx::query_scalar(
+        "SELECT plan FROM retained_local_integrations WHERE operation_id=$1 AND predecessor=$2
+         AND NOT EXISTS(SELECT FROM delivery_pushed_results WHERE attempt_id=$2)
+         AND (SELECT count(*) FROM profiled_replacement_releases WHERE task_id=$3)=1",
+    )
+    .bind(operation)
+    .bind(h.attempt)
+    .bind(h.task)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        plan["evidence"]["custody"]["unchanged_export"]["id"],
+        format!("aq.source-export/{}", h.env.source)
+    );
+    assert_eq!(plan["evidence"]["source_head"], h.env.checkpoint);
+    assert_eq!(plan["patch_base64"], "");
+    assert!(!h.env.holds_task().await);
+    assert_eq!(h.env.writes.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -826,7 +897,7 @@ async fn inherited_checkout_preserves_prior_changes_without_a_new_push() {
     let head = "b".repeat(40);
     let h = Box::pin(checkout_history(
         "Outcome: blocked; Changes: none; Copied: none; deployment evidence unavailable",
-        Some(&head),
+        Checkout::Inherited(&head),
     ))
     .await;
     assert!(h.env.holds_task().await);
@@ -871,7 +942,7 @@ async fn inherited_checkout_preserves_prior_changes_without_a_new_push() {
 async fn inherited_checkout_cannot_release_past_a_writable_sibling() {
     let h = Box::pin(checkout_history(
         "Outcome: blocked; Changes: none; Copied: none; missing input",
-        Some(&"b".repeat(40)),
+        Checkout::Inherited(&"b".repeat(40)),
     ))
     .await;
     let f = &h.env.f;

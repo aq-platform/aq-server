@@ -27,6 +27,7 @@ mod tests;
 use crate::commands::{
     GitFailure, GitTarget, SocketGit, TASK_BRANCH_PREFIX, object_id, task_branch,
 };
+pub mod history;
 use aq_admission::{SourceAdmission, SourceSelection};
 use bytes::{Bytes, BytesMut};
 use http::{Method, Request, Response, header};
@@ -688,13 +689,13 @@ pub async fn serve<B>(
     socket: &Path,
     node: Uuid,
     (repository, path): (Uuid, &str),
-    request: Request<B>,
+    mut request: Request<B>,
 ) -> Result<Served, Refusal>
 where
     B: Body<Data = Bytes> + Send + Unpin + 'static,
     B::Error: Into<BoxError>,
 {
-    route(request.method(), path, request.uri().query())?;
+    let push = route(request.method(), path, request.uri().query())?;
     let attempt = (request.headers().get(ATTEMPT_HEADER))
         .and_then(|v| Uuid::try_parse(v.to_str().ok()?).ok())
         .ok_or(Refusal::BadRequest(
@@ -705,6 +706,9 @@ where
         .map_err(|_| Refusal::Unavailable)?;
     let grant = (grant.filter(|g| g.repository_id == repository))
         .ok_or(Refusal::Forbidden("no live git grant for this request"))?;
+    if !push {
+        history::authorize(pool, attempt, &mut request).await?;
+    }
     forward(
         pool,
         socket,
@@ -833,6 +837,9 @@ where
         uri = format!("{uri}?{query}");
     }
     let mut out = Request::builder().method(parts.method).uri(uri);
+    if let Some(pin) = parts.extensions.get::<history::Retained>() {
+        out = out.header("aq-retained-refs", pin.0.to_string());
+    }
     for name in FORWARDED {
         for value in parts.headers.get_all(&name) {
             out = out.header(&name, value);

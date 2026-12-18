@@ -196,6 +196,9 @@
           "graph_ready": {
             "type": "boolean"
           },
+          "hosted_workspace": {
+            "$ref": "#/components/schemas/HumanHostedWorkspace"
+          },
           "admission": {
             "oneOf": [
               {
@@ -319,6 +322,32 @@
                           "observed_at_ms"
                         ],
                         "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "code": {
+                            "const": "hosted_workspace_unavailable"
+                          },
+                          "missing": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": {
+                              "enum": [
+                                "git_home",
+                                "inventory",
+                                "qualified_boot",
+                                "docker_local_bind_paths",
+                                "postgres_template"
+                              ]
+                            }
+                          }
+                        },
+                        "required": [
+                          "code",
+                          "missing"
+                        ],
+                        "additionalProperties": false
                       }
                     ]
                   }
@@ -362,6 +391,109 @@
           "version",
           "graph_ready",
           "admission"
+        ],
+        "additionalProperties": false
+      },
+      "HumanHostedWorkspaceComponent": {
+        "type": "object",
+        "properties": {
+          "component": {
+            "enum": [
+              "git_home",
+              "inventory",
+              "qualified_boot",
+              "docker_local_bind_paths",
+              "postgres_template"
+            ]
+          },
+          "state": {
+            "enum": [
+              "ready",
+              "excluded",
+              "unavailable"
+            ]
+          },
+          "evidence": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "observed_at_ms": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "component",
+          "state"
+        ],
+        "additionalProperties": false
+      },
+      "HumanHostedWorkspace": {
+        "description": "Present when the task needs its project's hosted Git history and PostgreSQL 17 workspace. `git_home` is the server's side (source retention, Git HTTP, delivery enrollment). Each node eligible for the project lists its inventory boot and freshness and four components: `inventory` (an unexpired report from the registered, online boot without an offer hold), `qualified_boot` (the operator's multi-UID rootless qualification maps the node to this boot), `docker_local_bind_paths` (the node's latest poll on this boot had the DockerLocal runtime, container confinement and workspace bind paths; process-local evidence) and `postgres_template` (an allowed, admitted PostgreSQL 17 environment listed with container confinement and its template ready on this boot). A component that is not ready names its `evidence`. `admitted` is true only when every component is ready.",
+        "type": "object",
+        "properties": {
+          "environment": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "observed_at_ms": {
+            "type": "integer"
+          },
+          "git_home": {
+            "$ref": "#/components/schemas/HumanHostedWorkspaceComponent"
+          },
+          "nodes": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "node_id": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "boot_id": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "qualified_boot_id": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "inventory_observed_at_ms": {
+                  "type": "integer"
+                },
+                "inventory_expires_at_ms": {
+                  "type": "integer"
+                },
+                "fresh": {
+                  "type": "boolean"
+                },
+                "admitted": {
+                  "type": "boolean"
+                },
+                "components": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/HumanHostedWorkspaceComponent"
+                  }
+                }
+              },
+              "required": [
+                "node_id",
+                "fresh",
+                "admitted",
+                "components"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "environment",
+          "observed_at_ms",
+          "git_home",
+          "nodes"
         ],
         "additionalProperties": false
       },
@@ -2079,6 +2211,9 @@
                     "type": "string",
                     "format": "uuid"
                   },
+                  "git_refusal": {
+                    "$ref": "#/components/schemas/HumanGitRefusal"
+                  },
                   "wait_ms": {
                     "type": "integer",
                     "minimum": 0
@@ -3725,6 +3860,29 @@
         ],
         "additionalProperties": false
       },
+      "HumanGitRefusal": {
+        "description": "The bounded part of an aq-git refusal of the Git operation named next to it: the aq-git error code (only `[a-z0-9_]{1,64}`; absent when Git sent none or another form) and the operation state the response carried (absent when the response omitted it, as aq-git does for a request it refused before journaling it). `retry_after_ms` is when AQ next asks Git for a followed branch it parked after a spent busy budget. Adapter messages and details are never kept.",
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "operation_state": {
+            "enum": [
+              "pending",
+              "complete",
+              "failed"
+            ]
+          },
+          "retry_after_ms": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
       "HumanSourceFailure": {
         "enum": [
           "read_contention",
@@ -4082,6 +4240,13 @@
               "stage": {
                 "type": "string",
                 "maxLength": 128
+              },
+              "git_operation_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "git_refusal": {
+                "$ref": "#/components/schemas/HumanGitRefusal"
               },
               "message": {
                 "type": "string",

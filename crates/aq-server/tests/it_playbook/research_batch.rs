@@ -39,8 +39,8 @@ use tokio::{
 use uuid::Uuid;
 
 #[derive(Default)]
-struct Graph {
-    nodes: BTreeMap<Uuid, Value>,
+pub(crate) struct Graph {
+    pub(crate) nodes: BTreeMap<Uuid, Value>,
     edges: Vec<Value>,
     posts: Vec<Vec<Value>>,
     reads: BTreeSet<Uuid>,
@@ -130,7 +130,7 @@ async fn mutate(
 
 /// Files by commit, as the fixture's aq-git `blob` answers them.
 #[derive(Default)]
-struct Git {
+pub(crate) struct Git {
     files: BTreeMap<String, Option<Vec<u8>>>,
     reads: Vec<String>,
 }
@@ -173,20 +173,22 @@ async fn git_socket(listener: UnixListener, git: Arc<Mutex<Git>>) {
     }
 }
 
-struct Fixture {
-    state: AppState,
-    pool: PgPool,
-    _db: TestDb,
-    _dir: tempfile::TempDir,
-    graph: Arc<Mutex<Graph>>,
-    git: Arc<Mutex<Git>>,
+/// A bound project on PostgreSQL with a local Graph and aq-git; `start`
+/// also starts a loop. `research_loop` runs playbooks on it.
+pub(crate) struct Fixture {
+    pub(crate) state: AppState,
+    pub(crate) pool: PgPool,
+    pub(crate) _db: TestDb,
+    pub(crate) _dir: tempfile::TempDir,
+    pub(crate) graph: Arc<Mutex<Graph>>,
+    pub(crate) git: Arc<Mutex<Git>>,
     listener: JoinHandle<()>,
     git_listener: JoinHandle<()>,
-    workspace: Uuid,
-    project: Uuid,
+    pub(crate) workspace: Uuid,
+    pub(crate) project: Uuid,
     repository: Uuid,
     worker: Uuid,
-    loop_id: Uuid,
+    pub(crate) loop_id: Uuid,
 }
 
 impl Drop for Fixture {
@@ -198,6 +200,20 @@ impl Drop for Fixture {
 
 impl Fixture {
     async fn start() -> Self {
+        let mut f = Self::without_loop().await;
+        f.loop_id = start_loop(
+            &f.state,
+            f.project,
+            "research".into(),
+            Direction::HigherIsBetter,
+        )
+        .await
+        .unwrap();
+        f
+    }
+
+    /// The bound project with no loop (`loop_id` is nil).
+    pub(crate) async fn without_loop() -> Self {
         let graph = Arc::new(Mutex::new(Graph::default()));
         let router = Router::new()
             .route("/v1/workspaces/{workspace}/nodes/{id}", get(node))
@@ -324,14 +340,6 @@ git_deadline_ms = 30000
             .await
             .unwrap()
             .unwrap();
-        let loop_id = start_loop(
-            &state,
-            project,
-            "research".into(),
-            Direction::HigherIsBetter,
-        )
-        .await
-        .unwrap();
         Self {
             state,
             pool,
@@ -345,7 +353,7 @@ git_deadline_ms = 30000
             project,
             repository,
             worker,
-            loop_id,
+            loop_id: Uuid::nil(),
         }
     }
 
@@ -554,24 +562,24 @@ impl Fixture {
         (id, pairs)
     }
 
-    fn set(&self, task: Uuid, field: &str, value: Value) {
+    pub(crate) fn set(&self, task: Uuid, field: &str, value: Value) {
         let mut graph = self.graph.lock().unwrap();
         let node = graph.nodes.get_mut(&task).unwrap();
         node[field] = value;
         node["version"] = json!(node["version"].as_u64().unwrap() + 1);
     }
 
-    fn complete(&self, task: Uuid) {
+    pub(crate) fn complete(&self, task: Uuid) {
         self.set(task, "task_state", json!("completed"));
     }
 
-    fn task_state(&self, task: Uuid) -> Value {
+    pub(crate) fn task_state(&self, task: Uuid) -> Value {
         self.graph.lock().unwrap().nodes[&task]["task_state"].clone()
     }
 
     /// Record the head the task pushed to its branch, holding `file` (or no
     /// output file) at `.aq/research/output.json`.
-    async fn push(&self, task: Uuid, file: Option<&[u8]>) {
+    pub(crate) async fn push(&self, task: Uuid, file: Option<&[u8]>) {
         let head = format!("{:0>40}", task.simple().to_string());
         let attempt = Uuid::new_v4();
         let task_ref = format!("refs/heads/aq/{task}");
@@ -980,4 +988,28 @@ async fn an_unscored_stage_does_not_advance_the_round() {
         .await
         .unwrap();
     assert_eq!(round, 0);
+}
+
+/// B8: a batch whose report was lost (or that a second start names) is
+/// reported again from what is stored, as the sweep first reported it.
+#[tokio::test]
+async fn a_finished_batch_is_reported_again_from_what_is_stored() {
+    let f = Fixture::start().await;
+    let (batch, pairs) = f.open(f.batch(2)).await;
+    assert_eq!(
+        aq_research::finish::reported(&f.pool, batch).await.unwrap(),
+        None,
+        "not while it runs"
+    );
+    f.score(pairs[0], Some(br#"{"score": 0.5}"#)).await;
+    f.score(pairs[1], Some(br#"{"score": 0.25}"#)).await;
+    let [finished] = sweep(&f.state, f.now()).await.try_into().unwrap();
+    let again = aq_research::finish::reported(&f.pool, batch).await.unwrap();
+    assert_eq!(again, Some(finished));
+    assert_eq!(
+        aq_research::finish::task_count(&f.pool, batch)
+            .await
+            .unwrap(),
+        4
+    );
 }

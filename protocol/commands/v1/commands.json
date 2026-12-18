@@ -8913,6 +8913,95 @@
     },
     {
       "cli": [
+        "research",
+        "loop",
+        "start"
+      ],
+      "grant": "project.admin",
+      "kind": "mutation",
+      "name": "research.loop.start",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:253b3eeceea50fe2bd16ace323a7fdde43793f53416dc84d4a0b837308600310",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "direction": {
+                "description": "Which way the loop's scores improve",
+                "enum": [
+                  "higher_is_better",
+                  "lower_is_better"
+                ]
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "source_id": {
+                "description": "The registered playbook source that is the loop's policy",
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "source_id",
+              "direction"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/projects/{project}/research/loops"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:253b3eeceea50fe2bd16ace323a7fdde43793f53416dc84d4a0b837308600310",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "direction": {
+                "description": "Which way the loop's scores improve",
+                "enum": [
+                  "higher_is_better",
+                  "lower_is_better"
+                ]
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "source_id": {
+                "description": "The registered playbook source that is the loop's policy",
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "source_id",
+              "direction"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/projects/{project}/research/loops"
+          }
+        }
+      },
+      "summary": "Start a research loop for a project: its policy source runs one round per aq.research.round_started, and round 1 starts now. Answers {loop}. Available to the owner and the global supervisor, and to a project supervisor for its own project",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
         "result",
         "comment"
       ],

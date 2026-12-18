@@ -47,6 +47,12 @@ enum Reason {
         observed_at_ms: i64,
     },
     NoRecentPollDecision,
+    /// The task needs the hosted Git and PostgreSQL workspace and no node
+    /// has every component ready; `missing` names the components no node has
+    /// ready (`git_home` is the server's own). See `hosted_workspace`.
+    HostedWorkspaceUnavailable {
+        missing: Vec<&'static str>,
+    },
 }
 
 pub(super) async fn read(
@@ -80,6 +86,7 @@ pub(super) async fn read(
             .await
             .map_err(|_| unavailable())?
             .ready;
+    let hosted = hosted::report(&state, &access.record, task, &raw).await?;
     let admission = if !ready {
         Admission::Excluded {
             reason: Reason::GraphNotReady,
@@ -88,6 +95,11 @@ pub(super) async fn read(
         current_exclusion(&state, &runtime.pool, &access.record, &revision, &raw).await?
     {
         Admission::Excluded { reason }
+    } else if let Some(missing) = hosted.as_ref().and_then(hosted::Report::missing) {
+        // An unqualified node is never a candidate, whatever a poll last decided.
+        Admission::Excluded {
+            reason: Reason::HostedWorkspaceUnavailable { missing },
+        }
     } else if aq_machine_control::offer_assembly::current(project, task).is_some() {
         Admission::Candidate
     } else {
@@ -100,9 +112,12 @@ pub(super) async fn read(
             },
         }
     };
-    let data = json!({
+    let mut data = json!({
         "task_id": task, "version": digest["version"], "graph_ready": ready, "admission": admission
     });
+    if let Some(hosted) = hosted {
+        data["hosted_workspace"] = serde_json::to_value(hosted).map_err(|_| unavailable())?;
+    }
     finish(&state, &runtime, access, data).await
 }
 
@@ -266,4 +281,139 @@ async fn latest_decision(state: &AppState, pool: &PgPool, task: Uuid) -> Result<
             observed_at_ms,
         }),
     )
+}
+
+/// The hosted Git and PostgreSQL workspace a task needs by its project's
+/// default: whether the server can serve it (`git_home`) and, per node
+/// eligible for the project, each component with its evidence.
+mod hosted {
+    use super::*;
+
+    #[derive(Serialize)]
+    pub(super) struct Report {
+        environment: &'static str,
+        observed_at_ms: i64,
+        git_home: Component,
+        nodes: Vec<Node>,
+    }
+
+    #[derive(Serialize)]
+    struct Component {
+        component: &'static str,
+        state: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        evidence: Option<&'static str>,
+    }
+
+    #[cfg(feature = "project_environments")]
+    type Node = aq_environments::hosted::NodeEvidence;
+    #[cfg(not(feature = "project_environments"))]
+    type Node = Value;
+
+    impl Report {
+        /// `None` when some node has every component ready and Git Home is ready.
+        pub(super) fn missing(&self) -> Option<Vec<&'static str>> {
+            if self.git_home.state != "ready" {
+                return Some(vec!["git_home"]);
+            }
+            #[cfg(feature = "project_environments")]
+            {
+                if self.nodes.iter().any(|node| node.admitted) {
+                    return None;
+                }
+                let mut missing: Vec<&'static str> = ["inventory"]
+                    .into_iter()
+                    .filter(|_| self.nodes.is_empty())
+                    .collect();
+                for node in &self.nodes {
+                    for component in node.components.iter().filter(|c| !c.is_ready()) {
+                        if !missing.contains(&component.component) {
+                            missing.push(component.component);
+                        }
+                    }
+                }
+                Some(missing)
+            }
+            #[cfg(not(feature = "project_environments"))]
+            Some(vec!["git_home"])
+        }
+    }
+
+    /// `None` when the task does not need the hosted workspace.
+    pub(super) async fn report(
+        state: &AppState,
+        record: &ProjectRecord,
+        task: Uuid,
+        node: &Value,
+    ) -> Result<Option<Report>> {
+        let binding = &record.binding;
+        let project = binding.project_id;
+        if !state
+            .config
+            .projects
+            .hosted_git_postgres_projects
+            .contains(&project)
+            || node["metadata"][aq_project_policy::USE_WORKSPACE_DEFAULTS].as_bool() == Some(false)
+        {
+            return Ok(None);
+        }
+        let now = stamp(state);
+        let git_home = git_home(state, project, task).await?;
+        #[cfg(feature = "project_environments")]
+        let (environment, nodes) = {
+            let environment = crate::task_workspace_resume::hosted_environment(
+                &binding.allowed_environments,
+                &node["metadata"],
+            );
+            let pool = &state.store.pool;
+            let catalog = crate::profiled_execution::definitions::catalog(state, pool).await?;
+            let scope = aq_environments::WorkerScope {
+                binding,
+                projects: &state.config.projects,
+                offline_after_secs: state.config.workers.offline_after_secs,
+                harnesses: None,
+            };
+            let nodes = aq_environments::hosted::inspect(pool, scope, &catalog, environment, now)
+                .await
+                .map_err(crate::error::db)?;
+            (environment, nodes)
+        };
+        #[cfg(not(feature = "project_environments"))]
+        let (environment, nodes) = ("postgres17-canary@2", Vec::new());
+        Ok(Some(Report {
+            environment,
+            observed_at_ms: now,
+            git_home,
+            nodes,
+        }))
+    }
+
+    /// The server side of the hosted workspace, as the offer path checks it.
+    async fn git_home(state: &AppState, project: Uuid, task: Uuid) -> Result<Component> {
+        let missing = if !cfg!(feature = "project_environments") {
+            Some("project_environments_disabled")
+        } else if state.source_retention.is_none() {
+            Some("source_retention_unconfigured")
+        } else if state
+            .config
+            .delivery
+            .as_ref()
+            .is_none_or(|d| d.git_http_socket.is_none())
+        {
+            Some("git_http_unconfigured")
+        } else if !crate::profiled_execution::delivery_enrolled(state, project, task).await? {
+            Some("delivery_not_enrolled")
+        } else {
+            None
+        };
+        Ok(Component {
+            component: "git_home",
+            state: if missing.is_some() {
+                "unavailable"
+            } else {
+                "ready"
+            },
+            evidence: missing,
+        })
+    }
 }

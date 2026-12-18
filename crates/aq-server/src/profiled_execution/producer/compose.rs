@@ -120,10 +120,7 @@ pub async fn compile(
         &execution.harnesses,
     );
     #[cfg(not(feature = "project_environments"))]
-    let (environment, workspace_alternative) = {
-        let _ = workspace;
-        (execution.environment.clone(), false)
-    };
+    let (environment, workspace_alternative) = (execution.environment.clone(), false);
     #[cfg(feature = "project_environments")]
     let workers = aq_environments::WorkerScope {
         binding,
@@ -138,7 +135,7 @@ pub async fn compile(
     let (catalog, environment, workspace_alternative, needs) = {
         let catalog = super::super::definitions::catalog(state, &state.store.pool).await?;
         let (pool, pinned) = (&state.store.pool, execution.environment.as_deref());
-        let hosted = workspace.read_only_git.then_some(postgres);
+        let hosted = workspace.hosted_postgres.then_some(postgres);
         let needs_pg17 = requirements.iter().any(|c| c == "postgres_17")
             && workspace.service_needs().iter().any(|s| s == "postgres");
         if hosted.is_some() || needs_pg17 {
@@ -294,6 +291,7 @@ pub async fn compile(
         #[cfg(not(feature = "project_environments"))]
         let tools = RouteTools {
             writable: effective.iter().any(|p| p.operation == roles::SOURCE_WRITE),
+            git: workspace.read_only_git,
             ..Default::default()
         };
         if let Some(tool) = tools.missing(requirements) {
@@ -343,7 +341,7 @@ pub async fn compile(
             && (needs.is_empty() || catalog.serves(&h.environment, &needs))
     });
     #[cfg(feature = "project_environments")]
-    if workspace.read_only_git || requirements.iter().any(|s| s == "postgres_17") {
+    if workspace.hosted_postgres || requirements.iter().any(|s| s == "postgres_17") {
         harnesses.retain(|h| {
             h.capabilities.iter().any(|c| {
                 c.version == 1

@@ -232,7 +232,8 @@ async fn checked_scope(
         if let Some(available) = available {
             services.retain(|service| available.iter().any(|a| a.as_str() == Some(service)));
         }
-        if read_only_git {
+        // Only the hosted project default adds PostgreSQL beyond the task's own services.
+        if read_only_git && scope.get("task_needs").is_some() {
             if !available.is_some_and(|services| services.iter().any(|s| s == "postgres")) {
                 return Err(stale());
             }
