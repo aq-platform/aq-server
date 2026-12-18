@@ -144,6 +144,8 @@ async fn forge() -> (Shared, String) {
             } else {
                 json!({"data": {"repository": {"pullRequest": {"id": "PR_615", "merged": false,
                     "state": f.queue_state.unwrap_or("OPEN"), "headRefOid": "a".repeat(40), "isDraft": f.queue_draft, "isMergeQueueEnabled": true,
+                    "baseRefName":"main", "baseRef":{"name":"main","prefix":"refs/heads/",
+                        "repository":{"nameWithOwner":"aq/fixture"},"target":{"oid":"c".repeat(40)}},
                     "timelineItems": {"nodes": []},
                     "mergeQueueEntry": f.queue_head.as_ref().map(|head| json!({"headCommit": if f.null_queue_head { Value::Null } else { json!({"oid": head}) }}))
                 }}}})
@@ -153,6 +155,10 @@ async fn forge() -> (Shared, String) {
     let app = Router::new()
         .route("/app/installations/42/access_tokens", post(mint))
         .route("/repos/aq/fixture/pulls/{number}", patch(close).get(read))
+        .route(
+            "/repos/aq/fixture/contents/crates/aq-server/migrations",
+            axum::routing::get(|| async { Json(json!([])) }),
+        )
         .route("/graphql", post(graphql))
         .with_state(shared.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

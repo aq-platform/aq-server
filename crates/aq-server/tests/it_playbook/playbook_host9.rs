@@ -5404,6 +5404,36 @@ mod delivery {
             }
         }
 
+        #[tokio::test]
+        async fn version_hook_requires_project_opt_in_even_for_a_direct_command() {
+            let (h, fake) = harness().await;
+            let steps = Steps::new(&h, &fake).await;
+            let forge = MigrationForge::new();
+            *fake.remote.lock().unwrap() = Some(forge.remote());
+            forge.write(
+                ".aq/prepare-versions.py",
+                r#"import sys
+from pathlib import Path
+if '--check' in sys.argv:
+    sys.exit(int(not Path('prepared').exists()))
+Path('prepared').write_text('ready')
+"#,
+            );
+            forge.commit_to("add version tool", "main");
+            let task = Uuid::new_v4();
+            let head = forge.result(task, "feature.txt", "work");
+            const COMMAND: &str = "branch.renumber_migrations";
+            let no_opt_in = steps.run_at(task, &head, COMMAND, 0).await.unwrap();
+            assert_eq!(no_opt_in.outcome, "passed");
+            assert_eq!(forge.head(task), head);
+            sqlx::query("INSERT INTO scoped_playbook_settings(key,value,revision) VALUES ($1,'true'::jsonb,1) ON CONFLICT (key) DO UPDATE SET value=excluded.value")
+                .bind(format!("project.{}.delivery.renumber_migrations",h.scope.project_id))
+                .execute(&steps.pool).await.unwrap();
+            let opted_in = steps.run_at(task, &head, COMMAND, 0).await.unwrap();
+            assert_eq!(opted_in.outcome, "published");
+            assert_eq!(opted_in.output["head"], forge.head(task));
+        }
+
         /// Task e8fd200b: two results add migration 3. After the first merges,
         /// the second is renumbered on its forge branch by
         /// `branch.renumber_migrations`, its checks pass on the renumbered head
@@ -5474,11 +5504,42 @@ mod delivery {
             );
             assert_eq!(String::from_utf8_lossy(&catalog.stdout).trim(), "4");
 
-            // The forge runs the checks on the renumbered head; they pass and
-            // the merge is pinned to it under the result head b.
+            // The first renumbered head passes its checks.
             *fake.pr_head.lock().unwrap() = head.clone();
             *fake.mergeability.lock().unwrap() = Mergeability::Clean;
             *fake.checks.lock().unwrap() = (ChecksState::Passed, vec![]);
+            let wait = steps
+                .run_at(
+                    second,
+                    &b,
+                    "pull_request.await_checks",
+                    h.clock() + 1_800_000,
+                )
+                .await
+                .unwrap();
+            assert_eq!(wait.outcome, "passed");
+            // #941: main took this number during checks. Delivery asks to
+            // renumber again under the *original* result, then checks and
+            // merges the new head without another publication or task.
+            forge.write(
+                "crates/aq-server/migrations/0004_parallel.sql",
+                &MigrationForge::migration(4),
+            );
+            forge.commit_to("another migration lands", "main");
+            let repaired = steps.run_at(second, &b, RENUMBER, 0).await.unwrap();
+            assert_eq!(repaired.outcome, "published");
+            let updated = forge.head(second);
+            assert_ne!(updated, head);
+            assert_eq!(repaired.output["head"], updated);
+            forge.git(&["fetch", "--quiet", "../forge.git", &updated]);
+            assert_eq!(
+                forge.git(&[
+                    "show",
+                    &format!("{updated}:crates/aq-server/migrations/0005_second.sql")
+                ]),
+                MigrationForge::migration(5).trim()
+            );
+            *fake.pr_head.lock().unwrap() = updated.clone();
             let wait = steps
                 .run_at(
                     second,
@@ -5495,7 +5556,7 @@ mod delivery {
                 .unwrap();
             assert_eq!(merge.outcome, "merged");
             let log = fake.log.lock().unwrap().clone();
-            assert!(log.contains(&format!("merge merge {head}")), "{log:?}");
+            assert!(log.contains(&format!("merge merge {updated}")), "{log:?}");
             assert!(!log.iter().any(|l| l.starts_with("publish")), "{log:?}");
             let returns: i64 =
                 sqlx::query_scalar("SELECT count(*) FROM delivery_tasks WHERE returns>0")
@@ -5507,15 +5568,15 @@ mod delivery {
             // A real content conflict with main is not renumbered.
             forge.git(&["checkout", "--quiet", "--detach", "main"]);
             forge.write(
-                "crates/aq-server/migrations/0004_third.sql",
-                &MigrationForge::migration(4),
+                "crates/aq-server/migrations/0005_third.sql",
+                &MigrationForge::migration(5),
             );
             forge.write("src/lib.rs", "// the result's line\n");
             let c = forge.commit_to("third", &aq_delivery::commands::task_branch(third));
             forge.git(&["checkout", "--quiet", "main"]);
             forge.write(
-                "crates/aq-server/migrations/0004_main.sql",
-                &MigrationForge::migration(4),
+                "crates/aq-server/migrations/0005_main.sql",
+                &MigrationForge::migration(5),
             );
             forge.write("src/lib.rs", "// main's line\n");
             forge.commit_to("main moves", "main");

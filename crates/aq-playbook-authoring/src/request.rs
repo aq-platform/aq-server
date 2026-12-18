@@ -319,6 +319,20 @@ fn render_notes(record: &SourceRecord, catalog: &Registry, notes: &str) -> Resul
                 "{prior} `project_facts` reports the task's project ID, repository, `renumber_migrations` and `required_checks`. The check list is absent when unconfigured or outside the host limits. An empty list explicitly requires no checks. A configured list has up to 64 names of at most 256 bytes each."
             ));
         }
+        if let Some(prepare) = text["commands"].get_mut("branch.renumber_migrations") {
+            prepare["purpose"] = json!(
+                "Prepare the task branch's versions against the latest default branch. Completion arrives on `aq.delivery.completed`."
+            );
+            prepare["notes"] = json!([
+                "Use `project_facts.renumber_migrations` to choose projects. When enabled, run before checking the PR and again on a merge conflict.",
+                "The host merges the default branch and runs its trusted `.aq/prepare-versions.py` or the migration tools `scripts/renumber-migrations.py` and `scripts/migration_catalog.py`.",
+                "After `published`, rerun required checks and merge using the original result's `head` as `expected_head_sha`. The host tracks the updated head. This uses no task returns."
+            ]);
+            prepare["outcomes"]["passed"] = json!("The versions are current. Nothing was pushed.");
+            prepare["outcomes"]["published"] = json!(
+                "Versions were updated and validated. The forge branch now points at the new `head`. Recheck before merging."
+            );
+        }
         text.to_string()
     };
     docs::catalog_with_extensions(catalog, notes, &record.commands, &record.events, &[])
