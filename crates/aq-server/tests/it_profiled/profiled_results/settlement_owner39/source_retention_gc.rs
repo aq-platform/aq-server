@@ -70,6 +70,11 @@ struct RetentionPeer {
     handles: std::collections::HashMap<String, Value>,
     replies: std::collections::HashMap<String, Value>,
     lose_first_release: bool,
+    /// aq-git's release cost (its journal scan): a release whose budget is
+    /// shorter answers `deadline_exceeded` and stays pending, as aq-git 0.2.0 does.
+    release_cost_ms: u64,
+    /// Releases answered `deadline_exceeded` (pending) whatever their budget.
+    overruns: usize,
 }
 impl RetentionPeer {
     async fn new(pool: &sqlx::PgPool) -> Self {
@@ -92,6 +97,8 @@ impl RetentionPeer {
             handles,
             replies: Default::default(),
             lose_first_release: true,
+            release_cost_ms: 0,
+            overruns: 0,
         }
     }
     async fn serve(&mut self, listener: tokio::net::UnixListener) {
@@ -108,11 +115,19 @@ impl RetentionPeer {
                 reply["result"] = self.handles[handle].clone();
             } else {
                 assert_eq!(req["operation"], "retention.release");
-                reply["result"] = self.release(&req, handle).await;
                 reply["operation_id"] = req["operation_id"].clone();
-                reply["operation_state"] = json!("complete");
-                if std::mem::take(&mut self.lose_first_release) {
-                    continue; // Release succeeded; its response was lost.
+                let budget = req["deadline_ms"].as_u64().unwrap();
+                if budget < self.release_cost_ms || self.overruns > 0 {
+                    self.overruns = self.overruns.saturating_sub(1);
+                    reply["ok"] = json!(false);
+                    reply["error"] = json!({"code":"deadline_exceeded"});
+                    reply["operation_state"] = json!("pending");
+                } else {
+                    reply["result"] = self.release(&req, handle).await;
+                    reply["operation_state"] = json!("complete");
+                    if std::mem::take(&mut self.lose_first_release) {
+                        continue; // Release succeeded; its response was lost.
+                    }
                 }
             }
             let mut bytes = serde_json::to_vec(&reply).unwrap();
@@ -129,7 +144,10 @@ impl RetentionPeer {
         .fetch_one(&self.pool)
         .await
         .unwrap();
-        assert_eq!(&stored, req, "intent is committed before aq-git dispatch");
+        let mut sent = req.clone();
+        sent["deadline_ms"] = stored["deadline_ms"].clone();
+        assert_eq!(stored, sent, "intent is committed before aq-git dispatch");
+        assert_eq!(req["deadline_ms"], 10_000, "aq-git's whole release budget");
         assert_eq!(req["params"]["expected_generation"], 7);
         assert_eq!(req["params"]["refs"], self.handles[handle]["refs"]);
         self.replies
@@ -398,4 +416,123 @@ async fn source_retention_gc_evidence_correlates_intent_and_git_calls() {
     peer.abort();
     c.env.peer.abort();
     c._graph.abort();
+}
+
+/// A release intent saved before the fix with a 5 s budget, against an aq-git
+/// whose release needs 6 s (its journal scan): the 5 s budget can never
+/// converge. After a restart the saved intent replays as the same operation
+/// with aq-git's whole release budget. An ambiguous `deadline_exceeded` stays
+/// unacknowledged, and the next sweep completes it without a manual replay.
+#[tokio::test]
+async fn source_retention_gc_slow_release_replays_saved_intent_after_restart() {
+    let c = Box::pin(setup()).await;
+    let pool = c.env.f.db.pool().await;
+    seed_history(&pool, c.env.operation).await;
+    let dir = tempfile::tempdir().unwrap();
+    let config: SourceRetentionConfig = toml::from_str(&format!(
+        "staging_root='{}'\ngit_root='{}'\ngit_socket='{}'",
+        dir.path().join("staging").display(),
+        dir.path().join("git").display(),
+        dir.path().join("git.sock").display(),
+    ))
+    .unwrap();
+    let mut state = c.env.f.state.clone();
+    state.source_retention = Some(Arc::new(Runtime::new(config.clone()).unwrap()));
+    let listener = tokio::net::UnixListener::bind(&config.git_socket).unwrap();
+    let mut git = RetentionPeer::new(&pool).await;
+    git.lose_first_release = false;
+    git.release_cost_ms = 6_000;
+    git.overruns = 1;
+    let legacy = legacy_intent(&pool, &git.handles).await;
+    let requests = git.requests.clone();
+    let peer = tokio::spawn(async move { git.serve(listener).await });
+    check_protected_until_confirmation(&c, &state, &requests).await;
+
+    // Ambiguous outcome: aq-git overran even the whole budget; nothing is
+    // acknowledged and the task's later checkpoints wait behind it.
+    assert_eq!(Sweep::default().tick(&state).await.unwrap(), 0);
+    let released: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM source_retention_releases WHERE released_at IS NOT NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(released, 0, "no release is acknowledged without aq-git");
+    {
+        let all = requests.lock().unwrap();
+        assert_eq!(
+            all.len(),
+            1,
+            "the saved intent is replayed, not re-inspected"
+        );
+        assert_eq!(all[0]["operation_id"], legacy["operation_id"]);
+        assert_eq!(all[0]["request_id"], legacy["request_id"]);
+        assert_eq!(all[0]["deadline_ms"], 10_000);
+    }
+
+    // Restart: a new runtime and sweep, with only the database carried over.
+    state.source_retention = Some(Arc::new(Runtime::new(config.clone()).unwrap()));
+    assert_eq!(Sweep::default().tick(&state).await.unwrap(), 3);
+    let row = sqlx::query("SELECT operation_id,request,response,released_at FROM source_retention_releases WHERE request->>'operation_id'=$1")
+        .bind(legacy["operation_id"].as_str().unwrap())
+        .fetch_one(&pool).await.unwrap();
+    assert_eq!(
+        row.get::<Value, _>("request"),
+        legacy,
+        "saved intent is never rewritten"
+    );
+    assert_eq!(
+        row.get::<Value, _>("response")["release_operation"],
+        legacy["operation_id"]
+    );
+    assert!(
+        row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("released_at")
+            .is_some()
+    );
+    let replays = requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r["operation_id"] == legacy["operation_id"])
+        .count();
+    assert_eq!(replays, 2, "one operation across the restart");
+    check_newest_retained(&pool, config.keep_per_task as i64).await;
+
+    // Converged: later sweeps make no aq-git call and release nothing again.
+    let calls = requests.lock().unwrap().len();
+    assert_eq!(Sweep::default().tick(&state).await.unwrap(), 0);
+    assert_eq!(requests.lock().unwrap().len(), calls);
+    peer.abort();
+    c.env.peer.abort();
+    c._graph.abort();
+}
+
+/// Record a release intent as the sweep did before the fix (a 5 s budget) for
+/// the newest checkpoint beyond the kept window, as for the stopped attempts.
+async fn legacy_intent(
+    pool: &sqlx::PgPool,
+    handles: &std::collections::HashMap<String, Value>,
+) -> Value {
+    let row = sqlx::query("SELECT transfer_id,manifest FROM source_transfers WHERE state='retained' ORDER BY created_at DESC,transfer_id DESC OFFSET 2 LIMIT 1")
+        .fetch_one(pool).await.unwrap();
+    let m: TransferManifest = serde_json::from_value(row.get("manifest")).unwrap();
+    let record = &handles[&m.artifact_id.to_string()];
+    let operation = Uuid::new_v4();
+    let request = json!({"protocol_version":1,"request_id":operation,"operation_id":operation,
+        "operation":"retention.release","repository_id":m.source.repository_id,
+        "expected_binding_generation":m.source.binding_generation,"params":{"handle_id":m.artifact_id,
+        "expected_generation":record["generation"],"refs":record["refs"],
+        "reason":"source_retention.keep_per_task"},"deadline_ms":5000});
+    sqlx::query("INSERT INTO source_retention_releases(transfer_id,operation_id,handle_generation,reason,request) VALUES($1,$2,7,'source_retention.keep_per_task',$3)")
+        .bind(row.get::<Uuid, _>("transfer_id")).bind(operation).bind(&request)
+        .execute(pool).await.unwrap();
+    request
+}
+
+async fn check_newest_retained(pool: &sqlx::PgPool, keep: i64) {
+    let unreleased: Vec<bool> = sqlx::query_scalar("SELECT r.released_at IS NULL FROM source_transfers t LEFT JOIN source_retention_releases r USING(transfer_id) ORDER BY t.created_at DESC,t.transfer_id DESC")
+        .fetch_all(pool).await.unwrap();
+    let kept = unreleased.iter().take_while(|kept| **kept).count() as i64;
+    assert_eq!(kept, keep, "{unreleased:?}");
+    assert!(unreleased[keep as usize..].iter().all(|kept| !kept));
 }

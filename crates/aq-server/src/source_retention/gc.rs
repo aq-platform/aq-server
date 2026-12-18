@@ -7,6 +7,22 @@ use tokio::sync::watch;
 
 pub mod evidence;
 
+/// Budget sent with a retention inspection: one aq-git metadata record read.
+const INSPECT_DEADLINE: Duration = Duration::from_secs(5);
+/// Budget sent with a retention release: aq-git 0.2.0's whole budget for
+/// `retention.release` (its 10 s default class; a longer request is capped).
+/// Releasing a transfer handle reads every record of aq-git's operation
+/// journal (pending-import cancellation), so its cost grows with that journal,
+/// not with bundle bytes. When it overruns the budget aq-git answers
+/// `deadline_exceeded` and keeps the operation pending; the next sweep replays
+/// it, so a budget below the scan time can never converge.
+const RELEASE_DEADLINE: Duration = Duration::from_secs(10);
+/// How long past the budget sent to wait for aq-git's own answer. aq-git
+/// finishes the journal scan before it checks the budget, so its reply (for
+/// example `deadline_exceeded` with the operation pending) arrives after the
+/// budget; a local timeout at the budget would turn it into an opaque error.
+const REPLY_GRACE: Duration = Duration::from_secs(5);
+
 // A receipt of execution alone is not task acceptance. These are the actual
 // task-completion and publication owners. Use the latest settlement timestamp
 // conservatively if a task has more than one owner fact.
@@ -194,6 +210,7 @@ async fn release_checkpoint(
     evidence: &mut Checkpoint,
 ) -> Result<()> {
     evidence.step = Step::Release;
+    let request = &with_release_deadline(request);
     let response = exchange(rt, request, evidence.correlation).await?;
     evidence.release_replied = evidence.mark();
     evidence.step = Step::Record;
@@ -224,7 +241,7 @@ async fn saved_release_request(
     if manifest.artifact_id != handle || manifest.source.repository_id != repository {
         return Err(conflict("retained source identity mismatch"));
     }
-    let inspect = json!({"protocol_version":1,"request_id":Uuid::new_v4(),"operation":"retention.inspect","repository_id":repository,"expected_binding_generation":manifest.source.binding_generation,"params":{"handle_id":handle,"limit":1},"deadline_ms":5000});
+    let inspect = json!({"protocol_version":1,"request_id":Uuid::new_v4(),"operation":"retention.inspect","repository_id":repository,"expected_binding_generation":manifest.source.binding_generation,"params":{"handle_id":handle,"limit":1},"deadline_ms":INSPECT_DEADLINE.as_millis() as u64});
     let record = exchange(rt, &inspect, evidence.correlation).await?;
     evidence.inspected = evidence.mark();
     evidence.step = Step::Intent;
@@ -259,14 +276,35 @@ fn release_request(manifest: &TransferManifest, record: &Value, reason: &str) ->
     }
     let operation = Uuid::new_v4();
     Ok(
-        json!({"protocol_version":1,"request_id":operation,"operation_id":operation,"operation":"retention.release","repository_id":manifest.source.repository_id,"expected_binding_generation":manifest.source.binding_generation,"params":{"handle_id":manifest.artifact_id,"expected_generation":record["generation"],"refs":record["refs"],"reason":reason},"deadline_ms":5000}),
+        json!({"protocol_version":1,"request_id":operation,"operation_id":operation,"operation":"retention.release","repository_id":manifest.source.repository_id,"expected_binding_generation":manifest.source.binding_generation,"params":{"handle_id":manifest.artifact_id,"expected_generation":record["generation"],"refs":record["refs"],"reason":reason},"deadline_ms":RELEASE_DEADLINE.as_millis() as u64}),
     )
+}
+
+/// The saved release intent as dispatched now: the same request, request ID,
+/// operation ID and parameters, with the current release budget. aq-git's
+/// operation identity (its payload hash) covers the operation, repository,
+/// binding generation and parameters but not `deadline_ms`, so an intent saved
+/// with an older, shorter budget replays as the same operation. The saved
+/// intent itself is never rewritten.
+fn with_release_deadline(saved: &Value) -> Value {
+    let mut request = saved.clone();
+    request["deadline_ms"] = json!(RELEASE_DEADLINE.as_millis() as u64);
+    request
+}
+
+/// How long to wait for aq-git's reply to `request`: the budget it carries
+/// (the fixed inspection budget when absent or malformed), plus the grace.
+fn reply_wait(request: &Value) -> Duration {
+    let budget = request["deadline_ms"]
+        .as_u64()
+        .map_or(INSPECT_DEADLINE, Duration::from_millis);
+    budget.min(RELEASE_DEADLINE) + REPLY_GRACE
 }
 
 /// One bounded aq-git call; `evidence::GitCall::call` holds the unchanged
 /// connect, dispatch, reply and confirmation steps and records their timings.
 async fn exchange(rt: &Runtime, request: &Value, correlation: Correlation) -> Result<Value> {
-    let mut call = GitCall::new(correlation, request, Duration::from_secs(5));
+    let mut call = GitCall::new(correlation, request, reply_wait(request));
     let Ok(_permit) = rt.bulk.try_acquire() else {
         call.busy();
         call.emit();

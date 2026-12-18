@@ -223,6 +223,107 @@ async fn closed_failed_and_unconfirmed_calls_are_distinguished() {
     );
 }
 
+/// A release intent saved before the budget was raised, as the stopped attempts' were.
+fn legacy_release() -> Value {
+    let mut request = release();
+    request["deadline_ms"] = json!(5000);
+    request
+}
+
+fn deadline_exceeded(request: &Value) -> Vec<u8> {
+    let mut reply = serde_json::to_vec(&json!({"protocol_version":1,
+        "request_id":request["request_id"],"ok":false,"operation_id":request["operation_id"],
+        "operation_state":"pending","error":{"code":"deadline_exceeded"}}))
+    .unwrap();
+    reply.push(b'\n');
+    reply
+}
+
+/// The production signature: aq-git needs about 6 s to release; the saved 5 s
+/// budget made aq-server give up at exactly 5.0 s with `Internal`. Replayed now,
+/// the same intent carries aq-git's whole release budget and is confirmed.
+#[tokio::test(start_paused = true)]
+async fn slow_release_of_a_saved_intent_completes_within_the_release_budget() {
+    let saved = legacy_release();
+    let request = with_release_deadline(&saved);
+    let mut identity = request.clone();
+    identity["deadline_ms"] = saved["deadline_ms"].clone();
+    assert_eq!(identity, saved, "only the budget changes on replay");
+    assert_eq!(request["deadline_ms"], 10_000);
+    let wait = reply_wait(&request);
+    assert_eq!(wait, Duration::from_secs(15));
+
+    let slow = Duration::from_millis(6_000);
+    let stream = serve(Peer::Reply(slow, confirmed(&request)));
+    let mut call = GitCall::new(correlation(), &request, wait);
+    let result = call.call(connected(stream, Duration::ZERO), &request).await;
+    assert_eq!(result.unwrap(), json!({"state":"released"}));
+    assert_eq!(call.outcome, Some(Outcome::Confirmed));
+    assert_eq!(call.replied, ms(6_000));
+    assert_eq!(call.git_deadline, ms(10_000));
+
+    // The former wait on the same slow peer: the opaque 5.0 s timeout.
+    let stream = serve(Peer::Reply(slow, confirmed(&saved)));
+    let mut old = GitCall::new(correlation(), &saved, DEADLINE);
+    let error = old.call(connected(stream, Duration::ZERO), &saved).await;
+    assert!(matches!(error.unwrap_err(), AppError::Internal));
+    assert_eq!(old.outcome, Some(Outcome::TimedOut));
+    assert_eq!(old.elapsed, DEADLINE);
+}
+
+/// aq-git finishes its journal scan before it checks the budget, so its own
+/// `deadline_exceeded` arrives after the budget. It is read within the grace
+/// as an unconfirmed outcome (the operation stays pending and is replayed),
+/// never as a release.
+#[tokio::test(start_paused = true)]
+async fn aq_git_overrun_answer_is_read_after_its_budget_and_is_not_a_release() {
+    let request = with_release_deadline(&legacy_release());
+    let stream = serve(Peer::Reply(
+        Duration::from_millis(11_400),
+        deadline_exceeded(&request),
+    ));
+    let mut call = GitCall::new(correlation(), &request, reply_wait(&request));
+    let error = call
+        .call(connected(stream, Duration::ZERO), &request)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, AppError::Conflict(_)),
+        "outcome unconfirmed"
+    );
+    assert_eq!(call.outcome, Some(Outcome::Unconfirmed));
+    assert_eq!(
+        (call.arrival, call.replied),
+        (Arrival::Complete, ms(11_400))
+    );
+
+    // A peer that never answers is still bounded: budget plus grace.
+    let stream = serve(Peer::Hold(Vec::new()));
+    let mut silent = GitCall::new(correlation(), &request, reply_wait(&request));
+    assert!(
+        silent
+            .call(connected(stream, Duration::ZERO), &request)
+            .await
+            .is_err()
+    );
+    assert_eq!(silent.outcome, Some(Outcome::TimedOut));
+    assert_eq!(silent.elapsed, Duration::from_secs(15));
+}
+
+#[test]
+fn reply_waits_are_bounded_by_the_release_budget() {
+    let mut inspect = release();
+    inspect["operation"] = json!("retention.inspect");
+    inspect["deadline_ms"] = json!(5000);
+    assert_eq!(reply_wait(&inspect), Duration::from_secs(10));
+    inspect["deadline_ms"] = json!(u64::MAX);
+    assert_eq!(reply_wait(&inspect), Duration::from_secs(15));
+    inspect["deadline_ms"] = json!("5000");
+    assert_eq!(reply_wait(&inspect), Duration::from_secs(10));
+    inspect.as_object_mut().unwrap().remove("deadline_ms");
+    assert_eq!(reply_wait(&inspect), Duration::from_secs(10));
+}
+
 #[derive(Clone, Default)]
 struct Captured(Arc<Mutex<Vec<u8>>>);
 impl std::io::Write for Captured {
@@ -305,7 +406,7 @@ async fn evidence_events_are_correlated_and_carry_no_payload_paths_or_credential
         "stage=\"reply\"",
         "outcome=\"timed_out\"",
         "reply=\"partial\"",
-        "connected_ms=1 dispatched_ms=1 first_byte_ms=1 replied_ms=- elapsed_ms=5000 deadline_ms=5000",
+        "connected_ms=1 dispatched_ms=1 first_byte_ms=1 replied_ms=- elapsed_ms=5000 deadline_ms=5000 git_deadline_ms=5000",
     ] {
         assert!(
             lines[0].contains(field),
