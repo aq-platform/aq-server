@@ -60,8 +60,8 @@ impl ResultRetentionObservation {
         verify(fact, &self.inspection)
     }
 }
-/// Call outside database authority locks. Exactly one bounded local public read;
-/// no remote fetch, retry, caller-selected socket, or renewed execution grant.
+/// Call outside database authority locks. Verify the parent and its child custody
+/// with bounded local reads through the registered source service.
 pub async fn inspect_current(
     state: &AppState,
     fact: &RecordedSourceConfirmation,
@@ -97,6 +97,7 @@ pub async fn inspect_current(
     let inspection = tokio::time::timeout(Duration::from_secs(5), call)
         .await
         .map_err(|_| unavailable())??;
+    verify_children(state, &fact.manifest).await?;
     let proof = ResultRetentionObservation {
         confirmation_digest: confirmation_digest(fact)?,
         inspection,
@@ -105,6 +106,34 @@ pub async fn inspect_current(
     };
     proof.validate_current(state, fact)?;
     Ok(proof)
+}
+
+async fn verify_children(state: &AppState, manifest: &TransferManifest) -> Result<()> {
+    use super::profiled_base::workspace::children::Parent;
+    use crate::profiled_execution::git_grant::workspaces::extensions::checkpoint_children;
+    let owner: Option<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT (COALESCE(l.launch_manifest#>>'{bindings,project_id}',a.state#>>'{offer,spec,project_id}'))::uuid,
+                a.task_id
+         FROM execution_attempts a LEFT JOIN profiled_launches l USING(attempt_id)
+         WHERE a.attempt_id=$1"
+    ).bind(manifest.attempt.attempt_id).fetch_optional(&state.store.pool).await.map_err(internal)?;
+    if let Some((project, task)) = owner {
+        checkpoint_children(
+            state,
+            Parent {
+                project,
+                task,
+                commit: &manifest.checkpoint.hex,
+                repository: aq_delivery::source_checks::Repository {
+                    id: manifest.source.repository_id,
+                    generation: manifest.source.binding_generation,
+                },
+            },
+            false,
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
