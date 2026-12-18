@@ -572,6 +572,24 @@ pub(super) async fn work(
     let capture_policy = crate::milestones::policy(&r.pool, p, id).await?;
     data["milestone"] = json!(capture_policy.is_some());
     data["capture_policy"] = json!(capture_policy);
+    if let Some(attempt) = data["execution"]["attempt_id"]
+        .as_str()
+        .and_then(|id| id.parse::<Uuid>().ok())
+        && let Some(extension) = sqlx::query_scalar::<_, Value>(
+            "SELECT to_jsonb(x) || jsonb_build_object('active',a.holds_task AND x.expires_at_ms>$4)
+             FROM task_hold_extensions x JOIN execution_attempts a USING(attempt_id)
+             WHERE x.project_id=$1 AND x.task_id=$2 AND x.attempt_id=$3",
+        )
+        .bind(p)
+        .bind(id)
+        .bind(attempt)
+        .bind((s.clock)().timestamp_millis())
+        .fetch_optional(&r.pool)
+        .await
+        .map_err(crate::error::db)?
+    {
+        data["hold_extension"] = extension;
+    }
     if !delivery_holds.is_empty() {
         data["delivery_holds"] = json!(delivery_holds);
     }

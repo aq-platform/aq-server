@@ -1618,6 +1618,13 @@ async fn return_once(state: &AppState, report_id: Uuid, reason: &str) -> Result<
         return Ok(Settled::Stale);
     }
     let expired = reason == aq_playbook_domain::delivery_decisions::HOLD_EXPIRED;
+    // A supervisor may have extended this result after the sweep selected it.
+    // playbook_locked holds the attempt lock shared with task.hold.extend.
+    if expired && sqlx::query_scalar::<_,bool>(
+        "SELECT EXISTS(SELECT FROM task_hold_extensions WHERE result_id=$1 AND expires_at_ms>$2)"
+    ).bind(report_id).bind(now(state)?).fetch_one(&mut *tx).await.map_err(db)? {
+        return Ok(Settled::Stale);
+    }
     if expired
         && aq_machine_control::holds::owner_gate(&mut tx, r.spec.task.task_id)
             .await

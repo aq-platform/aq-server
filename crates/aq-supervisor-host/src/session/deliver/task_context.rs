@@ -27,10 +27,14 @@ pub(super) fn project_work(project: Uuid, work: &Value, latest: Value) -> Value 
                 "wake_condition":reason["wake_condition"]})
         })
         .collect::<Vec<_>>();
-    json!({"project_id":project,"task_id":work["task_id"],
+    let mut snapshot = json!({"project_id":project,"task_id":work["task_id"],
         "task_state":work["task_state"],"version":work["version"],
         "readiness":work["readiness"]["state"],"holds":reasons,
-        "latest":latest})
+        "latest":latest});
+    if let Some(extension) = work.get("hold_extension") {
+        snapshot["hold_extension"] = extension.clone();
+    }
+    snapshot
 }
 
 pub(super) fn add_context(
