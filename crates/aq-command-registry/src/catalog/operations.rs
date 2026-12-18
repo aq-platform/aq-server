@@ -167,6 +167,16 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         ),
     ),
     owner_write(
+        "project.branch.change",
+        "project.admin",
+        "Move a project to another branch of its repository (owner only): new tasks start from and publish to it; the project ID, task history, knowledge, supervisor conversation and results stay. Pause the project first. Refused with typed blockers (project_not_paused, live_attempts, pending_deliveries) until it is paused and quiet, and with branch_not_found when the remote has no such branch. Work from before the change never delivers to the new branch. Retry with the same operation_id",
+        post_route(
+            "/api/projects/{id}/branch",
+            &[("id", "project_id")],
+            r#"{"type":"object","additionalProperties":false,"required":["project_id","operation_id","expected_revision","branch"],"properties":{"project_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"expected_revision":{"type":"integer","minimum":1,"description":"The project's current revision (project.show)"},"branch":{"type":"string","minLength":1,"maxLength":255,"description":"The branch name, such as main or release/v1.4.0, without refs/heads/"}}}"#,
+        ),
+    ),
+    owner_write(
         "project.resume",
         "project.admin",
         "Resume a paused project: new attempts and delivery merges run again",
