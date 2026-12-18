@@ -40,6 +40,8 @@ use std::{
 use tower::ServiceExt;
 use uuid::Uuid;
 
+mod example;
+
 const SOURCE: &str = "policy";
 const BINDING: &str = "aq.research.policy";
 const MARKDOWN: &str = "Plan experiments, run and score them, review the best one, and stop.\n";
