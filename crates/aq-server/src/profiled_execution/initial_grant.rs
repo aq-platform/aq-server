@@ -501,7 +501,7 @@ pub async fn prepare(
     let mut tx = begin(state).await?;
     let before = locked(state, &mut tx, auth, request).await?;
     tx.commit().await.map_err(db)?;
-    super::git_grant::workspaces::extensions::verify_attempt(
+    super::git_grant::workspaces::extensions::verify_launch(
         state,
         request.binding.attempt_id,
         auth,

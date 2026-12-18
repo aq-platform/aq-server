@@ -46,7 +46,7 @@ pub async fn renew(
     // Changed-content operations fail before any external observation work.
     history::lookup(&mut tx, auth.id(), request).await?;
     tx.commit().await.map_err(|_| unavailable())?;
-    super::super::git_grant::workspaces::extensions::verify_attempt(
+    super::super::git_grant::workspaces::extensions::verify_launch(
         state,
         request.binding.attempt_id,
         auth,

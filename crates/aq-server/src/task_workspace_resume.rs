@@ -159,13 +159,18 @@ pub(crate) async fn scope_at_poll(
     project: Uuid,
     task: Uuid,
 ) -> Result<Scope, AppError> {
-    #[cfg_attr(feature = "project_environments", allow(unused_mut))]
-    let mut scope = scope(
-        &mut *state.store.pool.acquire().await.map_err(db)?,
+    let mut connection = state.store.pool.acquire().await.map_err(db)?;
+    // Standing child sources never outlive their mapping, binding or share:
+    // revocation and rebinding apply before resume or the next assignment.
+    crate::profiled_execution::git_grant::workspaces::submodules::prune(
+        &mut connection,
         project,
         task,
     )
-    .await?;
+    .await
+    .map_err(db)?;
+    #[cfg_attr(feature = "project_environments", allow(unused_mut))]
+    let mut scope = scope(&mut connection, project, task).await?;
     // Without project environments no node can provide a service.
     #[cfg(not(feature = "project_environments"))]
     scope.services.clear();

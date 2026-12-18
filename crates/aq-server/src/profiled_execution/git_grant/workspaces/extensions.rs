@@ -83,6 +83,7 @@ pub(crate) struct Plan {
     pub primary_lfs_v1: Option<Lfs>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub siblings: BTreeMap<Uuid, Extensions>,
+<<<<<<< HEAD
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_bytes: Option<SourceBytes>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -92,7 +93,22 @@ impl Plan {
     pub(crate) fn needs_fence(&self) -> bool {
         self.has_resources() || self.returned.is_some()
     }
+=======
+    /// Fence-only: the returned branch merges a main whose source
+    /// requirements this plan does not cover. Never on the wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_v1: Option<MergeGuard>,
+>>>>>>> refs/remotes/central/main
 }
+/// A plan bound to `lease` cannot describe `lease` merged with `main`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MergeGuard {
+    pub lease: String,
+    pub main: String,
+}
+/// The refusal before launch when `update_from_main` changes requirements.
+pub(crate) const MERGE_REPLAN: &str = "workspace source requirements changed by main: preserve the merged candidate on the task branch; AQ replans the next assignment from it";
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Inventory {
@@ -102,12 +118,28 @@ struct Inventory {
     #[serde(default)]
     lfs_v1: Option<Lfs>,
     submodules: Vec<Child>,
+    /// The committed `.gitmodules` blob, read from the exact commit.
+    #[serde(default)]
+    modules_v1: Option<Modules>,
+    /// Non-directory entries on any declared path or its ancestors.
+    #[serde(default)]
+    path_conflicts: Vec<String>,
 }
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Modules {
+    blob_oid: String,
+    text: String,
+}
+/// One mode-160000 entry. The peer may state the registered child; the
+/// server's own mapping decides it and the statement must agree.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Child {
-    repository_id: Uuid,
-    binding_generation: u64,
+    #[serde(default)]
+    repository_id: Option<Uuid>,
+    #[serde(default)]
+    binding_generation: Option<u64>,
     #[serde(rename = "submodule_v1")]
     link: Submodule,
 }
@@ -153,21 +185,23 @@ fn inventory(value: &Value, repo: Repository, head: &str) -> Result<Option<Inven
     {
         return Err(stale());
     }
-    let mut paths = BTreeSet::new();
     let mut children = BTreeSet::new();
     for child in &i.submodules {
         let l = &child.link;
         if l.parent_repository_id != repo.id
             || l.parent_commit != head
             || !hex40(&l.modules_blob_oid)
-            || !hex40(&l.gitlink_oid)
-            || !path(&l.path)
-            || !paths.insert(&l.path)
-            || !children.insert(child.repository_id)
-            || child.binding_generation == 0
+            || child.repository_id.is_some_and(|r| !children.insert(r))
+            || child.binding_generation == Some(0)
         {
             return Err(stale());
         }
+    }
+    if i.modules_v1
+        .as_ref()
+        .is_some_and(|m| !hex40(&m.blob_oid) || m.text.len() > super::submodules::MAX_MODULES_BYTES)
+    {
+        return Err(stale());
     }
     Ok(Some(i))
 }
@@ -188,7 +222,7 @@ impl Plan {
             .collect()
     }
     pub(crate) fn has_resources(&self) -> bool {
-        !self.required().is_empty()
+        !self.required().is_empty() || self.merge_v1.is_some()
     }
     pub(crate) fn require(&self, caps: &[aq_session_protocol::Capability]) -> Result<(), AppError> {
         aq_session_protocol::require_capabilities(&[], caps).map_err(|_| stale())?;
@@ -214,7 +248,11 @@ impl Plan {
             .map_or(0, |bytes| bytes.cache.saturating_add(bytes.checkout))
     }
 }
-async fn inspect(state: &AppState, repo: Repository, head: &str) -> Result<Value, AppError> {
+pub(super) async fn inspect(
+    state: &AppState,
+    repo: Repository,
+    head: &str,
+) -> Result<Value, AppError> {
     let rt = state.source_retention.as_ref().ok_or_else(unavailable)?;
     aq_delivery::offer_source::read(
         &rt.config.git_socket,
@@ -225,14 +263,17 @@ async fn inspect(state: &AppState, repo: Repository, head: &str) -> Result<Value
     .await
     .map_err(|_| unavailable())
 }
-/// Approved siblings are the only possible children. Gitlink OIDs, never child
-/// branch names, select their checkout; undeclared or recursive children refuse.
+/// Children come only from owner mappings of the exact parent commit's
+/// declared paths, authorized by the child's standing share. Gitlink OIDs,
+/// never child branch names, select their checkout; undeclared, unmapped or
+/// recursive children refuse with an actionable reason before any checkout.
 pub(crate) async fn discover(
     state: &AppState,
     source: &Observation,
-    checkout: Option<&str>,
+    git: Option<&aq_delivery::git_grant::GitGrant>,
     sources: &[Source],
     generation: i64,
+    task: Uuid,
 ) -> Result<Plan, AppError> {
     let a = &source.admission;
     let repo = Repository {
@@ -240,13 +281,61 @@ pub(crate) async fn discover(
         generation: a.repository_binding_generation,
     };
     let body: Value = serde_json::from_slice(&source.bytes).map_err(|_| stale())?;
+<<<<<<< HEAD
     let head = checkout.unwrap_or(&a.resolved_object.hex);
     let inspected = if checkout.is_none() {
         body["evidence"]["commit_inspection"].clone()
+=======
+    let head = git
+        .and_then(|g| g.lease.as_deref())
+        .unwrap_or(&a.resolved_object.hex);
+    let main_inspection = &body["evidence"]["commit_inspection"];
+    let inspected = if head == a.resolved_object.hex {
+        main_inspection.clone()
+>>>>>>> refs/remotes/central/main
     } else {
         inspect(state, repo, head).await?
     };
     let primary = inventory(&inspected, repo, head)?;
+    let children = match &primary {
+        Some(i) => {
+            let facts = facts(a.project_id, repo.id, head, i);
+            let claims = super::submodules::claims(&inspected["source_inventory_v1"]);
+            match super::submodules::resolve(state, &facts, &claims).await {
+                Ok(children) => children,
+                Err(Ok(blocked)) => return Err(refuse(state, a.project_id, task, &blocked).await),
+                Err(Err(error)) => return Err(error),
+            }
+        }
+        None => Vec::new(),
+    };
+    if !children.is_empty() || !sources.is_empty() {
+        use super::submodules::Prepared;
+        match super::submodules::prepare(state, a.project_id, task, &children, sources).await {
+            Ok(Prepared::Current) => {}
+            Ok(Prepared::Changed) => {
+                return Err(AppError::Conflict(
+                    crate::task_workspace_resume::CHANGED.into(),
+                ));
+            }
+            Err(Ok(blocked)) => return Err(refuse(state, a.project_id, task, &blocked).await),
+            Err(Err(error)) => return Err(error),
+        }
+    }
+    // A return that merges main must not launch from a plan that only
+    // describes the lease when main adds a gitlink or an LFS rule.
+    let guard = match git {
+        Some(g) if g.update_from_main && head != a.resolved_object.hex => {
+            let main = inventory(main_inspection, repo, &a.resolved_object.hex)?;
+            introduces(state, main.as_ref(), primary.as_ref())
+                .await?
+                .then(|| MergeGuard {
+                    lease: head.to_owned(),
+                    main: a.resolved_object.hex.clone(),
+                })
+        }
+        _ => None,
+    };
     let mut heads = BTreeMap::new();
     for s in sources {
         heads.insert(
@@ -254,7 +343,8 @@ pub(crate) async fn discover(
             source_head(&state.store.pool, s, generation).await?,
         );
     }
-    let mut plan = primary_plan(primary, sources, &heads)?;
+    let mut plan = primary_plan(primary, &children, sources, &heads)?;
+    plan.merge_v1 = guard;
     for s in sources {
         let repo = Repository {
             id: s.repository_id,
@@ -289,20 +379,174 @@ async fn source_head<'e>(
         _ => Err(stale()),
     }
 }
+fn facts<'a>(
+    project: Uuid,
+    repository: Uuid,
+    head: &'a str,
+    i: &'a Inventory,
+) -> super::submodules::Facts<'a> {
+    super::submodules::Facts {
+        parent_project: project,
+        parent_repository: repository,
+        parent_commit: head,
+        gitlinks: i
+            .submodules
+            .iter()
+            .map(|c| {
+                (
+                    c.link.path.as_str(),
+                    c.link.gitlink_oid.as_str(),
+                    c.link.modules_blob_oid.as_str(),
+                )
+            })
+            .collect(),
+        modules: i
+            .modules_v1
+            .as_ref()
+            .map(|m| (m.blob_oid.as_str(), m.text.as_str())),
+        path_conflicts: &i.path_conflicts,
+    }
+}
+/// The validation path for owners: every declared child of one exact parent
+/// commit with its declaration identity, mapping and outcome. Read-only.
+pub(crate) async fn check(
+    state: &AppState,
+    project: Uuid,
+    repo: Repository,
+    head: &str,
+) -> Result<Value, AppError> {
+    let inspected = inspect(state, repo, head).await?;
+    let Some(i) = inventory(&inspected, repo, head)? else {
+        return Ok(json!({"project_id":project,"commit":head,"inventory":false,"children":[]}));
+    };
+    let facts = facts(project, repo.id, head, &i);
+    let claims = super::submodules::claims(&inspected["source_inventory_v1"]);
+    let each = match super::submodules::resolve_each(state, &facts, &claims).await {
+        Ok(each) => each,
+        Err(Ok(blocked)) => {
+            return Ok(
+                json!({"project_id":project,"commit":head,"inventory":true,"children":[],"refusal":blocked}),
+            );
+        }
+        Err(Err(error)) => return Err(error),
+    };
+    let children: Vec<Value> = each
+        .into_iter()
+        .map(|(declaration, gitlink, child)| {
+            let mut item = json!({
+                "path": declaration.path,
+                "gitlink_oid": gitlink,
+                "declaration_sha256": declaration.identity(),
+                "declaration": declaration,
+            });
+            match child {
+                Ok(child) => {
+                    item["status"] = json!("ready");
+                    item["mapping_id"] = json!(child.mapping_id);
+                    item["child_project_id"] = json!(child.target_project_id);
+                    item["repository_id"] = json!(child.repository_id);
+                    item["binding_generation"] = json!(child.binding_generation);
+                }
+                Err(blocked) => {
+                    item["status"] = json!("blocked");
+                    item["refusal"] = json!(blocked);
+                }
+            }
+            item
+        })
+        .collect();
+    Ok(json!({"project_id":project,"commit":head,"inventory":true,"children":children}))
+}
+/// Record the actionable refusal on the task (unchanged refusals are not
+/// recorded again) and skip it until the configuration changes.
+async fn refuse(
+    state: &AppState,
+    project: Uuid,
+    task: Uuid,
+    blocked: &super::submodules::Blocked,
+) -> AppError {
+    tracing::info!(%task, code = blocked.code, path = %blocked.path, "workspace child source refused");
+    crate::role_settings::offer_refused(state, task, project, &blocked.refusal()).await
+}
+/// What merging `main` into the lease can add to the source requirements.
+#[derive(Debug, PartialEq, Eq)]
+enum Introduced {
+    Nothing,
+    Requirements,
+    /// Both carry LFS: compare the verified manifest entries.
+    CompareLfs,
+}
+/// Whether merging `main` into the lease can add source requirements the
+/// lease's own inventory does not have: a gitlink, a changed declaration, or
+/// an LFS rule or asset.
+fn introduced(main: Option<&Inventory>, lease: Option<&Inventory>) -> Introduced {
+    let Some(main) = main else {
+        return Introduced::Nothing;
+    };
+    let links = |i: Option<&Inventory>| -> BTreeSet<(String, String)> {
+        i.into_iter()
+            .flat_map(|i| &i.submodules)
+            .map(|c| (c.link.path.clone(), c.link.gitlink_oid.clone()))
+            .collect()
+    };
+    let modules =
+        |i: Option<&Inventory>| i.and_then(|i| i.modules_v1.as_ref().map(|m| m.blob_oid.clone()));
+    if !links(Some(main)).is_subset(&links(lease))
+        || (!main.submodules.is_empty() && modules(Some(main)) != modules(lease))
+    {
+        return Introduced::Requirements;
+    }
+    match (&main.lfs_v1, lease.and_then(|l| l.lfs_v1.as_ref())) {
+        (None, _) => Introduced::Nothing,
+        (Some(_), None) => Introduced::Requirements,
+        (Some(_), Some(_)) => Introduced::CompareLfs,
+    }
+}
+async fn introduces(
+    state: &AppState,
+    main: Option<&Inventory>,
+    lease: Option<&Inventory>,
+) -> Result<bool, AppError> {
+    match introduced(main, lease) {
+        Introduced::Nothing => Ok(false),
+        Introduced::Requirements => Ok(true),
+        Introduced::CompareLfs => {
+            let (Some(m), Some(l)) = (
+                main.and_then(|m| m.lfs_v1.as_ref()),
+                lease.and_then(|l| l.lfs_v1.as_ref()),
+            ) else {
+                return Err(stale());
+            };
+            let m = entries(&manifest(state, m).await?)?;
+            let l = entries(&manifest(state, l).await?)?;
+            Ok(!m.is_subset(&l))
+        }
+    }
+}
+type EntryKey = (String, String, String, String, u64);
+fn entries(bytes: &[u8]) -> Result<BTreeSet<EntryKey>, AppError> {
+    let m: Manifest = serde_json::from_slice(bytes).map_err(|_| stale())?;
+    Ok(m.entries
+        .into_iter()
+        .map(|e| (e.path, e.mode, e.blob_oid, e.sha256, e.size))
+        .collect())
+}
 fn primary_plan(
     primary: Option<Inventory>,
+    children: &[super::submodules::Child],
     sources: &[Source],
     heads: &BTreeMap<Uuid, String>,
 ) -> Result<Plan, AppError> {
     let mut plan = Plan::default();
     if let Some(i) = primary {
         plan.primary_lfs_v1 = i.lfs_v1;
-        for child in i.submodules {
+        for child in children {
             let s = sources
                 .iter()
                 .find(|s| {
-                    s.repository_id == child.repository_id
-                        && s.binding_generation as u64 == child.binding_generation
+                    s.target_project_id == child.target_project_id
+                        && s.repository_id == child.repository_id
+                        && s.binding_generation == child.binding_generation
                         && heads.get(&s.target_project_id) == Some(&child.link.gitlink_oid)
                         && matches!(s.access.as_str(), "read" | "write")
                 })
@@ -314,7 +558,7 @@ fn primary_plan(
             plan.siblings
                 .entry(s.target_project_id)
                 .or_default()
-                .submodule_v1 = Some(child.link);
+                .submodule_v1 = Some(child.link.clone());
         }
     }
     Ok(plan)
@@ -598,7 +842,10 @@ pub(crate) async fn fence_locked(
         if let Some(link) = &ext.submodule_v1
             && (head != link.gitlink_oid
                 || link.parent_repository_id != a.home_repository
-                || link.parent_commit != primary_head)
+                || link.parent_commit != primary_head
+                || !super::submodules::standing_current(tx, a.home_project_id, a.task_id, s, link)
+                    .await
+                    .map_err(crate::error::db)?)
         {
             return Err(stale());
         }
@@ -617,8 +864,13 @@ pub(crate) async fn fence_locked(
 pub(crate) async fn verify_attempt(
     state: &AppState,
     attempt: Uuid,
+<<<<<<< HEAD
     node: &crate::worker_api::AuthenticatedNode,
 ) -> Result<(), AppError> {
+=======
+    node: Uuid,
+) -> Result<Plan, AppError> {
+>>>>>>> refs/remotes/central/main
     let mut tx = state.store.pool.begin().await.map_err(crate::error::db)?;
     crate::worker_api::lock_current_node(&mut tx, node).await?;
     let plan = fence_locked(state, &mut tx, attempt, node.id()).await?;
@@ -651,6 +903,7 @@ pub(crate) async fn verify_attempt(
     if fence_locked(state, &mut tx, attempt, node.id()).await? != plan {
         return Err(stale());
     }
+<<<<<<< HEAD
     if verified.is_ok() && crate::role_settings::tables(state) {
         sqlx::query("DELETE FROM task_offer_refusals WHERE task_id=$1 AND project_id=$2 AND refusal->>'code'='workspace_source_unavailable'")
             .bind(subject.task_id).bind(subject.home_project_id).execute(&mut *tx).await.map_err(crate::error::db)?;
@@ -668,6 +921,29 @@ pub(crate) async fn verify_attempt(
         .await;
     }
     verified
+=======
+    tx.commit().await.map_err(crate::error::db)?;
+    Ok(plan)
+}
+/// Before a sandbox launches (initial grant, renewal, workspace grants): the
+/// plan must describe the tree the node will actually run. A merge guard
+/// means it cannot, so the stale grant never launches; the node keeps the
+/// merged candidate on the task branch and the next assignment replans
+/// from that exact commit through ordinary source preparation.
+pub(crate) async fn verify_launch(
+    state: &AppState,
+    attempt: Uuid,
+    node: Uuid,
+) -> Result<(), AppError> {
+    if verify_attempt(state, attempt, node)
+        .await?
+        .merge_v1
+        .is_some()
+    {
+        return Err(AppError::Conflict(MERGE_REPLAN.into()));
+    }
+    Ok(())
+>>>>>>> refs/remotes/central/main
 }
 pub(super) async fn transfer(
     State(state): State<AppState>,
