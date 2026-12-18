@@ -83,22 +83,19 @@ pub(crate) struct Plan {
     pub primary_lfs_v1: Option<Lfs>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub siblings: BTreeMap<Uuid, Extensions>,
-<<<<<<< HEAD
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_bytes: Option<SourceBytes>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub returned: Option<ReturnCheckout>,
+    /// Fence-only: the returned branch merges a main whose source
+    /// requirements this plan does not cover. Never on the wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_v1: Option<MergeGuard>,
 }
 impl Plan {
     pub(crate) fn needs_fence(&self) -> bool {
         self.has_resources() || self.returned.is_some()
     }
-=======
-    /// Fence-only: the returned branch merges a main whose source
-    /// requirements this plan does not cover. Never on the wire.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub merge_v1: Option<MergeGuard>,
->>>>>>> refs/remotes/central/main
 }
 /// A plan bound to `lease` cannot describe `lease` merged with `main`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -281,18 +278,11 @@ pub(crate) async fn discover(
         generation: a.repository_binding_generation,
     };
     let body: Value = serde_json::from_slice(&source.bytes).map_err(|_| stale())?;
-<<<<<<< HEAD
-    let head = checkout.unwrap_or(&a.resolved_object.hex);
-    let inspected = if checkout.is_none() {
-        body["evidence"]["commit_inspection"].clone()
-=======
-    let head = git
-        .and_then(|g| g.lease.as_deref())
-        .unwrap_or(&a.resolved_object.hex);
+    let lease = git.and_then(|g| g.lease.as_deref());
+    let head = lease.unwrap_or(&a.resolved_object.hex);
     let main_inspection = &body["evidence"]["commit_inspection"];
-    let inspected = if head == a.resolved_object.hex {
+    let inspected = if lease.is_none() {
         main_inspection.clone()
->>>>>>> refs/remotes/central/main
     } else {
         inspect(state, repo, head).await?
     };
@@ -517,19 +507,19 @@ async fn introduces(
             ) else {
                 return Err(stale());
             };
-            let m = entries(&manifest(state, m).await?)?;
-            let l = entries(&manifest(state, l).await?)?;
+            let m = entries(manifest(state, m).await?.1);
+            let l = entries(manifest(state, l).await?.1);
             Ok(!m.is_subset(&l))
         }
     }
 }
 type EntryKey = (String, String, String, String, u64);
-fn entries(bytes: &[u8]) -> Result<BTreeSet<EntryKey>, AppError> {
-    let m: Manifest = serde_json::from_slice(bytes).map_err(|_| stale())?;
-    Ok(m.entries
+/// Entries of a manifest already verified against its descriptor.
+fn entries(m: Manifest) -> BTreeSet<EntryKey> {
+    m.entries
         .into_iter()
         .map(|e| (e.path, e.mode, e.blob_oid, e.sha256, e.size))
-        .collect())
+        .collect()
 }
 fn primary_plan(
     primary: Option<Inventory>,
@@ -734,7 +724,8 @@ pub(crate) async fn fence_locked(
     let grant = aq_delivery::git_grant::live(&mut **tx, attempt, node)
         .await
         .map_err(|_| unavailable())?;
-    if grant.as_ref().is_some_and(|g| g.update_from_main) {
+    // A merge guard is refused before launch by `verify_launch`.
+    if plan.merge_v1.is_none() && grant.as_ref().is_some_and(|g| g.update_from_main) {
         return Err(AppError::WorkspaceSource(
             "The workspace source must be replanned for the merged return before this assignment can launch.".into(),
         ));
@@ -864,13 +855,8 @@ pub(crate) async fn fence_locked(
 pub(crate) async fn verify_attempt(
     state: &AppState,
     attempt: Uuid,
-<<<<<<< HEAD
     node: &crate::worker_api::AuthenticatedNode,
-) -> Result<(), AppError> {
-=======
-    node: Uuid,
 ) -> Result<Plan, AppError> {
->>>>>>> refs/remotes/central/main
     let mut tx = state.store.pool.begin().await.map_err(crate::error::db)?;
     crate::worker_api::lock_current_node(&mut tx, node).await?;
     let plan = fence_locked(state, &mut tx, attempt, node.id()).await?;
@@ -880,7 +866,7 @@ pub(crate) async fn verify_attempt(
         if let Some((grant, generation, target)) = legacy {
             returned::check_legacy(state, &grant, generation, &target).await?;
         }
-        return Ok(());
+        return Ok(plan);
     }
     let subject = attempt_locked(&mut tx, attempt, node.id())
         .await
@@ -903,7 +889,6 @@ pub(crate) async fn verify_attempt(
     if fence_locked(state, &mut tx, attempt, node.id()).await? != plan {
         return Err(stale());
     }
-<<<<<<< HEAD
     if verified.is_ok() && crate::role_settings::tables(state) {
         sqlx::query("DELETE FROM task_offer_refusals WHERE task_id=$1 AND project_id=$2 AND refusal->>'code'='workspace_source_unavailable'")
             .bind(subject.task_id).bind(subject.home_project_id).execute(&mut *tx).await.map_err(crate::error::db)?;
@@ -920,10 +905,7 @@ pub(crate) async fn verify_attempt(
         )
         .await;
     }
-    verified
-=======
-    tx.commit().await.map_err(crate::error::db)?;
-    Ok(plan)
+    verified.map(|()| plan)
 }
 /// Before a sandbox launches (initial grant, renewal, workspace grants): the
 /// plan must describe the tree the node will actually run. A merge guard
@@ -933,7 +915,7 @@ pub(crate) async fn verify_attempt(
 pub(crate) async fn verify_launch(
     state: &AppState,
     attempt: Uuid,
-    node: Uuid,
+    node: &crate::worker_api::AuthenticatedNode,
 ) -> Result<(), AppError> {
     if verify_attempt(state, attempt, node)
         .await?
@@ -943,7 +925,6 @@ pub(crate) async fn verify_launch(
         return Err(AppError::Conflict(MERGE_REPLAN.into()));
     }
     Ok(())
->>>>>>> refs/remotes/central/main
 }
 pub(super) async fn transfer(
     State(state): State<AppState>,

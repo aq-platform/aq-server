@@ -20,16 +20,10 @@ use std::{path::Path, process::Command};
 use tower::ServiceExt;
 use uuid::Uuid;
 
-<<<<<<< HEAD
-struct Prepared {
-    case: Case,
-    request: Prepare,
-    clock: Arc<std::sync::atomic::AtomicI64>,
-=======
 pub(super) struct Prepared {
     pub(super) case: Case,
     pub(super) request: Prepare,
->>>>>>> refs/remotes/central/main
+    clock: Arc<std::sync::atomic::AtomicI64>,
 }
 pub(super) async fn auth(c: &Prepared) -> AuthenticatedNode {
     let mut headers = axum::http::HeaderMap::new();
@@ -43,19 +37,13 @@ pub(super) async fn auth(c: &Prepared) -> AuthenticatedNode {
         .await
         .unwrap()
 }
-<<<<<<< HEAD
-async fn setup_from(mut case: Case, offer: NativeOffer) -> Prepared {
+pub(super) async fn setup_from(mut case: Case, offer: NativeOffer) -> Prepared {
     let (_, _, request, clock) = native_offer::prepare_request(&mut case, &offer).await;
     Prepared {
         case,
         request,
         clock,
     }
-=======
-pub(super) async fn setup_from(mut case: Case, offer: NativeOffer) -> Prepared {
-    let (_, _, request, _) = native_offer::prepare_request(&mut case, &offer).await;
-    Prepared { case, request }
->>>>>>> refs/remotes/central/main
 }
 pub(super) async fn grant(
     c: &Prepared,
@@ -78,8 +66,7 @@ pub(super) async fn ungranted(c: &Prepared) {
     assert_eq!(hot["status"], "preparing");
     assert!(hot["grant"].is_null());
 }
-<<<<<<< HEAD
-async fn get(case: &Case, path: &str) -> (u16, Vec<u8>) {
+pub(super) async fn get(case: &Case, path: &str) -> (u16, Vec<u8>) {
     let response = request_object(case, path).await;
     (
         response.status().as_u16(),
@@ -91,10 +78,6 @@ async fn get(case: &Case, path: &str) -> (u16, Vec<u8>) {
 }
 async fn request_object(case: &Case, path: &str) -> axum::response::Response {
     aq_server::build_worker_router(case.env.env.state.clone())
-=======
-pub(super) async fn get(case: &Case, path: &str) -> (u16, Vec<u8>) {
-    let response = aq_server::build_worker_router(case.env.env.state.clone())
->>>>>>> refs/remotes/central/main
         .oneshot(
             Request::get(path)
                 .header(
@@ -176,15 +159,6 @@ async fn setup_feature_offer_with(
     }
     let descriptor =
         install_inventory(&case, primary, &primary_head, links, primary_lfs).unwrap_or(Value::Null);
-<<<<<<< HEAD
-    enroll(&mut case, enrolled);
-    let offer = feature_offer(&case, true).await;
-    let c = setup_from(case, offer).await;
-    (c, descriptor)
-}
-
-fn enroll(case: &mut Case, enrolled: bool) {
-=======
     if !mapped.is_empty() {
         // The committed .gitmodules declares the gitlink; the owner maps it.
         let text = "[submodule \"shared\"]\n\tpath = deps/shared\n\turl = ../shared\n";
@@ -201,7 +175,13 @@ fn enroll(case: &mut Case, enrolled: bool) {
         }
         super::submodule_mappings::map_all(&case, &primary_head, &mapped).await;
     }
->>>>>>> refs/remotes/central/main
+    enroll(&mut case, enrolled);
+    let offer = feature_offer(&case, true).await;
+    let c = setup_from(case, offer).await;
+    (c, descriptor)
+}
+
+fn enroll(case: &mut Case, enrolled: bool) {
     Arc::make_mut(&mut case.env.env.state.config).delivery =
         Some(aq_delivery::github::DeliveryConfig {
             git_http_socket: Some(case.env.env._dir.path().join("unused-http.sock")),

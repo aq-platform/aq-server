@@ -2040,13 +2040,38 @@ async fn offers(
                 compiled.frozen = *renewed;
             }
             claim.stage("workspace source selection");
+            let checked = on_heap(|| {
+                build::checkout(
+                    state, &compiled, &source, &task, &workspace, generation, enrolled,
+                )
+            })
+            .await;
+            let checked = match checked {
+                // Source preparation changed the task's standing child
+                // sources: the next poll replans from the changed scope.
+                Err(AppError::Conflict(reason))
+                    if reason == crate::task_workspace_resume::CHANGED =>
+                {
+                    diagnostics.record(Some(task.task_id), crate::task_workspace_resume::CHANGED);
+                    skipped.insert(task.task_id);
+                    return Ok(false);
+                }
+                // A recorded, actionable refusal (for example a child source
+                // the parent commit cannot mount): skip only this task.
+                Err(AppError::Conflict(reason)) if not_offered(&reason) => {
+                    let code = if reason.starts_with("offer_refused submodule_source") {
+                        "submodule_source"
+                    } else {
+                        "offer_refused"
+                    };
+                    diagnostics.record(Some(task.task_id), code);
+                    skipped.insert(task.task_id);
+                    return Ok(false);
+                }
+                checked => checked,
+            };
             let source_selection = async {
-                let (workspace, git) = on_heap(|| {
-                    build::checkout(
-                        state, &compiled, &source, &task, &workspace, generation, enrolled,
-                    )
-                })
-                .await?;
+                let (workspace, git) = checked?;
                 claim.stage("final selection");
                 let requirements = workspace.extensions.required();
                 let decision = on_heap(|| {
@@ -2206,27 +2231,6 @@ async fn offers(
                     if aq_swarm_settings::admission::is_wait_reason(&reason) =>
                 {
                     diagnostics.record(Some(task.task_id), "admission_wait");
-                    skipped.insert(task.task_id);
-                    return Ok(false);
-                }
-                // Source preparation changed the task's standing child
-                // sources: the next poll replans from the changed scope.
-                Err(AppError::Conflict(reason))
-                    if reason == crate::task_workspace_resume::CHANGED =>
-                {
-                    diagnostics.record(Some(task.task_id), crate::task_workspace_resume::CHANGED);
-                    skipped.insert(task.task_id);
-                    return Ok(false);
-                }
-                // A recorded, actionable refusal (for example a child source
-                // the parent commit cannot mount): skip only this task.
-                Err(AppError::Conflict(reason)) if not_offered(&reason) => {
-                    let code = if reason.starts_with("offer_refused submodule_source") {
-                        "submodule_source"
-                    } else {
-                        "offer_refused"
-                    };
-                    diagnostics.record(Some(task.task_id), code);
                     skipped.insert(task.task_id);
                     return Ok(false);
                 }

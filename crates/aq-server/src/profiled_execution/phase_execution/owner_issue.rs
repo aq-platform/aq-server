@@ -13,7 +13,7 @@ async fn prepare_inner(preparation: &PhasePreparation<'_>) -> Result<Preparation
     } = *preparation;
     let attempt = request.original.binding.attempt_id;
     use crate::profiled_execution::git_grant::workspaces::extensions;
-    on_heap(|| extensions::verify_attempt(state, attempt, auth)).await?;
+    on_heap(|| extensions::verify_launch(state, attempt, auth)).await?;
     let mut tx = begin(state).await?;
     require_schema(&mut tx).await?;
     on_heap(|| extensions::fence_locked(state, &mut tx, attempt, auth.id())).await?;

@@ -262,11 +262,7 @@ async fn list(
     headers: HeaderMap,
 ) -> Result<Json<GrantList>, AppError> {
     let node = crate::worker_api::authenticate_context(&state, &headers).await?;
-<<<<<<< HEAD
-    extensions::verify_attempt(&state, id, &node).await?;
-=======
-    extensions::verify_launch(&state, id, node.id()).await?;
->>>>>>> refs/remotes/central/main
+    extensions::verify_launch(&state, id, &node).await?;
     let pool = &state.store.pool;
     let mut tx = pool.begin().await.map_err(crate::error::db)?;
     crate::worker_api::lock_current_node(&mut tx, &node).await?;

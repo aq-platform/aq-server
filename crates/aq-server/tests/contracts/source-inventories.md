@@ -170,6 +170,9 @@ primary Git grant is still served so the node can merge and keep the candidate
 on the task branch, but the workspace grant, initial grant and renewal refuse,
 so the stale plan never launches. The next assignment starts from the
 candidate the server reads from aq-git itself and plans its exact inventory.
+When the task ref or main is classified at assignment, `source.prepare_return`
+(above) merges centrally first and the grant no longer asks the node to merge,
+so `merge_v1` only guards a main that moved between observation and assignment.
 
 `workspaces::submodules::tests` cover parsing, identity, layout refusals and
 a disposable Git parent pinning child A while child main moves to B.
