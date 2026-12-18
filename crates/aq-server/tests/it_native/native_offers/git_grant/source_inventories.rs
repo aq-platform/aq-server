@@ -14,6 +14,7 @@ use axum::{
     body::{Body, to_bytes},
     http::Request,
 };
+use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::{path::Path, process::Command};
@@ -510,21 +511,42 @@ async fn object_stream_checks_exact_membership_authority_and_integrity_on_every_
         );
     }
     *c.case.lfs_peer.fault.lock().unwrap() = None;
-    let initial = grant(&c).await.unwrap();
-    let time = &c.clock;
-    let previous = time.swap(
-        initial.original.grant.expires_at_ms as i64,
-        std::sync::atomic::Ordering::SeqCst,
+    assert_lapsed_and_revoked_reads_denied(&c, &correct).await;
+}
+
+#[tokio::test]
+async fn lapsed_or_revoked_grant_cannot_open_a_cold_object_stream() {
+    let (c, descriptor) = setup_feature_offer(false).await;
+    let attempt = c.request.binding.attempt_id;
+    let repository = descriptor["repository_id"].as_str().unwrap();
+    let head = descriptor["checkout_head"].as_str().unwrap();
+    let object = native_offer::lfs_fixture_bytes();
+    let digest = Digest::of(&object);
+    let size = object.len();
+    let path = format!(
+        "/v1/git/grants/{attempt}/workspaces/lfs/{repository}/{digest}/object?binding_generation=1&checkout_head={head}&size={size}",
+        digest = digest.as_str(),
     );
-    assert_eq!(get(&c.case, &correct).await.0, 403);
-    time.store(previous, std::sync::atomic::Ordering::SeqCst);
+    assert_lapsed_and_revoked_reads_denied(&c, &path).await;
+}
+
+async fn assert_lapsed_and_revoked_reads_denied(c: &Prepared, path: &str) {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let initial = grant(c).await.unwrap();
+    let time = &c.clock;
+    let reads = c.case.lfs_peer.reads.load(SeqCst);
+    let previous = time.swap(initial.original.grant.expires_at_ms as i64, SeqCst);
+    assert_eq!(get(&c.case, path).await.0, 403);
+    time.store(previous, SeqCst);
     sqlx::query("UPDATE nodes SET revoked_at=now() WHERE id=$1")
         .bind(c.case.env.env.node)
         .execute(&c.case.env.env.pool)
         .await
         .unwrap();
-    let status = get(&c.case, &correct).await.0;
+    let status = get(&c.case, path).await.0;
     assert!(matches!(status, 401 | 403), "{status}");
+    assert_eq!(c.case.lfs_peer.reads.load(SeqCst), reads);
 }
 
 #[tokio::test]
@@ -801,6 +823,26 @@ async fn returned_grant_replans_after_main_introduces_lfs_and_keeps_returned_wor
             assert_eq!(bytes, asset);
         }
     }
+
+    update_main(&upstream);
+    let response = request_object(&c.case, &object).await;
+    assert_eq!(response.status(), 200);
+    let mut body = response.into_body().into_data_stream();
+    let first = body.next().await.unwrap().unwrap();
+    assert!(!first.is_empty() && first.len() < asset.len());
+    update_main(&merged);
+    let mut received = first.len();
+    loop {
+        match body.next().await {
+            Some(Ok(chunk)) => received += chunk.len(),
+            Some(Err(error)) => {
+                assert_eq!(error.to_string(), "workspace source authority changed");
+                break;
+            }
+            None => panic!("stale return stream completed"),
+        }
+    }
+    assert!(received < asset.len());
 }
 
 #[tokio::test]

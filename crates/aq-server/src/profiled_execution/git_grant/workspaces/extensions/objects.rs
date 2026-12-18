@@ -200,12 +200,14 @@ pub(in super::super) async fn transfer(
                     return Ok(None);
                 };
                 let bytes = stream.read().await?;
-                if current_authority(&state, &node, attempt)
-                    .await
-                    .ok()
-                    .as_ref()
-                    != Some(&plan)
-                {
+                // Before releasing the verified final chunk, recheck the Git
+                // pins as well as database authority.
+                let authority = if stream.remaining == 0 {
+                    current(&state, &node, attempt).await
+                } else {
+                    current_authority(&state, &node, attempt).await
+                };
+                if authority.ok().as_ref() != Some(&plan) {
                     return Err(io::Error::other("workspace source authority changed"));
                 }
                 let next = (stream.remaining > 0).then_some(stream);
