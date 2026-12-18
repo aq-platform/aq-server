@@ -787,17 +787,24 @@ pub async fn poll(
     auth: &AuthenticatedNode,
     request: &Poll,
 ) -> Result<NativePollPage, AppError> {
-    poll_slot(state, auth, request, 1, false, false)
+    poll_slot(state, auth, request, 1, PollSupport::default())
         .await
         .map(PollDelivery::into_native)
 }
+
+#[derive(Default)]
+pub(super) struct PollSupport {
+    pub git_author: bool,
+    pub workspace: bool,
+    pub history: bool,
+}
+
 pub(super) async fn poll_slot(
     state: &AppState,
     auth: &AuthenticatedNode,
     request: &Poll,
     slot: u32,
-    supports_git_author: bool,
-    supports_workspace: bool,
+    support: PollSupport,
 ) -> Result<PollDelivery, AppError> {
     TransportDocument::Poll(request.clone())
         .validate()
@@ -835,16 +842,7 @@ pub(super) async fn poll_slot(
         let page = page.clone();
         async move {
             let _permit = permit;
-            let result = Box::pin(offers(
-                &state,
-                &auth,
-                &request,
-                page,
-                slot,
-                supports_git_author,
-                supports_workspace,
-            ))
-            .await;
+            let result = Box::pin(offers(&state, &auth, &request, page, slot, support)).await;
             if let Err(error) = &result {
                 tracing::warn!(node_id = %auth.id(), ?error, "background offer assembly refused");
             }
@@ -873,9 +871,13 @@ async fn offers(
     request: &Poll,
     mut page: PollDelivery,
     slot: u32,
-    supports_git_author: bool,
-    supports_workspace: bool,
+    support: PollSupport,
 ) -> Result<PollDelivery, AppError> {
+    let PollSupport {
+        git_author: supports_git_author,
+        workspace: supports_workspace,
+        history: supports_history,
+    } = support;
     let diagnostics = PollDiagnostics::new(state, request);
     let (runtime, mut snapshot, modes) =
         on_heap(|| runtime(state, auth, request, &diagnostics)).await?;
@@ -902,6 +904,7 @@ async fn offers(
             binding.task_id,
             offer.binding.attempt_id,
             supports_workspace,
+            supports_history,
         )
         .await?
         {
@@ -1456,10 +1459,20 @@ async fn offers(
         let mut workspace =
             crate::task_workspace_resume::scope_at_poll(state, policy.project_id, task.task_id)
                 .await?;
-        let metadata = (ready.items.iter())
+        let node = ready
+            .items
+            .iter()
             .find(|r| r.revision == task)
-            .map(|r| r.node["metadata"].clone())
+            .map(|r| &r.node)
             .ok_or_else(|| refused("ready task metadata missing"))?;
+        let metadata = node["metadata"].clone();
+        let requested_branches = super::super::git_grant::history::requests_branches(node);
+        // A legacy poll is a local skip, so another worker can pick up the task.
+        if !supports_history && requested_branches {
+            diagnostics.record(Some(task.task_id), "git_history_unsupported");
+            skipped.insert(task.task_id);
+            continue;
+        }
         let git_enabled = enrolled
             && state.source_retention.is_some()
             && state
@@ -1475,8 +1488,16 @@ async fn offers(
             &state.config.projects,
             policy.project_id,
             &metadata,
-            history_available,
+            history_available && supports_history,
         );
+        let route_requires_git = route
+            .and_then(|r| r.balancing.as_ref())
+            .and_then(|p| p.qualification.as_ref())
+            .is_some_and(|q| q.capabilities.iter().any(|c| c == "git_history"));
+        workspace.history.optional_history = workspace.read_only_git
+            && !workspace.hosted_postgres
+            && !requested_branches
+            && !route_requires_git;
         #[cfg(feature = "project_environments")]
         if workspace.hosted_postgres {
             let environment = crate::task_workspace_resume::hosted_environment(

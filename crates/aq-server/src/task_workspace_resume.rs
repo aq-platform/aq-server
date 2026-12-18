@@ -287,6 +287,7 @@ pub(crate) async fn still_current(
     task: Uuid,
     attempt: Uuid,
     capable: bool,
+    supports_history: bool,
 ) -> Result<Option<&'static str>, AppError> {
     let mut current = scope(connection, project, task).await?;
     if !current.supported {
@@ -305,7 +306,15 @@ pub(crate) async fn still_current(
         }
         current.read_only_git = frozen.remove("read_only_git") == Some(Value::Bool(true));
         current.requires_workspace |= current.read_only_git;
-        frozen.remove("home_history");
+        if let Some(history) = frozen.remove("home_history")
+            && !supports_history
+            && (!frozen.contains_key("task_needs")
+                || history["branches"]
+                    .as_object()
+                    .is_some_and(|pins| !pins.is_empty()))
+        {
+            return Ok(Some("git_history_unsupported"));
+        }
         frozen.remove("task_needs");
         if let Some(plan) = frozen.remove("source_extensions") {
             current.extensions = serde_json::from_value(plan).map_err(|_| AppError::Internal)?;
@@ -328,7 +337,7 @@ pub(crate) async fn fence_start(
     task: Uuid,
     attempt: Uuid,
 ) -> Result<(), AppError> {
-    match still_current(connection, project, task, attempt, true).await? {
+    match still_current(connection, project, task, attempt, true, true).await? {
         Some(reason) => Err(AppError::Conflict(reason.into())),
         None => Ok(()),
     }

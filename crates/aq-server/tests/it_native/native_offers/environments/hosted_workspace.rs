@@ -1,5 +1,9 @@
 use super::{
-    super::handoff::{workspace_plan, workspace_refused, workspace_successor},
+    super::git_grant::get_grant_with_history,
+    super::handoff::{
+        workspace_plan, workspace_poll_with_history, workspace_refused, workspace_successor,
+        workspace_successor_with_history,
+    },
     TEMPLATE, definition_of, on_web, ready, republish,
 };
 use crate::common::{
@@ -31,22 +35,43 @@ fn opt_in(c: &mut Case) {
         .push(c.env.lineage.project_id);
 }
 
-async fn setup() -> Case {
-    let mut c = native_offer::setup_hosted_workspace().await;
-    on_web(&mut c).await;
-    let (node, boot, project) = (
-        c.request.identity.node_id,
-        c.request.identity.boot_id,
-        c.env.lineage.project_id,
-    );
-    opt_in(&mut c);
+fn enroll(c: &mut Case) {
+    let project = c.env.lineage.project_id;
     let config = Arc::make_mut(&mut c.env.env.state.config);
-    config.projects.hosted_git_postgres_nodes.insert(node, boot);
     config.delivery = Some(aq_delivery::github::DeliveryConfig {
         project_allowlist: [project].into(),
         git_http_socket: Some(c.env.env._dir.path().join("git-http.sock")),
         ..Default::default()
     });
+}
+
+async fn use_container(c: &Case) {
+    roles::save(
+        &c.env.env.pool,
+        c.env.actor,
+        aq_profiles::roles::Kind::Execution,
+        "sandbox",
+        &roles::execution(8192).replace("confinement: native", "confinement: container"),
+    )
+    .await;
+}
+
+async fn standard_worker() -> Case {
+    let mut c = native_offer::setup_hosted_workspace().await;
+    super::docker_local(&mut c).await;
+    enroll(&mut c);
+    use_container(&c).await;
+    c
+}
+
+async fn setup() -> Case {
+    let mut c = native_offer::setup_hosted_workspace().await;
+    on_web(&mut c).await;
+    let (node, boot) = (c.request.identity.node_id, c.request.identity.boot_id);
+    opt_in(&mut c);
+    let config = Arc::make_mut(&mut c.env.env.state.config);
+    config.projects.hosted_git_postgres_nodes.insert(node, boot);
+    enroll(&mut c);
     let env = &mut c.env.env;
     env.body["allowed_environments"] = json!([roles::ENVIRONMENT, ENVIRONMENT]);
     env.body["default_environment"] = json!(roles::ENVIRONMENT);
@@ -58,14 +83,6 @@ async fn setup() -> Case {
     )
     .await;
     assert_eq!(status, 200, "{body}");
-    roles::save(
-        &env.pool,
-        c.env.actor,
-        aq_profiles::roles::Kind::Execution,
-        "sandbox",
-        &roles::execution(8192).replace("confinement: native", "confinement: container"),
-    )
-    .await;
     sqlx::query(
         "UPDATE environment_versions SET environment_id='postgres17-canary',version='2',
          provides='[\"postgres\"]',platform_text='PostgreSQL 17 sandbox'
@@ -74,7 +91,118 @@ async fn setup() -> Case {
     .execute(&env.pool)
     .await
     .unwrap();
+    use_container(&c).await;
     c
+}
+
+#[tokio::test]
+async fn enrolled_docker_worker_gets_home_history_without_postgres_or_a_boot_mapping() {
+    let mut c = standard_worker().await;
+    let offer = workspace_successor_with_history(&mut c, true).await;
+    assert!(offer.workspace_required);
+    let native = &offer.native.offered.offer;
+    assert_eq!(
+        native.manifest.harness.environment.id.as_str(),
+        roles::ENVIRONMENT
+    );
+    let attempt = native.binding.attempt_id;
+    assert_eq!(
+        workspace_plan(&c, attempt).await,
+        json!({"workspaces":[],"read_only_git":true,"services":[]})
+    );
+    let (status, legacy) = get_grant_with_history(&c, &c.env.env.credential, attempt, false).await;
+    assert_eq!(status, 200, "{legacy}");
+    let (status, mut grant) =
+        get_grant_with_history(&c, &c.env.env.credential, attempt, true).await;
+    assert_eq!(status, 200, "{grant}");
+    let fields = grant.as_object_mut().unwrap();
+    assert_eq!(fields.remove("allow_merge"), Some(json!(true)));
+    assert_eq!(fields.remove("optional_history"), Some(json!(true)));
+    assert_eq!(fields.remove("branches"), Some(json!({})));
+    assert_eq!(grant, legacy);
+
+    c.request.operation_id = Uuid::new_v4();
+    let old = workspace_poll_with_history(&c, false).await;
+    assert_eq!(old["body"]["offers"], json!([]));
+    let replay = workspace_successor_with_history(&mut c, true).await;
+    assert_eq!(replay.native.offered.offer.binding.attempt_id, attempt);
+    assert!(replay.workspace_required);
+}
+
+#[tokio::test]
+async fn home_history_respects_task_opt_out() {
+    let mut c = standard_worker().await;
+    *c.metadata.lock().unwrap() = json!({USE_WORKSPACE_DEFAULTS: false});
+    assert!(
+        !workspace_successor_with_history(&mut c, true)
+            .await
+            .workspace_required
+    );
+}
+
+#[tokio::test]
+async fn home_history_requires_delivery_enrollment() {
+    let mut c = standard_worker().await;
+    Arc::make_mut(&mut c.env.env.state.config).delivery = None;
+    assert!(
+        !workspace_successor_with_history(&mut c, true)
+            .await
+            .workspace_required
+    );
+}
+
+#[tokio::test]
+async fn home_history_does_not_change_native_workers() {
+    let mut c = native_offer::setup().await;
+    enroll(&mut c);
+    assert!(
+        !workspace_successor_with_history(&mut c, true)
+            .await
+            .workspace_required
+    );
+}
+
+#[tokio::test]
+async fn legacy_workspace_worker_gets_the_original_checkout() {
+    let mut c = standard_worker().await;
+    assert!(!workspace_successor(&mut c).await.workspace_required);
+}
+
+#[tokio::test]
+async fn legacy_workspace_worker_skips_explicit_branch_requests_without_a_task_hold() {
+    let mut c = standard_worker().await;
+    c.labels.lock().unwrap().push("git-branch:main".into());
+    assert_eq!(
+        workspace_poll_with_history(&c, false).await["body"]["offers"],
+        json!([])
+    );
+    native_offer::assembled(&c).await;
+    let (offers, refusals): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM profiled_launches), (SELECT count(*) FROM task_offer_refusals)",
+    )
+    .fetch_one(&c.env.env.pool)
+    .await
+    .unwrap();
+    assert_eq!((offers, refusals), (0, 0));
+
+    let offer = workspace_successor_with_history(&mut c, true).await;
+    let attempt = offer.native.offered.offer.binding.attempt_id;
+    let (status, grant) = get_grant_with_history(&c, &c.env.env.credential, attempt, true).await;
+    assert_eq!(status, 200, "{grant}");
+    assert_eq!(grant["optional_history"], false);
+}
+
+#[tokio::test]
+async fn home_history_does_not_change_legacy_polls() {
+    let c = standard_worker().await;
+    let (status, body) = native_offer::poll_offered(&c).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body["body"]["offers"][0]
+            .get("workspace_required")
+            .is_none(),
+        "{body}"
+    );
 }
 
 #[tokio::test]

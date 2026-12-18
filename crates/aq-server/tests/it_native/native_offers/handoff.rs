@@ -581,16 +581,24 @@ async fn a_handoff_successor_refused_on_every_poll_is_held_once_stuck_not_before
 }
 
 async fn workspace_poll(c: &Case) -> Value {
+    workspace_poll_with_history(c, false).await
+}
+
+pub(super) async fn workspace_poll_with_history(c: &Case, history: bool) -> Value {
     use axum::body::Body;
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
+    let mut request = axum::http::Request::post("/v1/worker/profiled/poll")
+        .header("authorization", format!("Bearer {}", c.env.env.credential))
+        .header("content-type", "application/json")
+        .header("AQ-Workspace-Expansion", "1");
+    if history {
+        request = request.header("AQ-Git-History", "1");
+    }
     let response = aq_server::build_worker_router(c.env.env.state.clone())
         .oneshot(
-            axum::http::Request::post("/v1/worker/profiled/poll")
-                .header("authorization", format!("Bearer {}", c.env.env.credential))
-                .header("content-type", "application/json")
-                .header("AQ-Workspace-Expansion", "1")
+            request
                 .body(Body::from(serde_json::to_vec(&c.request).unwrap()))
                 .unwrap(),
         )
@@ -605,10 +613,18 @@ async fn workspace_poll(c: &Case) -> Value {
 pub(super) async fn workspace_successor(
     c: &mut Case,
 ) -> aq_profiled_state::git_author::OfferDelivery {
+    workspace_successor_with_history(c, false).await
+}
+
+#[cfg(feature = "project_environments")]
+pub(super) async fn workspace_successor_with_history(
+    c: &mut Case,
+    history: bool,
+) -> aq_profiled_state::git_author::OfferDelivery {
     c.request.operation_id = Uuid::new_v4();
     let mut reasons = aq_server::test_support::scheduling_reasons(&mut c.env.env.state);
     for _ in 0..5 {
-        let body = workspace_poll(c).await;
+        let body = workspace_poll_with_history(c, history).await;
         let decoded = aq_profiled_state::git_author::decode_poll_reply(
             &serde_json::to_vec(&body).unwrap(),
             &c.request,
