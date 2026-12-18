@@ -85,6 +85,27 @@ AQ captures runtime metadata and numeric usage from the supervisor controller an
 native transcripts. Coverage starts with the retained observations available to
 the updated controller and can vary by harness.
 
+## Investigating a timed hold
+
+Read `task.work` and `task.history` and match the stopped attempt. Resolve the
+cause directly when possible. If the investigation needs more time, the project
+supervisor, Global or the owner can call `task.hold.extend` with `project_id`,
+`task_id`, `attempt_id`, a fresh `operation_id`, the `reason` and a concrete
+`next_action`. Use the same operation ID and inputs to replay a lost response.
+
+The extension adds one configured `hold_followup_interval_ms` to the original
+expiry, or to now if the hold is already due. Check `task.work.hold_extension`
+for the actor, plan and `expires_at_ms`. A stopped attempt gets one extension.
+It survives restarts. Normal expiry checks resume at the deadline, subject to
+the existing watch and evidence requirements. A verified delivery or an
+authorized resolution can still proceed immediately. The command leaves
+retry budgets, approvals and non-expiring holds alone.
+
+For longer repairs, link a real prerequisite with `task.dependency.add`. Use
+`resume_held` only for an eligible override you can authorize. For a failed
+policy result, verify the dependency and use the authorized retained retry
+path. Verify pickup after the prerequisite clears.
+
 ## Asking the owner
 
 Every owner decision a supervisor needs is an AQ question with choices

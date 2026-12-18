@@ -5,6 +5,7 @@ use aq_admission::transport::Renew;
 use aq_admission::{
     Digest, control::InitialGrantDelivery, startup::NativeOffer, transport::Prepare,
 };
+use aq_delivery::git_grant::fake::git;
 use aq_server::profiled_execution::renewal;
 use aq_server::{
     profiled_execution::initial_grant,
@@ -14,6 +15,7 @@ use axum::{
     body::{Body, to_bytes},
     http::Request,
 };
+use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tower::ServiceExt;
@@ -22,6 +24,7 @@ use uuid::Uuid;
 pub(super) struct Prepared {
     pub(super) case: Case,
     pub(super) request: Prepare,
+    clock: Arc<std::sync::atomic::AtomicI64>,
 }
 pub(super) async fn auth(c: &Prepared) -> AuthenticatedNode {
     let mut headers = axum::http::HeaderMap::new();
@@ -36,8 +39,12 @@ pub(super) async fn auth(c: &Prepared) -> AuthenticatedNode {
         .unwrap()
 }
 pub(super) async fn setup_from(mut case: Case, offer: NativeOffer) -> Prepared {
-    let (_, _, request, _) = native_offer::prepare_request(&mut case, &offer).await;
-    Prepared { case, request }
+    let (_, _, request, clock) = native_offer::prepare_request(&mut case, &offer).await;
+    Prepared {
+        case,
+        request,
+        clock,
+    }
 }
 pub(super) async fn grant(
     c: &Prepared,
@@ -61,7 +68,17 @@ pub(super) async fn ungranted(c: &Prepared) {
     assert!(hot["grant"].is_null());
 }
 pub(super) async fn get(case: &Case, path: &str) -> (u16, Vec<u8>) {
-    let response = aq_server::build_worker_router(case.env.env.state.clone())
+    let response = request_object(case, path).await;
+    (
+        response.status().as_u16(),
+        to_bytes(response.into_body(), 2_097_152)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+}
+async fn request_object(case: &Case, path: &str) -> axum::response::Response {
+    aq_server::build_worker_router(case.env.env.state.clone())
         .oneshot(
             Request::get(path)
                 .header(
@@ -72,14 +89,7 @@ pub(super) async fn get(case: &Case, path: &str) -> (u16, Vec<u8>) {
                 .unwrap(),
         )
         .await
-        .unwrap();
-    (
-        response.status().as_u16(),
-        to_bytes(response.into_body(), 2_097_152)
-            .await
-            .unwrap()
-            .to_vec(),
-    )
+        .unwrap()
 }
 fn install_inventory(
     case: &Case,
@@ -89,7 +99,9 @@ fn install_inventory(
     lfs: bool,
 ) -> Option<Value> {
     let descriptor = if lfs {
-        let entries:Vec<_>=(0..400).map(|i|json!({"path":format!("design/asset {i}.bin"),"mode":"100644","blob_oid":"b".repeat(40),"sha256":"c".repeat(64),"size":1048576})).collect();
+        let object = native_offer::lfs_fixture_bytes();
+        let digest = Digest::of(&object);
+        let entries:Vec<_>=(0..400).map(|i|json!({"path":format!("design/asset {i}.bin"),"mode":"100644","blob_oid":"b".repeat(40),"sha256":digest,"size":object.len()})).collect();
         let bytes=serde_json::to_vec(&json!({"repository_id":repository,"binding_generation":1,"checkout_head":head,"entries":entries})).unwrap();
         assert!(bytes.len() > 32768);
         let digest = Digest::of(&bytes);
@@ -164,6 +176,13 @@ async fn setup_feature_offer_with(
         }
         super::submodule_mappings::map_all(&case, &primary_head, &mapped).await;
     }
+    enroll(&mut case, enrolled);
+    let offer = feature_offer(&case, true).await;
+    let c = setup_from(case, offer).await;
+    (c, descriptor)
+}
+
+fn enroll(case: &mut Case, enrolled: bool) {
     Arc::make_mut(&mut case.env.env.state.config).delivery =
         Some(aq_delivery::github::DeliveryConfig {
             git_http_socket: Some(case.env.env._dir.path().join("unused-http.sock")),
@@ -175,6 +194,9 @@ async fn setup_feature_offer_with(
             task_allowlist: (!enrolled).then(Default::default),
             ..Default::default()
         });
+}
+
+async fn feature_offer(case: &Case, required: bool) -> NativeOffer {
     // Advertise the existing supplemental-workspace transport independently of
     // feature capabilities. No feature-aware worker decoder is assumed here.
     let mut offered = None;
@@ -198,13 +220,16 @@ async fn setup_feature_offer_with(
         assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
         let body: Value = serde_json::from_slice(&bytes).unwrap();
         if let Some(item) = body["body"]["offers"].as_array().unwrap().first() {
-            assert_eq!(item["workspace_required"], true);
+            assert_eq!(
+                item["workspace_required"].as_bool().unwrap_or(false),
+                required
+            );
             let page =
                 aq_profiled_state::git_author::decode_poll_reply(&bytes, &case.request).unwrap();
             offered = Some(page.offers[0].native.clone());
             break;
         }
-        native_offer::assembled(&case).await;
+        native_offer::assembled(case).await;
     }
     let offer = offered.expect("source inventory offer");
     assert!(
@@ -215,8 +240,7 @@ async fn setup_feature_offer_with(
             .iter()
             .any(|c| c.id.as_str() == "lfs_v1")
     );
-    let c = setup_from(case, offer).await;
-    (c, descriptor)
+    offer
 }
 fn renewal_request(c: &Prepared, grant: &InitialGrantDelivery) -> Renew {
     Renew {
@@ -349,7 +373,7 @@ async fn incompatible_runtime_receives_no_partial_primary_or_workspace_grant() {
         let body: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(
             body,
-            json!({"error":"conflict","message":"workspace source feature unsupported"})
+            json!({"error":"workspace_source_unavailable","message":"Workspace preparation requires lfs_v1 version 1 on the current qualified runtime and environment."})
         );
     }
     assert!(grant(&c).await.is_err());
@@ -425,4 +449,469 @@ async fn legacy_primary_source_transfer_carries_primary_lfs_without_siblings() {
         404
     );
     grant(&c).await.unwrap();
+}
+
+#[tokio::test]
+async fn object_stream_checks_exact_membership_authority_and_integrity_on_every_read() {
+    let (c, descriptor) = setup_feature_offer(false).await;
+    let attempt = c.request.binding.attempt_id;
+    let object = native_offer::lfs_fixture_bytes();
+    let digest = Digest::of(&object);
+    let repository = descriptor["repository_id"].as_str().unwrap();
+    let head = descriptor["checkout_head"].as_str().unwrap();
+    let route = |repository: &str, sha256: &str, generation: u64, head: &str, size: usize| {
+        format!(
+            "/v1/git/grants/{attempt}/workspaces/lfs/{repository}/{sha256}/object?binding_generation={generation}&checkout_head={head}&size={size}"
+        )
+    };
+    let correct = route(repository, digest.as_str(), 1, head, object.len());
+    let denied = [
+        route(
+            &Uuid::new_v4().to_string(),
+            digest.as_str(),
+            1,
+            head,
+            object.len(),
+        ),
+        route(repository, &"d".repeat(64), 1, head, object.len()),
+        route(repository, digest.as_str(), 2, head, object.len()),
+        route(
+            repository,
+            digest.as_str(),
+            1,
+            &"f".repeat(40),
+            object.len(),
+        ),
+        route(repository, digest.as_str(), 1, head, object.len() + 1),
+    ];
+    for expected_reads in 0..=1 {
+        for path in &denied {
+            assert_eq!(get(&c.case, path).await.0, 403);
+        }
+        assert_eq!(
+            c.case
+                .lfs_peer
+                .reads
+                .load(std::sync::atomic::Ordering::SeqCst),
+            expected_reads
+        );
+        let (status, bytes) = get(&c.case, &correct).await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+        assert_eq!(bytes, object);
+    }
+    for fault in ["interrupted", "changed", "overlong"] {
+        *c.case.lfs_peer.fault.lock().unwrap() = Some(fault);
+        let response = request_object(&c.case, &correct).await;
+        assert_eq!(response.status(), 200);
+        assert!(response.headers().get("location").is_none());
+        assert_eq!(response.headers()["aq-source-sha256"], digest.as_str());
+        assert!(
+            to_bytes(response.into_body(), 2_097_152).await.is_err(),
+            "{fault}"
+        );
+    }
+    *c.case.lfs_peer.fault.lock().unwrap() = None;
+    assert_lapsed_and_revoked_reads_denied(&c, &correct).await;
+}
+
+#[tokio::test]
+async fn lapsed_or_revoked_grant_cannot_open_a_cold_object_stream() {
+    let (c, descriptor) = setup_feature_offer(false).await;
+    let attempt = c.request.binding.attempt_id;
+    let repository = descriptor["repository_id"].as_str().unwrap();
+    let head = descriptor["checkout_head"].as_str().unwrap();
+    let object = native_offer::lfs_fixture_bytes();
+    let digest = Digest::of(&object);
+    let size = object.len();
+    let path = format!(
+        "/v1/git/grants/{attempt}/workspaces/lfs/{repository}/{digest}/object?binding_generation=1&checkout_head={head}&size={size}",
+        digest = digest.as_str(),
+    );
+    assert_lapsed_and_revoked_reads_denied(&c, &path).await;
+}
+
+async fn assert_lapsed_and_revoked_reads_denied(c: &Prepared, path: &str) {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let initial = grant(c).await.unwrap();
+    let time = &c.clock;
+    let reads = c.case.lfs_peer.reads.load(SeqCst);
+    let previous = time.swap(initial.original.grant.expires_at_ms as i64, SeqCst);
+    assert_eq!(get(&c.case, path).await.0, 403);
+    time.store(previous, SeqCst);
+    sqlx::query("UPDATE nodes SET revoked_at=now() WHERE id=$1")
+        .bind(c.case.env.env.node)
+        .execute(&c.case.env.env.pool)
+        .await
+        .unwrap();
+    let status = get(&c.case, path).await.0;
+    assert!(matches!(status, 401 | 403), "{status}");
+    assert_eq!(c.case.lfs_peer.reads.load(SeqCst), reads);
+}
+
+#[tokio::test]
+async fn missing_upstream_blocks_prepare_and_recheck_preserves_the_assignment() {
+    let (c, descriptor) = setup_feature_offer(false).await;
+    let object = Digest::of(&native_offer::lfs_fixture_bytes());
+    for (fault, cause) in [
+        ("missing", "missing from central storage and upstream"),
+        ("corrupt", "content failed size or SHA-256 verification"),
+        ("denied", "upstream access denied"),
+    ] {
+        *c.case.lfs_peer.fault.lock().unwrap() = Some(fault);
+        let error = grant(&c).await.unwrap_err().to_api_error();
+        assert_eq!(error.error, "workspace_source_unavailable");
+        for expected in [
+            descriptor["repository_id"].as_str().unwrap(),
+            descriptor["checkout_head"].as_str().unwrap(),
+            "design/asset 0.bin",
+            object.as_str(),
+            cause,
+        ] {
+            assert!(error.message.contains(expected), "{}", error.message);
+        }
+        ungranted(&c).await;
+    }
+    *c.case.lfs_peer.fault.lock().unwrap() = None;
+    let initial = grant(&c).await.unwrap();
+    assert_eq!(initial.original.grant.binding, c.request.binding);
+    assert_eq!(
+        grant(&c).await.unwrap().original.grant,
+        initial.original.grant
+    );
+}
+
+#[tokio::test]
+async fn capacity_wait_counts_cached_objects_once_and_each_checkout_path() {
+    let mut case = native_offer::setup_source_features().await;
+    let repository = case.env.frozen.project.binding.repository_id;
+    install_inventory(&case, repository, &"a".repeat(40), vec![], true);
+    enroll(&mut case, true);
+    case.request.available.disk_bytes = 2_097_152;
+    let response = aq_server::build_worker_router(case.env.env.state.clone())
+        .oneshot(
+            Request::post("/v1/worker/profiled/poll")
+                .header(
+                    "authorization",
+                    format!("Bearer {}", case.env.env.credential),
+                )
+                .header("aq-workspace-expansion", "1")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&case.request).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body = to_bytes(response.into_body(), 2_097_152).await.unwrap();
+    let page: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(page["body"]["offers"], json!([]));
+    native_offer::assembled(&case).await;
+    let reason: Value =
+        sqlx::query_scalar("SELECT refusal FROM task_offer_refusals WHERE task_id=$1")
+            .bind(case.env.lineage.task_id)
+            .fetch_one(&case.env.env.pool)
+            .await
+            .unwrap();
+    assert_eq!(reason["code"], "slot_resources_short");
+    assert_eq!(reason["available"]["disk_bytes"], 2_097_152);
+    let lfs_bytes = 401 * native_offer::lfs_fixture_bytes().len() as u64;
+    let disk = reason["required"]["disk_bytes"].as_u64().unwrap();
+    // The remainder is the existing Git bundle estimate.
+    assert!(
+        (lfs_bytes + 1..lfs_bytes + 1_048_576).contains(&disk),
+        "{reason}"
+    );
+}
+
+fn repository_path(case: &Case) -> std::path::PathBuf {
+    case.env
+        .env
+        .state
+        .source_retention
+        .as_ref()
+        .unwrap()
+        .config
+        .git_root
+        .join("git-http-repositories")
+        .join(case.env.frozen.project.binding.repository_id.to_string())
+}
+
+#[tokio::test]
+async fn returned_grant_replans_after_main_introduces_lfs_and_keeps_returned_work() {
+    let mut case = native_offer::setup_source_features().await;
+    let work = tempfile::tempdir().unwrap();
+    let dir = work.path();
+    git(dir, &["init", "-b", "main"]);
+    git(
+        dir,
+        &["commit", "--allow-empty", "-m", "approved plain base"],
+    );
+    let base = git(dir, &["rev-parse", "HEAD"]);
+    let task = case.env.lineage.task_id;
+    let task_ref = aq_delivery::commands::task_branch(task);
+    let task_branch = task_ref.trim_start_matches("refs/heads/");
+    git(dir, &["switch", "-c", task_branch]);
+    std::fs::write(dir.join("returned.txt"), "work from review\n").unwrap();
+    git(dir, &["add", "returned.txt"]);
+    git(dir, &["commit", "-m", "returned work"]);
+    let retained = git(dir, &["rev-parse", "HEAD"]);
+    git(dir, &["switch", "main"]);
+    std::fs::create_dir(dir.join("design")).unwrap();
+    std::fs::write(
+        dir.join("design/.gitattributes"),
+        "*.bin filter=lfs diff=lfs merge=lfs -text\n",
+    )
+    .unwrap();
+    let asset = native_offer::lfs_fixture_bytes();
+    // The fixture writes the pointer directly. The shared Git helper ignores
+    // runner LFS filters so the merge can use that pointer without downloading.
+    std::fs::write(
+        dir.join("design/brand logo.bin"),
+        format!(
+            "version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize {}\n",
+            Digest::of(&asset).as_str(),
+            asset.len()
+        ),
+    )
+    .unwrap();
+    git(dir, &["add", "design"]);
+    git(dir, &["commit", "-m", "main adds LFS"]);
+    let upstream = git(dir, &["rev-parse", "HEAD"]);
+    git(dir, &["switch", "-c", "fixture-merge", &retained]);
+    git(
+        dir,
+        &[
+            "merge",
+            "--no-ff",
+            "-m",
+            "merge LFS into retained work",
+            &upstream,
+        ],
+    );
+    let merged = git(dir, &["rev-parse", "HEAD"]);
+    let bare = repository_path(&case);
+    std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
+    git(dir, &["clone", "--bare", ".", bare.to_str().unwrap()]);
+    git(&bare, &["update-ref", "refs/heads/main", &base]);
+    case.pin_source(base.clone()).await;
+    enroll(&mut case, true);
+    let repository = case.env.frozen.project.binding.repository_id;
+    for head in [&base, &retained] {
+        install_inventory(&case, repository, head, vec![], false);
+    }
+    install_inventory(&case, repository, &upstream, vec![], true);
+    let descriptor = install_inventory(&case, repository, &merged, vec![], true).unwrap();
+    case.lfs_peer.return_heads.lock().unwrap().extend([
+        ((retained.clone(), base), retained.clone()),
+        ((retained.clone(), upstream.clone()), merged.clone()),
+        ((merged.clone(), upstream.clone()), merged.clone()),
+    ]);
+    sqlx::query("INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms,update_from_main)
+                 VALUES ($1,$2,'returned','merge_conflict',1,true)")
+        .bind(Uuid::new_v4()).bind(task).execute(&case.env.env.pool).await.unwrap();
+    let stale = feature_offer(&case, false).await;
+    let original = stale.offered.offer.binding.attempt_id;
+    let orig_clock = case.env.env.state.clock.clone();
+    let c = setup_from(case, stale).await;
+    git(&bare, &["update-ref", "refs/heads/main", &upstream]);
+    let err = grant(&c).await.unwrap_err().to_api_error();
+    assert_eq!(err.error, "workspace_source_unavailable");
+    ungranted(&c).await;
+    assert_eq!(git(&bare, &["rev-parse", &task_ref]), retained);
+
+    // Exercise the existing expiry and release path for the stale preparation.
+    let now = c
+        .clock
+        .fetch_add(30_000, std::sync::atomic::Ordering::SeqCst);
+    aq_server::profiled_execution::no_grant::close_expired(
+        &c.case.env.env.state,
+        c.case.env.env.node,
+        original,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let mut case = c.case;
+    case.env.env.state.clock = orig_clock;
+    let mut tx = case.env.env.pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role=replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE profiled_never_granted_closures SET closed_at_ms=$2-30000 WHERE attempt_id=$1",
+    )
+    .bind(original)
+    .bind(now)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let renewed = feature_offer(&case, true).await;
+    let c = setup_from(case, renewed).await;
+    let attempt = c.request.binding.attempt_id;
+    assert_ne!(attempt, original);
+    let (status, bytes) = get(&c.case, &format!("/v1/git/grants/{attempt}/workspaces")).await;
+    let supplemental: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(status, 200, "{supplemental}");
+    assert_eq!(supplemental["primary_lfs_v1"], descriptor);
+    assert_eq!(git(&bare, &["rev-parse", &task_ref]), merged);
+    assert_eq!(
+        git(&bare, &["show", &format!("{merged}:returned.txt")]),
+        "work from review"
+    );
+    let prepared = grant(&c).await.unwrap();
+    assert_eq!(
+        grant(&c).await.unwrap().original.grant.grant_id,
+        prepared.original.grant.grant_id
+    );
+
+    let source = format!("/v1/git/grants/{attempt}/workspaces/lfs/{repository}");
+    let manifest_sha256 = descriptor["manifest_sha256"].as_str().unwrap();
+    let manifest = format!("{source}/{manifest_sha256}");
+    let object_sha256 = Digest::of(&asset);
+    let object = format!(
+        "{source}/{}/object?binding_generation=1&checkout_head={merged}&size={}",
+        object_sha256.as_str(),
+        asset.len()
+    );
+    let update_main = |head| git(&bare, &["update-ref", "refs/heads/main", head]);
+    for expected_reads in 0..=1 {
+        update_main(&merged);
+        for path in [&manifest, &object] {
+            let (status, body) = get(&c.case, path).await;
+            assert_eq!(status, 409, "{}", String::from_utf8_lossy(&body));
+            let refusal: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(refusal["error"], "workspace_source_unavailable");
+        }
+        assert_eq!(
+            c.case
+                .lfs_peer
+                .reads
+                .load(std::sync::atomic::Ordering::SeqCst),
+            expected_reads
+        );
+        if expected_reads == 0 {
+            update_main(&upstream);
+            let (status, bytes) = get(&c.case, &manifest).await;
+            assert_eq!(status, 200);
+            assert_eq!(Digest::of(&bytes).as_str(), manifest_sha256);
+            let (status, bytes) = get(&c.case, &object).await;
+            assert_eq!(status, 200);
+            assert_eq!(bytes, asset);
+        }
+    }
+
+    update_main(&upstream);
+    let response = request_object(&c.case, &object).await;
+    assert_eq!(response.status(), 200);
+    let mut body = response.into_body().into_data_stream();
+    let first = body.next().await.unwrap().unwrap();
+    assert!(!first.is_empty() && first.len() < asset.len());
+    update_main(&merged);
+    let mut received = first.len();
+    loop {
+        match body.next().await {
+            Some(Ok(chunk)) => received += chunk.len(),
+            Some(Err(error)) => {
+                assert_eq!(error.to_string(), "workspace source authority changed");
+                break;
+            }
+            None => panic!("stale return stream completed"),
+        }
+    }
+    assert!(received < asset.len());
+}
+
+#[tokio::test]
+async fn checkpoint_exchanges_only_missing_objects_and_commits_verified_bytes() {
+    let mut case = native_offer::setup_source_features().await;
+    let fixture = tempfile::tempdir().unwrap();
+    git(fixture.path(), &["init", "-b", "main"]);
+    git(fixture.path(), &["commit", "--allow-empty", "-m", "base"]);
+    let base = git(fixture.path(), &["rev-parse", "HEAD"]);
+    let bare = repository_path(&case);
+    std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
+    git(
+        fixture.path(),
+        &["clone", "--bare", ".", bare.to_str().unwrap()],
+    );
+    case.pin_source(base).await;
+    let repository = case.env.frozen.project.binding.repository_id;
+    let base = git(&bare, &["rev-parse", "HEAD"]);
+    let descriptor = install_inventory(&case, repository, &base, vec![], true).unwrap();
+    enroll(&mut case, true);
+    let offer = feature_offer(&case, true).await;
+    let c = setup_from(case, offer).await;
+    grant(&c).await.unwrap();
+    let case = &c.case;
+    let attempt = c.request.binding.attempt_id;
+    let repository = descriptor["repository_id"].as_str().unwrap();
+    let base = descriptor["checkout_head"].as_str().unwrap();
+    git(
+        fixture.path(),
+        &["commit", "--allow-empty", "-m", "candidate"],
+    );
+    let head = git(fixture.path(), &["rev-parse", "HEAD"]);
+    let task_ref = aq_delivery::commands::task_branch(case.env.lineage.task_id);
+    git(
+        fixture.path(),
+        &["push", bare.to_str().unwrap(), &format!("HEAD:{task_ref}")],
+    );
+    let operation = Uuid::new_v4();
+    let route = format!("/v1/git/grants/{attempt}/workspaces/lfs/{repository}/checkpoint");
+    let range = json!({"operation_id":operation,"binding_generation":1,"base":base,"head":head});
+    let request = |method, path: &str, body: Vec<u8>| {
+        aq_server::build_worker_router(case.env.env.state.clone()).oneshot(
+            Request::builder()
+                .method(method)
+                .uri(path)
+                .header(
+                    "authorization",
+                    format!("Bearer {}", case.env.env.credential),
+                )
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+    };
+    let object = native_offer::lfs_fixture_bytes();
+    let sha256 = Digest::of(&object);
+    let expected = json!({"sha256":sha256,"size":object.len()});
+    let response = request("POST", &route, serde_json::to_vec(&range).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let data = to_bytes(response.into_body(), 4096).await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&data).unwrap(),
+        json!({"missing":[expected]})
+    );
+    let put = format!(
+        "{route}/{}?operation_id={operation}&binding_generation=1&base={base}&head={head}&size={}",
+        sha256.as_str(),
+        object.len()
+    );
+    let invalid = request("PUT", &put, object[..object.len() - 1].to_vec())
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), 400);
+    assert!(case.lfs_peer.checkpoint_uploads.lock().unwrap().is_empty());
+    let response = request("PUT", &put, object).await.unwrap();
+    assert_eq!(response.status(), 200);
+    let data = to_bytes(response.into_body(), 4096).await.unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&data).unwrap(), expected);
+    assert_eq!(
+        *case.lfs_peer.checkpoint_uploads.lock().unwrap(),
+        [operation]
+    );
+    let response = request("POST", &route, serde_json::to_vec(&range).unwrap())
+        .await
+        .unwrap();
+    let data = to_bytes(response.into_body(), 4096).await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&data).unwrap(),
+        json!({"missing":[]})
+    );
 }

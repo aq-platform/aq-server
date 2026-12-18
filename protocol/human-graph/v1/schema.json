@@ -2395,6 +2395,25 @@
             "const": true,
             "description": "Present on a completed task whose latest confirmed default-policy settlement found no file change (delivery state no_change)."
           },
+          "hold_extension": {
+            "description": "One supervisor or owner intervention on the current attempt. Only automatic expiry is deferred. An inactive receipt cannot be renewed.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["project_id", "task_id", "attempt_id", "operation_id", "result_id", "actor", "reason", "next_action", "recorded_at_ms", "expires_at_ms", "active"],
+            "properties": {
+              "project_id": { "type": "string", "format": "uuid" },
+              "task_id": { "type": "string", "format": "uuid" },
+              "attempt_id": { "type": "string", "format": "uuid" },
+              "operation_id": { "type": "string", "format": "uuid" },
+              "result_id": { "anyOf": [{ "type": "string", "format": "uuid" }, { "type": "null" }] },
+              "actor": { "type": "object" },
+              "reason": { "type": "string" },
+              "next_action": { "type": "string" },
+              "recorded_at_ms": { "type": "integer" },
+              "expires_at_ms": { "type": "integer" },
+              "active": { "type": "boolean" }
+            }
+          },
           "delivery_holds": {
             "type": "array",
             "minItems": 1,

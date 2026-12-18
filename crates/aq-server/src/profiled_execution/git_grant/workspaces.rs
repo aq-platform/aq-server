@@ -139,9 +139,14 @@ pub(super) fn routes() -> Router<AppState> {
             get(extensions::transfer),
         )
         .route(
+            "/v1/git/grants/{attempt}/workspaces/lfs/{repository}/{digest}/object",
+            get(extensions::transfer_object),
+        )
+        .route(
             "/v1/git/workspaces/{project}/{repository}/{*path}",
             any(proxy),
         )
+        .merge(extensions::checkpoint::routes())
 }
 
 async fn attempt_locked(
@@ -258,7 +263,7 @@ async fn list(
     headers: HeaderMap,
 ) -> Result<Json<GrantList>, AppError> {
     let node = crate::worker_api::authenticate_context(&state, &headers).await?;
-    extensions::verify_launch(&state, id, node.id()).await?;
+    extensions::verify_launch(&state, id, &node).await?;
     let pool = &state.store.pool;
     let mut tx = pool.begin().await.map_err(crate::error::db)?;
     crate::worker_api::lock_current_node(&mut tx, &node).await?;
@@ -402,8 +407,8 @@ async fn freeze(state: &AppState, source: Source, generation: i64) -> Result<Fro
     })
 }
 
-async fn previous_head(
-    pool: &PgPool,
+async fn previous_head<'e>(
+    db: impl sqlx::PgExecutor<'e>,
     source: &Source,
     generation: i64,
 ) -> sqlx::Result<Option<Option<String>>> {
@@ -416,7 +421,7 @@ async fn previous_head(
         .bind(source.binding_generation)
         .bind(&source.commit_oid)
         .bind(generation)
-        .fetch_optional(pool)
+        .fetch_optional(db)
         .await
 }
 

@@ -844,3 +844,33 @@ fn every_limit_hold_an_owner_retry_overrides_is_owner_gated() {
         );
     }
 }
+
+#[tokio::test]
+async fn hold_expiry_respects_the_extension_on_a_stop_without_a_result() {
+    let (f, start) = stopped_attempt().await;
+    let attempt = start.binding.attempt_id;
+    expiry_ready(&f, attempt).await;
+    let now = (f.state.clock)().timestamp_millis();
+    let deadline = now + 60000;
+    sqlx::query("INSERT INTO task_hold_extensions
+        (attempt_id,operation_id,project_id,task_id,actor,reason,next_action,recorded_at_ms,expires_at_ms)
+        VALUES ($1,$2,$3,$4,'{}','Investigating','Inspect worker',$5,$6)")
+        .bind(attempt).bind(Uuid::new_v4()).bind(f.selection.lineage.project_id)
+        .bind(f.selection.lineage.task_id).bind(now).bind(deadline)
+        .execute(&f.db.pool().await).await.unwrap();
+    f.time
+        .store(deadline - 1, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        disposition::expire(&f.state, f.actor, now)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(held(&f, attempt).await);
+    f.time.store(deadline, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        disposition::expire(&f.state, f.actor, now).await.unwrap(),
+        [f.selection.lineage.task_id]
+    );
+    assert!(!held(&f, attempt).await);
+}

@@ -1,0 +1,263 @@
+use super::*;
+use crate::{execution::profiled::Status, worker_api::AuthenticatedNode};
+use axum::{body::Body, extract::Query};
+use serde::Deserialize;
+use sha2::{Digest as _, Sha256};
+use std::io;
+use tokio::io::{AsyncReadExt, BufReader};
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SourceBytes {
+    pub cache: u64,
+    pub checkout: u64,
+}
+
+fn identity(descriptor: &Lfs) -> Repository {
+    Repository {
+        id: descriptor.repository_id,
+        generation: descriptor.binding_generation,
+    }
+}
+
+fn problem(descriptor: &Lfs, entry: &Entry, cause: &str) -> String {
+    format!(
+        "Repository {} revision {}, path {:?}, LFS SHA-256 {}: {cause}. Restore access or verified content for this exact revision and recheck.",
+        descriptor.repository_id, descriptor.checkout_head, entry.path, entry.sha256
+    )
+}
+
+impl Plan {
+    pub(crate) async fn verify_objects(&self, state: &AppState) -> Result<SourceBytes, AppError> {
+        let mut bytes = SourceBytes::default();
+        for descriptor in self.manifests() {
+            let (_, m) = manifest(state, descriptor).await?;
+            let request = serde_json::to_value(descriptor).map_err(|_| AppError::Internal)?;
+            let failure = lfs::check(command_socket(state)?, identity(descriptor), request)
+                .await
+                .map_err(|_| {
+                    AppError::WorkspaceSource(problem(
+                        descriptor,
+                        &m.entries[0],
+                        "central LFS verification unavailable",
+                    ))
+                })?;
+            if let Some(failure) = failure {
+                let entry = m
+                    .entries
+                    .iter()
+                    .find(|e| e.sha256 == failure.sha256 && e.size == failure.size)
+                    .ok_or_else(stale)?;
+                return Err(AppError::WorkspaceSource(problem(
+                    descriptor,
+                    entry,
+                    failure.cause.message(),
+                )));
+            }
+            // Each source has its own cache authority. Multiple copies of an
+            // object in one checkout share cached bytes but each uses disk.
+            let mut seen = BTreeSet::new();
+            for entry in &m.entries {
+                bytes.checkout = bytes.checkout.saturating_add(entry.size);
+                if seen.insert(&entry.sha256) {
+                    bytes.cache = bytes.cache.saturating_add(entry.size);
+                }
+            }
+        }
+        Ok(bytes)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in super::super) struct ObjectQuery {
+    binding_generation: u64,
+    checkout_head: String,
+    size: u64,
+}
+
+pub(super) async fn current(
+    state: &AppState,
+    node: &AuthenticatedNode,
+    attempt: Uuid,
+) -> Result<Plan, AppError> {
+    let plan = current_authority(state, node, attempt).await?;
+    if let Some(returned) = &plan.returned {
+        returned.verify(state).await?;
+    }
+    Ok(plan)
+}
+
+async fn current_authority(
+    state: &AppState,
+    node: &AuthenticatedNode,
+    attempt: Uuid,
+) -> Result<Plan, AppError> {
+    let mut tx = state.store.pool.begin().await.map_err(crate::error::db)?;
+    crate::worker_api::lock_current_node(&mut tx, node).await?;
+    let plan = fence_locked(state, &mut tx, attempt, node.id()).await?;
+    if !plan.has_resources() {
+        return Err(unauthorized());
+    }
+    let (hot, binding, expiry): (Value, Value, i64) = sqlx::query_as(
+        "SELECT h.state,l.launch_binding,l.offer_expires_at_ms
+         FROM profiled_authority_hot h JOIN profiled_launches l USING (attempt_id)
+         WHERE h.attempt_id=$1 FOR SHARE OF h,l",
+    )
+    .bind(attempt)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(crate::error::db)?;
+    let binding = serde_json::from_value(binding).map_err(|_| stale())?;
+    let hot: aq_profiled_state::hot::HotState = serde_json::from_value(hot).map_err(|_| stale())?;
+    hot.validate_against(&binding).map_err(|_| stale())?;
+    let (start, deadline) = match hot.status {
+        Status::Offered => (0, u64::try_from(expiry).map_err(|_| stale())?),
+        Status::Preparing => {
+            crate::profiled_execution::accepted_preparation::load_preparing_locked(
+                state, &mut tx, node, &binding, &hot,
+            )
+            .await?
+            .window()
+        }
+        Status::Granted => (0, hot.grant.ok_or_else(stale)?.expires_at_ms),
+        _ => return Err(unauthorized()),
+    };
+    let now = u64::try_from((state.clock)().timestamp_millis()).map_err(|_| stale())?;
+    if !(start..deadline).contains(&now) {
+        return Err(unauthorized());
+    }
+    tx.commit().await.map_err(crate::error::db)?;
+    Ok(plan)
+}
+
+pub(in super::super) async fn transfer(
+    State(state): State<AppState>,
+    Path((attempt, repository, sha256)): Path<(Uuid, Uuid, String)>,
+    Query(request): Query<ObjectQuery>,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
+    let node = crate::worker_api::authenticate_context(&state, &headers).await?;
+    let plan = current(&state, &node, attempt).await?;
+    let descriptor = plan
+        .manifests()
+        .find(|d| {
+            d.repository_id == repository
+                && d.binding_generation == request.binding_generation
+                && d.checkout_head == request.checkout_head
+        })
+        .ok_or_else(unauthorized)?;
+    if !digest(&sha256) {
+        return Err(unauthorized());
+    }
+    let (_, m) = manifest(&state, descriptor).await?;
+    let entry = m
+        .entries
+        .iter()
+        .find(|e| e.sha256 == sha256 && e.size == request.size)
+        .ok_or_else(unauthorized)?;
+    if current(&state, &node, attempt).await? != plan {
+        return Err(stale());
+    }
+    let peer = lfs::open(
+        command_socket(&state)?,
+        identity(descriptor),
+        serde_json::to_value(descriptor).map_err(|_| AppError::Internal)?,
+        &sha256,
+        request.size,
+    )
+    .await
+    .map_err(|_| {
+        AppError::WorkspaceSource(problem(descriptor, entry, "central LFS stream unavailable"))
+    })?;
+    if current(&state, &node, attempt).await? != plan {
+        return Err(stale());
+    }
+    let reader = match peer {
+        lfs::Object::Bytes(reader) => reader,
+        lfs::Object::Refused(cause) => {
+            return Err(AppError::WorkspaceSource(problem(
+                descriptor,
+                entry,
+                cause.message(),
+            )));
+        }
+    };
+    let stream = VerifiedStream {
+        reader,
+        remaining: request.size,
+        hasher: Sha256::new(),
+        sha256: sha256.clone(),
+        incomplete: problem(descriptor, entry, "LFS stream interrupted or incomplete"),
+        corrupt: problem(descriptor, entry, lfs::Cause::Corrupt.message()),
+    };
+    let body = Body::from_stream(futures_util::stream::try_unfold(
+        Some(stream),
+        move |stream| {
+            let (state, node, plan) = (state.clone(), node.clone(), plan.clone());
+            async move {
+                let Some(mut stream) = stream else {
+                    return Ok(None);
+                };
+                let bytes = stream.read().await?;
+                // Before releasing the verified final chunk, recheck the Git
+                // pins as well as database authority.
+                let authority = if stream.remaining == 0 {
+                    current(&state, &node, attempt).await
+                } else {
+                    current_authority(&state, &node, attempt).await
+                };
+                if authority.ok().as_ref() != Some(&plan) {
+                    return Err(io::Error::other("workspace source authority changed"));
+                }
+                let next = (stream.remaining > 0).then_some(stream);
+                Ok(Some((bytes, next)))
+            }
+        },
+    ));
+    Ok((
+        [
+            ("content-type", "application/octet-stream".into()),
+            ("cache-control", "no-store".into()),
+            ("aq-source-sha256", sha256),
+            ("aq-source-size", request.size.to_string()),
+        ],
+        body,
+    )
+        .into_response())
+}
+
+struct VerifiedStream {
+    reader: BufReader<tokio::net::UnixStream>,
+    remaining: u64,
+    hasher: Sha256,
+    sha256: String,
+    incomplete: String,
+    corrupt: String,
+}
+
+impl VerifiedStream {
+    async fn read(&mut self) -> io::Result<Vec<u8>> {
+        let mut bytes = vec![0; self.remaining.min(131_072) as usize];
+        tokio::time::timeout(lfs::OBJECT_IDLE, self.reader.read_exact(&mut bytes))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .ok_or_else(|| io::Error::other(self.incomplete.clone()))?;
+        self.hasher.update(&bytes);
+        self.remaining -= bytes.len() as u64;
+        if self.remaining == 0 {
+            // Keep the final chunk until both the hash and the stream length
+            // are known. Consumers must discard a response without clean EOF.
+            let trailing = tokio::time::timeout(lfs::OBJECT_IDLE, self.reader.read_u8())
+                .await
+                .map_err(|_| io::Error::other(self.incomplete.clone()))?;
+            if !trailing.is_err_and(|e| e.kind() == io::ErrorKind::UnexpectedEof)
+                || format!("{:x}", std::mem::take(&mut self.hasher).finalize()) != self.sha256
+            {
+                return Err(io::Error::other(self.corrupt.clone()));
+            }
+        }
+        Ok(bytes)
+    }
+}
