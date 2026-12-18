@@ -379,6 +379,16 @@ pub trait GitHubAdapter: Send + Sync {
     ) -> GitHubResult<bool> {
         Err(GitHubApiError::Unconfigured)
     }
+    /// Leave one repair finding on the existing PR, keyed by the repair task.
+    async fn repair_finding(
+        &self,
+        _repo: &GitHubRepository,
+        _pr: u64,
+        _repair: uuid::Uuid,
+        _body: &str,
+    ) -> GitHubResult<()> {
+        Err(GitHubApiError::Unconfigured)
+    }
     /// Read a numbered PR and its merge metadata. Both branches must belong
     /// to this repository. Missing PRs and PRs from forks return `None`.
     async fn delivery_pull_request(

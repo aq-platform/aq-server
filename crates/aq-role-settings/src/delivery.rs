@@ -71,6 +71,9 @@ pub struct DeliveryLimits {
     /// lifts the hold). Settings stored before this field existed read as the default.
     #[serde(default = "publication_refusal_limit")]
     pub publication_refusal_limit: u64,
+    /// Automatic repair tasks allowed for a single delivery pull request.
+    #[serde(default = "repair_attempt_limit")]
+    pub repair_attempt_limit: u64,
     /// GitHub user ID whose verified commits may advance a published PR.
     /// Unset allows only merges of the protected base.
     #[serde(default)]
@@ -97,6 +100,9 @@ fn github_poll_interval_ms() -> u64 {
 fn publication_refusal_limit() -> u64 {
     5
 }
+fn repair_attempt_limit() -> u64 {
+    2
+}
 /// The largest `publication_refusal_limit` Settings accepts.
 const PUBLICATION_REFUSAL_LIMIT_CEILING: u64 = 1000;
 impl Default for DeliveryLimits {
@@ -115,6 +121,7 @@ impl Default for DeliveryLimits {
             longest_merge_queue_wait_ms: longest_merge_queue_wait_ms(),
             github_poll_interval_ms: github_poll_interval_ms(),
             publication_refusal_limit: publication_refusal_limit(),
+            repair_attempt_limit: repair_attempt_limit(),
             pr_head_owner_id: None,
         }
     }
@@ -131,7 +138,7 @@ impl DeliveryLimits {
                     .into(),
             );
         }
-        let fields: [(&str, u64, u64, u64); 12] = [
+        let fields: [(&str, u64, u64, u64); 13] = [
             (
                 "main_sync_interval_ms",
                 self.main_sync_interval_ms,
@@ -204,6 +211,7 @@ impl DeliveryLimits {
                 1,
                 PUBLICATION_REFUSAL_LIMIT_CEILING,
             ),
+            ("repair_attempt_limit", self.repair_attempt_limit, 1, 1000),
         ];
         for (name, value, least, most) in fields {
             if !(least..=most).contains(&value) {
@@ -218,13 +226,14 @@ impl DeliveryLimits {
 
 /// Fields added after clients that send the whole limits existed: a request
 /// without one keeps the stored value instead of resetting it.
-const KEPT_WHEN_ABSENT: [&str; 6] = [
+const KEPT_WHEN_ABSENT: [&str; 7] = [
     "hold_followup_interval_ms",
     "longest_merge_queue_wait_ms",
     "github_poll_interval_ms",
     "publication_refusal_limit",
     "pr_head_owner_id",
     "hold_watch_restart_gap_ms",
+    "repair_attempt_limit",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -270,6 +279,9 @@ impl DeliveryLimitsChange {
         if self.kept[5] {
             limits.hold_watch_restart_gap_ms = stored.hold_watch_restart_gap_ms;
         }
+        if self.kept[6] {
+            limits.repair_attempt_limit = stored.repair_attempt_limit;
+        }
         limits
     }
 }
@@ -314,13 +326,14 @@ mod tests {
         assert_eq!(d.longest_merge_queue_wait_ms, 14_400_000);
         assert_eq!(d.github_poll_interval_ms, 30_000);
         assert_eq!(d.publication_refusal_limit, 5);
+        assert_eq!(d.repair_attempt_limit, 2);
         assert_eq!(d.hold_watch_restart_gap_ms, 300_000);
         assert_eq!(d.validate(), Ok(()));
     }
     #[test]
     fn each_field_is_refused_at_zero_and_over_its_maximum() {
         type Set = fn(&mut DeliveryLimits, u64);
-        let setters: [(&str, Set, u64); 12] = [
+        let setters: [(&str, Set, u64); 13] = [
             (
                 "main_sync_interval_ms",
                 |l, v| l.main_sync_interval_ms = v,
@@ -376,6 +389,11 @@ mod tests {
                 "publication_refusal_limit",
                 |l, v| l.publication_refusal_limit = v,
                 PUBLICATION_REFUSAL_LIMIT_CEILING,
+            ),
+            (
+                "repair_attempt_limit",
+                |l, v| l.repair_attempt_limit = v,
+                1000,
             ),
         ];
         for (name, set, most) in setters {
@@ -471,6 +489,23 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(change.resolve(owner).publication_refusal_limit, 2);
+        assert_eq!(serde_json::to_value(&change).unwrap(), stored);
+    }
+    #[test]
+    fn the_repair_limit_defaults_and_old_clients_keep_the_configured_limit() {
+        let mut stored = serde_json::to_value(DeliveryLimits::default()).unwrap();
+        stored
+            .as_object_mut()
+            .unwrap()
+            .remove("repair_attempt_limit");
+        let limits: DeliveryLimits = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!(limits.repair_attempt_limit, 2);
+        let change = DeliveryLimitsChange::from_request(stored.clone()).unwrap();
+        let owner = DeliveryLimits {
+            repair_attempt_limit: 3,
+            ..limits
+        };
+        assert_eq!(change.resolve(owner).repair_attempt_limit, 3);
         assert_eq!(serde_json::to_value(&change).unwrap(), stored);
     }
     #[test]

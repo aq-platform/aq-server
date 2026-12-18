@@ -198,7 +198,12 @@ pub async fn merge_holds_allow(db: &mut PgConnection, task: Uuid, result: Uuid) 
                  WHERE r.hold_id=h.hold_id AND r.result_id=$1
                    AND (h.mode='publish' OR EXISTS(SELECT 1 FROM delivery_merge_evidence m
                        WHERE m.result_id=$1 AND r.pull_request=m.pull_request
-                         AND r.published_head=m.expected_head_sha))))",
+                         AND r.published_head=COALESCE((
+                            SELECT x.published_head FROM delivery_approved_merge_dispatches x
+                            WHERE x.operation_id=m.operation_id AND x.result_id=m.result_id
+                              AND x.task_id=m.task_id AND x.pull_request=m.pull_request
+                            LIMIT 1
+                         ),m.expected_head_sha)))))",
     ).bind(result).bind(&MERGE_SUPERSEDES[..])
     .bind(task).fetch_one(db).await?)
 }

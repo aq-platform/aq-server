@@ -615,6 +615,39 @@ fn label_progress_is_an_owner_only_read_of_the_owner_route() {
     assert_eq!(refused, Err(BuildError("unknown param")));
 }
 
+#[test]
+fn label_durations_is_an_owner_only_read_of_one_project_and_label() {
+    let r = Registry::new(&actions()).unwrap();
+    let c = r.get("task.label_durations").unwrap();
+    assert!(c.owner_only());
+    assert_eq!(c.kind, Kind::Read);
+    assert!(c.agent.is_none());
+    #[cfg(not(feature = "supervisor_full_access"))]
+    assert!(c.supervisor.is_none());
+    assert_eq!(c.cli(), ["task", "label-durations"]);
+    let route = c.owner.as_ref().unwrap();
+    let project = "00000000-0000-0000-0000-000000000001";
+    let req = |params: Value| CommandRequest {
+        params: params.as_object().unwrap().clone(),
+        ..Default::default()
+    };
+    let f = c
+        .forward(
+            route,
+            &req(json!({"project_id":project,"label":"group:alpha"})),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        f.uri,
+        format!("/api/human/work/label-durations?label=group%3Aalpha&project_id={project}")
+    );
+    let schema = params_schema(route, &BTreeMap::new(), c.name);
+    assert_eq!(schema["required"], json!(["project_id", "label"]));
+    let refused = c.forward(route, &req(json!({"label_prefix":"group:"})), None);
+    assert_eq!(refused, Err(BuildError("unknown param")));
+}
+
 fn action_registry() -> Registry {
     let kinds = [
         ("task.cancel", "task.cancel"),

@@ -107,6 +107,12 @@ impl DeliveryOps for ServerDelivery {
                 command, &recorded,
             ));
         }
+        if super::delivery_repairs::supported(&self.state)
+            && let Some(repaired) =
+                super::delivery_repairs::replay(self, tx, origin, command).await?
+        {
+            return Ok(Some(repaired));
+        }
         if command == "pull_request.await_checks" {
             return Ok(None);
         }
@@ -139,6 +145,13 @@ impl DeliveryOps for ServerDelivery {
         use crate::task_workspace_delivery as workspaces;
         if self.external_merge(tx, origin).await?.is_some() {
             return Ok(delivery_runs::MergeReadiness::AlreadyDelivered);
+        }
+        if super::delivery_repairs::supported(&self.state)
+            && super::delivery_repairs::unfinished(tx, origin.result_id).await?
+        {
+            return Ok(delivery_runs::MergeReadiness::Held(
+                "task_dependencies_unmet",
+            ));
         }
         let binding = crate::project_bindings::current(&self.state, origin.project_id)
             .await
@@ -179,6 +192,13 @@ impl DeliveryOps for ServerDelivery {
         workspaces::merge_readiness(&self.state, tx, &result)
             .await
             .map_err(|_| Error::Unknown)
+    }
+
+    async fn repair_pending(&self, db: &mut PgConnection, result: Uuid) -> Result<bool> {
+        if !super::delivery_repairs::supported(&self.state) {
+            return Ok(false);
+        }
+        super::delivery_repairs::unfinished(db, result).await
     }
 
     async fn pull_request_text(&self, workspace: Uuid, task: Uuid) -> Result<(String, String)> {
