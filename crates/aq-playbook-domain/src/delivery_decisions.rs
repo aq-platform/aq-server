@@ -190,6 +190,19 @@ pub async fn settle(
 ) -> Result<HostResult> {
     let reason = input["reason"].as_str();
     let resolution = match command {
+        "work.complete"
+            if crate::delivery_store::external_replays::announced_checks_recovery(
+                pool, task, result,
+            )
+            .await? =>
+        {
+            let decision = settle_recorded_merge(port, pool, now()?, (task, result)).await?;
+            return match decision.as_deref() {
+                Some("completed") => Ok(answer("completed")),
+                Some("returned" | "evidence_only") => Ok(refused("stale_result")),
+                _ => Err(Error::Unknown),
+            };
+        }
         "work.complete" => port.complete(result).await?,
         "work.return" => {
             port.send_back(result, reason.ok_or(Error::Invalid)?)
