@@ -210,6 +210,12 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "Completed-task durations and remaining story points of one label in one project",
         "/api/human/work/label-durations",
     ),
+    owner(
+        "task.project_durations",
+        "dashboard.read",
+        "Completed-task durations and remaining story points across one project",
+        "/api/human/work/project-durations",
+    ),
     agent(
         read(
             "comment.list",

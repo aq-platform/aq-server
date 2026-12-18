@@ -101,6 +101,7 @@ pub fn routes(state: &AppState) -> Router<AppState> {
         .route("/api/human/work/tasks", get(all_tasks))
         .route("/api/human/work/label-progress", get(label_progress))
         .route("/api/human/work/label-durations", get(label_durations))
+        .route("/api/human/work/project-durations", get(project_durations))
         .route(
             "/api/human/projects/{project}/tasks",
             get(tasks).post(commands::create),
@@ -533,7 +534,25 @@ async fn label_durations(
         .map(Json)
         .map_err(AppError::from)
 }
-/// The label durations read's Graph GETs, checked against Graph's schemas.
+/// Completed-task durations and remaining story points of one project.
+async fn project_durations(
+    State(s): State<AppState>,
+    Extension(r): Extension<Arc<ReadRuntime>>,
+    RequireOwner(u): RequireOwner,
+    q: std::result::Result<
+        Query<aq_human_work::label_durations::ProjectQuery>,
+        axum::extract::rejection::QueryRejection,
+    >,
+) -> Result<Json<aq_human_work::label_durations::ProjectReply>> {
+    let Query(q) = q.map_err(|_| invalid())?;
+    q.check()?;
+    let graph = runtime(&s)?;
+    aq_human_work::label_durations::read_project(&r.pool, work_owner(&u), q, &DurationsGraph(graph))
+        .await
+        .map(Json)
+        .map_err(AppError::from)
+}
+/// The duration reads' Graph GETs, checked against Graph's schemas.
 struct DurationsGraph<'a>(&'a Runtime);
 impl aq_human_work::label_durations::Graph for DurationsGraph<'_> {
     fn get(
