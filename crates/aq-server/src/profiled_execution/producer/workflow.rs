@@ -511,11 +511,15 @@ async fn record_source_failure(
     reason: SourceFailure,
 ) {
     let assembly = claim.observation();
+    let refusal = assembly.git_refusal.as_ref();
     tracing::warn!(
         task_id = %refused.task, project = %refused.project, claim_id = %assembly.claim_id,
         poll_operation = %assembly.poll_operation_id, owner_node = %assembly.owner_node,
         owner_slot = assembly.owner_slot, stage = assembly.stage, stage_ms = assembly.stage_ms,
         git_operation = ?assembly.git_operation_id, waiting_for = assembly.waiting_for,
+        git_error_code = refusal.and_then(|r| r.code.as_deref()),
+        git_operation_state = refusal.and_then(|r| r.operation_state),
+        git_retry_after_ms = refusal.and_then(|r| r.retry_after_ms),
         wait_ms = assembly.wait_ms,
         reason = reason.code(), "offer source observation refused"
     );
@@ -527,6 +531,12 @@ async fn record_source_failure(
                 reason,
                 claim_id: Some(assembly.claim_id),
                 stage: Some(assembly.stage.into()),
+                git_operation_id: assembly.git_operation_id,
+                git_refusal: refusal.map(|r| aq_role_settings::refusals::SourceGitRefusal {
+                    code: r.code.clone(),
+                    operation_state: r.operation_state.map(str::to_owned),
+                    retry_after_ms: r.retry_after_ms,
+                }),
             },
             (state.clock)().timestamp_millis(),
         )
@@ -879,6 +889,17 @@ async fn offers(
     let diagnostics = PollDiagnostics::new(state, request);
     let (runtime, mut snapshot, modes) =
         on_heap(|| runtime(state, auth, request, &diagnostics)).await?;
+    // Hosted workspace evidence for task.admission.inspect between polls.
+    aq_machine_control::worker_runtime::observe(
+        auth.id(),
+        aq_machine_control::worker_runtime::Observed {
+            boot: request.identity.boot_id,
+            docker_local: runtime.backend_kind == Some(aq_selection::BackendKind::DockerLocal),
+            container: modes.contains(&aq_selection::ConfinementMode::Container.capability()),
+            workspace_bind_paths: supports_workspace,
+            observed_at_ms: (state.clock)().timestamp_millis(),
+        },
+    );
     if request.available.slots == 0 {
         return Ok(page);
     }

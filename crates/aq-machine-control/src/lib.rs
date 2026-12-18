@@ -39,6 +39,7 @@ pub mod recent;
 pub mod settings_backend;
 pub mod skip_memo;
 pub mod slots;
+pub mod worker_runtime;
 
 /// First `state_format_version` with these tables.
 pub const FORMAT: u32 = 101;
