@@ -235,25 +235,7 @@ async fn close(
     .bind(batch)
     .execute(&mut *tx)
     .await?;
-    let rows = sqlx::query(
-        "SELECT task_id,item_index,kind,pair_run,state,score FROM research_tasks
-         WHERE batch_id=$1 ORDER BY item_index,kind",
-    )
-    .bind(batch)
-    .fetch_all(&mut *tx)
-    .await?
-    .into_iter()
-    .map(|row| {
-        Ok(TaskRow {
-            task: row.try_get("task_id")?,
-            item_index: u32::try_from(row.try_get::<i64, _>("item_index")?)?,
-            kind: TaskKind::parse(row.try_get("kind")?).context("research task kind")?,
-            pair_run: row.try_get("pair_run")?,
-            state: TaskState::parse(row.try_get("state")?).context("research task state")?,
-            score: row.try_get("score")?,
-        })
-    })
-    .collect::<Result<Vec<_>>>()?;
+    let rows = task_rows(&mut *tx, batch).await?;
     let lp = sqlx::query(
         "SELECT project_id,direction,round,best_score,best_task,rounds_since_improvement
          FROM research_loops WHERE id=$1 FOR UPDATE",
@@ -306,6 +288,76 @@ async fn close(
         summary,
         facts,
         timed_out,
+    }))
+}
+
+/// The batch's task rows, in item order.
+async fn task_rows<'e>(db: impl sqlx::PgExecutor<'e>, batch: Uuid) -> Result<Vec<TaskRow>> {
+    sqlx::query(
+        "SELECT task_id,item_index,kind,pair_run,state,score FROM research_tasks
+         WHERE batch_id=$1 ORDER BY item_index,kind",
+    )
+    .bind(batch)
+    .fetch_all(db)
+    .await?
+    .into_iter()
+    .map(|row| {
+        Ok(TaskRow {
+            task: row.try_get("task_id")?,
+            item_index: u32::try_from(row.try_get::<i64, _>("item_index")?)?,
+            kind: TaskKind::parse(row.try_get("kind")?).context("research task kind")?,
+            pair_run: row.try_get("pair_run")?,
+            state: TaskState::parse(row.try_get("state")?).context("research task state")?,
+            score: row.try_get("score")?,
+        })
+    })
+    .collect()
+}
+
+/// How many tasks the batch created.
+pub async fn task_count(pool: &PgPool, batch: Uuid) -> Result<u32> {
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM research_tasks WHERE batch_id=$1")
+        .bind(batch)
+        .fetch_one(pool)
+        .await?;
+    Ok(u32::try_from(count)?)
+}
+
+/// A batch that [`sweep`] already finished, reported again from what is
+/// stored: its summary, and the loop's facts as they are now. For a report
+/// whose first delivery was lost, or a second start of the same batch.
+/// `None` while the batch is not finished.
+pub async fn reported(pool: &PgPool, batch: Uuid) -> Result<Option<Finished>> {
+    let Some(row) = sqlx::query(
+        "SELECT b.loop_id,b.stage,b.finished_at>=b.deadline_at AS timed_out,
+                l.project_id,l.direction,l.round,l.best_score,l.best_task,l.rounds_since_improvement
+         FROM research_batches b JOIN research_loops l ON l.id=b.loop_id
+         WHERE b.id=$1 AND b.state='finished'",
+    )
+    .bind(batch)
+    .fetch_optional(pool)
+    .await?
+    else {
+        return Ok(None);
+    };
+    let direction =
+        Direction::parse(row.try_get("direction")?).context("research loop direction")?;
+    let rows = task_rows(pool, batch).await?;
+    Ok(Some(Finished {
+        batch_id: batch,
+        loop_id: row.try_get("loop_id")?,
+        project_id: row.try_get("project_id")?,
+        stage: row.try_get("stage")?,
+        summary: summarize(&rows, direction, TOP),
+        facts: LoopFacts {
+            round: u32::try_from(row.try_get::<i64, _>("round")?)?,
+            best_score: row.try_get("best_score")?,
+            best_task: row.try_get("best_task")?,
+            rounds_since_improvement: u32::try_from(
+                row.try_get::<i64, _>("rounds_since_improvement")?,
+            )?,
+        },
+        timed_out: row.try_get("timed_out")?,
     }))
 }
 

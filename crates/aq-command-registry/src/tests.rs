@@ -1932,6 +1932,90 @@ fn published_project_execution_command_matches_the_registry() {
     }
 }
 
+/// Epic research-loops: `research.loop.start {project_id, source_id,
+/// direction}` is an owner write on the project's own route, so a supervisor
+/// reaches it through the owner bridge, which admits a project supervisor
+/// for that project only. Its published entry is the registry's
+/// (`AQ_REGENERATE_COMMANDS=1` writes it).
+#[cfg(feature = "research_loops")]
+#[test]
+fn research_loop_start_is_an_owner_write_on_the_project_route() {
+    const NAME: &str = "research.loop.start";
+    let registry = Registry::new(&actions()).unwrap();
+    let spec = registry.get(NAME).unwrap();
+    assert_eq!(
+        (spec.kind, spec.grant),
+        (Kind::Mutation, Some("project.admin"))
+    );
+    assert!(spec.agent.is_none());
+    let owner = spec.owner.unwrap();
+    assert_eq!(
+        (owner.method, owner.path),
+        ("POST", "/api/projects/{project}/research/loops")
+    );
+    #[cfg(feature = "supervisor_full_access")]
+    assert_eq!(
+        spec.supervisor.unwrap().path,
+        format!("{OWNER_PREFIX}{}", owner.path)
+    );
+    let schema = params_schema(&owner, &BTreeMap::new(), NAME);
+    assert_eq!(
+        schema["required"],
+        json!(["project_id", "source_id", "direction"])
+    );
+    assert_eq!(
+        schema["properties"]["direction"]["enum"],
+        json!(["higher_is_better", "lower_is_better"])
+    );
+    let project = Uuid::from_u128(1);
+    let request = CommandRequest {
+        params:
+            json!({"project_id": project, "source_id": "research", "direction": "lower_is_better"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        ..Default::default()
+    };
+    let forwarded = spec.forward(&owner, &request, None).unwrap();
+    assert_eq!(
+        (forwarded.method, forwarded.uri),
+        ("POST", format!("/api/projects/{project}/research/loops"))
+    );
+    assert_eq!(
+        forwarded.body.unwrap(),
+        json!({"source_id": "research", "direction": "lower_is_better"})
+    );
+    let generated = document(&registry, &BTreeMap::new());
+    let command = generated["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|command| command["name"] == NAME)
+        .unwrap();
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../protocol/commands/v1/commands.json"
+    );
+    let mut published: Value =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let entries = published["commands"].as_array_mut().unwrap();
+    if std::env::var_os("AQ_REGENERATE_COMMANDS").is_some() {
+        entries.retain(|entry| entry["name"] != NAME);
+        let at = entries.partition_point(|entry| entry["name"].as_str().unwrap() < NAME);
+        entries.insert(at, command.clone());
+        std::fs::write(
+            path,
+            format!("{}\n", serde_json::to_string_pretty(&published).unwrap()),
+        )
+        .unwrap();
+    } else {
+        assert_eq!(
+            entries.iter().find(|entry| entry["name"] == NAME),
+            Some(command)
+        );
+    }
+}
+
 /// Increment 2 of the settings commands: every legacy `settings.<group>.*`
 /// entry names the `settings.*` command and key that replace it. That the
 /// key resolves is checked against the role store's settings catalog

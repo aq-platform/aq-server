@@ -53,4 +53,6 @@ mod real_graph_fixture;
 mod repository_onboarding;
 #[cfg(feature = "research_loops")]
 mod research_batch;
+#[cfg(feature = "research_loops")]
+mod research_loop;
 mod supervisor_digest;

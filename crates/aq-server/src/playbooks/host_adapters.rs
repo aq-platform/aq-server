@@ -49,6 +49,8 @@ mod environment_commands;
 mod integration;
 mod messages;
 mod requests;
+#[cfg(feature = "research_loops")]
+mod research;
 pub(in crate::playbooks) mod routing;
 mod work;
 pub use delivery_commands::{DeliveryOps, ServerDelivery};
@@ -311,6 +313,12 @@ impl Service {
                 && aq_playbook_domain::review_domain::DELIVERY_COMMANDS.contains(&name) =>
             {
                 self.delivery_command(owner, command).await
+            }
+            #[cfg(feature = "research_loops")]
+            name if aq_playbook_domain::review_domain::RESEARCH_COMMANDS.contains(&name)
+                && aq_playbook_host::research_command(self.registry(), name).is_some() =>
+            {
+                self.research_command(owner, command).await
             }
             _ => Err(Error::Invalid),
         }
