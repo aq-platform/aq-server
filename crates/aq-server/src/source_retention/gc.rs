@@ -114,6 +114,12 @@ impl Sweep {
                 }
             }
         }
+        // Shared LFS bytes leave central storage only after their last
+        // retained consumer finished; a deferred release replays next tick.
+        match super::lfs::collect(state).await {
+            Ok(count) => released += count,
+            Err(error) => tracing::warn!(%sweep, ?error, "central LFS release deferred"),
+        }
         Ok(released)
     }
 }
@@ -141,6 +147,17 @@ async fn collect_task(
     let task = correlation.task;
     if task_protected(state, task).await? {
         return Ok(0);
+    }
+    // Past max age every checkpoint of the task is released, and with them
+    // the task's LFS custody receipts. Shared objects stay while another
+    // unreleased receipt names them.
+    let now = (state.clock)();
+    if release_reason(settled_at, now, 0, &rt.config) == Some("source_retention.max_age") {
+        let now = u64::try_from(now.timestamp_millis()).unwrap_or(0);
+        // Failing here only keeps bytes longer; Git release still proceeds.
+        if let Err(error) = super::lfs::finish_task(&state.store.pool, task, now).await {
+            tracing::warn!(%task, ?error, "LFS custody release deferred");
+        }
     }
     let rows = retained_checkpoints(state, task).await?;
     let mut count = 0;

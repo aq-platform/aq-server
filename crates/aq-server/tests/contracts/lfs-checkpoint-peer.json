@@ -1,0 +1,214 @@
+{
+  "description": "Git LFS L9 executable peer examples. aq-delivery's offer_source::lfs tests send these exact requests (request_id aside) through the client and replay these exact replies. The HTTP examples are the authenticated worker exchange the server serves for the same checkpoint operation; it_native source_inventories::lfs_checkpoints exercises them.",
+  "objects": {
+    "original": {
+      "sha256": "fbbab289f7f94b25736c58be46a994c441fd02552cc6022352e3d86d2fab7c83",
+      "size": 1048576
+    },
+    "revision_2": {
+      "sha256": "1b9c85b5c8df1a268097a1025205d65da5b1c0511bb8d8a5c0d4df0a0405c926",
+      "size": 1048586
+    },
+    "note": "design/brand logo.bin is bytes(range(256)) repeated 4096 times; revision 2 appends the bytes 'revision 2' and is reverted by the next commit, so the range base..head names both"
+  },
+  "socket": [
+    {
+      "name": "checkpoint coverage",
+      "request": {
+        "protocol_version": 1,
+        "operation": "source.lfs_checkpoint",
+        "repository_id": "33333333-3333-4333-8333-333333333333",
+        "expected_binding_generation": 1,
+        "params": {
+          "checkpoint": {
+            "attempt_id": "11111111-1111-4111-8111-111111111111",
+            "operation_id": "22222222-2222-4222-8222-222222222222",
+            "task_ref": "refs/heads/aq/44444444-4444-4444-8444-444444444444",
+            "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          }
+        },
+        "deadline_ms": 5000
+      },
+      "reply": {
+        "protocol_version": 1,
+        "ok": true,
+        "result": {
+          "checkpoint": {
+            "attempt_id": "11111111-1111-4111-8111-111111111111",
+            "operation_id": "22222222-2222-4222-8222-222222222222",
+            "task_ref": "refs/heads/aq/44444444-4444-4444-8444-444444444444",
+            "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "missing": [
+            {
+              "sha256": "1b9c85b5c8df1a268097a1025205d65da5b1c0511bb8d8a5c0d4df0a0405c926",
+              "size": 1048586
+            }
+          ],
+          "objects": [
+            {
+              "sha256": "fbbab289f7f94b25736c58be46a994c441fd02552cc6022352e3d86d2fab7c83",
+              "size": 1048576
+            },
+            {
+              "sha256": "1b9c85b5c8df1a268097a1025205d65da5b1c0511bb8d8a5c0d4df0a0405c926",
+              "size": 1048586
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "checkpoint upload",
+      "request": {
+        "protocol_version": 1,
+        "operation": "source.lfs_checkpoint_put",
+        "repository_id": "33333333-3333-4333-8333-333333333333",
+        "expected_binding_generation": 1,
+        "operation_id": "22222222-2222-4222-8222-222222222222",
+        "params": {
+          "checkpoint": {
+            "attempt_id": "11111111-1111-4111-8111-111111111111",
+            "operation_id": "22222222-2222-4222-8222-222222222222",
+            "task_ref": "refs/heads/aq/44444444-4444-4444-8444-444444444444",
+            "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "object": {
+            "sha256": "1b9c85b5c8df1a268097a1025205d65da5b1c0511bb8d8a5c0d4df0a0405c926",
+            "size": 1048586
+          }
+        },
+        "deadline_ms": 5000
+      },
+      "body": "exactly size raw object bytes, then the single commit byte 0x01, then EOF",
+      "reply": {
+        "protocol_version": 1,
+        "ok": true,
+        "operation_id": "22222222-2222-4222-8222-222222222222",
+        "result": {
+          "checkpoint": {
+            "attempt_id": "11111111-1111-4111-8111-111111111111",
+            "operation_id": "22222222-2222-4222-8222-222222222222",
+            "task_ref": "refs/heads/aq/44444444-4444-4444-8444-444444444444",
+            "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          },
+          "object": {
+            "sha256": "1b9c85b5c8df1a268097a1025205d65da5b1c0511bb8d8a5c0d4df0a0405c926",
+            "size": 1048586
+          }
+        }
+      }
+    },
+    {
+      "name": "release unreferenced objects",
+      "request": {
+        "protocol_version": 1,
+        "operation": "source.lfs_release",
+        "repository_id": "33333333-3333-4333-8333-333333333333",
+        "expected_binding_generation": 1,
+        "operation_id": "55555555-5555-4555-8555-555555555555",
+        "params": {
+          "objects": [
+            {
+              "sha256": "fbbab289f7f94b25736c58be46a994c441fd02552cc6022352e3d86d2fab7c83",
+              "size": 1048576
+            }
+          ]
+        },
+        "deadline_ms": 5000
+      },
+      "reply": {
+        "protocol_version": 1,
+        "ok": true,
+        "operation_id": "55555555-5555-4555-8555-555555555555",
+        "result": {
+          "released": [
+            {
+              "sha256": "fbbab289f7f94b25736c58be46a994c441fd02552cc6022352e3d86d2fab7c83",
+              "size": 1048576
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "http": [
+    {
+      "name": "negotiate missing objects",
+      "request": {
+        "method": "POST",
+        "path": "/v1/git/grants/11111111-1111-4111-8111-111111111111/workspaces/lfs/33333333-3333-4333-8333-333333333333/checkpoint",
+        "body": {
+          "operation_id": "22222222-2222-4222-8222-222222222222",
+          "binding_generation": 1,
+          "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "missing": [
+            {
+              "sha256": "1b9c85b5c8df1a268097a1025205d65da5b1c0511bb8d8a5c0d4df0a0405c926",
+              "size": 1048586
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "upload one missing object",
+      "request": {
+        "method": "PUT",
+        "path": "/v1/git/grants/11111111-1111-4111-8111-111111111111/workspaces/lfs/33333333-3333-4333-8333-333333333333/checkpoint/1b9c85b5c8df1a268097a1025205d65da5b1c0511bb8d8a5c0d4df0a0405c926?operation_id=22222222-2222-4222-8222-222222222222&binding_generation=1&base=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&head=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb&size=1048586",
+        "body": "raw object bytes"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "sha256": "1b9c85b5c8df1a268097a1025205d65da5b1c0511bb8d8a5c0d4df0a0405c926",
+          "size": 1048586
+        }
+      }
+    },
+    {
+      "name": "replay after a lost response",
+      "request": {
+        "method": "PUT",
+        "path": "/v1/git/grants/11111111-1111-4111-8111-111111111111/workspaces/lfs/33333333-3333-4333-8333-333333333333/checkpoint/1b9c85b5c8df1a268097a1025205d65da5b1c0511bb8d8a5c0d4df0a0405c926?operation_id=22222222-2222-4222-8222-222222222222&binding_generation=1&base=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&head=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb&size=1048586",
+        "body": "raw object bytes (not read again)"
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "sha256": "1b9c85b5c8df1a268097a1025205d65da5b1c0511bb8d8a5c0d4df0a0405c926",
+          "size": 1048586
+        }
+      }
+    },
+    {
+      "name": "complete range",
+      "request": {
+        "method": "POST",
+        "path": "/v1/git/grants/11111111-1111-4111-8111-111111111111/workspaces/lfs/33333333-3333-4333-8333-333333333333/checkpoint",
+        "body": {
+          "operation_id": "22222222-2222-4222-8222-222222222222",
+          "binding_generation": 1,
+          "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "missing": []
+        }
+      }
+    }
+  ]
+}

@@ -1,5 +1,16 @@
+//! Git LFS L9: restart-safe LFS checkpoint acceptance.
+//!
+//! The native worker retains a candidate range's LFS objects before it pushes
+//! the task ref, so a range is admissible when its head is the current task
+//! ref or the exact checkpoint of a retained staged candidate transfer of the
+//! same attempt, repository and binding generation. Inbound bytes stay
+//! pending in the trusted peer until the full range, size and SHA-256 verify;
+//! the custody receipt is recorded only once nothing in the range is missing.
+//! One checkpoint operation has one receipt, whatever the terminal report ID.
 use super::*;
-use crate::{execution::profiled::Status, worker_api::AuthenticatedNode};
+use crate::{
+    execution::profiled::Status, source_retention::lfs as custody, worker_api::AuthenticatedNode,
+};
 use axum::{
     body::Body,
     extract::Query,
@@ -45,6 +56,47 @@ struct Authority {
     checkpoint: lfs::Checkpoint,
 }
 
+/// The primary's frozen repository and binding generation.
+async fn primary_source(db: &mut PgConnection, attempt: Uuid) -> Result<(Uuid, u64), AppError> {
+    let source: Option<Value> = sqlx::query_scalar(
+        "SELECT execution_spec->'source' FROM profiled_launches WHERE attempt_id=$1",
+    )
+    .bind(attempt)
+    .fetch_optional(db)
+    .await
+    .map_err(crate::error::db)?;
+    let source = source.ok_or_else(unauthorized)?;
+    let repository =
+        serde_json::from_value(source["repository_id"].clone()).map_err(|_| stale())?;
+    let generation = source["repository_binding_generation"]
+        .as_u64()
+        .ok_or_else(stale)?;
+    Ok((repository, generation))
+}
+
+async fn primary_grant(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    attempt: Uuid,
+    node: &AuthenticatedNode,
+    repository: Uuid,
+) -> Result<GitGrant, AppError> {
+    aq_delivery::git_grant::live(&mut **tx, attempt, node.id())
+        .await
+        .map_err(crate::error::db)?
+        .filter(|g| g.repository_id == repository)
+        .ok_or_else(unauthorized)
+}
+
+/// The checkout a primary attempt started from: the prepared return, the
+/// existing task branch, or the frozen base.
+fn primary_start<'a>(plan: &'a Plan, grant: &'a GitGrant) -> &'a str {
+    plan.returned
+        .as_ref()
+        .map(|r| r.checkout_head.as_str())
+        .or(grant.lease.as_deref())
+        .unwrap_or(&grant.base)
+}
+
 impl Authority {
     async fn locked(
         state: &AppState,
@@ -56,14 +108,6 @@ impl Authority {
     ) -> Result<Self, AppError> {
         crate::worker_api::lock_current_node(tx, node).await?;
         let plan = fence_locked(state, tx, attempt, node.id()).await?;
-        let descriptor = plan
-            .manifests()
-            .find(|l| {
-                l.repository_id == repository
-                    && l.binding_generation == request.binding_generation
-                    && l.checkout_head == request.base
-            })
-            .ok_or_else(unauthorized)?;
         let row: Value = sqlx::query_scalar(
             "SELECT state FROM profiled_authority_hot WHERE attempt_id=$1 FOR SHARE",
         )
@@ -87,27 +131,45 @@ impl Authority {
         {
             return Err(unauthorized());
         }
-        let reference = if plan.primary_lfs_v1.as_ref() == Some(descriptor) {
-            aq_delivery::git_grant::live(&mut **tx, attempt, node.id())
-                .await
-                .map_err(crate::error::db)?
-                .filter(|g| g.repository_id == repository)
-                .ok_or_else(unauthorized)?
-                .task_ref
-        } else {
-            let (&project, _) = plan
-                .siblings
-                .iter()
-                .find(|(_, e)| e.lfs_v1.as_ref() == Some(descriptor))
-                .ok_or_else(stale)?;
-            let grant = live_grant_locked(tx, attempt, node.id(), project)
-                .await
-                .map_err(crate::error::db)?
-                .ok_or_else(unauthorized)?;
-            if grant.access != "write" || grant.checkout_head != descriptor.checkout_head {
-                return Err(unauthorized());
+        let descriptor = plan.manifests().find(|l| {
+            l.repository_id == repository
+                && l.binding_generation == request.binding_generation
+                && l.checkout_head == request.base
+        });
+        let reference = match descriptor {
+            Some(d) if plan.primary_lfs_v1.as_ref() == Some(d) => {
+                primary_grant(tx, attempt, node, repository).await?.task_ref
             }
-            grant.grant.task_ref
+            Some(descriptor) => {
+                let (&project, _) = plan
+                    .siblings
+                    .iter()
+                    .find(|(_, e)| e.lfs_v1.as_ref() == Some(descriptor))
+                    .ok_or_else(stale)?;
+                // A read-only source, including a pinned child, is never a
+                // parent edit: only its own writable grant names a range.
+                let grant = live_grant_locked(tx, attempt, node.id(), project)
+                    .await
+                    .map_err(crate::error::db)?
+                    .ok_or_else(unauthorized)?;
+                if grant.access != "write" || grant.checkout_head != descriptor.checkout_head {
+                    return Err(unauthorized());
+                }
+                grant.grant.task_ref
+            }
+            // A first LFS addition on a plain primary branch: the frozen
+            // primary source and its live Git grant are the authority.
+            None if plan.primary_lfs_v1.is_none() => {
+                let grant = primary_grant(tx, attempt, node, repository).await?;
+                let frozen = primary_source(tx, attempt).await?;
+                if frozen != (repository, request.binding_generation)
+                    || primary_start(&plan, &grant) != request.base
+                {
+                    return Err(unauthorized());
+                }
+                grant.task_ref
+            }
+            None => return Err(unauthorized()),
         };
         Ok(Self {
             repo: Repository {
@@ -124,13 +186,15 @@ impl Authority {
         })
     }
 
+    /// The current range authority and, when the task ref has not advanced
+    /// yet, the retained staged candidate that carries `head` centrally.
     async fn observe(
         state: &AppState,
         node: &AuthenticatedNode,
         attempt: Uuid,
         repository: Uuid,
         range: &Range,
-    ) -> Result<Self, AppError> {
+    ) -> Result<(Self, Option<Uuid>), AppError> {
         if range.operation_id.is_nil() || !hex40(&range.base) || !hex40(&range.head) {
             return Err(AppError::BadRequest("invalid LFS checkpoint range".into()));
         }
@@ -145,41 +209,111 @@ impl Authority {
             .show_ref(&target, &authority.checkpoint.task_ref)
             .await
             .map_err(|_| unavailable())?;
-        if head.as_deref() != Some(&range.head)
-            || !aq_delivery::main_sync::commit_contains(
-                command_socket(state)?,
-                &target,
-                &range.base,
-                &range.head,
-            )
-            .await
-            .map_err(|_| unavailable())?
+        let candidate = if head.as_deref() == Some(&range.head) {
+            None
+        } else {
+            Some(staged(state, node, &authority).await?.ok_or_else(stale)?)
+        };
+        if !aq_delivery::main_sync::commit_contains(
+            command_socket(state)?,
+            &target,
+            &range.base,
+            &range.head,
+        )
+        .await
+        .map_err(|_| unavailable())?
         {
             return Err(stale());
         }
-        Ok(authority)
+        Ok((authority, candidate))
     }
 
-    async fn missing(&self, state: &AppState) -> Result<Vec<lfs::ObjectId>, AppError> {
-        lfs::missing(command_socket(state)?, self.repo, &self.checkpoint)
+    async fn coverage(&self, state: &AppState) -> Result<lfs::Coverage, AppError> {
+        lfs::coverage(command_socket(state)?, self.repo, &self.checkpoint)
             .await
             .map_err(|_| unavailable())
     }
+
+    fn receipt<'a>(
+        &'a self,
+        candidate: Option<Uuid>,
+        objects: &'a [lfs::ObjectId],
+    ) -> custody::Receipt<'a> {
+        custody::Receipt {
+            attempt_id: self.checkpoint.attempt_id,
+            repository_id: self.repo.id,
+            binding_generation: self.repo.generation,
+            head: &self.checkpoint.head,
+            source: custody::Source::Checkpoint {
+                operation_id: self.checkpoint.operation_id,
+                task_ref: &self.checkpoint.task_ref,
+                base: &self.checkpoint.base,
+                candidate,
+            },
+            objects,
+        }
+    }
 }
 
-async fn require_no_missing(state: &AppState, authority: &Authority) -> Result<(), AppError> {
-    if let Some(object) = authority.missing(state).await?.first() {
-        return Err(AppError::WorkspaceSource(format!(
-            "Repository {} checkpoint {}..{} is missing LFS SHA-256 {} ({} bytes). Complete the authenticated transfer for operation {} and retry.",
-            authority.repo.id,
-            authority.checkpoint.base,
-            authority.checkpoint.head,
-            object.sha256,
-            object.size,
-            authority.checkpoint.operation_id
-        )));
+/// The retained source transfer of this attempt whose verified Git import
+/// is exactly the candidate head: Git accepted the range before the ref.
+async fn staged(
+    state: &AppState,
+    node: &AuthenticatedNode,
+    authority: &Authority,
+) -> Result<Option<Uuid>, AppError> {
+    sqlx::query_scalar(
+        "SELECT import_operation_id FROM source_transfers
+         WHERE attempt_id=$1 AND node_id=$2 AND repository_id=$3 AND state='retained'
+           AND receipt IS NOT NULL AND manifest#>>'{checkpoint,hex}'=$4
+           AND manifest#>>'{source,binding_generation}'=$5
+         ORDER BY created_at,transfer_id LIMIT 1",
+    )
+    .bind(authority.checkpoint.attempt_id)
+    .bind(node.id())
+    .bind(authority.repo.id)
+    .bind(&authority.checkpoint.head)
+    .bind(authority.repo.generation.to_string())
+    .fetch_optional(&state.store.pool)
+    .await
+    .map_err(crate::error::db)
+}
+
+fn now(state: &AppState) -> Result<u64, AppError> {
+    u64::try_from((state.clock)().timestamp_millis()).map_err(|_| stale())
+}
+
+fn missing_problem(authority: &Authority, object: &lfs::ObjectId) -> AppError {
+    AppError::WorkspaceSource(format!(
+        "Repository {} binding generation {} checkpoint {}..{} is missing LFS SHA-256 {} ({} bytes). Complete the authenticated transfer for operation {} and retry.",
+        authority.repo.id,
+        authority.repo.generation,
+        authority.checkpoint.base,
+        authority.checkpoint.head,
+        object.sha256,
+        object.size,
+        authority.checkpoint.operation_id
+    ))
+}
+
+/// Read the range coverage after `fence` and, when nothing is missing,
+/// record the receipt. A missing object refuses with the exact identity.
+async fn require_covered(
+    state: &AppState,
+    authority: &Authority,
+    candidate: Option<Uuid>,
+    tx: Option<&mut sqlx::Transaction<'_, sqlx::Postgres>>,
+) -> Result<custody::Recorded, AppError> {
+    let fence = custody::fence(&state.store.pool).await?;
+    let coverage = authority.coverage(state).await?;
+    if let Some(object) = coverage.missing.first() {
+        return Err(missing_problem(authority, object));
     }
-    Ok(())
+    let receipt = authority.receipt(candidate, &coverage.objects);
+    match tx {
+        Some(tx) => receipt.record_in(tx, fence, now(state)?).await,
+        None => receipt.record(&state.store.pool, fence, now(state)?).await,
+    }
 }
 
 /// A sibling result head is also a resume receipt. Gate it on the same
@@ -219,7 +353,8 @@ pub(crate) async fn require_workspace(
         &range,
     )
     .await?;
-    require_no_missing(state, &authority).await
+    require_covered(state, &authority, None, Some(tx)).await?;
+    Ok(())
 }
 
 async fn negotiate(
@@ -229,12 +364,26 @@ async fn negotiate(
     Json(range): Json<Range>,
 ) -> Result<Json<Value>, AppError> {
     let node = crate::worker_api::authenticate_context(&state, &headers).await?;
-    let authority = Authority::observe(&state, &node, attempt, repository, &range).await?;
-    let missing = authority.missing(&state).await?;
-    if Authority::observe(&state, &node, attempt, repository, &range).await? != authority {
+    let (authority, candidate) =
+        Authority::observe(&state, &node, attempt, repository, &range).await?;
+    let fence = custody::fence(&state.store.pool).await?;
+    let coverage = authority.coverage(&state).await?;
+    if Authority::observe(&state, &node, attempt, repository, &range)
+        .await?
+        .0
+        != authority
+    {
         return Err(stale());
     }
-    Ok(Json(json!({"missing":missing})))
+    // A restart after the peer committed every object but before the receipt
+    // was recorded converges here: nothing is missing, one receipt is written.
+    if coverage.missing.is_empty() {
+        authority
+            .receipt(candidate, &coverage.objects)
+            .record(&state.store.pool, fence, now(&state)?)
+            .await?;
+    }
+    Ok(Json(json!({"missing":coverage.missing})))
 }
 
 async fn upload(
@@ -251,18 +400,37 @@ async fn upload(
         base: request.base,
         head: request.head,
     };
-    let authority = Authority::observe(&state, &node, attempt, repository, range).await?;
-    let object = authority
-        .missing(&state)
-        .await?
-        .into_iter()
-        .find(|object| object.sha256 == sha256 && object.size == request.size)
-        .ok_or_else(unauthorized)?;
+    let (authority, candidate) =
+        Authority::observe(&state, &node, attempt, repository, range).await?;
+    let wanted = lfs::ObjectId {
+        sha256,
+        size: request.size,
+    };
+    let coverage = authority.coverage(&state).await?;
+    if !coverage.missing.contains(&wanted) {
+        // Only an object of this exact range is accepted. One the peer
+        // already holds verified is a replay after a lost response (or bytes
+        // another consumer retained): nothing is read or committed again.
+        if !coverage.objects.contains(&wanted) {
+            return Err(unauthorized());
+        }
+        if Authority::observe(&state, &node, attempt, repository, range)
+            .await?
+            .0
+            != authority
+        {
+            return Err(stale());
+        }
+        if coverage.missing.is_empty() {
+            require_covered(&state, &authority, candidate, None).await?;
+        }
+        return Ok(Json(wanted));
+    }
     let mut peer = lfs::Upload::begin(
         command_socket(&state)?,
         authority.repo,
         &authority.checkpoint,
-        object,
+        wanted.clone(),
     )
     .await
     .map_err(|_| unavailable())?;
@@ -279,25 +447,62 @@ async fn upload(
         hasher.update(&chunk);
         peer.chunk(&chunk).await.map_err(|_| unavailable())?;
     }
-    if left != 0 || format!("{:x}", hasher.finalize()) != sha256 {
+    if left != 0 || format!("{:x}", hasher.finalize()) != wanted.sha256 {
         return Err(invalid());
     }
-    if Authority::observe(&state, &node, attempt, repository, range).await? != authority {
+    if Authority::observe(&state, &node, attempt, repository, range)
+        .await?
+        .0
+        != authority
+    {
         return Err(stale());
     }
     let verified = peer.finish().await.map_err(|_| unavailable())?;
-    if Authority::observe(&state, &node, attempt, repository, range).await? != authority {
+    let (current, candidate) =
+        Authority::observe(&state, &node, attempt, repository, range).await?;
+    if current != authority {
         return Err(stale());
     }
-    Ok(Json(verified))
+    // The last missing object completes the range: record its receipt now.
+    // Otherwise a later upload or missing-object request records it.
+    match require_covered(&state, &authority, candidate, None).await {
+        Ok(_) | Err(AppError::WorkspaceSource(_)) => Ok(Json(verified)),
+        Err(error) => Err(error),
+    }
 }
 
 /// The normal result writer retains its existing receipt identity and can
-/// only cover a range once the trusted peer verifies its LFS content.
+/// only cover a range once the trusted peer verifies its LFS content. The
+/// checkpoint receipt is found by its exact range, so a staged candidate
+/// bound to its original checkpoint operation is acknowledged whatever the
+/// terminal report and operation IDs are. Before the parent is
+/// acknowledged, every LFS inventory its plan admitted (read-only siblings
+/// and pinned children included) is confirmed central and retained.
 pub(crate) async fn require_complete(
     state: &AppState,
     node: &AuthenticatedNode,
     report: &aq_admission::transport::ResultReport,
+    headers: &HeaderMap,
+) -> Result<(), AppError> {
+    require_pushed(
+        state,
+        node,
+        (
+            report.binding.attempt_id,
+            report.report_id,
+            report.operation_id,
+        ),
+        headers,
+    )
+    .await
+}
+
+/// [`require_complete`] for the attempt, report and operation IDs of a
+/// result report.
+pub(crate) async fn require_pushed(
+    state: &AppState,
+    node: &AuthenticatedNode,
+    (attempt, report_id, report_operation): (Uuid, Uuid, Uuid),
     headers: &HeaderMap,
 ) -> Result<(), AppError> {
     use aq_delivery::git_grant::{Lookup, Pushed};
@@ -306,16 +511,17 @@ pub(crate) async fn require_complete(
     else {
         return Ok(());
     };
-    let attempt = report.binding.attempt_id;
     let pool = &state.store.pool;
     let mut tx = pool.begin().await.map_err(crate::error::db)?;
     let plan = stored(&mut tx, attempt).await?;
-    let Some(descriptor) = plan.primary_lfs_v1 else {
-        return Ok(());
-    };
     let recorded: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM profiled_result_reports WHERE attempt_id=$1 AND report_id=$2 AND operation_id=$3 AND node_id=$4)")
-        .bind(attempt).bind(report.report_id).bind(report.operation_id).bind(node.id())
+        .bind(attempt).bind(report_id).bind(report_operation).bind(node.id())
         .fetch_one(&mut *tx).await.map_err(crate::error::db)?;
+    let frozen = if plan.primary_lfs_v1.is_none() {
+        primary_source(&mut tx, attempt).await.ok()
+    } else {
+        None
+    };
     tx.commit().await.map_err(crate::error::db)?;
     if recorded {
         return Ok(());
@@ -323,21 +529,55 @@ pub(crate) async fn require_complete(
     let lookup = aq_delivery::git_grant::lookup(pool, attempt, node.id())
         .await
         .map_err(crate::error::db)?;
-    if matches!(lookup, Lookup::Granted(grant) if grant.task_ref == pushed.reference) {
+    let Lookup::Granted(grant) = lookup else {
+        return Ok(());
+    };
+    if grant.task_ref != pushed.reference {
+        return Ok(());
+    }
+    let (repository, generation, base) = match (&plan.primary_lfs_v1, frozen) {
+        (Some(d), _) => (
+            d.repository_id,
+            d.binding_generation,
+            d.checkout_head.clone(),
+        ),
+        (None, Some((repository, generation))) if repository == grant.repository_id => (
+            repository,
+            generation,
+            primary_start(&plan, &grant).to_owned(),
+        ),
+        (None, _) => return Ok(()),
+    };
+    let covered =
+        custody::covering(pool, attempt, repository, generation, &base, &pushed.head).await?;
+    // An ordinary primary without an LFS checkpoint keeps its legacy path.
+    if plan.primary_lfs_v1.is_some() || covered.is_some() {
         let range = Range {
-            operation_id: report.operation_id,
-            binding_generation: descriptor.binding_generation,
-            base: descriptor.checkout_head,
+            operation_id: covered.unwrap_or(report_operation),
+            binding_generation: generation,
+            base,
             head: pushed.head,
         };
-        let authority =
-            Authority::observe(state, node, attempt, descriptor.repository_id, &range).await?;
-        require_no_missing(state, &authority).await?;
-        if Authority::observe(state, node, attempt, descriptor.repository_id, &range).await?
+        let (authority, candidate) =
+            Authority::observe(state, node, attempt, repository, &range).await?;
+        require_covered(state, &authority, candidate, None).await?;
+        if Authority::observe(state, node, attempt, repository, &range)
+            .await?
+            .0
             != authority
         {
             return Err(stale());
         }
+    }
+    if plan.manifests().next().is_some() {
+        let mut tx = pool.begin().await.map_err(crate::error::db)?;
+        crate::worker_api::lock_current_node(&mut tx, node).await?;
+        let current = fence_locked(state, &mut tx, attempt, node.id()).await?;
+        tx.commit().await.map_err(crate::error::db)?;
+        if current != plan {
+            return Err(stale());
+        }
+        plan.retain_inventories(state, attempt).await?;
     }
     Ok(())
 }

@@ -104,6 +104,66 @@ A pushed LFS sibling includes `checkpoint_operation_id` on the existing
 workspace result document. The server verifies that sibling's range before
 recording its result head for resume.
 
+## Restart-safe checkpoint custody (Git LFS L9)
+
+The native worker retains the LFS range before it pushes the task ref, so
+the central ref need not have advanced to negotiate or upload. A range
+`base..head` is admissible when `head` is the task ref's current value, or
+the exact checkpoint of a retained source transfer (the staged candidate
+imported through `artifact.import`) of the same attempt, node, repository and
+binding generation. Its import operation is recorded on the receipt as the
+staged candidate, bound to the original checkpoint operation and independent
+of the terminal report ID. `base` is the admitted descriptor's checkout, or
+for a plain primary branch (a first LFS addition) the frozen primary source's
+start: the prepared return, the existing task branch lease, or the base of its
+live Git grant. A read-only source, including a pinned child, never names a
+range: only its own writable grant can. Cancellation, revocation or an expired
+grant refuses every exchange.
+
+* `source.lfs_checkpoint` now also returns `objects`: every LFS object
+  (`sha256`, `size`) named by the tree of any commit of the range, reverted
+  intermediate revisions included. `missing` must be a subset. A reply
+  without `objects`, with duplicates or with a missing object outside
+  `objects` is refused.
+* A checkpoint upload whose object the peer already holds verified (a replay
+  after a lost response) returns the verified pair without reading or
+  committing bytes again. An object outside the range is refused.
+* When the peer reports nothing missing, the server records one receipt per
+  checkpoint operation (`lfs_source_receipts`, `lfs_source_objects`) with the
+  repository ID, binding generation, task ref, base, head, staged candidate
+  and the complete object list. A replay returns the same receipt; another
+  range under the same operation is refused. A restart after the peer
+  committed the last object and before the receipt converges on the next
+  missing-object request, upload replay or acknowledgement.
+* A pushed result is acknowledged only after the peer again reports nothing
+  missing for the receipt's exact range (found by range, whatever the report
+  and operation IDs). A missing, corrupt, unauthorized or wrong-generation
+  object refuses with repository, generation, range, SHA-256, size and the
+  checkpoint operation, and keeps the receipt and pushed work. An ordinary
+  primary result without an LFS receipt keeps its legacy path and makes no
+  LFS exchange.
+* Before acknowledging the parent, every inventory its plan admitted (base,
+  read-only siblings and pinned children) is reauthorized, checked with
+  `source.lfs_check` and recorded as an inventory receipt per exact manifest.
+* `source.lfs_release` takes `{"objects":[...]}` with an `operation_id` in the
+  envelope and returns `{"released":[...]}` echoing the objects. The source
+  retention sweep finishes a task's receipts when the whole task passes its
+  maximum age, then releases only objects that no unreleased receipt in that
+  repository names. The release is recorded as `releasing` before the call and
+  replayed with the same operation until confirmed. A receipt observed before
+  a release began or finished is refused, so the worker repeats the
+  missing-object request and uploads again.
+
+Executable peer and worker examples are in `lfs-checkpoint-peer.json`.
+`aq-delivery` `offer_source::lfs::tests` sends the socket requests through the
+client and replays the replies. `it_native`
+`native_offers::git_grant::source_inventories::lfs_checkpoints` runs the HTTP
+exchange against a disposable Git repository with
+`design/.gitattributes` (`*.bin filter=lfs diff=lfs merge=lfs -text`) and
+`design/brand logo.bin`, a revision 2 that is reverted, crash injection
+before and after central acceptance and persistence, staged candidates, a
+first LFS addition on a plain branch, shared-object release and cancellation.
+
 `workspaces::extensions::tests` pins issue/resume JSON, independent capabilities,
 substitution rejection, large inventories, chunked transfer, and disposable Git
 history. It constructs LFS pointer blobs directly and checks the asset bytes

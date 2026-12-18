@@ -125,6 +125,18 @@ async fn setup_feature_offer_with(
     primary_lfs: bool,
     enrolled: bool,
 ) -> (Prepared, Value) {
+    setup_sources(children, primary_lfs, enrolled, false).await
+}
+/// A writable LFS child beside a read-only source that also tracks LFS.
+async fn setup_read_only_lfs_offer() -> (Prepared, Value) {
+    setup_sources(true, true, true, true).await
+}
+async fn setup_sources(
+    children: bool,
+    primary_lfs: bool,
+    enrolled: bool,
+    read_only_lfs: bool,
+) -> (Prepared, Value) {
     let mut case = native_offer::setup_source_features().await;
     let primary = case.env.frozen.project.binding.repository_id;
     let primary_head = "a".repeat(40);
@@ -146,7 +158,13 @@ async fn setup_feature_offer_with(
             };
             sqlx::query("INSERT INTO task_workspace_sources(home_project_id,task_id,target_project_id,project_revision,repository_id,binding_generation,commit_oid,access,state) VALUES($1,$2,$3,1,$4,1,$5,$6,'approved')")
                 .bind(case.env.lineage.project_id).bind(case.env.lineage.task_id).bind(project).bind(repository).bind(&primary_head).bind(if child { "write" } else { "read" }).execute(&case.env.env.pool).await.unwrap();
-            install_inventory(&case, repository, &primary_head, vec![], child);
+            install_inventory(
+                &case,
+                repository,
+                &primary_head,
+                vec![],
+                child || read_only_lfs,
+            );
             if child {
                 links.push(json!({"repository_id":repository,"binding_generation":1,"submodule_v1":{"parent_repository_id":primary,"parent_commit":primary_head,"modules_blob_oid":"d".repeat(40),"path":"deps/shared","gitlink_oid":primary_head}}));
                 mapped.push(super::submodule_mappings::Child {
@@ -624,6 +642,9 @@ async fn capacity_wait_counts_cached_objects_once_and_each_checkout_path() {
     );
 }
 
+#[path = "source_inventories/lfs_checkpoints.rs"]
+mod lfs_checkpoints;
+
 fn repository_path(case: &Case) -> std::path::PathBuf {
     case.env
         .env
@@ -849,10 +870,20 @@ async fn checkpoint_exchanges_only_missing_objects_and_commits_verified_bytes() 
     let attempt = c.request.binding.attempt_id;
     let repository = descriptor["repository_id"].as_str().unwrap();
     let base = descriptor["checkout_head"].as_str().unwrap();
-    git(
-        fixture.path(),
-        &["commit", "--allow-empty", "-m", "candidate"],
-    );
+    // The candidate tracks the asset; the peer derives the range from Git.
+    std::fs::create_dir_all(fixture.path().join("design")).unwrap();
+    std::fs::write(
+        fixture.path().join("design/.gitattributes"),
+        "*.bin filter=lfs diff=lfs merge=lfs -text\n",
+    )
+    .unwrap();
+    std::fs::write(
+        fixture.path().join("design/brand logo.bin"),
+        native_offer::lfs_pointer(&native_offer::lfs_fixture_bytes()),
+    )
+    .unwrap();
+    git(fixture.path(), &["add", "-A"]);
+    git(fixture.path(), &["commit", "-m", "candidate"]);
     let head = git(fixture.path(), &["rev-parse", "HEAD"]);
     let task_ref = aq_delivery::commands::task_branch(case.env.lineage.task_id);
     git(

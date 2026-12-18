@@ -22,6 +22,27 @@ pub fn hold_source_bulk(state: &crate::AppState) -> tokio::sync::SemaphorePermit
         .unwrap()
 }
 
+/// The LFS acknowledgement gate a pushed result report passes before its
+/// task ref is confirmed: `(attempt, report, operation)` IDs and headers.
+#[cfg(feature = "test-support")]
+pub async fn lfs_require_pushed(
+    state: &crate::AppState,
+    node: &crate::worker_api::AuthenticatedNode,
+    report: (Uuid, Uuid, Uuid),
+    headers: &axum::http::HeaderMap,
+) -> Result<(), crate::error::AppError> {
+    crate::profiled_execution::git_grant::workspaces::extensions::checkpoint::require_pushed(
+        state, node, report, headers,
+    )
+    .await
+}
+
+/// One central LFS release pass of the source-retention sweep.
+#[cfg(feature = "test-support")]
+pub async fn lfs_collect(state: &crate::AppState) -> Result<usize, crate::error::AppError> {
+    crate::source_retention::lfs::collect(state).await
+}
+
 #[cfg(feature = "test-support")]
 tokio::task_local! { static STORE_PROFILE: u32; }
 
