@@ -130,6 +130,71 @@ async fn enrolled_docker_worker_gets_home_history_without_postgres_or_a_boot_map
 }
 
 #[tokio::test]
+async fn requested_branch_is_pinned_to_the_home_binding_and_fetch_is_scoped_to_the_offer() {
+    use aq_delivery::main_sync::{self, MainSync};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    let mut c = standard_worker().await;
+    c.labels
+        .lock()
+        .unwrap()
+        .push("git-branch:release/foo".into());
+    let binding = &c.env.frozen.project.binding;
+    let receipt = MainSync {
+        schema_version: 1,
+        project_id: c.env.lineage.project_id,
+        repository_id: binding.repository_id,
+        binding_generation: binding.repository_binding_generation,
+        reference: "refs/heads/release/foo".into(),
+        head: "b".repeat(40),
+        retention_handle: Uuid::new_v4(),
+        synced_at_ms: (c.env.env.state.clock)().timestamp_millis() as u64,
+    };
+    main_sync::record(&c.env.env.pool, &receipt, receipt.synced_at_ms)
+        .await
+        .unwrap();
+    let offer = workspace_successor_with_history(&mut c, true).await;
+    let attempt = offer.native.offered.offer.binding.attempt_id;
+
+    // A later sync does not extend this attempt's grant.
+    let next = MainSync {
+        head: "c".repeat(40),
+        retention_handle: Uuid::new_v4(),
+        synced_at_ms: receipt.synced_at_ms + 1,
+        ..receipt.clone()
+    };
+    main_sync::record(&c.env.env.pool, &next, next.synced_at_ms)
+        .await
+        .unwrap();
+    let (status, grant) = get_grant_with_history(&c, &c.env.env.credential, attempt, true).await;
+    assert_eq!(status, 200, "{grant}");
+    assert_eq!(grant["optional_history"], false);
+    assert_eq!(
+        grant["branches"],
+        json!({"requested/release/foo": {
+            "head": receipt.head, "retention_handle": receipt.retention_handle
+        }})
+    );
+
+    let request =
+        axum::http::Request::post(format!("/v1/git/{}/git-upload-pack", receipt.repository_id))
+            .header("authorization", format!("Bearer {}", c.env.env.credential))
+            .header("AQ-Attempt", attempt.to_string())
+            .header("AQ-Fetch-Retained", next.retention_handle.to_string())
+            .body(axum::body::Body::empty())
+            .unwrap();
+    let response = aq_server::build_worker_router(c.env.env.state.clone())
+        .oneshot(request)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 403);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let error: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(error["message"], "branch outside attempt grant");
+}
+
+#[tokio::test]
 async fn home_history_respects_task_opt_out() {
     let mut c = standard_worker().await;
     *c.metadata.lock().unwrap() = json!({USE_WORKSPACE_DEFAULTS: false});
