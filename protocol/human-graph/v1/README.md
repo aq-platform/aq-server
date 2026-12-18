@@ -122,6 +122,39 @@ AQ checks the response against the request before returning it: each label match
 
 The examples in [examples/work-label-progress](examples/work-label-progress) are the fixture shared with aq-graph and aq-dashboard (copied from aq-dashboard `contracts/proposed/work-label-progress` at `9f54a24754bd2d6359799df198098d597a1d3f95`): `tasks.json` holds the Graph rows and the story-point precedence cases, and `label-alpha.json`, `prefix-group.json` (`label_prefix=group:`) and `prefix-group-open.json` (with `open_only=true`) the responses. Graph's numbers serialize as integers there; AQ's percentages are floats (`40.0`), equal as JSON numbers.
 
+## Label durations
+
+`GET /api/human/work/label-durations?project_id=...&label=...` (command `task.label_durations`, CLI `aq task label-durations`) requires an Owner, as label progress does, and returns `human-work-label-durations-1`: for one exact label in one project, the work left and how long the label's completed tasks took, from the task state transitions Graph recorded. It is the input of the Work page's time-remaining estimate. The JSON Schema is [label-durations.schema.json](label-durations.schema.json); a client pins the `contract` value. A change of meaning or a removed field gets a new contract name (`-2`); fields may be added to version 1.
+
+| Parameter | Meaning |
+| --- | --- |
+| `project_id` | Required project UUID: one of the Owner's projects with a configured Graph. A project the Owner no longer has, before or after the Graph reads, is 409; a project without a configured Graph is 503. |
+| `label` | Required exact label, Graph's selector rule (1–128 UTF-8 bytes, no control characters, never trimmed or case folded). There is no prefix form. |
+
+Unknown or missing parameters are 400 and viewers 403, before Graph is asked.
+
+**Membership** is label progress's, in the project's one Graph workspace: every non-deleted task carrying the exact label, retired tasks included. AQ requires the Graph capability `nodes.label` and enumerates them with Graph's node list (`GET /v1/workspaces/{w}/nodes?kind=task&label=...&include_retired=true`, pages of 200). Every row must be a non-deleted task of that workspace carrying the label, each once; anything else is unavailable (503), as is a label with more than 2000 tasks.
+
+**Story points** follow label progress's precedence: exactly one distinct `sp:N` label with N in 1–1000, otherwise the native `aq:story_points` (1–1000), otherwise unestimated.
+
+**`remaining`** counts only non-terminal tasks, `draft` and `active`: `tasks`, `story_points` (their estimates summed) and `unestimated_tasks` (non-terminal tasks without an estimate). Completed and canceled tasks never count here, so `remaining.story_points` equals label progress's `story_points.draft + story_points.active` for the same label and project. A reopened task that is open again is remaining work and is not a sample.
+
+**Start and completion** come only from the lifecycle entries in the task's Graph history (`GET /v1/workspaces/{w}/nodes/{id}/history`, every page, up to 5 pages of 200 entries), ordered by sequence. `updated_at`, revisions, edges, attempts and results never supply a time.
+
+- A state change is a lifecycle entry `created` (`data.to`), `transitioned` (`data.to`) or `restored` (`data.task_state`); `deleted` entries are skipped.
+- **Completion** (`completed_at`) is the time of the newest state change, which must be a `created` or `transitioned` entry into `completed`.
+- **Start** (`started_at`) is the time of the first `created` or `transitioned` entry into `active` (the task was created active, or moved there). Time spent as a draft before it is not counted.
+- `duration_seconds` is `completed_at - started_at` in whole seconds; `active_seconds` is the time in `active` between them (for a reopened task, without the time it sat completed or in another state).
+- `reopened` is true when the task entered `completed` more than once. A reopened, completed task is measured from its first start to its final completion.
+
+A completed task that cannot be measured is counted in `completed.unmeasured`, by reason, and has no sample: `no_recorded_start` (no recorded entry into `active`, for example a task created completed or moved from draft straight to completed), `no_recorded_completion` (the newest state change is a restore, or there are no lifecycle entries), `history_truncated` (more than 5 history pages) and `unusable_history` (a lifecycle operation AQ cannot interpret, such as a legacy `set_task_state`, or a state change older than the one before it). Duplicate history sequences or a malformed entry make the read unavailable.
+
+**Samples and bounds.** At most 100 completed tasks are read. When the label has more, AQ reads the 100 most recently updated (`updated_at` only chooses which tasks are read, never a time) and counts the rest in `completed.not_read`. So `completed.tasks = measured + Σ unmeasured + not_read`, and `samples` (ordered by `completed_at`, then task ID) has `measured` entries `{task_id, story_points, started_at, completed_at, duration_seconds, active_seconds, reopened}`. Timestamps are RFC 3339 UTC with microseconds (`2026-11-02T10:20:00.000000Z`).
+
+**`aggregate`** is over the samples: `sample_count`; the date range `started_from` (earliest start), `completed_from` and `completed_to` (earliest and latest completion), each null without samples; `mean_duration_seconds` and `median_duration_seconds` (null without samples; the median of an even count is the mean of the middle two); and over the samples with an estimate, `estimated_sample_count`, `estimated_story_points`, `estimated_duration_seconds`, `estimated_active_seconds`, and `seconds_per_point` and `active_seconds_per_point` (the duration or active sums divided by the points; null without estimated samples). Unestimated samples count in the date range and the mean and median, not in the per-point values. AQ computes no estimate of its own: a client multiplies `remaining.story_points` by a per-point value and decides how to treat `remaining.unestimated_tasks`.
+
+The response for `?label=group%3Aalpha` over the fixture [examples/work-label-durations/tasks.json](examples/work-label-durations/tasks.json) (Graph rows and histories) is [examples/work-label-durations/label-alpha.json](examples/work-label-durations/label-alpha.json); aq-server's tests compare a read with it and check it against the schema. In that fixture task `…d0001` waited as a draft for an hour, `…d0002` was reopened, `…d0003` has no estimate and `…d0004` was created completed (`no_recorded_start`).
+
 ## Work view projections (G11 X8-X13)
 
 These additions serve the dashboard Work view. Counts are decimal strings.
