@@ -254,8 +254,10 @@ pub(crate) async fn freeze(
 ) -> Result<(), AppError> {
     if scope.requires_workspace || scope.extensions.has_resources() {
         if scope.read_only_git {
-            use aq_project_policy::workspace::{Requirement, Service};
             scope.evidence["read_only_git"] = Value::Bool(true);
+        }
+        if scope.hosted_postgres {
+            use aq_project_policy::workspace::{Requirement, Service};
             scope.evidence["task_needs"] = serde_json::json!([Requirement::Service {
                 service: Service::Postgres,
             }]);

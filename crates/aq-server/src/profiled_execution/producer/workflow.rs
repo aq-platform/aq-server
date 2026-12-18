@@ -1460,9 +1460,25 @@ async fn offers(
             .find(|r| r.revision == task)
             .map(|r| r.node["metadata"].clone())
             .ok_or_else(|| refused("ready task metadata missing"))?;
-        workspace.apply_project_defaults(&state.config.projects, policy.project_id, &metadata);
+        let git_enabled = enrolled
+            && state.source_retention.is_some()
+            && state
+                .config
+                .delivery
+                .as_ref()
+                .is_some_and(|d| d.git_http_socket.is_some());
+        let history_available = git_enabled
+            && supports_workspace
+            && runtime.backend_kind == Some(aq_selection::BackendKind::DockerLocal)
+            && modes.contains(&aq_selection::ConfinementMode::Container.capability());
+        workspace.apply_project_defaults(
+            &state.config.projects,
+            policy.project_id,
+            &metadata,
+            history_available,
+        );
         #[cfg(feature = "project_environments")]
-        if workspace.read_only_git {
+        if workspace.hosted_postgres {
             let environment = crate::task_workspace_resume::hosted_environment(
                 &record.binding.allowed_environments,
                 &metadata,
@@ -1490,19 +1506,10 @@ async fn offers(
                 continue;
             }
         }
-        let hosted_workspace_enabled = cfg!(feature = "project_environments")
-            && enrolled
-            && state.source_retention.is_some()
-            && state
-                .config
-                .delivery
-                .as_ref()
-                .is_some_and(|d| d.git_http_socket.is_some());
-        if workspace.read_only_git
+        let hosted_workspace_enabled = cfg!(feature = "project_environments") && git_enabled;
+        if workspace.hosted_postgres
             && (!hosted_workspace_enabled
-                || !supports_workspace
-                || runtime.backend_kind != Some(aq_selection::BackendKind::DockerLocal)
-                || !modes.contains(&aq_selection::ConfinementMode::Container.capability())
+                || !history_available
                 || state
                     .config
                     .projects
