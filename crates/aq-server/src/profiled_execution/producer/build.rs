@@ -398,32 +398,6 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         &source_operation,
         &canonical(&(decision.decision_id, node, generation))?,
     );
-<<<<<<< HEAD
-=======
-    // The persisted grant and the review requirement are published together.
-    let git = if enrolled {
-        #[cfg(feature = "research_loops")]
-        if let Some(base_task) = aq_research::base::Origin::from_observation(&source.bytes)
-            .and_then(|base| base.pushed_from)
-        {
-            let retention = state
-                .source_retention
-                .as_ref()
-                .ok_or_else(|| refused("source retention unavailable"))?;
-            let current = aq_delivery::git_grant::base_task_ref_matches(
-                &retention.config.git_socket,
-                &source.admission,
-                base_task,
-            )
-            .await;
-            if !matches!(current, Ok(true)) {
-                return Err(refused("research base task ref unavailable or moved"));
-            }
-        }
-        Some(super::super::git_grant::offer(state, &source, task.task_id, attempt_id).await?)
-    } else {
-        None
-    };
     let ready_node = ready
         .items
         .iter()
@@ -453,24 +427,6 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         }
     };
     workspace.history.optional_history = optional_history;
-    {
-        let sources: Vec<super::super::git_grant::workspaces::Source> =
-            serde_json::from_value(workspace.evidence["sources"].clone())
-                .map_err(|_| refused("workspace source identities"))?;
-        workspace.extensions = super::super::git_grant::workspaces::extensions::discover(
-            state,
-            &source,
-            git.as_ref(),
-            &sources,
-            generation as i64,
-            task.task_id,
-        )
-        .await?;
-        if workspace.extensions.has_resources() {
-            workspace.requires_workspace = true;
-        }
-    }
->>>>>>> refs/remotes/central/main
     let policy_retry_pin = if let Some((input, pin)) = &compiled.policy_retry {
         if git
             .as_ref()
