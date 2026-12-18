@@ -901,6 +901,50 @@ async fn work_hold_holds_a_result_until_a_later_decision() {
 }
 
 #[tokio::test]
+async fn extended_hold_does_not_hide_unattended_work_and_expires_at_its_deadline() {
+    let h = delivery(false).await;
+    h.activated().await;
+    let project = h.scope.project_id;
+    let (task, p) = h.stopped(project, "failed");
+    let (other, q) = h.stopped(project, "failed");
+    h.asked().await;
+    for (id, task, report) in [
+        ("hold-x", task, p.result_id),
+        ("hold-y", other, q.result_id),
+    ] {
+        assert_eq!(
+            h.run(id, "work.hold", hold(task, report, "checks_failed"))
+                .await,
+            empty("held")
+        );
+    }
+    let pool = h.pool().await;
+    let interval = aq_role_settings::delivery_limits(&pool)
+        .await
+        .unwrap()
+        .0
+        .hold_followup_interval_ms as i64;
+    sqlx::query("INSERT INTO task_hold_extensions
+       (attempt_id,operation_id,project_id,task_id,result_id,actor,reason,next_action,recorded_at_ms,expires_at_ms)
+       SELECT $1,$2,$3,task_id,result_id,'{}','diagnosis','reproduce',decided_at_ms,decided_at_ms+$4 FROM delivery_decisions WHERE result_id=$5")
+        .bind(p.attempt_id).bind(Uuid::new_v4()).bind(project).bind(2*interval).bind(p.result_id)
+        .execute(&pool).await.unwrap();
+    h.answers(Settled::Returned);
+    h.later(interval);
+    h.asked().await;
+    assert_eq!(h.settled(), [("hold_expired".to_owned(), q.result_id)]);
+    h.later(interval - 1);
+    h.asked().await;
+    assert_eq!(h.settled().len(), 1);
+    h.later(1);
+    h.asked().await;
+    assert_eq!(
+        h.settled().last(),
+        Some(&("hold_expired".to_owned(), p.result_id))
+    );
+}
+
+#[tokio::test]
 async fn a_hold_expires_and_its_task_returns_to_an_agent_on_current_main() {
     let h = delivery(false).await;
     h.activated().await;
@@ -1149,6 +1193,8 @@ async fn held_result_notice_identifies_the_work_that_needs_attention() {
         assert!(body.contains(&id.to_string()), "{body}");
     }
     assert!(body.contains("policy") && body.contains("Delivery requires attention."));
+    assert_eq!(body.matches("task.hold.extend").count(), 1);
+    assert!(body.contains("Own resolution") && body.contains("next_action"));
     assert!(body.contains("Recorded outcome: failed.") && body.contains("task.work"));
     assert!(
         body.contains(&format!("Retained head: {}", "a".repeat(40)))
