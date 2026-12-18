@@ -5404,6 +5404,36 @@ mod delivery {
             }
         }
 
+        #[tokio::test]
+        async fn version_hook_requires_project_opt_in_even_for_a_direct_command() {
+            let (h, fake) = harness().await;
+            let steps = Steps::new(&h, &fake).await;
+            let forge = MigrationForge::new();
+            *fake.remote.lock().unwrap() = Some(forge.remote());
+            forge.write(
+                ".aq/prepare-versions.py",
+                r#"import sys
+from pathlib import Path
+if '--check' in sys.argv:
+    sys.exit(int(not Path('prepared').exists()))
+Path('prepared').write_text('ready')
+"#,
+            );
+            forge.commit_to("add version tool", "main");
+            let task = Uuid::new_v4();
+            let head = forge.result(task, "feature.txt", "work");
+            const COMMAND: &str = "branch.renumber_migrations";
+            let no_opt_in = steps.run_at(task, &head, COMMAND, 0).await.unwrap();
+            assert_eq!(no_opt_in.outcome, "passed");
+            assert_eq!(forge.head(task), head);
+            sqlx::query("INSERT INTO scoped_playbook_settings(key,value,revision) VALUES ($1,'true'::jsonb,1) ON CONFLICT (key) DO UPDATE SET value=excluded.value")
+                .bind(format!("project.{}.delivery.renumber_migrations",h.scope.project_id))
+                .execute(&steps.pool).await.unwrap();
+            let opted_in = steps.run_at(task, &head, COMMAND, 0).await.unwrap();
+            assert_eq!(opted_in.outcome, "published");
+            assert_eq!(opted_in.output["head"], forge.head(task));
+        }
+
         /// Task e8fd200b: two results add migration 3. After the first merges,
         /// the second is renumbered on its forge branch by
         /// `branch.renumber_migrations`, its checks pass on the renumbered head

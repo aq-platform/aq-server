@@ -244,6 +244,7 @@ impl FrozenCommand<'_> {
         Some(
             delivery
                 .branch_renumber_migrations(RenumberScope {
+                    version_tool_enabled: self.request["version_tool_enabled"] == true,
                     branch: TaskOperation::new(self.operation, target, task),
                     accepted,
                     now_ms,

@@ -21,7 +21,7 @@ fn earlier(mock: &Mock, names: &[&str], more: bool) {
     mock.reply(
         200,
         vec![],
-        json!({"data":{"repository":{"mergeQueue":{"entries":{
+        json!({"data":{"repository":{"ref":{"target":{"oid":sha('d')}},"mergeQueue":{"entries":{
             "nodes":[{"pullRequest":{"headRefOid":sha('b')}}],
             "pageInfo":{"hasNextPage":more,"endCursor":"cursor"}
         }}}}}),
@@ -55,4 +55,31 @@ async fn waits_before_dispatch_then_can_enqueue_when_the_other_pr_leaves() {
     assert!(matches!(merge(&delivery, false, 0).await, Step::Retry(_)));
     let calls = graphql_bodies(&mock);
     assert_eq!(calls.last().unwrap()["variables"]["head"], sha('a'));
+}
+
+#[tokio::test]
+async fn rechecks_order_when_the_prior_pr_has_just_merged_and_the_queue_is_empty() {
+    let git = FakeGit::start(healthy);
+    let (delivery, mock) = delivery(&git).await;
+    mock.scripted_catalog
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    candidate(&mock);
+    mock.reply(
+        200,
+        vec![],
+        json!({"data":{"repository":{
+            "ref":{"target":{"oid":sha('e')}},
+            "mergeQueue":{"entries":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}
+        }}}),
+    );
+    assert!(matches!(merge(&delivery, false, 0).await, Step::Retry(_)));
+    let reads = graphql_bodies(&mock);
+    assert_eq!(reads.len(), 2);
+    assert_eq!(reads[1]["variables"]["target"], "refs/heads/main");
+    assert!(
+        !reads[1]["query"]
+            .as_str()
+            .unwrap()
+            .contains("enqueuePullRequest")
+    );
 }

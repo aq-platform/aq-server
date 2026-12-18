@@ -87,7 +87,7 @@ impl Session<'_> {
         }
         if next > first
             && let Some(branch) = queue_branch
-            && self.earlier_migration(repo, branch, first).await?
+            && self.migration_pending(repo, branch, base, first).await?
         {
             return Ok(Some(MergeOutcome::EnqueueDeferred));
         }
@@ -96,14 +96,16 @@ impl Session<'_> {
 
     // Only new, correctly numbered migrations need this read. The queue is
     // the ordering authority. No reservations survive a dequeue or restart.
-    async fn earlier_migration(
+    async fn migration_pending(
         &self,
         repo: &GitHubRepository,
         branch: &str,
+        base: &str,
         first: u32,
     ) -> GitHubResult<bool> {
-        const QUERY: &str = r#"query($owner:String!,$name:String!,$branch:String!,$after:String){
+        const QUERY: &str = r#"query($owner:String!,$name:String!,$branch:String!,$target:String!,$after:String){
             repository(owner:$owner,name:$name){
+                ref(qualifiedName:$target){target{oid}}
                 mergeQueue(branch:$branch){entries(first:100,after:$after){
                     nodes{pullRequest{headRefOid}} pageInfo{hasNextPage endCursor}
                 }}
@@ -116,10 +118,19 @@ impl Session<'_> {
                 .graphql(
                     QUERY,
                     json!({
-                        "owner":repo.owner,"name":repo.name,"branch":branch,"after":after
+                        "owner":repo.owner,"name":repo.name,"branch":branch,"after":after,
+                        "target":format!("refs/heads/{branch}")
                     }),
                 )
                 .await?;
+            // A preceding PR can land between the initial tip lookup and this
+            // queue read. An empty queue then says nothing about the old tip.
+            let tip = page["repository"]["ref"]["target"]["oid"]
+                .as_str()
+                .ok_or_else(incomplete)?;
+            if tip != base {
+                return Ok(true);
+            }
             let entries = &page["repository"]["mergeQueue"]["entries"];
             for entry in entries["nodes"].as_array().ok_or_else(incomplete)? {
                 // The group's head includes other changes. Inspect the actual PR.

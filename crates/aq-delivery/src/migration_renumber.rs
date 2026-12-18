@@ -56,6 +56,8 @@ impl std::fmt::Debug for ForgeRemote {
 /// One renumbering of `branch` (a full ref, `refs/heads/aq/<task>`).
 pub struct RenumberJob<'a> {
     pub remote: &'a ForgeRemote,
+    /// Explicit per-project permission to run the general version hook.
+    pub version_tool_enabled: bool,
     pub branch: &'a str,
     /// The default branch, a short name (`main`).
     pub default_branch: &'a str,
@@ -327,6 +329,9 @@ impl Scratch<'_> {
     /// Read scripts only from the pinned target, outside the candidate tree.
     /// Probe the tree rather than treating a failed fetch as an absent hook.
     async fn preparation_scripts(&self, main: &str) -> Result<&'static [&'static str]> {
+        if !self.job.version_tool_enabled {
+            return Ok(&[RENUMBER_SCRIPT, CATALOG_SCRIPT]);
+        }
         let files = self
             .git(
                 &self.work,

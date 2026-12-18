@@ -182,6 +182,7 @@ impl Forge {
         let remote = self.remote();
         renumber(
             &RenumberJob {
+                version_tool_enabled: true,
                 remote: &remote,
                 branch,
                 default_branch: "main",

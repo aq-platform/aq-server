@@ -140,7 +140,7 @@ async fn delivery_refuses_migrations_that_collide_with_main_or_break_catalog_ord
             mock.reply(
                 200,
                 vec![],
-                json!({"data":{"repository":{"mergeQueue":{"entries":{
+                json!({"data":{"repository":{"ref":{"target":{"oid":sha('d')}},"mergeQueue":{"entries":{
                     "nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}
                 }}}}}),
             );
