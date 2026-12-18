@@ -47,12 +47,36 @@ fn child(repository: Repository, head: &str) -> Value {
         "submodule_v1":{"parent_repository_id":repo(10).id,"parent_commit":"a".repeat(40),
         "modules_blob_oid":"c".repeat(40),"path":"deps/shared","gitlink_oid":head}})
 }
+/// Children as an owner mapping resolves them: the peer's stated child
+/// repository names the mapped project here.
+fn mapped(primary: &Option<Inventory>, sources: &[Source]) -> Vec<super::super::submodules::Child> {
+    primary
+        .iter()
+        .flat_map(|i| &i.submodules)
+        .map(|c| {
+            let repository = c.repository_id.unwrap();
+            super::super::submodules::Child {
+                mapping_id: Uuid::from_u128(77),
+                target_project_id: sources
+                    .iter()
+                    .find(|s| s.repository_id == repository)
+                    .map_or(Uuid::from_u128(999), |s| s.target_project_id),
+                project_revision: 3,
+                repository_id: repository,
+                binding_generation: c.binding_generation.unwrap() as i64,
+                declaration_sha256: "0".repeat(64),
+                link: c.link.clone(),
+            }
+        })
+        .collect()
+}
 fn initial_plan(primary: Option<Inventory>, sources: &[Source]) -> Result<Plan, AppError> {
     let heads = sources
         .iter()
         .map(|s| (s.target_project_id, s.commit_oid.clone()))
         .collect();
-    super::primary_plan(primary, sources, &heads)
+    let children = mapped(&primary, sources);
+    super::primary_plan(primary, &children, sources, &heads)
 }
 fn wire(plan: &Plan, sources: &[Source], resumed: bool) -> Value {
     let workspaces = sources
@@ -615,7 +639,8 @@ fn writable_child_resume_matches_the_verified_checkout_head_and_keeps_approval()
     );
     let primary = inventory(&reply, repo(10), &"a".repeat(40)).unwrap();
     let heads = BTreeMap::from([(s.target_project_id, resumed.clone())]);
-    let plan = super::primary_plan(primary, std::slice::from_ref(&s), &heads).unwrap();
+    let children = mapped(&primary, std::slice::from_ref(&s));
+    let plan = super::primary_plan(primary, &children, std::slice::from_ref(&s), &heads).unwrap();
     assert_eq!(
         plan.siblings[&s.target_project_id]
             .submodule_v1
@@ -626,4 +651,104 @@ fn writable_child_resume_matches_the_verified_checkout_head_and_keeps_approval()
     );
     assert_eq!(s.access, "write");
     assert!(initial_plan(inventory(&reply, repo(10), &"a".repeat(40)).unwrap(), &[s]).is_err());
+}
+
+/// A returned branch merges main. Main adding a gitlink, changing the
+/// declarations or adding an LFS rule makes a plan for the lease stale;
+/// anything the lease already covers does not.
+#[test]
+fn merge_from_main_guard_detects_new_gitlinks_declarations_and_lfs_rules() {
+    let lease_head = "b".repeat(40);
+    let main_head = "a".repeat(40);
+    let with = |head: &str, links: Vec<Value>, lfs_on: bool, modules: Option<&str>| {
+        let mut reply = inspection(repo(10), head, lfs_on.then(|| lfs(repo(10), head)), links);
+        if let Some(blob) = modules {
+            reply["source_inventory_v1"]["modules_v1"] = json!({"blob_oid":blob,"text":""});
+        }
+        inventory(&reply, repo(10), head).unwrap().unwrap()
+    };
+    let link = |head: &str, gitlink: &str| {
+        let mut c = child(repo(11), gitlink);
+        c["submodule_v1"]["parent_commit"] = json!(head);
+        c
+    };
+    let plain_lease = with(&lease_head, vec![], false, None);
+    let plain_main = with(&main_head, vec![], false, None);
+    assert_eq!(
+        introduced(Some(&plain_main), Some(&plain_lease)),
+        Introduced::Nothing
+    );
+    assert_eq!(introduced(None, Some(&plain_lease)), Introduced::Nothing);
+    // Main introduces a gitlink the lease lacks.
+    let blob = "c".repeat(40);
+    let main_link = with(
+        &main_head,
+        vec![link(&main_head, &"e".repeat(40))],
+        false,
+        Some(&blob),
+    );
+    assert_eq!(
+        introduced(Some(&main_link), Some(&plain_lease)),
+        Introduced::Requirements
+    );
+    // The lease already pins the same child at the same commit.
+    let lease_link = with(
+        &lease_head,
+        vec![link(&lease_head, &"e".repeat(40))],
+        false,
+        Some(&blob),
+    );
+    assert_eq!(
+        introduced(Some(&main_link), Some(&lease_link)),
+        Introduced::Nothing
+    );
+    // Main moves the pin, or changes the declarations.
+    let moved = with(
+        &main_head,
+        vec![link(&main_head, &"f".repeat(40))],
+        false,
+        Some(&blob),
+    );
+    assert_eq!(
+        introduced(Some(&moved), Some(&lease_link)),
+        Introduced::Requirements
+    );
+    let redeclared = with(
+        &main_head,
+        vec![link(&main_head, &"e".repeat(40))],
+        false,
+        Some(&"9".repeat(40)),
+    );
+    assert_eq!(
+        introduced(Some(&redeclared), Some(&lease_link)),
+        Introduced::Requirements
+    );
+    // Main introduces an LFS rule; both with LFS compare manifests.
+    let main_lfs = with(&main_head, vec![], true, None);
+    assert_eq!(
+        introduced(Some(&main_lfs), Some(&plain_lease)),
+        Introduced::Requirements
+    );
+    let lease_lfs = with(&lease_head, vec![], true, None);
+    assert_eq!(
+        introduced(Some(&main_lfs), Some(&lease_lfs)),
+        Introduced::CompareLfs
+    );
+    assert_eq!(
+        introduced(Some(&plain_main), Some(&lease_lfs)),
+        Introduced::Nothing
+    );
+    // The guard is fence-only: never on the wire, and old fences still load.
+    let plan = Plan {
+        merge_v1: Some(MergeGuard {
+            lease: lease_head.clone(),
+            main: main_head.clone(),
+        }),
+        ..Default::default()
+    };
+    assert!(plan.has_resources());
+    assert!(plan.required().is_empty());
+    assert!(wire(&plan, &[], false).get("merge_v1").is_none());
+    let old: Plan = serde_json::from_value(json!({})).unwrap();
+    assert_eq!(old.merge_v1, None);
 }
