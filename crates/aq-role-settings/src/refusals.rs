@@ -94,6 +94,19 @@ pub enum OfferRefusal {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         additional_needs: Vec<String>,
     },
+    /// A direct child source of the parent commit cannot be mounted. Names
+    /// the literal parent path, the exact gitlink, the responsible source and
+    /// service, and the next action. `recorded_at_ms` is the last change: an
+    /// unchanged refusal is not recorded again.
+    SubmoduleSource {
+        cause: String,
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        required_oid: Option<String>,
+        source: String,
+        service: String,
+        action: String,
+    },
     /// The offer needs more than one slot of node `node_id` provides.
     SlotResourcesShort {
         node_id: Uuid,
@@ -336,6 +349,7 @@ impl OfferRefusal {
             #[cfg(feature = "project_environments")]
             Self::NoNodeHasEnvironment { .. } => "no_node_has_environment",
             Self::SlotResourcesShort { .. } => "slot_resources_short",
+            Self::SubmoduleSource { .. } => "submodule_source",
         }
     }
     /// Which of the two limits is the one exceeded.
@@ -420,6 +434,20 @@ impl OfferRefusal {
             #[cfg(feature = "project_environments")]
             Self::NoNodeHasEnvironment { environment, .. } => format!(
                 "AQ does not offer this task yet: no node lists environment `{environment}` in its inventory. It is offered once a node can run that environment."
+            ),
+            Self::SubmoduleSource {
+                cause,
+                path,
+                required_oid,
+                source,
+                service,
+                action,
+            } => format!(
+                "AQ does not offer this task: child source `{path}`{} is blocked ({cause}) at {source}. Responsible: {service}. Next: {action} AQ rechecks the task when the configuration changes.",
+                required_oid
+                    .as_deref()
+                    .map(|oid| format!(" at {oid}"))
+                    .unwrap_or_default()
             ),
             Self::SlotResourcesShort {
                 node_id,
@@ -578,7 +606,7 @@ pub async fn clear_after_compose(pool: &PgPool, task: Uuid) {
 }
 
 async fn clear_matching(pool: &PgPool, task: Uuid, include_ancestry: bool) {
-    let cleared = sqlx::query("DELETE FROM task_offer_refusals WHERE task_id=$1 AND ($2 OR refusal->>'code' NOT IN ('delivery_ancestry_wait','slot_resources_short','source_observation','hosted_workspace_capacity_unavailable'))")
+    let cleared = sqlx::query("DELETE FROM task_offer_refusals WHERE task_id=$1 AND ($2 OR refusal->>'code' NOT IN ('delivery_ancestry_wait','slot_resources_short','source_observation','hosted_workspace_capacity_unavailable','submodule_source'))")
         .bind(task)
         .bind(include_ancestry)
         .execute(pool)

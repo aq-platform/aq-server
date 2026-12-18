@@ -19,11 +19,11 @@ use std::sync::Arc;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-struct Prepared {
-    case: Case,
-    request: Prepare,
+pub(super) struct Prepared {
+    pub(super) case: Case,
+    pub(super) request: Prepare,
 }
-async fn auth(c: &Prepared) -> AuthenticatedNode {
+pub(super) async fn auth(c: &Prepared) -> AuthenticatedNode {
     let mut headers = axum::http::HeaderMap::new();
     headers.insert(
         "authorization",
@@ -35,11 +35,13 @@ async fn auth(c: &Prepared) -> AuthenticatedNode {
         .await
         .unwrap()
 }
-async fn setup_from(mut case: Case, offer: NativeOffer) -> Prepared {
+pub(super) async fn setup_from(mut case: Case, offer: NativeOffer) -> Prepared {
     let (_, _, request, _) = native_offer::prepare_request(&mut case, &offer).await;
     Prepared { case, request }
 }
-async fn grant(c: &Prepared) -> Result<InitialGrantDelivery, aq_server::error::AppError> {
+pub(super) async fn grant(
+    c: &Prepared,
+) -> Result<InitialGrantDelivery, aq_server::error::AppError> {
     initial_grant::prepare(
         &c.case.env.env.state,
         &auth(c).await,
@@ -48,7 +50,7 @@ async fn grant(c: &Prepared) -> Result<InitialGrantDelivery, aq_server::error::A
     )
     .await
 }
-async fn ungranted(c: &Prepared) {
+pub(super) async fn ungranted(c: &Prepared) {
     let hot: Value =
         sqlx::query_scalar("SELECT state FROM profiled_authority_hot WHERE attempt_id=$1")
             .bind(c.request.binding.attempt_id)
@@ -58,7 +60,7 @@ async fn ungranted(c: &Prepared) {
     assert_eq!(hot["status"], "preparing");
     assert!(hot["grant"].is_null());
 }
-async fn get(case: &Case, path: &str) -> (u16, Vec<u8>) {
+pub(super) async fn get(case: &Case, path: &str) -> (u16, Vec<u8>) {
     let response = aq_server::build_worker_router(case.env.env.state.clone())
         .oneshot(
             Request::get(path)
@@ -115,24 +117,53 @@ async fn setup_feature_offer_with(
     let primary = case.env.frozen.project.binding.repository_id;
     let primary_head = "a".repeat(40);
     let mut links = Vec::new();
+    let mut mapped = Vec::new();
     if children {
         // Distinct disposable projects/repositories; ordinary read-only source
         // remains a sibling view beside the direct registered child.
         for child in [true, false] {
-            let project = Uuid::new_v4();
-            let repository = Uuid::new_v4();
-            sqlx::query("INSERT INTO project_execution_bindings(project_id,revision,binding,validated_at_ms,binding_observation) VALUES($1,1,jsonb_build_object('enabled',true,'repository_id',$2::text,'repository_binding_generation',1),1,'{}')")
-                .bind(project).bind(repository.to_string()).execute(&case.env.env.pool).await.unwrap();
+            // The direct child is a registered project whose binding shares
+            // read access with the parent; its path is mapped below.
+            let (project, repository) = if child {
+                super::submodule_mappings::register_child(&case, true).await
+            } else {
+                let (project, repository) = (Uuid::new_v4(), Uuid::new_v4());
+                sqlx::query("INSERT INTO project_execution_bindings(project_id,revision,binding,validated_at_ms,binding_observation) VALUES($1,1,jsonb_build_object('enabled',true,'repository_id',$2::text,'repository_binding_generation',1),1,'{}')")
+                    .bind(project).bind(repository.to_string()).execute(&case.env.env.pool).await.unwrap();
+                (project, repository)
+            };
             sqlx::query("INSERT INTO task_workspace_sources(home_project_id,task_id,target_project_id,project_revision,repository_id,binding_generation,commit_oid,access,state) VALUES($1,$2,$3,1,$4,1,$5,$6,'approved')")
                 .bind(case.env.lineage.project_id).bind(case.env.lineage.task_id).bind(project).bind(repository).bind(&primary_head).bind(if child { "write" } else { "read" }).execute(&case.env.env.pool).await.unwrap();
             install_inventory(&case, repository, &primary_head, vec![], child);
             if child {
                 links.push(json!({"repository_id":repository,"binding_generation":1,"submodule_v1":{"parent_repository_id":primary,"parent_commit":primary_head,"modules_blob_oid":"d".repeat(40),"path":"deps/shared","gitlink_oid":primary_head}}));
+                mapped.push(super::submodule_mappings::Child {
+                    project,
+                    repository,
+                    path: "deps/shared".into(),
+                    oid: primary_head.clone(),
+                });
             }
         }
     }
     let descriptor =
         install_inventory(&case, primary, &primary_head, links, primary_lfs).unwrap_or(Value::Null);
+    if !mapped.is_empty() {
+        // The committed .gitmodules declares the gitlink; the owner maps it.
+        let text = "[submodule \"shared\"]\n\tpath = deps/shared\n\turl = ../shared\n";
+        let blob = super::submodule_mappings::blob(text.as_bytes());
+        {
+            let mut inventories = case.source_inventories.lock().unwrap();
+            let parent = inventories
+                .get_mut(&(primary, primary_head.clone()))
+                .unwrap();
+            parent["modules_v1"] = json!({"blob_oid":blob,"text":text});
+            for link in parent["submodules"].as_array_mut().unwrap() {
+                link["submodule_v1"]["modules_blob_oid"] = json!(blob);
+            }
+        }
+        super::submodule_mappings::map_all(&case, &primary_head, &mapped).await;
+    }
     Arc::make_mut(&mut case.env.env.state.config).delivery =
         Some(aq_delivery::github::DeliveryConfig {
             git_http_socket: Some(case.env.env._dir.path().join("unused-http.sock")),
