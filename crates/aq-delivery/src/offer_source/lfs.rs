@@ -194,7 +194,7 @@ pub struct Checkpoint {
     pub head: String,
 }
 
-#[derive(Clone, Deserialize, serde::Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ObjectId {
     pub sha256: String,
@@ -206,15 +206,38 @@ pub struct ObjectId {
 struct Missing {
     checkpoint: Value,
     missing: Vec<ObjectId>,
+    objects: Vec<ObjectId>,
+}
+
+/// What one exact candidate range needs centrally. `objects` is every LFS
+/// object named by any commit of `base..head` (intermediate revisions
+/// included); `missing` is the subset central storage does not hold verified.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Coverage {
+    pub missing: Vec<ObjectId>,
+    pub objects: Vec<ObjectId>,
+}
+
+fn unique(objects: &[ObjectId]) -> Option<std::collections::BTreeMap<&str, u64>> {
+    let mut seen = std::collections::BTreeMap::new();
+    for o in objects {
+        if !digest(&o.sha256)
+            || o.size > i64::MAX as u64
+            || seen.insert(o.sha256.as_str(), o.size).is_some()
+        {
+            return None;
+        }
+    }
+    Some(seen)
 }
 
 /// The peer walks the whole candidate range and verifies any cached content.
 /// Its missing list is scoped to the existing checkpoint operation.
-pub async fn missing(
+pub async fn coverage(
     socket: &Path,
     repo: Repository,
     checkpoint: &Checkpoint,
-) -> Result<Vec<ObjectId>, ReadError> {
+) -> Result<Coverage, ReadError> {
     let expected = serde_json::to_value(checkpoint).map_err(|_| ReadError::Failed)?;
     let reply = read(
         socket,
@@ -224,16 +247,80 @@ pub async fn missing(
     )
     .await?;
     let reply: Missing = serde_json::from_value(reply).map_err(|_| ReadError::Failed)?;
-    let mut seen = std::collections::BTreeSet::new();
-    if reply.checkpoint != expected
-        || reply
-            .missing
-            .iter()
-            .any(|o| !digest(&o.sha256) || !seen.insert(&o.sha256))
+    if reply.checkpoint != expected {
+        return Err(ReadError::Failed);
+    }
+    let (Some(missing), Some(objects)) = (unique(&reply.missing), unique(&reply.objects)) else {
+        return Err(ReadError::Failed);
+    };
+    if missing
+        .iter()
+        .any(|(sha256, size)| objects.get(sha256) != Some(size))
     {
         return Err(ReadError::Failed);
     }
-    Ok(reply.missing)
+    let mut coverage = Coverage {
+        missing: reply.missing,
+        objects: reply.objects,
+    };
+    coverage.missing.sort();
+    coverage.objects.sort();
+    Ok(coverage)
+}
+
+/// The missing part of [`coverage`].
+pub async fn missing(
+    socket: &Path,
+    repo: Repository,
+    checkpoint: &Checkpoint,
+) -> Result<Vec<ObjectId>, ReadError> {
+    Ok(coverage(socket, repo, checkpoint).await?.missing)
+}
+
+/// Release central copies that no retained AQ consumer references. The
+/// operation ID makes a replay after a lost reply the same release.
+pub async fn release(
+    socket: &Path,
+    repo: Repository,
+    operation_id: Uuid,
+    objects: &[ObjectId],
+) -> Result<(), ReadError> {
+    let request_id = json!(format!("profiled-lfs-release-{operation_id}"));
+    let request = json!({
+        "protocol_version":1,"request_id":request_id,"operation":"source.lfs_release",
+        "repository_id":repo.id,"expected_binding_generation":repo.generation,
+        "operation_id":operation_id,"params":{"objects":objects},"deadline_ms":5000
+    });
+    let reply = tokio::time::timeout(OBJECT_IDLE, async {
+        let mut stream = UnixStream::connect(socket)
+            .await
+            .map_err(|_| ReadError::Unreachable)?;
+        let mut frame = serde_json::to_vec(&request).map_err(|_| ReadError::Failed)?;
+        frame.push(b'\n');
+        stream
+            .write_all(&frame)
+            .await
+            .map_err(|_| ReadError::Failed)?;
+        frame.clear();
+        BufReader::new(stream)
+            .take(1024 * 1024 + 1)
+            .read_until(b'\n', &mut frame)
+            .await
+            .map_err(|_| ReadError::Failed)?;
+        if frame.len() > 1024 * 1024 || frame.last() != Some(&b'\n') {
+            return Err(ReadError::Failed);
+        }
+        serde_json::from_slice::<Value>(&frame).map_err(|_| ReadError::Failed)
+    })
+    .await
+    .map_err(|_| ReadError::Failed)??;
+    if !crate::source_transport::successful_reply(&reply, &request_id)
+        || reply["operation_id"] != json!(operation_id)
+        || reply["result"]["released"] != json!(objects)
+    {
+        return Err(ReadError::Failed);
+    }
+    Ok(())
 }
 
 pub struct Upload {
@@ -374,4 +461,145 @@ pub async fn open(
     })
     .await
     .map_err(|_| ReadError::Failed)?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    const EXAMPLES: &str =
+        include_str!("../../../aq-server/tests/contracts/lfs-checkpoint-peer.json");
+
+    fn example(name: &str) -> (Value, Value) {
+        let doc: Value = serde_json::from_str(EXAMPLES).unwrap();
+        let item = doc["socket"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == name)
+            .unwrap()
+            .clone();
+        (item["request"].clone(), item["reply"].clone())
+    }
+
+    /// The request line (without `request_id`) and raw body a peer received.
+    type Seen = Arc<Mutex<Option<(Value, Vec<u8>)>>>;
+
+    /// Replays the example reply once and records the request line and body.
+    fn peer(path: &Path, reply: Value, body: usize) -> (Seen, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::UnixListener::bind(path).unwrap();
+        let seen = Arc::new(Mutex::new(None));
+        let record = seen.clone();
+        let task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = Vec::new();
+            reader.read_until(b'\n', &mut line).await.unwrap();
+            let mut request: Value = serde_json::from_slice(&line).unwrap();
+            let mut bytes = vec![0; body];
+            reader.read_exact(&mut bytes).await.unwrap();
+            let mut answer = reply;
+            answer["request_id"] = request["request_id"].clone();
+            request.as_object_mut().unwrap().remove("request_id");
+            *record.lock().unwrap() = Some((request, bytes));
+            let mut frame = serde_json::to_vec(&answer).unwrap();
+            frame.push(b'\n');
+            reader.into_inner().write_all(&frame).await.unwrap();
+        });
+        (seen, task)
+    }
+
+    fn scope(request: &Value) -> (Repository, Checkpoint) {
+        let c = &request["params"]["checkpoint"];
+        (
+            Repository {
+                id: serde_json::from_value(request["repository_id"].clone()).unwrap(),
+                generation: 1,
+            },
+            Checkpoint {
+                attempt_id: serde_json::from_value(c["attempt_id"].clone()).unwrap(),
+                operation_id: serde_json::from_value(c["operation_id"].clone()).unwrap(),
+                task_ref: c["task_ref"].as_str().unwrap().into(),
+                base: c["base"].as_str().unwrap().into(),
+                head: c["head"].as_str().unwrap().into(),
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn checkpoint_coverage_example_round_trips_and_rejects_inconsistent_replies() {
+        let dir = tempfile::tempdir().unwrap();
+        let (request, reply) = example("checkpoint coverage");
+        let (repo, checkpoint) = scope(&request);
+        let socket = dir.path().join("ok.sock");
+        let (seen, task) = peer(&socket, reply.clone(), 0);
+        let coverage = coverage(&socket, repo, &checkpoint).await.unwrap();
+        task.await.unwrap();
+        assert_eq!(seen.lock().unwrap().take().unwrap().0, request);
+        let objects: Vec<ObjectId> =
+            serde_json::from_value(reply["result"]["objects"].clone()).unwrap();
+        let mut sorted = objects.clone();
+        sorted.sort();
+        // The client returns the coverage in digest order.
+        assert_eq!(coverage.objects, sorted);
+        assert_eq!(coverage.missing, [objects[1].clone()]);
+        // A missing object outside the coverage, a duplicate or an omitted
+        // coverage list is not a usable answer.
+        let mut outside = reply.clone();
+        outside["result"]["objects"] = json!([objects[0]]);
+        let mut duplicate = reply.clone();
+        duplicate["result"]["objects"] = json!([objects[0], objects[0]]);
+        let mut legacy = reply.clone();
+        legacy["result"].as_object_mut().unwrap().remove("objects");
+        for (i, bad) in [outside, duplicate, legacy].into_iter().enumerate() {
+            let socket = dir.path().join(format!("bad{i}.sock"));
+            let (_, task) = peer(&socket, bad, 0);
+            assert!(coverage_err(&socket, repo, &checkpoint).await);
+            task.await.unwrap();
+        }
+    }
+
+    async fn coverage_err(socket: &Path, repo: Repository, checkpoint: &Checkpoint) -> bool {
+        coverage(socket, repo, checkpoint).await.is_err()
+    }
+
+    #[tokio::test]
+    async fn checkpoint_upload_and_release_examples_are_the_exact_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let (request, reply) = example("checkpoint upload");
+        let (repo, checkpoint) = scope(&request);
+        let object: ObjectId = serde_json::from_value(request["params"]["object"].clone()).unwrap();
+        let bytes = vec![7u8; object.size as usize];
+        let socket = dir.path().join("put.sock");
+        let (seen, task) = peer(&socket, reply, bytes.len() + 1);
+        let mut upload = Upload::begin(&socket, repo, &checkpoint, object.clone())
+            .await
+            .unwrap();
+        upload.chunk(&bytes).await.unwrap();
+        assert_eq!(upload.finish().await.unwrap(), object);
+        task.await.unwrap();
+        let (sent, body) = seen.lock().unwrap().take().unwrap();
+        assert_eq!(sent, request);
+        assert_eq!(body.last(), Some(&1));
+        assert_eq!(&body[..bytes.len()], &bytes[..]);
+
+        let (request, reply) = example("release unreferenced objects");
+        let objects: Vec<ObjectId> =
+            serde_json::from_value(request["params"]["objects"].clone()).unwrap();
+        let operation: Uuid = serde_json::from_value(request["operation_id"].clone()).unwrap();
+        let socket = dir.path().join("release.sock");
+        let (seen, task) = peer(&socket, reply.clone(), 0);
+        release(&socket, repo, operation, &objects).await.unwrap();
+        task.await.unwrap();
+        let (sent, _) = seen.lock().unwrap().take().unwrap();
+        assert_eq!(sent, request);
+        // A reply naming other objects or another operation is unconfirmed.
+        let mut other = reply;
+        other["operation_id"] = json!(Uuid::new_v4());
+        let socket = dir.path().join("other.sock");
+        let (_, task) = peer(&socket, other, 0);
+        assert!(release(&socket, repo, operation, &objects).await.is_err());
+        task.await.unwrap();
+    }
 }

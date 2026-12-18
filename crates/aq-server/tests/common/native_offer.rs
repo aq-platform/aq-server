@@ -158,10 +158,64 @@ pub struct LfsPeer {
     pub reads: AtomicU8,
     pub return_heads: Mutex<BTreeMap<(String, String), String>>,
     pub checkpoint_uploads: Mutex<Vec<Uuid>>,
+    /// Central verified LFS objects by (repository, SHA-256).
+    pub store: Mutex<BTreeMap<(String, String), Vec<u8>>>,
+    /// Every serialized checkpoint, upload and release request, in order.
+    pub requests: Mutex<Vec<Value>>,
+    /// Commit the next checkpoint upload and then drop its reply (a crash
+    /// after central acceptance and before the response).
+    pub lose_upload_reply: std::sync::atomic::AtomicBool,
+    /// Fail the next release after central deletion, before its reply.
+    pub lose_release_reply: std::sync::atomic::AtomicBool,
 }
 
 pub fn lfs_fixture_bytes() -> Vec<u8> {
     (0..=255).cycle().take(256 * 4096).collect()
+}
+
+/// The Git LFS pointer text of `bytes`.
+pub fn lfs_pointer(bytes: &[u8]) -> String {
+    format!(
+        "version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize {}\n",
+        Digest::of(bytes).as_str(),
+        bytes.len()
+    )
+}
+
+fn git_dir(bare: &Path, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .arg("--git-dir")
+        .arg(bare)
+        .args(args)
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8(out.stdout).unwrap())
+}
+
+/// Every LFS object named by the tree of any commit of `base..head`,
+/// reverted intermediate revisions included, as the trusted peer derives it.
+pub fn lfs_range(bare: &Path, base: &str, head: &str) -> Option<BTreeMap<String, u64>> {
+    let mut objects = BTreeMap::new();
+    for commit in git_dir(bare, &["rev-list", &format!("{base}..{head}")])?.lines() {
+        for entry in git_dir(bare, &["ls-tree", "-r", "-l", commit])?.lines() {
+            let (meta, _path) = entry.split_once('\t')?;
+            let fields: Vec<&str> = meta.split_whitespace().collect();
+            if fields[1] != "blob" || fields[3].parse::<u64>().ok()? > 200 {
+                continue;
+            }
+            let text = git_dir(bare, &["cat-file", "blob", fields[2]])?;
+            let mut lines = text.lines();
+            if lines.next() != Some("version https://git-lfs.github.com/spec/v1") {
+                continue;
+            }
+            let sha = lines.next()?.strip_prefix("oid sha256:")?.to_owned();
+            let size = lines.next()?.strip_prefix("size ")?.parse().ok()?;
+            objects.insert(sha, size);
+        }
+    }
+    Some(objects)
 }
 
 impl LfsPeer {
@@ -891,25 +945,58 @@ async fn setup_with(
             }
             "source.lfs_checkpoint" | "source.lfs_checkpoint_put" => {
                 use tokio::io::AsyncReadExt as _;
+                lfs.requests.lock().unwrap().push(r.clone());
                 let p = &r["params"];
                 let checkpoint = &p["checkpoint"];
                 let operation: Uuid = serde_json::from_value(checkpoint["operation_id"].clone()).unwrap();
-                let expected = lfs_fixture_bytes();
-                let object = json!({"sha256":aq_admission::Digest::of(&expected),"size":expected.len()});
-                if r["operation"] == "source.lfs_checkpoint_put" {
-                    assert_eq!(r["operation_id"], json!(operation));
-                    assert_eq!(p["object"], object);
-                    let mut packet = Vec::new();
-                    (&mut reader).take(expected.len() as u64 + 2).read_to_end(&mut packet).await.unwrap();
-                    if packet.pop() != Some(1) || packet != expected {
-                        return;
+                let repo = r["repository_id"].as_str().unwrap().to_owned();
+                let bare = root.join("git-http-repositories").join(&repo);
+                // The trusted peer walks the exact range in central Git.
+                let range = lfs_range(&bare, checkpoint["base"].as_str().unwrap(), checkpoint["head"].as_str().unwrap());
+                match range {
+                    None => json!({"refused":{"code":"not_found","message":"range not in central Git","details":{},"retry":"never"}}),
+                    Some(range) if r["operation"] == "source.lfs_checkpoint_put" => {
+                        assert_eq!(r["operation_id"], json!(operation));
+                        let sha = p["object"]["sha256"].as_str().unwrap().to_owned();
+                        let size = p["object"]["size"].as_u64().unwrap();
+                        assert_eq!(range.get(&sha), Some(&size), "upload outside the range");
+                        let mut packet = Vec::new();
+                        (&mut reader).take(size + 2).read_to_end(&mut packet).await.unwrap();
+                        // Without the commit byte, exact length and digest
+                        // nothing is committed.
+                        if packet.pop() != Some(1) || packet.len() as u64 != size || Digest::of(&packet).as_str() != sha {
+                            return;
+                        }
+                        lfs.store.lock().unwrap().insert((repo, sha), packet);
+                        lfs.checkpoint_uploads.lock().unwrap().push(operation);
+                        if lfs.lose_upload_reply.swap(false, Ordering::SeqCst) {
+                            return;
+                        }
+                        json!({"checkpoint":checkpoint,"object":p["object"]})
                     }
-                    lfs.checkpoint_uploads.lock().unwrap().push(operation);
-                    json!({"checkpoint":checkpoint,"object":object})
-                } else {
-                    let known = lfs.checkpoint_uploads.lock().unwrap().contains(&operation);
-                    json!({"checkpoint":checkpoint,"missing":if known { vec![] } else { vec![object] }})
+                    Some(range) => {
+                        let store = lfs.store.lock().unwrap();
+                        let objects: Vec<Value> = range.iter().map(|(sha, size)| json!({"sha256":sha,"size":size})).collect();
+                        let missing: Vec<Value> = range.iter()
+                            .filter(|(sha, _)| !store.contains_key(&(repo.clone(), (*sha).clone())))
+                            .map(|(sha, size)| json!({"sha256":sha,"size":size})).collect();
+                        json!({"checkpoint":checkpoint,"missing":missing,"objects":objects})
+                    }
                 }
+            }
+            "source.lfs_release" => {
+                lfs.requests.lock().unwrap().push(r.clone());
+                let repo = r["repository_id"].as_str().unwrap().to_owned();
+                let objects = r["params"]["objects"].clone();
+                let mut store = lfs.store.lock().unwrap();
+                for o in objects.as_array().unwrap() {
+                    store.remove(&(repo.clone(), o["sha256"].as_str().unwrap().to_owned()));
+                }
+                drop(store);
+                if lfs.lose_release_reply.swap(false, Ordering::SeqCst) {
+                    return;
+                }
+                json!({"released":objects})
             }
             // Spec 0017 §6.2: the local-only deletion of an attempt's try ref.
             "ref.delete" if r["expected_binding_generation"]!=1=>json!({"refused":{"code":"binding_generation_mismatch","message":"the binding changed","retry":"never"}}),

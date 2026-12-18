@@ -37,9 +37,12 @@ async fn source_retention_gc_acceptance_and_max_age() {
         chrono::DateTime::from_timestamp_millis(settled_at + config.max_age as i64 * 1000 + 1)
             .unwrap()
     });
-    assert_eq!(Sweep::default().tick(&state).await.unwrap(), 2);
+    let lfs = seed_lfs_custody(&pool, c.env.operation).await;
+    // Two checkpoints and the one LFS object only this task retained.
+    assert_eq!(Sweep::default().tick(&state).await.unwrap(), 3);
     assert_eq!(Sweep::default().tick(&state).await.unwrap(), 0);
     check_release_audit(&pool).await;
+    check_lfs_custody(&pool, &requests, &lfs).await;
     peer.abort();
     c.env.peer.abort();
     c._graph.abort();
@@ -61,6 +64,78 @@ async fn seed_history(pool: &sqlx::PgPool, operation: Uuid) {
             .bind(Uuid::new_v4()).bind(json!(manifest)).bind(index as i64)
             .execute(pool).await.unwrap();
     }
+}
+
+/// LFS custody of the settled task: one receipt names an object only it
+/// needs and one shared with an unsettled consumer of the same repository.
+struct LfsCustody {
+    repository: Uuid,
+    exclusive: String,
+    shared: String,
+}
+
+async fn seed_lfs_custody(pool: &sqlx::PgPool, operation: Uuid) -> LfsCustody {
+    let (attempt, task): (Uuid, Uuid) = sqlx::query_as(
+        "SELECT a.attempt_id,a.task_id FROM source_transfers t JOIN execution_attempts a USING(attempt_id) WHERE t.import_operation_id=$1",
+    )
+    .bind(operation)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let custody = LfsCustody {
+        repository: Uuid::new_v4(),
+        exclusive: "e".repeat(64),
+        shared: "5".repeat(64),
+    };
+    // The second consumer belongs to another, still open task.
+    for (task, objects) in [
+        (task, vec![&custody.exclusive, &custody.shared]),
+        (Uuid::new_v4(), vec![&custody.shared]),
+    ] {
+        let receipt = Uuid::new_v4();
+        sqlx::query("INSERT INTO lfs_source_receipts(receipt_id,kind,attempt_id,task_id,repository_id,binding_generation,operation_id,task_ref,base,head,object_count,object_bytes,recorded_at_ms) VALUES($1,'checkpoint',$2,$3,$4,1,$5,'refs/heads/aq/x',$6,$7,$8,$9,1)")
+            .bind(receipt).bind(attempt).bind(task).bind(custody.repository).bind(Uuid::new_v4())
+            .bind("a".repeat(40)).bind("b".repeat(40)).bind(objects.len() as i32).bind(objects.len() as i64 * 10)
+            .execute(pool).await.unwrap();
+        for sha in objects {
+            sqlx::query("INSERT INTO lfs_source_objects(receipt_id,repository_id,sha256,size) VALUES($1,$2,$3,10)")
+                .bind(receipt).bind(custody.repository).bind(sha)
+                .execute(pool).await.unwrap();
+        }
+    }
+    custody
+}
+
+async fn check_lfs_custody(pool: &sqlx::PgPool, requests: &Requests, custody: &LfsCustody) {
+    let releases: Vec<Value> = requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r["operation"] == "source.lfs_release")
+        .cloned()
+        .collect();
+    assert_eq!(releases.len(), 1);
+    assert_eq!(releases[0]["repository_id"], json!(custody.repository));
+    assert_eq!(
+        releases[0]["params"],
+        json!({"objects":[{"sha256":custody.exclusive,"size":10}]})
+    );
+    let open: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM lfs_source_receipts WHERE repository_id=$1 AND released_at_ms IS NULL",
+    )
+    .bind(custody.repository)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(open, 1, "the other task's consumer keeps the shared bytes");
+    let released: Vec<String> = sqlx::query_scalar(
+        "SELECT sha256 FROM lfs_object_releases WHERE repository_id=$1 AND state='released'",
+    )
+    .bind(custody.repository)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(released, std::slice::from_ref(&custody.exclusive));
 }
 
 type Requests = Arc<std::sync::Mutex<Vec<Value>>>;
@@ -109,6 +184,14 @@ impl RetentionPeer {
             stream.read_line(&mut line).await.unwrap();
             let req: Value = serde_json::from_str(&line).unwrap();
             self.requests.lock().unwrap().push(req.clone());
+            if req["operation"] == "source.lfs_release" {
+                let reply = json!({"protocol_version":1,"request_id":req["request_id"],"ok":true,
+                    "operation_id":req["operation_id"],"result":{"released":req["params"]["objects"]}});
+                let mut bytes = serde_json::to_vec(&reply).unwrap();
+                bytes.push(b'\n');
+                stream.get_mut().write_all(&bytes).await.unwrap();
+                continue;
+            }
             let handle = req["params"]["handle_id"].as_str().unwrap();
             let mut reply = json!({"protocol_version":1,"request_id":req["request_id"],"ok":true});
             if req["operation"] == "retention.inspect" {
