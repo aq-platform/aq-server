@@ -12,17 +12,17 @@ use aq_server::{
 };
 use std::os::unix::fs::PermissionsExt;
 
-const PATH: &str = "/api/repositories/projects";
-const OWNER: &str = "owner@localhost";
+pub(super) const PATH: &str = "/api/repositories/projects";
+pub(super) const OWNER: &str = "owner@localhost";
 
-fn request_body(op: Uuid, mode: &str) -> Value {
+pub(super) fn request_body(op: Uuid, mode: &str) -> Value {
     json!({"operation_id":op,"mode":mode,"name":"Widgets",
         "github":{"owner":"acme","name":"widgets"},"credential_profile":"acme-token",
         "default_role":"developer","default_intelligence":common::roles::DEFAULT_LEVEL,
         "environment":common::roles::ENVIRONMENT})
 }
 
-async fn project_fixture() -> Onboarding {
+pub(super) async fn project_fixture() -> Onboarding {
     let o = onboarding().await;
     o.fake.lock().unwrap().allow_profiles = true;
     execution(o).await

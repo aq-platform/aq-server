@@ -1748,6 +1748,40 @@ fn project_delete_reaches_the_owner_and_the_global_supervisor_bridge_only() {
 }
 
 #[test]
+fn project_branch_change_is_an_owner_only_mutation_of_one_project() {
+    let registry = Registry::new(&actions()).unwrap();
+    let command = registry.get("project.branch.change").unwrap();
+    assert_eq!(command.kind, Kind::Mutation);
+    assert_eq!(command.grant, Some("project.admin"));
+    assert!(command.owner_only());
+    assert!(command.agent.is_none());
+    assert!(available(command, Some(Principal::Owner), None).is_ok());
+    assert!(available(command, Some(Principal::Agent), None).is_err());
+    let route = command.owner.unwrap();
+    assert_eq!(
+        (route.method, route.path),
+        ("POST", "/api/projects/{id}/branch")
+    );
+    let schema = params_schema(&route, &BTreeMap::new(), command.name);
+    for key in ["project_id", "operation_id", "expected_revision", "branch"] {
+        assert!(
+            schema["required"].as_array().unwrap().contains(&json!(key)),
+            "{key}"
+        );
+    }
+    let project = Uuid::new_v4();
+    let params = json!({"project_id": project, "operation_id": Uuid::new_v4(),
+        "expected_revision": 3, "branch": "release/v1.4.0"});
+    let forwarded = command
+        .forward(&route, &request(params.clone()), None)
+        .unwrap();
+    assert_eq!(forwarded.uri, format!("/api/projects/{project}/branch"));
+    let mut body = params;
+    body.as_object_mut().unwrap().remove("project_id");
+    assert_eq!(forwarded.body, Some(body));
+}
+
+#[test]
 fn credential_rejection_report_is_an_owner_and_global_supervisor_mutation() {
     let registry = Registry::new(&actions()).unwrap();
     let command = registry
