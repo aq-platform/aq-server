@@ -232,6 +232,9 @@ mod adapters {
             }
             Ok(self.nodes.lock().unwrap().get(&id).cloned())
         }
+        async fn mutation_recorded(&self, _: Uuid, body: &Value) -> Result<bool> {
+            Ok(self.repairs.lock().unwrap().contains(body))
+        }
         async fn mutate(&self, _: Uuid, body: Value) -> Result<(u16, Value)> {
             if !body["idempotency_key"]
                 .as_str()
@@ -243,7 +246,15 @@ mod adapters {
             if !repairs.contains(&body) {
                 let repair = &body["operations"][0];
                 let id = serde_json::from_value(repair["id"].clone()).unwrap();
-                self.nodes.lock().unwrap().insert(id, repair.clone());
+                let target: Uuid =
+                    serde_json::from_value(body["operations"][1]["target"].clone()).unwrap();
+                let mut nodes = self.nodes.lock().unwrap();
+                let original = nodes.get_mut(&target).unwrap();
+                // Graph checkpoints both endpoints when adding a blocks edge.
+                for key in ["version", "content_revision"] {
+                    original[key] = json!(original[key].as_u64().unwrap() + 1);
+                }
+                nodes.insert(id, repair.clone());
                 repairs.push(body);
             }
             Ok((200, json!({})))
@@ -3996,6 +4007,7 @@ mod delivery {
             let project = h.scope.project_id;
             *forge.repair_branch.lock().unwrap() = Some(branch.clone());
             *forge.checks.lock().unwrap() = (ChecksState::Failed, vec!["lint".into()]);
+            h.graph.nodes.lock().unwrap().get_mut(&task).unwrap()["content_revision"] = json!(2);
             h.graph.nodes.lock().unwrap().get_mut(&task).unwrap()["acceptance_criteria"] =
                 json!("Preserve the original behavior.");
             let pause = |state: Option<Value>| {
@@ -4060,6 +4072,45 @@ mod delivery {
             assert_eq!(h.asked().await, 0);
             assert_eq!(repair_count().fetch_one(&pool).await.unwrap(), 1);
 
+            assert_eq!(h.graph.node_of(task)["content_revision"], 3);
+            // Graph committed the link, but the server lost the response.
+            sqlx::query("UPDATE delivery_repairs SET linked=FALSE WHERE repair_task=$1")
+                .bind(repair)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let linked = || {
+                sqlx::query_scalar::<_, bool>(
+                    "SELECT linked FROM delivery_repairs WHERE repair_task=$1",
+                )
+                .bind(repair)
+            };
+            // A different edit at the same revision has no matching receipt.
+            let receipt = h.graph.repairs.lock().unwrap().pop().unwrap();
+            h.later(120_000);
+            assert_eq!(h.asked().await, 0);
+            assert!(!linked().fetch_one(&pool).await.unwrap());
+            assert!(h.graph.repairs.lock().unwrap().is_empty());
+            h.graph.repairs.lock().unwrap().push(receipt);
+            // A receipt for the link cannot also justify a later content edit.
+            let revision = |n: u64| {
+                h.graph.nodes.lock().unwrap().get_mut(&task).unwrap()["content_revision"] =
+                    json!(n);
+            };
+            revision(4);
+            h.later(120_000);
+            assert_eq!(h.asked().await, 0);
+            assert!(!linked().fetch_one(&pool).await.unwrap());
+            revision(3);
+            h.later(120_000);
+            assert_eq!(h.asked().await, 0);
+            assert!(
+                linked().fetch_one(&pool).await.unwrap(),
+                "recover the committed link"
+            );
+            assert_eq!(h.graph.repairs.lock().unwrap().len(), 1);
+            assert_eq!(h.graph.node_of(task)["content_revision"], 3);
+
             // Model the repair's successful publication receipt and Graph
             // completion. The original result and claim are still in place.
             sqlx::query(
@@ -4086,7 +4137,7 @@ mod delivery {
             assert_eq!(
                 h.events().await,
                 [json!({"task_id":task,"attempt_id":attempt,
-                "project_id":project,"result_id":result,"version":3})]
+                "project_id":project,"result_id":result,"version":4})]
             );
             let (holds, retained): (bool,String) = sqlx::query_as(
                 "SELECT a.holds_task,p.head FROM execution_attempts a JOIN delivery_pushed_results p USING(attempt_id)

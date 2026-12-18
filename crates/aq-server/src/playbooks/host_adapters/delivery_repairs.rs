@@ -356,22 +356,38 @@ impl Service {
         let Some(node) = host.graph.node(workspace, task.task).await? else {
             return Ok(());
         };
-        if !active(&node)
-            || r.graph_request["operations"][0]["metadata"]["aq:repair_content_revision"]
-                != node["content_revision"]
-        {
+        let pin = &r.graph_request["operations"][0]["metadata"]["aq:repair_content_revision"];
+        let (Some(before), Some(current)) = (pin.as_u64(), node["content_revision"].as_u64())
+        else {
+            return Ok(());
+        };
+        // Graph checkpoints both endpoints exactly once when creating the blocks
+        // edge. The recorded link accounts for that change, never a later edit.
+        let after_link = before.checked_add(1) == Some(current);
+        if !active(&node) || (r.linked && !after_link) {
             return Ok(());
         }
         if !r.linked {
             if pr.pull_request.head_sha != r.failing_head {
                 return Ok(());
             }
-            let (status, _) = host
-                .graph
-                .mutate(workspace, r.graph_request.clone())
-                .await?;
-            if !(200..300).contains(&status) {
-                return Err(Error::Conflict);
+            if current == before {
+                let (status, _) = host
+                    .graph
+                    .mutate(workspace, r.graph_request.clone())
+                    .await?;
+                if !(200..300).contains(&status) {
+                    return Err(Error::Conflict);
+                }
+            } else if !after_link
+                || !host
+                    .graph
+                    .mutation_recorded(workspace, &r.graph_request)
+                    .await?
+            {
+                // The server may have stopped after Graph committed the mutation.
+                // A revision bump alone cannot stand in for its receipt.
+                return Ok(());
             }
             sqlx::query("UPDATE delivery_repairs SET linked=TRUE WHERE repair_task=$1")
                 .bind(r.repair_task)

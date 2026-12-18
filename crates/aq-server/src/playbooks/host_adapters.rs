@@ -92,6 +92,10 @@ pub trait WorkGraph: Send + Sync {
     async fn activation_tree(&self, _workspace: Uuid, _id: Uuid) -> Result<Value> {
         Err(Error::Unknown)
     }
+    /// Check the exact prior request without sending a new mutation.
+    async fn mutation_recorded(&self, _workspace: Uuid, _body: &Value) -> Result<bool> {
+        Err(Error::Unknown)
+    }
     /// Returns the HTTP status and the decoded body.
     async fn mutate(&self, workspace: Uuid, body: Value) -> Result<(u16, Value)>;
 }
@@ -119,19 +123,32 @@ impl WorkGraph for GatewayGraph {
         .map_err(|_| Error::Unknown)?
         .map_err(|_| Error::Unknown)
     }
+    async fn mutation_recorded(&self, workspace: Uuid, body: &Value) -> Result<bool> {
+        let (status, result) = self.request(workspace, body, true).await?;
+        Ok((200..300).contains(&status) && !result.is_null())
+    }
     async fn mutate(&self, workspace: Uuid, body: Value) -> Result<(u16, Value)> {
-        if !crate::agent_access::settlement_request_valid(&body) {
+        self.request(workspace, &body, false).await
+    }
+}
+
+impl GatewayGraph {
+    async fn request(&self, workspace: Uuid, body: &Value, lookup: bool) -> Result<(u16, Value)> {
+        if !crate::agent_access::settlement_request_valid(body) {
             return Err(Error::Invalid);
         }
-        let bytes = serde_json::to_vec(&body)?;
+        let bytes = serde_json::to_vec(body)?;
         let (status, raw) = tokio::time::timeout(
             GRAPH_CALL,
-            crate::agent_access::settlement_post(&self.0, workspace, bytes),
+            crate::agent_access::settlement_graph_request(&self.0, workspace, bytes, lookup),
         )
         .await
         .map_err(|_| Error::Unknown)?
         .map_err(|_| Error::Unknown)?;
-        if status.is_success() && !crate::agent_access::settlement_response_valid(&raw) {
+        if status.is_success()
+            && !(lookup && raw.is_null())
+            && !crate::agent_access::settlement_response_valid(&raw)
+        {
             return Err(Error::Unknown);
         }
         Ok((status.as_u16(), raw))
