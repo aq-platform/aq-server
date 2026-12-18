@@ -49,4 +49,4 @@ LANGUAGE sql STABLE AS $$
 $$;
 
 SET LOCAL lock_timeout TO DEFAULT;
-UPDATE meta SET value='306' WHERE key='state_format_version';
+UPDATE meta SET value='307' WHERE key='state_format_version';

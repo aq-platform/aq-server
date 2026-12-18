@@ -376,7 +376,7 @@ async fn previous_definition(tx: &mut Transaction<'_, Postgres>) {
     sqlx::raw_sql(&sql).execute(&mut **tx).await.unwrap();
 }
 
-/// 0306 changes how protection is evaluated, not what it is: the set form
+/// 0307 changes how protection is evaluated, not what it is: the set form
 /// and the per-export form answer exactly as 0281 did, across attempt
 /// statuses and custody kinds, with and without a hot authority row.
 #[tokio::test]
