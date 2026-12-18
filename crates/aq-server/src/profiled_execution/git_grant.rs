@@ -21,7 +21,6 @@ pub(super) async fn offer(
     state: &AppState,
     source: &Observation,
     task: Uuid,
-    attempt: Uuid,
 ) -> Result<GitGrant, AppError> {
     let (Some(_), Some(retention)) = (socket(state), state.source_retention.as_ref()) else {
         return Err(AppError::Maintenance(
@@ -42,7 +41,7 @@ pub(super) async fn offer(
     let grant =
         aq_delivery::git_grant::offer(&state.store.pool, &git, &source.admission, task).await;
     grant.map_err(|error| {
-        tracing::warn!(%attempt, code = %error.code, "git grant not issued");
+        tracing::warn!(%task, code = %error.code, "git grant not issued");
         AppError::Conflict("git grant unavailable".into())
     })
 }
@@ -84,7 +83,7 @@ async fn grant(
     headers: axum::http::HeaderMap,
 ) -> Result<axum::Json<GitGrant>, AppError> {
     let node = crate::worker_api::authenticate_context(&state, &headers).await?;
-    workspaces::extensions::verify_attempt(&state, attempt, node.id()).await?;
+    workspaces::extensions::verify_attempt(&state, attempt, &node).await?;
     match aq_delivery::git_grant::lookup(&state.store.pool, attempt, node.id()).await {
         Ok(Lookup::Granted(grant)) => Ok(axum::Json(grant)),
         Ok(Lookup::Absent) => Err(AppError::NotFound("no git grant".into())),

@@ -186,7 +186,8 @@ pub struct Assembly<'a> {
     pub generation: u64,
     pub enrolled: bool,
     pub supports_git_author: bool,
-    pub workspace: &'a crate::task_workspace_resume::Scope,
+    pub workspace: crate::task_workspace_resume::Scope,
+    pub git: Option<aq_delivery::git_grant::GitGrant>,
 }
 /// Re-derives the frozen confinement mode from the selection's placement facts
 /// and the role's execution profile.
@@ -203,6 +204,81 @@ fn confinement_mode(
     aq_selection::admit_confinement(decision.inputs.placement.as_ref(), &confinement, harness)
         .map_err(|_| refused("selected confinement admission"))
 }
+pub(super) async fn checkout(
+    state: &AppState,
+    compiled: &Compiled,
+    source: &Observation,
+    task: &TaskRevision,
+    workspace: &crate::task_workspace_resume::Scope,
+    generation: u64,
+    enrolled: bool,
+) -> Result<
+    (
+        crate::task_workspace_resume::Scope,
+        Option<aq_delivery::git_grant::GitGrant>,
+    ),
+    AppError,
+> {
+    let mut workspace = workspace.clone();
+    // The persisted grant and the review requirement are published together.
+    let mut git = if enrolled {
+        #[cfg(feature = "research_loops")]
+        if let Some(base_task) = aq_research::base::Origin::from_observation(&source.bytes)
+            .and_then(|base| base.pushed_from)
+        {
+            let retention = state
+                .source_retention
+                .as_ref()
+                .ok_or_else(|| refused("source retention unavailable"))?;
+            let current = aq_delivery::git_grant::base_task_ref_matches(
+                &retention.config.git_socket,
+                &source.admission,
+                base_task,
+            )
+            .await;
+            if !matches!(current, Ok(true)) {
+                return Err(refused("research base task ref unavailable or moved"));
+            }
+        }
+        Some(super::super::git_grant::offer(state, source, task.task_id).await?)
+    } else {
+        None
+    };
+    let project = &compiled.frozen.project.binding;
+    let returned = if let Some(grant) = &mut git {
+        let main_ref = project
+            .publication
+            .as_ref()
+            .map_or("refs/heads/main", |p| p.target.as_str());
+        super::super::git_grant::workspaces::extensions::prepare_return(
+            state,
+            source,
+            task.task_id,
+            main_ref,
+            grant,
+        )
+        .await?
+    } else {
+        None
+    };
+    let sources: Vec<super::super::git_grant::workspaces::Source> =
+        serde_json::from_value(workspace.evidence["sources"].clone())
+            .map_err(|_| refused("workspace source identities"))?;
+    workspace.extensions = super::super::git_grant::workspaces::extensions::discover(
+        state,
+        source,
+        git.as_ref().and_then(|g| g.lease.as_deref()),
+        &sources,
+        generation as i64,
+    )
+    .await?;
+    workspace.extensions.returned = returned;
+    if workspace.extensions.has_resources() {
+        workspace.requires_workspace = true;
+    }
+    Ok((workspace, git))
+}
+
 pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
     let Assembly {
         stage,
@@ -219,9 +295,9 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         generation,
         enrolled,
         supports_git_author,
-        workspace,
+        mut workspace,
+        git,
     } = input;
-    let mut workspace = workspace.clone();
     let selected: &ResolvedSelection = decision
         .outcome
         .resolved
@@ -321,46 +397,6 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         &source_operation,
         &canonical(&(decision.decision_id, node, generation))?,
     );
-    // The persisted grant and the review requirement are published together.
-    let git = if enrolled {
-        #[cfg(feature = "research_loops")]
-        if let Some(base_task) = aq_research::base::Origin::from_observation(&source.bytes)
-            .and_then(|base| base.pushed_from)
-        {
-            let retention = state
-                .source_retention
-                .as_ref()
-                .ok_or_else(|| refused("source retention unavailable"))?;
-            let current = aq_delivery::git_grant::base_task_ref_matches(
-                &retention.config.git_socket,
-                &source.admission,
-                base_task,
-            )
-            .await;
-            if !matches!(current, Ok(true)) {
-                return Err(refused("research base task ref unavailable or moved"));
-            }
-        }
-        Some(super::super::git_grant::offer(state, &source, task.task_id, attempt_id).await?)
-    } else {
-        None
-    };
-    {
-        let sources: Vec<super::super::git_grant::workspaces::Source> =
-            serde_json::from_value(workspace.evidence["sources"].clone())
-                .map_err(|_| refused("workspace source identities"))?;
-        workspace.extensions = super::super::git_grant::workspaces::extensions::discover(
-            state,
-            &source,
-            git.as_ref().and_then(|g| g.lease.as_deref()),
-            &sources,
-            generation as i64,
-        )
-        .await?;
-        if workspace.extensions.has_resources() {
-            workspace.requires_workspace = true;
-        }
-    }
     let policy_retry_pin = if let Some((input, pin)) = &compiled.policy_retry {
         if git
             .as_ref()
@@ -724,6 +760,10 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
             .ok_or_else(|| refused("runtime qualification"))?;
         workspace.extensions.require(&qualified.capabilities)?;
         tx.commit().await.map_err(crate::error::db)?;
+        let bytes = workspace.extensions.verify_objects(state).await?;
+        if workspace.extensions.manifests().next().is_some() {
+            workspace.extensions.source_bytes = Some(bytes);
+        }
     }
     let spending_budget = project
         .ceilings
@@ -923,7 +963,7 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         decision,
         deadline,
         supports_git_author,
-        workspace: workspace.clone(),
+        workspace,
         git,
         policy_retry_pin,
     })

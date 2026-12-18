@@ -67,6 +67,15 @@ fn answer(fake: &Shared, r: &Value, target: &str) -> Outcome {
                 json!({"observation_id":"obs-1","binding_generation":1,"covered_refs":[target],"refs":{target:HEAD},"availability":"available"}),
             )
         }
+        "inspect" => {
+            assert_eq!(r["params"]["oid"], json!({"algorithm":"sha1","hex":HEAD}));
+            let mut result =
+                json!({"oid":r["params"]["oid"],"tree":{"algorithm":"sha1","hex":HEAD}});
+            if let Some(profile) = &fake.lock().unwrap().source_profile {
+                result.as_object_mut().unwrap().extend(profile.clone());
+            }
+            Ok(result)
+        }
         "tree" => {
             assert_eq!(r["params"]["oid"], json!({"algorithm":"sha1","hex":HEAD}));
             Ok(json!({"entries":fake.lock().unwrap().tree,"truncated":false}))

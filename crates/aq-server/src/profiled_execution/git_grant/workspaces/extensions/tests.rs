@@ -193,10 +193,9 @@ fn independent_feature_negotiation_is_atomic_and_exact_versioned() {
                 old.remove(index);
                 assert!(p.require(&old).is_err());
             }
-            let error = p.require(&[]).unwrap_err();
-            assert!(
-                matches!(error, AppError::Conflict(ref s) if s == "workspace source feature unsupported")
-            );
+            let error = p.require(&[]).unwrap_err().to_api_error();
+            assert_eq!(error.error, "workspace_source_unavailable");
+            assert!(error.message.contains(caps[0].id.as_str()));
         }
     }
 }
@@ -340,7 +339,7 @@ async fn authenticated_source_transfer_verifies_all_chunks_on_repeated_fetch_and
     for _ in 0..3 {
         let restored: Lfs =
             serde_json::from_slice(&serde_json::to_vec(&descriptor).unwrap()).unwrap();
-        assert_eq!(manifest_from(&socket, &restored).await.unwrap(), bytes);
+        assert_eq!(manifest_from(&socket, &restored).await.unwrap().0, bytes);
     }
     server.await.unwrap();
 }
@@ -484,6 +483,20 @@ fn disposable_lfs_pointer_length_digest_and_history_are_exact() {
         );
         let head = git(dir, &["rev-parse", "HEAD"], None);
         heads.push(head.clone());
+        assert_eq!(
+            git(
+                dir,
+                &[
+                    "check-attr",
+                    &format!("--source={head}"),
+                    "filter",
+                    "--",
+                    "design/brand logo.bin"
+                ],
+                None
+            ),
+            "design/brand logo.bin: filter: lfs"
+        );
         assert_eq!(
             git(dir, &["show", "HEAD:design/brand logo.bin"], None),
             pointer.trim()

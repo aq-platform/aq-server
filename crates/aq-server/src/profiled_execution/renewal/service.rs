@@ -49,7 +49,7 @@ pub async fn renew(
     super::super::git_grant::workspaces::extensions::verify_attempt(
         state,
         request.binding.attempt_id,
-        auth.id(),
+        auth,
     )
     .await?;
     let observed = observations::collect(state, &before).await?;

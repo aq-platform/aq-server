@@ -247,7 +247,7 @@ pub(crate) async fn freeze(
     attempt: Uuid,
     mut scope: Scope,
 ) -> Result<(), AppError> {
-    if scope.requires_workspace || scope.extensions.has_resources() {
+    if scope.requires_workspace || scope.extensions.needs_fence() {
         if scope.read_only_git {
             use aq_project_policy::workspace::{Requirement, Service};
             scope.evidence["read_only_git"] = Value::Bool(true);
@@ -256,7 +256,7 @@ pub(crate) async fn freeze(
             }]);
         }
         scope.evidence["available_services"] = serde_json::json!(scope.services);
-        if scope.extensions.has_resources() {
+        if scope.extensions.needs_fence() {
             scope.evidence["source_extensions"] =
                 serde_json::to_value(&scope.extensions).map_err(|_| AppError::Internal)?;
         }

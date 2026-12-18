@@ -283,6 +283,7 @@ async fn selection(
     task: &aq_admission::TaskRevision,
     compiled: &compose::Compiled,
     replacement: Option<&replacement::Replacement>,
+    source_capabilities: &[aq_session_protocol::Capability],
 ) -> Result<resolver::Decision, AppError> {
     let lineage = TaskLineage {
         project_id: compiled.frozen.project.binding.project_id,
@@ -313,6 +314,7 @@ async fn selection(
         },
         &compiled.snapshot,
         compiled.workspace_alternative,
+        source_capabilities,
     )
     .await
 }
@@ -1610,7 +1612,8 @@ async fn offers(
                 .node,
         )?;
         claim.stage("initial selection");
-        let decision = on_heap(|| selection(state, &task, &compiled, replacement.as_ref())).await?;
+        let decision =
+            on_heap(|| selection(state, &task, &compiled, replacement.as_ref(), &[])).await?;
         if refused_successor(state, &decision, &diagnostics, successor, &mut skipped).await {
             continue;
         }
@@ -2036,9 +2039,39 @@ async fn offers(
             if let Some(renewed) = renewed {
                 compiled.frozen = *renewed;
             }
-            claim.stage("final selection");
-            let decision =
-                on_heap(|| selection(state, &task, &compiled, replacement.as_ref())).await?;
+            claim.stage("workspace source selection");
+            let source_selection = async {
+                let (workspace, git) = on_heap(|| {
+                    build::checkout(
+                        state, &compiled, &source, &task, &workspace, generation, enrolled,
+                    )
+                })
+                .await?;
+                claim.stage("final selection");
+                let requirements = workspace.extensions.required();
+                let decision = on_heap(|| {
+                    selection(state, &task, &compiled, replacement.as_ref(), &requirements)
+                })
+                .await?;
+                Ok::<_, AppError>((workspace, git, decision))
+            }
+            .await;
+            let (workspace, git, decision) = match source_selection {
+                Err(AppError::WorkspaceSource(detail)) => {
+                    let refusal = OfferRefusal::WorkspaceSourceUnavailable { detail };
+                    crate::role_settings::offer_refused(
+                        state,
+                        task.task_id,
+                        policy.project_id,
+                        &refusal,
+                    )
+                    .await;
+                    diagnostics.record(Some(task.task_id), refusal.code());
+                    skipped.insert(task.task_id);
+                    return Ok(false);
+                }
+                result => result?,
+            };
             if refused_successor(state, &decision, &diagnostics, successor, &mut skipped).await {
                 return Ok(false);
             }
@@ -2064,7 +2097,8 @@ async fn offers(
                         generation,
                         enrolled,
                         supports_git_author,
-                        workspace: &workspace,
+                        workspace,
+                        git,
                     })
                 })
                 .await?;
@@ -2084,7 +2118,10 @@ async fn offers(
                     return Err(refused("manifest confinement capability mismatch"));
                 }
                 let need = &built.native.offered.offer.manifest.resources;
-                let need = Slot::new(need.cpu_millis, need.memory_bytes, fact.bundle_bytes());
+                let disk = fact
+                    .bundle_bytes()
+                    .saturating_add(built.workspace.extensions.extra_disk_bytes());
+                let need = Slot::new(need.cpu_millis, need.memory_bytes, disk);
                 let have = &request.available;
                 let have = Slot::new(have.cpu_millis, have.memory_bytes, have.disk_bytes);
                 if let Some(short) = need.short_on(have, auth.id()) {
@@ -2096,6 +2133,11 @@ async fn offers(
                         &short,
                     )
                     .await;
+                    if built.workspace.extensions.source_bytes.is_some() {
+                        return Ok(publication::Outcome::TaskBlocked(
+                            "slot_resources_insufficient",
+                        ));
+                    }
                     return Err(refused("slot resources insufficient"));
                 }
                 claim.stage("retained source inspection");
@@ -2135,6 +2177,19 @@ async fn offers(
             // The publication transaction rolled back. Keep polling other tasks and
             // reconsider this task with fresh capacity on a later poll.
             let offer = match offer {
+                Err(AppError::WorkspaceSource(detail)) => {
+                    let refusal = OfferRefusal::WorkspaceSourceUnavailable { detail };
+                    crate::role_settings::offer_refused(
+                        state,
+                        task.task_id,
+                        policy.project_id,
+                        &refusal,
+                    )
+                    .await;
+                    diagnostics.record(Some(task.task_id), refusal.code());
+                    skipped.insert(task.task_id);
+                    return Ok(false);
+                }
                 Err(AppError::Conflict(reason))
                     if super::super::policy_retry::refusal_code(&reason).is_some() =>
                 {

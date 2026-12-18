@@ -11,8 +11,12 @@ async fn prepare_inner(preparation: &PhasePreparation<'_>) -> Result<Preparation
         request,
         ..
     } = *preparation;
+    let attempt = request.original.binding.attempt_id;
+    use crate::profiled_execution::git_grant::workspaces::extensions;
+    on_heap(|| extensions::verify_attempt(state, attempt, auth)).await?;
     let mut tx = begin(state).await?;
     require_schema(&mut tx).await?;
+    on_heap(|| extensions::fence_locked(state, &mut tx, attempt, auth.id())).await?;
     if let Some(reply) = on_heap(|| replay_locked(&mut tx, preparation)).await? {
         tx.commit().await.map_err(db)?;
         return Ok(PreparationOutcome::Replay(Box::new(reply)));
@@ -22,6 +26,7 @@ async fn prepare_inner(preparation: &PhasePreparation<'_>) -> Result<Preparation
     let observed = on_heap(|| observations::collect(state, &before.input)).await?;
     let mut tx = begin(state).await?;
     require_schema(&mut tx).await?;
+    on_heap(|| extensions::fence_locked(state, &mut tx, attempt, auth.id())).await?;
     if let Some(reply) = on_heap(|| replay_locked(&mut tx, preparation)).await? {
         tx.commit().await.map_err(db)?;
         return Ok(PreparationOutcome::Replay(Box::new(reply)));

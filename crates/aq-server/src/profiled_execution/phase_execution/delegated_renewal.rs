@@ -106,9 +106,13 @@ pub async fn renew_delegated(
     let mut tx = begin(state).await?;
     let (before, _) = load(state, &mut tx, auth, q).await?;
     tx.commit().await.map_err(db)?;
+    use crate::profiled_execution::git_grant::workspaces::extensions;
+    let attempt = q.authority.grant.binding.attempt_id;
+    extensions::verify_attempt(state, attempt, auth).await?;
     let observed = observations::collect_continuing(state, &before.input).await?;
     let mut tx = begin(state).await?;
     let (mut after, replay) = load(state, &mut tx, auth, q).await?;
+    extensions::fence_locked(state, &mut tx, attempt, auth.id()).await?;
     let current =
         fence_observations_locked(state, &mut tx, auth, &before, &after, &observed).await?;
     let old = &auth.delegated().ok_or_else(|| refused())?.current;
