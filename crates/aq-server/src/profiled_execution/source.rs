@@ -311,6 +311,19 @@ impl<'a> Observer<'a> {
             RetainProgress::Recording => {
                 claim.waiting_for_git("recording retained main", operation)
             }
+            RetainProgress::Refused(refusal) => {
+                claim.git_refused(operation, refusal.code, refusal.operation_state, None)
+            }
+            // The scope's busy budget is spent: no Git request until the park ends.
+            RetainProgress::Parked(park) => {
+                claim.waiting_for_git("repo.retain_ref", operation);
+                claim.git_refused(
+                    operation,
+                    park.refusal.code,
+                    park.refusal.operation_state,
+                    Some(park.until_ms),
+                );
+            }
             RetainProgress::Retrying(reason) => {
                 if let Some(capture) = &state.store.scheduling_diagnostics {
                     let assembly = claim.observation();

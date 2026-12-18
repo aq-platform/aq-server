@@ -1,6 +1,9 @@
 //! Hosted PostgreSQL identity and boot evidence shared by placement and dispatch.
 use super::{Catalog, PgPool, Uuid, WorkerScope, entries};
 
+mod inspection;
+pub use inspection::{Component, ComponentState, NodeEvidence, inspect};
+
 pub const DESKTOP_PG_ENVIRONMENT: &str = "postgres17-canary@4";
 
 /// This conflict applies to every worker. Check before a node-specific refusal

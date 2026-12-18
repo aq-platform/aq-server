@@ -68,6 +68,12 @@ pub enum OfferRefusal {
         claim_id: Option<Uuid>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stage: Option<String>,
+        /// The Git operation the source read was waiting for when it failed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        git_operation_id: Option<Uuid>,
+        /// aq-git's bounded refusal of that operation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        git_refusal: Option<SourceGitRefusal>,
     },
     HostedWorkspaceCapacityUnavailable,
     HostedEnvironmentIdentityConflict {
@@ -235,6 +241,21 @@ impl DeliveryAncestryWait {
             }
         }
     }
+}
+
+/// The bounded part of an aq-git refusal recorded with a source failure: the
+/// error code (`[a-z0-9_]{1,64}` only), the operation state the response
+/// carried (absent when omitted) and, for a parked followed branch, when AQ
+/// next asks Git. No adapter message or details.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceGitRefusal {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
 }
 
 /// Bounded source diagnostics. No adapter text or repository data is retained.
@@ -777,6 +798,8 @@ mod tests {
             reason: SourceFailure::ExportCapacityBusy,
             claim_id: None,
             stage: None,
+            git_operation_id: None,
+            git_refusal: None,
         };
         assert_eq!(busy.shown(7)["reason"], "export_capacity_busy");
         assert!(busy.message().contains("No new reservation"));

@@ -16,8 +16,10 @@ use uuid::Uuid;
 
 mod ancestry;
 mod follower;
+pub mod retain_state;
 pub use ancestry::{OfferAncestry, commit_contains};
 pub use follower::{MainFollower, RetainProgress, sync_bound};
+pub use retain_state::{GitRefusal, Park, RetainOperation, RetainState};
 
 /// The named ref of one repository binding that a project follows.
 #[derive(Debug, Clone, PartialEq, Eq)]

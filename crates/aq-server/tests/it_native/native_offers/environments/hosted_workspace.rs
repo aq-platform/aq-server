@@ -688,3 +688,239 @@ async fn a_ready_postgres_template_does_not_supply_missing_route_tools_or_harnes
         0
     );
 }
+
+/// `task.admission.inspect` as the owner reads it, checked against human-graph-1.
+async fn inspect(c: &Case) -> Value {
+    use http_body_util::BodyExt;
+    use std::sync::atomic::Ordering;
+    use tower::ServiceExt;
+    let (project, task) = (c.env.lineage.project_id, c.env.lineage.task_id);
+    let state = &c.env.env.state;
+    let mode = c
+        .mode
+        .swap(native_offer::READY_WITHOUT_BLOCKERS, Ordering::SeqCst);
+    let response = aq_server::agent_access::human::routes(state)
+        .with_state(state.clone())
+        .oneshot(
+            axum::http::Request::get(format!(
+                "/api/human/projects/{project}/tasks/{task}/admission"
+            ))
+            .header("x-aq-dev-email", "owner@localhost")
+            .body(axum::body::Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    c.mode.store(mode, Ordering::SeqCst);
+    let status = response.status();
+    let body: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(status, 200, "{body}");
+    let schema: Value = serde_json::from_str(include_str!(
+        "../../../../../../protocol/human-graph/v1/schema.json"
+    ))
+    .unwrap();
+    assert!(aq_agent_api::check(&schema, &schema, &body), "{body}");
+    body["data"].clone()
+}
+
+/// The hosted workspace evidence of the case's node.
+fn hosted_node(inspection: &Value, c: &Case) -> Value {
+    let node = c.request.identity.node_id;
+    inspection["hosted_workspace"]["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["node_id"] == json!(node))
+        .unwrap_or_else(|| panic!("{inspection}"))
+        .clone()
+}
+
+fn component(node: &Value, name: &str) -> Value {
+    let mut found = node["components"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["component"] == name)
+        .unwrap_or_else(|| panic!("{node}"))
+        .clone();
+    found.as_object_mut().unwrap().remove("observed_at_ms");
+    found
+}
+
+fn hosted_exclusion(missing: &[&str]) -> Value {
+    json!({"state":"excluded","reason":{"code":"hosted_workspace_unavailable","missing":missing}})
+}
+
+#[tokio::test]
+async fn admission_inspection_names_each_hosted_component_and_admits_a_qualified_node() {
+    let mut c = setup().await;
+    ready(&c, json!([TEMPLATE])).await;
+    republish(&c).await;
+    let boot = c.request.identity.boot_id;
+
+    // No poll on this boot yet: the runtime evidence is unavailable.
+    let before = inspect(&c).await;
+    let hosted = &before["hosted_workspace"];
+    assert_eq!(hosted["environment"], ENVIRONMENT);
+    assert_eq!(
+        hosted["git_home"],
+        json!({"component":"git_home","state":"ready"})
+    );
+    let node = hosted_node(&before, &c);
+    assert_eq!(node["boot_id"], json!(boot), "{node}");
+    assert_eq!(node["qualified_boot_id"], json!(boot), "{node}");
+    assert_eq!(node["fresh"], true, "{node}");
+    assert!(node["inventory_expires_at_ms"].as_i64() > node["inventory_observed_at_ms"].as_i64());
+    for ready in ["inventory", "qualified_boot", "postgres_template"] {
+        assert_eq!(
+            component(&node, ready),
+            json!({"component":ready,"state":"ready"})
+        );
+    }
+    assert_eq!(
+        component(&node, "docker_local_bind_paths"),
+        json!({"component":"docker_local_bind_paths","state":"unavailable",
+            "evidence":"no_poll_on_current_boot"})
+    );
+    assert_eq!(node["admitted"], false);
+    assert_eq!(
+        before["admission"],
+        hosted_exclusion(&["docker_local_bind_paths"])
+    );
+
+    // The qualified node polls with its DockerLocal runtime and bind paths.
+    workspace_successor(&mut c).await;
+    let after = inspect(&c).await;
+    let node = hosted_node(&after, &c);
+    assert_eq!(node["admitted"], true, "{node}");
+    assert_eq!(
+        component(&node, "docker_local_bind_paths"),
+        json!({"component":"docker_local_bind_paths","state":"ready"})
+    );
+    assert_ne!(
+        after["admission"]["reason"]["code"],
+        "hosted_workspace_unavailable"
+    );
+}
+
+#[tokio::test]
+async fn missing_git_home_is_reported_and_admits_no_node() {
+    let mut c = setup().await;
+    ready(&c, json!([TEMPLATE])).await;
+    republish(&c).await;
+    Arc::make_mut(&mut c.env.env.state.config)
+        .delivery
+        .as_mut()
+        .unwrap()
+        .git_http_socket = None;
+    workspace_refused(&mut c, HOLD).await;
+    let inspection = inspect(&c).await;
+    assert_eq!(
+        inspection["hosted_workspace"]["git_home"],
+        json!({"component":"git_home","state":"unavailable","evidence":"git_http_unconfigured"})
+    );
+    assert_eq!(inspection["admission"], hosted_exclusion(&["git_home"]));
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM execution_attempts")
+        .fetch_one(&c.env.env.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0, "no offer without Git Home");
+}
+
+#[tokio::test]
+async fn an_unqualified_or_bind_pathless_docker_local_node_is_not_admitted() {
+    let mut c = setup().await;
+    ready(&c, json!([TEMPLATE])).await;
+    republish(&c).await;
+    let node_id = c.request.identity.node_id;
+    let boot = c.request.identity.boot_id;
+    let qualify = |c: &mut Case, boot: Option<Uuid>| {
+        let nodes = &mut Arc::make_mut(&mut c.env.env.state.config)
+            .projects
+            .hosted_git_postgres_nodes;
+        match boot {
+            Some(boot) => nodes.insert(node_id, boot),
+            None => nodes.remove(&node_id),
+        };
+    };
+
+    // Not qualified for multi-UID rootless hosted workspaces.
+    qualify(&mut c, None);
+    workspace_refused(&mut c, HOLD).await;
+    let inspection = inspect(&c).await;
+    let node = hosted_node(&inspection, &c);
+    assert!(node.get("qualified_boot_id").is_none(), "{node}");
+    assert_eq!(
+        component(&node, "qualified_boot"),
+        json!({"component":"qualified_boot","state":"excluded","evidence":"node_not_qualified"})
+    );
+    // Its DockerLocal runtime and bind paths alone do not admit it.
+    assert_eq!(
+        component(&node, "docker_local_bind_paths")["state"],
+        "ready"
+    );
+    assert_eq!(node["admitted"], false);
+    assert_eq!(
+        inspection["admission"],
+        hosted_exclusion(&["qualified_boot"])
+    );
+
+    // Qualified for an earlier boot only.
+    qualify(&mut c, Some(Uuid::new_v4()));
+    let node = hosted_node(&inspect(&c).await, &c);
+    assert_eq!(
+        component(&node, "qualified_boot"),
+        json!({"component":"qualified_boot","state":"excluded","evidence":"qualified_boot_differs"})
+    );
+    assert_eq!(node["admitted"], false);
+
+    // Qualified, but the current boot polls without workspace bind paths.
+    qualify(&mut c, Some(boot));
+    c.request.operation_id = Uuid::new_v4();
+    let (status, body) = native_offer::poll(&c).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["body"]["offers"], json!([]), "{body}");
+    native_offer::assembled(&c).await;
+    let inspection = inspect(&c).await;
+    let node = hosted_node(&inspection, &c);
+    assert_eq!(
+        component(&node, "docker_local_bind_paths"),
+        json!({"component":"docker_local_bind_paths","state":"excluded",
+            "evidence":"workspace_bind_paths_unadvertised"})
+    );
+    assert_eq!(node["admitted"], false);
+    assert_eq!(
+        inspection["admission"],
+        hosted_exclusion(&["docker_local_bind_paths"])
+    );
+}
+
+#[tokio::test]
+async fn a_postgres_template_not_ready_on_the_current_boot_admits_no_node() {
+    let mut c = setup().await;
+    ready(&c, json!([TEMPLATE])).await;
+    republish(&c).await;
+    // The exact definition is listed, but its template is ready on another boot.
+    sqlx::query("UPDATE environment_ready SET boot_id=$1")
+        .bind(Uuid::new_v4())
+        .execute(&c.env.env.pool)
+        .await
+        .unwrap();
+    workspace_refused(&mut c, HOLD).await;
+    let inspection = inspect(&c).await;
+    let node = hosted_node(&inspection, &c);
+    assert_eq!(
+        component(&node, "postgres_template"),
+        json!({"component":"postgres_template","state":"excluded",
+            "evidence":"template_not_ready_on_boot"})
+    );
+    for ready in ["inventory", "qualified_boot", "docker_local_bind_paths"] {
+        assert_eq!(component(&node, ready)["state"], "ready", "{node}");
+    }
+    assert_eq!(node["admitted"], false);
+    assert_eq!(
+        inspection["admission"],
+        hosted_exclusion(&["postgres_template"])
+    );
+}
