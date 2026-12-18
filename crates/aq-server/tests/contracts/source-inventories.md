@@ -75,7 +75,7 @@ socket envelope with repository ID and expected binding generation:
 The worker reads the existing supplemental grant route. Only siblings appear
 in `workspaces`; a primary's descriptor is top-level `primary_lfs_v1`.
 Sibling extensions are `lfs_v1` and `submodule_v1`. Absent fields are omitted.
-A child keeps its reviewed read or write access. Its gitlink must match the exact
+A mapped child requires read-only access. Its gitlink must match the exact
 checkout selected by the existing source/predecessor receipts, including resume.
 An authenticated GET of
 `/v1/git/grants/{attempt}/workspaces/lfs/{repository}/{manifest_sha256}`

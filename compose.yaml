@@ -118,7 +118,8 @@ services:
     pids_limit: 256
   aq-git:
     <<: *runtime
-    # Same image as server: A3b's verified v0.2.0 binary and pinned Git runtime.
+    # Same image as server: aq-git built from the pinned protected source (its
+    # attestation is /usr/share/agent-q/aq-git-build.json) and the pinned Git/Git LFS runtime.
     image: *server-image
     user: '10001:10001'
     entrypoint: [/bin/sh, /dev-git-supervisor.sh]
