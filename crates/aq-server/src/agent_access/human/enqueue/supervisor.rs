@@ -160,6 +160,8 @@ fn registry(state: &AppState, p: SupervisorPrincipal) -> ApiResult<Registry> {
     r.register(adapter!(TaskReprioritize))?;
     r.register(adapter!(TaskRouteSet))?;
     r.register(adapter!(TaskRouteClear))?;
+    r.register(adapter!(super::super::graph_actions::cross_project::Add))?;
+    r.register(adapter!(super::super::graph_actions::cross_project::Remove))?;
     r.register(adapter!(DependencyAdd))?;
     r.register(adapter!(DependencyRemove))?;
     r.register(adapter!(TaskParentSet))?;

@@ -1456,14 +1456,52 @@ async fn nothing_offered(c: &Case) {
 /// poll replaces the attempt exactly once. A replay records nothing new.
 #[tokio::test]
 async fn resume_held_waits_on_the_blocker_and_the_poll_replaces_the_task_once_it_completes() {
+    resume_held_readiness(false).await;
+}
+
+#[tokio::test]
+async fn cross_project_resume_held_waits_then_replaces_once_the_remote_blocker_completes() {
+    resume_held_readiness(true).await;
+}
+
+async fn resume_held_readiness(cross_project: bool) {
     let code = "lineage_retry_budget_exhausted";
     let (mut c, predecessor) = budget_held(code).await;
     let task = c.env.lineage.task_id;
     owner_actions(&mut c).await;
     second_slot(&c).await;
     let operation = Uuid::new_v4();
+    let remote = Uuid::new_v4();
+    let token = if cross_project {
+        c.metadata.lock().unwrap()["aq:project_id"] = serde_json::json!(c.env.lineage.project_id);
+        sqlx::query("INSERT INTO project_execution_bindings(project_id,revision,binding,validated_at_ms,binding_observation)
+            SELECT $2,revision,binding || jsonb_build_object('project_id',$2::uuid,'graph_workspace_id',$3::uuid),validated_at_ms,binding_observation
+            FROM project_execution_bindings WHERE project_id=$1")
+            .bind(c.env.lineage.project_id).bind(remote).bind(Uuid::new_v4())
+            .execute(&c.env.env.pool).await.unwrap();
+        Some(
+            crate::common::supervisor::supervisor_token(
+                &c.env.env.state,
+                &c.env.env.pool,
+                Some(c.env.lineage.project_id),
+            )
+            .await,
+        )
+    } else {
+        None
+    };
     for _ in 0..2 {
-        let (status, body) = wait_on(&c, operation).await;
+        let (status, body) = if let Some(token) = &token {
+            let request = serde_json::json!({"operation_id":operation,"params":{
+                "project_id":c.env.lineage.project_id,"task_id":task,"expected_version":"1",
+                "blocker_project_id":remote,"blocker_id":c.second_task,"resume_held":true}});
+            (
+                axum::http::StatusCode::OK,
+                supervisor_command(&c, token, "task.dependency.cross_project.add", &request).await,
+            )
+        } else {
+            wait_on(&c, operation).await
+        };
         assert_eq!(status, 200, "{body}");
         assert_eq!(body["data"]["disposition"], "confirmed", "{body}");
     }
