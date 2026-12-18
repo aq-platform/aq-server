@@ -222,6 +222,75 @@ results, with no hosted-production, performance or power-loss claim.
 
 # Settled task cleanup (SBX24)
 
+## Finding: finished attempts and transfer retentions (2026-12-18)
+
+An aq-git `resource: transfer` is used for both input base exports and uploaded
+checkpoints. Attempt `status: finished` alone does not authorize either release.
+The reported count of 15 active handles cannot identify their owners or prove
+that all 15 are leaks; match each handle to `profiled_source_exports.operation_id`
+or `source_transfers.artifact_id` first. This sandbox has no deployment data.
+Legacy owner-provisioned bases (`source_retention/base.rs`, `source_bases`) are
+a separate path and are not collected by the native export queue described here.
+
+**Native input exports had a leak.** `source_retention/profiled_base.rs::verify_export_with_slot`
+creates an `artifact.export` whose retention handle is the export operation UUID.
+`profiled_execution/source_exports/orphans.rs::reconcile` released its SQL staging
+reservation, and `source_exports/deletions.rs::drain` deleted `objects.bundle`,
+but neither released the aq-git transfer ref. Bundle deletion is not Git retention
+release. Such refs could survive indefinitely and continue to block a binding
+change with `binding_in_use`.
+
+For these native exports, the release trigger is terminal SQL export release,
+after all consumers pass `profiled_source_export_protected` (migration 0307): no live task/attempt,
+confirmed source custody, and no outstanding replacement dependency. Normal
+settlement clears the task claim after Graph confirmation
+(`profiled_execution/settlement/completion.rs::refresh_settled_attempt`). This
+keeps input exports through execution, delivery and settlement; shared replacement
+inputs wait for every consumer. Failed, unlinked offer exports use their existing
+orphan/owner release rules instead.
+
+Migration 0312 queues existing SQL-released exports and journals future releases.
+`source_retention/gc/exports.rs::reconcile` drains eight due entries at startup
+and on each minute's GC tick. It takes the original export owner lock, rechecks
+consumer protection, waits for a completed central export operation, inspects
+the exact repository/binding/handle/base ref, and persists a guarded release
+request before dispatch. A lost response replays that same operation; only a
+matching confirmed reply records release. Missing, pending, foreign or uncertain
+export operations and mismatched inspections remain deferred. It releases the
+export's own operation UUID, never the source's upstream `source_retention_handle`.
+
+**Checkpoint retention is intentional.** `source_retention/gc.rs::{SETTLED,
+task_protected,release_reason,retained_checkpoints}` implements the task-level
+policy below. Finishing an attempt, acknowledging its result or deleting its
+bundle is not the checkpoint release trigger. With defaults, even a settled task
+keeps its newest two checkpoint handles for 30 days. Binding changes can remain
+blocked by these intentional retentions, other live attempts or other Git pins.
+
+### Reconciling existing leaked input-export retentions
+
+After upgrading, the migration backfill and ordinary GC reconcile the backlog
+without SQL edits or direct deletion of aq-git files. The owner can also invoke
+`source.exports.orphans` (`POST /api/source-exports/orphans`) with
+`{"dry_run":true}` to inspect `transfer_retentions.candidates`, then
+`{"dry_run":false}` to apply the same guarded release path. This command also
+performs its existing SQL orphan and bundle reconciliation. Each page contains
+at most eight due retentions; deferred entries retry after 60 seconds so they do
+not starve later pages. Review `released` and `deferred`, and the durable
+`source_export_retention_releases` request/response/released_at audit. A dry run
+does no retention Git I/O. Do not infer physical object reclamation from a
+confirmed ref release: aq-git owns object GC.
+
+The regression `profiled_source_exports::bundles::linked_bundle_waits_for_terminal_custody_after_claim_release`
+covers protected custody, durable intent, a lost reply, replay and historical
+manifest reads. `migrated_transfer_retention_backlog_releases_with_the_same_guards`
+covers pre-upgrade releases and a live exporter lock.
+`transfer_retention_defers_pending_exports_mismatched_refs_and_unconfirmed_replies`
+covers deferred exports and refusal to record unconfirmed releases. Existing
+`profiled_results::settlement_owner39::source_retention_gc` tests cover the
+separate checkpoint policy.
+
+## Checkpoint policy
+
 When source retention is configured, the server sweeps settled tasks on startup
 and every minute, eight tasks per tick. Confirmed human or automatic task
 completion, or server-owned `published` delivery evidence, makes a task eligible.
@@ -240,7 +309,22 @@ positive. Open tasks never expire through this policy.
 Each release first inspects the handle, then durably records its exact generation,
 refs, reason and operation UUID in `source_retention_releases`. Retries preserve
 that request after socket uncertainty. Only a matching confirmed release records
-`released_at` and the response. Import receipts and release records leave with
+`released_at` and the response.
+
+The inspection gives aq-git 5 s. The release gives aq-git 10 s, which is aq-git
+0.2.0's whole budget for `retention.release` (it caps longer requests). The
+sweep waits 5 s beyond either budget for aq-git's own answer. Releasing a
+transfer handle reads every record of aq-git's operation journal, so its cost
+grows with that journal, not with bundle size: about 1.6 s for 50,000 records
+and 6.4 s for 200,000 with aq-git 0.2.0 on a local disk. When a release
+overruns its budget, aq-git answers `deadline_exceeded` and keeps the operation
+pending. A replay with the same budget repeats the same scan and never
+converges. A saved release request is therefore replayed with the current
+budget. Its request ID, operation UUID and parameters are unchanged, and aq-git
+does not count `deadline_ms` in an operation's identity. The saved row itself
+is not rewritten, so intents recorded with the earlier 5 s budget complete on
+the next sweep without a manual replay. A journal that needs more than 10 s per
+release can only be fixed in aq-git. Import receipts and release records leave with
 their task's run records ([spec 0008](specs/0008-sealed-history-retention.md)
 phase B, following
 [architecture 0006](architecture/0006-records-are-rolling.md); pending: today
@@ -273,7 +357,9 @@ For `git_call`:
   `admission`, `connect`, `dispatch` (request write), `reply` (waiting for
   aq-git) and `confirm` (checking the reply). The marks are `connected_ms`,
   `dispatched_ms`, `first_byte_ms` and `replied_ms`. `elapsed_ms` is the whole
-  call and `deadline_ms` its fixed 5000 ms bound.
+  call, `deadline_ms` how long the server waits for the reply (the budget
+  plus 5000 ms) and `git_deadline_ms` the budget the request gave aq-git
+  (5000 ms for an inspection, 10000 ms for a release).
 - `reply` shows whether aq-git answered: `none` (no byte arrived), `partial`
   (bytes but no complete frame) or `complete`.
 - `outcome` is `confirmed`, `busy` (bulk capacity was full, so no call was
@@ -283,7 +369,9 @@ For `git_call`:
 
 `outcome=timed_out stage=reply reply=none` with a small `dispatched_ms` means
 aq-git accepted the connection and the request but sent nothing within the
-deadline. `stage=connect` means the connection itself did not complete.
+wait. `outcome=unconfirmed` with `replied_ms` past `git_deadline_ms` is
+usually aq-git's own `deadline_exceeded` after an overrun. The release
+operation stays pending in aq-git and the next sweep replays it. `stage=connect` means the connection itself did not complete.
 `reply=partial` means aq-git started to answer and did not finish.
 
 For `checkpoint`, `intent` is `created` (this sweep recorded the release
@@ -297,4 +385,4 @@ protected checkpoints show `done`. The largest gap between consecutive marks,
 or between the last mark and `elapsed_ms`, shows which step used the time.
 
 This evidence records timings only. It does not identify a cause, and it does
-not change the deadline, authority checks, retries or the release records.
+not change the budgets, authority checks, retries or the release records.

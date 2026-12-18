@@ -283,6 +283,7 @@ async fn selection(
     task: &aq_admission::TaskRevision,
     compiled: &compose::Compiled,
     replacement: Option<&replacement::Replacement>,
+    source_capabilities: &[aq_session_protocol::Capability],
 ) -> Result<resolver::Decision, AppError> {
     let lineage = TaskLineage {
         project_id: compiled.frozen.project.binding.project_id,
@@ -313,6 +314,7 @@ async fn selection(
         },
         &compiled.snapshot,
         compiled.workspace_alternative,
+        source_capabilities,
     )
     .await
 }
@@ -511,11 +513,15 @@ async fn record_source_failure(
     reason: SourceFailure,
 ) {
     let assembly = claim.observation();
+    let refusal = assembly.git_refusal.as_ref();
     tracing::warn!(
         task_id = %refused.task, project = %refused.project, claim_id = %assembly.claim_id,
         poll_operation = %assembly.poll_operation_id, owner_node = %assembly.owner_node,
         owner_slot = assembly.owner_slot, stage = assembly.stage, stage_ms = assembly.stage_ms,
         git_operation = ?assembly.git_operation_id, waiting_for = assembly.waiting_for,
+        git_error_code = refusal.and_then(|r| r.code.as_deref()),
+        git_operation_state = refusal.and_then(|r| r.operation_state),
+        git_retry_after_ms = refusal.and_then(|r| r.retry_after_ms),
         wait_ms = assembly.wait_ms,
         reason = reason.code(), "offer source observation refused"
     );
@@ -527,6 +533,12 @@ async fn record_source_failure(
                 reason,
                 claim_id: Some(assembly.claim_id),
                 stage: Some(assembly.stage.into()),
+                git_operation_id: assembly.git_operation_id,
+                git_refusal: refusal.map(|r| aq_role_settings::refusals::SourceGitRefusal {
+                    code: r.code.clone(),
+                    operation_state: r.operation_state.map(str::to_owned),
+                    retry_after_ms: r.retry_after_ms,
+                }),
             },
             (state.clock)().timestamp_millis(),
         )
@@ -787,17 +799,24 @@ pub async fn poll(
     auth: &AuthenticatedNode,
     request: &Poll,
 ) -> Result<NativePollPage, AppError> {
-    poll_slot(state, auth, request, 1, false, false)
+    poll_slot(state, auth, request, 1, PollSupport::default())
         .await
         .map(PollDelivery::into_native)
 }
+
+#[derive(Default)]
+pub(super) struct PollSupport {
+    pub git_author: bool,
+    pub workspace: bool,
+    pub history: bool,
+}
+
 pub(super) async fn poll_slot(
     state: &AppState,
     auth: &AuthenticatedNode,
     request: &Poll,
     slot: u32,
-    supports_git_author: bool,
-    supports_workspace: bool,
+    support: PollSupport,
 ) -> Result<PollDelivery, AppError> {
     TransportDocument::Poll(request.clone())
         .validate()
@@ -813,6 +832,18 @@ pub(super) async fn poll_slot(
         next_after: None,
     };
     let diagnostics = PollDiagnostics::new(state, request);
+    // Hosted workspace evidence: an admitted node may have no idle slot.
+    if auth.id() == request.identity.node_id {
+        aq_machine_control::worker_runtime::polled(
+            auth.id(),
+            aq_machine_control::worker_runtime::SlotPoll {
+                boot: request.identity.boot_id,
+                slot,
+                available: request.available.slots,
+                observed_at_ms: page.server_time_ms as i64,
+            },
+        );
+    }
     // Zero-capacity polls deliver cancellation without depending on inventory.
     if request.available.slots == 0 {
         // A node whose inventory the server last refused advertises nothing to offer
@@ -835,16 +866,7 @@ pub(super) async fn poll_slot(
         let page = page.clone();
         async move {
             let _permit = permit;
-            let result = Box::pin(offers(
-                &state,
-                &auth,
-                &request,
-                page,
-                slot,
-                supports_git_author,
-                supports_workspace,
-            ))
-            .await;
+            let result = Box::pin(offers(&state, &auth, &request, page, slot, support)).await;
             if let Err(error) = &result {
                 tracing::warn!(node_id = %auth.id(), ?error, "background offer assembly refused");
             }
@@ -873,12 +895,27 @@ async fn offers(
     request: &Poll,
     mut page: PollDelivery,
     slot: u32,
-    supports_git_author: bool,
-    supports_workspace: bool,
+    support: PollSupport,
 ) -> Result<PollDelivery, AppError> {
+    let PollSupport {
+        git_author: supports_git_author,
+        workspace: supports_workspace,
+        history: supports_history,
+    } = support;
     let diagnostics = PollDiagnostics::new(state, request);
     let (runtime, mut snapshot, modes) =
         on_heap(|| runtime(state, auth, request, &diagnostics)).await?;
+    // Hosted workspace evidence for task.admission.inspect between polls.
+    aq_machine_control::worker_runtime::observe(
+        auth.id(),
+        aq_machine_control::worker_runtime::Observed {
+            boot: request.identity.boot_id,
+            docker_local: runtime.backend_kind == Some(aq_selection::BackendKind::DockerLocal),
+            container: modes.contains(&aq_selection::ConfinementMode::Container.capability()),
+            workspace_bind_paths: supports_workspace,
+            observed_at_ms: (state.clock)().timestamp_millis(),
+        },
+    );
     if request.available.slots == 0 {
         return Ok(page);
     }
@@ -902,6 +939,7 @@ async fn offers(
             binding.task_id,
             offer.binding.attempt_id,
             supports_workspace,
+            supports_history,
         )
         .await?
         {
@@ -1456,13 +1494,47 @@ async fn offers(
         let mut workspace =
             crate::task_workspace_resume::scope_at_poll(state, policy.project_id, task.task_id)
                 .await?;
-        let metadata = (ready.items.iter())
+        let node = ready
+            .items
+            .iter()
             .find(|r| r.revision == task)
-            .map(|r| r.node["metadata"].clone())
+            .map(|r| &r.node)
             .ok_or_else(|| refused("ready task metadata missing"))?;
-        workspace.apply_project_defaults(&state.config.projects, policy.project_id, &metadata);
+        let metadata = node["metadata"].clone();
+        let requested_branches = super::super::git_grant::history::requests_branches(node);
+        // A legacy poll is a local skip, so another worker can pick up the task.
+        if !supports_history && requested_branches {
+            diagnostics.record(Some(task.task_id), "git_history_unsupported");
+            skipped.insert(task.task_id);
+            continue;
+        }
+        let git_enabled = enrolled
+            && state.source_retention.is_some()
+            && state
+                .config
+                .delivery
+                .as_ref()
+                .is_some_and(|d| d.git_http_socket.is_some());
+        let history_available = git_enabled
+            && supports_workspace
+            && runtime.backend_kind == Some(aq_selection::BackendKind::DockerLocal)
+            && modes.contains(&aq_selection::ConfinementMode::Container.capability());
+        workspace.apply_project_defaults(
+            &state.config.projects,
+            policy.project_id,
+            &metadata,
+            history_available && supports_history,
+        );
+        let route_requires_git = route
+            .and_then(|r| r.balancing.as_ref())
+            .and_then(|p| p.qualification.as_ref())
+            .is_some_and(|q| q.capabilities.iter().any(|c| c == "git_history"));
+        workspace.history.optional_history = workspace.read_only_git
+            && !workspace.hosted_postgres
+            && !requested_branches
+            && !route_requires_git;
         #[cfg(feature = "project_environments")]
-        if workspace.read_only_git {
+        if workspace.hosted_postgres {
             let environment = crate::task_workspace_resume::hosted_environment(
                 &record.binding.allowed_environments,
                 &metadata,
@@ -1490,39 +1562,64 @@ async fn offers(
                 continue;
             }
         }
-        let hosted_workspace_enabled = cfg!(feature = "project_environments")
-            && enrolled
-            && state.source_retention.is_some()
-            && state
-                .config
-                .delivery
-                .as_ref()
-                .is_some_and(|d| d.git_http_socket.is_some());
-        if workspace.read_only_git
-            && (!hosted_workspace_enabled
-                || !supports_workspace
-                || runtime.backend_kind != Some(aq_selection::BackendKind::DockerLocal)
-                || !modes.contains(&aq_selection::ConfinementMode::Container.capability())
-                || state
-                    .config
-                    .projects
-                    .hosted_git_postgres_nodes
-                    .get(&auth.id())
-                    != Some(&request.identity.boot_id))
-        {
-            let refusal = OfferRefusal::HostedWorkspaceCapacityUnavailable;
+        let hosted_workspace_enabled = cfg!(feature = "project_environments") && git_enabled;
+        // Each cause has its own decision, in the order and with the evidence
+        // names of `task.admission.inspect`.
+        let qualified_boot = state
+            .config
+            .projects
+            .hosted_git_postgres_nodes
+            .get(&auth.id());
+        let hosted_shortfall = if !workspace.hosted_postgres {
+            None
+        } else if !hosted_workspace_enabled {
+            Some(compose::HostedShortfall::Task(
+                "hosted_workspace_git_home_unavailable",
+            ))
+        } else if qualified_boot.is_none() {
+            Some(compose::HostedShortfall::Node(
+                "hosted_workspace_node_not_qualified",
+            ))
+        } else if qualified_boot != Some(&request.identity.boot_id) {
+            Some(compose::HostedShortfall::Node(
+                "hosted_workspace_qualified_boot_differs",
+            ))
+        } else if runtime.backend_kind != Some(aq_selection::BackendKind::DockerLocal) {
+            Some(compose::HostedShortfall::Node(
+                "hosted_workspace_backend_not_docker_local",
+            ))
+        } else if !modes.contains(&aq_selection::ConfinementMode::Container.capability()) {
+            Some(compose::HostedShortfall::Node(
+                "hosted_workspace_container_confinement_unavailable",
+            ))
+        } else if !supports_workspace {
+            Some(compose::HostedShortfall::Node(
+                "hosted_workspace_bind_paths_unadvertised",
+            ))
+        } else {
+            None
+        };
+        if let Some(shortfall) = hosted_shortfall {
             if !hosted_workspace_enabled {
                 crate::role_settings::offer_refused(
                     state,
                     task.task_id,
                     policy.project_id,
-                    &refusal,
+                    &OfferRefusal::HostedWorkspaceCapacityUnavailable,
                 )
                 .await;
             } else {
-                compose::hosted_unavailable(state, task.task_id, policy.project_id).await;
+                compose::hosted_unavailable(
+                    state,
+                    &record.binding,
+                    auth.id(),
+                    task.task_id,
+                    &metadata,
+                    shortfall,
+                )
+                .await;
             }
-            diagnostics.record(Some(task.task_id), refusal.code());
+            diagnostics.record(Some(task.task_id), shortfall.code());
             skipped.insert(task.task_id);
             continue;
         }
@@ -1577,6 +1674,13 @@ async fn offers(
                 skipped.insert(task.task_id);
                 continue;
             }
+            // A hosted workspace shortfall names its cause; any hold is recorded.
+            Err(AppError::Conflict(reason)) if compose::hosted_code(&reason).is_some() => {
+                let code = compose::hosted_code(&reason).unwrap_or("composition_refused");
+                diagnostics.record(Some(task.task_id), code);
+                skipped.insert(task.task_id);
+                continue;
+            }
             // Spec 0014 §6.1: a startup text over its byte limit, or an environment
             // without platform text, is refused and recorded for the task's work
             // read; the poll goes on with the next task.
@@ -1610,7 +1714,8 @@ async fn offers(
                 .node,
         )?;
         claim.stage("initial selection");
-        let decision = on_heap(|| selection(state, &task, &compiled, replacement.as_ref())).await?;
+        let decision =
+            on_heap(|| selection(state, &task, &compiled, replacement.as_ref(), &[])).await?;
         if refused_successor(state, &decision, &diagnostics, successor, &mut skipped).await {
             continue;
         }
@@ -1982,6 +2087,12 @@ async fn offers(
                     skipped.insert(task.task_id);
                     return Ok(false);
                 }
+                Err(AppError::Conflict(reason)) if compose::hosted_code(&reason).is_some() => {
+                    let code = compose::hosted_code(&reason).unwrap_or("composition_refused");
+                    diagnostics.record(Some(task.task_id), code);
+                    skipped.insert(task.task_id);
+                    return Ok(false);
+                }
                 Err(AppError::Conflict(reason)) if not_offered(&reason) => {
                     diagnostics.record(Some(task.task_id), "composition_refused");
                     skipped.insert(task.task_id);
@@ -2036,9 +2147,64 @@ async fn offers(
             if let Some(renewed) = renewed {
                 compiled.frozen = *renewed;
             }
-            claim.stage("final selection");
-            let decision =
-                on_heap(|| selection(state, &task, &compiled, replacement.as_ref())).await?;
+            claim.stage("workspace source selection");
+            let checked = on_heap(|| {
+                build::checkout(
+                    state, &compiled, &source, &task, &workspace, generation, enrolled,
+                )
+            })
+            .await;
+            let checked = match checked {
+                // Source preparation changed the task's standing child
+                // sources: the next poll replans from the changed scope.
+                Err(AppError::Conflict(reason))
+                    if reason == crate::task_workspace_resume::CHANGED =>
+                {
+                    diagnostics.record(Some(task.task_id), crate::task_workspace_resume::CHANGED);
+                    skipped.insert(task.task_id);
+                    return Ok(false);
+                }
+                // A recorded, actionable refusal (for example a child source
+                // the parent commit cannot mount): skip only this task.
+                Err(AppError::Conflict(reason)) if not_offered(&reason) => {
+                    let code = if reason.starts_with("offer_refused submodule_source") {
+                        "submodule_source"
+                    } else {
+                        "offer_refused"
+                    };
+                    diagnostics.record(Some(task.task_id), code);
+                    skipped.insert(task.task_id);
+                    return Ok(false);
+                }
+                checked => checked,
+            };
+            let source_selection = async {
+                let (workspace, git) = checked?;
+                claim.stage("final selection");
+                let requirements = workspace.extensions.required();
+                let decision = on_heap(|| {
+                    selection(state, &task, &compiled, replacement.as_ref(), &requirements)
+                })
+                .await?;
+                Ok::<_, AppError>((workspace, git, decision))
+            }
+            .await;
+            let (workspace, git, decision) = match source_selection {
+                Err(AppError::WorkspaceSource(detail)) => {
+                    let refusal = OfferRefusal::WorkspaceSourceUnavailable { detail };
+                    crate::role_settings::offer_refused(
+                        state,
+                        task.task_id,
+                        policy.project_id,
+                        &refusal,
+                    )
+                    .await;
+                    diagnostics.record(Some(task.task_id), refusal.code());
+                    skipped.insert(task.task_id);
+                    return Ok(false);
+                }
+                result => result?,
+            };
             if refused_successor(state, &decision, &diagnostics, successor, &mut skipped).await {
                 return Ok(false);
             }
@@ -2064,7 +2230,8 @@ async fn offers(
                         generation,
                         enrolled,
                         supports_git_author,
-                        workspace: &workspace,
+                        workspace,
+                        git,
                     })
                 })
                 .await?;
@@ -2084,7 +2251,10 @@ async fn offers(
                     return Err(refused("manifest confinement capability mismatch"));
                 }
                 let need = &built.native.offered.offer.manifest.resources;
-                let need = Slot::new(need.cpu_millis, need.memory_bytes, fact.bundle_bytes());
+                let disk = fact
+                    .bundle_bytes()
+                    .saturating_add(built.workspace.extensions.extra_disk_bytes());
+                let need = Slot::new(need.cpu_millis, need.memory_bytes, disk);
                 let have = &request.available;
                 let have = Slot::new(have.cpu_millis, have.memory_bytes, have.disk_bytes);
                 if let Some(short) = need.short_on(have, auth.id()) {
@@ -2096,6 +2266,11 @@ async fn offers(
                         &short,
                     )
                     .await;
+                    if built.workspace.extensions.source_bytes.is_some() {
+                        return Ok(publication::Outcome::TaskBlocked(
+                            "slot_resources_insufficient",
+                        ));
+                    }
                     return Err(refused("slot resources insufficient"));
                 }
                 claim.stage("retained source inspection");
@@ -2135,6 +2310,19 @@ async fn offers(
             // The publication transaction rolled back. Keep polling other tasks and
             // reconsider this task with fresh capacity on a later poll.
             let offer = match offer {
+                Err(AppError::WorkspaceSource(detail)) => {
+                    let refusal = OfferRefusal::WorkspaceSourceUnavailable { detail };
+                    crate::role_settings::offer_refused(
+                        state,
+                        task.task_id,
+                        policy.project_id,
+                        &refusal,
+                    )
+                    .await;
+                    diagnostics.record(Some(task.task_id), refusal.code());
+                    skipped.insert(task.task_id);
+                    return Ok(false);
+                }
                 Err(AppError::Conflict(reason))
                     if super::super::policy_retry::refusal_code(&reason).is_some() =>
                 {
@@ -2154,27 +2342,6 @@ async fn offers(
                     skipped.insert(task.task_id);
                     return Ok(false);
                 }
-                // Source preparation changed the task's standing child
-                // sources: the next poll replans from the changed scope.
-                Err(AppError::Conflict(reason))
-                    if reason == crate::task_workspace_resume::CHANGED =>
-                {
-                    diagnostics.record(Some(task.task_id), crate::task_workspace_resume::CHANGED);
-                    skipped.insert(task.task_id);
-                    return Ok(false);
-                }
-                // A recorded, actionable refusal (for example a child source
-                // the parent commit cannot mount): skip only this task.
-                Err(AppError::Conflict(reason)) if not_offered(&reason) => {
-                    let code = if reason.starts_with("offer_refused submodule_source") {
-                        "submodule_source"
-                    } else {
-                        "offer_refused"
-                    };
-                    diagnostics.record(Some(task.task_id), code);
-                    skipped.insert(task.task_id);
-                    return Ok(false);
-                }
                 result => result?,
             };
             aq_machine_control::recent::forget(auth.id()).await;
@@ -2190,11 +2357,19 @@ async fn offers(
                 }
                 #[cfg(feature = "project_environments")]
                 publication::Outcome::HostedWorkspaceUnavailable => {
-                    compose::hosted_unavailable(state, task.task_id, policy.project_id).await;
-                    diagnostics.record(
-                        Some(task.task_id),
-                        OfferRefusal::HostedWorkspaceCapacityUnavailable.code(),
+                    let shortfall = compose::HostedShortfall::Node(
+                        "hosted_workspace_template_not_ready_on_boot",
                     );
+                    compose::hosted_unavailable(
+                        state,
+                        &record.binding,
+                        auth.id(),
+                        task.task_id,
+                        &metadata,
+                        shortfall,
+                    )
+                    .await;
+                    diagnostics.record(Some(task.task_id), shortfall.code());
                     skipped.insert(task.task_id);
                     return Ok(false);
                 }

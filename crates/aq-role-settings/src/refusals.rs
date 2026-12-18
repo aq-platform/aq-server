@@ -68,6 +68,15 @@ pub enum OfferRefusal {
         claim_id: Option<Uuid>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stage: Option<String>,
+        /// The Git operation the source read was waiting for when it failed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        git_operation_id: Option<Uuid>,
+        /// aq-git's bounded refusal of that operation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        git_refusal: Option<SourceGitRefusal>,
+    },
+    WorkspaceSourceUnavailable {
+        detail: String,
     },
     HostedWorkspaceCapacityUnavailable,
     HostedEnvironmentIdentityConflict {
@@ -237,6 +246,21 @@ impl DeliveryAncestryWait {
     }
 }
 
+/// The bounded part of an aq-git refusal recorded with a source failure: the
+/// error code (`[a-z0-9_]{1,64}` only), the operation state the response
+/// carried (absent when omitted) and, for a parked followed branch, when AQ
+/// next asks Git. No adapter message or details.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceGitRefusal {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
+}
+
 /// Bounded source diagnostics. No adapter text or repository data is retained.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -338,6 +362,7 @@ impl OfferRefusal {
             Self::PlatformTextMissing { .. } => "platform_text_missing",
             Self::DeliveryAncestry { .. } => "delivery_ancestry_wait",
             Self::SourceObservation { .. } => "source_observation",
+            Self::WorkspaceSourceUnavailable { .. } => "workspace_source_unavailable",
             Self::RouteApprovalMissing => "route_approval_missing",
             Self::RouteToolUnavailable { .. } => "route_tool_unavailable",
             Self::HostedWorkspaceCapacityUnavailable => "hosted_workspace_capacity_unavailable",
@@ -417,6 +442,7 @@ impl OfferRefusal {
                 wait.message()
             ),
             Self::SourceObservation { reason, .. } => reason.message().into(),
+            Self::WorkspaceSourceUnavailable { detail } => detail.clone(),
             Self::RouteApprovalMissing => "Check that the level allows automatic routing and a candidate is approved for this route's risk and capabilities in Settings.".into(),
             Self::RouteToolUnavailable { tool } => format!(
                 "This route requires {tool}. Check the task's workspace, execution environment and role permissions."
@@ -606,7 +632,7 @@ pub async fn clear_after_compose(pool: &PgPool, task: Uuid) {
 }
 
 async fn clear_matching(pool: &PgPool, task: Uuid, include_ancestry: bool) {
-    let cleared = sqlx::query("DELETE FROM task_offer_refusals WHERE task_id=$1 AND ($2 OR refusal->>'code' NOT IN ('delivery_ancestry_wait','slot_resources_short','source_observation','hosted_workspace_capacity_unavailable','submodule_source'))")
+    let cleared = sqlx::query("DELETE FROM task_offer_refusals WHERE task_id=$1 AND ($2 OR refusal->>'code' NOT IN ('delivery_ancestry_wait','slot_resources_short','source_observation','hosted_workspace_capacity_unavailable','workspace_source_unavailable','submodule_source'))")
         .bind(task)
         .bind(include_ancestry)
         .execute(pool)
@@ -777,6 +803,8 @@ mod tests {
             reason: SourceFailure::ExportCapacityBusy,
             claim_id: None,
             stage: None,
+            git_operation_id: None,
+            git_refusal: None,
         };
         assert_eq!(busy.shown(7)["reason"], "export_capacity_busy");
         assert!(busy.message().contains("No new reservation"));

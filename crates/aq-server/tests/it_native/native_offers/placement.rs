@@ -334,6 +334,8 @@ async fn settings_races_do_not_persist_source_readiness_holds() {
                 reason,
                 claim_id: None,
                 stage: None,
+                git_operation_id: None,
+                git_refusal: None,
             },
             (c.env.env.state.clock)().timestamp_millis(),
         )

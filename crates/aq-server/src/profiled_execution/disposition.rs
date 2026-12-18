@@ -97,7 +97,7 @@ mod source_unavailable;
 pub use source_unavailable::{SOURCE_RECONCILE_MS, expire_unavailable};
 
 // Facts only: the portable playbook condition owns the ordinary expiry policy.
-const EXPIRY_FACTS: &str = include_str!("disposition_expiry_facts.sql");
+pub(crate) const EXPIRY_FACTS: &str = include_str!("disposition_expiry_facts.sql");
 
 /// Task hold codes whose release requires an explicit owner command.
 pub use aq_machine_control::holds::OWNER_GATED_TASK_HOLDS;
@@ -114,10 +114,12 @@ pub async fn expire(state: &AppState, owner: Uuid, cutoff_ms: i64) -> Result<Vec
              JOIN profiled_stopped_receipts s USING(attempt_id) \
              WHERE a.holds_task AND h.state->>'status'='finished' AND h.state#>>'{{stop,kind}}'='stopped' \
              AND (convert_from(s.receipt_bytes,'UTF8')::jsonb->>'recorded_at_ms')::bigint<=$1 \
+             AND NOT EXISTS(SELECT FROM task_hold_extensions x WHERE x.attempt_id=a.attempt_id AND x.result_id IS NULL AND x.expires_at_ms>$3) \
              AND a.attempt_id>$2 ORDER BY a.attempt_id LIMIT 16",
         ))
         .bind(cutoff_ms)
         .bind(cursor)
+        .bind((state.clock)().timestamp_millis())
         .fetch_all(&state.store.pool)
         .await
         .map_err(db)?;
@@ -233,12 +235,15 @@ async fn abandon_inner(
         let facts: Value = sqlx::query_scalar(&format!(
             "SELECT {EXPIRY_FACTS}
             FROM execution_attempts a JOIN profiled_authority_hot h USING(attempt_id)
-            WHERE a.attempt_id=$1"
+            WHERE a.attempt_id=$1 AND NOT EXISTS(SELECT FROM task_hold_extensions x
+              WHERE x.attempt_id=a.attempt_id AND x.result_id IS NULL AND x.expires_at_ms>$2)"
         ))
         .bind(attempt)
-        .fetch_one(&mut *tx)
+        .bind((state.clock)().timestamp_millis())
+        .fetch_optional(&mut *tx)
         .await
-        .map_err(db)?;
+        .map_err(db)?
+        .ok_or_else(conflict)?;
         if !aq_playbook_domain::delivery_decisions::stopped_hold_expires(facts) {
             return Err(conflict());
         }

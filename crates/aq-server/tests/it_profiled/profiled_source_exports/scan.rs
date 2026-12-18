@@ -332,10 +332,11 @@ async fn candidate_scan_is_fast_on_a_production_sized_store_and_selects_as_befor
     );
 
     // No reaper session is left idle in a transaction holding an operation
-    // lock; only the owner still holds its locks.
+    // lock. Only the owner still holds its locks. pg_locks also includes
+    // parallel tests running in other databases on this cluster.
     let lingering: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM pg_locks k JOIN pg_stat_activity a USING(pid) \
-         WHERE k.locktype='advisory' AND k.objsubid=1 AND k.pid<>$1 AND k.pid<>pg_backend_pid() \
+         WHERE a.datname=current_database() AND k.locktype='advisory' AND k.objsubid=1 AND k.pid<>$1 AND k.pid<>pg_backend_pid() \
          AND a.state LIKE 'idle in transaction%'",
     )
     .bind(owner_pid)

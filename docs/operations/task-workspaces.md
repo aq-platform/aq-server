@@ -48,6 +48,44 @@ account. Rootless installations need a UID and GID mapping that includes this
 account. Run a task that executes `psql "$DATABASE_URL" -c 'SELECT 1'` when
 qualifying a worker environment for PostgreSQL.
 
+## Agent Git history
+
+For enrolled Git delivery, a DockerLocal worker with a Home Git checkout,
+a daemon bind mapping and `AQ-Git-History: 1` can provide offline history
+without a PostgreSQL service or a hosted boot mapping. The task's
+`use_workspace_defaults: false` choice still applies. Ordinary automatic
+history may yield to the task files if the snapshot cannot be staged.
+The worker reports this to the agent. A route requiring `git_history`,
+a hosted Git and PostgreSQL default or an explicit branch request requires
+the snapshot.
+
+Use the existing task labels to request branches before an offer.
+For example, add `git-branch:release/foo` in the dashboard or use
+`--label git-branch:release/foo` on task creation. Each label names one
+exact short branch of Home. Use `git-branch:main` to require the standard
+history. Branch names use letters, numbers, periods, hyphens, underscores
+and slash-separated components. Patterns and try refs are refused.
+
+AQ retains each additional branch through the current repository binding.
+Its `allowed_refs` must include the full name, such as
+`refs/heads/release/foo`. An unapproved request produces a readiness reason
+on the requesting task. Check the branch name and binding or remove the
+request. An offer freezes the approved heads and handles. Changing a label
+or advancing a branch cannot extend an existing offer.
+
+The offline repository exposes `head`, `base`, the pinned default `main`
+when present, `prepared` after startup integration and the granted
+`requested/...` aliases. Only a Home writer with effective `source.write`
+can use the commit channel's `merge` field. Standard delivery and the task
+ref lease still govern publication.
+
+Roll out the Git service with retained-ref upload-pack support, then the
+worker and server. Check a read-only task and a writer on a standard
+worker. Confirm history without PostgreSQL, refusal of a branch outside
+the grant, two parents on a resolved merge, and a normal protected PR.
+Verify a hosted PostgreSQL task still requests PostgreSQL. Older workers
+retain their previous defaults and skip jobs requiring extra branches.
+
 ## Hosted Git history and PostgreSQL 17
 
 The `aq-server` project defaults to a read-only Git history mount at
@@ -72,6 +110,16 @@ exact admitted definition, and report its template digest ready on the
 same boot.
 AQ holds tasks with `hosted_workspace_capacity_unavailable` while these
 requirements cannot be met.
+
+A poll from a node lacking one of these components records a poll decision
+naming it, for example `hosted_workspace_node_not_qualified` or
+`hosted_workspace_template_not_ready_on_boot`. For a retried task, that poll
+records the hold only when no other node is admitted. Admission reserves no
+slot. `task.admission.inspect` reports each node's `available_slots` from its
+latest polls. It reports `hosted_workspace_no_idle_slot` when every admitted
+node is busy. In that case, wait for a slot or add a qualified node instead of
+changing qualification. See
+`docs/investigations/hosted-workspace-placement-refusal.md`.
 
 ### Resolve a PostgreSQL environment identity conflict
 

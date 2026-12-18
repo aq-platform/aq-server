@@ -62,6 +62,7 @@ struct Fake {
     nodes: Vec<Value>,
     histories: BTreeMap<Uuid, Vec<Value>>,
     calls: Mutex<Vec<(String, Params)>>,
+    project_wide: bool,
 }
 impl Fake {
     fn with(nodes: Vec<Value>) -> Self {
@@ -83,7 +84,10 @@ impl Fake {
         let limit: usize = param("limit").unwrap().parse().unwrap();
         let rows: Vec<Value> = if path == format!("/v1/workspaces/{}/nodes", w()) {
             assert_eq!(schema, "NodePage");
-            assert_eq!(param("label").as_deref(), Some(LABEL));
+            assert_eq!(
+                param("label").as_deref(),
+                (!self.project_wide).then_some(LABEL)
+            );
             assert_eq!(param("kind").as_deref(), Some("task"));
             assert_eq!(param("include_retired").as_deref(), Some("true"));
             self.nodes.clone()
@@ -99,7 +103,7 @@ impl Fake {
         Ok(json!({"items":items,"next_cursor":next}))
     }
     async fn read(&self) -> Result<Durations, Error> {
-        durations(self, w(), LABEL).await
+        durations(self, w(), Some(LABEL)).await
     }
 }
 impl Graph for Fake {
@@ -111,6 +115,42 @@ fn reasons(pairs: &[(Unmeasured, u64)]) -> BTreeMap<Unmeasured, u64> {
     let mut all: BTreeMap<Unmeasured, u64> = REASONS.iter().map(|r| (*r, 0)).collect();
     all.extend(pairs.iter().copied());
     all
+}
+
+#[tokio::test]
+async fn project_durations_page_without_a_label_filter() {
+    let mut nodes: Vec<_> = (0..NODE_PAGE)
+        .map(|n| node(n as u128, "canceled", &[], None, 0))
+        .collect();
+    let completed = NODE_PAGE as u128;
+    let mut unlabelled = node(completed, "completed", &[], Some(2), 10);
+    unlabelled["labels"] = json!([]);
+    unlabelled["retired"] = json!(true);
+    nodes.push(unlabelled);
+    let mut graph = Fake {
+        nodes,
+        project_wide: true,
+        ..Fake::default()
+    };
+    graph.history(
+        completed,
+        vec![created(1, "active", 0), moved(2, "active", "completed", 10)],
+    );
+    let result = durations(&graph, w(), None).await.unwrap();
+    assert_eq!(result.completed.tasks, 1);
+    assert_eq!(result.samples[0].task_id, id(completed));
+    assert_eq!(result.aggregate.seconds_per_point, Some(300.0));
+
+    let calls = graph.calls.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    for (path, _) in &calls[..2] {
+        assert_eq!(path, &format!("/v1/workspaces/{}/nodes", w()));
+    }
+    assert!(
+        calls[1]
+            .1
+            .contains(&("cursor".into(), NODE_PAGE.to_string()))
+    );
 }
 
 #[test]

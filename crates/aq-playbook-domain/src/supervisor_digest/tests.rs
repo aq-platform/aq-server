@@ -107,6 +107,87 @@ fn a_task_without_progress_is_found_at_the_setting() {
 }
 
 #[test]
+fn global_identifies_a_stale_attempt_even_if_the_project_read_mail_and_did_other_work() {
+    let stale = limits().digest_stale_finding_ms as i64;
+    let mut s = sources();
+    s.supervisors[1].last_command_ms = Some(NOW - 1);
+    s.active.push(ActiveAttempt {
+        node: id(3),
+        project: P,
+        task: id(1),
+        attempt: id(2),
+        active_at_ms: NOW - stale + 1,
+        stall_rung: Some("observing".into()),
+        observation_enrolled: true,
+        worker_heartbeating: true,
+        observation_refusal: None,
+    });
+    let before = global(&s);
+    assert_eq!(of(&before, Signal::Project).len(), 1);
+    assert!(of(&before, Signal::NoProgress).is_empty());
+    s.active[0].active_at_ms -= 1;
+    let stale_findings = global(&s);
+    let alert = of(&stale_findings, Signal::NoProgress);
+    assert_eq!(alert.len(), 1);
+    assert_eq!(alert[0].subject, id(2).to_string());
+    assert_eq!(
+        of(&project(&s), Signal::NoProgress)[0].subject,
+        id(1).to_string()
+    );
+    let text = render(Scope::Global, NOW, &stale_findings);
+    assert!(text.contains(&id(1).to_string()) && text.contains(&id(2).to_string()));
+    let digest = finding_set(&stale_findings).unwrap();
+    assert_ne!(digest, finding_set(&before).unwrap());
+    s.active[0].active_at_ms -= MINUTE_MS;
+    assert_eq!(digest, finding_set(&global(&s)).unwrap());
+    s.active[0].attempt = id(4);
+    assert_ne!(digest, finding_set(&global(&s)).unwrap());
+    let mut crowded = global(&s);
+    crowded.extend((0..200).map(|n| {
+        finding(
+            Signal::Hold,
+            "policy",
+            Some(R),
+            id(n).to_string(),
+            (1, NOW),
+            "x".repeat(160),
+        )
+    }));
+    let body = render(Scope::Global, NOW, &crowded);
+    assert!(body.len() <= SUPERVISOR_MESSAGE_BYTES);
+    assert!(body.contains("more findings did not fit"));
+    assert!(body.contains(&id(4).to_string()));
+
+    s.active[0].active_at_ms = NOW;
+    assert!(global(&s).is_empty());
+}
+
+#[test]
+fn stale_attempts_respect_telemetry_and_supervisor_scope() {
+    let mut s = sources();
+    s.active.push(ActiveAttempt {
+        node: id(3),
+        project: P,
+        task: id(1),
+        attempt: id(2),
+        active_at_ms: NOW - limits().digest_stale_finding_ms as i64,
+        stall_rung: None,
+        observation_enrolled: false,
+        worker_heartbeating: false,
+        observation_refusal: None,
+    });
+    s.context_truncated.push((P, id(1), NOW - 2 * HOUR_MS));
+    assert!(of(&global(&s), Signal::NoProgress).is_empty());
+    s.active[0].worker_heartbeating = true;
+    assert_eq!(of(&global(&s), Signal::NoProgress).len(), 1);
+    s.telemetry_degraded = true;
+    assert!(of(&global(&s), Signal::NoProgress).is_empty());
+    s.telemetry_degraded = false;
+    s.active[0].project = R;
+    assert_eq!(of(&global(&s), Signal::NoProgress).len(), 1);
+}
+
+#[test]
 fn a_step_failing_repeatedly_is_found_at_the_setting() {
     let build = |count| Sources {
         failures: vec![StepFailures {

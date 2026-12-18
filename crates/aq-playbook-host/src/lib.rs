@@ -1408,10 +1408,16 @@ pub fn accepts_event(registry: &Registry, contract: &model::EventContract) -> bo
 /// The contract a namespace on `registry` serves under the command `name`:
 /// its catalog's, or on a delivery namespace (2.3.0, or 2.5.0 with
 /// environments) catalog 2.10.0's `branch.renumber_migrations`, which its
-/// catalog does not have. Dispatch and completion look commands up here, not
-/// in `registry` alone, or that command is never routed to the host.
+/// catalog does not have, and (with the feature `research_loops`) catalog
+/// 2.11.0's research commands ([`research_command`]). Dispatch and completion
+/// look commands up here, not in `registry` alone, or that command is never
+/// routed to the host.
 pub fn served_command<'a>(registry: &'a Registry, name: &str) -> Option<&'a CommandContract> {
     if let Some(contract) = registry.commands.get(name) {
+        return Some(contract);
+    }
+    #[cfg(feature = "research_loops")]
+    if let Some(contract) = research_command(registry, name) {
         return Some(contract);
     }
     if name != RENUMBER_MIGRATIONS {
@@ -1435,6 +1441,35 @@ pub fn served_command<'a>(registry: &'a Registry, name: &str) -> Option<&'a Comm
         .get_or_init(|| serde_json::from_str(v2_10).expect("vendored AQ host catalog parses"))
         .commands
         .get(name)
+}
+
+/// The event contract a namespace on `registry` serves under `name`: its
+/// catalog's, or (with the feature `research_loops`) catalog 2.11.0's
+/// research events ([`research_event`]). The host seals and queues events
+/// against this, as the engine accepts them ([`accepts_event`]).
+pub fn served_event<'a>(registry: &'a Registry, name: &str) -> Option<&'a model::EventContract> {
+    if let Some(contract) = registry.events.get(name) {
+        return Some(contract);
+    }
+    #[cfg(feature = "research_loops")]
+    if let Some(contract) = research_event(registry, name) {
+        return Some(contract);
+    }
+    None
+}
+
+/// [`model::validate_event`] against the contract [`served_event`] finds.
+pub fn validate_served_event(
+    event: &EventEnvelope,
+    registry: &Registry,
+) -> Result<(), model::ModelError> {
+    #[cfg(feature = "research_loops")]
+    if !registry.events.contains_key(&event.contract.name)
+        && research_event(registry, &event.contract.name).is_some()
+    {
+        return model::validate_event(event, catalog_2_11());
+    }
+    model::validate_event(event, registry)
 }
 
 #[cfg(feature = "scoped_playbooks")]

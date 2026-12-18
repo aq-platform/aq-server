@@ -139,9 +139,14 @@ pub(super) fn routes() -> Router<AppState> {
             get(extensions::transfer),
         )
         .route(
+            "/v1/git/grants/{attempt}/workspaces/lfs/{repository}/{digest}/object",
+            get(extensions::transfer_object),
+        )
+        .route(
             "/v1/git/workspaces/{project}/{repository}/{*path}",
             any(proxy),
         )
+        .merge(extensions::checkpoint::routes())
 }
 
 async fn attempt_locked(
@@ -227,7 +232,8 @@ async fn checked_scope(
         if let Some(available) = available {
             services.retain(|service| available.iter().any(|a| a.as_str() == Some(service)));
         }
-        if read_only_git {
+        // Only the hosted project default adds PostgreSQL beyond the task's own services.
+        if read_only_git && scope.get("task_needs").is_some() {
             if !available.is_some_and(|services| services.iter().any(|s| s == "postgres")) {
                 return Err(stale());
             }
@@ -257,7 +263,7 @@ async fn list(
     headers: HeaderMap,
 ) -> Result<Json<GrantList>, AppError> {
     let node = crate::worker_api::authenticate_context(&state, &headers).await?;
-    extensions::verify_launch(&state, id, node.id()).await?;
+    extensions::verify_launch(&state, id, &node).await?;
     let pool = &state.store.pool;
     let mut tx = pool.begin().await.map_err(crate::error::db)?;
     crate::worker_api::lock_current_node(&mut tx, &node).await?;
@@ -401,8 +407,8 @@ async fn freeze(state: &AppState, source: Source, generation: i64) -> Result<Fro
     })
 }
 
-async fn previous_head(
-    pool: &PgPool,
+async fn previous_head<'e>(
+    db: impl sqlx::PgExecutor<'e>,
     source: &Source,
     generation: i64,
 ) -> sqlx::Result<Option<Option<String>>> {
@@ -415,7 +421,7 @@ async fn previous_head(
         .bind(source.binding_generation)
         .bind(&source.commit_oid)
         .bind(generation)
-        .fetch_optional(pool)
+        .fetch_optional(db)
         .await
 }
 

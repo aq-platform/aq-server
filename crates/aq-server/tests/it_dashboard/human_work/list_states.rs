@@ -112,7 +112,7 @@ impl Fixture {
     }
     /// Every row of a task list read, following its cursors; the project list
     /// when `all` is false, else the all-project list.
-    async fn rows(&self, all: bool, query: &str) -> Vec<Value> {
+    pub(super) async fn rows(&self, all: bool, query: &str) -> Vec<Value> {
         let mut rows = Vec::new();
         let mut cursor: Option<String> = None;
         loop {

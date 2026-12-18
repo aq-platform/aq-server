@@ -1,5 +1,6 @@
 //! Revisioned central project policy. Graph tasks and Git bindings remain external.
 pub use aq_project_policy as domain;
+mod branch;
 #[cfg(feature = "project_environments")]
 mod desktop_pg;
 mod external;
@@ -54,9 +55,14 @@ pub fn admin_routes() -> Router<AppState> {
     #[cfg(feature = "project_environments")]
     let routes = routes.merge(desktop_pg::routes());
 
-    let routes = routes.merge(pause::routes()).merge(delete::routes());
+    let routes = routes
+        .merge(pause::routes())
+        .merge(delete::routes())
+        .merge(branch::routes());
     #[cfg(feature = "research_loops")]
-    let routes = routes.merge(crate::profiled_execution::project_execution::admin_routes());
+    let routes = routes
+        .merge(crate::profiled_execution::project_execution::admin_routes())
+        .merge(crate::research::admin_routes());
     routes
         .route("/api/projects", get(list))
         .route("/api/projects/{id}", get(inspect).post(put))

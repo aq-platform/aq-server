@@ -234,7 +234,7 @@ impl Input {
             .remove("original_content");
         let text = if self.unchanged_export() {
             format!(
-                "## Retained source for this retry\nThe predecessor stopped during Git staging before the sandbox started. AQ verified the unchanged base and task branch. There is no patch to apply. Follow the current task and acceptance criteria and report this attempt's outcome independently.\nRetained retry input (JSON): {data}"
+                "## Retained source for this retry\nAQ verified that the task branch still matches the retained base. There is no patch to apply. Follow the current task and acceptance criteria and report this attempt's outcome independently.\nRetained retry input (JSON): {data}"
             )
         } else {
             format!(

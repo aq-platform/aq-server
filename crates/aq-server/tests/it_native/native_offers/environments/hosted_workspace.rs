@@ -1,5 +1,9 @@
 use super::{
-    super::handoff::{workspace_plan, workspace_refused, workspace_successor},
+    super::git_grant::get_grant_with_history,
+    super::handoff::{
+        workspace_plan, workspace_poll_with_history, workspace_refused, workspace_successor,
+        workspace_successor_with_history,
+    },
     TEMPLATE, definition_of, on_web, ready, republish,
 };
 use crate::common::{
@@ -31,22 +35,43 @@ fn opt_in(c: &mut Case) {
         .push(c.env.lineage.project_id);
 }
 
-async fn setup() -> Case {
-    let mut c = native_offer::setup_hosted_workspace().await;
-    on_web(&mut c).await;
-    let (node, boot, project) = (
-        c.request.identity.node_id,
-        c.request.identity.boot_id,
-        c.env.lineage.project_id,
-    );
-    opt_in(&mut c);
+fn enroll(c: &mut Case) {
+    let project = c.env.lineage.project_id;
     let config = Arc::make_mut(&mut c.env.env.state.config);
-    config.projects.hosted_git_postgres_nodes.insert(node, boot);
     config.delivery = Some(aq_delivery::github::DeliveryConfig {
         project_allowlist: [project].into(),
         git_http_socket: Some(c.env.env._dir.path().join("git-http.sock")),
         ..Default::default()
     });
+}
+
+async fn use_container(c: &Case) {
+    roles::save(
+        &c.env.env.pool,
+        c.env.actor,
+        aq_profiles::roles::Kind::Execution,
+        "sandbox",
+        &roles::execution(8192).replace("confinement: native", "confinement: container"),
+    )
+    .await;
+}
+
+async fn standard_worker() -> Case {
+    let mut c = native_offer::setup_hosted_workspace().await;
+    super::docker_local(&mut c).await;
+    enroll(&mut c);
+    use_container(&c).await;
+    c
+}
+
+async fn setup() -> Case {
+    let mut c = native_offer::setup_hosted_workspace().await;
+    on_web(&mut c).await;
+    let (node, boot) = (c.request.identity.node_id, c.request.identity.boot_id);
+    opt_in(&mut c);
+    let config = Arc::make_mut(&mut c.env.env.state.config);
+    config.projects.hosted_git_postgres_nodes.insert(node, boot);
+    enroll(&mut c);
     let env = &mut c.env.env;
     env.body["allowed_environments"] = json!([roles::ENVIRONMENT, ENVIRONMENT]);
     env.body["default_environment"] = json!(roles::ENVIRONMENT);
@@ -58,14 +83,6 @@ async fn setup() -> Case {
     )
     .await;
     assert_eq!(status, 200, "{body}");
-    roles::save(
-        &env.pool,
-        c.env.actor,
-        aq_profiles::roles::Kind::Execution,
-        "sandbox",
-        &roles::execution(8192).replace("confinement: native", "confinement: container"),
-    )
-    .await;
     sqlx::query(
         "UPDATE environment_versions SET environment_id='postgres17-canary',version='2',
          provides='[\"postgres\"]',platform_text='PostgreSQL 17 sandbox'
@@ -74,7 +91,183 @@ async fn setup() -> Case {
     .execute(&env.pool)
     .await
     .unwrap();
+    use_container(&c).await;
     c
+}
+
+#[tokio::test]
+async fn enrolled_docker_worker_gets_home_history_without_postgres_or_a_boot_mapping() {
+    let mut c = standard_worker().await;
+    let offer = workspace_successor_with_history(&mut c, true).await;
+    assert!(offer.workspace_required);
+    let native = &offer.native.offered.offer;
+    assert_eq!(
+        native.manifest.harness.environment.id.as_str(),
+        roles::ENVIRONMENT
+    );
+    let attempt = native.binding.attempt_id;
+    assert_eq!(
+        workspace_plan(&c, attempt).await,
+        json!({"workspaces":[],"read_only_git":true,"services":[]})
+    );
+    let (status, legacy) = get_grant_with_history(&c, &c.env.env.credential, attempt, false).await;
+    assert_eq!(status, 200, "{legacy}");
+    let (status, mut grant) =
+        get_grant_with_history(&c, &c.env.env.credential, attempt, true).await;
+    assert_eq!(status, 200, "{grant}");
+    let fields = grant.as_object_mut().unwrap();
+    assert_eq!(fields.remove("allow_merge"), Some(json!(true)));
+    assert_eq!(fields.remove("optional_history"), Some(json!(true)));
+    assert_eq!(fields.remove("branches"), Some(json!({})));
+    assert_eq!(grant, legacy);
+
+    c.request.operation_id = Uuid::new_v4();
+    let old = workspace_poll_with_history(&c, false).await;
+    assert_eq!(old["body"]["offers"], json!([]));
+    let replay = workspace_successor_with_history(&mut c, true).await;
+    assert_eq!(replay.native.offered.offer.binding.attempt_id, attempt);
+    assert!(replay.workspace_required);
+}
+
+#[tokio::test]
+async fn requested_branch_is_pinned_to_the_home_binding_and_fetch_is_scoped_to_the_offer() {
+    use aq_delivery::main_sync::{self, MainSync};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    let mut c = standard_worker().await;
+    c.labels
+        .lock()
+        .unwrap()
+        .push("git-branch:release/foo".into());
+    let binding = &c.env.frozen.project.binding;
+    let receipt = MainSync {
+        schema_version: 1,
+        project_id: c.env.lineage.project_id,
+        repository_id: binding.repository_id,
+        binding_generation: binding.repository_binding_generation,
+        reference: "refs/heads/release/foo".into(),
+        head: "b".repeat(40),
+        retention_handle: Uuid::new_v4(),
+        synced_at_ms: (c.env.env.state.clock)().timestamp_millis() as u64,
+    };
+    main_sync::record(&c.env.env.pool, &receipt, receipt.synced_at_ms)
+        .await
+        .unwrap();
+    let offer = workspace_successor_with_history(&mut c, true).await;
+    let attempt = offer.native.offered.offer.binding.attempt_id;
+
+    // A later sync does not extend this attempt's grant.
+    let next = MainSync {
+        head: "c".repeat(40),
+        retention_handle: Uuid::new_v4(),
+        synced_at_ms: receipt.synced_at_ms + 1,
+        ..receipt.clone()
+    };
+    main_sync::record(&c.env.env.pool, &next, next.synced_at_ms)
+        .await
+        .unwrap();
+    let (status, grant) = get_grant_with_history(&c, &c.env.env.credential, attempt, true).await;
+    assert_eq!(status, 200, "{grant}");
+    assert_eq!(grant["optional_history"], false);
+    assert_eq!(
+        grant["branches"],
+        json!({"requested/release/foo": {
+            "head": receipt.head, "retention_handle": receipt.retention_handle
+        }})
+    );
+
+    let request =
+        axum::http::Request::post(format!("/v1/git/{}/git-upload-pack", receipt.repository_id))
+            .header("authorization", format!("Bearer {}", c.env.env.credential))
+            .header("AQ-Attempt", attempt.to_string())
+            .header("AQ-Fetch-Retained", next.retention_handle.to_string())
+            .body(axum::body::Body::empty())
+            .unwrap();
+    let response = aq_server::build_worker_router(c.env.env.state.clone())
+        .oneshot(request)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 403);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let error: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(error["message"], "branch outside attempt grant");
+}
+
+#[tokio::test]
+async fn home_history_respects_task_opt_out() {
+    let mut c = standard_worker().await;
+    *c.metadata.lock().unwrap() = json!({USE_WORKSPACE_DEFAULTS: false});
+    assert!(
+        !workspace_successor_with_history(&mut c, true)
+            .await
+            .workspace_required
+    );
+}
+
+#[tokio::test]
+async fn home_history_requires_delivery_enrollment() {
+    let mut c = standard_worker().await;
+    Arc::make_mut(&mut c.env.env.state.config).delivery = None;
+    assert!(
+        !workspace_successor_with_history(&mut c, true)
+            .await
+            .workspace_required
+    );
+}
+
+#[tokio::test]
+async fn home_history_does_not_change_native_workers() {
+    let mut c = native_offer::setup().await;
+    enroll(&mut c);
+    assert!(
+        !workspace_successor_with_history(&mut c, true)
+            .await
+            .workspace_required
+    );
+}
+
+#[tokio::test]
+async fn legacy_workspace_worker_gets_the_original_checkout() {
+    let mut c = standard_worker().await;
+    assert!(!workspace_successor(&mut c).await.workspace_required);
+}
+
+#[tokio::test]
+async fn legacy_workspace_worker_skips_explicit_branch_requests_without_a_task_hold() {
+    let mut c = standard_worker().await;
+    c.labels.lock().unwrap().push("git-branch:main".into());
+    assert_eq!(
+        workspace_poll_with_history(&c, false).await["body"]["offers"],
+        json!([])
+    );
+    native_offer::assembled(&c).await;
+    let (offers, refusals): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM profiled_launches), (SELECT count(*) FROM task_offer_refusals)",
+    )
+    .fetch_one(&c.env.env.pool)
+    .await
+    .unwrap();
+    assert_eq!((offers, refusals), (0, 0));
+
+    let offer = workspace_successor_with_history(&mut c, true).await;
+    let attempt = offer.native.offered.offer.binding.attempt_id;
+    let (status, grant) = get_grant_with_history(&c, &c.env.env.credential, attempt, true).await;
+    assert_eq!(status, 200, "{grant}");
+    assert_eq!(grant["optional_history"], false);
+}
+
+#[tokio::test]
+async fn home_history_does_not_change_legacy_polls() {
+    let c = standard_worker().await;
+    let (status, body) = native_offer::poll_offered(&c).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body["body"]["offers"][0]
+            .get("workspace_required")
+            .is_none(),
+        "{body}"
+    );
 }
 
 #[tokio::test]
@@ -192,7 +385,8 @@ async fn ineligible_hosted_polls_preserve_missing_capability_until_review() {
     for elapsed in [1_000, 2_000] {
         clock.store(since + elapsed, Ordering::SeqCst);
         let reason = workspace_refused(&mut c, MISSING).await;
-        assert!(decisions().contains(&(Some(task), HOLD.to_owned())));
+        let decision = (Some(task), "hosted_workspace_node_not_qualified".to_owned());
+        assert!(decisions().contains(&decision));
         let persisted = refusals::shown(&pool, task).await;
         assert_eq!(persisted.as_ref(), Some(&original));
         assert_eq!(reason, original);
@@ -687,4 +881,428 @@ async fn a_ready_postgres_template_does_not_supply_missing_route_tools_or_harnes
             .unwrap(),
         0
     );
+}
+
+/// `task.admission.inspect` as the owner reads it, checked against human-graph-1.
+async fn inspect(c: &Case) -> Value {
+    use http_body_util::BodyExt;
+    use std::sync::atomic::Ordering;
+    use tower::ServiceExt;
+    let (project, task) = (c.env.lineage.project_id, c.env.lineage.task_id);
+    let state = &c.env.env.state;
+    let mode = c
+        .mode
+        .swap(native_offer::READY_WITHOUT_BLOCKERS, Ordering::SeqCst);
+    let response = aq_server::agent_access::human::routes(state)
+        .with_state(state.clone())
+        .oneshot(
+            axum::http::Request::get(format!(
+                "/api/human/projects/{project}/tasks/{task}/admission"
+            ))
+            .header("x-aq-dev-email", "owner@localhost")
+            .body(axum::body::Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    c.mode.store(mode, Ordering::SeqCst);
+    let status = response.status();
+    let body: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(status, 200, "{body}");
+    let schema: Value = serde_json::from_str(include_str!(
+        "../../../../../../protocol/human-graph/v1/schema.json"
+    ))
+    .unwrap();
+    assert!(aq_agent_api::check(&schema, &schema, &body), "{body}");
+    body["data"].clone()
+}
+
+/// The hosted workspace evidence of the case's node.
+fn hosted_node(inspection: &Value, c: &Case) -> Value {
+    let node = c.request.identity.node_id;
+    inspection["hosted_workspace"]["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["node_id"] == json!(node))
+        .unwrap_or_else(|| panic!("{inspection}"))
+        .clone()
+}
+
+fn component(node: &Value, name: &str) -> Value {
+    let mut found = node["components"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["component"] == name)
+        .unwrap_or_else(|| panic!("{node}"))
+        .clone();
+    found.as_object_mut().unwrap().remove("observed_at_ms");
+    found
+}
+
+fn hosted_exclusion(missing: &[&str]) -> Value {
+    json!({"state":"excluded","reason":{"code":"hosted_workspace_unavailable","missing":missing}})
+}
+
+#[tokio::test]
+async fn admission_inspection_names_each_hosted_component_and_admits_a_qualified_node() {
+    let mut c = setup().await;
+    ready(&c, json!([TEMPLATE])).await;
+    republish(&c).await;
+    let boot = c.request.identity.boot_id;
+
+    // No poll on this boot yet: the runtime evidence is unavailable.
+    let before = inspect(&c).await;
+    let hosted = &before["hosted_workspace"];
+    assert_eq!(hosted["environment"], ENVIRONMENT);
+    assert_eq!(
+        hosted["git_home"],
+        json!({"component":"git_home","state":"ready"})
+    );
+    let node = hosted_node(&before, &c);
+    assert_eq!(node["boot_id"], json!(boot), "{node}");
+    assert_eq!(node["qualified_boot_id"], json!(boot), "{node}");
+    assert_eq!(node["fresh"], true, "{node}");
+    assert!(node["inventory_expires_at_ms"].as_i64() > node["inventory_observed_at_ms"].as_i64());
+    for ready in ["inventory", "qualified_boot", "postgres_template"] {
+        assert_eq!(
+            component(&node, ready),
+            json!({"component":ready,"state":"ready"})
+        );
+    }
+    assert_eq!(
+        component(&node, "docker_local_bind_paths"),
+        json!({"component":"docker_local_bind_paths","state":"unavailable",
+            "evidence":"no_poll_on_current_boot"})
+    );
+    assert_eq!(node["admitted"], false);
+    assert_eq!(
+        before["admission"],
+        hosted_exclusion(&["docker_local_bind_paths"])
+    );
+
+    // The qualified node polls with its DockerLocal runtime and bind paths.
+    workspace_successor(&mut c).await;
+    let after = inspect(&c).await;
+    let node = hosted_node(&after, &c);
+    assert_eq!(node["admitted"], true, "{node}");
+    assert_eq!(
+        component(&node, "docker_local_bind_paths"),
+        json!({"component":"docker_local_bind_paths","state":"ready"})
+    );
+    assert_ne!(
+        after["admission"]["reason"]["code"],
+        "hosted_workspace_unavailable"
+    );
+}
+
+#[tokio::test]
+async fn missing_git_home_is_reported_and_admits_no_node() {
+    let mut c = setup().await;
+    ready(&c, json!([TEMPLATE])).await;
+    republish(&c).await;
+    Arc::make_mut(&mut c.env.env.state.config)
+        .delivery
+        .as_mut()
+        .unwrap()
+        .git_http_socket = None;
+    workspace_refused(&mut c, HOLD).await;
+    let inspection = inspect(&c).await;
+    assert_eq!(
+        inspection["hosted_workspace"]["git_home"],
+        json!({"component":"git_home","state":"unavailable","evidence":"git_http_unconfigured"})
+    );
+    assert_eq!(inspection["admission"], hosted_exclusion(&["git_home"]));
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM execution_attempts")
+        .fetch_one(&c.env.env.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0, "no offer without Git Home");
+}
+
+#[tokio::test]
+async fn an_unqualified_or_bind_pathless_docker_local_node_is_not_admitted() {
+    let mut c = setup().await;
+    ready(&c, json!([TEMPLATE])).await;
+    republish(&c).await;
+    let node_id = c.request.identity.node_id;
+    let boot = c.request.identity.boot_id;
+    let qualify = |c: &mut Case, boot: Option<Uuid>| {
+        let nodes = &mut Arc::make_mut(&mut c.env.env.state.config)
+            .projects
+            .hosted_git_postgres_nodes;
+        match boot {
+            Some(boot) => nodes.insert(node_id, boot),
+            None => nodes.remove(&node_id),
+        };
+    };
+
+    // Not qualified for multi-UID rootless hosted workspaces.
+    qualify(&mut c, None);
+    workspace_refused(&mut c, HOLD).await;
+    let inspection = inspect(&c).await;
+    let node = hosted_node(&inspection, &c);
+    assert!(node.get("qualified_boot_id").is_none(), "{node}");
+    assert_eq!(
+        component(&node, "qualified_boot"),
+        json!({"component":"qualified_boot","state":"excluded","evidence":"node_not_qualified"})
+    );
+    // Its DockerLocal runtime and bind paths alone do not admit it.
+    assert_eq!(
+        component(&node, "docker_local_bind_paths")["state"],
+        "ready"
+    );
+    assert_eq!(node["admitted"], false);
+    assert_eq!(
+        inspection["admission"],
+        hosted_exclusion(&["qualified_boot"])
+    );
+
+    // Qualified for an earlier boot only.
+    qualify(&mut c, Some(Uuid::new_v4()));
+    let node = hosted_node(&inspect(&c).await, &c);
+    assert_eq!(
+        component(&node, "qualified_boot"),
+        json!({"component":"qualified_boot","state":"excluded","evidence":"qualified_boot_differs"})
+    );
+    assert_eq!(node["admitted"], false);
+
+    // Qualified, but the current boot polls without workspace bind paths.
+    qualify(&mut c, Some(boot));
+    c.request.operation_id = Uuid::new_v4();
+    let (status, body) = native_offer::poll(&c).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["body"]["offers"], json!([]), "{body}");
+    native_offer::assembled(&c).await;
+    let inspection = inspect(&c).await;
+    let node = hosted_node(&inspection, &c);
+    assert_eq!(
+        component(&node, "docker_local_bind_paths"),
+        json!({"component":"docker_local_bind_paths","state":"excluded",
+            "evidence":"workspace_bind_paths_unadvertised"})
+    );
+    assert_eq!(node["admitted"], false);
+    assert_eq!(
+        inspection["admission"],
+        hosted_exclusion(&["docker_local_bind_paths"])
+    );
+}
+
+#[tokio::test]
+async fn a_postgres_template_not_ready_on_the_current_boot_admits_no_node() {
+    let mut c = setup().await;
+    ready(&c, json!([TEMPLATE])).await;
+    republish(&c).await;
+    // The exact definition is listed, but its template is ready on another boot.
+    sqlx::query("UPDATE environment_ready SET boot_id=$1")
+        .bind(Uuid::new_v4())
+        .execute(&c.env.env.pool)
+        .await
+        .unwrap();
+    workspace_refused(&mut c, HOLD).await;
+    let inspection = inspect(&c).await;
+    let node = hosted_node(&inspection, &c);
+    assert_eq!(
+        component(&node, "postgres_template"),
+        json!({"component":"postgres_template","state":"excluded",
+            "evidence":"template_not_ready_on_boot"})
+    );
+    for ready in ["inventory", "qualified_boot", "docker_local_bind_paths"] {
+        assert_eq!(component(&node, ready)["state"], "ready", "{node}");
+    }
+    assert_eq!(node["admitted"], false);
+    assert_eq!(
+        inspection["admission"],
+        hosted_exclusion(&["postgres_template"])
+    );
+}
+
+/// Qualify the case's node for `boot`, or remove its qualification.
+fn qualify(c: &mut Case, node: Uuid, boot: Option<Uuid>) {
+    let nodes = &mut Arc::make_mut(&mut c.env.env.state.config)
+        .projects
+        .hosted_git_postgres_nodes;
+    match boot {
+        Some(boot) => nodes.insert(node, boot),
+        None => nodes.remove(&node),
+    };
+}
+
+/// A second node eligible for the project with every hosted component
+/// ready: its registered boot, fresh inventory listing the admitted
+/// definition, the template ready on that boot, the operator's
+/// qualification, and a DockerLocal poll with bind paths and `slots` idle.
+/// It never polls here; it is the fleet evidence a poll of the case's node
+/// sees.
+async fn admitted_peer(c: &mut Case, slots: u32) -> Uuid {
+    use aq_machine_control::worker_runtime;
+    let (node, peer, boot) = (c.env.env.node, Uuid::new_v4(), Uuid::new_v4());
+    let mut tx = c.env.env.pool.begin().await.unwrap();
+    // Synthetic rows in this disposable database, written past the guards.
+    sqlx::query("SET LOCAL session_replication_role=replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    for statement in [
+        "INSERT INTO nodes(id,name,credential_hash,worker_version,protocol_version,enrolled_at,last_seen_at)
+         SELECT $2,name||'-peer',credential_hash||'-peer',worker_version,protocol_version,enrolled_at,last_seen_at
+         FROM nodes WHERE id=$1",
+        "INSERT INTO execution_nodes(node_id,state)
+         SELECT $2,jsonb_set(jsonb_set(state,'{identity,boot_id}',to_jsonb($3::text)),
+                             '{identity,node_id}',to_jsonb($2::text))
+         FROM execution_nodes WHERE node_id=$1",
+        "INSERT INTO intelligence_node_snapshots(node_id,boot_id,sequence,revision,snapshot)
+         SELECT $2,$3,sequence,revision,jsonb_set(jsonb_set(snapshot,'{target,boot_id}',to_jsonb($3::text)),
+                                                  '{target,node_id}',to_jsonb($2::text))
+         FROM intelligence_node_snapshots WHERE node_id=$1",
+        "INSERT INTO environment_ready(node_id,digests,reported_at,boot_id)
+         SELECT $2,digests,reported_at,$3 FROM environment_ready WHERE node_id=$1",
+    ] {
+        let done = sqlx::query(statement)
+            .bind(node)
+            .bind(peer)
+            .bind(boot)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        assert_eq!(done.rows_affected(), 1, "{statement}");
+    }
+    tx.commit().await.unwrap();
+    let config = Arc::make_mut(&mut c.env.env.state.config);
+    config.projects.hosted_git_postgres_nodes.insert(peer, boot);
+    for members in config.projects.worker_groups.values_mut() {
+        if members.contains(&node) {
+            members.push(peer);
+        }
+    }
+    let now = (c.env.env.state.clock)().timestamp_millis();
+    worker_runtime::observe(
+        peer,
+        worker_runtime::Observed {
+            boot,
+            docker_local: true,
+            container: true,
+            workspace_bind_paths: true,
+            observed_at_ms: now,
+        },
+    );
+    peer_polled(peer, boot, slots, now);
+    peer
+}
+
+fn peer_polled(peer: Uuid, boot: Uuid, available: u32, at: i64) {
+    use aq_machine_control::worker_runtime;
+    let slot = 1;
+    worker_runtime::polled(
+        peer,
+        worker_runtime::SlotPoll {
+            boot,
+            slot,
+            available,
+            observed_at_ms: at,
+        },
+    );
+}
+
+fn node_evidence(inspection: &Value, node: Uuid) -> Value {
+    inspection["hosted_workspace"]["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["node_id"] == json!(node))
+        .unwrap_or_else(|| panic!("{node} not inspected: {inspection}"))
+        .clone()
+}
+
+/// Incident 2026-12-18 (task 78f5c4e8): an authorized retry was held with
+/// `hosted_workspace_capacity_unavailable` while inspection showed admitted
+/// nodes. A retry has attempt history, so the poll of any node lacking a
+/// hosted component recorded the task-wide hold, although another node was
+/// admitted. A node-local shortfall now leaves the task to the admitted
+/// node and names its cause in the poll decision. The hold is still
+/// recorded once no node is admitted (stale qualification), and the retry
+/// is granted only on a qualified node with an idle slot.
+#[tokio::test]
+async fn a_retry_waits_for_an_admitted_node_instead_of_holding_on_another_nodes_poll() {
+    use aq_role_settings::refusals;
+    let mut c = setup().await;
+    ready(&c, json!([TEMPLATE])).await;
+    republish(&c).await;
+    let (pool, task) = (c.env.env.pool.clone(), c.env.lineage.task_id);
+    let (node, boot) = (c.request.identity.node_id, c.request.identity.boot_id);
+    let first = workspace_successor(&mut c).await;
+    let predecessor = first.native.offered.offer.binding.attempt_id;
+    native_offer::fail_and_release(&c, predecessor).await;
+    let peer = admitted_peer(&mut c, 1).await;
+
+    // The polling node's qualification is for an earlier boot. The peer is
+    // admitted with an idle slot, so the retry is not held.
+    qualify(&mut c, node, Some(Uuid::new_v4()));
+    let mut decisions = aq_server::test_support::scheduling_decisions(&mut c.env.env.state);
+    c.request.operation_id = Uuid::new_v4();
+    let body = workspace_poll_with_history(&c, false).await;
+    assert_eq!(body["body"]["offers"], json!([]), "{body}");
+    native_offer::assembled(&c).await;
+    let seen = decisions();
+    let local = (
+        Some(task),
+        "hosted_workspace_qualified_boot_differs".to_owned(),
+    );
+    assert!(seen.contains(&local), "{seen:?}");
+    assert!(!seen.contains(&(Some(task), HOLD.to_owned())), "{seen:?}");
+    assert_eq!(refusals::shown(&pool, task).await, None);
+    let inspection = inspect(&c).await;
+    let evidence = node_evidence(&inspection, peer);
+    assert_eq!(evidence["admitted"], true, "{evidence}");
+    assert_eq!(evidence["available_slots"], 1, "{evidence}");
+    assert_eq!(node_evidence(&inspection, node)["admitted"], false);
+    let code = &inspection["admission"]["reason"]["code"];
+    assert!(
+        code != "hosted_workspace_unavailable" && code != "hosted_workspace_no_idle_slot",
+        "{inspection}"
+    );
+
+    // Admission reserves no slot: the peer's slot is busy, and the
+    // inspection names that instead of the admitted node alone.
+    let peer_boot = c.env.env.state.config.projects.hosted_git_postgres_nodes[&peer];
+    let now = (c.env.env.state.clock)().timestamp_millis();
+    peer_polled(peer, peer_boot, 0, now);
+    let inspection = inspect(&c).await;
+    assert_eq!(node_evidence(&inspection, peer)["available_slots"], 0);
+    assert_eq!(
+        inspection["admission"],
+        json!({"state":"excluded","reason":{"code":"hosted_workspace_no_idle_slot","nodes":[peer]}})
+    );
+
+    // Stale qualification: the peer rebooted after its qualification. No
+    // node is admitted, so the retry is held as before.
+    qualify(&mut c, peer, Some(Uuid::new_v4()));
+    workspace_refused(&mut c, HOLD).await;
+    assert_eq!(refusals::shown(&pool, task).await.unwrap()["code"], HOLD);
+    let attempts: i64 = sqlx::query_scalar("SELECT count(*) FROM execution_attempts")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(attempts, 1, "no attempt on an unqualified boot");
+
+    // The polling node is qualified for its current boot with an idle
+    // slot: the retry is granted there, once, and the hold clears.
+    qualify(&mut c, node, Some(boot));
+    let retry = workspace_successor(&mut c).await;
+    let attempt = retry.native.offered.offer.binding.attempt_id;
+    assert_ne!(attempt, predecessor);
+    assert!(retry.workspace_required);
+    assert_eq!(refusals::shown(&pool, task).await, None);
+    let replay = workspace_successor(&mut c).await;
+    assert_eq!(replay.native.offered.offer.binding.attempt_id, attempt);
+    let holding: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT attempt_id FROM execution_attempts WHERE task_id=$1 AND holds_task",
+    )
+    .bind(task)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(holding, [attempt], "one claim on the task");
 }

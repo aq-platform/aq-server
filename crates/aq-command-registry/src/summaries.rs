@@ -74,6 +74,12 @@ fn task_and_worker_summary(kind: &str) -> Option<&'static str> {
         "task.dependency.add" => {
             "Make one task block another; with resume_held, a task held at a limit waits on it instead"
         }
+        "task.dependency.cross_project.add" => {
+            "Make a task wait for a blocker in another project, optionally resuming a held subject"
+        }
+        "task.dependency.cross_project.remove" => {
+            "Remove a cross-project blocking dependency from a task"
+        }
         "task.dependency.remove" => "Remove a blocking dependency between two tasks",
         "task.parent.set" => {
             "Set, replace or clear an existing task's parent (a live, open task of the same project), with a reason"

@@ -190,6 +190,19 @@ pub async fn settle(
 ) -> Result<HostResult> {
     let reason = input["reason"].as_str();
     let resolution = match command {
+        "work.complete"
+            if crate::delivery_store::external_replays::announced_checks_recovery(
+                pool, task, result,
+            )
+            .await? =>
+        {
+            let decision = settle_recorded_merge(port, pool, now()?, (task, result)).await?;
+            return match decision.as_deref() {
+                Some("completed") => Ok(answer("completed")),
+                Some("returned" | "evidence_only") => Ok(refused("stale_result")),
+                _ => Err(Error::Unknown),
+            };
+        }
         "work.complete" => port.complete(result).await?,
         "work.return" => {
             port.send_back(result, reason.ok_or(Error::Invalid)?)
@@ -340,6 +353,7 @@ pub async fn expire_hold(
         "SELECT d.task_id,d.result_id FROM delivery_decisions d \
          WHERE d.decision='held' AND d.decided_at_ms<=$1 AND (d.reason=ANY($2)) IS NOT TRUE
            AND d.result_id<>ALL($4)
+           AND NOT EXISTS(SELECT FROM task_hold_extensions x WHERE x.result_id=d.result_id AND x.expires_at_ms>$5)
            AND d.reason IS DISTINCT FROM 'not_mergeable'
            AND NOT EXISTS(SELECT 1 FROM task_holds_current h WHERE h.task_id=d.task_id AND h.reason=ANY($3)) \
            AND NOT EXISTS(SELECT 1 FROM retained_publication_redispatch_requests q WHERE q.report_id=d.result_id) \
@@ -352,6 +366,7 @@ pub async fn expire_hold(
     .bind(&OWNER_GATED_HOLDS[..])
     .bind(&aq_machine_control::holds::OWNER_GATED_TASK_HOLDS[..])
     .bind(repairing)
+    .bind(now_ms)
     .fetch_optional(pool)
     .await?;
     let Some((task, result)) = held else {
@@ -380,6 +395,7 @@ pub async fn expire_hold(
     sqlx::query(
         "UPDATE delivery_decisions d SET decided_at_ms=$2 WHERE result_id=$1 AND decision='held'
          AND (reason=ANY($3)) IS NOT TRUE AND d.reason IS DISTINCT FROM 'not_mergeable'
+         AND NOT EXISTS(SELECT FROM task_hold_extensions x WHERE x.result_id=d.result_id AND x.expires_at_ms>$2)
          AND NOT EXISTS(SELECT 1 FROM retained_publication_redispatch_requests q WHERE q.report_id=d.result_id)
          AND NOT EXISTS(SELECT 1 FROM task_holds_current h WHERE h.task_id=d.task_id AND h.reason=ANY($4))",
     )
@@ -713,9 +729,8 @@ fn delivery_notice(
         evidence.push(' ');
         evidence.push_str(pr);
     }
-    let decision = crate::hold_notice::COMMANDS;
     format!(
-        "{context}\n{evidence}\n\n{body}\n\nUse task.work, task.history and the current result or check evidence to find the cause, and check whether other tasks in this project are held for the same one. {decision}"
+        "{context}\n{evidence}\n\n{body}\n\nUse task.work, task.history and the current result or check evidence to find the cause, and check whether other tasks in this project are held for the same one."
     )
 }
 
@@ -898,12 +913,8 @@ mod tests {
                 conclusion: String::new(),
             };
             let expected = format!(
-                "Delivery hold checks_failed for project {}, task {} (revision 5), attempt {}, result {}.\n{expected_evidence}\n\nInspect the failed check.\n\nUse task.work, task.history and the current result or check evidence to find the cause, and check whether other tasks in this project are held for the same one. {}",
-                origin.project_id,
-                origin.task_id,
-                origin.attempt_id,
-                origin.result_id,
-                crate::hold_notice::COMMANDS
+                "Delivery hold checks_failed for project {}, task {} (revision 5), attempt {}, result {}.\n{expected_evidence}\n\nInspect the failed check.\n\nUse task.work, task.history and the current result or check evidence to find the cause, and check whether other tasks in this project are held for the same one.",
+                origin.project_id, origin.task_id, origin.attempt_id, origin.result_id,
             );
             assert_eq!(
                 delivery_notice(

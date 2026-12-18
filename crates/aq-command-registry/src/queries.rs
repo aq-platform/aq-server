@@ -405,6 +405,8 @@ pub fn declared(path: &str) -> Option<&'static [QueryParam]> {
         "/api/human/work/label-progress" => LABEL_PROGRESS,
         // agent_access/human.rs::label_durations (aq-human-work `label_durations::Query`)
         "/api/human/work/label-durations" => LABEL_DURATIONS,
+        // agent_access/human.rs::project_durations (aq-human-work `label_durations::ProjectQuery`)
+        "/api/human/work/project-durations" => const { &[req("project_id", UUID)] },
         // agent_access/human.rs::task; human/work.rs::summary, ::work
         "/api/human/projects/{project}/tasks/{node}"
         | "/api/human/projects/{project}/tasks/{node}/summary"

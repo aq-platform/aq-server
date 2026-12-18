@@ -879,3 +879,6 @@ mod external_wait;
 
 #[path = "admission_holds/diagnosis_retry.rs"]
 mod diagnosis_retry;
+
+#[path = "admission_holds/extension.rs"]
+mod extension;

@@ -202,7 +202,8 @@ fn mounted() -> BTreeMap<String, BTreeSet<String>> {
                 continue;
             }
             if !cfg!(feature = "research_loops")
-                && path.ends_with("profiled_execution/project_execution.rs")
+                && (path.ends_with("profiled_execution/project_execution.rs")
+                    || path.ends_with("src/research.rs"))
             {
                 continue;
             }

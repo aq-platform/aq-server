@@ -61,11 +61,16 @@ fn answer(fake: &Shared, r: &Value, target: &str) -> Outcome {
                 )
             }
         }
-        "repo.sync" => {
-            fake.lock().unwrap().syncs.push(r["params"].clone());
-            Ok(
-                json!({"observation_id":"obs-1","binding_generation":1,"covered_refs":[target],"refs":{target:HEAD},"availability":"available"}),
-            )
+        "repo.sync" => sync(fake, r, target),
+        "repo.binding-update" => binding_update(fake, r, target),
+        "inspect" => {
+            assert_eq!(r["params"]["oid"], json!({"algorithm":"sha1","hex":HEAD}));
+            let mut result =
+                json!({"oid":r["params"]["oid"],"tree":{"algorithm":"sha1","hex":HEAD}});
+            if let Some(profile) = &fake.lock().unwrap().source_profile {
+                result.as_object_mut().unwrap().extend(profile.clone());
+            }
+            Ok(result)
         }
         "tree" => {
             assert_eq!(r["params"]["oid"], json!({"algorithm":"sha1","hex":HEAD}));
@@ -81,7 +86,10 @@ fn show(fake: &Shared, r: &Value, target: &str) -> Outcome {
     if r["expected_binding_generation"] != f.generation {
         Err(("binding_conflict", "stale"))
     } else {
-        let mut shown = json!({"repository_id":r["repository_id"],"binding_generation":f.generation,"mode":"central","object_format":"sha1","identity":"historical-seed","allowed_refs":[target],"allowed_targets":[target],"remote_url":f.remote});
+        let allowed: Vec<&str> = std::iter::once(target)
+            .chain(f.extra_refs.iter().map(String::as_str))
+            .collect();
+        let mut shown = json!({"repository_id":r["repository_id"],"binding_generation":f.generation,"mode":"central","object_format":"sha1","identity":"historical-seed","allowed_refs":allowed,"allowed_targets":allowed,"remote_url":f.remote});
         shown
             .as_object_mut()
             .unwrap()
@@ -102,4 +110,57 @@ fn observation(fake: &Shared, r: &Value, target: &str) -> Outcome {
                                 "covered_refs":[target],"refs":{target:head},"last_refresh_error":null}),
         )
     }
+}
+fn sync(fake: &Shared, r: &Value, target: &str) -> Outcome {
+    let mut f = fake.lock().unwrap();
+    f.syncs.push(r["params"].clone());
+    if std::mem::take(&mut f.fail_sync) {
+        return Err(("remote_unavailable", "fixture remote unavailable"));
+    }
+    let requested: Vec<String> = match r["params"]["refs"].as_array() {
+        Some(refs) => refs
+            .iter()
+            .map(|r| r.as_str().unwrap().to_owned())
+            .collect(),
+        None => vec![target.to_owned()],
+    };
+    let refs: serde_json::Map<String, Value> = requested
+        .iter()
+        .filter(|r| *r == target || f.remote_branches.contains(r))
+        .map(|r| (r.clone(), json!(HEAD)))
+        .collect();
+    Ok(
+        json!({"observation_id":"obs-1","binding_generation":f.generation.max(1),"covered_refs":requested,"refs":refs,"availability":"available"}),
+    )
+}
+/// aq-git's binding replacement: the full binding at the next generation,
+/// idempotent by operation id.
+fn binding_update(fake: &Shared, r: &Value, target: &str) -> Outcome {
+    let mut f = fake.lock().unwrap();
+    let operation = r["operation_id"].as_str().unwrap().to_owned();
+    if let Some(done) = f.updated.get(&operation) {
+        return Ok(done.clone());
+    }
+    if r["expected_binding_generation"] != f.generation {
+        return Err(("binding_conflict", "stale"));
+    }
+    let binding = r["params"]["binding"].clone();
+    assert_eq!(binding["binding_generation"], f.generation + 1);
+    assert_eq!(binding["allowed_refs"], binding["allowed_targets"]);
+    assert!(
+        r["params"]["reason"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    f.generation += 1;
+    f.extra_refs = binding["allowed_targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r.as_str().unwrap().to_owned())
+        .filter(|r| r != target)
+        .collect();
+    f.binding_updates.push(r["params"].clone());
+    f.updated.insert(operation, binding.clone());
+    Ok(binding)
 }
