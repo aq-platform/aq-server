@@ -40,6 +40,11 @@ impl Service {
             "environment.build" | "environment.admit" => {
                 (json!("environment"), "aq.environment.completed")
             }
+            #[cfg(feature = "research_loops")]
+            aq_playbook_host::RESEARCH_BATCH_START => (
+                json!("research"),
+                aq_playbook_host::RESEARCH_BATCH_COMPLETED,
+            ),
             _ => return Err(Error::Invalid),
         })
     }

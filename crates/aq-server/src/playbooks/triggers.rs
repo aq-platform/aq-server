@@ -390,13 +390,59 @@ impl Service {
         tx.commit().await?;
         Ok(due.len())
     }
+    /// Epic research-loops: one `aq.research.round_started` for each round
+    /// a loop started since the last pass (`research.loop.start`,
+    /// `research.round.start`), for the loops of this namespace's project, or
+    /// of every project when it serves the installation.
+    #[cfg(feature = "research_loops")]
+    pub async fn collect_round_started(&self, owner: &RuntimeOwner, limit: u32) -> Result<usize> {
+        use aq_research::rounds;
+        let name = aq_playbook_host::RESEARCH_ROUND_STARTED;
+        let Some(contract) = aq_playbook_host::served_event(self.registry(), name).cloned() else {
+            return Ok(0);
+        };
+        if self.host.is_none() {
+            return Ok(0);
+        }
+        let (now, ns) = (self.now()?, &self.namespace);
+        let mut tx = self.tx().await?;
+        self.runtime(&self.namespace_locked(&mut tx).await?, owner)?;
+        let only = (!(self.installation_routing || cfg!(feature = "scoped_playbooks")))
+            .then_some(ns.project_id);
+        let due = rounds::due(&mut tx, only, limit).await?;
+        for round in &due {
+            let key = format!("{}/{}", round.loop_id, round.round);
+            let id = aq_playbook_domain::stable_id(name, ns.namespace_id, ns.generation, &key)?;
+            let event = EventEnvelope {
+                producer: "aq.host.bridge@1".into(),
+                event_id: id.to_string(),
+                contract: ContractRef {
+                    name: contract.name.clone(),
+                    fingerprint: contract.fingerprint().map_err(|_| Error::Invalid)?,
+                },
+                scope: "project".into(),
+                correlation: Default::default(),
+                subject: None,
+                revision: None,
+                causation: None,
+                occurred_at_ms: Some(now),
+                observed_at_ms: Some(now),
+                payload: round.payload(),
+            };
+            self.queue_occurrence(&mut tx, id, &event).await?;
+            let at = chrono::DateTime::from_timestamp_millis(now).ok_or(Error::Invalid)?;
+            rounds::announced(&mut tx, round.loop_id, round.round, at).await?;
+        }
+        tx.commit().await?;
+        Ok(due.len())
+    }
     async fn queue_occurrence(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         id: Uuid,
         event: &EventEnvelope,
     ) -> Result<()> {
-        aq_playbook_host::model::validate_event(event, self.registry())
+        aq_playbook_host::validate_served_event(event, self.registry())
             .map_err(|_| Error::Invalid)?;
         self.seal_outbox(
             tx,

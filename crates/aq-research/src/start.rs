@@ -273,6 +273,15 @@ fn payload(
     })
 }
 
+/// Batches whose tasks are still being posted, for [`drive_batch`] to resume.
+pub async fn creating(pool: &PgPool) -> sqlx::Result<Vec<Uuid>> {
+    sqlx::query_scalar(
+        "SELECT id FROM research_batches WHERE state='creating' ORDER BY deadline_at,id",
+    )
+    .fetch_all(pool)
+    .await
+}
+
 /// Resume the retained plan in order. A row lock is held for one chunk so
 /// concurrent drivers and the batch finisher see a single posting cursor.
 pub async fn drive_batch(
