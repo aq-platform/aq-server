@@ -2,6 +2,9 @@
 use super::*;
 use crate::policy::{GitHubAdapter, QueueWait};
 
+mod live_target;
+mod migration_wait;
+
 /// 2026-11-26T00:00:00Z: the merge began here.
 const SINCE_MS: i64 = 1_795_651_200_000;
 const AFTER: &str = "2026-11-26T00:05:00Z";
@@ -134,10 +137,17 @@ async fn delivery_refuses_migrations_that_collide_with_main_or_break_catalog_ord
             assert_eq!(graphql_bodies(&mock).len(), 1, "queue read only");
             assert!(!paths(&mock).iter().any(|(method, _)| method == "PUT"));
         } else {
+            mock.reply(
+                200,
+                vec![],
+                json!({"data":{"repository":{"mergeQueue":{"entries":{
+                    "nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}
+                }}}}}),
+            );
             enqueue(&mock);
             assert!(matches!(merge(&delivery, false, 0).await, Step::Retry(_)));
             assert!(
-                graphql_bodies(&mock)[1]["query"]
+                graphql_bodies(&mock).last().unwrap()["query"]
                     .as_str()
                     .unwrap()
                     .contains("enqueuePullRequest")
@@ -366,7 +376,7 @@ fn event(id: &str, at: &str, reason: Option<&str>) -> Value {
 fn recovery_look(head: &str, events: &[Value]) -> Value {
     json!({"data": {"repository": {"pullRequest": {
         "id": "PR_7", "isDraft": false, "isMergeQueueEnabled": true, "state": "OPEN",
-        "headRefOid": head, "baseRefName": "main", "baseRefOid": sha('c'),
+        "headRefOid": head, "baseRefName": "main", "baseRefOid": sha('c'), "baseRef":live_base(),
         "mergeQueueEntry": null, "timelineItems": {"nodes": events}
     }}}})
 }

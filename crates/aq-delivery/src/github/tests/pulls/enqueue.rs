@@ -5,6 +5,7 @@ fn look(head: &str, entry: Value) -> Value {
     json!({"data": {"repository": {"pullRequest": {
         "id": "PR_615", "state": "OPEN", "isDraft": false,
         "isMergeQueueEnabled": true, "headRefOid": head,
+        "baseRefName":"main", "baseRef":live_base(),
         "mergeQueueEntry": entry, "timelineItems": {"nodes": []}
     }}}})
 }

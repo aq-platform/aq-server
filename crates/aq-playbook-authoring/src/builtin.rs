@@ -255,6 +255,9 @@ mod tests {
             "Optional explanation of this hold",
             "project_facts",
             "required_checks",
+            "project_facts.renumber_migrations",
+            ".aq/prepare-versions.py",
+            "original result's `head`",
         ] {
             assert!(workspace["CATALOG.md"].contains(note), "{note}");
         }

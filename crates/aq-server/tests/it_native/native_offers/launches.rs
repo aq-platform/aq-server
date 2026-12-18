@@ -187,11 +187,16 @@ async fn assert_default_offer(c: &Case, native: &NativeOffer) {
     let role = c.env.snapshot.role("developer").unwrap();
     let platform = aq_profiles::roles::platform_text(roles::ENVIRONMENT);
     let head = format!(
-        "{platform}\n\n## Role\n{}\n\n## Rules\n{}\n\n{{",
+        "\n\n## Role\n{}\n\n## Rules\n{}\n\n{{",
         role.role_md.trim(),
         role.rules_md.trim()
     );
-    assert!(text.starts_with(&head), "{text}");
+    assert!(text.starts_with(platform), "{text}");
+    let (guidance, _) = text
+        .split_once(&head)
+        .expect("role and task follow platform");
+    assert!(guidance.contains("integrate the latest target branch if authorized"));
+    assert!(guidance.contains("conflicts before calculating versions or migration numbers"));
     assert!(platform.contains("`AGENTS.md`") && platform.contains("`.aq/PRIME.md`"));
     assert!(
         text.ends_with('}'),
@@ -713,6 +718,7 @@ async fn a_reviewer_task_gets_the_reviewer_prompt_its_operations_and_the_project
     assert!(text.contains(&after_platform), "{text}");
     assert!(text.contains("You are a code reviewer."));
     assert!(!text.contains("You are a software developer."));
+    assert!(!text.contains("integrate the latest target branch"));
     assert!(!text.contains("Not for a reviewer."));
 }
 

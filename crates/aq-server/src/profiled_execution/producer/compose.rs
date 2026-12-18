@@ -288,11 +288,12 @@ pub async fn compile(
     }
     let requested = roles::requested_permissions(launch.role, project, repository);
     let effective = requested.effective(&ceilings, &ceilings);
+    let writable = effective.iter().any(|p| p.operation == roles::SOURCE_WRITE);
     let requested = requested.into_permissions();
     if !requirements.is_empty() {
         #[cfg(feature = "project_environments")]
         let tools = RouteTools {
-            writable: effective.iter().any(|p| p.operation == roles::SOURCE_WRITE),
+            writable,
             git: workspace.read_only_git,
             // The admitted hosted template is the one qualified for v17.
             // A generic postgres service alone proves no specific version.
@@ -307,7 +308,7 @@ pub async fn compile(
         };
         #[cfg(not(feature = "project_environments"))]
         let tools = RouteTools {
-            writable: effective.iter().any(|p| p.operation == roles::SOURCE_WRITE),
+            writable,
             git: workspace.read_only_git,
             ..Default::default()
         };
@@ -483,7 +484,7 @@ pub async fn compile(
         )
         .await?;
         let admitted_startup_limit = limit.max(startup.rendered.len() as u64);
-        let startup = if let Some((input, _)) = &policy_retry {
+        let mut startup = if let Some((input, _)) = &policy_retry {
             let text = match input.startup(admitted_startup_limit, startup.rendered.len()) {
                 Ok(text) => text,
                 Err(error) => {
@@ -512,6 +513,14 @@ pub async fn compile(
         } else {
             startup.with_retry_evidence(|used| retry_check.as_ref()?.startup(limit, used))
         };
+        if writable {
+            advise_handoff(
+                &mut startup,
+                admitted_startup_limit,
+                binding.publication.as_ref().map(|p| p.target.as_str()),
+                workspace.read_only_git,
+            );
+        }
         let policy = GraphAccessPolicy {
             schema_version: 1,
             kind: GraphAccessPolicyKind::PreselectionGraphAccessPolicyV1,
@@ -566,6 +575,60 @@ pub async fn compile(
         policy_retry,
     })
 }
+/// Apply to every writable launch, including custom roles and environments.
+/// Required context and retained evidence have first claim on the byte budget.
+fn advise_handoff(startup: &mut StartupText, limit: u64, target: Option<&str>, history: bool) {
+    let Some((roles::StartupPart::Platform, platform)) = startup.instructions.first_mut() else {
+        return;
+    };
+    let mut note = String::from(
+        "\n\nBefore handoff, follow the repository's AGENTS.md and .aq/PRIME.md when present. Finish the change, then integrate the latest target branch if authorized. In a managed checkout use AQ's supplied base and leave publication to AQ. Resolve in-scope conflicts before calculating versions or migration numbers with repository tools. Review the diff and rerun affected checks. Report unresolved paths and any sync still needed. Numbers are provisional until delivery.",
+    );
+    if let Some(target) = target {
+        note.push_str(&format!(" Configured publication ref {target:?}."));
+    }
+    if history {
+        note.push_str(
+            " Mounted history is a frozen snapshot. Inspect AQ's checkout notes before using it.",
+        );
+    }
+    if (startup.rendered.len() + note.len()) as u64 <= limit {
+        startup.rendered.insert_str(platform.len(), &note);
+        platform.push_str(&note);
+    }
+}
+
+#[test]
+fn handoff_guidance_preserves_custom_context_and_its_limit() {
+    use roles::StartupPart;
+    let mut startup = StartupText {
+        instructions: vec![
+            (StartupPart::Platform, "Custom environment".into()),
+            (StartupPart::Role, "Custom role".into()),
+        ],
+        rendered: "Custom environment\n\nCustom role".into(),
+    }
+    .with_retry_evidence(|_| Some("Retained patch".into()));
+    let original = startup.clone();
+    let target = Some("refs/heads/release/2");
+    advise_handoff(&mut startup, u64::MAX, target, true);
+    assert!(startup.rendered.contains("refs/heads/release/2"));
+    assert!(startup.rendered.contains("frozen snapshot"));
+    assert!(startup.rendered.ends_with("Custom role\n\nRetained patch"));
+    assert_eq!(
+        startup.rendered,
+        startup
+            .instructions
+            .iter()
+            .map(|(_, s)| s.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    );
+    let mut tight = original.clone();
+    advise_handoff(&mut tight, startup.rendered.len() as u64 - 1, target, true);
+    assert_eq!(tight, original);
+}
+
 /// A poll declined a task's hosted Git and PostgreSQL workspace. The poll
 /// decision names the exact cause with the evidence names
 /// `task.admission.inspect` reports for each node component.

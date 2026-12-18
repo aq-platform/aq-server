@@ -59,7 +59,7 @@ pub const PATTERNS: &[Pattern] = &[
         "project.<id>.delivery.renumber_migrations",
         Class::Delegable,
         "boolean",
-        "true or false; default false",
+        "Default false. Enable only for trusted repositories. The delivery host runs .aq/prepare-versions.py or migration tools from the default branch. Include version validation in required checks.",
     ),
     pattern(
         "global.playbooks.supervisor_fix_attempts",
