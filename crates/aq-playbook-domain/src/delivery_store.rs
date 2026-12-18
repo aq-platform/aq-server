@@ -133,6 +133,7 @@ impl DeliveryPort for PgDelivery {
              JOIN profiled_launches l ON l.attempt_id=a.attempt_id \
              LEFT JOIN delivery_tasks t ON t.task_id=a.task_id \
              WHERE a.kind='profiled_v1' AND a.holds_task AND n.revoked_at IS NULL \
+             AND g.task_ref='refs/heads/aq/'||a.task_id::text \
              AND ah.state#>>'{stop,kind}'='stopped' \
              AND NOT EXISTS(SELECT 1 FROM profiled_stopped_dispositions d WHERE d.attempt_id=a.attempt_id) \
              AND ah.state->'revoked'='false'::jsonb AND ah.state->>'cancellation_id' IS NULL \
@@ -654,7 +655,14 @@ async fn recover_held_delivery(
 ) -> Result<Option<Pending>> {
     let row = sqlx::query(
         "SELECT a.task_id,a.attempt_id,h.report_id,p.head,g.repository_id,d.reason,check_run.request,check_run.status,
-         s.reason AS refusal,
+         s.reason AS refusal, to_jsonb(refresh)->>'repair_head' AS repair_head, pr.number AS pr_number,
+         CASE WHEN pr.checks_state='failed' AND EXISTS(
+           SELECT 1 FROM playbook_host_operations m WHERE m.subject_id=a.task_id::text
+             AND m.command_name='pull_request.merge' AND m.status='conflict'
+             AND m.request#>>'{result_ready,result_id}'=h.report_id::text
+             AND m.request->>'answer_note'='merge_group_failed'
+             AND COALESCE(m.request->>'pull_request_head',m.request->>'expected_head_sha')=pr.checks_head
+         ) THEN pr.checks_head END AS merge_group_failed_head,
          EXISTS(SELECT 1 FROM playbook_host_operations m WHERE m.subject_id=a.task_id::text
            AND m.command_name='pull_request.merge' AND m.status='not_mergeable'
            AND m.request#>>'{result_ready,result_id}'=h.report_id::text
@@ -677,6 +685,8 @@ async fn recover_held_delivery(
          JOIN delivery_git_grants g ON g.attempt_id=a.attempt_id
          JOIN delivery_pushed_results p ON p.report_id=h.report_id AND p.attempt_id=a.attempt_id
          LEFT JOIN delivery_tasks t ON t.task_id=a.task_id
+         LEFT JOIN delivery_pull_requests pr ON pr.task_id=a.task_id
+         LEFT JOIN delivery_branch_refreshes refresh ON refresh.task_id=a.task_id AND refresh.result_head=p.head
          LEFT JOIN profiled_auto_settlements s ON s.report_id=h.report_id AND s.disposition='held'
          LEFT JOIN LATERAL (
              SELECT o.request,o.status,o.observed_at_ms,pr.checks_state,pr.checks_head,pr.updated_at_ms
@@ -696,7 +706,7 @@ async fn recover_held_delivery(
              AND jsonb_typeof(o.request->'check_target')='object' AND o.request?'required'
              AND convert_from(r.report_bytes,'UTF8')::jsonb->>'outcome'='success'
              ORDER BY o.completed_at_ms DESC,o.operation_id DESC LIMIT 1
-         ) check_run ON d.reason IN ('returns_exhausted','not_mergeable','checks_timed_out','pull_request_closed',$3)
+         ) check_run ON d.reason IN ('checks_failed','merge_conflict','returns_exhausted','not_mergeable','checks_timed_out','pull_request_closed',$3)
          WHERE d.decision='held' AND a.holds_task AND n.revoked_at IS NULL
          AND NOT EXISTS(SELECT 1 FROM delivery_external_merge_replays q
                  JOIN delivery_external_merges x USING(operation_id) WHERE x.report_id=h.report_id)
@@ -705,6 +715,9 @@ async fn recover_held_delivery(
          AND (s.reason IS NULL OR d.reannounced_refusal IS DISTINCT FROM s.reason)
          AND (d.reason='publish_conflict' OR (d.reason='not_mergeable' AND check_run.status='passed')
               OR (d.reason=$3 AND check_run.status IS NOT NULL)
+              OR (d.reason='checks_failed' AND check_run.status IN ('failed','passed'))
+              OR (d.reason IN ('checks_failed','returns_exhausted','merge_conflict','not_mergeable')
+                  AND to_jsonb(refresh)->>'repair_head' IS NOT NULL)
               OR (d.reason='checks_timed_out' AND check_run.status='timeout')
               -- Older hosts reported a pinned check as closed when its project stopped.
               -- Require an open, pending observation of this exact head before the stop,
@@ -751,9 +764,14 @@ async fn recover_held_delivery(
     let reason: &str = row.get("reason");
     let check_status: Option<&str> = row.get("status");
     let check_request: Option<Value> = row.get("request");
+    let has_repair = row.get::<Option<&str>, _>("repair_head").is_some();
+    let pr_number: Option<i64> = row.get("pr_number");
     let refusal: Option<String> = row.get("refusal");
     sqlx::query("INSERT INTO delivery_tasks(task_id,checked_at_ms) VALUES($1,$2) ON CONFLICT(task_id) DO UPDATE SET checked_at_ms=$2")
         .bind(task).bind(now_ms).execute(&mut *db).await?;
+    if operations.repair_pending(db, row.get("report_id")).await? {
+        return Ok(None);
+    }
     let old = aq_delivery::commands::published_head(&mut *db, task).await?;
     let head: &str = row.get("head");
     // A recorded refresh moved the pull request to a merge of this head and main.
@@ -791,12 +809,18 @@ async fn recover_held_delivery(
                 .bind(row.get::<Uuid,_>("report_id")).bind(head).fetch_one(&mut *db).await?;
             return Ok(recovered || commands.observe_publication(&target, task, head).await.is_some());
         }
-        let Some(mut request) = check_request.filter(|request| {
-            old.as_deref() == Some(accepted)
-                && serde_json::to_value(&target)
-                    .is_ok_and(|target| request["check_target"] == target)
-        }) else {
+        if old.as_deref() != Some(accepted) {
             return Ok(false);
+        }
+        let mut request = match check_request {
+            Some(request) if serde_json::to_value(&target)
+                .is_ok_and(|target| request["check_target"] == target) => request,
+            // A project can skip the PR wait and still have required checks
+            // in the merge queue. After a repair, read the forge rules.
+            None if has_repair => serde_json::json!({
+                "pull_request":pr_number,"result_head":head,"required":null,
+            }),
+            _ => return Ok(false),
         };
         let Some(pr) = request["pull_request"].as_u64() else {
             return Ok(false);
@@ -824,6 +848,7 @@ async fn recover_held_delivery(
         // Clean and green again: a transient refusal is retried by the playbook's merge.
         use aq_delivery::commands::HeldHead;
         let eligible = match (reason, check_status) {
+            _ if row.get::<Option<&str>, _>("merge_group_failed_head") == Some(accepted) => HeldHead::Descendant,
             ("returns_exhausted", Some("conflict")) => HeldHead::Descendant,
             ("pull_request_closed", _) if accepted != head => return Ok(false),
             ("pull_request_closed", _) => HeldHead::OpenExact,
@@ -1534,7 +1559,7 @@ async fn due(
     }
     let results: Vec<Uuid> = pending.iter().map(|p| p.result_id).collect();
     let decided: Vec<Uuid> =
-        sqlx::query_scalar("SELECT result_id FROM delivery_decisions WHERE result_id=ANY($1) AND ($2 IS FALSE OR decision<>'held' OR reason IS NULL OR reason NOT IN ('publish_conflict','returns_exhausted','not_mergeable','checks_timed_out','pull_request_closed',$3))")
+        sqlx::query_scalar("SELECT result_id FROM delivery_decisions WHERE result_id=ANY($1) AND ($2 IS FALSE OR decision<>'held' OR reason IS NULL OR reason NOT IN ('checks_failed','merge_conflict','publish_conflict','returns_exhausted','not_mergeable','checks_timed_out','pull_request_closed',$3))")
             .bind(&results)
             .bind(recovering_hold)
             .bind(aq_delivery::commands::PR_HEAD_HOLD)

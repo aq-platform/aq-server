@@ -1057,12 +1057,23 @@ impl MergeStep<'_> {
         {
             tracing::warn!(project = %self.project, %error, "post-merge default branch checks deferred");
         }
+        let repair_head: Option<String> = sqlx::query_scalar(
+            "SELECT to_jsonb(r)->>'repair_head' FROM delivery_branch_refreshes r
+             WHERE task_id=$1 AND project_id=$2 AND repository_id=$3 AND result_head=$4",
+        )
+        .bind(self.task)
+        .bind(self.project)
+        .bind(target.git.repository_id)
+        .bind(result)
+        .fetch_optional(db)
+        .await?
+        .flatten();
         Ok(Some(
             delivery
                 .finish_merge(
                     TaskOperation::new(operation, target, self.task),
                     pr,
-                    (result, pin),
+                    (repair_head.as_deref().unwrap_or(result), pin),
                 )
                 .await,
         ))

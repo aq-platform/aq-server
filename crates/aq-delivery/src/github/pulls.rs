@@ -246,6 +246,36 @@ impl<'a> Session<'a> {
 
 #[async_trait::async_trait]
 impl GitHubAdapter for GitHubApp {
+    async fn repair_finding(
+        &self,
+        repo: &GitHubRepository,
+        pr: u64,
+        repair: uuid::Uuid,
+        body: &str,
+    ) -> GitHubResult<()> {
+        let session = Session::new(self, repo).await?;
+        let path = format!("/issues/{pr}/comments");
+        let marker = format!("<!-- aq-delivery-repair:{repair} -->");
+        let comments = session
+            .pages(&path, |value| {
+                value
+                    .as_array()
+                    .cloned()
+                    .ok_or_else(|| GitHubApiError::Protocol("invalid pull request comments".into()))
+            })
+            .await?;
+        let body = format!("{marker}\n{body}");
+        if !comments.iter().any(|comment| {
+            comment["body"] == body
+                && comment["performed_via_github_app"]["id"] == self.credentials.app_id()
+        }) {
+            let _: Value = session
+                .call(ApiRequest::new(Method::POST, &path).json(&json!({"body": body})))
+                .await?;
+        }
+        Ok(())
+    }
+
     async fn branch_has_draft(
         &self,
         repo: &GitHubRepository,

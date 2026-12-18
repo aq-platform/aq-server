@@ -813,7 +813,7 @@ where
 /// [`FORWARDED`] client headers and the grant headers of `(base, task_ref,
 /// max_push_bytes)` (and `AQ-Try-Ref`, if any), and returns aq-git's
 /// response with only [`RETURNED`].
-async fn to_aq_git<B>(
+pub(crate) async fn to_aq_git<B>(
     (socket, repository, path): (&Path, Uuid, &str),
     parts: http::request::Parts,
     body: B,

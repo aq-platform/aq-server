@@ -173,6 +173,9 @@ impl Service {
         let (Some(host), true) = (self.host.as_deref(), self.profile.is_delivery()) else {
             return Ok(0);
         };
+        if let Err(error) = self.collect_delivery_repairs(owner).await {
+            tracing::warn!(target: DISPATCH_TARGET, %error, "delivery repair pass deferred");
+        }
         let pass = self.announce_results(host, owner, limit).await;
         self.expire_hold().await;
         if let Err(error) = &pass
