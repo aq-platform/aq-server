@@ -465,7 +465,11 @@ pub async fn lookup(pool: &PgPool, attempt: Uuid, node: Uuid) -> sqlx::Result<Lo
 
 /// Smart HTTP authority expires when the attempt releases its hold or
 /// records a result. Discovery via `lookup` is independent of this fence.
-pub async fn live(pool: &PgPool, attempt: Uuid, node: Uuid) -> sqlx::Result<Option<GitGrant>> {
+pub async fn live<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    attempt: Uuid,
+    node: Uuid,
+) -> sqlx::Result<Option<GitGrant>> {
     let row = sqlx::query(
         "SELECT g.repository_id,g.base,g.task_ref,g.lease,g.update_from_main \
          FROM delivery_git_grants g JOIN execution_attempts a USING(attempt_id) \
@@ -474,7 +478,7 @@ pub async fn live(pool: &PgPool, attempt: Uuid, node: Uuid) -> sqlx::Result<Opti
     )
     .bind(attempt)
     .bind(node)
-    .fetch_optional(pool)
+    .fetch_optional(db)
     .await?;
     Ok(row.map(|row| decode_grant(&row, row.get("repository_id"))))
 }

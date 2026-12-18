@@ -174,6 +174,41 @@ async fn mutate(origin: &str, workspace: Uuid, operation: Value) {
     );
 }
 
+async fn supervisor_edit(
+    state: &aq_server::AppState,
+    token: &str,
+    project: Uuid,
+    task: Uuid,
+    mut edit: Value,
+) -> (StatusCode, Value) {
+    let action = edit.as_object_mut().unwrap().remove("action").unwrap();
+    let operation = edit
+        .as_object_mut()
+        .unwrap()
+        .remove("operation_id")
+        .unwrap();
+    edit["project_id"] = json!(project);
+    edit["task_id"] = json!(task);
+    let response = aq_server::build_worker_router(state.clone())
+        .oneshot(
+            Request::post(format!(
+                "/api/v1/commands/task.dependency.cross_project.{}",
+                action.as_str().unwrap()
+            ))
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"operation_id":operation,"params":edit}).to_string(),
+            ))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires explicit pinned AQ_TEST_GRAPH_BINARY and AQ_TEST_GRAPH_SHA256"]
 async fn actual_cross_project_dependency_controls_scheduler_and_owner_work() {
@@ -221,13 +256,23 @@ async fn actual_cross_project_dependency_controls_scheduler_and_owner_work() {
             .any(|item| item.revision.task_id == task)
     };
     assert!(ready().await);
+    let token = common::supervisor::supervisor_token(&f.state, &pool, Some(project)).await;
     let add_request = add(other, blocker, "1");
-    let (status, receipt) = edit(&app, &path, add_request.clone()).await;
+    let (status, receipt) =
+        supervisor_edit(&f.state, &token, project, task, add_request.clone()).await;
     assert_eq!(status, StatusCode::OK, "{receipt}");
     assert_eq!(
-        edit(&app, &path, add_request).await,
+        supervisor_edit(&f.state, &token, project, task, add_request).await,
         (status, receipt.clone())
     );
+    assert_eq!(receipt["data"]["disposition"], "confirmed", "{receipt}");
+    let edge = receipt["data"]["affected_entities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["type"] == "graph_edge")
+        .unwrap()["id"]
+        .clone();
     assert!(!ready().await);
     let work = ok(&app, &format!("{base}/work")).await;
     assert_eq!(work["data"]["readiness"]["state"], "waiting", "{work}");
@@ -256,8 +301,10 @@ async fn actual_cross_project_dependency_controls_scheduler_and_owner_work() {
     assert_eq!(ok(&app, &path).await["items"][0]["satisfied"], true);
     mutate(&origin,remote,json!({"op":"update_node","id":blocker,"expected_version":2,"patch":{"task_state":"active"}})).await;
     assert!(!ready().await);
-    let remove = json!({"action":"remove","edge_id":receipt["edge_id"],"expected_version":"2","operation_id":Uuid::new_v4()});
-    assert_eq!(edit(&app, &path, remove).await.0, StatusCode::OK);
+    let remove = json!({"action":"remove","edge_id":edge,"expected_version":"2","operation_id":Uuid::new_v4()});
+    let global = common::supervisor::supervisor_token(&f.state, &pool, None).await;
+    let (_, removed) = supervisor_edit(&f.state, &global, project, task, remove).await;
+    assert_eq!(removed["data"]["disposition"], "confirmed", "{removed}");
     assert!(ready().await);
     assert_eq!(ok(&app, &path).await["items"], json!([]));
     service.kill().await.unwrap();

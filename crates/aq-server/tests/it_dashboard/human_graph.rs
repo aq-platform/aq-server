@@ -338,6 +338,8 @@ async fn spawn_graph(
             &workspace.to_string(),
             "--bootstrap-token-file",
             token_path.to_str().unwrap(),
+            "--bootstrap-actor",
+            "aq-server",
             "--pool-size",
             "2",
         ])

@@ -75,6 +75,9 @@ pub enum OfferRefusal {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         git_refusal: Option<SourceGitRefusal>,
     },
+    WorkspaceSourceUnavailable {
+        detail: String,
+    },
     HostedWorkspaceCapacityUnavailable,
     HostedEnvironmentIdentityConflict {
         environment: String,
@@ -359,6 +362,7 @@ impl OfferRefusal {
             Self::PlatformTextMissing { .. } => "platform_text_missing",
             Self::DeliveryAncestry { .. } => "delivery_ancestry_wait",
             Self::SourceObservation { .. } => "source_observation",
+            Self::WorkspaceSourceUnavailable { .. } => "workspace_source_unavailable",
             Self::RouteApprovalMissing => "route_approval_missing",
             Self::RouteToolUnavailable { .. } => "route_tool_unavailable",
             Self::HostedWorkspaceCapacityUnavailable => "hosted_workspace_capacity_unavailable",
@@ -438,6 +442,7 @@ impl OfferRefusal {
                 wait.message()
             ),
             Self::SourceObservation { reason, .. } => reason.message().into(),
+            Self::WorkspaceSourceUnavailable { detail } => detail.clone(),
             Self::RouteApprovalMissing => "Check that the level allows automatic routing and a candidate is approved for this route's risk and capabilities in Settings.".into(),
             Self::RouteToolUnavailable { tool } => format!(
                 "This route requires {tool}. Check the task's workspace, execution environment and role permissions."
@@ -627,7 +632,7 @@ pub async fn clear_after_compose(pool: &PgPool, task: Uuid) {
 }
 
 async fn clear_matching(pool: &PgPool, task: Uuid, include_ancestry: bool) {
-    let cleared = sqlx::query("DELETE FROM task_offer_refusals WHERE task_id=$1 AND ($2 OR refusal->>'code' NOT IN ('delivery_ancestry_wait','slot_resources_short','source_observation','hosted_workspace_capacity_unavailable','submodule_source'))")
+    let cleared = sqlx::query("DELETE FROM task_offer_refusals WHERE task_id=$1 AND ($2 OR refusal->>'code' NOT IN ('delivery_ancestry_wait','slot_resources_short','source_observation','hosted_workspace_capacity_unavailable','workspace_source_unavailable','submodule_source'))")
         .bind(task)
         .bind(include_ancestry)
         .execute(pool)

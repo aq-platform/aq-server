@@ -217,10 +217,9 @@ fn independent_feature_negotiation_is_atomic_and_exact_versioned() {
                 old.remove(index);
                 assert!(p.require(&old).is_err());
             }
-            let error = p.require(&[]).unwrap_err();
-            assert!(
-                matches!(error, AppError::Conflict(ref s) if s == "workspace source feature unsupported")
-            );
+            let error = p.require(&[]).unwrap_err().to_api_error();
+            assert_eq!(error.error, "workspace_source_unavailable");
+            assert!(error.message.contains(caps[0].id.as_str()));
         }
     }
 }
@@ -364,7 +363,7 @@ async fn authenticated_source_transfer_verifies_all_chunks_on_repeated_fetch_and
     for _ in 0..3 {
         let restored: Lfs =
             serde_json::from_slice(&serde_json::to_vec(&descriptor).unwrap()).unwrap();
-        assert_eq!(manifest_from(&socket, &restored).await.unwrap(), bytes);
+        assert_eq!(manifest_from(&socket, &restored).await.unwrap().0, bytes);
     }
     server.await.unwrap();
 }
@@ -458,6 +457,10 @@ fn disposable_lfs_pointer_length_digest_and_history_are_exact() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
     git(dir, &["init", "-b", "main"], None);
+    let has_lfs = Command::new("git")
+        .args(["lfs", "version"])
+        .output()
+        .is_ok_and(|output| output.status.success());
     std::fs::create_dir(dir.join("design")).unwrap();
     std::fs::write(
         dir.join("design/.gitattributes"),
@@ -486,6 +489,14 @@ fn disposable_lfs_pointer_length_digest_and_history_are_exact() {
             "version https://git-lfs.github.com/spec/v1\noid sha256:{digest}\nsize {}\n",
             bytes.len()
         );
+        if has_lfs {
+            let cleaned = git(
+                dir,
+                &["lfs", "clean", "--", "design/brand logo.bin"],
+                Some(&bytes),
+            );
+            assert_eq!(cleaned, pointer.trim_end());
+        }
         let blob = git(
             dir,
             &["hash-object", "-w", "--stdin"],
@@ -508,6 +519,20 @@ fn disposable_lfs_pointer_length_digest_and_history_are_exact() {
         );
         let head = git(dir, &["rev-parse", "HEAD"], None);
         heads.push(head.clone());
+        assert_eq!(
+            git(
+                dir,
+                &[
+                    "check-attr",
+                    &format!("--source={head}"),
+                    "filter",
+                    "--",
+                    "design/brand logo.bin"
+                ],
+                None
+            ),
+            "design/brand logo.bin: filter: lfs"
+        );
         assert_eq!(
             git(dir, &["show", "HEAD:design/brand logo.bin"], None),
             pointer.trim()
