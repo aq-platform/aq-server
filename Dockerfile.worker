@@ -1,17 +1,35 @@
 # BEGIN PINNED AQ-GIT BUILD STAGES
-# Verified aq-git executable and pinned Git runtime for all consumer images.
-FROM rust:1.96.1-bookworm@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663 AS aq-git-build
-WORKDIR /src
-COPY vendor/aq-git-source.tar.gz /tmp/source.tar.gz
-RUN echo 'db9b35ccb32599f0d253b187058b1ae9c534b258e2fa1267aef4db2031047c12  /tmp/source.tar.gz' | sha256sum -c -
-COPY vendor/aq-git-9c013565-linux-x86_64 /src/target/release/aq-git
-RUN echo 'fd29bc13586c215e6d467ce01c742e60174e0af971858c7817bd71ebbc189e75  /src/target/release/aq-git' | sha256sum -c - && chmod 755 /src/target/release/aq-git
+# Generated from vendor/git-candidate.json by scripts/refresh-runtime-inputs.py; do not edit.
+# Git 2.56.0 and official Git LFS 3.8.1, then aq-git 0.2.0 built from the
+# verified protected source 71a9f7bd3edf with the pinned Bookworm builder.
 FROM rust:1.96.1-bookworm@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663 AS git-build
 RUN apt-get update && apt-get install -y --no-install-recommends libssl-dev libcurl4-openssl-dev libexpat1-dev gettext zlib1g-dev && rm -rf /var/lib/apt/lists/*
 COPY vendor/aq-git-0.2.0/git-2.56.0.tar.xz /tmp/git.tar.xz
 RUN echo '26c56c296b38c0695b26fa95f475f1d01704d2d38e73465ca30b0b2f5dc789d3  /tmp/git.tar.xz' | sha256sum -c - && mkdir /git && tar -xf /tmp/git.tar.xz -C /git --strip-components=1
 WORKDIR /git
 RUN make -j4 prefix=/opt/aq-git-runtime RUNTIME_PREFIX=YesPlease NO_TCLTK=YesPlease NO_GETTEXT=YesPlease all && make prefix=/opt/aq-git-runtime RUNTIME_PREFIX=YesPlease NO_TCLTK=YesPlease NO_GETTEXT=YesPlease install
+RUN curl -fsSL --proto '=https' --tlsv1.2 -o /tmp/git-lfs.tar.gz 'https://github.com/git-lfs/git-lfs/releases/download/v3.8.1/git-lfs-linux-amd64-v3.8.1.tar.gz' \
+    && echo 'e72cf723a4a660438862282e8aecf3885fc8123e88bfcad534cf6b941a354b75  /tmp/git-lfs.tar.gz' | sha256sum -c - \
+    && mkdir /git-lfs && tar --no-same-owner -xzf /tmp/git-lfs.tar.gz -C /git-lfs 'git-lfs-3.8.1/git-lfs' \
+    && install -m 0755 '/git-lfs/git-lfs-3.8.1/git-lfs' /opt/aq-git-runtime/bin/git-lfs \
+    && rm -rf /git-lfs /tmp/git-lfs.tar.gz \
+    && test "$(/opt/aq-git-runtime/bin/git-lfs version | cut -d ' ' -f 1)" = 'git-lfs/3.8.1'
+FROM git-build AS aq-git-build
+WORKDIR /src
+RUN git=/opt/aq-git-runtime/bin/git && $git init --quiet --bare /tmp/aq-git.git \
+    && $git -C /tmp/aq-git.git -c protocol.allow=never -c protocol.https.allow=always -c credential.helper= fetch --quiet --depth=1 --no-tags 'https://github.com/aq-platform/aq-git.git' 71a9f7bd3edf807403d548492361b75c4c70a89e \
+    && $git -C /tmp/aq-git.git archive --format=tar.gz 71a9f7bd3edf807403d548492361b75c4c70a89e > /tmp/source.tar.gz \
+    && echo '711d850f9fd1b60f2f65351f369ca15dfeac2b8a27af5e245e28813bfc979225  /tmp/source.tar.gz' | sha256sum -c - \
+    && test "$(gzip -dc /tmp/source.tar.gz | $git get-tar-commit-id)" = '71a9f7bd3edf807403d548492361b75c4c70a89e' \
+    && tar -xzf /tmp/source.tar.gz -C /src && rm -rf /tmp/aq-git.git /tmp/source.tar.gz \
+    && echo 'bd0ba0ebf8936ee235093176cbe8447a19ed53e528aafabf262e620d5e8c48db  Cargo.lock' | sha256sum -c -
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    cargo build --locked --release -p aq-git-cli \
+    && mkdir /out && install -m 0755 target/release/aq-git /out/aq-git \
+    && host=$(rustc -vV | sed -n 's/^host: //p') && test "$host" = 'x86_64-unknown-linux-gnu' \
+    && glibc=$(objdump -T /out/aq-git | grep -o 'GLIBC_[0-9.]*' | sed 's/^GLIBC_//' | sort -uV | tail -n 1) \
+    && test "$(printf '%s\n' "$glibc" '2.36' | sort -V | tail -n 1)" = '2.36' \
+    && printf '{"schema_version":1,"component":"aq-git","version":"%s","source_revision":"%s","archive_sha256":"%s","builder":"%s","build_command":"%s","rustc":"%s","target_triple":"%s","binary_sha256":"%s","binary_bytes":%s,"glibc_max_required":"%s"}\n' '0.2.0' '71a9f7bd3edf807403d548492361b75c4c70a89e' '711d850f9fd1b60f2f65351f369ca15dfeac2b8a27af5e245e28813bfc979225' 'rust:1.96.1-bookworm@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663' 'cargo build --locked --release -p aq-git-cli' "$(rustc --version)" "$host" "$(sha256sum /out/aq-git | cut -d ' ' -f 1)" "$(stat -c %s /out/aq-git)" "$glibc" > /out/aq-git-build.json
 # END PINNED AQ-GIT BUILD STAGES
 
 FROM rust:1.96.1-bookworm@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663 AS build
@@ -23,7 +41,9 @@ RUN sha256sum --check worker-candidate.sha256 \
     && test "$AQ_WORKER_ARCHIVE_SHA256" = "$(cut -d ' ' -f 1 worker-candidate.sha256)" \
     && test -n "$AQ_SOURCE_REVISION" \
     && grep -F "\"source_revision\": \"$AQ_SOURCE_REVISION\"" worker-candidate.json \
-    && mkdir /build && tar -xzf aq-worker-source.tar.gz -C /build
+    && mkdir /build && tar -xzf aq-worker-source.tar.gz -C /build \
+    && pins=/build/packaging/native-runtime/pins.json \
+    && if [ -f "$pins" ]; then cp "$pins" worker-native-pins.json; else printf '{}\n' > worker-native-pins.json; fi
 WORKDIR /build
 ENV AQ_SOURCE_REVISION=${AQ_SOURCE_REVISION}
 # Cargo profile: release images use `release` (ThinLTO). CI-only images pass
@@ -59,12 +79,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && groupadd --gid 10001 aq && useradd --uid 10001 --gid aq --create-home --home-dir /home/aq aq \
     && mkdir -p /config /state /run/aq-sandbox /var/lib/aq-worker/leases \
     && chown 10001:10001 /config /state /var/lib/aq-worker/leases
-COPY --from=aq-git-build /src/target/release/aq-git /usr/local/bin/aq-git
+COPY --from=aq-git-build /out/aq-git /usr/local/bin/aq-git
+COPY --from=aq-git-build /out/aq-git-build.json /usr/share/agent-q/aq-git-build.json
 COPY --from=git-build /opt/aq-git-runtime /opt/aq-git-runtime
-RUN ln -s /opt/aq-git-runtime/bin/git /usr/bin/git
+RUN ln -s /opt/aq-git-runtime/bin/git /usr/bin/git && ln -s /opt/aq-git-runtime/bin/git-lfs /usr/bin/git-lfs
 COPY vendor/git-candidate.json /usr/share/agent-q/git-candidate.json
 ENV PATH="/opt/aq-git-runtime/bin:${PATH}"
 COPY vendor/worker-candidate.json /usr/share/agent-q/worker-candidate.json
+# The aq-git source and Git/Git LFS runtime the worker source pins for itself.
+# Product qualification compares it with the central candidate; an empty
+# object (a worker without the pin) fails as a stale worker source pin.
+COPY --from=build /candidate/worker-native-pins.json /usr/share/agent-q/worker-native-pins.json
 COPY --chmod=755 scripts/worker-init-volumes.sh /usr/local/bin/worker-init-volumes
 ENV XDG_CONFIG_HOME=/config HOME=/state LANG=C.UTF-8
 VOLUME /config /state

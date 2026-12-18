@@ -186,21 +186,38 @@ no restart is needed after the upgrade.
 
 # Reproducible aq-git package
 
-`python3 scripts/check-git-candidate.py --official` verifies the retained
-source archive, executable, build record, Git bundle, and complete source
-inventory without reading sibling checkouts. The approved source pin is
-aq-git commit `9c013565e331ad4e9c596b623afe2dfb8653c035`, which includes the
-committed-file `blob` query. Its Cargo package version is `0.2.0`. The
-candidate records the exact commit URL and has no release tag or release URL.
-The checker compares every archived source file with the build record and
-the bundle's committed blobs, and checks the embedded commit and locked version.
+`vendor/git-candidate.json` (candidate format 2) pins aq-git by its protected
+source: revision `71a9f7bd3edf807403d548492361b75c4c70a89e` on aq-git `main`
+(protected correctness run 50299512293) and the SHA-256 of
+`git archive --format=tar.gz REVISION` made with Git 2.56.0
+(`711d850f9fd1b60f2f65351f369ca15dfeac2b8a27af5e245e28813bfc979225`). No
+executable is pinned in advance. That run's Ubuntu executable needs
+GLIBC_2.39 and Bookworm provides 2.36. So each image builds aq-git from the
+verified source with the pinned Rust 1.96.1 Bookworm builder
+(`cargo build --locked --release -p aq-git-cli`). The build refuses an
+executable that needs a newer glibc than the candidate's `max_glibc`. It
+records its own attestation at `/usr/share/agent-q/aq-git-build.json`: source,
+builder, rustc, binary SHA-256 and size, and the newest glibc symbol required.
+Source and executable checksums stay distinct. Image checks compare each
+installed executable with the attestation of the image that carries it.
 
-The retained Linux x86_64 executable has SHA-256
-`fd29bc13586c215e6d467ce01c742e60174e0af971858c7817bd71ebbc189e75`.
-`docker build -f scripts/Dockerfile.aq-git .` verifies it with `sha256sum -c`
-and copies those exact bytes. The server and worker embed the same canonical
-stages. The build record describes the locked release build on the pinned
-Rust 1.96.1 Bookworm builder. The executable requires at most glibc 2.34.
+The generated stages in `scripts/Dockerfile.aq-git`, embedded in `Dockerfile`
+and `Dockerfile.worker`, fetch the exact commit in the build. They reproduce
+the archive with the pinned Git, check the digest, embedded commit and
+`Cargo.lock`, and install official Git LFS 3.8.1 after checking its release
+digest. `python3 scripts/check-git-candidate.py --official` verifies the
+manifest, the vendored Git release and the generated stages. It also requires
+the pinned worker source (`packaging/native-runtime/pins.json`) to name the
+same aq-git source and Git/Git LFS releases. A stale worker pin fails even when
+the central pin is current. Refresh, repeat-build verification, rollback and
+the image checks are in
+[operations/git-runtime-pins.md](operations/git-runtime-pins.md).
+
+aq-git `71a9f7bd` keeps protocol 1, artifact format 1 and state format 1, and
+every operation of the previous pin (`9c013565`), so retained sources keep
+their readers. It adds the workspace source contract (`lfs_v1`,
+`direct_submodules`, gitlink protection and historical child retention) and
+the `lfs.*`, `submodules` and `repo.retain_commit` operations.
 
 Bookworm's distribution Git2.39 fails aq-git's Git2.43 minimum. The recipe also
 builds retained upstream Git2.56.0, the latest source release listed by the

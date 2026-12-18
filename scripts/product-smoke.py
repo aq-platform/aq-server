@@ -22,11 +22,15 @@ import urllib.request
 import uuid
 
 from migration_catalog import state_format as migration_state_format
+import git_image_checks
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("worker_candidate", ROOT / "scripts/check-worker-candidate.py")
 checker = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(checker)
+git_spec = importlib.util.spec_from_file_location("git_candidate", ROOT / "scripts/check-git-candidate.py")
+git_checker = importlib.util.module_from_spec(git_spec)
+git_spec.loader.exec_module(git_checker)
 # The foundation worker reaches only a dedicated rootless sandbox daemon, checked
 # exactly as the production compose.workers.yaml smoke checks it.
 workers_spec = importlib.util.spec_from_file_location("compose_workers_smoke", ROOT / "scripts/compose-workers-smoke.py")
@@ -180,6 +184,8 @@ class Fixture:
         official = os.environ.get("AQ_SMOKE_OFFICIAL") == "1"
         candidate = checker.candidate(official)
         self.record["worker_candidate"] = candidate
+        # Also refuses a worker source whose own aq-git pin is stale.
+        self.record["git_candidate"] = git_checker.candidate(official)
         images = self.requested_images(official)
         snapshot = self.snapshot_source()
         images = self.prepare_images(snapshot, candidate, images)
@@ -299,27 +305,42 @@ class Fixture:
     def verify_git_images(self, snapshot, images):
         server, worker, _ = images
         git_candidate = json.loads((snapshot / "vendor/git-candidate.json").read_text())
-        self.record["git_candidate"] = git_candidate
+        if git_candidate != self.record["git_candidate"]:
+            raise ValueError("frozen source snapshot names another aq-git candidate")
         self.record["git_runtime"] = {}
         # The recovery-only server intentionally omits product components.
         roles = [("worker", worker)] if "recovery_build" in self.record else [("server", server), ("worker", worker)]
         for role, image in roles:
-            embedded_git = json.loads(self.run(["docker", "run", "--rm", "--entrypoint", "cat", image,
-                "/usr/share/agent-q/git-candidate.json"], name=role + "-git-provenance"))
-            if embedded_git != git_candidate:
-                raise ValueError(role + " aq-git provenance differs from immutable candidate")
-            git_version = self.run(["docker", "run", "--rm", "--entrypoint", "/usr/bin/git", image,
-                "--version"], name=role + "-git-version").strip()
-            if git_version != "git version " + git_candidate["git"]["version"]:
-                raise ValueError(role + " default Git executable differs from pinned runtime")
-            capabilities = json.loads(self.run(["docker", "run", "--rm", "--entrypoint", "aq-git", image,
-                "--state-dir", "/tmp/aq-git-smoke", "--json", "capabilities"], name=role + "-git-capabilities"))
-            assert capabilities["ok"] and capabilities["result"]["protocol_version"] == git_candidate["protocol_version"]
-            assert capabilities["result"]["git"]["verification"]["status"] in ("unverified", "verified")
-            binary = self.run(["docker", "run", "--rm", "--entrypoint", "sha256sum", image,
-                "/usr/local/bin/aq-git", "/opt/aq-git-runtime/bin/git"], name=role + "-git-binary-identities")
-            self.record["git_runtime"][role] = {"version": git_version, "binary_sha256": binary,
-                                               "capabilities": capabilities}
+            # A recovery prototype may predate the worker's own runtime pin.
+            pin_check = None
+            if role == "worker" and not self.record.get("prototype_only"):
+                pin_check = lambda pins: git_checker.verify_worker_pin(git_candidate, pins, "packaged worker")
+            observed = git_image_checks.parse(self.run(git_image_checks.probe_command(image),
+                                                       name=role + "-git-runtime"))
+            self.record["git_runtime"][role] = git_image_checks.verify_image_runtime(
+                observed, git_candidate, worker_pin_check=pin_check)
+        self.write_git_qualification(roles, git_candidate)
+
+    def write_git_qualification(self, roles, git_candidate):
+        """Machine-readable image identities and the inputs needed to roll back to them."""
+        inspected = {}
+        for item in self.record.get("images", []):
+            for name in (item.get("RepoTags") or []) + (item.get("RepoDigests") or []):
+                inspected[name] = item
+        images = {}
+        for role, image in roles:
+            item = inspected.get(image, {})
+            images[role] = {"reference": image, "id": item.get("Id"), "repo_digests": item.get("RepoDigests") or [],
+                            "aq_git_attestation": self.record["git_runtime"][role]["attestation"]}
+        qualification = {"schema_version": 1, "kind": "git_runtime_qualification", "recorded_at": utc(),
+                         "source_revision": self.record.get("source_revision"),
+                         "source_tree_sha256": self.record.get("source_tree_sha256"),
+                         "git_candidate": git_candidate, "worker_candidate": self.record["worker_candidate"],
+                         "images": images,
+                         "rollback": {"select": "the previous record's image digests with its git_candidate and "
+                                                "worker_candidate; see docs/operations/git-runtime-pins.md"}}
+        self.record["git_qualification"] = qualification
+        (self.logs / "git-runtime-qualification.json").write_text(json.dumps(qualification, indent=2) + "\n")
 
     def prepare_stack_files(self, images):
         server, worker, _ = images
