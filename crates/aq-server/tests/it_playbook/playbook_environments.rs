@@ -720,7 +720,7 @@ mod commands {
             .unwrap();
         assert!(
             catalog
-                .admitted_for_nodes()
+                .admitted_for_node(Uuid::nil())
                 .iter()
                 .any(|e| e.id == "acme.web" && e.digest == digest('w'))
         );

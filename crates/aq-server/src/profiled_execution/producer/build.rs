@@ -221,6 +221,7 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         supports_git_author,
         workspace,
     } = input;
+    let mut workspace = workspace.clone();
     let selected: &ResolvedSelection = decision
         .outcome
         .resolved
@@ -344,6 +345,22 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
     } else {
         None
     };
+    {
+        let sources: Vec<super::super::git_grant::workspaces::Source> =
+            serde_json::from_value(workspace.evidence["sources"].clone())
+                .map_err(|_| refused("workspace source identities"))?;
+        workspace.extensions = super::super::git_grant::workspaces::extensions::discover(
+            state,
+            &source,
+            git.as_ref().and_then(|g| g.lease.as_deref()),
+            &sources,
+            generation as i64,
+        )
+        .await?;
+        if workspace.extensions.has_resources() {
+            workspace.requires_workspace = true;
+        }
+    }
     let policy_retry_pin = if let Some((input, pin)) = &compiled.policy_retry {
         if git
             .as_ref()
@@ -691,6 +708,23 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         .collect::<Result<Vec<_>, _>>()?;
     let mode = confinement_mode(&compiled, &decision, harness)?;
     let required_caps = capabilities(mode)?;
+    if workspace.extensions.has_resources() {
+        workspace.extensions.require(&harness.capabilities)?;
+        let mut tx = state.store.pool.begin().await.map_err(crate::error::db)?;
+        let registered =
+            super::super::registration::admitted_runtime_locked(&mut tx, node.0, runtime.boot_id)
+                .await?;
+        workspace
+            .extensions
+            .require(&registered.request.capabilities)?;
+        let qualified = configuration
+            .qualified_runtimes
+            .iter()
+            .find(|q| q.runtime == runtime.runtime && q.qualification == runtime.qualification)
+            .ok_or_else(|| refused("runtime qualification"))?;
+        workspace.extensions.require(&qualified.capabilities)?;
+        tx.commit().await.map_err(crate::error::db)?;
+    }
     let spending_budget = project
         .ceilings
         .cost_limit_microunits

@@ -106,6 +106,8 @@ const LABEL_PROGRESS: &[QueryParam] = &[
         r#"{"type":"integer","minimum":1,"maximum":100,"default":50,"description":"Groups per read"}"#,
     ),
 ];
+/// aq-human-work label_durations.rs `Query`: one project and one exact label.
+const LABEL_DURATIONS: &[QueryParam] = &[req("project_id", UUID), req("label", LABEL)];
 const PLAYBOOK_LIMIT: QueryParam = opt(
     "limit",
     r#"{"type":"integer","minimum":1,"maximum":25,"default":25}"#,
@@ -401,6 +403,8 @@ pub fn declared(path: &str) -> Option<&'static [QueryParam]> {
         "/api/human/projects/{project}/knowledge" => HUMAN_PAGE,
         // agent_access/human.rs::label_progress (aq-human-work `label_progress::Query`)
         "/api/human/work/label-progress" => LABEL_PROGRESS,
+        // agent_access/human.rs::label_durations (aq-human-work `label_durations::Query`)
+        "/api/human/work/label-durations" => LABEL_DURATIONS,
         // agent_access/human.rs::task; human/work.rs::summary, ::work
         "/api/human/projects/{project}/tasks/{node}"
         | "/api/human/projects/{project}/tasks/{node}/summary"

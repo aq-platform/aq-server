@@ -17,6 +17,10 @@ pub(crate) async fn delivery_enrolled(
     project: uuid::Uuid,
     task: uuid::Uuid,
 ) -> Result<bool, crate::error::AppError> {
+    let task =
+        crate::playbooks::host_adapters::delivery_repairs::original_task(state, project, task)
+            .await?
+            .unwrap_or(task);
     let Some(config) = state.config.delivery.as_ref() else {
         return Ok(false);
     };

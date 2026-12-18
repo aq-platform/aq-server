@@ -256,6 +256,234 @@ async fn ineligible_hosted_polls_preserve_missing_capability_until_review() {
 const REPAIR: &str = include_str!("../../../../migrations/0296_hosted_postgres_identity.sql");
 const IMAGE: &str = "sha256:c98986ae16192f8e74589c8e65b45542dc99c028cb5c0d346ab83377ac1d6629";
 const REPAIRED: &str = "postgres17-canary@3";
+const DESKTOP_PG: &str = aq_environments::hosted::DESKTOP_PG_ENVIRONMENT;
+
+async fn setup_desktop_pg() -> Case {
+    let mut c = setup().await;
+    legacy_image(&c).await;
+    reviewed_template(&c).await;
+    sqlx::raw_sql(REPAIR)
+        .execute(&c.env.env.pool)
+        .await
+        .unwrap();
+    approve_repaired(&mut c).await;
+    ready(&c, json!([IMAGE])).await;
+    republish(&c).await;
+    c
+}
+
+fn desktop_pg_request(c: &Case) -> Value {
+    json!({"operation_id":Uuid::new_v4(), "expected_revision":6,
+        "node_id":c.request.identity.node_id, "boot_id":c.request.identity.boot_id})
+}
+
+async fn admit_desktop_pg(
+    c: &Case,
+    request: Value,
+    actor: &str,
+) -> (axum::http::StatusCode, Value) {
+    let app = aq_server::build_admin_router(c.env.env.state.clone());
+    selection::call(
+        &app,
+        &format!("{}/environments/desktop-pg", selection::path()),
+        Some(request),
+        actor,
+    )
+    .await
+}
+
+async fn bind_desktop_pg(c: &Case, revision: u64, add: bool) -> (axum::http::StatusCode, Value) {
+    let mut binding = c.env.env.body.clone();
+    if add {
+        binding["allowed_environments"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(DESKTOP_PG));
+    }
+    selection::call(
+        &c.env.env.app,
+        &selection::path(),
+        Some(
+            json!({"operation_id":Uuid::new_v4(), "expected_revision":revision, "binding":binding}),
+        ),
+        "owner@localhost",
+    )
+    .await
+}
+
+#[tokio::test]
+async fn desktop_pg_admission_is_owner_scoped_and_immutable() {
+    let c = setup_desktop_pg().await;
+    let mut request = desktop_pg_request(&c);
+    let publish = |r: Value| admit_desktop_pg(&c, r, "owner@localhost");
+    let (status, body) = admit_desktop_pg(&c, request.clone(), "viewer@localhost").await;
+    assert_eq!(status, 403, "{body}");
+    let (status, body) = bind_desktop_pg(&c, 6, true).await;
+    assert_eq!(status, 409, "{body}");
+    for (field, wrong) in [
+        ("boot_id", json!(Uuid::new_v4())),
+        ("node_id", json!(Uuid::new_v4())),
+        ("expected_revision", json!(5)),
+    ] {
+        let mut invalid = request.clone();
+        invalid[field] = wrong;
+        let (status, body) = publish(invalid).await;
+        assert_eq!(status, 409, "{body}");
+    }
+
+    let pool = &c.env.env.pool;
+    let mut occupied = definition_of(&c).await;
+    occupied.version = aq_admission::Text::new("4").unwrap();
+    let bytes = b"a previously retained version four definition";
+    occupied.digest = aq_admission::Digest::of(bytes);
+    let state = &c.env.env.state;
+    use aq_server::profiled_execution::artifacts::{self, OwnerKind, Retain};
+    artifacts::retain(
+        state,
+        Retain {
+            artifact_id: Uuid::new_v4(),
+            project_id: c.env.lineage.project_id,
+            artifact: occupied,
+            owner: OwnerKind::Catalog,
+            kind: aq_admission::ArtifactKind::Definition,
+            bytes,
+            retain_until_ms: (state.clock)().timestamp_millis() as u64 + 60_000,
+        },
+    )
+    .await
+    .unwrap();
+    let (status, body) = publish(request.clone()).await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(
+        body["message"],
+        "desktop-pg environment version has a prior identity or approval"
+    );
+    assert_eq!(definition_of(&c).await.version.as_str(), "3");
+
+    // An occupied catalog version is also a conflict, even with a new operation ID.
+    sqlx::query(
+        "INSERT INTO environment_versions(environment_id,version,template_digest,image)
+        VALUES('postgres17-canary','4',$1,'registry.example/other@'||$1)",
+    )
+    .bind(TEMPLATE)
+    .execute(pool)
+    .await
+    .unwrap();
+    let original = definition_of(&c).await;
+    request["operation_id"] = json!(Uuid::new_v4());
+    let (status, body) = publish(request).await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(
+        body["message"],
+        "desktop-pg environment version already exists"
+    );
+    assert_eq!(definition_of(&c).await, original);
+}
+
+#[tokio::test]
+async fn desktop_pg_places_only_after_a_guarded_binding_and_fresh_exact_inventory() {
+    let mut c = setup_desktop_pg().await;
+    super::needs(&c, &["desktop-pg"]);
+    let reason = workspace_refused(&mut c, "environment_missing_capability").await;
+    assert_eq!(reason["environment"], REPAIRED);
+    let req = desktop_pg_request(&c);
+    let pool = c.env.env.pool.clone();
+    let prior = sqlx::query_scalar::<_, Value>(
+        "SELECT jsonb_agg(to_jsonb(v) ORDER BY version) FROM environment_versions v WHERE environment_id='postgres17-canary' AND version IN ('2','3')",
+    );
+    let before = prior.fetch_one(&pool).await.unwrap();
+    let (status, receipt) = admit_desktop_pg(&c, req.clone(), "owner@localhost").await;
+    assert_eq!(status, 200, "{receipt}");
+    assert_eq!(receipt["environment"], DESKTOP_PG);
+    assert_eq!(receipt["identity"]["actor_id"], json!(c.env.actor));
+    workspace_refused(&mut c, "environment_missing_capability").await;
+    let v4 = definition_of(&c).await;
+    assert_eq!(v4.version.as_str(), "4");
+    let catalog = aq_server::profiled_execution::definitions::catalog(&c.env.env.state, &pool)
+        .await
+        .unwrap();
+    let unrelated = Uuid::new_v4();
+    assert!(
+        catalog
+            .admitted_for_node(unrelated)
+            .iter()
+            .all(|e| e.version != "4")
+    );
+    assert_eq!(catalog.provides("postgres17-canary"), ["postgres"]);
+    assert_eq!(catalog.provides(DESKTOP_PG), ["desktop-pg", "postgres"]);
+    let (status, body) = bind_desktop_pg(&c, 6, true).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["record"]["binding"]["allowed_environments"],
+        json!([roles::ENVIRONMENT, REPAIRED, DESKTOP_PG])
+    );
+    let binding: aq_project_policy::ProjectBinding =
+        serde_json::from_value(body["record"]["binding"].clone()).unwrap();
+    assert!(!catalog.allows(unrelated, &binding, DESKTOP_PG, &v4));
+    let mut other_project = binding.clone();
+    other_project.project_id = Uuid::new_v4();
+    assert!(!catalog.allows(c.env.env.node, &other_project, DESKTOP_PG, &v4));
+    drop(catalog);
+    let replay = admit_desktop_pg(&c, req.clone(), "owner@localhost").await;
+    assert_eq!(replay, (status, receipt));
+    let mut changed = req;
+    changed["expected_revision"] = json!(7);
+    let (status, body) = admit_desktop_pg(&c, changed, "owner@localhost").await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(before, sqlx::query_scalar::<_, Value>(
+        "SELECT jsonb_agg(to_jsonb(v) ORDER BY version) FROM environment_versions v WHERE environment_id='postgres17-canary' AND version IN ('2','3')",
+    ).fetch_one(&pool).await.unwrap());
+
+    let (status, body) = bind_desktop_pg(&c, 7, false).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(definition_of(&c).await, v4);
+    workspace_refused(&mut c, "environment_missing_capability").await;
+    let (status, body) = bind_desktop_pg(&c, 8, true).await;
+    assert_eq!(status, 200, "{body}");
+
+    // A ready digest without the corresponding current inventory is insufficient.
+    workspace_refused(&mut c, HOLD).await;
+    let listed = republish(&c).await;
+    assert!(listed.iter().any(|h| h.environment.version.as_str() == "3"));
+    let good = listed.iter().find(|h| h.environment == v4).unwrap();
+    let mut wrong = listed.clone();
+    wrong
+        .iter_mut()
+        .filter(|h| h.environment == v4)
+        .for_each(|h| h.environment.digest = aq_admission::Digest::of(b"wrong definition"));
+    sqlx::query(
+        "UPDATE intelligence_node_snapshots SET snapshot=jsonb_set(snapshot,'{harnesses}',$1)",
+    )
+    .bind(json!(wrong))
+    .execute(&pool)
+    .await
+    .unwrap();
+    workspace_refused(&mut c, HOLD).await;
+    let now = (c.env.env.state.clock)().timestamp_millis();
+    sqlx::query("UPDATE intelligence_node_snapshots SET snapshot=jsonb_set(jsonb_set(snapshot,'{harnesses}',$1),'{expires_at_ms}',to_jsonb($2::bigint))")
+        .bind(json!(listed)).bind(now).execute(&pool).await.unwrap();
+    let work = super::full_work(&c, c.env.lineage.task_id).await;
+    assert_eq!(work["readiness"]["reasons"][0]["code"], HOLD, "{work}");
+    sqlx::query("UPDATE intelligence_node_snapshots SET snapshot=jsonb_set(snapshot,'{expires_at_ms}',to_jsonb($1::bigint))")
+        .bind(now + 30_000).execute(&pool).await.unwrap();
+    let offer = workspace_successor(&mut c).await;
+    assert_eq!(offer.native.offered.offer.manifest.harness.environment, v4);
+    assert_eq!(
+        offer.native.offered.offer.manifest.harness.adapter,
+        good.adapter
+    );
+    let attempt = offer.native.offered.offer.binding.attempt_id;
+    assert_eq!(
+        workspace_plan(&c, attempt).await,
+        json!({"workspaces":[],"read_only_git":true,"services":[{"service":"postgres"}]})
+    );
+
+    // The owner can roll back only after current offers and attempts clear.
+    let (status, body) = bind_desktop_pg(&c, 9, false).await;
+    assert_eq!(status, 409, "{body}");
+    let replay = workspace_successor(&mut c).await;
+    assert_eq!(replay.native.offered.offer.binding.attempt_id, attempt);
+}
 
 async fn legacy_image(c: &Case) -> Uuid {
     use aq_admission::{ArtifactKind, Digest};

@@ -204,6 +204,12 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "Task counts, story points, percent complete and documents by label across your projects",
         "/api/human/work/label-progress",
     ),
+    owner(
+        "task.label_durations",
+        "dashboard.read",
+        "Completed-task durations and remaining story points of one label in one project",
+        "/api/human/work/label-durations",
+    ),
     agent(
         read(
             "comment.list",

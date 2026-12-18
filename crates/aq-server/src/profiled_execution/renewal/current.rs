@@ -56,6 +56,13 @@ pub async fn fence_locked(
     p: &Pinned,
     fresh: &FrozenProjectBinding,
 ) -> Result<Current, AppError> {
+    super::super::git_grant::workspaces::extensions::fence_locked(
+        state,
+        tx,
+        request.binding.attempt_id,
+        request.identity.node_id,
+    )
+    .await?;
     let json = |binding| serde_json::to_value(binding).map_err(|_| AppError::Internal);
     ensure(
         fresh.project.revision == p.spec.project_revision

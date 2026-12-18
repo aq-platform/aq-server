@@ -82,6 +82,10 @@ pub trait DeliverySettlement: Send + Sync {
     async fn release_stopped(&self, _owner: Uuid, _cutoff_ms: i64) -> Result<Vec<Uuid>> {
         Ok(Vec::new())
     }
+    /// Results whose original claims and custody are held by fix-forward.
+    async fn repair_holds(&self) -> Result<Vec<Uuid>> {
+        Ok(Vec::new())
+    }
 }
 
 /// Rotate through admitted decisions, including final receipts for which the
@@ -330,10 +334,12 @@ pub async fn expire_hold(
     let Some(cutoff) = hold_expiry_cutoff(now_ms, after_ms, watched_since_ms) else {
         return Ok(None);
     };
+    let repairing = port.repair_holds().await?;
     let held: Option<(Uuid, Uuid)> = sqlx::query_as(
         // A result whose attempt no longer holds the task has nothing to send back.
         "SELECT d.task_id,d.result_id FROM delivery_decisions d \
          WHERE d.decision='held' AND d.decided_at_ms<=$1 AND (d.reason=ANY($2)) IS NOT TRUE
+           AND d.result_id<>ALL($4)
            AND d.reason IS DISTINCT FROM 'not_mergeable'
            AND NOT EXISTS(SELECT 1 FROM task_holds_current h WHERE h.task_id=d.task_id AND h.reason=ANY($3)) \
            AND NOT EXISTS(SELECT 1 FROM retained_publication_redispatch_requests q WHERE q.report_id=d.result_id) \
@@ -345,6 +351,7 @@ pub async fn expire_hold(
     .bind(cutoff)
     .bind(&OWNER_GATED_HOLDS[..])
     .bind(&aq_machine_control::holds::OWNER_GATED_TASK_HOLDS[..])
+    .bind(repairing)
     .fetch_optional(pool)
     .await?;
     let Some((task, result)) = held else {

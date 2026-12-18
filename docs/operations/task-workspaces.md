@@ -109,6 +109,128 @@ any version required by a running attempt.
    deploy a compatible build that retains migration 0296. A format 295
    server will refuse the upgraded store.
 
+### Admit desktop-pg for the PostgreSQL verifier
+
+Owner decision `f8fc5fdb-6204-4c2f-a9b5-6314e6934741` revision 2 approves
+`desktop-pg` for verifier `dc8e5f62-f481-4cf5-9c66-729c00000002` on node
+`ce69353e-77d2-4c57-b83b-85bcc49b0af4`. Deploy this server change with
+`project_environments` and migration 0305 independently of PR #784. Keep
+queue hold `8ebdf093` and owner review in place throughout the verification.
+
+Run the following as the authorized installation owner. Use the existing
+authenticated owner HTTP configuration in `AQ_OWNER_CURL_CONFIG` and the
+installation's read-only database access in `AQ_READONLY_DB`. Set `AQ_ORIGIN`
+to the admin origin. Set `BOOT` to the current boot UUID for the approved node in
+`projects.hosted_git_postgres_nodes`. Keep these receipts in the owner
+incident record.
+
+```sh
+set -eu
+PROJECT=a22afccc-d61a-5f77-aef8-9fd73311c68a
+node=ce69353e-77d2-4c57-b83b-85bcc49b0af4
+verifier=dc8e5f62-f481-4cf5-9c66-729c00000002
+project_url="$AQ_ORIGIN/api/projects/$PROJECT"
+evidence=$(mktemp -d)
+uuid() { python3 -c 'import uuid; print(uuid.uuid4())'; }
+owner() { curl --fail-with-body --silent --show-error --config "$AQ_OWNER_CURL_CONFIG" "$@"; }
+send_json() { owner -H 'X-AQ-Request: 1' -H 'Content-Type: application/json' "$@"; }
+owner "$project_url" > "$evidence/before.json"
+owner "$AQ_ORIGIN/api/human/projects/$PROJECT/tasks/$verifier/work" > "$evidence/work-before.json"
+```
+
+Confirm AQ still shows the verifier unstarted and the project binding allows
+`postgres17-canary@3` and the approved node. Confirm that node is already
+qualified for hosted Git and Docker-local PostgreSQL 17 and has reported the
+reviewed template digest on that boot. The catalog operation checks the
+project and boot, and copies the reviewed image and its harnesses from `@3`
+to the unused `@4` identity with the additional label. The receipt records
+the actor, node, boot, binding revision, template digest and operation UUID.
+Submit the same body to recover the receipt after a lost response. A version
+conflict requires operator review of the occupied identity.
+
+```sh
+jq -e --arg project "$PROJECT" '.binding.project_id == $project and
+    (.binding.allowed_environments | index("postgres17-canary@3") != null)' "$evidence/before.json"
+jq --arg op "$(uuid)" --arg node "$node" --arg boot "$BOOT" \
+  '{operation_id:$op, expected_revision:.revision, node_id:$node, boot_id:$boot}' \
+  "$evidence/before.json" > "$evidence/admit.json"
+send_json --data-binary "@$evidence/admit.json" "$project_url/environments/desktop-pg" > "$evidence/admitted.json"
+```
+
+Let the approved worker perform its normal template and inventory refresh.
+Capture the exact definition and derived adapter references from the
+accepted inventory. Confirm the snapshot is fresh, the registered and
+reported boots match `BOOT`, the worker is online inside the configured
+`offline_after_secs` window, and the ready digest equals the admission receipt.
+The expected adapter version ends in `+postgres17-canary@4`, the harness
+matches the verifier's approved profile, and the worker reports container
+confinement and support for Git workspaces. Compare the definition reference
+with the worker's normal `GET /v1/worker/environments` response on that node.
+
+```sh
+psql "$AQ_READONLY_DB" -v ON_ERROR_STOP=1 -v node="$node" -v boot="$BOOT" <<'SQL' > "$evidence/inventory.txt"
+SELECT n.id, n.last_seen_at, e.state#>>'{identity,boot_id}' AS registered_boot,
+       r.boot_id AS ready_boot, r.reported_at, r.digests, s.boot_id AS inventory_boot,
+       s.sequence, s.revision, s.snapshot->'observed_at_ms' AS observed_at_ms,
+       s.snapshot->'expires_at_ms' AS expires_at_ms,
+       h->'harness' AS harness, h->'environment' AS environment, h->'adapter' AS adapter,
+       h->'capabilities' AS capabilities
+FROM nodes n JOIN execution_nodes e ON e.node_id=n.id
+JOIN environment_ready r ON r.node_id=n.id AND r.boot_id=:'boot'
+JOIN intelligence_node_snapshots s ON s.node_id=n.id AND s.boot_id=r.boot_id
+CROSS JOIN LATERAL jsonb_array_elements(s.snapshot->'harnesses') h
+WHERE n.id=:'node' AND n.revoked_at IS NULL AND e.state#>>'{identity,boot_id}'=:'boot'
+  AND s.snapshot#>>'{target,node_id}'=:'node' AND s.snapshot#>>'{target,boot_id}'=:'boot'
+  AND h#>>'{environment,id}'='postgres17-canary' AND h#>>'{environment,version}'='4'
+  AND (s.snapshot->>'observed_at_ms')::bigint <= extract(epoch FROM now())*1000
+  AND (s.snapshot->>'expires_at_ms')::bigint > extract(epoch FROM now())*1000;
+SQL
+```
+
+Once that evidence is present, add the exact `@4` pin with the guarded
+project binding API. The binding change refuses while the project has
+outstanding offers or active attempts. Let those offers and attempts settle
+through their normal path and retry with a current binding revision if it
+has changed. Keep the existing `@3` pin for other hosted tasks.
+
+```sh
+jq --arg op "$(uuid)" '{operation_id:$op, expected_revision:.revision,
+    binding:(.binding | .allowed_environments += ["postgres17-canary@4"])}' \
+  "$evidence/before.json" > "$evidence/bind.json"
+send_json --data-binary "@$evidence/bind.json" "$project_url" > "$evidence/bound.json"
+owner "$AQ_ORIGIN/api/human/projects/$PROJECT/tasks/$verifier/work" > "$evidence/work-after.json"
+```
+
+Report live pickup only when AQ retains a Started receipt for the verifier
+on the approved node with the reviewed `@4` definition. An eligible task,
+an offer and a grant are separate milestones.
+
+```sh
+psql "$AQ_READONLY_DB" -v ON_ERROR_STOP=1 -v node="$node" -v task="$verifier" -v project="$PROJECT" <<'SQL'
+SELECT a.attempt_id, s.node_id, s.operation_id,
+       convert_from(s.receipt_bytes,'UTF8')::jsonb->'recorded_at_ms' AS started_at_ms,
+       l.launch_manifest#>'{harness,environment}' AS environment
+FROM profiled_started_receipts s JOIN execution_attempts a USING (attempt_id)
+JOIN profiled_launches l USING (attempt_id)
+WHERE a.task_id=:'task' AND s.node_id=:'node' AND l.launch_manifest#>>'{bindings,project_id}'=:'project'
+  AND l.launch_manifest#>>'{harness,environment,id}'='postgres17-canary'
+  AND l.launch_manifest#>>'{harness,environment,version}'='4';
+SQL
+```
+
+For rollback, wait for the project's current offers and attempts to settle,
+then remove only the `@4` pin using the current binding revision. Keep the
+catalog entry and both receipts for audit. A server binary rollback must
+still support migration 0305.
+
+```sh
+owner "$project_url" > "$evidence/rollback-from.json"
+jq --arg op "$(uuid)" '{operation_id:$op, expected_revision:.revision,
+    binding:(.binding | .allowed_environments -= ["postgres17-canary@4"])}' \
+  "$evidence/rollback-from.json" > "$evidence/rollback.json"
+send_json --data-binary "@$evidence/rollback.json" "$project_url" > "$evidence/rolled-back.json"
+```
+
 For a local server and dashboard from separate checkouts, build the dashboard with `pnpm build` and use `compose.dashboard.yaml` with `AQ_DASHBOARD_BUNDLE` set to the absolute path of its `dist` directory.
 
 ## Retained source and delivery

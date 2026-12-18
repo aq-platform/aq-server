@@ -1,5 +1,7 @@
 //! Revisioned central project policy. Graph tasks and Git bindings remain external.
 pub use aq_project_policy as domain;
+#[cfg(feature = "project_environments")]
+mod desktop_pg;
 mod external;
 pub(crate) mod settings;
 
@@ -46,6 +48,8 @@ struct Page {
 }
 pub fn admin_routes() -> Router<AppState> {
     let routes = Router::new().merge(workspace::owner_routes());
+    #[cfg(feature = "project_environments")]
+    let routes = routes.merge(desktop_pg::routes());
 
     let routes = routes.merge(pause::routes()).merge(delete::routes());
     #[cfg(feature = "research_loops")]
@@ -407,6 +411,14 @@ async fn mutate_locked(
     }
     let fresh_observation = new.as_ref().map(|(_, o)| o.clone());
     let binding = if let Some((binding, _)) = new {
+        #[cfg(feature = "project_environments")]
+        desktop_pg::check_binding_change(
+            tx,
+            &state.config.projects,
+            old.as_ref().map(|row| row.get("binding")).as_ref(),
+            &binding,
+        )
+        .await?;
         // Spec 0014 §5.4: the defaults and the role notes name documents of
         // the active role snapshot. The lock is held to commit, so a delete
         // of one of them waits and then sees this binding.

@@ -16829,6 +16829,80 @@
     {
       "cli": [
         "task",
+        "label-durations"
+      ],
+      "grant": "dashboard.read",
+      "kind": "read",
+      "name": "task.label_durations",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:2cdd1452288269a582335e1c9b15772a7540037a82037c74e47c24faa6997ee1",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "label": {
+                "description": "Opaque, exact (never trimmed): 1-128 UTF-8 bytes, no control characters",
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "label"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/human/work/label-durations"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:2cdd1452288269a582335e1c9b15772a7540037a82037c74e47c24faa6997ee1",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "label": {
+                "description": "Opaque, exact (never trimmed): 1-128 UTF-8 bytes, no control characters",
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "label"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/owner/api/human/work/label-durations"
+          }
+        }
+      },
+      "summary": "Completed-task durations and remaining story points of one label in one project",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "task",
         "label-progress"
       ],
       "grant": "dashboard.read",

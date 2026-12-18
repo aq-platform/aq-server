@@ -174,7 +174,7 @@ impl Check<'_> {
             offline_after_secs: self.offline_after_secs,
             harnesses: Some(&harnesses),
         };
-        let postgres = hosted_environment(&binding.allowed_environments);
+        let postgres = hosted_environment(&binding.allowed_environments, metadata);
         let hosted = workspace.read_only_git || postgres17;
         let pin = workspace
             .read_only_git

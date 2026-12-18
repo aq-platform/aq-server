@@ -40,6 +40,7 @@ mod delivery_decisions;
 mod delivery_port;
 #[cfg(feature = "scoped_playbooks")]
 mod delivery_receipts;
+pub(crate) mod delivery_repairs;
 mod effects;
 mod events;
 use events::HostEvent;

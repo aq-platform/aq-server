@@ -11,9 +11,35 @@ pub(crate) const SERVER_UNSUPPORTED: &str = "workspace_expansion_server_unsuppor
 pub(crate) const CHANGED: &str = "workspace_expansion_offer_scope_changed";
 pub(crate) const REQUESTED: &str = "workspace_expansion_requested";
 pub(crate) const CHECKPOINT: &str = "workspace_expansion_checkpoint_pending";
+pub(crate) use aq_playbook_domain::workspace_scope::UNSUPPORTED;
 #[cfg(feature = "project_environments")]
 pub(crate) use aq_playbook_domain::workspace_scope::hosted_environment;
-pub(crate) use aq_playbook_domain::workspace_scope::{Scope, UNSUPPORTED};
+#[derive(Clone)]
+pub(crate) struct Scope {
+    base: aq_playbook_domain::workspace_scope::Scope,
+    pub extensions: crate::profiled_execution::git_grant::workspaces::extensions::Plan,
+}
+impl std::ops::Deref for Scope {
+    type Target = aq_playbook_domain::workspace_scope::Scope;
+    fn deref(&self) -> &Self::Target {
+        &self.base
+    }
+}
+impl std::ops::DerefMut for Scope {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.base
+    }
+}
+impl Scope {
+    pub(crate) fn blocker(&self, capable: bool) -> Option<&'static str> {
+        self.base
+            .blocker(capable)
+            .or_else(|| (self.extensions.has_resources() && !capable).then_some(UNSUPPORTED))
+    }
+    pub(crate) fn requires_workspace(&self) -> bool {
+        self.extensions.has_resources() || self.base.requires_workspace()
+    }
+}
 #[cfg(feature = "project_environments")]
 pub(crate) async fn hosted_definition_conflict(
     state: &crate::AppState,
@@ -207,9 +233,13 @@ pub(crate) async fn scope(
     project: Uuid,
     task: Uuid,
 ) -> Result<Scope, AppError> {
-    aq_playbook_domain::workspace_scope::scope(connection, project, task)
+    let base = aq_playbook_domain::workspace_scope::scope(connection, project, task)
         .await
-        .map_err(db)
+        .map_err(db)?;
+    Ok(Scope {
+        base,
+        extensions: Default::default(),
+    })
 }
 
 pub(crate) async fn freeze(
@@ -217,7 +247,7 @@ pub(crate) async fn freeze(
     attempt: Uuid,
     mut scope: Scope,
 ) -> Result<(), AppError> {
-    if scope.requires_workspace {
+    if scope.requires_workspace || scope.extensions.has_resources() {
         if scope.read_only_git {
             use aq_project_policy::workspace::{Requirement, Service};
             scope.evidence["read_only_git"] = Value::Bool(true);
@@ -226,9 +256,13 @@ pub(crate) async fn freeze(
             }]);
         }
         scope.evidence["available_services"] = serde_json::json!(scope.services);
+        if scope.extensions.has_resources() {
+            scope.evidence["source_extensions"] =
+                serde_json::to_value(&scope.extensions).map_err(|_| AppError::Internal)?;
+        }
         sqlx::query("INSERT INTO task_workspace_offer_fences(attempt_id,scope) VALUES($1,$2)")
             .bind(attempt)
-            .bind(scope.evidence)
+            .bind(&scope.evidence)
             .execute(connection)
             .await
             .map_err(db)?;
@@ -261,6 +295,9 @@ pub(crate) async fn still_current(
         current.read_only_git = frozen.remove("read_only_git") == Some(Value::Bool(true));
         current.requires_workspace |= current.read_only_git;
         frozen.remove("task_needs");
+        if let Some(plan) = frozen.remove("source_extensions") {
+            current.extensions = serde_json::from_value(plan).map_err(|_| AppError::Internal)?;
+        }
     }
     if let Some(blocker) = current.blocker(capable) {
         return Ok(Some(blocker));
