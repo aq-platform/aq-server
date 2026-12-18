@@ -207,3 +207,42 @@ async fn project_durations_require_one_owned_project_and_allow_empty_history() {
     assert_eq!(body["aggregate"], empty["aggregate"]);
     assert_eq!(body["samples"], json!([]));
 }
+
+#[cfg(feature = "supervisor_full_access")]
+#[tokio::test]
+async fn project_durations_supervisors_read_only_projects_in_their_scope() {
+    use common::supervisor::{supervised, supervisor_token};
+
+    let x = serve(|_| Router::new()).await;
+    seed(&x);
+    let project = x.f.selection.lineage.project_id;
+    let state = &x.f.state;
+    let pool = x.pool().await;
+    let global = supervisor_token(state, &pool, None).await;
+    let scoped = supervisor_token(state, &pool, Some(project)).await;
+    let machine = aq_server::build_worker_router_with_owner_app(
+        state.clone(),
+        aq_server::build_admin_router(state.clone()),
+    );
+    let params = json!({"project_id":project});
+    let (status, expected) =
+        supervised(&machine, &global, "task.project_durations", params.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{expected}");
+    let (status, actual) = supervised(&machine, &scoped, "task.project_durations", params).await;
+    assert_eq!(status, StatusCode::OK, "{actual}");
+    assert_eq!(actual, expected);
+    assert!(
+        !actual["samples"].as_array().unwrap().is_empty(),
+        "{actual}"
+    );
+
+    let (status, refused) = supervised(
+        &machine,
+        &scoped,
+        "task.project_durations",
+        json!({"project_id":Uuid::new_v4()}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    assert_eq!(refused["error"], "supervisor_refused", "{refused}");
+}

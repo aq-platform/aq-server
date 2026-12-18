@@ -649,15 +649,18 @@ fn label_durations_is_an_owner_only_read_of_one_project_and_label() {
 }
 
 #[test]
-fn project_durations_is_published_as_an_owner_only_read_of_one_project() {
+fn project_durations_is_published_as_a_project_scoped_read() {
     let registry = Registry::new(&actions()).unwrap();
     let command = registry.get("task.project_durations").unwrap();
-    let label = registry.get("task.label_durations").unwrap();
     assert!(command.owner_only());
-    assert_eq!(command.grant, label.grant);
+    assert_eq!(command.grant, Some("dashboard.read"));
+    assert_eq!(command.target, TargetRule::Project("project_id"));
     assert_eq!(command.kind, Kind::Read);
     assert!(command.agent.is_none());
-    assert_eq!(command.supervisor.is_some(), label.supervisor.is_some());
+    assert_eq!(
+        command.supervisor.is_some(),
+        cfg!(feature = "supervisor_full_access")
+    );
     assert_eq!(command.cli(), ["task", "project-durations"]);
     let route = command.owner.as_ref().unwrap();
     let project_id = Uuid::from_u128(1);
