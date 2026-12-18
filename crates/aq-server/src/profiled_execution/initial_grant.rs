@@ -504,7 +504,7 @@ pub async fn prepare(
     super::git_grant::workspaces::extensions::verify_launch(
         state,
         request.binding.attempt_id,
-        auth.id(),
+        auth,
     )
     .await?;
     let graph = graph::observe(state, &before.graph, &before.decision).await?;

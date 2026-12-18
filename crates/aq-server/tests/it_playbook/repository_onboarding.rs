@@ -26,6 +26,7 @@ struct Fake {
     allow_profiles: bool,
     branch: String,
     tree: Vec<Value>,
+    source_profile: Option<serde_json::Map<String, Value>>,
     signing: bool,
     registers: Vec<Value>,
     syncs: Vec<Value>,

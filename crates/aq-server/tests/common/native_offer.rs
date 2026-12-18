@@ -136,6 +136,7 @@ pub struct Case {
     source_pins: Arc<Mutex<BTreeMap<Uuid, String>>>,
     pub source_inventories: Arc<Mutex<BTreeMap<(Uuid, String), Value>>>,
     pub lfs_manifests: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+    pub lfs_peer: Arc<LfsPeer>,
     /// A second ready task of lower priority, listed in modes 7 and 13 (and on a second page in mode 11). Mode 8 closes the task; mode 10 completes it.
     /// Modes 14-16 truncate the task's Context, which omits its 120 or more
     /// blockers: Graph's aggregate says all are complete (14), that
@@ -149,6 +150,54 @@ pub struct Case {
     /// Each `add_edge` the synthetic Graph peer committed.
     pub edges: Arc<std::sync::Mutex<Vec<Value>>>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+#[derive(Default)]
+pub struct LfsPeer {
+    pub fault: Mutex<Option<&'static str>>,
+    pub reads: AtomicU8,
+    pub return_heads: Mutex<BTreeMap<(String, String), String>>,
+    pub checkpoint_uploads: Mutex<Vec<Uuid>>,
+}
+
+pub fn lfs_fixture_bytes() -> Vec<u8> {
+    (0..=255).cycle().take(256 * 4096).collect()
+}
+
+impl LfsPeer {
+    fn answer(&self, request: &Value) -> (Value, Option<Vec<u8>>) {
+        let params = &request["params"];
+        let descriptor = &params["descriptor"];
+        assert_eq!(descriptor["repository_id"], request["repository_id"]);
+        assert_eq!(
+            descriptor["binding_generation"],
+            request["expected_binding_generation"]
+        );
+        let fault = *self.fault.lock().unwrap();
+        let upstream = fault.filter(|f| matches!(*f, "missing" | "denied" | "corrupt"));
+        let mut data = lfs_fixture_bytes();
+        let digest = aq_admission::Digest::of(&data);
+        let size = data.len();
+        if request["operation"] == "source.lfs_check" {
+            let failure = upstream.map(|cause| json!({"sha256":digest,"size":size,"cause":cause}));
+            return (
+                json!({"descriptor":descriptor,"available":failure.is_none(),"failure":failure}),
+                None,
+            );
+        }
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(params["sha256"], json!(digest));
+        assert_eq!(params["size"], size);
+        let response =
+            json!({"descriptor":descriptor,"sha256":digest,"size":size,"failure":upstream});
+        match fault {
+            Some("interrupted") => data.truncate(size / 2),
+            Some("changed") => data[size - 1] ^= 1,
+            Some("overlong") => data.push(0),
+            _ => {}
+        }
+        (response, upstream.is_none().then_some(data))
+    }
 }
 impl Drop for Case {
     fn drop(&mut self) {
@@ -685,6 +734,8 @@ async fn setup_with(
     let peer_pins = source_pins.clone();
     let source_inventories = Arc::new(Mutex::new(BTreeMap::<(Uuid, String), Value>::new()));
     let lfs_manifests = Arc::new(Mutex::new(BTreeMap::<String, Vec<u8>>::new()));
+    let lfs_peer = Arc::new(LfsPeer::default());
+    let peer_lfs = lfs_peer.clone();
     let peer_inventories = source_inventories.clone();
     let peer_manifests = lfs_manifests.clone();
     tasks.push(tokio::spawn(async move{use tokio::io::{AsyncBufReadExt,AsyncWriteExt,BufReader};loop{let (stream,_)=listener.accept().await.unwrap();let root=root.clone();let retained=retained.clone();let export_clock=export_clock.clone();let export_mode=export_mode.clone();
@@ -696,6 +747,7 @@ async fn setup_with(
         let pins = peer_pins.clone();
         let inventories = peer_inventories.clone();
         let manifests = peer_manifests.clone();
+        let lfs = peer_lfs.clone();
         tokio::spawn(async move{
         let mut reader = BufReader::new(stream);
         let mut line = Vec::new();
@@ -735,6 +787,7 @@ async fn setup_with(
             tokio::time::timeout(std::time::Duration::from_secs(4), inspection_resume.acquire())
                 .await.expect("resume final publication inspection").unwrap().forget();
         }
+        let mut raw = None;
         let result=match r["operation"].as_str().unwrap(){
             "repo.show"=>json!({"repository_id":repository,"binding_generation":1,"identity":"synthetic-native-repository","mode":"central","object_format":"sha1"}),
             "repo.retain_ref"=>json!({"ref":r["params"]["ref"],"head":{"algorithm":"sha1","hex":"a".repeat(40)},"retention_handle":handle,"synced_at_ms":export_clock.load(Ordering::SeqCst)}),
@@ -751,6 +804,11 @@ async fn setup_with(
                 let bytes = &manifests[digest];
                 json!({"descriptor":descriptor,"offset":offset,"bytes":bytes.get(offset..(offset+count).min(bytes.len())).unwrap_or_default()})
             },
+            "source.lfs_check" | "source.lfs_object" => {
+                let (reply, object) = lfs.answer(&r);
+                raw = object;
+                reply
+            }
             "inspect" => {
                 let oid = r["params"]["oid"]["hex"].as_str().unwrap();
                 let repo = serde_json::from_value::<Uuid>(r["repository_id"].clone()).unwrap();
@@ -805,7 +863,54 @@ async fn setup_with(
             "candidate.create"=>{let op=r["operation_id"].clone();retained.lock().unwrap().insert(op.as_str().unwrap().to_owned(),(true,HANDOFF_CANDIDATE.to_owned()));json!({"candidate_id":op,"state":"ready","candidate":{"algorithm":"sha1","hex":HANDOFF_CANDIDATE},"clean_prefix":{"algorithm":"sha1","hex":HANDOFF_CANDIDATE},"retention_handle":op,"conflict_step":null,"conflicting_paths":[],"conflict_path_count":0,"conflict_paths_truncated":false})},
             // Spec 0016 §5.1: a branch of the fake git-HTTP repository
             // (`aq_delivery::git_grant::fake`) under this root, if it serves one.
-            "ref.show"=>{let bare=root.join("git-http-repositories").join(repository.to_string());let out=std::process::Command::new("git").arg("-C").arg(&bare).args(["rev-parse","--verify","-q"]).arg(format!("{}^{{commit}}",r["params"]["ref"].as_str().unwrap())).output().unwrap();let hex=String::from_utf8(out.stdout).unwrap();let oid=out.status.success().then(||json!({"algorithm":"sha1","hex":hex.trim()}));json!({"ref":r["params"]["ref"],"oid":oid})},
+            "ref.show"=>{let bare=root.join("git-http-repositories").join(r["repository_id"].as_str().unwrap());let out=std::process::Command::new("git").arg("-C").arg(&bare).args(["rev-parse","--verify","-q"]).arg(format!("{}^{{commit}}",r["params"]["ref"].as_str().unwrap())).output().unwrap();let hex=String::from_utf8(out.stdout).unwrap();let oid=out.status.success().then(||json!({"algorithm":"sha1","hex":hex.trim()}));json!({"ref":r["params"]["ref"],"oid":oid})},
+            "source.prepare_return" => {
+                let p = &r["params"];
+                let lease = p["lease"]["hex"].as_str().unwrap();
+                let main = p["main"]["hex"].as_str().unwrap();
+                let known = lfs.return_heads.lock().unwrap().get(&(lease.into(), main.into())).cloned();
+                let Some(head) = known else { panic!("unexpected return checkout {p}") };
+                let bare = root.join("git-http-repositories").join(r["repository_id"].as_str().unwrap());
+                let out = std::process::Command::new("git").arg("-C").arg(&bare)
+                    .args(["rev-parse", p["main_ref"].as_str().unwrap()]).output().unwrap();
+                assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), main);
+                let updated = std::process::Command::new("git").arg("-C").arg(&bare)
+                    .args(["update-ref", p["task_ref"].as_str().unwrap(), &head, lease]).status().unwrap();
+                assert!(updated.success());
+                json!({"repository_id":r["repository_id"],"binding_generation":r["expected_binding_generation"],
+                    "inputs":p,"checkout":{"algorithm":"sha1","hex":head}})
+            }
+            "contains" => {
+                let bare = root.join("git-http-repositories").join(r["repository_id"].as_str().unwrap());
+                let status = std::process::Command::new("git").arg("-C").arg(&bare)
+                    .args(["merge-base","--is-ancestor",r["params"]["ancestor"]["hex"].as_str().unwrap(),
+                        r["params"]["descendant"]["hex"].as_str().unwrap()])
+                    .status().unwrap();
+                assert!(matches!(status.code(), Some(0 | 1)));
+                json!({"contains":status.success(),"semantics":"strict_commit_ancestry_v1"})
+            }
+            "source.lfs_checkpoint" | "source.lfs_checkpoint_put" => {
+                use tokio::io::AsyncReadExt as _;
+                let p = &r["params"];
+                let checkpoint = &p["checkpoint"];
+                let operation: Uuid = serde_json::from_value(checkpoint["operation_id"].clone()).unwrap();
+                let expected = lfs_fixture_bytes();
+                let object = json!({"sha256":aq_admission::Digest::of(&expected),"size":expected.len()});
+                if r["operation"] == "source.lfs_checkpoint_put" {
+                    assert_eq!(r["operation_id"], json!(operation));
+                    assert_eq!(p["object"], object);
+                    let mut packet = Vec::new();
+                    (&mut reader).take(expected.len() as u64 + 2).read_to_end(&mut packet).await.unwrap();
+                    if packet.pop() != Some(1) || packet != expected {
+                        return;
+                    }
+                    lfs.checkpoint_uploads.lock().unwrap().push(operation);
+                    json!({"checkpoint":checkpoint,"object":object})
+                } else {
+                    let known = lfs.checkpoint_uploads.lock().unwrap().contains(&operation);
+                    json!({"checkpoint":checkpoint,"missing":if known { vec![] } else { vec![object] }})
+                }
+            }
             // Spec 0017 §6.2: the local-only deletion of an attempt's try ref.
             "ref.delete" if r["expected_binding_generation"]!=1=>json!({"refused":{"code":"binding_generation_mismatch","message":"the binding changed","retry":"never"}}),
             "ref.delete"=>{assert_eq!(r["params"]["remote"],false,"{r}");let bare=root.join("git-http-repositories").join(repository.to_string());let name=r["params"]["ref"].as_str().unwrap();let had=std::process::Command::new("git").arg("-C").arg(&bare).args(["rev-parse","--verify","-q",name]).output().unwrap().status.success();if had{assert!(std::process::Command::new("git").arg("-C").arg(&bare).args(["update-ref","-d",name]).status().unwrap().success());}let outcome=if had{"deleted"}else{"already_absent"};json!({"outcome":outcome,"ref":name,"old":null,"remote":{"requested":false,"outcome":"not_requested"},"local":{"outcome":outcome},"acknowledged_at":"2026-01-01T00:00:00Z"})},
@@ -815,7 +920,14 @@ async fn setup_with(
             if r["operation"] == "artifact.export" {
                 response["operation_state"] = journal.show(serde_json::from_value(op.clone()).unwrap())["status"].clone();
             }
-        }let mut bytes=serde_json::to_vec(&response).unwrap();bytes.push(b'\n');if let Err(error)=reader.into_inner().write_all(&bytes).await {
+        }let mut bytes=serde_json::to_vec(&response).unwrap();bytes.push(b'\n');
+        let mut stream = reader.into_inner();
+        let sent = async {
+            stream.write_all(&bytes).await?;
+            if let Some(raw) = raw { stream.write_all(&raw).await?; }
+            Ok::<_, std::io::Error>(())
+        }.await;
+        if let Err(error)=sent {
             // A real refusal cancels sibling observations and closes its UDS.
             // Expected cancellation is not a successful response or peer panic.
             assert!(matches!(error.kind(),std::io::ErrorKind::BrokenPipe|std::io::ErrorKind::ConnectionReset),"unexpected synthetic Git response failure");
@@ -848,7 +960,11 @@ async fn setup_with(
                 slots: 1,
                 memory_bytes: 1_073_741_824,
                 cpu_millis: 60000,
-                disk_bytes: 2_097_152,
+                disk_bytes: if source_features {
+                    2_147_483_648
+                } else {
+                    2_097_152
+                },
             },
             limit: 1,
             after_offer: None,
@@ -862,6 +978,7 @@ async fn setup_with(
         source_pins,
         source_inventories,
         lfs_manifests,
+        lfs_peer,
         second_task,
         metadata,
         labels,

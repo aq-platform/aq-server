@@ -131,6 +131,10 @@ pub async fn record_pushed(
     report: &ResultReport,
     headers: &axum::http::HeaderMap,
 ) -> Result<Receipt, AppError> {
+    super::git_grant::workspaces::extensions::checkpoint::require_complete(
+        state, node, report, headers,
+    )
+    .await?;
     super::git_grant::confirm(state, node.id(), report, headers).await?;
     record(state, node, report).await
 }
