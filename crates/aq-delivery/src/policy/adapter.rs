@@ -144,6 +144,9 @@ pub struct CheckProgress {
 pub struct MergeObservation {
     pub pull: Option<PullRequest>,
     pub queue_entry: Option<QueueEntry>,
+    /// Display only. GitHub can report the merge group's commit on a live
+    /// entry. This never supplies enqueue timing or authorizes a retry.
+    pub queue_membership: Option<QueueEntry>,
     pub required_progress: Option<CheckProgress>,
     /// Delivery checks the migration catalog immediately before a forge write.
     pub verify_migrations: bool,
@@ -501,6 +504,14 @@ pub trait GitHubAdapter: Send + Sync {
     /// `dequeuePullRequest`). `false` when it had no queue entry, so nothing
     /// was removed.
     async fn dequeue(&self, _repo: &GitHubRepository, _pr: u64) -> GitHubResult<bool> {
+        Err(GitHubApiError::Unconfigured)
+    }
+    /// Read queue membership alongside a verified REST pull request observation.
+    async fn queue_membership(
+        &self,
+        _repo: &GitHubRepository,
+        _pull: &PullRequest,
+    ) -> GitHubResult<Option<QueueEntry>> {
         Err(GitHubApiError::Unconfigured)
     }
     /// Admit the exact head to the merge queue. Returns false if that head is

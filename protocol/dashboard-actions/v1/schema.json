@@ -2525,6 +2525,100 @@
         {
           "properties": {
             "kind": {
+              "const": "task.dependency.cross_project.add"
+            },
+            "payload": {
+              "$id": "urn:aq:dashboard-actions:1:task.dependency.cross_project.add:payload",
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {
+                "blocker_id": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "blocker_project_id": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "expected_version": {
+                  "pattern": "^[1-9][0-9]{0,18}$",
+                  "type": "string"
+                },
+                "operation_id": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "project_id": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "resume_held": {
+                  "default": false,
+                  "description": "Replace a resumable limit hold with a wait on the blocker.",
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "operation_id",
+                "project_id",
+                "expected_version",
+                "blocker_project_id",
+                "blocker_id"
+              ],
+              "title": "Add",
+              "type": "object"
+            }
+          },
+          "required": [
+            "kind",
+            "payload"
+          ]
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "task.dependency.cross_project.remove"
+            },
+            "payload": {
+              "$id": "urn:aq:dashboard-actions:1:task.dependency.cross_project.remove:payload",
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "additionalProperties": false,
+              "properties": {
+                "edge_id": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "expected_version": {
+                  "pattern": "^[1-9][0-9]{0,18}$",
+                  "type": "string"
+                },
+                "operation_id": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "project_id": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "operation_id",
+                "project_id",
+                "expected_version",
+                "edge_id"
+              ],
+              "title": "Remove",
+              "type": "object"
+            }
+          },
+          "required": [
+            "kind",
+            "payload"
+          ]
+        },
+        {
+          "properties": {
+            "kind": {
               "const": "task.dependency.remove"
             },
             "payload": {

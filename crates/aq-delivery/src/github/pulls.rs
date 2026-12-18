@@ -702,6 +702,16 @@ impl GitHubAdapter for GitHubApp {
         queue::dequeue(&s, repo, pr_number(pr)?).await
     }
 
+    async fn queue_membership(
+        &self,
+        repo: &GitHubRepository,
+        pull: &PullRequest,
+    ) -> GitHubResult<Option<QueueEntry>> {
+        let s = Session::new(self, repo).await?;
+        let queued = s.queue_look(repo, pr_number(pull.number)?).await?;
+        Ok(queued.membership(&pull.head_sha, &pull.base_branch))
+    }
+
     async fn enqueue(
         &self,
         repo: &GitHubRepository,

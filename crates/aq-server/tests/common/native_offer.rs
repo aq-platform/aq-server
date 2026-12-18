@@ -542,7 +542,22 @@ async fn setup_with(
             ([("X-AQ-Graph-API-Version", "1")], axum::Json(value))
         }
     }));
-    let app = app.route("/v1/workspaces/{workspace}/mutations", mutations);
+    let cross_edges = edges.clone();
+    let cross = axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+        let edge = json!({"id":body["operation_id"],"source":body["change"]["blocker_id"],
+            "target":body["task_id"],"edge_type":"blocks"});
+        cross_edges.lock().unwrap().push(edge);
+        std::future::ready((
+            [("X-AQ-Graph-API-Version", "1")],
+            axum::Json(json!({"edge_id":body["operation_id"],"version":"2"})),
+        ))
+    });
+    let app = app
+        .route("/v1/workspaces/{workspace}/mutations", mutations)
+        .route(
+            "/v1/workspaces/{workspace}/cross-project-dependencies",
+            cross,
+        );
     tasks.push(tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     }));

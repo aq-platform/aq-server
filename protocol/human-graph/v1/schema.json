@@ -4511,7 +4511,7 @@
       },
       "HumanListReason": {
         "type": "object",
-        "description": "The most important readiness reason of an open task: blockers_unsatisfied (count of unsatisfied prerequisites), a hierarchy code (count of such relationships), or the code of the first readiness reason (plus hold_reason for task_held).",
+        "description": "Current merge queue evidence for a held task or the most important readiness reason of an open task: blockers_unsatisfied (count of unsatisfied prerequisites), a hierarchy code (count of such relationships), or the code of the first readiness reason (plus hold_reason for task_held).",
         "properties": {
           "code": {
             "type": "string",
@@ -4519,6 +4519,11 @@
             "maxLength": 128
           },
           "count": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "valid_until_ms": {
+            "description": "Exclusive UTC epoch millisecond expiry of the merge_queued observation.",
             "type": "integer",
             "minimum": 1
           },

@@ -89,6 +89,8 @@ fn configure_routes(command: &mut CommandSpec) {
             | "task.route.clear"
             | "task.dependency.add"
             | "task.dependency.remove"
+            | "task.dependency.cross_project.add"
+            | "task.dependency.cross_project.remove"
             | "task.parent.set"
     ) {
         command.supervisor = Some(Route::action());
