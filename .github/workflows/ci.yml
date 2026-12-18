@@ -74,7 +74,13 @@ jobs:
       - name: Verify the pinned independent session contract
         run: python3 scripts/check-session-contract.py
       - name: Verify pinned aq-git sources and Docker build stages
-        run: python3 scripts/check-git-candidate.py --official
+        run: |
+          python3 scripts/check-git-candidate.py --official
+          python3 scripts/refresh-runtime-inputs.py stages --check
+      - name: Git runtime pin, refresh and image-driver tests (fixtures and mocked probes)
+        run: |
+          python3 scripts/test-git-candidate.py
+          python3 scripts/test-git-image-checks.py
       - name: Verify the pinned dashboard release and server image wiring
         run: |
           python3 scripts/check-dashboard-candidate.py
