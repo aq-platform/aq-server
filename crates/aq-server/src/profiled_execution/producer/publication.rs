@@ -261,7 +261,7 @@ pub(super) async fn publish(
         return Ok(Outcome::TaskBlocked(crate::task_workspace_resume::CHANGED));
     }
     #[cfg(feature = "project_environments")]
-    if built.workspace.read_only_git
+    if built.workspace.hosted_postgres
         && !crate::task_workspace_resume::hosted_template_ready(
             &mut *tx,
             node,

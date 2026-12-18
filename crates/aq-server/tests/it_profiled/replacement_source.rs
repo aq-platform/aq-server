@@ -323,7 +323,7 @@ async fn check_shared_source(
             .contains("shared source requires released predecessor")
     );
 }
-async fn close_never_granted(f: &profiled::Fixture, pool: &sqlx::PgPool, attempt: Uuid) {
+pub(crate) async fn close_never_granted(f: &profiled::Fixture, pool: &sqlx::PgPool, attempt: Uuid) {
     // 0095: a successor that was offered but never granted (valid never-granted
     // closure, no claim) no longer blocks the next successor of the same task.
     // Synthetic owner rows written with guards bypassed, as a closure would.

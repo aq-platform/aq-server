@@ -7,6 +7,7 @@ pub(crate) mod settings;
 
 pub(crate) mod delete;
 pub(crate) mod pause;
+pub(crate) mod submodules;
 pub(crate) mod workspace;
 use crate::{AppState, authz::RequireOwner, error::AppError};
 use axum::{
@@ -47,13 +48,17 @@ struct Page {
     limit: Option<u32>,
 }
 pub fn admin_routes() -> Router<AppState> {
-    let routes = Router::new().merge(workspace::owner_routes());
+    let routes = Router::new()
+        .merge(workspace::owner_routes())
+        .merge(submodules::owner_routes());
     #[cfg(feature = "project_environments")]
     let routes = routes.merge(desktop_pg::routes());
 
     let routes = routes.merge(pause::routes()).merge(delete::routes());
     #[cfg(feature = "research_loops")]
-    let routes = routes.merge(crate::profiled_execution::project_execution::admin_routes());
+    let routes = routes
+        .merge(crate::profiled_execution::project_execution::admin_routes())
+        .merge(crate::research::admin_routes());
     routes
         .route("/api/projects", get(list))
         .route("/api/projects/{id}", get(inspect).post(put))

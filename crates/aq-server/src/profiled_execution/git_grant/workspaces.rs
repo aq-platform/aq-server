@@ -10,10 +10,13 @@ use std::{
     time::Duration,
 };
 
+pub(crate) mod extensions;
+pub(crate) mod submodules;
+
 const MAX_WORKSPACES: usize = 16;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct Source {
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize)]
+pub(crate) struct Source {
     home_project_id: Uuid,
     task_id: Uuid,
     target_project_id: Uuid,
@@ -33,11 +36,15 @@ pub(crate) struct WorkspaceGrant {
     pub(crate) checkout_head: String,
     #[serde(flatten)]
     pub(crate) grant: GitGrant,
+    #[serde(flatten)]
+    pub(crate) extensions: extensions::Extensions,
 }
 
 #[derive(Serialize)]
 struct GrantList {
     workspaces: Vec<WorkspaceGrant>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    primary_lfs_v1: Option<extensions::Lfs>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     read_only_git: bool,
     services: Vec<Service>,
@@ -103,6 +110,7 @@ impl Frozen {
     fn into_wire(self) -> WorkspaceGrant {
         let s = self.source;
         WorkspaceGrant {
+            extensions: Default::default(),
             project_id: s.target_project_id,
             project_revision: s.project_revision as u64,
             binding_generation: s.binding_generation as u64,
@@ -126,6 +134,10 @@ impl Frozen {
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
         .route("/v1/git/grants/{attempt}/workspaces", get(list))
+        .route(
+            "/v1/git/grants/{attempt}/workspaces/lfs/{repository}/{digest}",
+            get(extensions::transfer),
+        )
         .route(
             "/v1/git/workspaces/{project}/{repository}/{*path}",
             any(proxy),
@@ -215,7 +227,8 @@ async fn checked_scope(
         if let Some(available) = available {
             services.retain(|service| available.iter().any(|a| a.as_str() == Some(service)));
         }
-        if read_only_git {
+        // Only the hosted project default adds PostgreSQL beyond the task's own services.
+        if read_only_git && scope.get("task_needs").is_some() {
             if !available.is_some_and(|services| services.iter().any(|s| s == "postgres")) {
                 return Err(stale());
             }
@@ -245,6 +258,7 @@ async fn list(
     headers: HeaderMap,
 ) -> Result<Json<GrantList>, AppError> {
     let node = crate::worker_api::authenticate_context(&state, &headers).await?;
+    extensions::verify_launch(&state, id, node.id()).await?;
     let pool = &state.store.pool;
     let mut tx = pool.begin().await.map_err(crate::error::db)?;
     crate::worker_api::lock_current_node(&mut tx, &node).await?;
@@ -253,6 +267,7 @@ async fn list(
         .map_err(crate::error::db)?
         .ok_or_else(unauthorized)?;
     let (sources, services, read_only_git) = checked_scope(&mut tx, id, &a).await?;
+    let plan = extensions::fence_locked(&state, &mut tx, id, node.id()).await?;
     let frozen = frozen_locked(&mut tx, id).await.map_err(crate::error::db)?;
     tx.commit().await.map_err(crate::error::db)?;
 
@@ -304,6 +319,9 @@ async fn list(
     if checked_scope(&mut tx, id, &a).await? != (sources.clone(), services.clone(), read_only_git) {
         return Err(stale());
     }
+    if extensions::fence_locked(&state, &mut tx, id, node.id()).await? != plan {
+        return Err(stale());
+    }
     for g in enrollments {
         record(&mut tx, id, &g).await.map_err(crate::error::db)?;
     }
@@ -316,17 +334,34 @@ async fn list(
         .map_err(crate::error::db)?
         .into_iter()
         .filter(|g| current.get(&g.source.target_project_id) == Some(&g.source))
-        .map(Frozen::into_wire)
+        .map(|g| {
+            let mut wire = g.into_wire();
+            wire.extensions = plan
+                .siblings
+                .get(&wire.project_id)
+                .cloned()
+                .unwrap_or_default();
+            wire
+        })
         .collect();
     tx.commit().await.map_err(crate::error::db)?;
-    Ok(Json(GrantList {
+    let response = GrantList {
+        primary_lfs_v1: plan.primary_lfs_v1,
         workspaces,
         read_only_git,
         services: services
             .into_iter()
             .map(|service| Service { service })
             .collect(),
-    }))
+    };
+    if serde_json::to_vec(&response)
+        .map_err(|_| AppError::Internal)?
+        .len()
+        > 32_768
+    {
+        return Err(stale());
+    }
+    Ok(Json(response))
 }
 
 fn git(state: &AppState) -> Result<SocketGit, AppError> {

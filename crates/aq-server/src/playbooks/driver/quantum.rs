@@ -136,6 +136,19 @@ impl Driver {
                 .collect_base_changes(&self.runtime, limits.announcements)
                 .await,
         );
+        #[cfg(feature = "research_loops")]
+        {
+            partial.defer(
+                "finishing research batches",
+                self.service.collect_research_batches(&self.runtime).await,
+            );
+            partial.defer(
+                "starting research rounds",
+                self.service
+                    .collect_round_started(&self.runtime, limits.announcements)
+                    .await,
+            );
+        }
         partial.defer(
             "running delivery operations",
             self.service

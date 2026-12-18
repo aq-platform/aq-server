@@ -289,6 +289,14 @@ pub(crate) async fn apply(
     tx.commit().await.map_err(db)?;
     Ok(receipt)
 }
+/// Fence a binding revision for a caller outside this module.
+pub(crate) async fn fence_binding(
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+    revision: u64,
+) -> Result<()> {
+    store::fence(tx, id, revision).await
+}
 async fn decide(
     State(s): State<AppState>,
     RequireOwner(actor): RequireOwner,
