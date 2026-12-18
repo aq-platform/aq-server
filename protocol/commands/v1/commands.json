@@ -17378,7 +17378,8 @@
       },
       "summary": "Completed-task durations and remaining story points across one project",
       "target": {
-        "rule": "own"
+        "param": "project_id",
+        "rule": "project"
       }
     },
     {
