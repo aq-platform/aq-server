@@ -25,7 +25,7 @@ pub async fn reconcile(state: &AppState, dry_run: bool) -> Result<Report> {
     if state
         .store
         .fixture_profile
-        .is_some_and(|version| version < 311)
+        .is_some_and(|version| version < 312)
     {
         return Ok(report);
     }

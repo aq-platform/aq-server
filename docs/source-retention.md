@@ -249,7 +249,7 @@ keeps input exports through execution, delivery and settlement; shared replaceme
 inputs wait for every consumer. Failed, unlinked offer exports use their existing
 orphan/owner release rules instead.
 
-Migration 0311 queues existing SQL-released exports and journals future releases.
+Migration 0312 queues existing SQL-released exports and journals future releases.
 `source_retention/gc/exports.rs::reconcile` drains eight due entries at startup
 and on each minute's GC tick. It takes the original export owner lock, rechecks
 consumer protection, waits for a completed central export operation, inspects

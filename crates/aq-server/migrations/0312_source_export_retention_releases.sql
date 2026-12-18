@@ -24,4 +24,4 @@ END $$;
 CREATE TRIGGER journal_source_export_retention_release AFTER UPDATE ON profiled_source_exports
  FOR EACH ROW WHEN (OLD.state<>'released' AND NEW.state='released')
  EXECUTE FUNCTION journal_source_export_retention_release();
-UPDATE meta SET value='311' WHERE key='state_format_version';
+UPDATE meta SET value='312' WHERE key='state_format_version';
