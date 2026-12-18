@@ -5,6 +5,7 @@ use aq_admission::transport::Renew;
 use aq_admission::{
     Digest, control::InitialGrantDelivery, startup::NativeOffer, transport::Prepare,
 };
+use aq_delivery::git_grant::fake::git;
 use aq_server::profiled_execution::renewal;
 use aq_server::{
     profiled_execution::initial_grant,
@@ -17,7 +18,6 @@ use axum::{
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::sync::Arc;
-use std::{path::Path, process::Command};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -624,29 +624,6 @@ async fn capacity_wait_counts_cached_objects_once_and_each_checkout_path() {
     );
 }
 
-fn git(path: &Path, args: &[&str]) -> String {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(path)
-        .args([
-            "-c",
-            "user.name=AQ Fixture",
-            "-c",
-            "user.email=fixture@example.invalid",
-            "-c",
-            "commit.gpgsign=false",
-        ])
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{args:?}: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout).unwrap().trim().to_owned()
-}
-
 fn repository_path(case: &Case) -> std::path::PathBuf {
     case.env
         .env
@@ -687,6 +664,8 @@ async fn returned_grant_replans_after_main_introduces_lfs_and_keeps_returned_wor
     )
     .unwrap();
     let asset = native_offer::lfs_fixture_bytes();
+    // The fixture writes the pointer directly. The shared Git helper ignores
+    // runner LFS filters so the merge can use that pointer without downloading.
     std::fs::write(
         dir.join("design/brand logo.bin"),
         format!(
