@@ -389,7 +389,7 @@ operation as `AQ-Operation`, `AQ-Attempt`, `AQ-Binding-Generation`, the range
 base as `AQ-Base`, the task ref and, for a primary with `environment_try`,
 the attempt's try ref. The import operation is created once per attempt,
 checkpoint operation and repository and recorded with the transfer, artifact
-handle, bundle size and digest (`lfs_checkpoint_imports`, migration 0320), so
+handle, bundle size and digest (`lfs_checkpoint_imports`, migration 0321), so
 a restart, a lost reply or a concurrent identical request resumes the same
 aq-git operation instead of starting another. Writable siblings that share
 one checkpoint operation get one import each, isolated by repository.
@@ -414,9 +414,28 @@ The retention sweep releases aq-git's transfer handle (`retention.release`
 of the transfer ID) once the checkpoint's custody receipt has finished and
 no live backup reference names it, and records `handle_released_at_ms`.
 A task branch that still points at the accepted head keeps its own LFS
-bytes in aq-git. Owner backups of a checkpoint receipt keep the L9a
-behaviour with the registered service: capture is refused with an
-actionable message, and inventory receipts are captured as before.
+bytes in aq-git.
+
+Owner backups (`POST /api/source-retention/lfs-backups`, unchanged) capture
+the custody receipt of an accepted range too. Its reference holds the
+import's transfer handle instead of creating its own: the sweep above keeps
+the handle while a live reference names the receipt, so the backup still
+restores after the receipt finished and every other consumer went. Capture
+and restore walk the range in aq-git (`inspect` for parents, `contains` to
+stop at the base's history, `lfs.inventory` per revision) until each
+receipt object is named by a revision, and read it with `lfs.read` under the
+transfer handle at that revision; restore verifies size and SHA-256 of the
+bytes independently. The reverted intermediate revision is restored this
+way. The capture transaction locks the receipt and the import, so a receipt
+that finishes, or a transfer that is released, while the capture runs is
+refused, never referenced. A replay of the capture operation, or a
+concurrent identical request, returns the recorded references; the same
+operation with another request, or the same backup and task under another
+operation, is 409. A capture interrupted before its references commit
+created nothing in aq-git and is retried as is. A checkpoint receipt
+without an accepted L9b import (the legacy exchange) is still refused with
+an actionable message. Once the final reference ends, the next sweep
+releases the transfer handle.
 
 ## Direct child mounts (Git submodules M7)
 

@@ -316,17 +316,18 @@ pub(crate) async fn collect(state: &AppState) -> Result<usize> {
     let rt = runtime(state)?;
     let pool = &state.store.pool;
     let now = u64::try_from((state.clock)().timestamp_millis()).unwrap_or(0) as i64;
-    // Git LFS L9b: incoming checkpoint artifacts aq-git no longer reads.
+    // A backup past its expiry no longer holds the bytes it referenced.
+    backup::expire(pool, now).await?;
+    // Only a registered aq-git creates a reference's own handle.
+    backup::release_pins(state, now).await?;
+    // Git LFS L9b: incoming checkpoint artifacts aq-git no longer reads, and
+    // transfer handles no live receipt or backup reference holds.
     if let Err(error) =
         crate::profiled_execution::git_grant::workspaces::extensions::checkpoint::exchange::sweep_staging(state)
             .await
     {
         tracing::warn!(?error, "LFS checkpoint staging release deferred");
     }
-    // A backup past its expiry no longer holds the bytes it referenced.
-    backup::expire(pool, now).await?;
-    // Only a registered aq-git creates a reference's own handle.
-    backup::release_pins(state, now).await?;
     // Asked once, and only when a batch awaits confirmation.
     let mut registered = None;
     let candidates: Vec<Uuid> = sqlx::query_scalar(&format!(

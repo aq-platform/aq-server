@@ -3,8 +3,10 @@
 //! followed by its revert) is staged as a Git bundle, negotiated and uploaded
 //! through the existing workspace grant routes, accepted by aq-git's verified
 //! candidate exchange and pushed under that exchange's scope. A clean client
-//! then restores both revisions with the upstream and the worker gone. No
-//! peer double is involved. CI runs this case by name in
+//! then restores both revisions with the upstream and the worker gone, and
+//! an owner backup of the range survives the end of its receipt and an
+//! aq-git restart until its final reference ends. No peer double is
+//! involved. CI runs this case by name in
 //! `tests/check-child-source-custody.sh` and fails if none ran.
 use super::*;
 
@@ -512,7 +514,122 @@ async fn lfs_checkpoint_range_is_staged_verified_pushed_and_restored_offline() {
         );
     }
     server.abort();
+
+    // An owner backup of the task's custody receipts references the
+    // accepted range under its transfer handle.
+    let task = f.actual.prepared.case.env.lineage.task_id;
+    let now = started.timestamp_millis();
+    let capture = |backup: Uuid, operation: Uuid| {
+        json!({"operation_id":operation,"backup_id":backup,"task_id":task,
+            "expires_at_ms":now + 3_600_000})
+    };
+    let backups = "/api/source-retention/lfs-backups";
+    let (backup, capture_op) = (Uuid::new_v4(), Uuid::new_v4());
+    let references = |backup: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_as::<_, (Uuid, String, Option<Uuid>)>(
+                "SELECT b.receipt_id,r.kind,b.pin_handle FROM lfs_backup_references b
+                 JOIN lfs_source_receipts r USING(receipt_id) WHERE b.backup_id=$1",
+            )
+            .bind(backup)
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    // An interrupted capture (aq-git down) records nothing, and is no 500.
     f.stop_git().await;
+    let (status, refused) = f.owner(backups, capture(backup, capture_op)).await;
+    assert!(
+        (status != 200 && status < 500) || status == 503,
+        "{status} {refused}"
+    );
+    assert!(references(backup).await.is_empty());
+    f.actual.process = spawn_git(&f.root, &f.actual.socket).await;
+    // Concurrent identical captures and a replay after a lost reply give
+    // one set of references.
+    let (first, concurrent) = tokio::join!(
+        f.owner(backups, capture(backup, capture_op)),
+        f.owner(backups, capture(backup, capture_op))
+    );
+    assert_eq!(first.0, 200, "{}", first.1);
+    assert_eq!(first, concurrent);
+    assert_eq!(f.owner(backups, capture(backup, capture_op)).await, first);
+    // The operation with another request, or the backup under another
+    // operation, is a conflict.
+    let (status, reply) = f.owner(backups, capture(Uuid::new_v4(), capture_op)).await;
+    assert_eq!(status, 409, "{reply}");
+    let (status, reply) = f.owner(backups, capture(backup, Uuid::new_v4())).await;
+    assert_eq!(status, 409, "{reply}");
+    let recorded = references(backup).await;
+    let checkpoint_receipt = recorded
+        .iter()
+        .find(|(_, kind, _)| kind == "checkpoint")
+        .expect("checkpoint receipt referenced");
+    assert_eq!(checkpoint_receipt.2, None, "range got a handle of its own");
+    let mut objects = vec![object(&f.asset), object(&second)];
+    objects.sort_by(|a, b| a["sha256"].as_str().cmp(&b["sha256"].as_str()));
+    let referenced = first.1["references"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["kind"] == "checkpoint")
+        .unwrap();
+    assert_eq!(
+        (
+            &referenced["base"],
+            &referenced["head"],
+            &referenced["objects"]
+        ),
+        (&json!(base), &json!(head), &json!(objects))
+    );
+
+    // The receipt finishes; the backup alone keeps the transfer and
+    // restores both revisions' bytes across an aq-git restart.
+    sqlx::query("UPDATE lfs_source_receipts SET released_at_ms=$2 WHERE task_id=$1")
+        .bind(task)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+    aq_server::test_support::lfs_collect(&state).await.unwrap();
+    assert_eq!(f.handle_state(transfer).await, "active");
+    f.restart_git().await;
+    let restore = format!("{backups}/{backup}/restore");
+    let (status, restored) = f.owner(&restore, json!({})).await;
+    assert_eq!(status, 200, "{restored}");
+    assert!(
+        restored["restored"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["kind"] == "checkpoint" && r["objects"] == json!(objects))
+    );
+    // The final reference ends: the sweep releases the transfer once, and a
+    // repeat changes nothing.
+    let release = format!("{backups}/{backup}/release");
+    assert_eq!(f.owner(&release, json!({})).await.0, 200);
+    aq_server::test_support::lfs_collect(&state).await.unwrap();
+    assert_eq!(f.handle_state(transfer).await, "released");
+    let released: Option<i64> = sqlx::query_scalar(
+        "SELECT handle_released_at_ms FROM lfs_checkpoint_imports WHERE import_operation_id=$1",
+    )
+    .bind(row.0)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(released.is_some());
+    aq_server::test_support::lfs_collect(&state).await.unwrap();
+    assert_eq!(f.owner(&release, json!({})).await.0, 200);
+    let (status, refused) = f.owner(&restore, json!({})).await;
+    assert_eq!(status, 404, "{refused}");
+
+    f.stop_git().await;
+    println!(
+        "LFS_REAL_CHECKPOINT_BACKUP backup={backup} references={} transfer_released=true",
+        recorded.len()
+    );
     println!(
         "LFS_REAL_CHECKPOINT repository={} base={base} intermediate={intermediate} head={head} transfer={transfer} import={} missing={} revisions={} objects={}",
         f.repo,

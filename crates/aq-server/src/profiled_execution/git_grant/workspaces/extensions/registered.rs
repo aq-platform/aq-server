@@ -364,6 +364,51 @@ pub(crate) async fn inventory(
     Ok((assets.inventory_digest, objects))
 }
 
+fn hex_oid(value: &Value) -> Option<String> {
+    let hex = value["hex"].as_str()?;
+    (value["algorithm"] == "sha1"
+        && hex.len() == 40
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+    .then(|| hex.to_owned())
+}
+
+/// The parents of one exact commit, from aq-git's `inspect` query.
+pub(crate) async fn parents(
+    state: &AppState,
+    repo: Repository,
+    commit: &str,
+) -> Result<Vec<String>, AppError> {
+    let info = query(state, repo, "inspect", json!({"oid":oid(commit)})).await?;
+    if info["oid"] != oid(commit) {
+        return Err(stale());
+    }
+    info["parents"]
+        .as_array()
+        .ok_or_else(stale)?
+        .iter()
+        .map(|parent| hex_oid(parent).ok_or_else(stale))
+        .collect()
+}
+
+/// Whether `ancestor` is `descendant` or one of its ancestors (`contains`).
+pub(crate) async fn contains(
+    state: &AppState,
+    repo: Repository,
+    ancestor: &str,
+    descendant: &str,
+) -> Result<bool, AppError> {
+    let answer = query(
+        state,
+        repo,
+        "contains",
+        json!({"ancestor":oid(ancestor),"descendant":oid(descendant)}),
+    )
+    .await?;
+    answer["contains"].as_bool().ok_or_else(stale)
+}
+
 /// Retain `head` under a new handle that a live `source` handle covers.
 /// Each consumer releases its own handle; a replay of `operation` returns
 /// the same handle. Nested gitlinks are refused by aq-git.
