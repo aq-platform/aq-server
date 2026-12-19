@@ -12,7 +12,7 @@
 //! | `/observation-limits` | the node observation limits: `{limits, revision}` | replace | |
 //! | `/node-limits` | the node limits (headroom, build-cache keys, deferral attention): `{limits, revision}` | replace | |
 //! | `/authoring-limits` | the playbook authoring limits (deadlines, turns, sizes, cases, runs kept): `{limits, revision}` | replace | |
-//! | `/source-retention-limits` | the source-retention byte limits (`max_staging_bytes`, `max_bundle_bytes`): `{limits, revision}` | replace | |
+//! | `/source-retention-limits` | the source-retention limits (`max_staging_bytes`, `max_bundle_bytes`, `gc_socket_deadline_ms`): `{limits, revision}` | replace | |
 //! | `/supervisor-document` | the project supervisor's role text: `{markdown, revision}`; empty means the compiled text | replace | |
 //! | `/delivery-document` | the delivery document: `{markdown, revision}` | replace | |
 //! | `/delivery-limits` | the delivery limits: `{limits, revision}` | replace | |
