@@ -301,17 +301,50 @@ def sandbox_socket():
         raise InputError(str(error)) from None
 
 
+def saved_config_digest(archive):
+    """The config digest of the single image in a `docker save` archive.
+
+    Podman names a loaded image by this digest. The build daemon's own image ID
+    is the manifest or index digest when it uses the containerd image store, so
+    the two IDs differ for the same image; the config digest is the identity
+    both daemons share.
+    """
+    try:
+        with tarfile.open(archive) as tar:
+            manifest = json.load(tar.extractfile("manifest.json"))
+            require(isinstance(manifest, list) and len(manifest) == 1,
+                    f"saved template holds {len(manifest) if isinstance(manifest, list) else 'no'} images, not one")
+            name = manifest[0].get("Config")
+            require(isinstance(name, str), "saved template manifest names no config")
+            member = tar.getmember(name)
+            require(member.isfile(), f"saved template config {name} is not a regular file")
+            digest = sha(tar.extractfile(member).read())
+    except (OSError, KeyError, ValueError, tarfile.TarError) as error:
+        raise InputError(f"unreadable saved template archive: {error}") from None
+    named = re.search(r"([0-9a-f]{64})(?:\.json)?$", name)
+    require(named is None or named[1] == digest,
+            f"saved template config {name} does not hash to its name (sha256:{digest})")
+    return "sha256:" + digest
+
+
 def transfer_template(session, tag, image):
-    """Copy the template to the dedicated sandbox daemon; it must arrive as the same image ID."""
+    """Copy the template to the dedicated sandbox daemon; it must arrive as the image that was saved.
+
+    Returns the template's identities: the build daemon's image ID, the saved
+    config digest and the sandbox daemon's image ID, which must equal the config digest.
+    """
     with tempfile.TemporaryDirectory(prefix="aq-checkpoint-template-") as directory:
         archive = Path(directory) / "template.tar"
         session.run(["docker", "save", "-o", str(archive), tag], label="save-template")
+        config = saved_config_digest(archive)
         session.sandbox_images.append(tag)
         session.run(session.sandbox("load", "-i", str(archive)), label="load-template")
     found = session.run(session.sandbox("image", "inspect", "--format", "{{.Id}}", tag),
                         label="inspect-sandbox-template").strip()
-    require(found.removeprefix("sha256:") == image.removeprefix("sha256:"),
-            "the sandbox daemon holds another template image")
+    found = "sha256:" + found.removeprefix("sha256:")
+    require(found == config, f"the sandbox daemon holds another template image: {found}, "
+                             f"the saved {image} has config {config}")
+    return {"host_image_id": image, "config_digest": config, "sandbox_image_id": found}
 
 
 def last_json(output, what):
@@ -343,7 +376,8 @@ def ci(evidence_dir):
                 "runtime identity names another worker candidate")
         record["identity"] = identity
         template_tag = session.host_images[TARGETS.index("checkpoint-template")]
-        transfer_template(session, template_tag, images["checkpoint-template"])
+        template = transfer_template(session, template_tag, images["checkpoint-template"])
+        record["sandbox_template"] = template
         record["template_launch"] = session.run(
             session.sandbox("run", "--rm", "--network", "none", "--entrypoint", "/bin/sh",
                             template_tag, "-c", TEMPLATE_CHECK),
@@ -358,7 +392,7 @@ def ci(evidence_dir):
             "--volume", f"{os.path.dirname(session.socket)}:{SANDBOX_MOUNT}",
             "--entrypoint", "python3", images["checkpoint-runtime"], "-I", "-B", PROBE, "check",
             "--sandbox-socket", f"{SANDBOX_MOUNT}/{os.path.basename(session.socket)}",
-            "--template", images["checkpoint-template"]], label="runtime-probe", check=False, timeout=1800)
+            "--template", template["sandbox_image_id"]], label="runtime-probe", check=False, timeout=1800)
         probe = last_json(output, "runtime probe")
         record["probe"] = probe
         require(session.commands[-1]["exit_code"] == 0 and probe.get("status") == "passed",
@@ -401,7 +435,8 @@ def main(argv=None):
         else:
             evidence = os.environ.get("AQ_CHECKPOINT_EVIDENCE_DIR") or tempfile.mkdtemp(prefix="aq-checkpoint-evidence-")
             result = ci(evidence)
-            result = {"status": result["status"], "images": result["images"], "evidence": evidence}
+            result = {"status": result["status"], "images": result["images"],
+                      "sandbox_template": result["sandbox_template"], "evidence": evidence}
     except InputError as error:
         print(f"checkpoint runtime: {error}", file=sys.stderr)
         return 1

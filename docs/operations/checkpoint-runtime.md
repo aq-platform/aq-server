@@ -92,7 +92,12 @@ AQ_CHECKPOINT_EVIDENCE_DIR=/tmp/checkpoint-evidence python3 scripts/checkpoint-r
 2. Check the dedicated daemon is rootless with systemd cgroup v2.
 3. Build both targets.
 4. Require that the runtime's recorded identity names the pinned worker.
-5. Save the template and load it on the sandbox daemon by image ID.
+5. Save the template and load it on the sandbox daemon. The template's
+   identity is the config digest in the saved archive. Podman names the
+   loaded image by that digest. A build daemon that uses the containerd
+   image store names the same image by its manifest digest instead, so the
+   two image IDs differ. The sandbox image ID must equal the config digest.
+   That digest, not the build daemon's ID, goes to the probe and to X7.
 6. Launch the template there with `--network none`. It checks the Claude
    fixture version, Python, curl, Bash and tmux.
 7. Launch the runtime on the build daemon with `--read-only`,
@@ -131,15 +136,20 @@ It fails, with the reason in the evidence, on any of these:
 ## Consuming it in X7
 
 Take the image IDs and installed digests from the evidence of the run you
-rely on: `images.checkpoint-runtime`, `images.checkpoint-template`, and the
-`identity` and `probe` sections. Rebuilt binaries have new digests. Configure
-the node for the ordinary managed checkpoint path:
+rely on: `images.checkpoint-runtime` (build daemon ID),
+`sandbox_template.sandbox_image_id` (the template's ID on the sandbox daemon,
+equal to `sandbox_template.config_digest`), and the `identity` and `probe`
+sections. `images.checkpoint-template` is the build daemon's ID for the
+template; it can be a manifest digest that the sandbox daemon does not use.
+Rebuilt binaries have new digests. Configure the node for the ordinary
+managed checkpoint path:
 
 - Executor `claude-docker-local-result-local-v1`. Host `helper` is
   `/usr/local/bin/aq-session-host` and `tmux` is `/usr/local/bin/tmux`, each
   pinned by the digest in the identity record. Set
-  `claude_executable: /opt/aq/bin/claude` and `template` to the template image
-  ID, which must also appear in `docker_local.templates`.
+  `claude_executable: /opt/aq/bin/claude` and `template` to
+  `sandbox_template.sandbox_image_id`, which must also appear in
+  `docker_local.templates`.
 - Leave `agent_channel` at its default, which is required.
 - Omit `node_git` and disable direct workspace push on the binding (managed
   bundle path).

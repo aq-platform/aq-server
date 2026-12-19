@@ -353,18 +353,36 @@ class Identity(unittest.TestCase):
             probe.identities(self.layout)
 
 
+CONFIG = b'{"architecture":"amd64","config":{"Labels":{"fixture":"checkpoint-template"}}}'
+
+
+def save_archive(path, entries, files):
+    """A `docker save` archive: manifest.json and the named blobs."""
+    with tarfile.open(path, "w") as tar:
+        for name, data in {"manifest.json": json.dumps(entries).encode(), **files}.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+
+
 FAKE_DOCKER = r"""#!/usr/bin/env python3
-import json, os, sys
+import hashlib, io, json, os, sys, tarfile
 args = sys.argv[1:]
 with open(os.environ["FAKE_DOCKER_LOG"], "a") as log:
     log.write(json.dumps(args) + "\n")
-if args[:1] == ["--host"]:
+sandbox = args[:1] == ["--host"]
+if sandbox:
     args = args[2:]
 fail = os.environ.get("FAKE_DOCKER_FAIL", "")
 if fail and fail in " ".join(args):
     print("simulated failure", file=sys.stderr)
     sys.exit(1)
-if args[:2] == ["image", "inspect"]:
+config = os.environ["FAKE_CONFIG"].encode()
+if args[:2] == ["image", "inspect"] and sandbox:
+    # Podman names a loaded image by its config digest.
+    print(os.environ.get("FAKE_SANDBOX_ID") or "sha256:" + hashlib.sha256(config).hexdigest())
+elif args[:2] == ["image", "inspect"]:
+    # A containerd-store build daemon names an image by its manifest digest.
     image = args[-1]
     print(image if image.startswith("sha256:") else "sha256:" + ("b" if "template" in image else "a") * 64)
 elif args[:1] == ["run"] and "cat" in args:
@@ -372,8 +390,45 @@ elif args[:1] == ["run"] and "cat" in args:
 elif args[:1] == ["run"] and "check" in args:
     print(json.dumps({"status": "passed"}))
 elif args[:1] == ["save"]:
-    open(args[args.index("-o") + 1], "wb").write(b"tar")
+    blob = "blobs/sha256/" + hashlib.sha256(config).hexdigest()
+    with tarfile.open(args[args.index("-o") + 1], "w") as tar:
+        for name, data in (("manifest.json", json.dumps([{"Config": blob, "RepoTags": [args[-1]]}]).encode()),
+                           (blob, config)):
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
 """
+
+
+class SavedTemplate(unittest.TestCase):
+    """The template's shared identity is the config digest of the saved archive."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="aq-cp-save-")
+        self.addCleanup(temp.cleanup)
+        self.archive = Path(temp.name) / "template.tar"
+        self.digest = sha(CONFIG)
+
+    def test_oci_and_legacy_layouts_name_the_config_digest(self):
+        for name in ("blobs/sha256/" + self.digest, self.digest + ".json"):
+            save_archive(self.archive, [{"Config": name, "RepoTags": ["t:candidate"]}], {name: CONFIG})
+            self.assertEqual(driver.saved_config_digest(self.archive), "sha256:" + self.digest)
+
+    def test_tampered_missing_or_ambiguous_archives_refuse(self):
+        name = "blobs/sha256/" + self.digest
+        cases = {
+            "does not hash to its name": ([{"Config": name}], {name: CONFIG + b" "}),
+            "unreadable saved template archive": ([{"Config": name}], {}),
+            "holds 2 images, not one": ([{"Config": name}, {"Config": name}], {name: CONFIG}),
+            "names no config": ([{}], {name: CONFIG}),
+        }
+        for message, (entries, files) in cases.items():
+            save_archive(self.archive, entries, files)
+            with self.assertRaisesRegex(driver.InputError, message):
+                driver.saved_config_digest(self.archive)
+        self.archive.write_bytes(b"not a tar")
+        with self.assertRaisesRegex(driver.InputError, "unreadable saved template archive"):
+            driver.saved_config_digest(self.archive)
 
 
 class Ci(unittest.TestCase):
@@ -391,7 +446,7 @@ class Ci(unittest.TestCase):
         candidate = json.loads((ROOT / driver.CANDIDATE).read_text())
         identity = {"worker": {key: candidate[key] for key in ("source_revision", "version", "archive_sha256")}}
         self.env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "FAKE_DOCKER_LOG": str(self.log),
-                    "FAKE_IDENTITY": json.dumps(identity)}
+                    "FAKE_IDENTITY": json.dumps(identity), "FAKE_CONFIG": CONFIG.decode()}
         self.sandbox = {"socket": str(self.temp / "podman.sock"), "uid": os.getuid()}
         self.saved = (driver.sandbox_socket, dict(os.environ))
         driver.sandbox_socket = lambda: self.sandbox
@@ -421,6 +476,21 @@ class Ci(unittest.TestCase):
         self.assertTrue(any(c[2:3] == ["rmi"] for c in calls), "sandbox template removed")
         evidence = json.loads((self.temp / "evidence/checkpoint-runtime.json").read_text())
         self.assertEqual(evidence["status"], "passed")
+        # The build daemon's ID (a containerd-store manifest digest) differs from the
+        # config digest the sandbox daemon uses; the probe checks the sandbox's ID.
+        config = "sha256:" + sha(CONFIG)
+        self.assertEqual(evidence["sandbox_template"], {"host_image_id": "sha256:" + "b" * 64,
+                                                        "config_digest": config, "sandbox_image_id": config})
+        self.assertEqual(probe_run[probe_run.index("--template") + 1], config)
+
+    def test_sandbox_holding_another_template_fails_and_cleans_up(self):
+        os.environ["FAKE_SANDBOX_ID"] = "sha256:" + "c" * 64
+        with self.assertRaisesRegex(driver.InputError, "sandbox daemon holds another template image: sha256:c"):
+            driver.ci(self.temp / "evidence")
+        calls = self.calls()
+        self.assertFalse(any(c[2:3] == ["run"] or (c[:1] == ["run"] and "check" in c) for c in calls))
+        self.assertTrue(any(c[2:3] == ["rmi"] for c in calls), "sandbox template removed")
+        self.assertTrue(any(c[:1] == ["rmi"] for c in calls), "host images removed")
 
     def test_failed_probe_fails_clearly_and_still_cleans_up(self):
         os.environ["FAKE_DOCKER_FAIL"] = "check --sandbox-socket"
