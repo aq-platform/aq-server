@@ -385,6 +385,23 @@ async fn a_task_whose_role_is_disabled_gets_no_offer_and_other_work_is_offered()
     assert_eq!(status, 200, "{body}");
     assert_eq!(offered_tasks(&body), [second], "{body}");
 }
+/// P64: the work view shows the task's latest poll decision with its cause.
+#[tokio::test]
+async fn the_work_view_shows_the_latest_poll_decision_and_its_cause() {
+    let c = setup().await;
+    let task = c.env.lineage.task_id;
+    assert!(work(&c, task).await.get("poll_decision").is_none());
+    let now = (c.env.env.state.clock)().timestamp_millis();
+    let refused = (Some(task), "composition_refused", Some("node_not_eligible"));
+    aq_server::test_support::write_scheduling_decisions(&c.env.env.pool, &[refused], now)
+        .await
+        .unwrap();
+    assert_eq!(
+        work(&c, task).await["poll_decision"],
+        serde_json::json!({"decision":"composition_refused","cause":"node_not_eligible",
+            "observed_at_ms":now}),
+    );
+}
 /// The same task is offered when its role is enabled, and a role that does
 /// not exist holds it as a disabled one does.
 #[tokio::test]

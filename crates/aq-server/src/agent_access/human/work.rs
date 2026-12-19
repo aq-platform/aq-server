@@ -519,6 +519,9 @@ impl TaskWork<'_> {
                 };
             readiness["reasons"] = json!([reason]);
         }
+        if open && let Some(decision) = super::admission::latest_decision(s, pool, id).await? {
+            readiness["poll_decision"] = json!(decision);
+        }
         if open
             && supervised_recovery_available
             && let Some(recovery) = aq_human_work::recovery::read(pool, p, id, now_ms, &readiness)

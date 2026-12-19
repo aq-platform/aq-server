@@ -1,20 +1,22 @@
 WITH input AS MATERIALIZED (
     SELECT * FROM jsonb_to_recordset($1) AS x(
-        operation_id UUID, task_id UUID, reason TEXT, observed_at_ms BIGINT, assembly JSONB,
+        operation_id UUID, task_id UUID, reason TEXT, cause TEXT, observed_at_ms BIGINT, assembly JSONB,
         attempt_id UUID, generation BIGINT, eligible_at_ms BIGINT, claimed_at_ms BIGINT
     )
 ), observed AS MATERIALIZED (
     -- One observation per poll, task and reason, as each poll decides once.
     SELECT DISTINCT ON (operation_id, task_id, reason)
            operation_id, coalesce(task_id, '00000000-0000-0000-0000-000000000000') AS task_id,
-           reason, observed_at_ms, observed_at_ms / 60000 * 60000 AS minute_ms, assembly
+           reason, coalesce(cause, '') AS cause, observed_at_ms,
+           observed_at_ms / 60000 * 60000 AS minute_ms, assembly
     FROM input
     WHERE operation_id IS NOT NULL AND observed_at_ms >= $2
     ORDER BY operation_id, task_id, reason, observed_at_ms
 ), expired_decisions AS (
     -- A row seen again in this batch is updated below, never deleted.
     DELETE FROM performance_scheduling_decisions
-    WHERE last_seen_at_ms < $2 AND (task_id, reason) NOT IN (SELECT task_id, reason FROM observed)
+    WHERE last_seen_at_ms < $2
+      AND (task_id, reason, cause) NOT IN (SELECT task_id, reason, cause FROM observed)
 ), expired_counts AS (
     DELETE FROM performance_scheduling_minute WHERE minute_ms < $2
 ), expired_examples AS (
@@ -22,12 +24,12 @@ WITH input AS MATERIALIZED (
 ), expired_timings AS (
     DELETE FROM performance_scheduling_timings WHERE claimed_at_ms < $2
 ), decisions AS (
-    -- One row per task and reason: a repeat counts and moves its last-seen time.
+    -- One row per task, reason and cause: a repeat counts and moves its last-seen time.
     INSERT INTO performance_scheduling_decisions AS d
-        (task_id, reason, count, first_seen_at_ms, last_seen_at_ms)
-    SELECT task_id, reason, count(*), min(observed_at_ms), max(observed_at_ms)
-    FROM observed GROUP BY task_id, reason
-    ON CONFLICT (task_id, reason) DO UPDATE
+        (task_id, reason, cause, count, first_seen_at_ms, last_seen_at_ms)
+    SELECT task_id, reason, cause, count(*), min(observed_at_ms), max(observed_at_ms)
+    FROM observed GROUP BY task_id, reason, cause
+    ON CONFLICT (task_id, reason, cause) DO UPDATE
     SET count = d.count + excluded.count,
         first_seen_at_ms = least(d.first_seen_at_ms, excluded.first_seen_at_ms),
         last_seen_at_ms = greatest(d.last_seen_at_ms, excluded.last_seen_at_ms)

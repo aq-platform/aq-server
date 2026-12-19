@@ -676,7 +676,7 @@ async fn scheduling_observations_keep_poll_units_and_distinct_task_ids_in_one_mi
         (Uuid::nil(), 1, NOW + 3, NOW + 3),
         (Uuid::new_v4(), 5, NOW - 3 * MINUTE, NOW - MINUTE),
     ] {
-        sqlx::query("INSERT INTO performance_scheduling_decisions(task_id,reason,count,first_seen_at_ms,last_seen_at_ms) VALUES($1,'project_node_ineligible',$2,$3,$4)")
+        sqlx::query("INSERT INTO performance_scheduling_decisions(task_id,reason,cause,count,first_seen_at_ms,last_seen_at_ms) VALUES($1,'project_node_ineligible','',$2,$3,$4)")
             .bind(task).bind(count).bind(first).bind(last).execute(&pool).await.unwrap();
     }
     let sources = store::gather(&pool, NOW + 10, &Default::default(), worker_scope())
