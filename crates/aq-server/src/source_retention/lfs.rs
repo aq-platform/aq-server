@@ -9,6 +9,12 @@
 //! consumers of shared bytes: an object is released only when no unreleased
 //! receipt in its repository names it, and a release is recorded before the
 //! peer call and replayed with the same operation until confirmed.
+//!
+//! The registered aq-git service keeps LFS bytes while a live retention
+//! handle covers a revision that names them; it has no per-object release.
+//! There the sweep confirms a release by asking aq-git to delete the bytes
+//! no live handle covers (`maintenance` with `kind: "lfs"`). Bytes another
+//! consumer's handle still covers stay central.
 use super::*;
 use aq_delivery::offer_source::lfs::ObjectId;
 
@@ -312,6 +318,10 @@ pub(crate) async fn collect(state: &AppState) -> Result<usize> {
     let now = u64::try_from((state.clock)().timestamp_millis()).unwrap_or(0) as i64;
     // A backup past its expiry no longer holds the bytes it referenced.
     backup::expire(pool, now).await?;
+    // Only a registered aq-git creates a reference's own handle.
+    backup::release_pins(state, now).await?;
+    // Asked once, and only when a batch awaits confirmation.
+    let mut registered = None;
     let candidates: Vec<Uuid> = sqlx::query_scalar(&format!(
         "SELECT DISTINCT o.repository_id FROM lfs_source_objects o JOIN lfs_source_receipts r USING(receipt_id)
          WHERE r.released_at_ms IS NOT NULL AND NOT {HELD}
@@ -367,15 +377,30 @@ pub(crate) async fn collect(state: &AppState) -> Result<usize> {
                 id: repository,
                 generation: generation as u64,
             };
-            if aq_delivery::offer_source::lfs::release(
-                &rt.config.git_socket,
-                repo,
-                operation,
-                &objects,
-            )
-            .await
-            .is_err()
-            {
+            let is_registered = match registered {
+                Some(known) => known,
+                None => *registered.insert(
+                    crate::profiled_execution::git_grant::workspaces::extensions::registered::available(state)
+                        .await,
+                ),
+            };
+            let confirmed = if is_registered {
+                crate::profiled_execution::git_grant::workspaces::extensions::registered::sweep(
+                    state, repo, operation,
+                )
+                .await
+                .is_ok()
+            } else {
+                aq_delivery::offer_source::lfs::release(
+                    &rt.config.git_socket,
+                    repo,
+                    operation,
+                    &objects,
+                )
+                .await
+                .is_ok()
+            };
+            if !confirmed {
                 tracing::warn!(%repository, %operation, "central LFS release deferred");
                 continue;
             }

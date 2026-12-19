@@ -183,6 +183,14 @@ impl RetentionPeer {
             let mut line = String::new();
             stream.read_line(&mut line).await.unwrap();
             let req: Value = serde_json::from_str(&line).unwrap();
+            if req["operation"] == "capabilities" {
+                // A legacy peer: no registered LFS source protocol.
+                let reply = json!({"protocol_version":1,"request_id":req["request_id"],"ok":true,"result":{}});
+                let mut bytes = serde_json::to_vec(&reply).unwrap();
+                bytes.push(b'\n');
+                stream.get_mut().write_all(&bytes).await.unwrap();
+                continue;
+            }
             self.requests.lock().unwrap().push(req.clone());
             if req["operation"] == "source.lfs_release" {
                 let reply = json!({"protocol_version":1,"request_id":req["request_id"],"ok":true,

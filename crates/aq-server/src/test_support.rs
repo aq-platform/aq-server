@@ -37,6 +37,21 @@ pub async fn lfs_require_pushed(
     .await
 }
 
+/// Record one custody receipt per inventory the attempt's plan admitted, as
+/// the terminal result owner does before acknowledging the parent.
+#[cfg(feature = "test-support")]
+pub async fn lfs_retain_inventories(
+    state: &crate::AppState,
+    attempt: Uuid,
+) -> Result<(), crate::error::AppError> {
+    let mut db = state.store.pool.acquire().await.map_err(crate::error::db)?;
+    let plan =
+        crate::profiled_execution::git_grant::workspaces::extensions::stored(&mut db, attempt)
+            .await?;
+    drop(db);
+    plan.retain_inventories(state, attempt).await
+}
+
 /// One central LFS release pass of the source-retention sweep.
 #[cfg(feature = "test-support")]
 pub async fn lfs_collect(state: &crate::AppState) -> Result<usize, crate::error::AppError> {

@@ -564,3 +564,6 @@ mod worker_refresh_assembly;
 
 #[path = "actual_git/sibling_bundle.rs"]
 mod sibling_bundle;
+
+#[path = "actual_git/lfs_assets.rs"]
+mod lfs_assets;
