@@ -335,6 +335,39 @@ async fn changed_router_inputs_refresh_once_before_the_first_attempt() {
     assert_eq!(history(&c).await, [None]);
 }
 
+/// Slot two's own replacement assessment releases the predecessor after placement.
+/// Publishing the first route would let the next poll invalidate a live offer.
+#[tokio::test]
+async fn a_replacement_waits_for_rerouting_after_releasing_its_predecessor() {
+    use super::node_slots;
+    use crate::common::native_offer::{assembled_in_slot, fail};
+
+    let mut c = setup().await;
+    on_the_router(&mut c).await;
+    routing(&c, true).await;
+    route(&c, "standard-high", &[]);
+    node_slots::register(&c, 2, None).await;
+    let first = node_slots::offered(&c, 1).await;
+    fail(&c, first.offered.offer.binding.attempt_id).await;
+
+    assert!(node_slots::poll_slot(&c, 2).await.is_empty());
+    assembled_in_slot(&c, 2).await;
+    assert_eq!(attempts(&c).await, 1);
+    assert_eq!(history(&c).await, [None]);
+    assert_eq!(stored_route(&c), None);
+    assert_eq!((skips(&c).await, holds(&c).await), (0, 0));
+
+    route(&c, "standard-high", &[]);
+    c.metadata.lock().unwrap()["aq:route"]["a"] = json!(1);
+    let next = node_slots::offered(&c, 2).await;
+    assert_eq!(
+        next.offered.offer.manifest.bindings.task_id,
+        c.env.lineage.task_id
+    );
+    assert_eq!(attempts(&c).await, 2);
+    assert_eq!(history(&c).await, [None]);
+}
+
 /// A router route is for the attempts the task had when it was written. After a later
 /// attempt ended, the task is routed again: a failure may change the level.
 #[tokio::test]

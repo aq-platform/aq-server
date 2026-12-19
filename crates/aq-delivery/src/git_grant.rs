@@ -1099,6 +1099,54 @@ where
     }
 }
 
+/// The trusted central update of a task ref to a commit already in central
+/// custody: a receive-pack of an empty pack whose scope headers name an
+/// accepted `artifact.import` receipt for exactly `(base, new)`. aq-git's
+/// pre-receive hook checks that receipt, and Git's old-value check is the
+/// lease. Returns the report-status text; the caller checks the ref itself.
+pub(crate) async fn push_accepted(
+    socket: &Path,
+    repo: &GitTarget,
+    (task_ref, old, new): (&str, &str, &str),
+    (base, import, scope): (&str, Uuid, Uuid),
+    max_push_bytes: u64,
+) -> Result<String, Refusal> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let body = crate::commands::empty_push(task_ref, old, new);
+    let request = Request::post(format!("/{}/git-receive-pack", repo.repository_id))
+        .header(header::HOST, "aq-git")
+        .header(
+            header::CONTENT_TYPE,
+            "application/x-git-receive-pack-request",
+        )
+        .header("aq-repository", repo.repository_id.to_string())
+        .header("aq-base", base)
+        .header("aq-task-ref", task_ref)
+        .header("aq-max-push-bytes", max_push_bytes.to_string())
+        .header("aq-operation", import.to_string())
+        .header(ATTEMPT_HEADER, scope.to_string())
+        .header("aq-binding-generation", repo.binding_generation.to_string())
+        .body(http_body_util::Full::new(Bytes::from(body)))
+        .map_err(|_| Refusal::BadRequest("invalid git request"))?;
+    let response = exchange(socket, request, deadline).await?;
+    let ok = response.status().is_success();
+    let bytes = tokio::time::timeout_at(deadline, response.into_body().collect())
+        .await
+        .map_err(|_| Refusal::Unavailable)?
+        .map_err(|_| Refusal::Unavailable)?
+        .to_bytes();
+    // Report-status lines are short and fixed; keep them bounded and printable.
+    let text: String = String::from_utf8_lossy(&bytes)
+        .chars()
+        .filter(|c| !c.is_control() || *c == '\n')
+        .take(512)
+        .collect();
+    if !ok {
+        return Err(Refusal::Unavailable);
+    }
+    Ok(text)
+}
+
 async fn exchange<B>(
     socket: &Path,
     request: Request<B>,

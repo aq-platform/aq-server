@@ -1494,12 +1494,12 @@ async fn offers(
         let mut workspace =
             crate::task_workspace_resume::scope_at_poll(state, policy.project_id, task.task_id)
                 .await?;
-        let node = ready
+        let item = ready
             .items
             .iter()
             .find(|r| r.revision == task)
-            .map(|r| &r.node)
             .ok_or_else(|| refused("ready task metadata missing"))?;
+        let node = &item.node;
         let metadata = node["metadata"].clone();
         let requested_branches = super::super::git_grant::history::requests_branches(node);
         // A legacy poll is a local skip, so another worker can pick up the task.
@@ -1705,14 +1705,7 @@ async fn offers(
             now(state)?,
         )
         .map_err(|_| refused("captured read provenance"))?;
-        let original_ready_node = canonical(
-            &ready
-                .items
-                .iter()
-                .find(|r| r.revision == task)
-                .ok_or_else(|| refused("ready task missing from page"))?
-                .node,
-        )?;
+        let original_ready_node = canonical(node)?;
         claim.stage("initial selection");
         let decision =
             on_heap(|| selection(state, &task, &compiled, replacement.as_ref(), &[])).await?;
@@ -1757,6 +1750,21 @@ async fn offers(
                     continue;
                 }
                 result => result?,
+            }
+            // This poll or another may have released the predecessor since placement.
+            // Let routing refresh the task before publishing an offer pinned to its revision.
+            if route.is_some_and(|r| r.can_refresh()) {
+                let placement = on_heap(|| {
+                    crate::routing::placements(state, &record, std::slice::from_ref(item))
+                })
+                .await?;
+                if matches!(
+                    placement.get(&task.task_id),
+                    Some(Placement::Wait | Placement::Reroute)
+                ) {
+                    skipped.insert(task.task_id);
+                    continue;
+                }
             }
             if replacement.needs_release {
                 tracing::info!(
