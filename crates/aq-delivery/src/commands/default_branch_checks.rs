@@ -41,7 +41,9 @@ pub enum ObserveError {
 
 impl Delivery {
     /// Read through the App, record the observation, and roll per-project history.
-    /// A forge failure records nothing; the next sync can try again.
+    /// A forge failure records nothing; the next sync can try again. It is
+    /// [`DeliveryError::Forge`] with GitHub's class and sanitized reason, never
+    /// aq-git transport: this read makes no aq-git call.
     pub async fn observe_default_branch(
         &self,
         pool: &PgPool,
@@ -53,8 +55,13 @@ impl Delivery {
             .github
             .default_branch_checks(&target.github, &target.default_branch)
             .await
+<<<<<<< HEAD
             .map_err(ObserveError::Forge)?;
         Ok(record(pool, project, &read, now).await?)
+=======
+            .map_err(|error| DeliveryError::forge(&error))?;
+        record(pool, project, &read, now).await
+>>>>>>> refs/remotes/central/main
     }
 }
 
@@ -100,6 +107,7 @@ pub async fn record(
 }
 
 #[cfg(test)]
+<<<<<<< HEAD
 mod tests {
     use super::*;
     use crate::commands::GitTarget;
@@ -139,3 +147,6 @@ mod tests {
         assert!(!message.contains("aq-git"), "{message}");
     }
 }
+=======
+mod tests;
+>>>>>>> refs/remotes/central/main

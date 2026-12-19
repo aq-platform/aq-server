@@ -212,8 +212,10 @@ async fn a_queued_redispatch_gets_its_publication_past_results_that_cannot_be_an
             .await
             .unwrap();
     let (project, report) = (r.original.project_id, r.original.result_id);
-    let id = publication::identity(&pool, project, report, &revision, Uuid::from_u128(1));
+    let mut conn = pool.acquire().await.unwrap();
+    let id = publication::identity(&mut conn, project, report, &revision, Uuid::from_u128(1));
     let id = id.await.unwrap();
+    drop(conn);
     let operation = Uuid::new_v4();
     let authorize =
         |operation| publication::authorize_redispatch(&pool, &id, operation, r.h.f.actor);

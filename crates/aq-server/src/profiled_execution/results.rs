@@ -136,8 +136,57 @@ pub async fn record_pushed(
     )
     .await?;
     super::git_grant::confirm(state, node.id(), report, headers).await?;
+    pin_candidate(state, report, headers).await?;
     record(state, node, report).await
 }
+/// Git submodules M9b: before a successful result of a parent whose plan
+/// sealed a pin transition is recorded, create (or replay) the trusted
+/// aq-git candidate from its transport source: the confirmed pushed head,
+/// the retained source, or the parent commit itself when nothing changed.
+/// The result is then recorded with the candidate as its delivery head.
+async fn pin_candidate(
+    state: &AppState,
+    report: &ResultReport,
+    headers: &axum::http::HeaderMap,
+) -> Result<(), AppError> {
+    use aq_delivery::git_grant::Pushed;
+    if !matches!(
+        report.outcome,
+        aq_admission::transport::ProcessOutcome::Success
+    ) {
+        return Ok(());
+    }
+    use super::git_grant::workspaces::submodules::pin_update::candidate::{Source, prepare};
+    // `None`: the worker changed nothing; `Some(None)`: a named source is not retained.
+    let head: Option<Option<String>> = match Pushed::from_headers(headers) {
+        Ok(Some(Pushed::At(at))) => Some(Some(at.head)),
+        Ok(Some(Pushed::Conflict)) => return Ok(()),
+        Ok(None) if !report.source_receipt_ids.is_empty() => Some(
+            sqlx::query_scalar(
+                "SELECT receipt#>>'{source,hex}' FROM source_transfers
+                 WHERE import_operation_id=ANY($1) AND attempt_id=$2 AND state='retained'
+                 ORDER BY array_position($1,import_operation_id) LIMIT 1",
+            )
+            .bind(&report.source_receipt_ids)
+            .bind(report.binding.attempt_id)
+            .fetch_optional(&state.store.pool)
+            .await
+            .map_err(db)?
+            .flatten(),
+        ),
+        Ok(None) => None,
+        Err(_) => return Err(AppError::BadRequest("invalid pushed ref headers".into())),
+    };
+    let source = match &head {
+        Some(Some(head)) => Source::Head(head),
+        Some(None) => Source::Unretained,
+        None => Source::Unchanged,
+    };
+    prepare(state, report.binding.attempt_id, report.report_id, source)
+        .await
+        .map(|_| ())
+}
+use super::git_grant::workspaces::submodules::pin_update::candidate::bind_locked as pin_bind_locked;
 async fn record_only(
     state: &AppState,
     node: &AuthenticatedNode,
@@ -212,6 +261,7 @@ async fn record_only(
             crate::task_workspace_resume::checkpoint_required(&mut tx, binding.attempt_id).await?;
         if !checkpoint {
             retained_source::bind_locked(&mut tx, report, &spec).await?;
+            pin_bind_locked(&mut tx, state, report.report_id).await?;
         }
         tx.commit().await.map_err(db)?;
         return Ok((receipt, checkpoint));
@@ -302,6 +352,7 @@ async fn record_only(
         && super::settlement::settle_workspace_checkpoint_locked(&mut tx, &receipt).await?;
     if !checkpoint {
         retained_source::bind_locked(&mut tx, report, &spec).await?;
+        pin_bind_locked(&mut tx, state, report.report_id).await?;
     }
     tx.commit().await.map_err(db)?;
     Ok((receipt, checkpoint))

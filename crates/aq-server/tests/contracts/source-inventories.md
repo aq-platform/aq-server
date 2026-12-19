@@ -501,10 +501,35 @@ trusted worker (aq-node-git `pin_update`) applies
 receipts and replays an interrupted update once against the actual old pin.
 
 Result and final checks: when the plan has children, an acknowledged parent
-result may change a gitlink only by exactly the sealed A -> C transition with
-unchanged `.gitmodules`, or by adopting protected main's own value. Any other
-pin edit (including adding or removing a gitlink) refuses the result with the
-path, both values and the next action, and keeps the pushed task branch.
+result may change a gitlink only by adopting protected main's own value. A
+pushed source never carries a pin change, not even the sealed A -> C (aq-git's
+Git HTTP `pre-receive`, `artifact.import`, checkpoints and try refs refuse it
+too). Any pin edit (including adding or removing a gitlink) refuses the
+result with the path, both values and the next action, and keeps the pushed
+task branch.
+
+Publication (M9b): before a successful result of a parent whose plan sealed a
+transition is recorded, AQ issues aq-git `candidate.create` with the sealed
+parent commit as `base`, the unchanged-pin transport source (the confirmed
+pushed head or retained source, retained under a deterministic operation; no
+source for a pin-only update) and one `pin_update`. Its
+`delivery_receipt_id` is the child's completed `repo.retain_commit`
+operation for C: the active `source_child_pins.pin_id` of the parent commit's
+`delivered` dependency, rechecked as held in aq-git. The protected delivery
+evidence stays the separate proof stored in `submodule_pin_updates`. The
+candidate operation is deterministic for the authorization, parent commit and
+source, so a lost answer, a restart or a parent retry with the same source
+replays one candidate. `submodule_pin_candidates` keeps both identities (the
+transport source and the checked candidate). The candidate must record exactly
+C at the path, keep `.gitmodules` and every other pin of the source, and
+contain the source. A delivery result's `delivery_pushed_results.head` is
+the candidate, so `branch.publish` publishes that candidate (`publish` with
+its `candidate_id`), and the pull request, checks and settlement bind to it.
+The central automatic candidate path freezes the same transition, rebuilt
+for a moved base only while that base still records A with the reviewed
+metadata. Refusals (`pin_update_denied`, `pin_conflict`, `binding_conflict`,
+revoked share, released child receipt) record evidence on the request and
+keep the work.
 Before automatic publication of a parent with a pin update, the final
 candidate is checked against the protected main it applies to: rights and
 the receipt are current, main still records A (or C), and the candidate
@@ -519,5 +544,13 @@ child repository (A, child main B, task tip T squash-delivered as C, later
 main E): pending and unverified refusals, unrelated receipts, exactly one
 authorization, the served envelope and mount at C, both retained pins,
 stale, untrusted, guessed-tip, metadata and revocation refusals, and
-withdrawal. Real worker execution, aq-git's own gitlink protection and a
-real forge merge are covered by their owning repositories' checks.
+withdrawal. `native_initial_grant::published::actual_git::pin_candidate`
+(explicitly selected by `tests/check-child-source-custody.sh` against the
+pinned aq-git) runs a real offer, refused and accepted Git HTTP pushes,
+pin-plus-edit and pin-only candidates, replay, interrupted creation, parent
+retry, a real Started/Stopped/result report whose recorded delivery head and
+retained-publication identity are the candidate, task-branch and automatic
+publication, a moved main, and aq-git's
+refusals of stale, wrong-path, altered-metadata, unrelated, wrong-generation,
+task-tip and released receipts. Real worker execution and a real forge merge
+are covered by their owning repositories' checks.

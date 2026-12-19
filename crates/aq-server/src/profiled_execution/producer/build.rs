@@ -258,11 +258,7 @@ pub(super) async fn checkout(
             .as_ref()
             .map_or("refs/heads/main", |p| p.target.as_str());
         super::super::git_grant::workspaces::extensions::prepare_return(
-            state,
-            source,
-            task.task_id,
-            main_ref,
-            grant,
+            state, source, main_ref, grant,
         )
         .await?
     } else {
