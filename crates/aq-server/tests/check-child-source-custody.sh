@@ -43,6 +43,14 @@ python3 scripts/ci-feature-run.py cargo nextest run --locked --profile ci -p aq-
     -E 'test(/^native_initial_grant::published::actual_git::lfs_assets::lfs_asset_reaches_node_exactly_offline_and_refuses_wrong_scope$/)
      | test(/^native_initial_grant::published::actual_git::lfs_assets::lfs_backups_keep_exact_bytes_until_the_final_reference_across_restart$/)'
 
+# Git LFS L9d: a cold central store fetches the tracked bytes from a loopback
+# HTTPS Git LFS remote before the first export, then serves them offline.
+# The remote is aq-git's own qualification fixture from the pinned source.
+export AQ_TEST_GIT_HTTPS_FIXTURE="$scratch/source/crates/aq-git-core/tests/support/https_server.py"
+python3 scripts/ci-feature-run.py cargo nextest run --locked --profile ci -p aq-server \
+    --features project_environments --test it_native --run-ignored only --no-tests=fail \
+    -E 'test(/^native_initial_grant::published::actual_git::lfs_cold_start::lfs_cold_start_fetches_before_first_export_and_serves_offline$/)'
+
 # Git workspaces X5r: a classified return prepared with the operations the
 # pinned service registers, for an ordinary, an asset-only, a direct-child and
 # a combined main, and a conflict. Its own invocation fails when the filter selects no test.
