@@ -547,6 +547,29 @@ async fn record_source_failure(
     diagnostics.record_with_assembly(Some(refused.task), reason.code(), Some(Box::new(assembly)));
 }
 
+/// Central custody of the export's tracked Git LFS objects, from local
+/// custody under the source handle or the named ref's upstream observation.
+async fn lfs_custody(
+    state: &AppState,
+    request: &source_exports::Request,
+    upstream: Option<&str>,
+) -> Result<(), AppError> {
+    use crate::profiled_execution::git_grant::workspaces::extensions::registered;
+    registered::prepare(
+        state,
+        registered::Custody {
+            repo: aq_delivery::source_checks::Repository {
+                id: request.repository_id,
+                generation: request.binding_generation,
+            },
+            head: &request.base.hex,
+            handle: request.source_retention_handle,
+            operation: request.operation_id,
+            upstream: upstream.map_or(registered::Upstream::Local, registered::Upstream::Ref),
+        },
+    )
+    .await
+}
 fn export_error(error: AppError) -> AppError {
     match error {
         AppError::UpdatesUnavailable(_) => {
@@ -1911,12 +1934,28 @@ async fn offers(
                     )
                     .await?;
                     export_owner = Some((owner, operation, permit));
+                    // Only a named ref's observation may supply missing Git
+                    // LFS bytes. Fixed, handoff and retained work stays local.
+                    let lfs_upstream = match &observed.admission.selection {
+                        SourceSelection::NamedRef { reference } => {
+                            Some(reference.as_str().to_owned())
+                        }
+                        SourceSelection::Immutable { .. } => None,
+                    };
                     claim.stage("source export reservation");
                     let reserved = on_heap(|| {
                         reservation(state, &compiled, operation, task.task_id, observed, &bulk)
                     });
                     Ok(match reserved.await? {
                         source_exports::Reservation::Pending(token) => {
+                            // Git LFS L9d: the export covers the revision's
+                            // tracked objects, so they must be in central
+                            // custody before the first export.
+                            claim.stage("source Git LFS custody");
+                            on_heap(|| {
+                                lfs_custody(state, token.request(), lfs_upstream.as_deref())
+                            })
+                            .await?;
                             claim.stage("source export verification");
                             claim.waiting_for_git("artifact.export verification", operation);
                             let fact = on_heap(|| {
@@ -1949,6 +1988,21 @@ async fn offers(
                 }
                 .await;
                 match fresh {
+                    // Git LFS assets the export needs are unavailable: an
+                    // exact, recorded refusal of this task only.
+                    Err(AppError::WorkspaceSource(detail)) => {
+                        let refusal = OfferRefusal::WorkspaceSourceUnavailable { detail };
+                        crate::role_settings::offer_refused(
+                            state,
+                            task.task_id,
+                            policy.project_id,
+                            &refusal,
+                        )
+                        .await;
+                        diagnostics.record(Some(task.task_id), refusal.code());
+                        skipped.insert(task.task_id);
+                        return Ok(false);
+                    }
                     // Another live owner exports exactly this source: no second
                     // reservation; the task waits for a later poll.
                     Err(AppError::Conflict(reason))

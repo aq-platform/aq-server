@@ -424,6 +424,19 @@ pub(crate) async fn retain_as(
         {
             return Err(refused());
         }
+        // The first export of this child revision needs its tracked objects.
+        use crate::profiled_execution::git_grant::workspaces::extensions::registered;
+        registered::prepare(
+            state,
+            registered::Custody {
+                repo: child,
+                head: pin.commit(),
+                handle: operation,
+                operation: pin.export_id,
+                upstream: registered::Upstream::Followed(child_project),
+            },
+        )
+        .await?;
         let receipt = exchange(
             &rt,
             &pin.export_request(),
