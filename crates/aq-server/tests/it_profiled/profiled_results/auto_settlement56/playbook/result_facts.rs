@@ -202,6 +202,7 @@ async fn platform_retry_owns_only_verified_stopped_result_and_spends_no_budget()
         .unwrap_or_else(|error| panic!("receipt read failed: {} ({})", error.0, error.1));
     let facts = &shown["current_attempt"];
     assert_eq!(facts["receipts_reconciled"], true, "{shown}");
+    assert_eq!(facts["slot_reassigned"], false, "{shown}");
     assert_eq!(facts["holds_task"], true);
     assert_eq!(facts["git_head"], head);
     assert_eq!(facts["report_id"], serde_json::json!(result));

@@ -101,8 +101,19 @@ fn refused(reason: &str) -> AppError {
     AppError::Conflict(format!("reviewed delivery refused: {reason}"))
 }
 
+/// The next supported route when no merged pull request carries the exact
+/// retained commit: a change carried with rewritten commits (a repair pull
+/// request) is settled from independent acceptance evidence instead.
+const INDEPENDENT_ROUTE: &str = "when another merged change carries the work with rewritten commits, decide from acceptance evidence with result.delivery.independent.show";
+
 fn delivery_error(error: DeliveryError) -> AppError {
+    use aq_delivery::alternate_integration as alt;
     match error {
+        DeliveryError::InvalidInput(reason)
+            if [alt::NOT_INTEGRATED, alt::NOT_CONTAINED, alt::UNPROVEN].contains(&reason) =>
+        {
+            refused(&format!("{reason}; {INDEPENDENT_ROUTE}"))
+        }
         DeliveryError::InvalidInput(reason) => refused(reason),
         _ => super::merged::error(error),
     }
@@ -601,7 +612,7 @@ async fn freeze(
                 .is_some_and(|p| p.mode == PublicationMode::FastForward && p.target == reference)
         {
             return Err(refused(
-                "the project must fast-forward its onboarded default branch",
+                "the project must fast-forward its onboarded default branch; review a merged pull request with result.delivery.correction.show, or decide from acceptance evidence with result.delivery.independent.show",
             ));
         }
         let scope = Scope::new(
