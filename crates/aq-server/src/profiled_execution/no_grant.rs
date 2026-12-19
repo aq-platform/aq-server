@@ -118,7 +118,7 @@ pub async fn close_expired(
     Ok(result)
 }
 
-/// `POST /v2/worker/decline`: the node holding an offered or preparing
+/// `POST /v2/worker/launch-failure`: the node holding an offered or preparing
 /// attempt will not launch it, and says at which stage and why.
 #[derive(Debug, Clone, serde::Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -196,7 +196,10 @@ pub async fn decline(
 
 pub fn routes(state: AppState) -> axum::Router<AppState> {
     axum::Router::new()
-        .route("/v2/worker/decline", axum::routing::post(decline_route))
+        .route(
+            "/v2/worker/launch-failure",
+            axum::routing::post(decline_route),
+        )
         .layer(axum::extract::DefaultBodyLimit::max(4096))
         .with_state(state.control_view())
 }

@@ -309,6 +309,7 @@ pub fn classify(path: &str) -> Class {
             | "/v1/worker/probe"
             | "/v2/worker/poll"
             | "/v2/worker/decline"
+            | "/v2/worker/launch-failure"
             | "/v2/worker/renew"
             | "/v2/worker/observe"
             | "/v2/worker/directive-ack"

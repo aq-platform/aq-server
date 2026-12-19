@@ -509,7 +509,7 @@ async fn decline_call(
     use tower::ServiceExt;
     let request = axum::http::Request::builder()
         .method("POST")
-        .uri("/v2/worker/decline")
+        .uri("/v2/worker/launch-failure")
         .header("authorization", format!("Bearer {credential}"))
         .header("content-type", "application/json")
         .body(axum::body::Body::from(body.to_string()))

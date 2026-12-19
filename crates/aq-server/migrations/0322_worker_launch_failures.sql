@@ -1,5 +1,5 @@
 -- A worker that cannot launch an offered or preparing attempt says so at once
--- (POST /v2/worker/decline) instead of letting the offer or preparation
+-- (POST /v2/worker/launch-failure) instead of letting the offer or preparation
 -- window run out. The server closes the attempt then, with the same no-grant
 -- owner as an expiry, and keeps the worker's stage and error as the closure's
 -- detail so the attempt and its task show why the launch failed.

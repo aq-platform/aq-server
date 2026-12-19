@@ -1100,6 +1100,70 @@ impl Store {
         load_attempt(&mut tx, attempt_id).await
     }
 
+    pub async fn execution_decline(&self, request: &DeclineRequest) -> Result<Ack> {
+        validate(request)?;
+        let mut tx = self.pool.begin().await?;
+        lock_node(&mut tx, request.identity.node_id).await?;
+        let digest = payload_digest(request);
+        if let Some(ack) = receipt(
+            &mut tx,
+            request.identity.node_id,
+            request.operation_id,
+            "decline",
+            &digest,
+        )
+        .await?
+        {
+            return Ok(ack);
+        }
+        let attempt_id: Uuid = sqlx::query_scalar(
+            "SELECT attempt_id FROM execution_attempts WHERE offer_id=$1 AND node_id=$2",
+        )
+        .bind(request.offer_id)
+        .bind(request.identity.node_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| refuse(ErrorCode::NotFound, "offer not found"))?;
+        let mut state = load_attempt(&mut tx, attempt_id).await?;
+        if state.offer.identity != request.identity {
+            return Err(refuse(
+                ErrorCode::StaleBoot,
+                "decline must name the original offer incarnation",
+            ));
+        }
+        if state.grant.is_some()
+            || !matches!(
+                state.status,
+                AuthorityStatus::Offered | AuthorityStatus::Declined
+            )
+        {
+            return Err(refuse(
+                ErrorCode::IdConflict,
+                "accepted assignment requires a result, not decline",
+            ));
+        }
+        // This only removes authority: a terminal no-grant decline remains
+        // acknowledgeable after expiry, cancellation or incarnation replacement.
+        // The node lock fences a concurrent acceptance before releasing capacity.
+        state.status = AuthorityStatus::Declined;
+        state.stopped = true;
+        save_attempt(&mut tx, &state).await?;
+        let ack = Ack {
+            operation_id: request.operation_id,
+        };
+        record(
+            &mut tx,
+            request.identity.node_id,
+            request.operation_id,
+            "decline",
+            &digest,
+            &ack,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(ack)
+    }
+
     pub async fn execution_directive_ack(&self, request: &DirectiveAck) -> Result<Ack> {
         validate(request)?;
         let mut tx = self.pool.begin().await?;
