@@ -9873,7 +9873,7 @@
       "principals": {
         "owner": {
           "body": "params",
-          "params_digest": "sha256:b7939565b132d8a801ec716a62d879cf5d2f92f66330f18a9caf1c255128cf27",
+          "params_digest": "sha256:7568fed2e0019767b710685061beca1166b573bbaba25f0eed4cd41493693ecf",
           "params_schema": {
             "additionalProperties": false,
             "properties": {
@@ -9953,6 +9953,12 @@
                 "minLength": 1,
                 "type": "string"
               },
+              "repin_reason": {
+                "description": "Required exactly when result.delivery.independent.show reports acceptance_basis (the task's content changed since the attempt was pinned): why the delivered work fulfills the task's current criteria, recorded with the re-pin at the current task version",
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              },
               "report_id": {
                 "format": "uuid",
                 "type": "string"
@@ -10006,7 +10012,7 @@
         },
         "supervisor": {
           "body": "params",
-          "params_digest": "sha256:b7939565b132d8a801ec716a62d879cf5d2f92f66330f18a9caf1c255128cf27",
+          "params_digest": "sha256:7568fed2e0019767b710685061beca1166b573bbaba25f0eed4cd41493693ecf",
           "params_schema": {
             "additionalProperties": false,
             "properties": {
@@ -10082,6 +10088,12 @@
               },
               "reason": {
                 "description": "Why the delivered work fulfills the task, recorded with your identity",
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              },
+              "repin_reason": {
+                "description": "Required exactly when result.delivery.independent.show reports acceptance_basis (the task's content changed since the attempt was pinned): why the delivered work fulfills the task's current criteria, recorded with the re-pin at the current task version",
                 "maxLength": 2048,
                 "minLength": 1,
                 "type": "string"
@@ -10226,7 +10238,7 @@
           }
         }
       },
-      "summary": "Read what an independent delivery decision must name for a stopped attempt that still holds its task (exact attempt and generation, current task version, latest synced main, pinned criteria, whether its effects are reconciled), or the recorded decision and its native settlement",
+      "summary": "Read what an independent delivery decision must name for a stopped attempt that still holds its task (exact attempt and generation, current task version, latest synced main, pinned criteria, whether its effects are reconciled; when the task's content changed since the attempt was pinned, acceptance_basis re-pins it at the current task version with its current criteria), or the recorded decision and its native settlement",
       "target": {
         "rule": "own"
       }
