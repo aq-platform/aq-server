@@ -127,8 +127,71 @@ each claimed step returned "still running" (`run_step` gave `None`). The
 while GitHub has not answered, so this fits the GitHub failure above. The tick
 does not log which command each claimed operation was or why it waited.
 
+## Host evidence at 16:54Z and what it rules out (successor attempt)
+
+Global's diagnostics (boot b5ac4657 on 40bd376f, before ffbe3caa) showed
+check waits failing with `github_transport: error sending request` and
+`github_transport: error decoding response body` while GitHub REST quota was
+healthy (4862/5000, no hold), `remote_unavailable` main syncs for every
+project, slow PostgreSQL statements and a playbook `work.read` that arrived
+2.3 s after its deadline. No advisory lock was held.
+
+- **The GitHub text named only the stage.** `github::client::transport` kept
+  `reqwest::Error::to_string()`, which is "error sending request" or "error
+  decoding response body" and nothing of the cause. `bytes()` reports any
+  body failure as "decoding", including a timeout. With
+  `request_timeout_secs` at its default of 10 s, both strings fit a request
+  that ran out of time as well as a dropped connection. **Changed:** the
+  error now keeps the stage and adds a closed class read from the error chain:
+  `timeout`, `dns`, `tls`, `connection_refused`, `network_unreachable`,
+  `connection_reset`, `connection_closed`, `connect`, `body`, `request` or
+  `other`. For example: `github_transport: error decoding response body
+  (timeout)`. No text from the chain is kept, so no URL or credential can
+  leak. Tests: `aq-delivery` `github::tests::transport::*`.
+- **The server's HTTP stack did not change.** `Cargo.lock` has not changed
+  since 2026-12-17 (reqwest 0.12.28, rustls with webpki roots, no gzip, no
+  HTTP/2). The HTTP client is built once per adapter and shared.
+- **aq-git 71a9f7bd retains GitHub refs correctly.** It was built from the
+  pinned source (`cargo build --locked --release -p aq-git-cli`) and run with
+  Git 2.56.0. `repo.register` followed by `repo.retain_ref refs/heads/main`
+  against `github.com/aq-platform/aq-git` succeeded, both without a profile
+  and with a `github_app` profile and grant file. Against
+  `github.com/aq-platform/aq-server`, a first retain into an empty pool took
+  54 s, 24.5 CPU-seconds and a peak child RSS of 227 MiB. An incremental
+  retain 30 merges behind took 3 s, 1.8 CPU-seconds and 82 MiB. So nothing in
+  the binary fails a fetch deterministically.
+- **`remote_unavailable` is a non-auth, non-timeout failure of the git child.**
+  aq-git maps git's authentication text to `remote_auth_failed`, its own
+  deadline to `git_timeout`, and an unreadable or expired grant to
+  `invalid_configuration`. Everything else that makes `git ls-remote` or
+  `git fetch` exit non-zero is `remote_unavailable`: DNS, connect, TLS, a
+  reset or truncated transfer, or a child killed by a signal (for example the
+  OOM killer). **aq-git clears git's stderr before it answers**
+  (`RemoteAuth::finish`) and the message is fixed ("Remote Git command
+  failed"). So the `git_failure_class` added by #971 stays empty for every
+  refusal from aq-git 0.2.0 at 71a9f7bd. Classifying it needs an aq-git
+  change: a closed class in the error details. That change belongs to the
+  aq-git repository.
+- **Resource caps.** `compose.yaml` gives aq-git `cpus: 0.25` and
+  `mem_limit: 256m`, shared by the service and every git child. The server
+  has 0.5 CPU and 512 MiB, PostgreSQL 0.5 CPU. A first fetch of aq-server
+  (227 MiB in one child) cannot fit beside the service under the aq-git cap.
+  Any rebuild of that pool would be killed and reported as
+  `remote_unavailable`. That cannot explain the small repositories failing
+  too.
+- **What one cause would explain both.** The server's HTTPS calls to GitHub
+  and aq-git's git-over-HTTPS share only the host's egress (the `edge`
+  network, DNS) and the host's CPU. Failures at both the request and the
+  body stage, together with late deadlines and slow PostgreSQL statements,
+  fit either egress trouble or a starved host. Neither one is a defect in
+  this repository's code. The new class tells them apart: `timeout` points
+  to load, while `dns`, `connect`, `connection_reset`, `connection_closed`
+  or `tls` point to egress.
+
 ## Still needed (operator, with host access)
 
+0. After this change is deployed: the class in `github_transport: <stage>
+   (<class>)` from check waits and the default branch check.
 1. The default branch check warning once main ffbe3caa or later is deployed:
    its `forge_error_class` and reason identify the forge failure. Also the
    `git_failure_class` of `main sync deferred`.
@@ -150,6 +213,11 @@ does not log which command each claimed operation was or why it waited.
    failed; retried next pass` warnings.
 
 ## Regression coverage
+
+- `aq-delivery` `github::tests::transport`: a request timeout, a body that
+  stalls past the timeout, a body cut short, a hangup before the response, a
+  refused connection and a failed TLS handshake each name their class, and
+  no URL, path or credential appears in the error.
 
 - `aq-delivery` `commands::default_branch_checks::tests` (task 1017809c):
   forge network failure, auth failure, rate-limit hold, unconfigured App,

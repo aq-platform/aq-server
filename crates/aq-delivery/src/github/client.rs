@@ -87,8 +87,92 @@ fn valid_http_endpoint(url: &Url) -> bool {
 fn no_credentials(url: &Url) -> bool {
     url.username().is_empty() && url.password().is_none()
 }
+/// reqwest's own text is only the stage ("error sending request", "error
+/// decoding response body"); the cause behind it is in the error chain. Keep
+/// the stage and add a closed class read from that chain, so an operator can
+/// tell a timeout from DNS, TLS or a dropped connection. No text from the
+/// chain is kept: a cause can quote a URL.
 fn transport(error: reqwest::Error) -> GitHubApiError {
-    GitHubApiError::Transport(error.without_url().to_string())
+    let class = transport_class(&error);
+    GitHubApiError::Transport(format!("{} ({class})", error.without_url()))
+}
+
+/// One of `timeout`, `dns`, `tls`, `connection_refused`,
+/// `network_unreachable`, `connection_reset`, `connection_closed`, `connect`,
+/// `body`, `request` or `other`.
+fn transport_class(error: &reqwest::Error) -> &'static str {
+    use std::io::ErrorKind;
+    if error.is_timeout() {
+        return "timeout";
+    }
+    let mut text = String::new();
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            match io.kind() {
+                ErrorKind::TimedOut => return "timeout",
+                ErrorKind::ConnectionRefused => return "connection_refused",
+                ErrorKind::NetworkUnreachable | ErrorKind::HostUnreachable => {
+                    return "network_unreachable";
+                }
+                ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::BrokenPipe => {
+                    return "connection_reset";
+                }
+                // The TLS layer reports a bad handshake as invalid data.
+                ErrorKind::InvalidData if error.is_connect() => return "tls",
+                _ => {}
+            }
+        }
+        text.push('\n');
+        text.push_str(&cause.to_string().to_ascii_lowercase());
+        source = cause.source();
+    }
+    let has = |needles: &[&str]| needles.iter().any(|needle| text.contains(needle));
+    if has(&[
+        "dns error",
+        "failed to lookup address",
+        "name or service not known",
+        "temporary failure in name resolution",
+        "no address associated",
+    ]) {
+        "dns"
+    } else if has(&[
+        "certificate",
+        "tls",
+        "handshake",
+        "fatal alert",
+        "corrupt message",
+        "peer is incompatible",
+        "peer misbehaved",
+    ]) {
+        "tls"
+    } else if has(&["timed out", "timeout", "deadline has elapsed"]) {
+        "timeout"
+    } else if has(&["connection refused"]) {
+        "connection_refused"
+    } else if has(&["network is unreachable", "no route to host"]) {
+        "network_unreachable"
+    } else if has(&["connection reset", "broken pipe", "connection aborted"]) {
+        "connection_reset"
+    } else if has(&[
+        "connection closed",
+        "incomplete message",
+        "end of file",
+        "unexpected eof",
+        "message completed",
+    ]) {
+        "connection_closed"
+    } else if error.is_connect() {
+        "connect"
+    } else if error.is_body() || error.is_decode() {
+        "body"
+    } else if error.is_request() {
+        "request"
+    } else {
+        "other"
+    }
 }
 
 impl GitHubClient {
