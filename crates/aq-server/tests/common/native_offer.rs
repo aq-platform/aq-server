@@ -159,7 +159,16 @@ pub struct Case {
 pub struct LfsPeer {
     pub fault: Mutex<Option<&'static str>>,
     pub reads: AtomicU8,
+    /// (lease, main) -> the merged commit (present in the served bare
+    /// repository), or `conflict`.
     pub return_heads: Mutex<BTreeMap<(String, String), String>>,
+    /// Every returned-checkout operation the peer answered, in order.
+    pub return_operations: Mutex<Vec<Value>>,
+    /// Answer a returned-checkout merge as an aq-git without it does.
+    pub refuse_returns: std::sync::atomic::AtomicBool,
+    /// A concurrent push moves this ref to this commit while the lease is
+    /// being retained.
+    pub push_during_return: Mutex<Option<(String, String)>>,
     pub checkpoint_uploads: Mutex<Vec<Uuid>>,
     /// Central verified LFS objects by (repository, SHA-256).
     pub store: Mutex<BTreeMap<(String, String), Vec<u8>>>,
@@ -179,6 +188,12 @@ pub struct LfsPeer {
     pub upstream_offline: std::sync::atomic::AtomicBool,
     /// Upstream objects by SHA-256 besides the fixture asset.
     pub upstream: Mutex<BTreeMap<String, Vec<u8>>>,
+}
+
+/// The refusal aq-git 0.2.0 gives an operation it does not register.
+fn return_unsupported() -> Value {
+    json!({"refused":{"code":"unsupported_feature","message":"operation is not implemented or enabled",
+        "details":null,"retry":"manual"}})
 }
 
 pub fn lfs_fixture_bytes() -> Vec<u8> {
@@ -1089,27 +1104,75 @@ async fn setup_with(
             },
             "operation.show" => journal.show(serde_json::from_value(
                 r["params"]["target_operation_id"].clone()).unwrap()),
-            // Spec 0007 S7: the predecessor's saved checkpoint becomes a ready candidate.
-            "candidate.create"=>{let op=r["operation_id"].clone();retained.lock().unwrap().insert(op.as_str().unwrap().to_owned(),(true,HANDOFF_CANDIDATE.to_owned()));json!({"candidate_id":op,"state":"ready","candidate":{"algorithm":"sha1","hex":HANDOFF_CANDIDATE},"clean_prefix":{"algorithm":"sha1","hex":HANDOFF_CANDIDATE},"retention_handle":op,"conflict_step":null,"conflicting_paths":[],"conflict_path_count":0,"conflict_paths_truncated":false})},
             // Spec 0016 §5.1: a branch of the fake git-HTTP repository
             // (`aq_delivery::git_grant::fake`) under this root, if it serves one.
             "ref.show"=>{let bare=root.join("git-http-repositories").join(r["repository_id"].as_str().unwrap());let out=std::process::Command::new("git").arg("-C").arg(&bare).args(["rev-parse","--verify","-q"]).arg(format!("{}^{{commit}}",r["params"]["ref"].as_str().unwrap())).output().unwrap();let hex=String::from_utf8(out.stdout).unwrap();let oid=out.status.success().then(||json!({"algorithm":"sha1","hex":hex.trim()}));json!({"ref":r["params"]["ref"],"oid":oid})},
-            "source.prepare_return" => {
+            // A returned checkout through the operations aq-git 0.2.0
+            // registers: retain the lease, merge it into main (git-ort-v1),
+            // export and scoped import. The Git HTTP fake moves the ref.
+            "candidate.create" if r["params"]["commit"]["message"] == "Retain returned task" => {
+                lfs.return_operations.lock().unwrap().push(r.clone());
+                if let Some((name, oid)) = lfs.push_during_return.lock().unwrap().take() {
+                    let bare = root.join("git-http-repositories").join(r["repository_id"].as_str().unwrap());
+                    assert!(std::process::Command::new("git").arg("-C").arg(&bare)
+                        .args(["update-ref", &name, &oid]).status().unwrap().success());
+                }
+                let base = r["params"]["base"].clone();
+                assert_eq!(r["params"]["sources"], json!([]));
+                json!({"candidate_id":r["operation_id"],"state":"ready","candidate":base,"clean_prefix":base,
+                    "retention_handle":r["operation_id"],"conflict_step":null,"conflicting_paths":[],
+                    "conflict_path_count":0,"conflict_paths_truncated":false,"merge_profile":"git-ort-v1"})
+            }
+            "candidate.create" if r["params"]["merge_profile"] == "git-ort-v1"
+                && r["params"]["commit"]["message"].as_str().is_some_and(|m| m.starts_with("Merge main into aq/")) => {
+                lfs.return_operations.lock().unwrap().push(r.clone());
+                if lfs.refuse_returns.load(Ordering::SeqCst) {
+                    return_unsupported()
+                } else {
                 let p = &r["params"];
-                let lease = p["lease"]["hex"].as_str().unwrap();
-                let main = p["main"]["hex"].as_str().unwrap();
+                let main = p["base"]["hex"].as_str().unwrap();
+                let lease = p["sources"][0]["oid"]["hex"].as_str().unwrap();
                 let known = lfs.return_heads.lock().unwrap().get(&(lease.into(), main.into())).cloned();
                 let Some(head) = known else { panic!("unexpected return checkout {p}") };
-                let bare = root.join("git-http-repositories").join(r["repository_id"].as_str().unwrap());
-                let out = std::process::Command::new("git").arg("-C").arg(&bare)
-                    .args(["rev-parse", p["main_ref"].as_str().unwrap()]).output().unwrap();
-                assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), main);
-                let updated = std::process::Command::new("git").arg("-C").arg(&bare)
-                    .args(["update-ref", p["task_ref"].as_str().unwrap(), &head, lease]).status().unwrap();
-                assert!(updated.success());
-                json!({"repository_id":r["repository_id"],"binding_generation":r["expected_binding_generation"],
-                    "inputs":p,"checkout":{"algorithm":"sha1","hex":head}})
+                let common = json!({"candidate_id":r["operation_id"],"retention_handle":r["operation_id"],
+                    "base":p["base"],"sources":p["sources"],"commit":p["commit"],"merge_profile":"git-ort-v1"});
+                let mut reply = common;
+                if head == "conflict" {
+                    reply["state"] = json!("conflicted");
+                    reply["candidate"] = Value::Null;
+                    reply["clean_prefix"] = p["base"].clone();
+                    reply["conflict_step"] = json!(0);
+                    reply["conflicting_paths"] = json!([{"encoding":"hex","value":hex::encode("returned.txt")}]);
+                    reply["conflict_path_count"] = json!(1);
+                    reply["conflict_paths_truncated"] = json!(false);
+                } else {
+                    let oid = json!({"algorithm":"sha1","hex":head});
+                    reply["state"] = json!("ready");
+                    reply["candidate"] = oid.clone();
+                    reply["clean_prefix"] = oid;
+                    reply["conflict_step"] = Value::Null;
+                    reply["conflicting_paths"] = json!([]);
+                    reply["conflict_path_count"] = json!(0);
+                    reply["conflict_paths_truncated"] = json!(false);
+                }
+                reply
+                }
             }
+            "artifact.import" if r["params"]["task_ref"].is_string() => {
+                lfs.return_operations.lock().unwrap().push(r.clone());
+                let p = &r["params"];
+                let staged = root.join("artifacts/incoming").join(p["artifact_handle"].as_str().unwrap());
+                assert!(staged.join("manifest.json").exists() && staged.join("objects.bundle").exists());
+                json!({"operation_id":r["operation_id"],"attempt_id":p["attempt_id"],"base":p["base"],
+                    "source":p["source"],"binding_generation":r["expected_binding_generation"],
+                    "repository_id":r["repository_id"],"retention_state":"active","historical":false})
+            }
+            "retention.release" => {
+                lfs.return_operations.lock().unwrap().push(r.clone());
+                json!({"id":r["params"]["handle_id"],"state":"released"})
+            }
+            // Spec 0007 S7: the predecessor's saved checkpoint becomes a ready candidate.
+            "candidate.create"=>{let op=r["operation_id"].clone();retained.lock().unwrap().insert(op.as_str().unwrap().to_owned(),(true,HANDOFF_CANDIDATE.to_owned()));json!({"candidate_id":op,"state":"ready","candidate":{"algorithm":"sha1","hex":HANDOFF_CANDIDATE},"clean_prefix":{"algorithm":"sha1","hex":HANDOFF_CANDIDATE},"retention_handle":op,"conflict_step":null,"conflicting_paths":[],"conflict_path_count":0,"conflict_paths_truncated":false})},
             "contains" => {
                 let bare = root.join("git-http-repositories").join(r["repository_id"].as_str().unwrap());
                 let status = std::process::Command::new("git").arg("-C").arg(&bare)

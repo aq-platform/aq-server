@@ -39,3 +39,14 @@ python3 scripts/ci-feature-run.py cargo nextest run --locked --profile ci -p aq-
     --features project_environments --test it_native --run-ignored only --no-tests=fail \
     -E 'test(/^native_initial_grant::published::actual_git::lfs_assets::lfs_asset_reaches_node_exactly_offline_and_refuses_wrong_scope$/)
      | test(/^native_initial_grant::published::actual_git::lfs_assets::lfs_backups_keep_exact_bytes_until_the_final_reference_across_restart$/)'
+
+# Git workspaces X5r: a classified return prepared with the operations the
+# pinned service registers, for an ordinary, an asset-only, a direct-child and
+# a combined main, and a conflict. Its own invocation fails when the filter selects no test.
+python3 scripts/ci-feature-run.py cargo nextest run --locked --profile ci -p aq-server \
+    --features project_environments --test it_native --run-ignored only --no-tests=fail \
+    -E 'test(/^native_initial_grant::published::actual_git::returned_checkouts::returned_ordinary_branch_merges_latest_main_on_its_granted_task_ref$/)
+     | test(/^native_initial_grant::published::actual_git::returned_checkouts::returned_branch_takes_mains_new_lfs_rule_and_asset_pointer$/)
+     | test(/^native_initial_grant::published::actual_git::returned_checkouts::returned_branch_takes_mains_new_direct_child_pin$/)
+     | test(/^native_initial_grant::published::actual_git::returned_checkouts::returned_branch_takes_mains_new_asset_and_direct_child_together$/)
+     | test(/^native_initial_grant::published::actual_git::returned_checkouts::conflicting_return_moves_nothing_and_an_old_peer_command_is_refused$/)'
