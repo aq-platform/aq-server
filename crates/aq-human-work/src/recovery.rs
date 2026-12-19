@@ -106,6 +106,9 @@ pub async fn read(
         }
         if let Some(status) = r.get::<Option<&str>, _>("source_handoff") {
             value["source_handoff"] = json!(status);
+            if notice::inspect_handoff(status) && value.get("owner_decision").is_none() {
+                value["inspection"] = json!("attempt.source_handoff.show");
+            }
         }
         stamp(&mut value, "last_progress_at", r.get("progress"));
         stamp(&mut value, "last_checked_at", r.get("last_checked_at_ms"));
