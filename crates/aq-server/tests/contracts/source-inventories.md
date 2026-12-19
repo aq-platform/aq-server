@@ -298,6 +298,7 @@ refusals, recheck after mapping, revocation and the merge guard over
 PostgreSQL. A real worker merging main and pushing the candidate is covered
 by the worker task and the repository's automated checks, not here.
 
+<<<<<<< HEAD
 ## Scheduling and disk accounting (Git workspaces X5)
 
 Offer assembly derives source needs from the actual primary (or prepared
@@ -331,3 +332,112 @@ including when the capability change fires no wake and the server restarts
 next poll and the same task is placed once.
 `source_inventories::disk_accounting` places a nonempty inventory at exactly
 its need and accepts the actual v2 hold before and after hydration.
+=======
+## Child-first pin updates (Git submodules M9)
+
+A parent task may update one mapped child's pin only from the verified
+delivery of a writable child task that blocks it. The structured request is
+recorded with the parent task; creating it authorizes nothing.
+
+Executable flow (owner API; `$AQ` is the server, `$P` the parent project,
+`$C` the child project, `$PT`/`$CT` the parent and child tasks):
+
+```sh
+# 1. The child task and the parent task already exist (task.create). The real
+#    Graph dependency makes the child block the parent:
+curl -X POST "$AQ/api/human/projects/$P/tasks/$PT/cross-project-dependencies" \
+  -H 'X-AQ-Request: 1' -H 'content-type: application/json' \
+  -d '{"operation_id":"<uuid>","expected_version":"<parent version>","blocker_project_id":"'$C'","blocker_id":"'$CT'"}'
+# 2. The parent carries the structured pin update (idempotent by operation_id):
+curl -X POST "$AQ/api/projects/$P/submodules/pin-updates" \
+  -H 'X-AQ-Request: 1' -H 'content-type: application/json' \
+  -d '{"operation_id":"<uuid>","parent_task_id":"'$PT'","child_task_id":"'$CT'",
+       "path":"deps/shared","old_oid":"<A>","modules_blob_oid":"<.gitmodules blob>",
+       "declaration_sha256":"<from POST /api/projects/$P/submodules/check>",
+       "child_repository_id":"<child repository>","child_binding_generation":1}'
+# 3. Inspect it: authorization (delivered_oid, delivery_receipt_id) and the
+#    latest refusal with cause, source, service, action and refused_at_ms.
+curl "$AQ/api/projects/$P/submodules/pin-updates/$PT"
+# Withdraw (also invalidates any sealed plan that still names it):
+curl -X DELETE "$AQ/api/projects/$P/submodules/pin-updates/$PT" -H 'X-AQ-Request: 1'
+```
+
+The path must be mapped (M7) with the same reviewed declaration and child
+binding, and the child binding must still share read access with the parent.
+`submodule_pin_updates` keeps one request per parent task; the request and,
+once written, its authorization are immutable.
+
+Source preparation of the parent decides at every poll, before any checkout:
+
+* The parent's Graph Context must hold a live `blocks` edge from the child
+  task, which must be `completed`; otherwise `submodule_pin_pending`.
+* Completion alone never authorizes a commit. AQ reads only its own delivery
+  evidence for exactly the child task, project, repository and generation:
+  `delivery_merge_evidence.merge_sha` (a merge or squash, distinct from the
+  task tip) or `independent_delivery_decisions.delivered_head`. Receipts of
+  other tasks, repositories or generations are ignored (and named in the
+  refusal). Several delivered commits are ambiguous. The commit must exist in
+  the child repository and be contained in its protected main (`ref.show`,
+  then `contains` with `strict_commit_ancestry_v1`). Otherwise
+  `submodule_delivery_unverified`; AQ rechecks a delayed receipt on the next
+  poll, never spends an attempt and never guesses the task tip.
+* The parent commit must still record the expected old pin A
+  (`submodule_pin_conflict` for a stale request or conflicting main movement),
+  with the same `.gitmodules` blob and reviewed declaration
+  (`submodule_metadata_changed`) and child binding (`submodule_unauthorized`).
+  A parent that already records C is ordinary work at C.
+
+These refusals use the existing `submodule_source` offer refusal and are also
+stored on the request (`refusal`, `refused_at_ms`); an unchanged refusal is
+not recorded again. The first verified receipt is written once by
+compare-and-set (`delivered_oid`, `delivery_receipt_id`, `delivery_source`,
+`authorized_at_ms`).
+
+An authorized transition mounts the child source at C while `submodule_v1`
+still names the gitlink A (`task_workspace_submodule_sources.delivered_oid`).
+The parent commit retains both A (`source_child_dependencies.role =
+'gitlink'`) and C (`'delivered'`); the child bundle served is C's. The plan
+seals the authorization and `GET /v1/git/grants/{attempt}/workspaces` serves
+it as top-level `submodule_pin_update_v1`:
+
+```json
+{"schema_version":1,"operation":"submodule.pin_update","operation_id":"…",
+ "attempt_id":"…","parent_binding_generation":1,
+ "payload":{"parent_repository_id":"…","parent_commit":"<parent head>",
+   "modules_blob_oid":"…","path":"deps/shared","old_oid":"<A>",
+   "child_repository_id":"…","child_binding_generation":1,
+   "delivered_oid":"<C>","delivery_receipt_id":"…"}}
+```
+
+Every peer must agree on all nine payload fields. `submodule-pin-update.json`
+holds the positive fixture and an identical-looking envelope with an untrusted
+receipt; only the former agrees with AQ's sealed authorization. Every fence
+(grant list, initial grant, renewal, child bundle) rechecks the stored
+request, authorization and receipt, the parent head, the mapping and the
+share. A withdrawn or changed request makes the sealed plan stale. The
+trusted worker (aq-node-git `pin_update`) applies
+`update-index --cacheinfo 160000,<C>,<path>` itself, journals both source
+receipts and replays an interrupted update once against the actual old pin.
+
+Result and final checks: when the plan has children, an acknowledged parent
+result may change a gitlink only by exactly the sealed A -> C transition with
+unchanged `.gitmodules`, or by adopting protected main's own value. Any other
+pin edit (including adding or removing a gitlink) refuses the result with the
+path, both values and the next action, and keeps the pushed task branch.
+Before automatic publication of a parent with a pin update, the final
+candidate is checked against the protected main it applies to: rights and
+the receipt are current, main still records A (or C), and the candidate
+records exactly C with unchanged metadata. Otherwise the result is held,
+never published, and the evidence is recorded on the request. AQ never
+publishes the child from the parent task.
+
+`workspaces::submodules::pin_update::tests` pin the envelope fixture, the
+gitlink judgement and the blocker reading. `native_offers::git_grant::
+submodule_pin_updates` runs the flow over PostgreSQL with a real disposable
+child repository (A, child main B, task tip T squash-delivered as C, later
+main E): pending and unverified refusals, unrelated receipts, exactly one
+authorization, the served envelope and mount at C, both retained pins,
+stale, untrusted, guessed-tip, metadata and revocation refusals, and
+withdrawal. Real worker execution, aq-git's own gitlink protection and a
+real forge merge are covered by their owning repositories' checks.
+>>>>>>> refs/remotes/central/main

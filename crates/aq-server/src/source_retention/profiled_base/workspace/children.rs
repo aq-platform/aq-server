@@ -182,6 +182,31 @@ async fn historical(
 
 type Link = crate::profiled_execution::git_grant::workspaces::extensions::Submodule;
 
+/// Which child commit a parent commit owns at a path: the one its tree
+/// records, or (Git submodules M9) the authorized delivered commit C that an
+/// approved pin transition mounts while the tree still records the old pin.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Role<'a> {
+    Gitlink,
+    Delivered(&'a str),
+}
+
+impl<'a> Role<'a> {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Gitlink => "gitlink",
+            Self::Delivered(_) => "delivered",
+        }
+    }
+
+    fn commit(self, link: &'a Link) -> &'a str {
+        match self {
+            Self::Gitlink => &link.gitlink_oid,
+            Self::Delivered(commit) => commit,
+        }
+    }
+}
+
 pub(crate) async fn retained(
     db: &mut PgConnection,
     parent: Parent<'_>,
@@ -190,14 +215,35 @@ pub(crate) async fn retained(
     link: &Link,
     declaration: Option<&str>,
 ) -> Result<Pin> {
+    retained_as(
+        db,
+        parent,
+        child_project,
+        child,
+        link,
+        declaration,
+        Role::Gitlink,
+    )
+    .await
+}
+
+pub(crate) async fn retained_as(
+    db: &mut PgConnection,
+    parent: Parent<'_>,
+    child_project: Uuid,
+    child: Repository,
+    link: &Link,
+    declaration: Option<&str>,
+    role: Role<'_>,
+) -> Result<Pin> {
     if link.parent_repository_id != parent.repository.id || link.parent_commit != parent.commit {
         return Err(refused());
     }
     let row = sqlx::query(
         "SELECT d.child_project_id,d.modules_blob_oid,d.declaration_sha256,p.*
          FROM source_child_dependencies d JOIN source_child_pins p USING(export_id)
-         WHERE (d.parent_project_id,d.task_id,d.parent_repository_id,d.parent_binding_generation,d.parent_oid,d.path)
-              = ($1,$2,$3,$4,$5,$6) AND p.release_intent IS NULL",
+         WHERE (d.parent_project_id,d.task_id,d.parent_repository_id,d.parent_binding_generation,d.parent_oid,d.path,d.role)
+              = ($1,$2,$3,$4,$5,$6,$7) AND p.release_intent IS NULL",
     )
     .bind(parent.project)
     .bind(parent.task)
@@ -205,6 +251,7 @@ pub(crate) async fn retained(
     .bind(parent.repository.generation as i64)
     .bind(parent.commit)
     .bind(&link.path)
+    .bind(role.name())
     .fetch_optional(db)
     .await
     .map_err(crate::error::db)?
@@ -223,13 +270,14 @@ pub(crate) async fn retained(
             != link.modules_blob_oid
         || declaration.is_some_and(|value| value != recorded)
         || pin.repository() != child
-        || pin.commit() != link.gitlink_oid
+        || pin.commit() != role.commit(link)
     {
         return Err(refused());
     }
     Ok(pin)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn reserve_child(
     state: &AppState,
     rt: &Runtime,
@@ -238,20 +286,22 @@ async fn reserve_child(
     child: Repository,
     link: &Link,
     declaration: &str,
+    role: Role<'_>,
 ) -> Result<Pin> {
     let pool = &state.store.pool;
+    let commit = role.commit(link);
     let read_sql =
         "SELECT * FROM source_child_pins WHERE repository_id=$1 AND binding_generation=$2
         AND commit_oid=$3 AND release_intent IS NULL";
     let existing = sqlx::query_as::<_, Pin>(read_sql)
         .bind(child.id)
         .bind(child.generation as i64)
-        .bind(&link.gitlink_oid)
+        .bind(commit)
         .fetch_optional(pool)
         .await
         .map_err(crate::error::db)?;
     let candidate = if existing.is_none() {
-        Some(historical(state, rt, child_project, child, &link.gitlink_oid).await?)
+        Some(historical(state, rt, child_project, child, commit).await?)
     } else {
         None
     };
@@ -262,34 +312,35 @@ async fn reserve_child(
              logical_identity,pin_id,source_handle) VALUES ($1,$2,$3,$4,$5,$6,$7)
              ON CONFLICT (repository_id,binding_generation,commit_oid) WHERE release_intent IS NULL DO NOTHING",
         )
-        .bind(Uuid::new_v4()).bind(child.id).bind(child.generation as i64).bind(&link.gitlink_oid)
+        .bind(Uuid::new_v4()).bind(child.id).bind(child.generation as i64).bind(commit)
         .bind(identity).bind(Uuid::new_v4()).bind(source_handle)
         .execute(&mut *tx).await.map_err(crate::error::db)?;
     }
     let pin: Pin = sqlx::query_as(&format!("{read_sql} FOR UPDATE"))
         .bind(child.id)
         .bind(child.generation as i64)
-        .bind(&link.gitlink_oid)
+        .bind(commit)
         .fetch_optional(&mut *tx)
         .await
         .map_err(crate::error::db)?
         .ok_or_else(refused)?;
     sqlx::query(
         "INSERT INTO source_child_dependencies (parent_project_id,task_id,parent_repository_id,
-         parent_binding_generation,parent_oid,path,modules_blob_oid,child_project_id,declaration_sha256,export_id)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT DO NOTHING",
+         parent_binding_generation,parent_oid,path,modules_blob_oid,child_project_id,declaration_sha256,export_id,role)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT DO NOTHING",
     )
     .bind(parent.project).bind(parent.task).bind(parent.repository.id)
     .bind(parent.repository.generation as i64).bind(parent.commit)
     .bind(&link.path).bind(&link.modules_blob_oid).bind(child_project).bind(declaration)
-    .bind(pin.export_id).execute(&mut *tx).await.map_err(crate::error::db)?;
-    let pin = retained(
+    .bind(pin.export_id).bind(role.name()).execute(&mut *tx).await.map_err(crate::error::db)?;
+    let pin = retained_as(
         &mut tx,
         parent,
         child_project,
         child,
         link,
         Some(declaration),
+        role,
     )
     .await?;
     tx.commit().await.map_err(crate::error::db)?;
@@ -313,9 +364,39 @@ pub(crate) async fn retain(
     link: &Link,
     declaration: &str,
 ) -> Result<Pin> {
+    retain_as(
+        state,
+        parent,
+        child_project,
+        child,
+        link,
+        declaration,
+        Role::Gitlink,
+    )
+    .await
+}
+
+pub(crate) async fn retain_as(
+    state: &AppState,
+    parent: Parent<'_>,
+    child_project: Uuid,
+    child: Repository,
+    link: &Link,
+    declaration: &str,
+    role: Role<'_>,
+) -> Result<Pin> {
     let rt = runtime(state)?;
-    let mut pin =
-        reserve_child(state, &rt, parent, child_project, child, link, declaration).await?;
+    let mut pin = reserve_child(
+        state,
+        &rt,
+        parent,
+        child_project,
+        child,
+        link,
+        declaration,
+        role,
+    )
+    .await?;
     let mut owner =
         crate::profiled_execution::source_exports::orphans::own_operation(state, pin.export_id)
             .await?;

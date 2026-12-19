@@ -368,11 +368,18 @@ pub async fn in_flight(
 /// unissued first retry an exact external merge superseded). Each is the ID of a
 /// running delivery operation of the result, of a publication request no dispatch
 /// consumed yet, or of a dispatch kept visible against an external merge.
-const ACTIVE_MARKERS: &str = "SELECT o.operation_id FROM playbook_host_operations o
+///
+/// Filter before checking merge evidence. Otherwise PostgreSQL estimates
+/// the cost of that check across the entire history and can trigger JIT
+/// compilation while holding the attempt lock, even with no running rows.
+const ACTIVE_MARKERS: &str = "WITH running AS MATERIALIZED (
+           SELECT o.operation_id,o.command_name,o.subject_id,o.request FROM playbook_host_operations o
            WHERE o.request#>>'{result_ready,result_id}'=$1::text AND o.status='running'
            AND (o.command_name IN ('branch.publish','branch.renumber_migrations')
                 OR o.command_name LIKE 'pull_request.%')
-           AND NOT (o.command_name='pull_request.merge' AND EXISTS (
+         )
+         SELECT o.operation_id FROM running o
+           WHERE NOT (o.command_name='pull_request.merge' AND EXISTS (
                SELECT 1 FROM delivery_merge_evidence m
                LEFT JOIN delivery_external_merges x USING(operation_id)
                WHERE m.operation_id IN (o.operation_id,

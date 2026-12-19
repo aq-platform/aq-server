@@ -2150,7 +2150,14 @@ async fn offers(
             claim.stage("workspace source selection");
             let checked = on_heap(|| {
                 build::checkout(
-                    state, &compiled, &source, &task, &workspace, generation, enrolled,
+                    state,
+                    &compiled,
+                    &source,
+                    &task,
+                    &context.context,
+                    &workspace,
+                    generation,
+                    enrolled,
                 )
             })
             .await;
