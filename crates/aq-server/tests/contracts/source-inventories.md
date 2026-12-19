@@ -298,7 +298,6 @@ refusals, recheck after mapping, revocation and the merge guard over
 PostgreSQL. A real worker merging main and pushing the candidate is covered
 by the worker task and the repository's automated checks, not here.
 
-<<<<<<< HEAD
 ## Scheduling and disk accounting (Git workspaces X5)
 
 Offer assembly derives source needs from the actual primary (or prepared
@@ -332,7 +331,7 @@ including when the capability change fires no wake and the server restarts
 next poll and the same task is placed once.
 `source_inventories::disk_accounting` places a nonempty inventory at exactly
 its need and accepts the actual v2 hold before and after hydration.
-=======
+
 ## Child-first pin updates (Git submodules M9)
 
 A parent task may update one mapped child's pin only from the verified
@@ -440,4 +439,3 @@ authorization, the served envelope and mount at C, both retained pins,
 stale, untrusted, guessed-tip, metadata and revocation refusals, and
 withdrawal. Real worker execution, aq-git's own gitlink protection and a
 real forge merge are covered by their owning repositories' checks.
->>>>>>> refs/remotes/central/main
