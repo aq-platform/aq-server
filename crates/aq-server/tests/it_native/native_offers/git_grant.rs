@@ -833,3 +833,5 @@ mod try_ref {
 mod source_inventories;
 #[path = "git_grant/submodule_mappings.rs"]
 mod submodule_mappings;
+#[path = "git_grant/submodule_pin_updates.rs"]
+mod submodule_pin_updates;
