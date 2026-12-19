@@ -12310,6 +12310,37 @@
     {
       "cli": [
         "server",
+        "deployment"
+      ],
+      "grant": null,
+      "kind": "read",
+      "name": "server.deployment",
+      "owner_only": false,
+      "principals": {
+        "agent": {
+          "body": "query",
+          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {},
+            "required": [],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/agent/server/deployment"
+          }
+        }
+      },
+      "summary": "The commit the AQ server runs (deployed_commit, source_revision) and whether a server.restart or server.deploy is open (open_operation: its state, the phases the host has started in progress, or null) and how the last one ended (last_operation: state and typed error). Never the reason or detail, which server.status shows the owner",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "server",
         "release-checks"
       ],
       "grant": "dashboard.read",
@@ -12484,7 +12515,7 @@
           }
         }
       },
-      "summary": "The server's version, health and update state, this boot (control.boot_id, control.booted_at_ms), the deployed commit and the state of server.restart and server.deploy (control)",
+      "summary": "The server's version, health and update state, this boot (control.boot_id, control.booted_at_ms), the deployed commit and the state of server.restart and server.deploy (control): the open and last operation with its reason, the phases the host has started (progress) and its detail (a failed step's command, exit and output tail, a failed health check's last probe, and the host's log tail)",
       "target": {
         "rule": "own"
       }

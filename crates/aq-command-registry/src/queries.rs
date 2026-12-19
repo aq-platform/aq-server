@@ -566,6 +566,8 @@ fn operational_query(path: &str) -> Option<&'static [QueryParam]> {
         "/api/workers" | "/api/status" | "/api/execution/attempts/{id}" => NONE,
         // server_control/release_checks.rs::read
         "/api/server/release-checks/{commit}" => NONE,
+        // aq-server agent_access.rs::server_deployment
+        "/v1/agent/server/deployment" => NONE,
         // aq-supervisor-control api.rs::list
         "/api/supervisors" => NONE,
         // aq-server platform_diagnostics.rs::read
