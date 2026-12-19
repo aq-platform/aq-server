@@ -246,6 +246,26 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             r#"{"type":"object","additionalProperties":false,"required":["project_id","attempt_id","operation_id","reason"],"properties":{"project_id":{"type":"string","format":"uuid","description":"The attempt's project"},"attempt_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"reason":{"type":"string","minLength":1,"maxLength":4096,"description":"Why the launch is over, recorded with your identity"}}}"#,
         ),
     ),
+    read(
+        "attempt.source_handoff.show",
+        "dashboard.read",
+        TargetRule::Own,
+        "For a stopped attempt whose worker.receipt_recovery was refused with digest_mismatch (task.work next action inspect_source_handoff): the newest recovery and its handoff, the server's expected digests and the worker's observed sealed digests with the fields that differ, the task ref head in AQ Git, any recorded disposition, and which dispositions are open. Read only",
+    )
+    .with_owner(Some(Route::get(
+        "/api/execution/projects/{project}/attempts/{id}/source-handoff",
+        &[("project", "project_id"), ("id", "attempt_id")],
+    ))),
+    owner_write(
+        "attempt.source_handoff.dispose",
+        "attempt.control",
+        "Record a verified source disposition for a stopped attempt whose newest worker.receipt_recovery was refused with digest_mismatch, after attempt.source_handoff.show: no_changes when its report says the checkout is unchanged, or retained_source when AQ Git holds git_head on its task ref. Needs a held claim, released compute and quiescent effects. The report and receipts are kept, the disposition becomes the retained-source receipt with your identity and reason, and the task claim is released through ordinary replacement; a remaining hold is returned. Never abandons the attempt",
+        post_route(
+            "/api/execution/projects/{project}/attempts/{id}/source-handoff",
+            &[("project", "project_id"), ("id", "attempt_id")],
+            r#"{"type":"object","additionalProperties":false,"required":["project_id","attempt_id","operation_id","recovery_operation_id","report_id","disposition","reason"],"properties":{"project_id":{"type":"string","format":"uuid","description":"The attempt's project"},"attempt_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"recovery_operation_id":{"type":"string","format":"uuid","description":"The refused receipt recovery, as attempt.source_handoff.show names it"},"report_id":{"type":"string","format":"uuid","description":"The attempt's current report, as attempt.source_handoff.show names it"},"disposition":{"enum":["no_changes","retained_source"]},"git_head":{"type":"string","pattern":"^[0-9a-f]{40}$","description":"Required for retained_source and refused for no_changes: the head the task ref holds"},"reason":{"type":"string","minLength":1,"maxLength":4096,"description":"What you verified, recorded with your identity"}}}"#,
+        ),
+    ),
     owner_write(
         "server.restart",
         "server.admin",

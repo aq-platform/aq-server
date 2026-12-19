@@ -367,6 +367,26 @@ impl Drop for Case {
     }
 }
 impl Case {
+    pub async fn retain_fixture_child(&self, project: Uuid, repo: Uuid, commit: &str) {
+        let handle = Uuid::new_v4();
+        self.source_pins
+            .lock()
+            .unwrap()
+            .insert(handle, commit.to_owned());
+        sqlx::query(
+            "INSERT INTO profiled_main_syncs (project_id,repository_id,binding_generation,
+            reference,retention_handle,head,synced_at_ms,recorded_at_ms)
+            VALUES ($1,$2,1,'refs/heads/main',$3,$4,1,1)",
+        )
+        .bind(project)
+        .bind(repo)
+        .bind(handle)
+        .bind(commit)
+        .execute(&self.env.env.pool)
+        .await
+        .unwrap();
+    }
+
     pub async fn pin_source(&mut self, commit: String) -> Uuid {
         let handle = Uuid::new_v4();
         self.source_pins
@@ -963,8 +983,12 @@ async fn setup_with(
                 .await.expect("resume final publication inspection").unwrap().forget();
         }
         let mut raw = None;
+        let requested_repo = r["repository_id"].as_str().and_then(|v| Uuid::parse_str(v).ok());
+        let child_repo = requested_repo.filter(|repo| *repo != repository
+            && inventories.lock().unwrap().keys().any(|(id,_)| id == repo));
         let result=match r["operation"].as_str().unwrap(){
-            "repo.show"=>json!({"repository_id":repository,"binding_generation":1,"identity":"synthetic-native-repository","mode":"central","object_format":"sha1"}),
+            "capabilities" => json!({}),
+            "repo.show"=>json!({"repository_id":child_repo.unwrap_or(repository),"binding_generation":1,"identity":"synthetic-native-repository","mode":"central","object_format":"sha1"}),
             "repo.retain_ref"=>json!({"ref":r["params"]["ref"],"head":{"algorithm":"sha1","hex":"a".repeat(40)},"retention_handle":handle,"synced_at_ms":export_clock.load(Ordering::SeqCst)}),
             "repo.observation"=>{let at=export_clock.load(Ordering::SeqCst);json!({"observation_id":Uuid::new_v4(),"started_at_ms":at-1,"completed_at_ms":at,"binding_generation":1,"covered_refs":["refs/heads/main"],"last_refresh_error":null,"refs":{"refs/heads/main":"a".repeat(40)}})},
             "inspect" if export_mode.load(Ordering::SeqCst) == GIT_BUSY_AFTER_EXPORT
@@ -1009,10 +1033,20 @@ async fn setup_with(
                 }
                 reply
             },
+            "repo.retain_commit" if child_repo.is_some() => {
+                let id: Uuid = serde_json::from_value(r["operation_id"].clone()).unwrap();
+                let commit = r["params"]["commit"].clone();
+                let historical: Uuid = serde_json::from_value(r["params"]["retention_handle"].clone()).unwrap();
+                let mut pins = pins.lock().unwrap();
+                assert_eq!(pins.get(&historical).map(String::as_str),commit["hex"].as_str());
+                pins.insert(id,commit["hex"].as_str().unwrap().into());
+                json!({"repository_id":child_repo,"repository_identity":"synthetic-native-repository",
+                    "binding_generation":1,"retention_handle":id,"commit":commit})
+            },
             "retention.inspect" if fail_inspection => json!({"refused":{"code":"overloaded",
                 "message":"private peer reply detail","details":{},"retry":"safe_same_operation"}}),
             "retention.inspect" if refused_handle => json!({"refused":{"code":"unavailable","message":"private peer reply detail","retry":"same_operation"}}),
-            "retention.inspect"=>{let id=r["params"]["handle_id"].as_str().unwrap();if let Some(oid)=id.parse::<Uuid>().ok().and_then(|id| pins.lock().unwrap().get(&id).cloned()){json!({"version":1,"id":id,"repository_id":repository,"binding_generation":1,"generation":1,"state":"active","refs":[{"name":"refs/aq-git/checkpoints/synthetic","oid":oid}],"release_operation":null,"release_reason":null})}else if let Some((true,oid))=retained.lock().unwrap().get(id).cloned(){json!({"version":1,"id":id,"repository_id":repository,"binding_generation":1,"generation":1,"state":"active","refs":[{"name":format!("refs/aq-git/candidates/{id}/prefix/0"),"oid":oid}],"release_operation":null,"release_reason":null})}else{let oid=retained.lock().unwrap().get(id).map_or_else(||"a".repeat(40),|(_,oid)|oid.clone());json!({"version":1,"id":id,"repository_id":repository,"binding_generation":1,"generation":1,"resource":"transfer","refs":[{"name":format!("refs/aq-git/transfers/{id}"),"oid":oid}],"state":"active","dependencies":[],"release_operation":null,"release_reason":null})}},
+            "retention.inspect"=>{let id=r["params"]["handle_id"].as_str().unwrap();if let Some(oid)=id.parse::<Uuid>().ok().and_then(|id| pins.lock().unwrap().get(&id).cloned()){json!({"version":1,"id":id,"repository_id":child_repo.unwrap_or(repository),"binding_generation":1,"generation":1,"state":"active","refs":[{"name":"refs/aq-git/checkpoints/synthetic","oid":oid}],"release_operation":null,"release_reason":null})}else if let Some((true,oid))=retained.lock().unwrap().get(id).cloned(){json!({"version":1,"id":id,"repository_id":child_repo.unwrap_or(repository),"binding_generation":1,"generation":1,"state":"active","refs":[{"name":format!("refs/aq-git/candidates/{id}/prefix/0"),"oid":oid}],"release_operation":null,"release_reason":null})}else{let oid=retained.lock().unwrap().get(id).map_or_else(||"a".repeat(40),|(_,oid)|oid.clone());json!({"version":1,"id":id,"repository_id":child_repo.unwrap_or(repository),"binding_generation":1,"generation":1,"resource":"transfer","refs":[{"name":format!("refs/aq-git/transfers/{id}"),"oid":oid}],"state":"active","dependencies":[],"release_operation":null,"release_reason":null})}},
             "artifact.export" => {
                 let id = serde_json::from_value(r["operation_id"].clone()).unwrap();
                 if let Some(replay) = journal.begin(id, &r) {

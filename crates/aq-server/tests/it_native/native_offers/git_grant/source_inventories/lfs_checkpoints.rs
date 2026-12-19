@@ -698,18 +698,26 @@ async fn cancelled_attempts_cannot_checkpoint_or_acknowledge() {
 
 #[tokio::test]
 async fn read_only_sources_never_name_a_checkpoint_range() {
-    // A read-only LFS source (here beside a writable child) never names a
-    // checkpoint range of its own.
+    // A pinned LFS child beside a writable sibling cannot name a checkpoint range.
     let (c, _) = setup_read_only_lfs_offer().await;
-    grant(&c).await.unwrap();
     let attempt = c.request.binding.attempt_id;
-    let read_only: Uuid = sqlx::query_scalar(
-        "SELECT repository_id FROM task_workspace_sources WHERE task_id=$1 AND access='read'",
-    )
-    .bind(c.case.env.lineage.task_id)
-    .fetch_one(&c.case.env.env.pool)
-    .await
-    .unwrap();
+    let (status, bytes) = get(&c.case, &format!("/v1/git/grants/{attempt}/workspaces")).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    let sources = body["workspaces"].as_array().unwrap();
+    assert!(
+        sources
+            .iter()
+            .any(|s| s["access"] == "write" && s["lfs_v1"].is_object())
+    );
+    let child = sources
+        .iter()
+        .find(|s| s["submodule_v1"].is_object())
+        .unwrap();
+    assert_eq!(child["access"], "read");
+    assert!(child["lfs_v1"].is_object());
+    let read_only = child["repository_id"].as_str().unwrap();
+    grant(&c).await.unwrap();
     let range = json!({"operation_id":Uuid::new_v4(),"binding_generation":1,"base":"a".repeat(40),"head":"c".repeat(40)});
     let response = aq_server::build_worker_router(c.case.env.env.state.clone())
         .oneshot(

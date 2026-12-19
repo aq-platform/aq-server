@@ -594,9 +594,10 @@ fn operational_query(path: &str) -> Option<&'static [QueryParam]> {
         | "/api/settings/global-supervisor-document"
         | "/api/intelligence/registry" => NONE,
         // repository_onboarding.rs::show; profiled_execution/disposition.rs::read;
-        // aq-supervisor-control api.rs::operation
+        // disposition/source_handoff.rs::read; aq-supervisor-control api.rs::operation
         "/api/repositories/onboard/{operation_id}"
         | "/api/execution/attempts/{id}/disposition"
+        | "/api/execution/projects/{project}/attempts/{id}/source-handoff"
         | "/api/supervisors/{id}/operations/{operation}" => NONE,
         // aq-playbook-authoring http.rs::list, ::read; aq-internal-work http.rs::read,
         // ::operation, ::run; routing/http.rs::policy, ::routes

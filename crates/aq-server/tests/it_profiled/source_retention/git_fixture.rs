@@ -52,6 +52,10 @@ pub(super) struct WorkerBundle {
 }
 impl WorkerBundle {
     pub(super) async fn create(h: &mut Harness) -> Self {
+        Self::with_gitlink(h, None).await
+    }
+
+    pub(super) async fn with_gitlink(h: &mut Harness, child: Option<&str>) -> Self {
         let worker = tempfile::tempdir().unwrap();
         let seed = worker.path().join("seed");
         tokio::fs::create_dir(&seed).await.unwrap();
@@ -59,13 +63,32 @@ impl WorkerBundle {
         tokio::fs::write(seed.join("source"), "base\n")
             .await
             .unwrap();
-        git_cmd(&seed, &["add", "."]).await;
+        git_cmd(&seed, &["add", "source"]).await;
+        if let Some(child) = child {
+            tokio::fs::write(
+                seed.join(".gitmodules"),
+                b"[submodule \"shared\"]\n  path = deps/shared\n  url = ../child\n",
+            )
+            .await
+            .unwrap();
+            git_cmd(&seed, &["add", ".gitmodules"]).await;
+            git_cmd(
+                &seed,
+                &[
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    &format!("160000,{child},deps/shared"),
+                ],
+            )
+            .await;
+        }
         git_cmd(&seed, &["commit", "-m", "base"]).await;
         let base = git_cmd(&seed, &["rev-parse", "HEAD"]).await;
         tokio::fs::write(seed.join("source"), "survives complete worker loss\n")
             .await
             .unwrap();
-        git_cmd(&seed, &["add", "."]).await;
+        git_cmd(&seed, &["add", "source"]).await;
         git_cmd(&seed, &["commit", "-m", "source"]).await;
         let source = git_cmd(&seed, &["rev-parse", "HEAD"]).await;
         let transfer_ref = format!("refs/aq-git/transfers/{}", h.manifest.artifact_id);

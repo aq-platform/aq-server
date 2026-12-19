@@ -216,6 +216,18 @@ async fn inventory_case(unchanged: bool) {
         assert!(refused["started"].is_null());
         assert!(refused.get("stopped").is_none());
     }
+    // Task a7c3e1d2: the last digest_mismatch keeps both sides for attempt.source_handoff.show.
+    let kept: Value = sqlx::query_scalar(
+        "SELECT evidence FROM receipt_inventory_mismatches WHERE attempt_id=$1 AND node_id=$2",
+    )
+    .bind(binding.attempt_id)
+    .bind(node_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(kept["observed"]["stopped_digest"], json!(Digest::of(b"conflict")));
+    assert_eq!(kept["expected"]["stopped_digest"], json!(stop_digest), "{kept}");
+    assert!(kept["differs"].as_array().unwrap().contains(&json!("stopped_digest")));
     let (mut tx, free) = aq_server::test_support::slot_poll_open(&env.state, &auth, slot as u32)
         .await
         .unwrap();

@@ -459,6 +459,22 @@ pub(crate) struct Child {
     pub link: Submodule,
 }
 
+impl Child {
+    pub(crate) fn repository(&self) -> Repository {
+        Repository {
+            id: self.repository_id,
+            generation: self.binding_generation as u64,
+        }
+    }
+
+    pub(crate) fn retention_unavailable(&self) -> AppError {
+        AppError::WorkspaceSource(format!(
+            "Repository {} revision {}, path {:?}: aq-git could not verify exact child source custody. Restore the retained child revision and its assets in the registered child repository and recheck.",
+            self.repository_id, self.link.gitlink_oid, self.link.path
+        ))
+    }
+}
+
 /// Resolve one declared path to its registered child. `claimed` is the
 /// peer's optional statement of the child repository, which must agree.
 #[allow(clippy::too_many_arguments)]
@@ -892,40 +908,6 @@ pub(crate) async fn revoke(db: &mut PgConnection, mapping: Uuid) -> sqlx::Result
     .await
 }
 
-/// Whether a granted child still matches its standing mapping: path, child
-/// identity and gitlink. Children explicitly requested by the task have no
-/// standing row and keep their reviewed request.
-pub(crate) async fn standing_current(
-    db: &mut PgConnection,
-    home: Uuid,
-    task: Uuid,
-    source: &Source,
-    link: &Submodule,
-) -> sqlx::Result<bool> {
-    type StandingRow = (Option<String>, Option<Uuid>, Option<i64>, String);
-    let row: Option<StandingRow> = sqlx::query_as(
-        "SELECT m.path,m.child_repository_id,m.child_binding_generation,d.gitlink_oid
-         FROM task_workspace_submodule_sources d
-         LEFT JOIN project_submodule_mappings m ON m.mapping_id=d.mapping_id AND m.parent_project_id=d.home_project_id
-              AND m.child_project_id=d.target_project_id
-         WHERE d.home_project_id=$1 AND d.task_id=$2 AND d.target_project_id=$3",
-    )
-    .bind(home)
-    .bind(task)
-    .bind(source.target_project_id)
-    .fetch_optional(db)
-    .await?;
-    Ok(match row {
-        None => true,
-        Some((path, repo, generation, gitlink)) => {
-            path.as_deref() == Some(link.path.as_str())
-                && repo == Some(source.repository_id)
-                && generation == Some(source.binding_generation)
-                && gitlink == link.gitlink_oid
-        }
-    })
-}
-
 /// The peer's per-path statement of the child repository, if any.
 pub(crate) fn claims(value: &Value) -> BTreeMap<String, (Option<Uuid>, Option<u64>)> {
     value["submodules"]
@@ -940,6 +922,35 @@ pub(crate) fn claims(value: &Value) -> BTreeMap<String, (Option<Uuid>, Option<u6
             Some((path, (repo, c["binding_generation"].as_u64())))
         })
         .collect()
+}
+
+/// Read current mapping and standing share even for an explicit workspace request.
+pub(crate) async fn authorized_declaration(
+    db: &mut PgConnection,
+    parent: Uuid,
+    source: &Source,
+    link: &Submodule,
+) -> sqlx::Result<Option<String>> {
+    let statement = format!(
+        "SELECT m.declaration_sha256 FROM project_submodule_mappings m
+         JOIN project_execution_bindings b ON b.project_id=m.child_project_id
+         WHERE m.parent_project_id=$1 AND m.child_project_id=$2 AND m.path=$3
+           AND m.child_repository_id=$4 AND m.child_binding_generation=$5
+           AND b.revision=$6 AND b.binding->>'enabled'='true'
+           AND b.binding->>'repository_id'=$4::text
+           AND b.binding->>'repository_binding_generation'=$5::text
+           AND {} FOR SHARE OF m,b",
+        SHARED.replace("PARENT", "$1")
+    );
+    sqlx::query_scalar(&statement)
+        .bind(parent)
+        .bind(source.target_project_id)
+        .bind(&link.path)
+        .bind(source.repository_id)
+        .bind(source.binding_generation)
+        .bind(source.project_revision)
+        .fetch_optional(db)
+        .await
 }
 
 #[cfg(test)]

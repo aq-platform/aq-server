@@ -127,7 +127,7 @@ async fn setup_feature_offer_with(
 ) -> (Prepared, Value) {
     setup_sources(children, primary_lfs, enrolled, false).await
 }
-/// A writable LFS child beside a read-only source that also tracks LFS.
+/// A read-only LFS child beside a writable source that also tracks LFS.
 async fn setup_read_only_lfs_offer() -> (Prepared, Value) {
     setup_sources(true, true, true, true).await
 }
@@ -135,7 +135,7 @@ async fn setup_sources(
     children: bool,
     primary_lfs: bool,
     enrolled: bool,
-    read_only_lfs: bool,
+    writable_lfs_sibling: bool,
 ) -> (Prepared, Value) {
     let mut case = native_offer::setup_source_features().await;
     let primary = case.env.frozen.project.binding.repository_id;
@@ -146,8 +146,7 @@ async fn setup_sources(
         // Distinct disposable projects/repositories; ordinary read-only source
         // remains a sibling view beside the direct registered child.
         for child in [true, false] {
-            // The direct child is a registered project whose binding shares
-            // read access with the parent; its path is mapped below.
+            // The direct child is a registered project whose path is mapped below.
             let (project, repository) = if child {
                 super::submodule_mappings::register_child(&case, true).await
             } else {
@@ -156,16 +155,23 @@ async fn setup_sources(
                     .bind(project).bind(repository.to_string()).execute(&case.env.env.pool).await.unwrap();
                 (project, repository)
             };
+            let access = if !child && writable_lfs_sibling {
+                "write"
+            } else {
+                "read"
+            };
             sqlx::query("INSERT INTO task_workspace_sources(home_project_id,task_id,target_project_id,project_revision,repository_id,binding_generation,commit_oid,access,state) VALUES($1,$2,$3,1,$4,1,$5,$6,'approved')")
-                .bind(case.env.lineage.project_id).bind(case.env.lineage.task_id).bind(project).bind(repository).bind(&primary_head).bind(if child { "write" } else { "read" }).execute(&case.env.env.pool).await.unwrap();
+                .bind(case.env.lineage.project_id).bind(case.env.lineage.task_id).bind(project).bind(repository).bind(&primary_head).bind(access).execute(&case.env.env.pool).await.unwrap();
             install_inventory(
                 &case,
                 repository,
                 &primary_head,
                 vec![],
-                child || read_only_lfs,
+                child || writable_lfs_sibling,
             );
             if child {
+                case.retain_fixture_child(project, repository, &primary_head)
+                    .await;
                 links.push(json!({"repository_id":repository,"binding_generation":1,"submodule_v1":{"parent_repository_id":primary,"parent_commit":primary_head,"modules_blob_oid":"d".repeat(40),"path":"deps/shared","gitlink_oid":primary_head}}));
                 mapped.push(super::submodule_mappings::Child {
                     project,
@@ -413,7 +419,7 @@ async fn child_lfs_and_ordinary_read_only_source_preserve_source_permissions() {
         .find(|s| s.get("submodule_v1").is_some())
         .unwrap();
     assert!(child.get("lfs_v1").is_some());
-    assert_eq!(child["access"], "write");
+    assert_eq!(child["access"], "read");
     assert_eq!(child["checkout_head"], child["submodule_v1"]["gitlink_oid"]);
     assert!(
         sources
@@ -423,7 +429,7 @@ async fn child_lfs_and_ordinary_read_only_source_preserve_source_permissions() {
     // Altering the source permission invalidates the entire grant, not just
     // that source's extension.
     let id: Uuid = serde_json::from_value(child["project_id"].clone()).unwrap();
-    sqlx::query("UPDATE task_workspace_sources SET access='read' WHERE target_project_id=$1")
+    sqlx::query("UPDATE task_workspace_sources SET access='write' WHERE target_project_id=$1")
         .bind(id)
         .execute(&c.case.env.env.pool)
         .await

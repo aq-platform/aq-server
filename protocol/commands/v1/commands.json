@@ -568,6 +568,226 @@
     },
     {
       "cli": [
+        "attempt",
+        "source-handoff",
+        "dispose"
+      ],
+      "grant": "attempt.control",
+      "kind": "mutation",
+      "name": "attempt.source_handoff.dispose",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:836d175fe2aeb5923dcf5cb71407ffd3fda810444de4beae1a353f417b3768bf",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "attempt_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "disposition": {
+                "enum": [
+                  "no_changes",
+                  "retained_source"
+                ]
+              },
+              "git_head": {
+                "description": "Required for retained_source and refused for no_changes: the head the task ref holds",
+                "pattern": "^[0-9a-f]{40}$",
+                "type": "string"
+              },
+              "operation_id": {
+                "description": "Your ID for this change; repeat it to retry safely",
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "description": "The attempt's project",
+                "format": "uuid",
+                "type": "string"
+              },
+              "reason": {
+                "description": "What you verified, recorded with your identity",
+                "maxLength": 4096,
+                "minLength": 1,
+                "type": "string"
+              },
+              "recovery_operation_id": {
+                "description": "The refused receipt recovery, as attempt.source_handoff.show names it",
+                "format": "uuid",
+                "type": "string"
+              },
+              "report_id": {
+                "description": "The attempt's current report, as attempt.source_handoff.show names it",
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "attempt_id",
+              "operation_id",
+              "recovery_operation_id",
+              "report_id",
+              "disposition",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/execution/projects/{project}/attempts/{id}/source-handoff"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:836d175fe2aeb5923dcf5cb71407ffd3fda810444de4beae1a353f417b3768bf",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "attempt_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "disposition": {
+                "enum": [
+                  "no_changes",
+                  "retained_source"
+                ]
+              },
+              "git_head": {
+                "description": "Required for retained_source and refused for no_changes: the head the task ref holds",
+                "pattern": "^[0-9a-f]{40}$",
+                "type": "string"
+              },
+              "operation_id": {
+                "description": "Your ID for this change; repeat it to retry safely",
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "description": "The attempt's project",
+                "format": "uuid",
+                "type": "string"
+              },
+              "reason": {
+                "description": "What you verified, recorded with your identity",
+                "maxLength": 4096,
+                "minLength": 1,
+                "type": "string"
+              },
+              "recovery_operation_id": {
+                "description": "The refused receipt recovery, as attempt.source_handoff.show names it",
+                "format": "uuid",
+                "type": "string"
+              },
+              "report_id": {
+                "description": "The attempt's current report, as attempt.source_handoff.show names it",
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "attempt_id",
+              "operation_id",
+              "recovery_operation_id",
+              "report_id",
+              "disposition",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/execution/projects/{project}/attempts/{id}/source-handoff"
+          }
+        }
+      },
+      "summary": "Record a verified source disposition for a stopped attempt whose newest worker.receipt_recovery was refused with digest_mismatch, after attempt.source_handoff.show: no_changes when its report says the checkout is unchanged, or retained_source when AQ Git holds git_head on its task ref. Needs a held claim, released compute and quiescent effects. The report and receipts are kept, the disposition becomes the retained-source receipt with your identity and reason, and the task claim is released through ordinary replacement; a remaining hold is returned. Never abandons the attempt",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "attempt",
+        "source-handoff",
+        "show"
+      ],
+      "grant": "dashboard.read",
+      "kind": "read",
+      "name": "attempt.source_handoff.show",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:02d742d4a1a02a9f2f7381cf9677ee7a203205618bb18bcfb560129fa847c9cc",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "attempt_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "project_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "attempt_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/execution/projects/{project}/attempts/{id}/source-handoff"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:02d742d4a1a02a9f2f7381cf9677ee7a203205618bb18bcfb560129fa847c9cc",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "attempt_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "project_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "attempt_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/owner/api/execution/projects/{project}/attempts/{id}/source-handoff"
+          }
+        }
+      },
+      "summary": "For a stopped attempt whose worker.receipt_recovery was refused with digest_mismatch (task.work next action inspect_source_handoff): the newest recovery and its handoff, the server's expected digests and the worker's observed sealed digests with the fields that differ, the task ref head in AQ Git, any recorded disposition, and which dispositions are open. Read only",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
         "comment",
         "list"
       ],
