@@ -591,12 +591,12 @@ async fn withdrawing_the_authorization_invalidates_the_sealed_plan() {
     assert!(grant(&c).await.is_err());
 }
 
-/// A parent result may change the pin only by the sealed A -> C transition
-/// with unchanged metadata. A direct edit to B, a changed `.gitmodules` or
-/// keeping C with other metadata is refused with precise evidence; an
-/// unchanged ordinary link and the authorized transition are acknowledged.
+/// A pushed parent result never changes a pin (M9b): only aq-git's trusted
+/// candidate applies the sealed A -> C transition. A direct edit to B, a
+/// changed `.gitmodules`, the task tip T and even the authorized C are
+/// refused with precise evidence; an unchanged ordinary link is acknowledged.
 #[tokio::test]
-async fn parent_results_change_the_pin_only_by_the_authorized_transition() {
+async fn parent_results_never_push_a_pin_change() {
     let p = parent_with(true).await;
     let modules = blob(modules_text().as_bytes());
     let (status, _) =
@@ -662,7 +662,8 @@ async fn parent_results_change_the_pin_only_by_the_authorized_transition() {
             false,
         ),
         ("4".repeat(40), p.commits.t.clone(), text.as_str(), false),
-        ("5".repeat(40), p.commits.c.clone(), text.as_str(), true),
+        ("5".repeat(40), p.commits.c.clone(), text.as_str(), false),
+        ("6".repeat(40), p.commits.a.clone(), text.as_str(), true),
     ] {
         install_parent(&c.case, &head, &[child(&oid)], Some(text));
         let judged = acknowledge(head.clone()).await;

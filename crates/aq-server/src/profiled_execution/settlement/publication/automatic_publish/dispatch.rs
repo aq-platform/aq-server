@@ -86,8 +86,12 @@ impl<'a> Prepared<'a> {
                             tracing::info!(%report_id, observed = %observed.hex, rebases, "publication target moved; re-applying the retained result on it");
                             let target = prepared.target.rebased(&observed);
                             let recorded = prepared.recorded.clone();
-                            let next =
-                                publication.prepare_on(delivery, target, (recorded, observed));
+                            let next = publication.prepare_on(
+                                state,
+                                delivery,
+                                target,
+                                (recorded, observed),
+                            );
                             match next.await? {
                                 Some(next) => {
                                     prepared = next;

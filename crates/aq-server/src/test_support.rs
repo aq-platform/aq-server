@@ -37,6 +37,35 @@ pub async fn lfs_require_pushed(
     .await
 }
 
+/// Git submodules M9b: create (or replay) the trusted pin candidate of one
+/// result from its transport source; `(candidate_id, source, head)`.
+#[cfg(feature = "test-support")]
+pub async fn pin_candidate(
+    state: &crate::AppState,
+    attempt: Uuid,
+    report: Uuid,
+    source: Option<&str>,
+) -> Result<Option<(Uuid, String, String)>, crate::error::AppError> {
+    use crate::profiled_execution::git_grant::workspaces::submodules::pin_update::candidate;
+    let source = source.map_or(candidate::Source::Unchanged, candidate::Source::Head);
+    Ok(candidate::prepare(state, attempt, report, source)
+        .await?
+        .map(|p| (p.candidate_id, p.source_head, p.head)))
+}
+
+/// Git submodules M9b: the transition the central automatic candidate path
+/// sends for a candidate of `attempt`'s result built on `base`.
+#[cfg(feature = "test-support")]
+pub async fn pin_for_base(
+    state: &crate::AppState,
+    attempt: Uuid,
+    task: Uuid,
+    base: &str,
+) -> Result<Option<aq_delivery::PinUpdate>, String> {
+    use crate::profiled_execution::git_grant::workspaces::submodules::pin_update::candidate;
+    candidate::for_base(state, attempt, task, base).await
+}
+
 /// Record one custody receipt per inventory the attempt's plan admitted, as
 /// the terminal result owner does before acknowledging the parent.
 #[cfg(feature = "test-support")]

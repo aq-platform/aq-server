@@ -228,6 +228,7 @@ mod tests {
             revision: "c".repeat(64),
             head: "a".repeat(40),
             checkpoint: None,
+            pin_candidate: None,
         };
         let target = DeliveryTarget {
             git: GitTarget {

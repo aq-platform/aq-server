@@ -248,7 +248,7 @@ async fn identity(
     key: &Key,
     repo: Uuid,
 ) -> Result<(Identity, bool)> {
-    match publication::identity(&mut **tx, key.0, key.1, &key.2, repo).await {
+    match publication::identity(tx, key.0, key.1, &key.2, repo).await {
         Ok(id) => Ok((id, false)),
         Err(DeliveryError::InvalidInput(publication::MISSING_RESULT)) => {
             let r = super::super::results::load_locked(state, tx, key.1).await?;
@@ -776,9 +776,10 @@ pub(crate) async fn alternate_review(
         }
         error => Err(error),
     };
-    let id = match publication::identity(&state.store.pool, project, report, revision, repository)
-        .await
-    {
+    let mut conn = state.store.pool.acquire().await.map_err(db)?;
+    let identified = publication::identity(&mut conn, project, report, revision, repository).await;
+    drop(conn);
+    let id = match identified {
         Ok(id) => id,
         Err(error) => return declined(super::publication::error(error)),
     };

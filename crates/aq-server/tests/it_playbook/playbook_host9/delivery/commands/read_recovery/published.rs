@@ -184,7 +184,7 @@ async fn owner_draft_holds_an_actorless_result_until_explicit_publication() {
             .await
             .unwrap();
     let identity = retained_publication::identity(
-        &pool,
+        &mut pool.acquire().await.unwrap(),
         r.original.project_id,
         report,
         &revision,
@@ -339,7 +339,7 @@ async fn a_publication_receipted_after_a_transport_outage_opens_without_a_second
             .unwrap();
     let target = default_target();
     let identity = publication::identity(
-        &pool,
+        &mut pool.acquire().await.unwrap(),
         r.original.project_id,
         r.original.result_id,
         &revision,

@@ -1798,7 +1798,7 @@ async fn explicit_redispatch_keeps_the_stopped_results_claim_until_retry() {
             .await
             .unwrap();
     let identity = retained_publication::identity(
-        &pool,
+        &mut pool.acquire().await.unwrap(),
         c.env.lineage.project_id,
         report,
         &revision,
