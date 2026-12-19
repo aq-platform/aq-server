@@ -641,9 +641,15 @@ async fn enqueue_restores_the_original_head_after_a_no_change_retry() {
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(f.calls(), ["POST graphql"; 4]);
 
-    let id = publication::identity(&f.pool, f.project, f.report, &revision, f.repository)
-        .await
-        .unwrap();
+    let id = publication::identity(
+        &mut f.pool.acquire().await.unwrap(),
+        f.project,
+        f.report,
+        &revision,
+        f.repository,
+    )
+    .await
+    .unwrap();
     let retained = publication::inspect(&f.pool, &id, None).await.unwrap();
     assert_eq!(retained["identity"]["head"], head);
     assert_eq!(retained["operations"].as_array().unwrap().len(), 1);

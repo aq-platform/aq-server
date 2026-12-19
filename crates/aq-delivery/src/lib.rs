@@ -56,8 +56,8 @@ pub use policy::{
 };
 pub use protocol::{
     CandidateResult, CandidateState, CommitMetadata, ConflictPath, GitError, OperationResult,
-    OperationStatus, PublishResult, Receipt, ReconcileResult, Resolution, RetainedSource,
-    RetryAdvice,
+    OperationStatus, PinUpdate, PublishResult, Receipt, ReconcileResult, Resolution,
+    RetainedSource, RetryAdvice,
 };
 use protocol::{WireResult, decode};
 pub use reconcile::{ReconcileRequest, ResolveDisposition, ResolveRequest};
@@ -129,6 +129,10 @@ pub struct CandidateRequest {
     pub base: ObjectId,
     pub source_receipts: Vec<Uuid>,
     pub commit: CommitMetadata,
+    /// Git submodules M9: the one authorized pin transition applied after
+    /// the sources, in a trusted commit. A pin-only candidate has no sources.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin_update: Option<PinUpdate>,
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct PublishRequest {
@@ -197,10 +201,18 @@ impl DeliveryService {
         } else {
             oid(&r.base, false)?;
             r.commit.validate()?;
-            if r.source_receipts.is_empty() || r.source_receipts.len() > 64 {
+            let minimum = usize::from(r.pin_update.is_none());
+            if r.source_receipts.len() < minimum || r.source_receipts.len() > 64 {
                 return Err(DeliveryError::InvalidInput(
                     "between 1 and 64 sources required",
                 ));
+            }
+            if let Some(pin) = &r.pin_update
+                && (!pin.valid()
+                    || pin.parent_commit != r.base
+                    || pin.parent_repository_id != r.context.repository_id)
+            {
+                return Err(DeliveryError::InvalidInput("invalid pin update"));
             }
             let unique: std::collections::HashSet<_> = r.source_receipts.iter().collect();
             if unique.len() != r.source_receipts.len() {
@@ -210,8 +222,11 @@ impl DeliveryService {
             for id in &r.source_receipts {
                 sources.push(retained_source::load(&mut tx, &r.context, *id).await?);
             }
-            op.freeze(&mut tx,
-                json!({"base":r.base,"sources":sources,"commit":r.commit,"merge_profile":"git-ort-v1"})).await?
+            let mut params = json!({"base":r.base,"sources":sources,"commit":r.commit,"merge_profile":"git-ort-v1"});
+            if let Some(pin) = &r.pin_update {
+                params["pin_update"] = serde_json::to_value(pin)?;
+            }
+            op.freeze(&mut tx, params).await?
         };
         tx.commit().await?;
         self.execute(&op, intent).await

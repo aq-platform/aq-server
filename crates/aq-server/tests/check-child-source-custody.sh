@@ -27,8 +27,11 @@ export AQ_TEST_GIT_CANDIDATE="$scratch/git-target/release/aq-git"
 export AQ_TEST_GIT_CANDIDATE_SHA256
 AQ_TEST_GIT_CANDIDATE_SHA256=$(sha256sum "$AQ_TEST_GIT_CANDIDATE" | cut -d' ' -f1)
 
+# Explicitly selected real-peer cases; a run that selects none fails.
 python3 scripts/ci-feature-run.py cargo nextest run --locked --profile ci -p aq-server \
     --features project_environments --test it_native --test it_profiled --run-ignored only \
+    --no-tests=fail \
     -E 'test(/::mapped_child_bundle_survives_offline_parent_and_rechecks_read_share$/)
      | test(/::parent_restore_requires_exact_child_receipt_and_asset_after_restart$/)
-     | test(/::sibling_bundle_http_hydrates_hidden_commit_and_refuses_revoked_source$/)'
+     | test(/::sibling_bundle_http_hydrates_hidden_commit_and_refuses_revoked_source$/)
+     | test(/::authorized_pin_update_is_published_only_through_the_real_aq_git_candidate$/)'

@@ -57,7 +57,8 @@ pub(super) async fn authorize(s: &AppState, user: &User, key: &Key) -> Result<()
 }
 pub(super) async fn identity(s: &AppState, user: &User, key: &Key, repo: Uuid) -> Result<Identity> {
     authorize(s, user, key).await?;
-    publication::identity(&s.store.pool, key.0, key.1, &key.2, repo)
+    let mut conn = s.store.pool.acquire().await.map_err(db)?;
+    publication::identity(&mut conn, key.0, key.1, &key.2, repo)
         .await
         .map_err(error)
 }
@@ -148,7 +149,10 @@ async fn redispatch(
         )));
     }
     authorize(&s, &user, &key).await?;
-    let load = || publication::identity(&s.store.pool, key.0, key.1, &key.2, q.repository_id);
+    let load = || async {
+        let mut conn = s.store.pool.acquire().await?;
+        publication::identity(&mut conn, key.0, key.1, &key.2, q.repository_id).await
+    };
     let id = match load().await {
         Err(aq_delivery::DeliveryError::InvalidInput(publication::MISSING_RESULT)) => {
             super::super::results::repair(&s, (key.0, key.1, &key.2), q.repository_id).await?;

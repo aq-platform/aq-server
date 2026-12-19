@@ -168,6 +168,7 @@ impl SavedSource {
             base,
             source_receipts: sources,
             commit,
+            pin_update: None,
         })
     }
 }

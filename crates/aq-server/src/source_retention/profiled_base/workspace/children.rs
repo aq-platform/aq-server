@@ -277,6 +277,60 @@ pub(crate) async fn retained_as(
     Ok(pin)
 }
 
+/// Git submodules M9b: the receipt aq-git requires for an authorized pin
+/// update. The parent commit's `delivered` dependency at `path` names one
+/// active child pin of exactly the child repository, generation and commit
+/// C; its `pin_id` is the completed `repo.retain_commit` operation whose
+/// handle retains C. A released pin, another child, generation, commit or
+/// metadata identity never qualifies, and the handle must still hold C in
+/// central aq-git. The protected delivery evidence stays a separate proof.
+pub(crate) async fn delivered_receipt(
+    state: &AppState,
+    parent: Parent<'_>,
+    (path, modules_blob_oid): (&str, &str),
+    child_project: Uuid,
+    child: Repository,
+    delivered: &str,
+) -> Result<Uuid> {
+    let row = sqlx::query(
+        "SELECT d.child_project_id,d.modules_blob_oid,p.*
+         FROM source_child_dependencies d JOIN source_child_pins p USING(export_id)
+         WHERE (d.parent_project_id,d.task_id,d.parent_repository_id,d.parent_binding_generation,d.parent_oid,d.path,d.role)
+              = ($1,$2,$3,$4,$5,$6,'delivered') AND p.release_intent IS NULL",
+    )
+    .bind(parent.project)
+    .bind(parent.task)
+    .bind(parent.repository.id)
+    .bind(parent.repository.generation as i64)
+    .bind(parent.commit)
+    .bind(path)
+    .fetch_optional(&state.store.pool)
+    .await
+    .map_err(crate::error::db)?
+    .ok_or_else(refused)?;
+    let pin = Pin::from_row(&row).map_err(crate::error::db)?;
+    if row
+        .try_get::<Uuid, _>("child_project_id")
+        .map_err(crate::error::db)?
+        != child_project
+        || row
+            .try_get::<&str, _>("modules_blob_oid")
+            .map_err(crate::error::db)?
+            != modules_blob_oid
+        || pin.repository() != child
+        || pin.commit() != delivered
+        || pin.export_receipt.is_none()
+    {
+        return Err(refused());
+    }
+    let rt = runtime(state)?;
+    let record = inspect_handle(&rt, child, pin.pin_id).await?;
+    if !retention_holds(&record, pin.pin_id, child, delivered) {
+        return Err(refused());
+    }
+    Ok(pin.pin_id)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn reserve_child(
     state: &AppState,

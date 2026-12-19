@@ -564,3 +564,6 @@ mod worker_refresh_assembly;
 
 #[path = "actual_git/sibling_bundle.rs"]
 mod sibling_bundle;
+
+#[path = "actual_git/pin_candidate.rs"]
+mod pin_candidate;

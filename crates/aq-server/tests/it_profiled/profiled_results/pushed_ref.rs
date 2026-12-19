@@ -717,7 +717,7 @@ async fn check_missing_head_redispatch(f: &Fixture, report: &ResultReport, prior
     .await
     .unwrap();
     let retained = identity(
-        &pool,
+        &mut pool.acquire().await.unwrap(),
         f.selection.lineage.project_id,
         id,
         &revision,

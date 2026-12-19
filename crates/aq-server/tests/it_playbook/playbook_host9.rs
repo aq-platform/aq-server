@@ -4230,6 +4230,7 @@ mod delivery {
                 revision: oid('f'),
                 head: oid('a'),
                 checkpoint: None,
+                pin_candidate: None,
             };
             let merged = merge::Merged {
                 pull_request: 7,
