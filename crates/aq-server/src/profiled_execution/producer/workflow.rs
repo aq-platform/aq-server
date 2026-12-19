@@ -805,6 +805,65 @@ fn frozen_commit<'a>(
         _ => Some(observed.admission.resolved_object.hex.as_str()),
     }
 }
+/// The task gates of a result delivery holds.
+const DELIVERY_HOLDS: [&str; 3] = [
+    "delivery_policy_held",
+    "returns_exhausted",
+    "delivery_result_held",
+];
+
+/// A result delivery holds goes back to an agent with reason `new_input` once the task moved
+/// past its attempt's input: a Graph edit (text, criteria, dependencies; `version` is the
+/// ready read's) or a comment by a person or supervisor since the attempt was offered. An owner
+/// retry still ends the hold too. shortcut: until delivery runs again on a held result's
+/// changed facts, the server returns it here, which replaces the delivery decision.
+async fn return_on_new_input(state: AppState, task: Uuid, version: u64) {
+    let pool = &state.store.pool;
+    let held: Result<Option<Uuid>, sqlx::Error> = sqlx::query_scalar(
+        "SELECT d.result_id FROM execution_attempts a JOIN profiled_launches l USING(attempt_id)
+         JOIN profiled_result_heads h USING(attempt_id)
+         JOIN delivery_decisions d ON d.result_id=h.report_id AND d.task_id=a.task_id
+         WHERE a.task_id=$1 AND a.holds_task AND d.decision='held'
+           AND ((l.execution_spec#>>'{task,version}')::bigint<$2
+             OR EXISTS(SELECT 1 FROM task_comments c WHERE c.task_id=$1
+               AND c.author_kind IN ('owner','supervisor')
+               AND GREATEST(c.created_at,c.edited_at)>to_timestamp(
+                 (l.graph_task_observation#>>'{native_offer,offered,clock,server_time_ms}')::bigint/1000.0)))
+         LIMIT 1",
+    )
+    .bind(task)
+    .bind(i64::try_from(version).unwrap_or(i64::MAX))
+    .fetch_optional(pool)
+    .await;
+    let result = match held {
+        Ok(Some(result)) => result,
+        Ok(None) => return,
+        Err(error) => {
+            tracing::warn!(%task, %error, "held result's input not read");
+            return;
+        }
+    };
+    let port = crate::playbooks::host_adapters::ServerSettlement(state.clone());
+    let now = (state.clock)().timestamp_millis();
+    let input = serde_json::json!({"reason": "new_input", "update_from_main": true});
+    let returned = aq_playbook_domain::delivery_decisions::settle(
+        &port,
+        pool,
+        || Ok(now),
+        "work.return",
+        &input,
+        (task, result),
+    );
+    match returned.await {
+        Ok(answer) => {
+            tracing::info!(%task, %result, outcome = %answer.outcome, "held result returned for new input")
+        }
+        Err(error) => {
+            tracing::warn!(%task, %result, ?error, "held result not returned for new input")
+        }
+    }
+}
+
 async fn first_eligible_task<F, Fut>(
     ready: &crate::agent_access::scheduling::ReadyPage,
     skipped: &std::collections::BTreeSet<Uuid>,
@@ -1293,6 +1352,12 @@ async fn offers(
                 )
                 .await?;
                 let workspace_tasks = &workspace_tasks;
+                let versions: std::collections::BTreeMap<Uuid, u64> = ready
+                    .items
+                    .iter()
+                    .map(|item| (item.revision.task_id, item.revision.version))
+                    .collect();
+                let versions = &versions;
                 let (placed, items, role_held) = (&placements, &ready.items, &role_held);
                 let (polled, node) = (&diagnostics, auth.id());
                 if let Some((task, assessment)) = on_heap(|| {
@@ -1332,6 +1397,14 @@ async fn offers(
                         {
                             return Ok(Assessment::Blocked(reason));
                         }
+                        // Every hold names what ends it: end one whose event has happened.
+                        let version = versions.get(&task).copied();
+                        if let Some(version) = version {
+                            holds::recheck(pool, task, version, at).await;
+                        }
+                        if holds::paused(pool, task).await {
+                            return Ok(Assessment::Blocked(holds::PAUSED));
+                        }
                         // A hold whose evidence is unchanged is not assessed again (R6; the
                         // fingerprint is read on every poll, so new evidence is seen at once).
                         let print = hold_memo::fingerprint(pool, task, project).await;
@@ -1354,6 +1427,11 @@ async fn offers(
                             {
                                 a = Assessment::Blocked(code);
                             }
+                        }
+                        if let (Assessment::Blocked(code), Some(version)) = (&a, version)
+                            && DELIVERY_HOLDS.contains(code)
+                        {
+                            tokio::spawn(return_on_new_input(state.clone(), task, version));
                         }
                         match (&a, print) {
                             (Assessment::Blocked(reason), Some(print)) => {
@@ -1791,10 +1869,7 @@ async fn offers(
                             aq_delivery::git_grant::PUBLICATION_REDISPATCH_PENDING
                         }
                         "delivery_result_held" => "delivery_result_held",
-                        code => match holds::OWNER_GATED_TASK_HOLDS
-                            .into_iter()
-                            .find(|hold| *hold == code)
-                        {
+                        code => match holds::gate_code(code) {
                             Some(hold) => hold,
                             None => return Err(AppError::Conflict(reason)),
                         },

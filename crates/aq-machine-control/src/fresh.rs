@@ -137,7 +137,7 @@ pub async fn record(
     .execute(&mut *conn)
     .await?;
     sqlx::query(
-        "UPDATE task_holds SET cleared_at=$2,cleared_by='owner_override' WHERE task_id=$1 AND cleared_at IS NULL",
+        "UPDATE task_holds SET cleared_at=$2,cleared_by='owner_override' WHERE task_id=$1 AND cleared_at IS NULL AND reason<>'paused'",
     )
     .bind(task)
     .bind(now)

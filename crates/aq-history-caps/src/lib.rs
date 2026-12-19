@@ -221,11 +221,15 @@ pub fn attested_index_rows() -> Vec<serde_json::Value> {
 
 // Keep this boundary in sync with the owner-hold migration and aq-machine-control.
 const OWNER_HOLDS_FORMAT: u32 = 268;
+// Migration 0321: holds that name what ends them.
+const SELF_CLEARING_FORMAT: u32 = 321;
 
 /// The R6 hold-clearing trigger and its function at the supported format.
 /// Migration 0268 makes owner gates survive ordinary claim release.
 pub fn attested_trigger_rows(supported: u32) -> Vec<serde_json::Value> {
-    let sql = if supported >= OWNER_HOLDS_FORMAT {
+    let sql = if supported >= SELF_CLEARING_FORMAT {
+        include_str!("../../aq-server/migrations/0321_self_clearing_task_holds.sql")
+    } else if supported >= OWNER_HOLDS_FORMAT {
         include_str!("../../aq-server/migrations/0268_authoritative_owner_holds.sql")
     } else {
         include_str!("../../aq-server/migrations/0106_task_holds.sql")
@@ -548,6 +552,14 @@ mod tests {
         let current = attested_trigger_rows(OWNER_HOLDS_FORMAT);
         assert_eq!(old[0], current[0], "the trigger definition is unchanged");
         assert_ne!(old[1], current[1], "the hold-clearing body changed");
+        let clearing = attested_trigger_rows(SELF_CLEARING_FORMAT);
+        assert_ne!(current[1], clearing[1], "0321 clears by ends_on");
+        assert!(
+            clearing[1]["body"]["body"]
+                .as_str()
+                .unwrap()
+                .contains("ends_on")
+        );
         assert!(
             current[1]["body"]["body"]
                 .as_str()
@@ -559,6 +571,7 @@ mod tests {
             OWNER_HOLDS_FORMAT - 1,
             OWNER_HOLDS_FORMAT,
             OWNER_HOLDS_FORMAT + 1,
+            SELF_CLEARING_FORMAT,
         ] {
             let rows = attested_trigger_rows(version);
             let mut actual = attested_index_rows();

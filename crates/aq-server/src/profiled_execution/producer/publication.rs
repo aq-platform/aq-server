@@ -101,7 +101,7 @@ pub(super) async fn publish(
     {
         return Err(refused("runtime qualification changed"));
     }
-    if let Some(code) = aq_machine_control::holds::owner_gate(&mut tx, built.spec.task.task_id)
+    if let Some(code) = aq_machine_control::holds::gate(&mut tx, built.spec.task.task_id)
         .await
         .map_err(crate::machine_api::mapped)?
     {

@@ -822,29 +822,6 @@ async fn hold_expiry_never_releases_a_task_under_an_owner_gated_hold() {
     assert!(!held(&f, attempt).await);
 }
 
-#[test]
-fn every_limit_hold_an_owner_retry_overrides_is_owner_gated() {
-    use aq_machine_control::holds;
-    for code in disposition::OWNER_GATED_TASK_HOLDS {
-        assert!(holds::valid_code(code), "{code}");
-    }
-    for code in [
-        "lineage_retry_budget_exhausted",
-        "lineage_cost_budget_exhausted",
-        "never_granted_retry_bound_exhausted",
-        "replacement_policy_retry_budget_exhausted",
-        "replacement_policy_time_budget_exhausted",
-        "returns_exhausted",
-        "delivery_policy_held",
-    ] {
-        assert!(holds::is_budget_hold(code), "{code}");
-        assert!(
-            disposition::OWNER_GATED_TASK_HOLDS.contains(&code),
-            "{code}"
-        );
-    }
-}
-
 #[tokio::test]
 async fn hold_expiry_respects_the_extension_on_a_stop_without_a_result() {
     let (f, start) = stopped_attempt().await;

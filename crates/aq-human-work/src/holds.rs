@@ -170,7 +170,14 @@ pub async fn recorded_hold(
 ) -> Option<Value> {
     let h = current?;
     let phrase = aq_machine_control::holds::phrase(&h.reason);
-    let mut shown = task_hold(h.attempt_id, &h.status, &h.reason, &phrase);
+    let mut shown = task_hold(
+        h.attempt_id.unwrap_or_default(),
+        &h.status,
+        &h.reason,
+        &phrase,
+    );
+    shown["attempt_id"] = json!(h.attempt_id);
+    shown["ends_on"] = json!(aq_machine_control::holds::ends_on_words(&h.ends_on));
     if h.reason == "stall_quarantined"
         && execution["stall"]["reason"] == "harness_silence"
         && execution["stall"]["task_claim"] == json!(h.attempt_id)
@@ -181,7 +188,8 @@ pub async fn recorded_hold(
         );
     }
     if aq_machine_control::holds::is_budget_hold(&h.reason)
-        && let Some(evidence) = delivery::budget_evidence(pool, project, task, h.attempt_id).await
+        && let Some(attempt) = h.attempt_id
+        && let Some(evidence) = delivery::budget_evidence(pool, project, task, attempt).await
     {
         let mut shown = shown;
         if let Some(Value::String(message)) = shown.get_mut("message") {

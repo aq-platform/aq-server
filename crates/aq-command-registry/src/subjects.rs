@@ -98,6 +98,8 @@ pub fn subject(kind: &str) -> Option<SubjectRule> {
         ),
         // agent_access/human/graph_actions.rs::admit; task_execution.rs
         "task.milestone.set"
+        | "task.pause"
+        | "task.resume"
         | "task.activate"
         | "task.activate.subtree"
         | "task.complete"
