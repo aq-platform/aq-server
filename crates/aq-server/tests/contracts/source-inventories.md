@@ -316,7 +316,6 @@ checks the examples against the server's types locally;
 `it_native` `actual_git::lfs_assets` compares the live responses of the pinned
 aq-git with them in protected CI (`tests/check-child-source-custody.sh`).
 
-<<<<<<< HEAD
 ## Verified checkpoint exchange (Git LFS L9b)
 
 When aq-git's capabilities advertise `git.lfs.source_exchange:
@@ -437,7 +436,7 @@ created nothing in aq-git and is retried as is. A checkpoint receipt
 without an accepted L9b import (the legacy exchange) is still refused with
 an actionable message. Once the final reference ends, the next sweep
 releases the transfer handle.
-=======
+
 ## Cold start from the upstream (Git LFS L9d)
 
 `repo.sync` and `repo.retain_ref` bring Git objects and pointers only, and
@@ -493,7 +492,6 @@ tracked object. Next: ...`. Only that task is skipped; the poll continues.
 The worker contract above is unchanged. `it_native`
 `actual_git::lfs_cold_start` runs this against the pinned aq-git, Git LFS
 3.8.1 and aq-git's own loopback HTTPS Git LFS fixture in protected CI.
->>>>>>> refs/remotes/central/main
 
 ## Direct child mounts (Git submodules M7)
 

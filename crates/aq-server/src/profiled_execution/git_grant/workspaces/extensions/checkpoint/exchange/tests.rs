@@ -49,7 +49,9 @@ fn fixture() -> (Value, Authority, Import) {
         base: id(&doc, "base"),
         head: id(&doc, "head"),
         task_ref: id(&doc, "task_ref"),
-        try_ref: None,
+        // A primary import names the attempt's try ref when try refs exist
+        // (`environment_try`, enabled by `project_environments`).
+        try_ref: try_ref(&authority),
         transfer: uuid(&doc, "transfer_id"),
         artifact: uuid(&doc, "artifact_handle"),
         size: doc["bundle"]["size"].as_u64().unwrap(),
