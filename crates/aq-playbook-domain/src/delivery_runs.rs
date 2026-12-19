@@ -588,7 +588,9 @@ impl DeliveryRuns<'_> {
             // Task a013e310: a merge whose recorded merge already settled its
             // result has nothing left to do, whatever its cleanup still waits on.
             if command == "pull_request.merge"
-                && delivery_decisions::merge_settled(db, operation, origin.result_id).await?
+                && (delivery_decisions::merge_settled(db, operation, origin.result_id).await?
+                    || delivery_decisions::merged_elsewhere_settled(db, request, origin.result_id)
+                        .await?)
             {
                 return Ok(Some(Completion::new("merged", json!({}))));
             }
