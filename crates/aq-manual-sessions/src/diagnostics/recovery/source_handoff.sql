@@ -9,7 +9,7 @@ SELECT CASE
     WHEN w.result->>'ok'='true' THEN 'receipt_still_missing'
     WHEN w.expires_at_ms <= $3 THEN 'request_expired'
     ELSE 'awaiting_receiver'
-END
+END, w.operation_id
 FROM worker_receipt_recoveries w
 JOIN execution_attempt_slots s ON s.attempt_id=$1 AND s.node_id=w.node_id
 JOIN profiled_launches l ON l.attempt_id=s.attempt_id

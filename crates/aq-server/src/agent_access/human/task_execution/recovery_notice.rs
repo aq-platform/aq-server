@@ -231,7 +231,7 @@ pub(crate) async fn deliver(state: &AppState) -> Result<(), AppError> {
         && !source_expired
         && blocker == Some("replacement_source_retention_unknown");
     if missed {
-        let status = aq_manual_sessions::receipt_recovery::source_handoff(
+        let recovery = aq_manual_sessions::receipt_recovery::source_handoff(
             pool,
             check.attempt,
             check.project,
@@ -239,7 +239,16 @@ pub(crate) async fn deliver(state: &AppState) -> Result<(), AppError> {
         )
         .await
         .map_err(crate::error::db)?;
-        evidence["source_handoff"] = json!(status);
+        if let Some((status, operation)) = recovery {
+            // A new replay may return the same status. Its operation is the
+            // one a supervisor must inspect before resolving the handoff.
+            if aq_human_work::recovery::notice::inspect_handoff(&status) {
+                evidence["recovery_operation_id"] = json!(operation);
+            }
+            evidence["source_handoff"] = json!(status);
+        } else {
+            evidence["source_handoff"] = json!("no_matching_request");
+        }
     }
     let plan = blocker.and_then(|code| {
         let owner_action = if source_expired {
