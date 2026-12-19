@@ -98,7 +98,7 @@ async fn stall_limit_preserves_toml_and_supports_revisioned_audited_runtime_edit
                 "set",
                 set(
                     UNIT,
-                    json!({"harness_silence_secs":bound}),
+                    json!({"harness_silence_secs":bound,"replacement_ceiling":1}),
                     &current["revision"],
                     "Boundary",
                 ),
@@ -113,4 +113,34 @@ async fn stall_limit_preserves_toml_and_supports_revisioned_audited_runtime_edit
 async fn stall_limit_defaults_to_one_hour_without_a_toml_override() {
     let f = Fixture::new().await;
     assert_eq!(f.get(None, FIELD).await["value"], 3600);
+}
+
+#[tokio::test]
+async fn replacement_ceiling_is_a_field_defaulting_to_one_with_zero_for_none() {
+    const CEILING: &str = "global.stall_limits.replacement_ceiling";
+    let f = Fixture::new().await;
+    let first = f.get(None, CEILING).await;
+    assert_eq!(first["value"], 1);
+    assert_eq!(first["default"], 1);
+    let mut revision = first["revision"].clone();
+    for ceiling in [2, 0] {
+        let (status, saved) = f
+            .command(
+                None,
+                "set",
+                set(CEILING, json!(ceiling), &revision, "Ceiling"),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        assert_eq!(f.get(None, CEILING).await["value"], ceiling);
+        revision = saved["revision"].clone();
+    }
+    for invalid in [json!(-1), json!(1.5), json!("2"), Value::Null] {
+        assert_refusal(
+            f.command(None, "set", set(CEILING, invalid, &revision, "Invalid"))
+                .await,
+            StatusCode::BAD_REQUEST,
+            "invalid_setting",
+        );
+    }
 }

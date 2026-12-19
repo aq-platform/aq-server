@@ -266,6 +266,30 @@ async fn stall_settings_upgrade_leaves_the_toml_seed_to_the_application() {
 }
 
 #[tokio::test]
+async fn stall_replacement_ceiling_upgrade_adds_the_default_and_keeps_the_silence_limit() {
+    use aq_server::test_support::{TestDb, migrate_profile, migration};
+    let ceiling = migration("stall_replacement_ceiling");
+    let db = TestDb::create().await;
+    let pool = db.pool().await;
+    migrate_profile(&pool, ceiling - 1).await.unwrap();
+    sqlx::query("INSERT INTO stall_settings(singleton,value) VALUES(true,'{\"harness_silence_secs\":21600}')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    migrate_profile(&pool, ceiling).await.unwrap();
+    let (value, revision): (serde_json::Value, i64) =
+        sqlx::query_as("SELECT value,revision FROM stall_settings WHERE singleton")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        value,
+        serde_json::json!({"harness_silence_secs": 21600, "replacement_ceiling": 1})
+    );
+    assert_eq!(revision, 1);
+}
+
+#[tokio::test]
 async fn scoped_upgrade_keeps_all_changes_in_the_store_transaction() {
     use aq_server::test_support::{TestDb, migrate_profile, migration};
     let before = migration("stall_settings") - 1;
