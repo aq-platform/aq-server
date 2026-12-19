@@ -240,3 +240,34 @@ a disposable Git parent pinning child A while child main moves to B.
 refusals, recheck after mapping, revocation and the merge guard over
 PostgreSQL. A real worker merging main and pushing the candidate is covered
 by the worker task and the repository's automated checks, not here.
+
+## Scheduling and disk accounting (Git workspaces X5)
+
+Offer assembly derives source needs from the actual primary (or prepared
+return) commit and every additional source before selection. Only
+environments whose current and qualified harness advertise every needed
+feature are candidates; a linked child with assets needs both `lfs_v1` and
+`submodule_v1`. A worker that lacks a feature, or whose admitted runtime no
+longer advertises it, records `workspace_source_unavailable` naming the
+missing capability, the responsible party (worker runtime and environment
+qualification), the next action and the automatic recheck. It does not stop
+other work: ordinary tasks stay eligible on that worker. An unchanged wait is
+not recorded again (`recorded_at_ms` is the last change) and creates no
+attempt. When the worker comes back with its features, or with more disk,
+the same task is offered once.
+
+Disk is counted once. Placement compares the slot's available disk with the
+source bundle plus the plan's supplemental LFS bytes (one cached copy per
+object and source, plus each checkout path). A short slot records
+`slot_resources_short` with the required and available bytes. The negotiated
+preparation hold (`ResourceHold.source_disk_bytes`) carries only the policy's
+base source reservation. The worker journal accounts for supplemental
+checkout and cache bytes during hydration, so a worker with exactly the
+placement need accepts the plan the scheduler selected, cold or warm.
+
+`native_offers::git_grant::source_inventories::scheduler_matrix` runs the
+ordinary, asset-only (primary without siblings), linked-only and combined
+cases on compatible, legacy, stale and low-space nodes, an unrelated task
+beside a waiting one, and resumption after capability or space returns.
+`source_inventories::disk_accounting` places a nonempty inventory at exactly
+its need and accepts the actual v2 hold before and after hydration.

@@ -238,10 +238,12 @@ impl Plan {
         aq_session_protocol::require_capabilities(&[], caps).map_err(|_| stale())?;
         for required in self.required() {
             if !caps.contains(&required) {
-                return Err(AppError::WorkspaceSource(format!(
-                    "Workspace preparation requires {} version {} on the current qualified runtime and environment.",
-                    required.id.as_str(),
-                    required.version
+                let capability = format!("{} version {}", required.id.as_str(), required.version);
+                return Err(AppError::WorkspaceSource(capability_wait(
+                    &format!(
+                        "Workspace preparation requires {capability} on the current qualified runtime and environment."
+                    ),
+                    &capability,
                 )));
             }
         }
@@ -257,6 +259,14 @@ impl Plan {
         self.source_bytes
             .map_or(0, |bytes| bytes.cache.saturating_add(bytes.checkout))
     }
+}
+/// The durable wait when no compatible worker provides a source feature:
+/// what is missing, who is responsible, the next action and the recheck.
+/// Only the affected feature is ineligible; ordinary work is unaffected.
+pub(crate) fn capability_wait(missing: &str, capabilities: &str) -> String {
+    format!(
+        "{missing} Responsible: worker runtime and environment qualification. Next: register a worker whose admitted and qualified runtime and selected environment advertise {capabilities}. AQ rechecks this task when worker capabilities change; ordinary work stays eligible."
+    )
 }
 pub(super) async fn inspect(
     state: &AppState,
