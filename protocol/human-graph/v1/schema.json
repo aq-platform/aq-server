@@ -4473,6 +4473,51 @@
               "recorded_at_ms"
             ],
             "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "description": "The successor of handed-off attempt `predecessor` is held because the candidate built from its saved work is not ready; no attempt starts from the original base. `reason` is the server reason code, `service` who acts and `action` the next action; `recorded_at_ms` is the last change. Cleared once the candidate is ready.",
+            "properties": {
+              "code": {
+                "const": "handoff_candidate_not_ready"
+              },
+              "predecessor": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 96
+              },
+              "service": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "action": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              },
+              "message": {
+                "type": "string",
+                "maxLength": 1024
+              },
+              "recorded_at_ms": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "code",
+              "predecessor",
+              "reason",
+              "service",
+              "action",
+              "message",
+              "recorded_at_ms"
+            ],
+            "additionalProperties": false
           }
         ]
       },

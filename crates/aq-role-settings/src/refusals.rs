@@ -116,6 +116,17 @@ pub enum OfferRefusal {
         service: String,
         action: String,
     },
+    /// The successor of handed-off attempt `predecessor` waits for the
+    /// candidate built from its saved work, so nothing starts from the
+    /// original base. Names why the candidate is not ready (`reason`), the
+    /// responsible service and the next action. `recorded_at_ms` is the last
+    /// change: an unchanged hold is not recorded again.
+    HandoffCandidateNotReady {
+        predecessor: Uuid,
+        reason: String,
+        service: String,
+        action: String,
+    },
     /// The offer needs more than one slot of node `node_id` provides.
     SlotResourcesShort {
         node_id: Uuid,
@@ -375,6 +386,7 @@ impl OfferRefusal {
             Self::NoNodeHasEnvironment { .. } => "no_node_has_environment",
             Self::SlotResourcesShort { .. } => "slot_resources_short",
             Self::SubmoduleSource { .. } => "submodule_source",
+            Self::HandoffCandidateNotReady { .. } => "handoff_candidate_not_ready",
         }
     }
     /// Which of the two limits is the one exceeded.
@@ -474,6 +486,14 @@ impl OfferRefusal {
                     .as_deref()
                     .map(|oid| format!(" at {oid}"))
                     .unwrap_or_default()
+            ),
+            Self::HandoffCandidateNotReady {
+                predecessor,
+                reason,
+                service,
+                action,
+            } => format!(
+                "AQ holds this task: the saved work of handed-off attempt {predecessor} is not ready ({reason}), and its successor does not start from the original base. Responsible: {service}. Next: {action} AQ rechecks on each scheduling pass and starts the successor once from the saved work."
             ),
             Self::SlotResourcesShort {
                 node_id,
@@ -626,13 +646,14 @@ pub async fn clear(pool: &PgPool, task: Uuid) {
 
 /// Composition resolves startup refusals. Keep an ancestry wait until the
 /// current Graph prerequisites and the exact export pass the publication fence,
-/// and keep source, slot and hosted workspace refusals until publication.
+/// and keep source, slot, hosted workspace and handoff candidate refusals until
+/// publication (the handoff hold also clears once its candidate is ready).
 pub async fn clear_after_compose(pool: &PgPool, task: Uuid) {
     clear_matching(pool, task, false).await;
 }
 
 async fn clear_matching(pool: &PgPool, task: Uuid, include_ancestry: bool) {
-    let cleared = sqlx::query("DELETE FROM task_offer_refusals WHERE task_id=$1 AND ($2 OR refusal->>'code' NOT IN ('delivery_ancestry_wait','slot_resources_short','source_observation','hosted_workspace_capacity_unavailable','workspace_source_unavailable','submodule_source'))")
+    let cleared = sqlx::query("DELETE FROM task_offer_refusals WHERE task_id=$1 AND ($2 OR refusal->>'code' NOT IN ('delivery_ancestry_wait','slot_resources_short','source_observation','hosted_workspace_capacity_unavailable','workspace_source_unavailable','submodule_source','handoff_candidate_not_ready'))")
         .bind(task)
         .bind(include_ancestry)
         .execute(pool)
@@ -733,6 +754,35 @@ mod tests {
             serde_json::from_value::<super::OfferRefusal>(serde_json::to_value(&reason).unwrap())
                 .unwrap(),
             reason
+        );
+    }
+
+    #[test]
+    fn handoff_candidate_hold_names_reason_service_action_and_last_change() {
+        let predecessor = uuid::Uuid::new_v4();
+        let hold = super::OfferRefusal::HandoffCandidateNotReady {
+            predecessor,
+            reason: "saved_source_unconfirmed".into(),
+            service: "aq-server source retention".into(),
+            action: "Confirm the saved checkpoint's central retention.".into(),
+        };
+        let shown = hold.shown(42);
+        assert_eq!(shown["code"], "handoff_candidate_not_ready");
+        assert_eq!(shown["predecessor"], serde_json::json!(predecessor));
+        assert_eq!(shown["reason"], "saved_source_unconfirmed");
+        assert_eq!(shown["service"], "aq-server source retention");
+        assert_eq!(shown["recorded_at_ms"], 42);
+        let message = shown["message"].as_str().unwrap();
+        assert!(
+            message.contains("not start from the original base"),
+            "{message}"
+        );
+        assert!(message.contains("Next: Confirm"), "{message}");
+        assert!(super::is_refusal(&hold.refusal()));
+        assert_eq!(
+            serde_json::from_value::<super::OfferRefusal>(serde_json::to_value(&hold).unwrap())
+                .unwrap(),
+            hold
         );
     }
 
