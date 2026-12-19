@@ -56,3 +56,70 @@ pub(super) async fn authorize<B>(
     }
     Ok(())
 }
+
+/// The frozen history alias of a retained result named as verification input.
+pub fn result_alias(report: Uuid) -> String {
+    format!("requested/results/{report}")
+}
+
+/// Why a named result cannot be pinned from central aq-git.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResultGap {
+    /// No recorded result of this project's repository binding names a head.
+    NotFound,
+    /// Only the task ref holds the head. aq-git has no retention handle for
+    /// it, so it cannot be fetched by handle and is not pinned.
+    TaskRefOnly { task_ref: String },
+    /// The result's central checkpoint receipt is not retained.
+    NotRetained,
+}
+
+/// The exact head of recorded result `report` and the aq-git retention
+/// handle of its central checkpoint, read from AQ's records only. The caller
+/// still asks aq-git whether the handle holds the head. Nothing is published,
+/// enqueued or released.
+pub async fn retained_result(
+    db: impl sqlx::PgExecutor<'_>,
+    source: &SourceAdmission,
+    report: Uuid,
+) -> sqlx::Result<Result<Pin, ResultGap>> {
+    let generation = i64::try_from(source.repository_binding_generation).unwrap_or(-1);
+    let row = sqlx::query(
+        "SELECT p.head,p.task_ref,p.source_receipt_id,s.artifact_id,s.state
+         FROM delivery_pushed_results p
+         JOIN profiled_result_reports r ON r.report_id=p.report_id AND r.attempt_id=p.attempt_id
+         JOIN profiled_launches l ON l.attempt_id=p.attempt_id
+         LEFT JOIN source_transfers s
+           ON s.import_operation_id=p.source_receipt_id AND s.attempt_id=p.attempt_id
+          AND s.repository_id=$3
+         WHERE p.report_id=$1 AND p.head IS NOT NULL
+           AND l.execution_spec#>>'{lifecycle,project_id}'=$2::uuid::text
+           AND l.execution_spec#>>'{source,repository_id}'=$3::uuid::text
+           AND l.execution_spec#>>'{source,repository_binding_generation}'=$4::bigint::text",
+    )
+    .bind(report)
+    .bind(source.project_id)
+    .bind(source.repository_id)
+    .bind(generation)
+    .fetch_optional(db)
+    .await?;
+    let Some(row) = row else {
+        return Ok(Err(ResultGap::NotFound));
+    };
+    let head: String = row.get("head");
+    if row.get::<Option<Uuid>, _>("source_receipt_id").is_none() {
+        return Ok(Err(ResultGap::TaskRefOnly {
+            task_ref: row.get("task_ref"),
+        }));
+    }
+    match (
+        row.get::<Option<Uuid>, _>("artifact_id"),
+        row.get::<Option<String>, _>("state").as_deref(),
+    ) {
+        (Some(retention_handle), Some("retained")) if !retention_handle.is_nil() => Ok(Ok(Pin {
+            head,
+            retention_handle,
+        })),
+        _ => Ok(Err(ResultGap::NotRetained)),
+    }
+}

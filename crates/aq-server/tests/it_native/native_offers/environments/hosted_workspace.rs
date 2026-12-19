@@ -1306,3 +1306,193 @@ async fn a_retry_waits_for_an_admitted_node_instead_of_holding_on_another_nodes_
     .unwrap();
     assert_eq!(holding, [attempt], "one claim on the task");
 }
+
+/// An unpublished result of another attempt in this repository binding, held
+/// by a central checkpoint receipt (`checkpoint`) or only by its task ref.
+/// The rows are the ones `result.publication.show` reads; nothing dispatched.
+async fn held_result(c: &Case, head: &str, checkpoint: bool) -> (Uuid, Uuid) {
+    let pool = &c.env.env.pool;
+    let binding = &c.env.frozen.project.binding;
+    let [attempt, report, transfer, receipt, handle, task] =
+        std::array::from_fn(|_| Uuid::new_v4());
+    let node = c.request.identity.node_id;
+    let spec = json!({
+        "lifecycle": {"project_id": c.env.lineage.project_id},
+        "source": {"repository_id": binding.repository_id,
+            "repository_binding_generation": binding.repository_binding_generation},
+    });
+    let digest = "0".repeat(64);
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role=replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO profiled_launches(attempt_id,decision_id,source_observation_id,launch_binding,
+         launch_manifest,manifest_digest,execution_spec,execution_spec_digest,graph_task_observation,
+         source_binding,offer_expires_at_ms) VALUES($1,$2,$2,'{}','{}',$3,$4,$3,'{}','{}',1)",
+    )
+    .bind(attempt)
+    .bind(Uuid::new_v4())
+    .bind(&digest)
+    .bind(&spec)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO profiled_result_reports(report_id,attempt_id,node_id,operation_id,report_bytes,
+         report_digest,receipt_bytes,outcome_artifact_id)
+         VALUES($1,$2,$3,$4,'{}',encode(sha256('{}'::bytea),'hex'),'{}',$4)",
+    )
+    .bind(report)
+    .bind(attempt)
+    .bind(node)
+    .bind(Uuid::new_v4())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    if checkpoint {
+        sqlx::query(
+            "INSERT INTO source_transfers(transfer_id,attempt_id,node_id,repository_id,artifact_id,
+             import_operation_id,manifest,state) VALUES($1,$2,$3,$4,$5,$6,'{}','retained')",
+        )
+        .bind(transfer)
+        .bind(attempt)
+        .bind(node)
+        .bind(binding.repository_id)
+        .bind(handle)
+        .bind(receipt)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO delivery_pushed_results(report_id,attempt_id,task_ref,head,source_receipt_id)
+         VALUES($1,$2,$3,$4,$5)",
+    )
+    .bind(report)
+    .bind(attempt)
+    .bind(format!("refs/heads/aq/{task}"))
+    .bind(head)
+    .bind(checkpoint.then_some(receipt))
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    (report, handle)
+}
+
+async fn publication_rows(c: &Case) -> i64 {
+    sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM delivery_intents)+(SELECT count(*) FROM delivery_publish_dispatches)
+         +(SELECT count(*) FROM retained_publication_dispatches)+(SELECT count(*) FROM delivery_tasks)",
+    )
+    .fetch_one(&c.env.env.pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_held_unpublished_result_is_pinned_into_a_verification_attempts_history() {
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    let mut c = standard_worker().await;
+    // The synthetic aq-git retains an unknown handle's ref at a{40}.
+    let head = "a".repeat(40);
+    let (report, handle) = held_result(&c, &head, true).await;
+    let published = publication_rows(&c).await;
+    c.labels
+        .lock()
+        .unwrap()
+        .push(format!("git-result:{report}"));
+    let offer = workspace_successor_with_history(&mut c, true).await;
+    assert!(offer.workspace_required);
+    let attempt = offer.native.offered.offer.binding.attempt_id;
+    let (status, grant) = get_grant_with_history(&c, &c.env.env.credential, attempt, true).await;
+    assert_eq!(status, 200, "{grant}");
+    assert_eq!(grant["optional_history"], false);
+    assert_eq!(
+        grant["branches"],
+        json!({format!("requested/results/{report}"): {"head": head, "retention_handle": handle}})
+    );
+
+    // The node may fetch the pinned handle through its own attempt grant.
+    let repository = c.env.frozen.project.binding.repository_id;
+    let fetch = |retained: Uuid| {
+        axum::http::Request::post(format!("/v1/git/{repository}/git-upload-pack"))
+            .header("authorization", format!("Bearer {}", c.env.env.credential))
+            .header("AQ-Attempt", attempt.to_string())
+            .header("AQ-Fetch-Retained", retained.to_string())
+            .body(axum::body::Body::empty())
+            .unwrap()
+    };
+    let router = aq_server::build_worker_router(c.env.env.state.clone());
+    let response = router.clone().oneshot(fetch(handle)).await.unwrap();
+    let status = response.status();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert_ne!(status, 403, "{}", String::from_utf8_lossy(&body));
+    let response = router.oneshot(fetch(Uuid::new_v4())).await.unwrap();
+    assert_eq!(response.status(), 403);
+
+    // Pinning only read AQ's records and aq-git retention: nothing was published.
+    assert_eq!(publication_rows(&c).await, published);
+    let still: (String, Option<Uuid>) = sqlx::query_as(
+        "SELECT head,source_receipt_id FROM delivery_pushed_results WHERE report_id=$1",
+    )
+    .bind(report)
+    .fetch_one(&c.env.env.pool)
+    .await
+    .unwrap();
+    assert_eq!(still.0, head);
+    assert!(still.1.is_some());
+}
+
+#[tokio::test]
+async fn a_result_aq_git_cannot_pin_is_a_typed_hold_not_a_publication() {
+    let schema: Value = serde_json::from_str(include_str!(
+        "../../../../../../protocol/human-graph/v1/schema.json"
+    ))
+    .unwrap();
+    for (head, checkpoint, reason) in [
+        // aq-git's handle no longer holds the result's head.
+        ("b".repeat(40), true, "retained_source_lost"),
+        // Only the task ref holds the head: no handle to fetch it by.
+        ("a".repeat(40), false, "result_not_retained_by_handle"),
+    ] {
+        let c = standard_worker().await;
+        let (report, _) = held_result(&c, &head, checkpoint).await;
+        let published = publication_rows(&c).await;
+        c.labels
+            .lock()
+            .unwrap()
+            .push(format!("git-result:{report}"));
+        let mut held = None;
+        for _ in 0..5 {
+            let body = workspace_poll_with_history(&c, true).await;
+            assert_eq!(body["body"]["offers"], json!([]), "{body}");
+            native_offer::assembled(&c).await;
+            let work = super::full_work(&c, c.env.lineage.task_id).await;
+            let reasons = work["readiness"]["reasons"].as_array().cloned();
+            held = reasons
+                .into_iter()
+                .flatten()
+                .find(|r| r["code"] == "verification_result_unavailable");
+            if held.is_some() {
+                break;
+            }
+        }
+        let held = held.expect("verification_result_unavailable hold");
+        assert_eq!(held["result_id"], json!(report), "{held}");
+        assert_eq!(held["reason"], reason, "{held}");
+        let shape = &schema["components"]["schemas"]["HumanWork"]["properties"]["readiness"]
+            ["properties"]["reasons"]["items"];
+        assert!(aq_agent_api::check(&schema, shape, &held), "{held}");
+        let launches: i64 = sqlx::query_scalar("SELECT count(*) FROM profiled_launches")
+            .fetch_one(&c.env.env.pool)
+            .await
+            .unwrap();
+        assert_eq!(launches, 1, "only the held result's own launch row");
+        assert_eq!(publication_rows(&c).await, published);
+    }
+}
