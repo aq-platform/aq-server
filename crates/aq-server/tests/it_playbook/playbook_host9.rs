@@ -815,14 +815,14 @@ mod adapters {
 
     /// Provider fake: one scripted answer; `held` makes it wait for `release`.
     #[derive(Default)]
-    struct FakeAssessor {
+    pub(super) struct FakeAssessor {
         answer: Mutex<Option<std::result::Result<Value, &'static str>>>,
-        requests: Mutex<Vec<AssessRequest>>,
+        pub(super) requests: Mutex<Vec<AssessRequest>>,
         held: std::sync::atomic::AtomicBool,
         release: tokio::sync::Notify,
     }
     impl FakeAssessor {
-        fn answering(answer: std::result::Result<Value, &'static str>) -> Arc<Self> {
+        pub(super) fn answering(answer: std::result::Result<Value, &'static str>) -> Arc<Self> {
             let fake = Self::default();
             *fake.answer.lock().unwrap() = Some(answer);
             Arc::new(fake)
@@ -858,7 +858,7 @@ mod adapters {
         }
     }
 
-    fn assess_input(task: Uuid) -> Value {
+    pub(super) fn assess_input(task: Uuid) -> Value {
         json!({"subject": {"id": task.to_string(), "revision": 3},
             "question": "Classify this task for routing.",
             "context": {"items": [{"label": "Title", "text": "Fix billing rounding"}]},
@@ -870,26 +870,30 @@ mod adapters {
             "rationale_max_bytes": 200,
             "budget": {"deadline_ms": 120000, "max_output_tokens": 2048}})
     }
-    impl Host {
-        /// (status, output) of the operation behind a handle.
-        async fn operation(&self, handle: &str) -> (String, Option<Value>) {
-            sqlx::query_as(
-                "SELECT status,output FROM playbook_host_operations WHERE operation_id=$1",
-            )
+    /// (status, output) of the operation behind a handle.
+    async fn operation(pool: &sqlx::PgPool, handle: &str) -> (String, Option<Value>) {
+        sqlx::query_as("SELECT status,output FROM playbook_host_operations WHERE operation_id=$1")
             .bind(Uuid::parse_str(handle).unwrap())
-            .fetch_one(&self.f.db.pool().await)
+            .fetch_one(pool)
             .await
             .unwrap()
+    }
+    pub(super) async fn completed(pool: &sqlx::PgPool, handle: &str) -> (String, Value) {
+        for _ in 0..400 {
+            let (status, output) = operation(pool, handle).await;
+            if status != "running" {
+                return (status, output.unwrap());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("judgment {handle} did not complete");
+    }
+    impl Host {
+        async fn operation(&self, handle: &str) -> (String, Option<Value>) {
+            operation(&self.f.db.pool().await, handle).await
         }
         async fn completed(&self, handle: &str) -> (String, Value) {
-            for _ in 0..400 {
-                let (status, output) = self.operation(handle).await;
-                if status != "running" {
-                    return (status, output.unwrap());
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
-            panic!("judgment {handle} did not complete");
+            completed(&self.f.db.pool().await, handle).await
         }
         /// The sealed `aq.judgment.assessed` events queued for the engine.
         async fn events(&self) -> i64 {
@@ -2204,6 +2208,12 @@ mod delivery {
         other_project: Uuid,
     }
     async fn delivery(installation_routing: bool) -> D {
+        delivery_with_judge(installation_routing, None).await
+    }
+    async fn delivery_with_judge(
+        installation_routing: bool,
+        judge: Option<Arc<dyn aq_server::playbooks::host_adapters::JudgmentProvider>>,
+    ) -> D {
         let f = common::profiled::fixture().await;
         common::profiled::insert(&f).await;
         let l = f.selection.lineage.clone();
@@ -2254,7 +2264,7 @@ mod delivery {
             CatalogProfile::Host10,
             graph.clone(),
             None,
-            None,
+            judge,
             None,
         )
         .await
@@ -2715,6 +2725,7 @@ mod delivery {
     }
 
     mod decisions;
+    mod judgment;
     mod publication_fixture;
 
     #[tokio::test]
