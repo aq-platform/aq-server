@@ -1,5 +1,6 @@
 //! How the server turns a host receipt, or the lack of one, into an outcome.
 use crate::protocol::{ErrorCode, Kind, Outcome, Receipt};
+use crate::rollout::RolloutFailure;
 
 /// Where an operation stands. `Requested` is the only state with no outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +42,8 @@ pub struct Settlement {
     pub state: State,
     pub error: Option<ErrorCode>,
     pub detail: String,
+    /// A failed supervisor rollout's probe and log tail, checked and redacted again.
+    pub rollout: Option<RolloutFailure>,
 }
 
 /// The outcome a receipt gives the operation. A deploy that reports success
@@ -48,28 +51,33 @@ pub struct Settlement {
 /// so the deployed commit is never recorded from a receipt for something else.
 pub fn from_receipt(kind: Kind, commit: Option<&str>, receipt: &Receipt) -> Settlement {
     let detail = receipt.detail.clone();
+    let rollout = receipt.rollout.as_ref().map(RolloutFailure::sanitized);
     match receipt.outcome {
         Outcome::Succeeded if kind == Kind::Deploy && receipt.commit.as_deref() != commit => {
             Settlement {
                 state: State::Failed,
                 error: Some(ErrorCode::ActivationFailed),
                 detail: "the host reported success for another commit".into(),
+                rollout: None,
             }
         }
         Outcome::Succeeded => Settlement {
             state: State::Succeeded,
             error: None,
             detail,
+            rollout: None,
         },
         Outcome::Failed => Settlement {
             state: State::Failed,
             error: receipt.error,
             detail,
+            rollout,
         },
         Outcome::RolledBack => Settlement {
             state: State::RolledBack,
             error: receipt.error,
             detail,
+            rollout,
         },
     }
 }
@@ -80,6 +88,7 @@ pub fn timed_out() -> Settlement {
         state: State::TimedOut,
         error: Some(ErrorCode::HostTimeout),
         detail: "the host wrote no receipt before the deadline".into(),
+        rollout: None,
     }
 }
 

@@ -58,7 +58,7 @@ impl Tail {
         }
     }
     /// The kept text, controls stripped; a first line that was cut is dropped.
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         let text = String::from_utf8_lossy(&self.bytes);
         let text = match self.cut {
             true => text.split_once('\n').map_or("", |(_, rest)| rest),
@@ -127,7 +127,7 @@ pub fn failure(
 
 /// The end of `text` in at most `max` bytes: whole lines while any fit, else
 /// the last bytes at a character boundary.
-fn take_tail(text: &str, max: usize) -> &str {
+pub(crate) fn take_tail(text: &str, max: usize) -> &str {
     let mut text = text.trim_end();
     while text.len() > max {
         match text.find('\n') {
@@ -276,7 +276,10 @@ fn redact_words(line: &str) -> String {
         let word = &rest[..end];
         let key = word.len() >= 16 && KEY_PREFIXES.iter().any(|p| word.starts_with(p));
         let jwt = word.len() >= 24 && word.starts_with("eyJ") && word.matches('.').count() == 2;
-        let bearer = previous.eq_ignore_ascii_case("bearer") && word.len() >= 8;
+        // `Bearer [redacted]` stays as it is, so redacting twice changes nothing.
+        let bearer = previous.eq_ignore_ascii_case("bearer")
+            && word.len() >= 8
+            && !(word == "redacted" && out.ends_with('['));
         out.push_str(if key || jwt || bearer { REDACTED } else { word });
         previous = word;
         rest = &rest[end..];

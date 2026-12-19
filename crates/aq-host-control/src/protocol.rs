@@ -169,6 +169,10 @@ pub struct Receipt {
     /// The commit the server runs now, when the host knows it.
     pub commit: Option<String>,
     pub finished_at_ms: i64,
+    /// A failed step's supervisor rollout: the failing `prove_delivery` probe
+    /// and the redacted, bounded tail of the rollout log. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollout: Option<crate::rollout::RolloutFailure>,
 }
 impl Receipt {
     pub fn new(request: &Request, outcome: Outcome, error: Option<ErrorCode>) -> Self {
@@ -180,6 +184,7 @@ impl Receipt {
             detail: String::new(),
             commit: None,
             finished_at_ms: 0,
+            rollout: None,
         }
     }
     /// A receipt a server may trust: right schema, a typed error exactly when
@@ -189,6 +194,10 @@ impl Receipt {
             && self.detail.len() <= DETAIL_MAX_BYTES
             && (self.outcome == Outcome::Succeeded) == self.error.is_none()
             && self.commit.as_deref().is_none_or(valid_commit)
+            && self
+                .rollout
+                .as_ref()
+                .is_none_or(|r| self.outcome != Outcome::Succeeded && r.well_formed())
     }
 }
 

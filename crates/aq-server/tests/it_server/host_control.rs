@@ -544,6 +544,200 @@ async fn a_failing_health_check_rolls_the_deploy_back_with_a_typed_error() {
     );
 }
 
+/// The real host commands, except that the server answers healthy only as
+/// `previous`, so a failed activation rolls back.
+struct RollingHost {
+    host: aq_host_control::host::CommandHost,
+    previous: String,
+}
+#[async_trait]
+impl Steps for RollingHost {
+    async fn build(&self, r: &aq_host_control::Request, c: &str) -> Result<(), String> {
+        self.host.build(r, c).await
+    }
+    async fn migrate(&self, _: &aq_host_control::Request, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+    async fn activate(&self, r: &aq_host_control::Request, c: &str) -> Result<(), String> {
+        self.host.activate(r, c).await
+    }
+    async fn restart(&self, _: &aq_host_control::Request) -> Result<(), String> {
+        Ok(())
+    }
+    async fn rollback(&self, r: &aq_host_control::Request) -> Result<(), String> {
+        self.host.rollback(r).await
+    }
+    async fn healthy(&self, expect: Option<&str>, _: Duration) -> bool {
+        expect == Some(self.previous.as_str())
+    }
+    fn take_rollout_failure(&self) -> Option<aq_host_control::rollout::RolloutFailure> {
+        self.host.take_rollout_failure()
+    }
+}
+
+/// Task b5baa037: a deploy whose supervisor rollout exits 1 on a failing
+/// `prove_delivery` probe (a Codex canary out of credits) is recorded with
+/// that probe as its cause and a bounded, redacted tail of the rollout log,
+/// in the operation, `server.status` and the owner notice. A failure with no
+/// identifiable probe keeps the generic cause and the tail.
+#[tokio::test]
+async fn a_failed_supervisor_rollout_is_recorded_with_its_probe_and_log_tail() {
+    use aq_host_control::rollout::{LOG_TAIL_MAX_BYTES, LOG_TAIL_MAX_LINES};
+    let f = started().await;
+    f.settings(false, true, 0).await;
+    let first = Uuid::new_v4();
+    assert_eq!(f.deploy(first, &f.main).await.0, StatusCode::ACCEPTED);
+    f.host_answers(first, Outcome::Succeeded, None, Some(&f.main), &restarted())
+        .await;
+    git(
+        f.forge.path(),
+        &["commit", "--quiet", "--allow-empty", "-m", "two"],
+    );
+    let next = git(f.forge.path(), &["rev-parse", "HEAD"]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("roll-supervisors.log");
+    let script = dir.path().join("activate.sh");
+    let secret = ["hunter", "2", "hunter", "2"].concat();
+    let host = aq_host_control::host::HostConfig::from_toml(&format!(
+        "spool_dir={spool:?}\nhealth_url='http://127.0.0.1:9/readyz'\nbuild=['true']\nrollback=['true']\n\
+         activate=['sh',{script:?}]\nsupervisor_rollout_log={log:?}",
+        spool = f.spool.path().display().to_string(),
+        script = script.display().to_string(),
+        log = log.display().to_string(),
+    ))
+    .unwrap();
+    let host = RollingHost {
+        host: aq_host_control::host::CommandHost::new(host).unwrap(),
+        previous: f.main.clone(),
+    };
+    let deploy = |rollout_log: String| {
+        std::fs::write(
+            &script,
+            format!(
+                "cat > {} <<'LOG'\n{rollout_log}LOG\necho 'Supervisor rollout exited 1' >&2\nexit 1\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        let (f, host, next) = (&f, &host, &next);
+        async move {
+            // Each request later than the last, so it is `last_operation`.
+            f.now.fetch_add(10_000, Ordering::SeqCst);
+            let op = Uuid::new_v4();
+            let (status, accepted) = f.deploy(op, next).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+            let request = f.request_of(op);
+            assert!(f.spool().claim(op).unwrap());
+            let receipt = execute(host, &request, &|| T0).await;
+            assert_eq!(receipt.outcome, Outcome::RolledBack);
+            f.spool().write_receipt(&receipt).unwrap();
+            let boot = restarted();
+            assert_eq!(
+                server_control::settle_open(&f.state, &boot).await.unwrap(),
+                Some(op)
+            );
+            op
+        }
+    };
+
+    let mut failing: String = (1..=200).map(|i| format!("roll: step {i}\n")).collect();
+    failing.push_str("prove_delivery cursor_advanced ok\n");
+    failing.push_str(
+        "prove_delivery fresh_command: FAIL canary=codex-canary (insufficient credits)\n",
+    );
+    failing.push_str(&format!("codex: OPENAI_API_KEY={secret}\n"));
+    let op = deploy(failing).await;
+    let row = f.row(op).await;
+    assert_eq!(
+        (row["state"].as_str(), row["error"].as_str()),
+        (Some("rolled_back"), Some("activation_failed"))
+    );
+    let cause = "supervisor rollout failed: prove_delivery probe fresh_command (canary codex-canary) failed";
+    assert!(
+        row["detail"]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("activate: {cause}\n")),
+        "{row}"
+    );
+    let rollout = &row["rollout"];
+    assert_eq!(rollout["probe"], "fresh_command");
+    assert_eq!(rollout["canary"], "codex-canary");
+    let tail = rollout["log_tail"].as_str().unwrap();
+    assert!(tail.len() <= LOG_TAIL_MAX_BYTES && tail.lines().count() == LOG_TAIL_MAX_LINES);
+    assert!(
+        tail.contains("prove_delivery fresh_command: FAIL"),
+        "{tail}"
+    );
+    assert!(
+        tail.contains("OPENAI_API_KEY=[redacted]") && !tail.contains(&secret),
+        "{tail}"
+    );
+    assert!(!tail.contains("roll: step 100\n"), "only the last lines");
+
+    // server.status (the owner's /api/status) shows the probe and the tail.
+    let (_, whole) = f.call("GET", "/api/status", None).await;
+    let last = &whole["control"]["last_operation"];
+    assert_eq!(last["operation_id"], json!(op));
+    assert_eq!(last["rollout"]["probe"], "fresh_command");
+    assert_eq!(last["rollout"]["log_tail"], tail);
+    assert!(
+        server_control::for_viewer(whole["control"].clone())["last_operation"]["rollout"]
+            .get("log_tail")
+            .is_none(),
+        "a viewer does not see the log"
+    );
+
+    // The owner notice names the probe and carries the tail.
+    let notice: String = sqlx::query_scalar(
+        "SELECT body FROM mailbox_messages WHERE sender->>'kind'='system' AND body LIKE $1",
+    )
+    .bind(format!("%{op}%"))
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert!(notice.contains(&format!("Cause: {cause}.")), "{notice}");
+    assert!(
+        notice.contains("Supervisor rollout log (last lines, redacted):\n")
+            && notice.contains("prove_delivery fresh_command: FAIL")
+            && !notice.contains(&secret),
+        "{notice}"
+    );
+
+    // Nothing identifies a probe: the generic cause and the tail.
+    let op = deploy("roll: pulling images\nroll: canary did not answer\n".into()).await;
+    let row = f.row(op).await;
+    let detail = row["detail"].as_str().unwrap();
+    assert!(
+        detail.starts_with("activate: `sh ") && detail.contains("Supervisor rollout exited 1"),
+        "{detail}"
+    );
+    assert_eq!(row["rollout"]["probe"], Value::Null);
+    assert_eq!(
+        row["rollout"]["log_tail"],
+        "roll: pulling images\nroll: canary did not answer"
+    );
+    let (_, whole) = f.call("GET", "/api/status", None).await;
+    assert_eq!(
+        whole["control"]["last_operation"]["rollout"]["log_tail"],
+        row["rollout"]["log_tail"]
+    );
+    let notice: String = sqlx::query_scalar(
+        "SELECT body FROM mailbox_messages WHERE sender->>'kind'='system' AND body LIKE $1",
+    )
+    .bind(format!("%{op}%"))
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert!(
+        notice.contains("Supervisor rollout exited 1")
+            && notice.contains("no failing prove_delivery probe was identified")
+            && notice.contains("roll: canary did not answer"),
+        "{notice}"
+    );
+}
+
 #[tokio::test]
 async fn an_operation_the_host_never_answers_times_out_and_is_withdrawn() {
     let f = started().await;
