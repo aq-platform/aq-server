@@ -298,6 +298,7 @@ pub fn classify(path: &str) -> Class {
         path,
         "/v2/worker/artifact-handoff" | "/api/execution/test-bulk" | "/api/source-bases/provision"
     ) || path.starts_with("/v1/execution/sources/")
+        || path.starts_with("/api/source-retention/lfs-backups")
     {
         Class::Bulk
     } else if matches!(
