@@ -368,38 +368,78 @@ async fn verified_external_merge_supersedes_policy_hold_with_audit() {
     );
 }
 
-#[tokio::test]
-async fn published_verified_merge_accepts_external_settlement_and_replay() {
+async fn external_settlement(c: &Case, request: &Value) -> (axum::http::StatusCode, Value) {
     use axum::{
         body::{Body, to_bytes},
         http::Request,
     };
     use tower::ServiceExt;
+    let response = aq_server::build_admin_router(c.env.f.state.clone())
+        .oneshot(
+            Request::post(format!(
+                "/api/execution/attempts/{}/external-settlement",
+                c.id.attempt_id
+            ))
+            .header("content-type", "application/json")
+            .header("x-aq-dev-email", "owner@localhost")
+            .header("x-aq-request", "1")
+            .body(Body::from(request.to_string()))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body =
+        serde_json::from_slice(&to_bytes(response.into_body(), 262144).await.unwrap()).unwrap();
+    (status, body)
+}
+
+#[tokio::test]
+async fn published_verified_merge_accepts_external_settlement_and_replay() {
     let c = Box::pin(Case::new()).await;
     hold_result(&c, "policy").await;
     c.running_playbook_merge().await;
     let request = json!({"operation_id":Uuid::new_v4(),"published_head":"2ca3bbfa".repeat(5),"reason":"Verified PR merge"});
     let mut first = None;
     for _ in 0..2 {
-        let response = aq_server::build_admin_router(c.env.f.state.clone())
-            .oneshot(
-                Request::post(format!(
-                    "/api/execution/attempts/{}/external-settlement",
-                    c.id.attempt_id
-                ))
-                .header("content-type", "application/json")
-                .header("x-aq-dev-email", "owner@localhost")
-                .header("x-aq-request", "1")
-                .body(Body::from(request.to_string()))
-                .unwrap(),
-            )
-            .await
-            .unwrap();
-        let status = response.status();
-        let body: Value =
-            serde_json::from_slice(&to_bytes(response.into_body(), 262144).await.unwrap()).unwrap();
+        let (status, body) = external_settlement(&c, &request).await;
         assert_eq!(status, axum::http::StatusCode::OK, "{body}");
         assert_eq!(body["delivery_decision"], "completed");
+        if let Some(prior) = &first {
+            assert_eq!(prior, &body);
+        } else {
+            first = Some(body);
+        }
+    }
+    assert!(!c.env.holds_task().await);
+    assert_eq!(c.env.writes.load(Ordering::SeqCst), 1);
+}
+
+/// Task a931e165 (PR #839): the pull request merged at the exact published
+/// head 8e928263 with merge commit 6ad9376e, and AQ recorded that merge. The
+/// owner settled with the published head, which is neither the merge commit
+/// nor the later synced main, and was refused
+/// `published_head_not_verified_merge`. The exact head the verified merge
+/// evidence binds now settles; a head without that evidence stays refused.
+#[tokio::test]
+async fn published_verified_merge_accepts_the_exact_merged_pull_request_head() {
+    let c = Box::pin(Case::new()).await;
+    hold_result(&c, "policy").await;
+    c.running_playbook_merge().await;
+    let unmerged = json!({"operation_id":Uuid::new_v4(),"published_head":"7".repeat(40),"reason":"Verified PR merge"});
+    let (status, body) = external_settlement(&c, &unmerged).await;
+    assert_eq!(status, axum::http::StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "published_head_not_verified_merge", "{body}");
+    assert!(c.env.holds_task().await);
+    assert_eq!(c.env.writes.load(Ordering::SeqCst), 0);
+
+    let request = json!({"operation_id":Uuid::new_v4(),"published_head":c.id.head,"reason":"Verified PR merge"});
+    let mut first = None;
+    for _ in 0..2 {
+        let (status, body) = external_settlement(&c, &request).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        assert_eq!(body["delivery_decision"], "completed");
+        assert_eq!(body["published_head"], json!(c.id.head));
         if let Some(prior) = &first {
             assert_eq!(prior, &body);
         } else {
