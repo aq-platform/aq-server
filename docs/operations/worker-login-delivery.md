@@ -398,6 +398,17 @@ decision. An earlier receiver failure alone gives no reason to restart the
 worker or cancel a successor. A null observation means the assignment could
 not be matched. This read grants no permission to release or retry work.
 
+While `receipts_reconciled` is false, `current_attempt.custody_blocker` names
+the first missing central evidence: `compute_not_released`, `result_missing`,
+`stop_unproven`, `source_not_pushed` (AQ Git holds no pushed head for the
+report), `source_unrecorded` (the head is pushed but retention is not yet
+recorded), `effects_unreconciled` or `attempt_unfinished`. An accepted
+`recovered` or `already_complete` acknowledgment whose delivered handoff names
+the current report also triggers the completed-facts sweep while delivery is
+still pending. The sweep records retained source from the pushed task ref or a
+confirmed import receipt, and quiescent effects from a final ledger. It replays
+nothing and decides, releases or retries nothing.
+
 The job goes out on the diagnostics poll only to a receiver that sends
 `X-AQ-Receiver-Version: 2` and names `receipt_recovery_v1` in
 `X-AQ-Receiver-Features`. It has the held-slot job's shape: `operation_id`,
