@@ -123,7 +123,7 @@ fn four_wire_cases_pin_omission_types_and_existing_identities_on_issue_and_resum
     ] {
         let mut sources = sources.clone();
         if child_lfs {
-            sources[0].access = "write".into();
+            sources[1].access = "write".into();
         }
         let i = inspection(
             repo(10),
@@ -651,21 +651,19 @@ fn another_harness_in_the_same_environment_cannot_substitute_source_support() {
 }
 
 #[test]
-fn writable_child_resume_matches_the_verified_checkout_head_and_keeps_approval() {
-    let original = "b".repeat(40);
+fn child_resume_requires_read_access_and_the_exact_gitlink() {
     let resumed = "e".repeat(40);
-    let mut s = source(20, repo(11), &original);
-    s.access = "write".into();
+    let mut s = source(20, repo(11), &resumed);
     let reply = inspection(
         repo(10),
         &"a".repeat(40),
         None,
         vec![child(repo(11), &resumed)],
     );
-    let primary = inventory(&reply, repo(10), &"a".repeat(40)).unwrap();
+    let primary = || inventory(&reply, repo(10), &"a".repeat(40)).unwrap();
     let heads = BTreeMap::from([(s.target_project_id, resumed.clone())]);
-    let children = mapped(&primary, std::slice::from_ref(&s));
-    let plan = super::primary_plan(primary, &children, std::slice::from_ref(&s), &heads).unwrap();
+    let children = mapped(&primary(), std::slice::from_ref(&s));
+    let plan = super::primary_plan(primary(), &children, std::slice::from_ref(&s), &heads).unwrap();
     assert_eq!(
         plan.siblings[&s.target_project_id]
             .submodule_v1
@@ -674,8 +672,12 @@ fn writable_child_resume_matches_the_verified_checkout_head_and_keeps_approval()
             .gitlink_oid,
         resumed
     );
-    assert_eq!(s.access, "write");
-    assert!(initial_plan(inventory(&reply, repo(10), &"a".repeat(40)).unwrap(), &[s]).is_err());
+    let other_heads = BTreeMap::from([(s.target_project_id, "b".repeat(40))]);
+    assert!(
+        super::primary_plan(primary(), &children, std::slice::from_ref(&s), &other_heads).is_err()
+    );
+    s.access = "write".into();
+    assert!(super::primary_plan(primary(), &children, &[s], &heads).is_err());
 }
 
 /// A returned branch merges main. Main adding a gitlink, changing the
