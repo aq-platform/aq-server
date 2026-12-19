@@ -229,9 +229,11 @@ impl Authority {
     }
 
     async fn coverage(&self, state: &AppState) -> Result<lfs::Coverage, AppError> {
-        lfs::coverage(command_socket(state)?, self.repo, &self.checkpoint)
-            .await
-            .map_err(|_| unavailable())
+        match lfs::coverage(command_socket(state)?, self.repo, &self.checkpoint).await {
+            Ok(coverage) => Ok(coverage),
+            Err(lfs::CoverageError::GenerationChanged) => Err(generation_problem(self)),
+            Err(_) => Err(unavailable()),
+        }
     }
 
     fn receipt<'a>(
@@ -283,15 +285,45 @@ fn now(state: &AppState) -> Result<u64, AppError> {
     u64::try_from((state.clock)().timestamp_millis()).map_err(|_| stale())
 }
 
-fn missing_problem(authority: &Authority, object: &lfs::ObjectId) -> AppError {
+/// A range object central storage does not hold verified, with the peer's
+/// cause, the exact source identity and the next action. The receipt and
+/// the pushed work are kept.
+fn missing_problem(authority: &Authority, object: &lfs::ObjectId, cause: lfs::Cause) -> AppError {
+    let (what, next) = match cause {
+        lfs::Cause::Missing => (
+            "is missing from central storage",
+            "Complete the authenticated transfer for this operation and retry",
+        ),
+        lfs::Cause::Corrupt => (
+            "failed size or SHA-256 verification in central storage",
+            "Upload verified bytes through the authenticated transfer for this operation and retry",
+        ),
+        lfs::Cause::Denied => (
+            "is not readable with the repository's central credential profile",
+            "Restore the repository's central LFS access, then retry",
+        ),
+    };
     AppError::WorkspaceSource(format!(
-        "Repository {} binding generation {} checkpoint {}..{} is missing LFS SHA-256 {} ({} bytes). Complete the authenticated transfer for operation {} and retry.",
+        "Repository {} binding generation {} checkpoint {}..{}: LFS SHA-256 {} ({} bytes) {what}. Checkpoint operation {} keeps its receipt and the pushed work. {next}.",
         authority.repo.id,
         authority.repo.generation,
         authority.checkpoint.base,
         authority.checkpoint.head,
         object.sha256,
         object.size,
+        authority.checkpoint.operation_id
+    ))
+}
+
+/// The repository's central binding moved past the generation this range
+/// was recorded under; no object of it is accepted or acknowledged.
+fn generation_problem(authority: &Authority) -> AppError {
+    AppError::WorkspaceSource(format!(
+        "Repository {} binding generation {} is no longer the central binding for checkpoint {}..{}. Checkpoint operation {} keeps its receipt and the pushed work. Continue under the repository's current binding.",
+        authority.repo.id,
+        authority.repo.generation,
+        authority.checkpoint.base,
+        authority.checkpoint.head,
         authority.checkpoint.operation_id
     ))
 }
@@ -307,7 +339,7 @@ async fn require_covered(
     let fence = custody::fence(&state.store.pool).await?;
     let coverage = authority.coverage(state).await?;
     if let Some(object) = coverage.missing.first() {
-        return Err(missing_problem(authority, object));
+        return Err(missing_problem(authority, object, coverage.cause(object)));
     }
     let receipt = authority.receipt(candidate, &coverage.objects);
     match tx {
@@ -549,8 +581,43 @@ async fn require_pins(
 }
 
 /// [`require_complete`] for the attempt, report and operation IDs of a
-/// result report.
+/// result report. A cancelled attempt gets the existing terminal
+/// `execution cancelled` answer instead of an authority refusal, so its
+/// worker stops retrying; the pushed work stays on the task ref.
 pub(crate) async fn require_pushed(
+    state: &AppState,
+    node: &AuthenticatedNode,
+    report: (Uuid, Uuid, Uuid),
+    headers: &HeaderMap,
+) -> Result<(), AppError> {
+    match require_pushed_once(state, node, report, headers).await {
+        Err(error) if cancelled(state, node, report.0).await? => {
+            tracing::info!(attempt = %report.0, ?error, "LFS acknowledgement of a cancelled attempt");
+            Err(AppError::ExecutionCancelled)
+        }
+        result => result,
+    }
+}
+
+/// Whether the attempt was cancelled or released from its task.
+async fn cancelled(
+    state: &AppState,
+    node: &AuthenticatedNode,
+    attempt: Uuid,
+) -> Result<bool, AppError> {
+    let cancellation: Option<bool> = sqlx::query_scalar(
+        "SELECT state->'cancellation_id' IS NOT NULL AND state->'cancellation_id'<>'null'::jsonb
+         FROM profiled_authority_hot WHERE attempt_id=$1",
+    )
+    .bind(attempt)
+    .fetch_optional(&state.store.pool)
+    .await
+    .map_err(crate::error::db)?;
+    Ok(cancellation == Some(true)
+        || aq_machine_control::attempt_released(&state.store.pool, attempt, node.id()).await)
+}
+
+async fn require_pushed_once(
     state: &AppState,
     node: &AuthenticatedNode,
     (attempt, report_id, report_operation): (Uuid, Uuid, Uuid),

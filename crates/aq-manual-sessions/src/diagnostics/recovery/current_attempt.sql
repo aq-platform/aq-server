@@ -5,6 +5,21 @@ SELECT jsonb_build_object(
     'compute_released', c.released, 'report_id', r.report_id,
     'stop', h.state#>>'{stop,kind}', 'source', h.state#>>'{retention,kind}',
     'effects', h.state#>>'{effects,kind}', 'git_head', p.head,
+    -- Another claim now uses the original slot. Recovery still addresses this
+    -- stopped attempt by its own identity and never touches that occupant.
+    'slot_reassigned', EXISTS (
+        SELECT 1 FROM execution_attempt_slots other
+        JOIN execution_attempts active USING (attempt_id, node_id)
+        LEFT JOIN execution_attempt_compute oc USING (attempt_id)
+        WHERE other.node_id = s.node_id AND other.slot = s.slot
+          AND other.attempt_id <> s.attempt_id
+          AND active.holds_task AND oc.released IS DISTINCT FROM TRUE
+    ) OR EXISTS (
+        SELECT 1 FROM manual_agent_slots other
+        JOIN manual_agent_sessions m ON m.id = other.session_id
+        WHERE other.node_id = s.node_id AND other.slot = s.slot
+          AND m.stopped_at_ms IS NULL
+    ),
     'receipts_reconciled', COALESCE(
         c.released AND r.report_id IS NOT NULL
         AND h.state->>'status' = 'finished'

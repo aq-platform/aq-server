@@ -142,7 +142,14 @@ pub(super) fn inspect(
     if boot_id != request.boot_id {
         return Ok(Err("boot_mismatch"));
     }
-    if row.get::<i32, _>("slot") != item.slot as i32 || row.get::<bool, _>("slot_reassigned") {
+    // A stopped attempt whose compute is released no longer owns its slot, so
+    // a newer occupant there says nothing about its receipts. Compare it by its
+    // own attempt, generation and boot; the occupant is never read or changed.
+    let archived = row.get::<Option<Vec<u8>>, _>("stopped_request").is_some()
+        && row.get::<Option<bool>, _>("compute_released") == Some(true);
+    if row.get::<i32, _>("slot") != item.slot as i32
+        || (row.get::<bool, _>("slot_reassigned") && !archived)
+    {
         return Ok(Err("slot_reassigned"));
     }
 

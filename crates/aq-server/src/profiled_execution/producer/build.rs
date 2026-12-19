@@ -75,18 +75,23 @@ fn criteria(context: &Value, task: Uuid) -> Result<Vec<Criterion>, AppError> {
         .as_array()
         .and_then(|a| a.iter().find(|n| n["id"] == task.to_string()))
         .ok_or_else(|| refused("root task missing from context"))?;
+    task_criteria(root).map_err(refused)
+}
+/// The pinned acceptance criteria of a Graph task node: its acceptance
+/// criteria text (or its body when that is blank) in chunks of at most
+/// 8192 bytes. A later revision of the task yields the criteria an explicit
+/// re-pin judges, with the same identities the attempt was pinned with.
+pub(crate) fn task_criteria(root: &Value) -> Result<Vec<Criterion>, &'static str> {
     let acceptance = root["acceptance_criteria"]
         .as_str()
-        .ok_or_else(|| refused("task acceptance criteria missing"))?;
+        .ok_or("task acceptance criteria missing")?;
     let body = if acceptance.trim().is_empty() {
-        root["body"]
-            .as_str()
-            .ok_or_else(|| refused("task body missing"))?
+        root["body"].as_str().ok_or("task body missing")?
     } else {
         acceptance
     };
     if body.trim().is_empty() || body.len() > 16384 {
-        return Err(refused("task criterion blank or oversized"));
+        return Err("task criterion blank or oversized");
     }
     let mut result = Vec::new();
     let mut rest = body;
@@ -97,7 +102,7 @@ fn criteria(context: &Value, task: Uuid) -> Result<Vec<Criterion>, AppError> {
         }
         result.push(Criterion {
             id: aq_admission::Label::new(format!("authorized-task-text-{}", result.len() + 1))
-                .map_err(|_| refused("criterion label"))?,
+                .map_err(|_| "criterion label")?,
             text: rest[..end].into(),
         });
         rest = &rest[end..];

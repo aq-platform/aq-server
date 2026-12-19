@@ -121,7 +121,13 @@ async fn record(
     {
         Verdict::Merged(merged) => merged,
         Verdict::Refused { reason, detail } => {
-            return Err(refused(&format!("{reason} {detail}")));
+            let next = match reason {
+                external_merge::WRONG_CHANGE | external_merge::NO_MERGED_PULL_REQUEST => {
+                    "; when another pull request merged the work, review it with result.delivery.correction.show, or decide from acceptance evidence with result.delivery.independent.show"
+                }
+                _ => "",
+            };
+            return Err(refused(&format!("{reason} {detail}{next}")));
         }
     };
     let mut tx = s.store.pool.begin().await.map_err(db)?;

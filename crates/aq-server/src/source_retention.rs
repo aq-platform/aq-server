@@ -142,6 +142,18 @@ pub fn admin_routes() -> Router<AppState> {
             "/api/projects/{project}/source-transfers/{transfer}/reconcile",
             post(finalize::reconcile),
         )
+        .route(
+            "/api/source-retention/lfs-backups",
+            post(lfs::backup::capture_route),
+        )
+        .route(
+            "/api/source-retention/lfs-backups/{backup}/restore",
+            post(lfs::backup::restore_route),
+        )
+        .route(
+            "/api/source-retention/lfs-backups/{backup}/release",
+            post(lfs::backup::release_route),
+        )
         .layer(DefaultBodyLimit::max(16384))
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]

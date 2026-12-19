@@ -142,6 +142,25 @@ grant refuses every exchange.
   checkpoint operation, and keeps the receipt and pushed work. An ordinary
   primary result without an LFS receipt keeps its legacy path and makes no
   LFS exchange.
+* `source.lfs_checkpoint` may add `failures`: `sha256`, `size` and `cause`
+  (`corrupt` when the central copy failed size or SHA-256 verification,
+  `denied` when the repository's central credential profile may not read
+  it) for objects that are also in `missing`. Any other missing object is
+  `missing`. A cause outside `missing`, or a duplicate, is refused. A
+  `binding_generation_mismatch` refusal of any checkpoint exchange becomes a
+  named refusal: the repository's central binding moved past the range's
+  generation. The refusal text names the cause and the next action.
+* A cancelled (or released) attempt's terminal report whose LFS gate refuses
+  gets the existing terminal `execution cancelled` answer, so the worker
+  stops retrying; nothing is acknowledged and the task ref keeps the work.
+* `source.lfs_object` may carry `checkpoint` (the scope of a retained
+  checkpoint receipt) instead of `descriptor`; the header echoes it. The
+  object route serves an object outside the checkout's manifest only when an
+  unreleased checkpoint receipt of the same task, repository and generation
+  names it for a range whose head is the checkout or one of its ancestors.
+  A successor therefore checks out any retained revision, a reverted
+  intermediate one included, from central custody without the first worker
+  or the upstream.
 * Before acknowledging the parent, every inventory its plan admitted (base,
   read-only siblings and pinned children) is reauthorized, checked with
   `source.lfs_check` and recorded as an inventory receipt per exact manifest.
@@ -154,6 +173,36 @@ grant refuses every exchange.
   a release began or finished is refused, so the worker repeats the
   missing-object request and uploads again.
 
+## Backup custody (Git LFS L9)
+
+A backup that references a source keeps the central LFS bytes it needs.
+Owner routes (`RequireOwner`, JSON):
+
+* `POST /api/source-retention/lfs-backups` with
+  `{"operation_id","backup_id","task_id","expires_at_ms"}` captures every
+  current custody receipt of the task: checkpoint ranges and inventories,
+  read-only and pinned-child sources included. The peer first confirms the
+  exact source (range coverage or `source.lfs_check`); a receipt any of
+  whose objects began or finished a release after that is refused, as for a
+  new receipt. The reply lists each reference (receipt, kind, repository,
+  generation, range or manifest, objects). The same operation replays; a
+  different request under it, or a second capture of the same backup and
+  task, is refused. `lfs_backup_references` records one row per receipt.
+* `POST /api/source-retention/lfs-backups/{backup}/restore` rechecks each
+  live reference with the peer and reads every object back (inventories by
+  descriptor, ranges by `checkpoint` scope), verifying size and SHA-256
+  independently. A missing, corrupt or denied object refuses with the
+  backup, receipt, repository, generation, source and object.
+* `POST /api/source-retention/lfs-backups/{backup}/release` releases its
+  references.
+
+The release sweep treats an object as held while a receipt naming it is
+unreleased or has a live backup reference, so bytes survive the task's own
+release and every other consumer's. References expire at `expires_at_ms`
+(the sweep marks them released first); when the final reference ends, the
+next sweep releases the bytes once. Inventory receipts now record
+`manifest_size` so a restore names the exact manifest again.
+
 Executable peer and worker examples are in `lfs-checkpoint-peer.json`.
 `aq-delivery` `offer_source::lfs::tests` sends the socket requests through the
 client and replays the replies. `it_native`
@@ -163,6 +212,14 @@ exchange against a disposable Git repository with
 `design/brand logo.bin`, a revision 2 that is reverted, crash injection
 before and after central acceptance and persistence, staged candidates, a
 first LFS addition on a plain branch, shared-object release and cancellation.
+`lfs_recovery` drives the actual terminal result owner
+(`results::record_pushed`) after the worker's own order (retain, push, stop,
+report): missing, corrupt, denied and wrong-generation refusals of the
+reverted intermediate object, database crashes before receipt and result
+persistence with lost responses, cancelled, ordinary and read-only results,
+a read-only secondary asset refused as a parent edit, retained-revision
+reads by a successor with the upstream offline, and backup capture, restore
+and final expiry.
 
 `workspaces::extensions::tests` pins issue/resume JSON, independent capabilities,
 substitution rejection, large inventories, chunked transfer, and disposable Git

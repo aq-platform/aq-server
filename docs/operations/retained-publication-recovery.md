@@ -672,6 +672,30 @@ ID and `reviewed_paths` mapping each listed path to the evidence. Keep the
 actual delivery range. AQ records both patch hashes and the path evidence.
 Reverts, removed files and unreadable changes cannot use this review.
 
+### A repair pull request merged the change after the task changed
+
+This route also settles a successful result whose own pull request never
+merged, when a repair pull request carried the change with rewritten commits
+(for example a migration renumbering). `result.delivery.merged` then refuses
+with `retained_head_not_merged` and `result.delivery.correction.show` finds no
+merged pull request that carries the retained commit. Both refusals name this
+route. Use the repair pull request's range as `delivered_base` and
+`delivered_head`; AQ checks the delivered change itself, not the retained
+commit.
+
+If the task's title, body, acceptance criteria or dependencies changed since
+the attempt was pinned, `result.delivery.independent.show` returns
+`acceptance_basis` (`repinned_to_current_task_version`). It names the pinned
+and the current task revision, and `acceptance_criteria` and `task_version`
+are then the current task's. Judge the delivered work against those current
+criteria and add a `repin_reason` to the acceptance. AQ records the re-pin,
+the pinned criteria and the reason in the decision receipt. The Graph
+completion expects exactly the current version, so a later edit refuses it
+and you must read the show again. Without a `repin_reason`, acceptance is
+refused with the changed versions, and `repin_reason` is refused when the
+basis did not change. A metadata-only edit (priority, route, labels) is not a
+re-pin.
+
 The accepted decision records the attempt's disposition
 (`superseded_by_independent_delivery`) together with the task's guarded Graph
 completion. The attempt keeps its claim until the Graph receipt releases it,
