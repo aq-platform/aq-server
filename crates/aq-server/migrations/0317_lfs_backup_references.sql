@@ -21,4 +21,4 @@ CREATE TABLE lfs_backup_references (
 );
 CREATE INDEX lfs_backup_references_live ON lfs_backup_references (receipt_id) WHERE released_at_ms IS NULL;
 CREATE INDEX lfs_backup_references_operation ON lfs_backup_references (operation_id);
-UPDATE meta SET value='314' WHERE key='state_format_version';
+UPDATE meta SET value='317' WHERE key='state_format_version';
