@@ -1649,24 +1649,6 @@ async fn return_once(state: &AppState, report_id: Uuid, reason: &str) -> Result<
     {
         return Ok(Settled::Stale);
     }
-    let expired = reason == aq_playbook_domain::delivery_decisions::HOLD_EXPIRED;
-    // A supervisor may have extended this result after the sweep selected it.
-    // playbook_locked holds the attempt lock shared with task.hold.extend.
-    if expired && sqlx::query_scalar::<_,bool>(
-        "SELECT EXISTS(SELECT FROM task_hold_extensions WHERE result_id=$1 AND expires_at_ms>$2)"
-    ).bind(report_id).bind(now(state)?).fetch_one(&mut *tx).await.map_err(db)? {
-        return Ok(Settled::Stale);
-    }
-    if expired
-        && aq_machine_control::holds::gate(&mut tx, r.spec.task.task_id)
-            .await
-            .map_err(crate::machine_api::mapped)?
-            .is_some()
-    {
-        // The owner may have held it after the expiry sweep selected this result.
-        return Ok(Settled::Stale);
-    }
-    let mut held_as: Option<String> = None;
     if !reworked && (!held || !fenced) {
         tx.commit().await.map_err(db)?;
         return Ok(Settled::Stale);
@@ -1701,7 +1683,7 @@ async fn return_once(state: &AppState, report_id: Uuid, reason: &str) -> Result<
         }
     }
     if !reworked {
-        held_as = sqlx::query_scalar(
+        let held_as: Option<String> = sqlx::query_scalar(
             "SELECT reason FROM delivery_decisions WHERE result_id=$1 AND decision='held'",
         )
         .bind(report_id)
@@ -1709,24 +1691,10 @@ async fn return_once(state: &AppState, report_id: Uuid, reason: &str) -> Result<
         .await
         .map_err(db)?
         .flatten();
-        // A permanent publication refusal needs an operator redispatch. A moved
-        // PR head can still be returned when its hold expires.
+        // A permanent publication refusal needs an operator redispatch, and a
+        // moved PR head waits for its head.
         if held_as.as_deref() == Some(aq_delivery::retained_publication::HOST_REFUSAL_HOLD)
-            || (!expired && held_as.as_deref() == Some(aq_delivery::commands::PR_HEAD_HOLD))
-        {
-            return Ok(Settled::Stale);
-        }
-        // Recheck the expiry sweep's exclusions under the result and attempt locks.
-        if expired
-            && (aq_playbook_domain::delivery_decisions::owner_gated(held_as.as_deref())
-                || held_as.as_deref() == Some("not_mergeable")
-                || sqlx::query_scalar(
-                    "SELECT EXISTS(SELECT 1 FROM retained_publication_redispatch_requests WHERE report_id=$1)",
-                )
-                .bind(report_id)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(db)?)
+            || held_as.as_deref() == Some(aq_delivery::commands::PR_HEAD_HOLD)
         {
             return Ok(Settled::Stale);
         }
@@ -1739,7 +1707,7 @@ async fn return_once(state: &AppState, report_id: Uuid, reason: &str) -> Result<
             .as_ref()
             .and_then(|m| aq_admission::long_return_refusal(&m.0));
         let settlement_reason = refusal.as_ref().map_or(reason, |r| r.code);
-        let mut evidence = json!({"policy_actor": ACTOR, "decided_by": "playbook", "decision": "work.return", "reason": settlement_reason, "report": r.receipt_artifact, "expired_hold_reason": if expired { held_as.as_deref() } else { None }});
+        let mut evidence = json!({"policy_actor": ACTOR, "decided_by": "playbook", "decision": "work.return", "reason": settlement_reason, "report": r.receipt_artifact});
         if let Some(refusal) = refusal {
             evidence["requested_reason"] = json!(reason);
             evidence["return_fallback"] = json!(refusal);
@@ -1750,38 +1718,11 @@ async fn return_once(state: &AppState, report_id: Uuid, reason: &str) -> Result<
             .execute(&mut *tx).await.map_err(db)?;
     }
     tx.commit().await.map_err(db)?;
-    // Before the replacement facts, so that the next attempt's startup reads it.
+    // Before the replacement facts, so that the next attempt's startup reads them.
     let thread = aq_task_comments::Thread {
         project_id: r.spec.lifecycle.project_id,
         task_id: r.spec.task.task_id,
     };
-    if expired {
-        // The next attempt reads this at startup.
-        let body = format!(
-            "Delivery held this result ({}) and the hold expired. Your branch now has current main merged in. Resolve any conflict, run the tests again and check the result still does what the task asks before you hand it back.",
-            held_as.as_deref().unwrap_or("no reason recorded")
-        );
-        let author = aq_task_comments::Author::System {
-            component: "aq.swarm".into(),
-        };
-        let id = Uuid::new_v5(
-            &thread.task_id,
-            format!("aq.hold-expired/{report_id}").as_bytes(),
-        );
-        match aq_task_comments::add(
-            &state.store.pool,
-            id,
-            thread,
-            &author,
-            &body,
-            (state.clock)(),
-        )
-        .await
-        {
-            Ok(_) | Err(aq_task_comments::Error::IdConflict) => {}
-            Err(error) => tracing::warn!(%report_id, ?error, "hold expiry comment not posted"),
-        }
-    }
     post_failed_checks(state, report_id, thread).await;
     Box::pin(replacement_facts_after_rework(state, report_id)).await;
     Ok(Settled::Returned)

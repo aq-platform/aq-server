@@ -12,4 +12,7 @@ ALTER TABLE delivery_decisions ADD COLUMN facts_digest TEXT
 UPDATE delivery_decisions SET facts_digest=''
  WHERE decision='held' AND reason IN ('policy','returns_exhausted','publish_conflict',
    'pull_request_closed','not_mergeable','checks_failed','checks_timed_out','merge_conflict');
+-- The hold timer is gone: a hold ends when its facts move (and on task.retry).
+DROP TABLE delivery_hold_watch;
+DROP TABLE task_hold_extensions;
 UPDATE meta SET value='321' WHERE key='state_format_version';

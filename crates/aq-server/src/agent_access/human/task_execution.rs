@@ -113,6 +113,23 @@ async fn authorize(
     })
 }
 
+/// The result of `task` that delivery holds while its attempt keeps the
+/// task, marked to be announced again: its hold digest is cleared, so the
+/// next delivery pass sees its facts as moved (within `decision_repeat_ms`).
+async fn rerun_held_delivery(state: &AppState, task: Uuid) -> Result<Option<Uuid>> {
+    sqlx::query_scalar(
+        "UPDATE delivery_decisions d SET facts_digest='' FROM profiled_result_heads h
+         JOIN execution_attempts a ON a.attempt_id=h.attempt_id
+         WHERE d.task_id=$1 AND d.decision='held' AND h.report_id=d.result_id
+           AND a.task_id=d.task_id AND a.holds_task
+         RETURNING d.result_id",
+    )
+    .bind(task)
+    .fetch_optional(&state.store.pool)
+    .await
+    .map_err(crate::error::db)
+}
+
 /// A disposition ends the lineage. The boolean identifies an expired result
 /// whose prior retry hold also needs an owner release receipt.
 async fn abandoned_attempt(
@@ -647,6 +664,16 @@ async fn execute(
                 .map_err(|_| AppError::Internal)?
         {
             return Ok(stale_or_overridden(task, prior_override));
+        }
+        // A result delivery holds goes back to delivery, which decides again
+        // from its current facts. No agent starts (self-repair P25).
+        if !p.fresh
+            && let Some(result) = rerun_held_delivery(state, task).await?
+        {
+            return Ok(Outcome::confirmed(
+                vec![existing::entity("delivery_rerun", result, None)],
+                vec![],
+            ));
         }
         let owner_operation = anchor.as_ref().map(|_| p.operation_id);
         // B4 checks stop, source and effects for the same predecessor as the scheduler.

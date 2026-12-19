@@ -356,7 +356,7 @@ async fn finish(
             let body = format!(
                 "Recover held task {} in project {}. Attempt {}. {retry}Blocker {}. Owner {}. {} \
                  Evidence checked at {} ms: {}. Next check at {} ms. \
-                 Own resolution. Act on current evidence and verify progress. During an active investigation of an expiring hold, use task.hold.extend with a reason and next_action. For longer work link a repair dependency. \
+                 Own resolution. Act on current evidence and verify progress. For longer work link a repair dependency. \
                  Use the existing exact owner answer or result feedback if present. \
                  Keep the current claim until the original evidence permits settlement or replacement.",
                 check.task,

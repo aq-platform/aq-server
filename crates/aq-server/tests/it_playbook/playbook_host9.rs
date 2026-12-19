@@ -2161,18 +2161,12 @@ mod delivery {
         pub answer: Mutex<Settled>,
         /// (`complete` or the return reason, result) per call.
         pub calls: Mutex<Vec<(String, Uuid)>>,
-        /// Whether the task's pull request was merged outside delivery.
-        pub merged: Mutex<bool>,
-        /// The cutoff of each `release_stopped` call (stopped-attempt hold expiry).
-        pub released: Mutex<Vec<i64>>,
     }
     impl Default for Settle {
         fn default() -> Self {
             Self {
                 answer: Mutex::new(Settled::Completed),
                 calls: Mutex::default(),
-                merged: Mutex::default(),
-                released: Mutex::default(),
             }
         }
     }
@@ -2185,13 +2179,6 @@ mod delivery {
         async fn send_back(&self, result: Uuid, reason: &str) -> Result<Settled> {
             self.calls.lock().unwrap().push((reason.into(), result));
             Ok(*self.answer.lock().unwrap())
-        }
-        async fn merged_elsewhere(&self, _: Uuid, _: Uuid) -> Result<bool> {
-            Ok(*self.merged.lock().unwrap())
-        }
-        async fn release_stopped(&self, _: Uuid, cutoff_ms: i64) -> Result<Vec<Uuid>> {
-            self.released.lock().unwrap().push(cutoff_ms);
-            Ok(Vec::new())
         }
     }
 
@@ -2762,11 +2749,10 @@ mod delivery {
     }
 
     #[tokio::test]
-    async fn definitive_publication_rejection_uses_the_slow_followup_cadence() {
+    async fn definitive_publication_rejection_waits_one_decision_repeat() {
         let h = delivery(false).await;
         h.limits(DeliveryLimits {
-            decision_repeat_ms: 120_000,
-            hold_followup_interval_ms: 600_000,
+            decision_repeat_ms: 600_000,
             ..Default::default()
         })
         .await;
@@ -2841,7 +2827,7 @@ mod delivery {
             .execute(&h.pool().await)
             .await
             .unwrap();
-        h.later(119_999);
+        h.later(599_999);
         assert_eq!(
             h.asked().await,
             1,

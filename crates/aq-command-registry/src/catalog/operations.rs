@@ -92,16 +92,6 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         ),
     ),
     owner_write(
-        "task.hold.extend",
-        "project.admin",
-        "While actively resolving a stopped task, defer automatic expiry once by one configured hold interval. Give the concrete reason and next action. Read task.work for the deadline. Does not change budgets, approvals, delivery or explicit retries.",
-        post_route(
-            "/api/projects/{project_id}/tasks/{task_id}/delivery-holds/extend",
-            &[],
-            r#"{"type":"object","additionalProperties":false,"required":["project_id","task_id","attempt_id","operation_id","reason","next_action"],"properties":{"project_id":{"type":"string","format":"uuid"},"task_id":{"type":"string","format":"uuid"},"attempt_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid"},"reason":{"type":"string","minLength":1,"maxLength":2048},"next_action":{"type":"string","minLength":1,"maxLength":512}}}"#,
-        ),
-    ),
-    owner_write(
         "task.delivery.hold",
         "project.admin",
         "Hold a task before delivery. Publish mode retains the result without publishing it. Queue mode permits a reviewable pull request and requires separate approval before enqueue.",
