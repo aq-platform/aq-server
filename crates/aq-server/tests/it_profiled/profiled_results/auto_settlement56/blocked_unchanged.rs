@@ -430,8 +430,46 @@ async fn a_missing_source_handoff_reaches_a_supervisor_once_without_expiring_the
     let after = inspect().await;
     assert_eq!(after["last_progress_at"], before["last_progress_at"]);
     assert_ne!(after["last_checked_at"], before["last_checked_at"]);
+
+    // A replay can finish with the same status as its predecessor. The
+    // supervisor needs the new operation once, even when the status repeats.
+    assert!(after.get("inspection").is_none());
+    sqlx::query("INSERT INTO execution_attempt_slots(attempt_id,node_id,slot) VALUES($1,$2,1) ON CONFLICT DO NOTHING")
+        .bind(attempt).bind(f.node.node_id).execute(&pool).await.unwrap();
+    let target = serde_json::json!({
+        "node_id": f.node.node_id, "slot": 1, "machine_id": "fixture",
+        "boot_id": f.node.boot_id, "expected_attempt_id": attempt,
+        "expected_generation": report.binding.assignment_generation,
+    });
+    let mut previous = next;
+    for requested in [1_i64, 3] {
+        let operation = Uuid::new_v4();
+        sqlx::query("INSERT INTO worker_receipt_recoveries(operation_id,actor_id,project_id,node_id,target,reason,
+                requested_at_ms,expires_at_ms,receiver_boot_id,dispatched_at_ms,received_at_ms,result)
+            VALUES($1,$2,$3,$4,$5,'replay sealed receipts',$6,$6+1,$7,$6,$6+1,$8)")
+            .bind(operation).bind(f.actor).bind(project).bind(f.node.node_id).bind(&target)
+            .bind(requested).bind(f.node.boot_id)
+            .bind(serde_json::json!({"ok":true,"details":{"status":"already_complete"}}))
+            .execute(&pool).await.unwrap();
+        f.time.store(previous.4, Ordering::SeqCst);
+        check_attempt_recovery(&f.state).await.unwrap();
+        let notified = read().await;
+        assert_eq!(notified.2["source_handoff"], "receipt_still_missing");
+        assert_eq!(notified.2["recovery_operation_id"], operation.to_string());
+        assert_eq!(notified.5, previous.5 + 1);
+        let guidance = inspect().await;
+        assert_eq!(guidance["inspection"], "attempt.source_handoff.show");
+        assert_eq!(guidance["last_progress_at"], before["last_progress_at"]);
+        f.time.store(notified.4, Ordering::SeqCst);
+        check_attempt_recovery(&f.state).await.unwrap();
+        previous = read().await;
+        assert_eq!(previous.5, notified.5);
+        assert!(previous.3);
+    }
     sqlx::query("UPDATE task_attempt_recovery SET evidence_checked=evidence_checked||'{\"report_revision\":\"stale\"}'::jsonb WHERE attempt_id=$1").bind(attempt).execute(&pool).await.unwrap();
-    assert!(inspect().await.get("source_handoff").is_none());
+    let stale = inspect().await;
+    assert!(stale.get("source_handoff").is_none());
+    assert!(stale.get("inspection").is_none());
 }
 
 /// Task a7c3e1d2: a digest_mismatch refusal is inspected, then a supervisor's

@@ -469,6 +469,12 @@ outbox disagrees with what the server recorded for the attempt. Replaying
 cannot fix it, so the attempt keeps its stopped claim with source custody
 pending. `task.work` then names the next action `inspect_source_handoff`.
 
+When `task.work` suggests `attempt.source_handoff.show` in `recovery.inspection`,
+check the live report and Git heads before taking action. This also applies
+when the worker returned `already_complete` but source custody is still pending.
+A new matching recovery can produce the same status. AQ includes its operation
+ID in the supervisor notice so the supervisor can review the latest evidence.
+
 When the receipt inventory refuses with `digest_mismatch`, it keeps both
 sides for that attempt and node in `receipt_inventory_mismatches` (migration
 315). This is evidence only and never replaces a central receipt.

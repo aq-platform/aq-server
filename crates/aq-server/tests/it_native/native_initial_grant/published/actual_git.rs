@@ -568,5 +568,10 @@ mod sibling_bundle;
 #[path = "actual_git/lfs_assets.rs"]
 mod lfs_assets;
 
+<<<<<<< HEAD
 #[path = "actual_git/lfs_cold_start.rs"]
 mod lfs_cold_start;
+=======
+#[path = "actual_git/returned_checkouts.rs"]
+mod returned_checkouts;
+>>>>>>> refs/remotes/central/main
