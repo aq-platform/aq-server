@@ -73,6 +73,18 @@ pub const PATTERNS: &[Pattern] = &[
         "integer",
         "Nonnegative whole number; default 3",
     ),
+    pattern(
+        "project.<id>.delivery.max_returns",
+        Class::Delegable,
+        "integer",
+        "Nonnegative whole number; default 3; 0 is no limit. Times delivery may send a result back to its task.",
+    ),
+    pattern(
+        "project.<id>.delivery.max_check_runs",
+        Class::Delegable,
+        "integer",
+        "Nonnegative whole number; default 5; 0 is no limit. Check runs a task may start before it hands back.",
+    ),
 ];
 
 fn default_value(pattern: &Pattern) -> Value {
@@ -82,6 +94,7 @@ fn default_value(pattern: &Pattern) -> Value {
         "project.<id>.playbooks.delivery" | "project.<id>.playbooks.routing" => json!(""),
         "project.<id>.delivery.required_checks" => Value::Null,
         "project.<id>.delivery.renumber_migrations" => json!(false),
+        "project.<id>.delivery.max_check_runs" => json!(5),
         _ => json!(3),
     }
 }
@@ -281,20 +294,16 @@ pub async fn read_facts(
 /// Project facts use the project resolved from the observed task/event, never
 /// the playbook namespace's home project. Repository is the onboarded owner/name.
 pub async fn project_facts(conn: &mut PgConnection, project: Uuid) -> Result<Value, Error> {
-    let checks = stored(
-        conn,
-        &format!("project.{project}.delivery.required_checks"),
-        &PATTERNS[4],
-    )
-    .await?
-    .0;
-    let renumber = stored(
-        conn,
-        &format!("project.{project}.delivery.renumber_migrations"),
-        &PATTERNS[5],
-    )
-    .await?
-    .0;
+    let mut facts = serde_json::Map::new();
+    for (fact, pattern) in [
+        ("required_checks", &PATTERNS[4]),
+        ("renumber_migrations", &PATTERNS[5]),
+        ("max_returns", &PATTERNS[8]),
+        ("max_check_runs", &PATTERNS[9]),
+    ] {
+        let key = pattern.base(Some(project));
+        facts.insert(fact.into(), stored(conn, &key, pattern).await?.0);
+    }
     let binding: Option<(Uuid,i64)> = sqlx::query_as(
         "SELECT (binding->>'repository_id')::uuid,(binding->>'repository_binding_generation')::bigint FROM project_execution_bindings WHERE project_id=$1",
     ).bind(project).fetch_optional(&mut *conn).await?;
@@ -313,9 +322,9 @@ pub async fn project_facts(conn: &mut PgConnection, project: Uuid) -> Result<Val
         }
         _ => None,
     };
-    Ok(
-        json!({"project_id": project, "required_checks": checks, "renumber_migrations": renumber, "repository": repository}),
-    )
+    facts.insert("project_id".into(), json!(project));
+    facts.insert("repository".into(), json!(repository));
+    Ok(Value::Object(facts))
 }
 
 #[cfg(test)]
