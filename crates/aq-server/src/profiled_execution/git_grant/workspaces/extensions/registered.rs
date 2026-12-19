@@ -109,6 +109,21 @@ pub(crate) async fn available(state: &AppState) -> bool {
         })
 }
 
+/// Whether the trusted aq-git serves the verified LFS candidate exchange on
+/// its Git HTTP socket (`git.lfs.source_exchange: "verified_range_v1"`).
+/// Only then do checkpoints stage a bundle and use `/aq-lfs/candidate`.
+pub(crate) async fn source_exchange(state: &AppState) -> bool {
+    reply(state, request(None, "capabilities", json!({})), 65536)
+        .await
+        .is_ok_and(|(features, _)| features["git"]["lfs"]["source_exchange"] == "verified_range_v1")
+}
+
+/// The central binding's repository identity for the exact generation.
+pub(crate) async fn identity(state: &AppState, repo: Repository) -> Result<String, AppError> {
+    let info = query(state, repo, "repo.show", json!({})).await?;
+    repository_identity(&info, repo.id, repo.generation).ok_or_else(stale)
+}
+
 pub(super) async fn supplement(
     state: &AppState,
     repo: Repository,

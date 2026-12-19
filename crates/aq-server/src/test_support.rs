@@ -37,6 +37,43 @@ pub async fn lfs_require_pushed(
     .await
 }
 
+/// The LFS gate a writable sibling's pushed workspace result passes before
+/// its head is recorded: the sibling of `repository`, the report's
+/// `checkpoint_operation_id` and its pushed head.
+#[cfg(feature = "test-support")]
+pub async fn lfs_require_workspace(
+    state: &crate::AppState,
+    node: &crate::worker_api::AuthenticatedNode,
+    attempt: Uuid,
+    repository: Uuid,
+    operation: Option<Uuid>,
+    head: &str,
+) -> Result<(), crate::error::AppError> {
+    use crate::profiled_execution::git_grant::workspaces::{extensions, live_grant_locked};
+    let mut tx = state.store.pool.begin().await.map_err(crate::error::db)?;
+    crate::worker_api::lock_current_node(&mut tx, node).await?;
+    let project: Uuid = sqlx::query_scalar(
+        "SELECT s.target_project_id FROM task_workspace_sources s JOIN execution_attempts a
+           ON a.task_id=s.task_id WHERE a.attempt_id=$1 AND s.repository_id=$2",
+    )
+    .bind(attempt)
+    .bind(repository)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(crate::error::db)?;
+    let grant = live_grant_locked(&mut tx, attempt, node.id(), project)
+        .await
+        .map_err(crate::error::db)?
+        .ok_or(crate::error::AppError::Forbidden(
+            "no live workspace grant".into(),
+        ))?;
+    extensions::checkpoint::require_workspace(
+        state, &mut tx, node, attempt, &grant, operation, head,
+    )
+    .await?;
+    tx.commit().await.map_err(crate::error::db)
+}
+
 /// Record one custody receipt per inventory the attempt's plan admitted, as
 /// the terminal result owner does before acknowledging the parent.
 #[cfg(feature = "test-support")]

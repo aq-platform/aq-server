@@ -7,6 +7,10 @@
 //! pending in the trusted peer until the full range, size and SHA-256 verify;
 //! the custody receipt is recorded only once nothing in the range is missing.
 //! One checkpoint operation has one receipt, whatever the terminal report ID.
+//!
+//! With the registered aq-git (`git.lfs.source_exchange: "verified_range_v1"`)
+//! the range is staged as a Git bundle first and verified by aq-git's
+//! candidate exchange instead; see [`exchange`].
 use super::*;
 use crate::{
     execution::profiled::Status, source_retention::lfs as custody, worker_api::AuthenticatedNode,
@@ -19,11 +23,17 @@ use axum::{
 use futures_util::StreamExt;
 use sha2::{Digest as _, Sha256};
 
+pub(crate) mod exchange;
+
 pub(in super::super) fn routes() -> Router<AppState> {
     Router::new()
         .route(
             "/v1/git/grants/{attempt}/workspaces/lfs/{repository}/checkpoint",
             post(negotiate),
+        )
+        .route(
+            "/v1/git/grants/{attempt}/workspaces/lfs/{repository}/checkpoint/bundle",
+            put(exchange::stage),
         )
         .route(
             "/v1/git/grants/{attempt}/workspaces/lfs/{repository}/checkpoint/{digest}",
@@ -54,6 +64,8 @@ struct Write {
 struct Authority {
     repo: Repository,
     checkpoint: lfs::Checkpoint,
+    /// The attempt's primary branch, whose push may also name its try ref.
+    primary: bool,
 }
 
 /// The primary's frozen repository and binding generation.
@@ -136,10 +148,11 @@ impl Authority {
                 && l.binding_generation == request.binding_generation
                 && l.checkout_head == request.base
         });
-        let reference = match descriptor {
-            Some(d) if plan.primary_lfs_v1.as_ref() == Some(d) => {
-                primary_grant(tx, attempt, node, repository).await?.task_ref
-            }
+        let (reference, primary) = match descriptor {
+            Some(d) if plan.primary_lfs_v1.as_ref() == Some(d) => (
+                primary_grant(tx, attempt, node, repository).await?.task_ref,
+                true,
+            ),
             Some(descriptor) => {
                 let (&project, _) = plan
                     .siblings
@@ -155,7 +168,7 @@ impl Authority {
                 if grant.access != "write" || grant.checkout_head != descriptor.checkout_head {
                     return Err(unauthorized());
                 }
-                grant.grant.task_ref
+                (grant.grant.task_ref, false)
             }
             // A first LFS addition on a plain primary branch: the frozen
             // primary source and its live Git grant are the authority.
@@ -167,7 +180,7 @@ impl Authority {
                 {
                     return Err(unauthorized());
                 }
-                grant.task_ref
+                (grant.task_ref, true)
             }
             None => return Err(unauthorized()),
         };
@@ -183,6 +196,7 @@ impl Authority {
                 base: request.base.clone(),
                 head: request.head.clone(),
             },
+            primary,
         })
     }
 
@@ -335,7 +349,10 @@ async fn require_covered(
     authority: &Authority,
     candidate: Option<Uuid>,
     tx: Option<&mut sqlx::Transaction<'_, sqlx::Postgres>>,
-) -> Result<custody::Recorded, AppError> {
+) -> Result<(), AppError> {
+    if registered::source_exchange(state).await {
+        return exchange::covered(state, authority, tx).await;
+    }
     let fence = custody::fence(&state.store.pool).await?;
     let coverage = authority.coverage(state).await?;
     if let Some(object) = coverage.missing.first() {
@@ -343,9 +360,14 @@ async fn require_covered(
     }
     let receipt = authority.receipt(candidate, &coverage.objects);
     match tx {
-        Some(tx) => receipt.record_in(tx, fence, now(state)?).await,
-        None => receipt.record(&state.store.pool, fence, now(state)?).await,
-    }
+        Some(tx) => receipt.record_in(tx, fence, now(state)?).await?,
+        None => {
+            receipt
+                .record(&state.store.pool, fence, now(state)?)
+                .await?
+        }
+    };
+    Ok(())
 }
 
 /// A sibling result head is also a resume receipt. Gate it on the same
@@ -396,6 +418,9 @@ async fn negotiate(
     Json(range): Json<Range>,
 ) -> Result<Json<Value>, AppError> {
     let node = crate::worker_api::authenticate_context(&state, &headers).await?;
+    if registered::source_exchange(&state).await {
+        return exchange::negotiate(&state, &node, (attempt, repository), &range).await;
+    }
     let (authority, candidate) =
         Authority::observe(&state, &node, attempt, repository, &range).await?;
     let fence = custody::fence(&state.store.pool).await?;
@@ -432,6 +457,10 @@ async fn upload(
         base: request.base,
         head: request.head,
     };
+    if registered::source_exchange(&state).await {
+        let object = (sha256, request.size);
+        return exchange::upload(&state, &node, (attempt, repository), range, object, body).await;
+    }
     let (authority, candidate) =
         Authority::observe(&state, &node, attempt, repository, range).await?;
     let wanted = lfs::ObjectId {

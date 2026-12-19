@@ -33,10 +33,33 @@ impl Body for Bytewise {
 }
 async fn check(grant: &GitGrant, body: &str) -> Result<Bytes, Refusal> {
     let read = commands(&mut Bytewise(body.bytes().collect()), grant, None).await;
-    read.map(|(read, tried)| {
-        assert!(!tried);
+    read.map(|(read, update)| {
+        assert!(!update.is_some_and(|u| u.tried));
         read
     })
+}
+/// Whether the one checked update is of the try ref.
+fn check_command(line: &[u8], grant: &GitGrant, try_ref: Option<&str>) -> Result<bool, Refusal> {
+    super::check_command(line, grant, try_ref).map(|update| update.tried)
+}
+
+#[tokio::test]
+async fn the_checked_update_names_the_pushed_commit() {
+    let (old, new) = ("b".repeat(40), "c".repeat(40));
+    let g = grant(Some(&old));
+    let body = format!(
+        "{}0000PACK",
+        pkt(&format!("{old} {new} {}\0report-status\n", g.task_ref))
+    );
+    let (_, update) = commands(&mut Bytewise(body.bytes().collect()), &g, None)
+        .await
+        .unwrap();
+    let update = update.expect("one update");
+    assert_eq!((update.new.as_str(), update.tried), (new.as_str(), false));
+    let (_, probe) = commands(&mut Bytewise("0000PACK".bytes().collect()), &g, None)
+        .await
+        .unwrap();
+    assert!(probe.is_none());
 }
 
 #[test]

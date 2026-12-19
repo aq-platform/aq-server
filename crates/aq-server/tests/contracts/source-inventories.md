@@ -277,9 +277,10 @@ retains LFS assets with registered commands only:
   repeats it.
 
 A peer that does not advertise the registered protocol keeps the legacy
-`source.lfs_*` exchanges above. The checkpoint write path
-(`source.lfs_checkpoint`, `source.lfs_checkpoint_put`) still uses the legacy
-exchange; the registered `/aq-lfs/candidate` upload is separate work.
+`source.lfs_*` exchanges above. The checkpoint write path with the registered
+service is the verified candidate exchange below (Git LFS L9b); the legacy
+`source.lfs_checkpoint` and `source.lfs_checkpoint_put` exchanges remain only
+for a peer that does not advertise it.
 
 ### Worker read contract
 
@@ -314,6 +315,108 @@ unchanged. `extensions::tests::lfs_workspace_read_examples_are_the_server_bytes`
 checks the examples against the server's types locally;
 `it_native` `actual_git::lfs_assets` compares the live responses of the pinned
 aq-git with them in protected CI (`tests/check-child-source-custody.sh`).
+
+## Verified checkpoint exchange (Git LFS L9b)
+
+When aq-git's capabilities advertise `git.lfs.source_exchange:
+"verified_range_v1"`, a writable LFS range is staged as a Git bundle before
+any missing-object negotiation, so the worker never needs prior retention of
+a candidate it has not pushed. The routes stay under the existing
+authenticated `/v1/git/grants/{attempt}/workspaces/lfs/{repository}` prefix
+and keep the existing JSON shapes; one route is new. A range is
+`{operation_id, binding_generation, base, head}`: the checkpoint operation
+UUID, the binding generation, and the hex commit IDs. Authority is the one
+described for L9 above (the primary's admitted or plain-branch start, or a
+writable sibling's own grant; never a read-only source or pinned child), and
+it is rechecked after every transfer.
+
+1. `PUT /checkpoint/bundle?operation_id=O&binding_generation=N&base=B&head=H&transfer_id=T&size=S&sha256=D`
+   with the raw bundle as the body. The bundle is a v2 Git bundle that
+   advertises exactly `refs/aq-git/transfers/{T}` at `H` and has `B` among
+   its prerequisites (for example `git bundle create f refs/aq-git/transfers/T ^B`).
+   `T` is stable per repository and checkpoint. The server checks the size
+   and SHA-256 of the body and the header, writes the artifact manifest from
+   its own state (repository ID and identity, binding generation, range,
+   prerequisites, transfer, bundle size and digest, the node as producer)
+   and publishes manifest and bundle under aq-git's private
+   `artifacts/incoming/<artifact_handle>`. The reply echoes the request
+   fields. A replay, or a concurrent identical request, returns the same
+   reply without reading the body again. A different range, transfer or
+   bundle under the same checkpoint operation and repository, or a transfer
+   ID already used elsewhere, is 409. Staging conveys no permission to
+   publish.
+2. `POST /checkpoint` with the range as JSON returns `{"missing":[{"sha256","size"}]}`.
+   The server asks aq-git's `POST /<repository>/aq-lfs/candidate`
+   (`{artifact_handle, source}`) to import the staged artifact. aq-git
+   verifies the bundle and every revision of the range, the base and reverted
+   intermediate commits included. Its 409 `lfs_object_unavailable` lists the
+   missing objects; the server checks the attempt, repository, generation,
+   operation, base and source it echoes. Without a staged bundle the request
+   is 409.
+3. `PUT /checkpoint/{sha256}?operation_id=O&binding_generation=N&base=B&head=H&size=S`
+   streams one raw object to aq-git's `PUT /<repository>/aq-lfs/objects/<sha256>`
+   (`AQ-LFS-Source: H`, `AQ-LFS-Size: S`). The reply is `{"sha256","size"}`
+   once aq-git confirmed the exact scope, size and SHA-256 and the server's
+   own count and digest of the body agree. A short, long or corrupt body is
+   400 and installs nothing; an object outside the range is 403.
+4. The worker repeats `POST /checkpoint` until `missing` is empty. aq-git
+   then returns its import receipt (transfer retention handle, and for a
+   range with LFS objects the coverage `{coverage_sha256, revisions,
+   objects}`). The server records it on the import and records the L9
+   custody receipt in the same transaction (objects: every object aq-git
+   listed during the exchange plus the objects of the accepted head; aq-git's
+   transfer retention holds the complete coverage). A replay returns
+   `{"missing":[]}` from the recorded import. The incoming artifact is then
+   removed; the retention sweep repeats a failed removal and removes the
+   staging of attempts that ended without acceptance after the incomplete
+   transfer TTL.
+5. The worker pushes the accepted head with the existing protected task ref
+   push (or try ref, or a writable sibling's own task ref). The grant proxy
+   reads the update's new commit and, when an accepted import of this
+   attempt names exactly that commit, task ref and try ref, forwards the push
+   with that import's `AQ-Operation`, `AQ-Attempt`, `AQ-Binding-Generation`
+   and its base as `AQ-Base`. aq-git's hook then admits exactly that commit.
+   Any other push keeps its per-request operation; aq-git refuses it if the
+   range uses LFS.
+6. The terminal result (primary) or the workspace result (sibling, with the
+   top-level `checkpoint_operation_id` beside `workspaces`) is acknowledged
+   only when an accepted import of exactly that range and operation and its
+   custody receipt exist. Otherwise the refusal names the repository,
+   generation, range and operation and the next action.
+
+Every exchange of one import carries the same scope to aq-git: the import
+operation as `AQ-Operation`, `AQ-Attempt`, `AQ-Binding-Generation`, the range
+base as `AQ-Base`, the task ref and, for a primary with `environment_try`,
+the attempt's try ref. The import operation is created once per attempt,
+checkpoint operation and repository and recorded with the transfer, artifact
+handle, bundle size and digest (`lfs_checkpoint_imports`, migration 0320), so
+a restart, a lost reply or a concurrent identical request resumes the same
+aq-git operation instead of starting another. Writable siblings that share
+one checkpoint operation get one import each, isolated by repository.
+
+`lfs-checkpoint-exchange.json` holds the deterministic request and response
+examples for both sides: staging, missing, upload, completion, replay, the
+scoped push headers and a sibling result with `checkpoint_operation_id`.
+`extensions::checkpoint::exchange::tests` checks them against the server's
+types and its bundle header rules. `it_native`
+`native_offers::git_grant::source_inventories::lfs_exchange` runs the routes
+over PostgreSQL against a scripted socket peer for faults (wrong authority,
+digest, generation and range, read-only origin, restart, lost reply,
+concurrent replay and sibling isolation); that peer is not evidence of wire
+compatibility. `actual_git::lfs_assets::checkpoint` runs the exchange, the
+refusals, an aq-git restart, a lost candidate reply, the scoped push and a
+clean client's offline restore of both revisions (Git history through the
+node's endpoint, asset bytes from central custody under the transfer)
+against the pinned aq-git and Git LFS in protected CI
+(`tests/check-child-source-custody.sh`).
+
+The retention sweep releases aq-git's transfer handle (`retention.release`
+of the transfer ID) once the checkpoint's custody receipt has finished and
+no live backup reference names it, and records `handle_released_at_ms`.
+A task branch that still points at the accepted head keeps its own LFS
+bytes in aq-git. Owner backups of a checkpoint receipt keep the L9a
+behaviour with the registered service: capture is refused with an
+actionable message, and inventory receipts are captured as before.
 
 ## Direct child mounts (Git submodules M7)
 

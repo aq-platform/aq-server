@@ -28,6 +28,7 @@ use crate::commands::{
     GitFailure, GitTarget, SocketGit, TASK_BRANCH_PREFIX, object_id, task_branch,
 };
 pub mod history;
+pub mod source_exchange;
 use aq_admission::{SourceAdmission, SourceSelection};
 use bytes::{Bytes, BytesMut};
 use http::{Method, Request, Response, header};
@@ -734,8 +735,41 @@ where
     B: Body<Data = Bytes> + Send + Unpin + 'static,
     B::Error: Into<BoxError>,
 {
-    let push = route(request.method(), path, request.uri().query())?;
     let try_ref = attempt.and_then(try_ref);
+    let scoped = (grant, try_ref, attempt);
+    forward_scoped(pool, socket, scoped, (repository, path), request).await
+}
+
+/// [`forward`] for a writable workspace grant of `attempt`, which grants no
+/// try ref. A push of a head the attempt's accepted LFS candidate exchange
+/// covers carries that exchange's scope, as [`forward`]'s does.
+pub async fn forward_workspace<B>(
+    pool: &PgPool,
+    socket: &Path,
+    (grant, attempt): (&GitGrant, Uuid),
+    (repository, path): (Uuid, &str),
+    request: Request<B>,
+) -> Result<Served, Refusal>
+where
+    B: Body<Data = Bytes> + Send + Unpin + 'static,
+    B::Error: Into<BoxError>,
+{
+    let scoped = (grant, None, Some(attempt));
+    forward_scoped(pool, socket, scoped, (repository, path), request).await
+}
+
+async fn forward_scoped<B>(
+    pool: &PgPool,
+    socket: &Path,
+    (grant, try_ref, attempt): (&GitGrant, Option<String>, Option<Uuid>),
+    (repository, path): (Uuid, &str),
+    request: Request<B>,
+) -> Result<Served, Refusal>
+where
+    B: Body<Data = Bytes> + Send + Unpin + 'static,
+    B::Error: Into<BoxError>,
+{
+    let push = route(request.method(), path, request.uri().query())?;
     let (limits, _) = aq_role_settings::delivery_limits(pool)
         .await
         .map_err(|_| Refusal::Unavailable)?;
@@ -758,11 +792,31 @@ where
             ));
         }
         let commands = commands(&mut body, grant, try_ref.as_deref());
-        let (read, tried) = (tokio::time::timeout_at(deadline, commands).await)
+        let (read, update) = (tokio::time::timeout_at(deadline, commands).await)
             .map_err(|_| Refusal::Unavailable)??;
         body.prefix = Some(read);
+        let tried = update.as_ref().is_some_and(|u| u.tried);
         if let Some(attempt) = attempt.filter(|_| tried) {
             record_try(pool, attempt, repository).await?;
+        }
+        // Git LFS L9b: a head an accepted candidate exchange of this attempt
+        // covers is pushed under that exchange's operation, attempt, binding
+        // generation and base, so aq-git's hook admits exactly that commit.
+        if let (Some(attempt), Some(update)) = (attempt, update) {
+            let key = source_exchange::PushKey {
+                attempt,
+                repository,
+                task_ref: &grant.task_ref,
+                try_ref: try_ref.as_deref(),
+                head: &update.new,
+            };
+            if let Some(scope) = source_exchange::accepted(pool, &key).await? {
+                let grant = (scope.base.as_str(), grant.task_ref.as_str());
+                let grant = (grant.0, grant.1, limits.max_push_bytes);
+                let to = (socket, repository, path);
+                let refs = (grant, try_ref.as_deref());
+                return to_aq_git_scoped(to, parts, body, refs, Some(&scope), deadline).await;
+            }
         }
     }
     let grant = (
@@ -822,10 +876,28 @@ where
 /// max_push_bytes)` (and `AQ-Try-Ref`, if any), and returns aq-git's
 /// response with only [`RETURNED`].
 pub(crate) async fn to_aq_git<B>(
+    to: (&Path, Uuid, &str),
+    parts: http::request::Parts,
+    body: B,
+    refs: ((&str, &str, u64), Option<&str>),
+    deadline: Instant,
+) -> Result<Response<Incoming>, Refusal>
+where
+    B: Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<BoxError>,
+{
+    to_aq_git_scoped(to, parts, body, refs, None, deadline).await
+}
+
+/// [`to_aq_git`], under the source exchange `scope` when one is given: its
+/// operation replaces the per-request one and `AQ-Attempt` and
+/// `AQ-Binding-Generation` name the accepted candidate's attempt and binding.
+async fn to_aq_git_scoped<B>(
     (socket, repository, path): (&Path, Uuid, &str),
     parts: http::request::Parts,
     body: B,
     ((base, task_ref, max_push_bytes), try_ref): ((&str, &str, u64), Option<&str>),
+    scope: Option<&source_exchange::Scope>,
     deadline: Instant,
 ) -> Result<Response<Incoming>, Refusal>
 where
@@ -849,8 +921,16 @@ where
         .header("aq-repository", repository.to_string())
         .header("aq-base", base)
         .header("aq-task-ref", task_ref)
-        .header("aq-max-push-bytes", max_push_bytes.to_string())
-        .header("aq-operation", Uuid::new_v4().to_string());
+        .header("aq-max-push-bytes", max_push_bytes.to_string());
+    out = match scope {
+        Some(scope) => (out.header("aq-operation", scope.operation.to_string()))
+            .header("aq-attempt", scope.attempt.to_string())
+            .header(
+                "aq-binding-generation",
+                scope.binding_generation.to_string(),
+            ),
+        None => out.header("aq-operation", Uuid::new_v4().to_string()),
+    };
     if let Some(try_ref) = try_ref {
         out = out.header("aq-try-ref", try_ref);
     }
@@ -900,26 +980,34 @@ async fn record_try(pool: &PgPool, attempt: Uuid, repository: Uuid) -> Result<()
     }
 }
 
+/// The one ref update of a receive-pack request.
+struct Update {
+    /// The pushed commit.
+    new: String,
+    /// Whether the update is of the try ref.
+    tried: bool,
+}
+
 /// Reads a receive-pack request's command list (pkt-lines up to the first
 /// flush) and checks it against `grant`: no command (git's probe), or one
 /// update of the task ref from the lease, or of `try_ref` from any head, to a
-/// commit. Returns the bytes read and whether the update is of `try_ref`.
+/// commit. Returns the bytes read and the update, if any.
 async fn commands<B>(
     body: &mut B,
     grant: &GitGrant,
     try_ref: Option<&str>,
-) -> Result<(Bytes, bool), Refusal>
+) -> Result<(Bytes, Option<Update>), Refusal>
 where
     B: Body<Data = Bytes> + Unpin,
 {
     let malformed = Refusal::BadRequest("malformed receive-pack commands");
-    let (mut read, mut at, mut seen, mut tried) = (BytesMut::new(), 0, 0, false);
+    let (mut read, mut at, mut seen, mut update) = (BytesMut::new(), 0, 0, None);
     loop {
         while let Some(length) = read.get(at..at + 4) {
             let length = std::str::from_utf8(length).ok();
             let length = length.and_then(|l| usize::from_str_radix(l, 16).ok());
             match length.ok_or(malformed)? {
-                0 => return Ok((read.freeze(), tried)),
+                0 => return Ok((read.freeze(), update)),
                 1..=4 => return Err(malformed),
                 length if read.len() < at + length => break,
                 length => {
@@ -927,7 +1015,7 @@ where
                     if seen > 1 {
                         return Err(Refusal::Forbidden("a push may update only the task ref"));
                     }
-                    tried = check_command(&read[at + 4..at + length], grant, try_ref)?;
+                    update = Some(check_command(&read[at + 4..at + length], grant, try_ref)?);
                     at += length;
                 }
             }
@@ -940,8 +1028,9 @@ where
     }
 }
 
-/// `<old> <new> <ref>[\0<capabilities>]\n`; whether it updates `try_ref`.
-fn check_command(line: &[u8], grant: &GitGrant, try_ref: Option<&str>) -> Result<bool, Refusal> {
+/// `<old> <new> <ref>[\0<capabilities>]\n`; the pushed commit and whether
+/// it updates `try_ref`.
+fn check_command(line: &[u8], grant: &GitGrant, try_ref: Option<&str>) -> Result<Update, Refusal> {
     let malformed = Refusal::BadRequest("malformed receive-pack command");
     let line = line.split(|b| *b == 0).next().unwrap_or_default();
     let line = std::str::from_utf8(line).map_err(|_| malformed)?;
@@ -966,7 +1055,10 @@ fn check_command(line: &[u8], grant: &GitGrant, try_ref: Option<&str>) -> Result
     if !tried && old != grant.lease.as_deref().unwrap_or(ZERO_OID) {
         return Err(Refusal::StaleLease);
     }
-    Ok(tried)
+    Ok(Update {
+        new: new.to_owned(),
+        tried,
+    })
 }
 
 /// The request body: the bytes [`commands`] already read, then the rest,
