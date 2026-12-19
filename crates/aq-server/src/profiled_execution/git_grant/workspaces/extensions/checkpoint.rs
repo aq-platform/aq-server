@@ -559,11 +559,11 @@ pub(crate) async fn require_complete(
 }
 
 /// Judge the pushed head's gitlinks and `.gitmodules` against the start of
-/// the attempt. A direct pin edit refuses the result with precise evidence;
-/// the pushed task branch is kept.
+/// the attempt. Any pin edit, including the authorized one (which only
+/// aq-git's pin candidate applies), refuses the result with precise
+/// evidence; the pushed task branch is kept.
 async fn require_pins(
     state: &AppState,
-    plan: &Plan,
     attempt: Uuid,
     repo: Repository,
     (main, start): (&str, &str),
@@ -582,8 +582,10 @@ async fn require_pins(
     } else {
         None
     };
-    let sealed = plan.pin_update.as_ref().map(|p| &p.payload);
-    let Err(violation) = pin_update::judge(&before, main.as_ref(), &after, sealed) else {
+    // Git submodules M9b: a pushed transport source never carries the pin
+    // change, not even the sealed one. aq-git applies the authorized
+    // transition in its trusted candidate built from this source.
+    let Err(violation) = pin_update::judge(&before, main.as_ref(), &after, None) else {
         return Ok(());
     };
     let detail = violation.describe(head);
@@ -703,15 +705,7 @@ async fn require_pushed_once(
             id: repository,
             generation,
         };
-        require_pins(
-            state,
-            &plan,
-            attempt,
-            repo,
-            (&grant.base, &start),
-            &pushed.head,
-        )
-        .await?;
+        require_pins(state, attempt, repo, (&grant.base, &start), &pushed.head).await?;
     }
     let covered =
         custody::covering(pool, attempt, repository, generation, &base, &pushed.head).await?;

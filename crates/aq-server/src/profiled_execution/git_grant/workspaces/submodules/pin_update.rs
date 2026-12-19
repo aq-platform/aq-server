@@ -969,5 +969,7 @@ pub(crate) fn judge_final(main: &Links, candidate: &Links, r: &Request) -> Resul
     Ok(())
 }
 
+pub(crate) mod candidate;
+
 #[cfg(test)]
 mod tests;

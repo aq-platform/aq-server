@@ -270,7 +270,7 @@ async fn admit(
                 ));
             }
             let identity = aq_delivery::retained_publication::identity(
-                &mut **tx,
+                tx,
                 project,
                 report,
                 r.receipt.report_digest.as_str(),
