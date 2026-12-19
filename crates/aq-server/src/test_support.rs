@@ -482,6 +482,17 @@ impl Drop for TestDb {
     }
 }
 
+/// The number of the migration named `name` (its file name without the number
+/// and `.sql`). Tests use it instead of a literal, so renumbering a branch's
+/// migration at merge time does not break them.
+pub fn migration(name: &str) -> u32 {
+    crate::migration_catalog::MIGRATION_NAMES
+        .iter()
+        .find(|(_, known)| *known == name)
+        .unwrap_or_else(|| panic!("no migration named {name}"))
+        .0
+}
+
 /// Execute an actual frozen SQL prefix through the production migration/guard
 /// implementation. This fixture does not activate a runtime or bypass checks.
 pub async fn migrate_profile(
