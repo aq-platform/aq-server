@@ -6,6 +6,11 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 const MAX_INVENTORY: usize = 4 * 1024 * 1024 + 8192;
 
+mod hydrate;
+#[cfg(feature = "test-support")]
+pub(crate) use hydrate::fetch_with_inventory;
+pub(crate) use hydrate::{Custody, Upstream, prepare};
+
 pub(super) fn oid(head: &str) -> Value {
     json!({"algorithm":"sha1","hex":head})
 }

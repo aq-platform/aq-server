@@ -43,6 +43,22 @@ pub(crate) async fn chunk(
     .await?;
     if out.is_none() && offset == 0 {
         let source_handle = recover_handle(state, project, repository, generation, base).await?;
+        // The first export of this sibling revision needs its tracked objects.
+        use crate::profiled_execution::git_grant::workspaces::extensions::registered;
+        registered::prepare(
+            state,
+            registered::Custody {
+                repo: aq_delivery::source_checks::Repository {
+                    id: repository,
+                    generation,
+                },
+                head: base,
+                handle: source_handle,
+                operation,
+                upstream: registered::Upstream::Followed(project),
+            },
+        )
+        .await?;
         reserve(state, repository, generation, base, max).await?;
         let request = json!({
             "protocol_version":1, "request_id":operation, "operation":"artifact.export",
