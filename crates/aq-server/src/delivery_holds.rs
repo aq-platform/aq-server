@@ -240,7 +240,8 @@ async fn release(
      .fetch_optional(&mut *tx).await.map_err(db)?
      .ok_or_else(|| AppError::NotFound("delivery hold for this task".into()))?;
     let actor = actor(user.id);
-    let current = Revision {
+    let omitted = input.pull_request.is_none() && input.published_head.is_none();
+    let mut current = Revision {
         result_id: Some(input.result_id),
         pull_request: input.pull_request,
         published_head: input.published_head,
@@ -253,10 +254,12 @@ async fn release(
     .await
     .map_err(db)?;
     if let Some(saved) = existing {
+        // A release that omitted the tuple may have taken it from the receipt.
         if saved["hold_id"] == json!(input.hold_id)
             && saved["result_id"] == json!(input.result_id)
-            && saved["pull_request"] == json!(current.pull_request)
-            && saved["published_head"] == json!(current.published_head)
+            && (omitted
+                || (saved["pull_request"] == json!(current.pull_request)
+                    && saved["published_head"] == json!(current.published_head)))
             && saved["evidence"] == input.evidence
             && saved["actor"] == actor
         {
@@ -264,7 +267,32 @@ async fn release(
         }
         return Err(conflict("operation ID reused with changed release"));
     }
-    if task.revision(&mut tx).await.map_err(db)? != current {
+    let mut revision = task.revision(&mut tx).await.map_err(db)?;
+    // Task 44e974bc: once the held PR merged outside AQ there is no open
+    // published revision, and a hold recorded before publication never
+    // matches the merged tuple. The exact external merge receipt names the
+    // revision a queue release can approve (or supplies it when omitted).
+    let unpublished = revision.pull_request.is_none() && revision.published_head.is_none();
+    if mode == "queue"
+        && revision.result_id == Some(input.result_id)
+        && (unpublished || omitted)
+        && let Some(merged) = task
+            .merged_revision(&mut tx, input.result_id)
+            .await
+            .map_err(db)?
+    {
+        let receipt = (
+            Some(merged.receipt.pull_request),
+            Some(merged.identity.head),
+        );
+        if unpublished {
+            (revision.pull_request, revision.published_head) = receipt.clone();
+        }
+        if omitted && (revision.pull_request, revision.published_head.clone()) == receipt {
+            (current.pull_request, current.published_head) = receipt;
+        }
+    }
+    if revision != current {
         return Err(conflict(
             "delivery revision changed; inspect the hold and approve the current revision",
         ));
