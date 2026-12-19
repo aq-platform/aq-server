@@ -39,16 +39,13 @@ pub async fn accept(
     )
     .await?;
     let (_, policy) = policy_for(state, &runtime.runtime, &runtime.qualification)?;
-    let workspace = super::super::git_grant::workspaces::extensions::stored(
-        &mut tx,
-        request.original.acceptance.binding.attempt_id,
-    )
-    .await?;
+    // The negotiated hold carries only the base source reservation. The
+    // scheduler counted supplemental LFS checkout and cache bytes once at
+    // placement, and the worker journal accounts for them during hydration,
+    // so adding them here would count them twice and refuse an eligible
+    // worker for the plan the scheduler selected.
     if request.hold.source_profile != policy.source_profile
-        || request.hold.source_disk_bytes
-            != policy
-                .source_disk_bytes
-                .saturating_add(workspace.extra_disk_bytes())
+        || request.hold.source_disk_bytes != policy.source_disk_bytes
         || request.hold.resources.disk_bytes > 68_719_476_736
     {
         return Err(refused());

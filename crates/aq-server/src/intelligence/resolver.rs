@@ -103,9 +103,12 @@ async fn resolve_with_principal(
                 .map(|c| c.id.as_str())
                 .collect::<Vec<_>>()
                 .join(", ");
-            return Err(AppError::WorkspaceSource(format!(
-                "No current qualified workspace environment provides {capabilities}."
-            )));
+            return Err(AppError::WorkspaceSource(
+                crate::profiled_execution::git_grant::workspaces::extensions::capability_wait(
+                    &format!("No current qualified workspace environment provides {capabilities}."),
+                    &capabilities,
+                ),
+            ));
         }
         Some(full)
     };
