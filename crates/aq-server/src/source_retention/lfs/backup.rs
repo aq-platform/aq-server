@@ -11,7 +11,15 @@
 //! the peer and reads every object back through it, verifying size and
 //! SHA-256 independently. Expiry or release of the final reference makes the
 //! bytes collectable again.
+//!
+//! With the registered aq-git service (`lfs.inventory`, `lfs.read`), a
+//! reference also holds its own retention handle on the exact revision,
+//! created by `repo.retain_commit` from the consumer's live handle. Restore
+//! reads through that handle only, so releasing every other consumer's handle
+//! or clearing worker caches cannot break it. The sweep releases the handle
+//! after the reference ends and then asks aq-git to delete unreferenced bytes.
 use super::*;
+use crate::profiled_execution::git_grant::workspaces::extensions::{self, registered};
 use aq_delivery::offer_source::lfs::{self as client, Cause, Checkpoint, Descriptor};
 use axum::extract::Path as Segment;
 
@@ -39,6 +47,25 @@ struct Referenced {
     manifest_sha256: Option<String>,
     manifest_size: Option<u64>,
     objects: Vec<ObjectId>,
+    /// The reference's own retention handle (registered aq-git only).
+    pin_handle: Option<Uuid>,
+}
+
+/// The handle a capture operation creates for one receipt. A replay of the
+/// capture asks aq-git for the same handle, so a lost reply never leaks one.
+fn pin_id(operation: Uuid, receipt: Uuid) -> Uuid {
+    derived(b"aq-lfs-backup-pin", operation, receipt)
+}
+
+fn derived(label: &[u8], a: Uuid, b: Uuid) -> Uuid {
+    let mut hash = Sha256::new();
+    hash.update(label);
+    hash.update(a.as_bytes());
+    hash.update(b.as_bytes());
+    let digest = hash.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    uuid::Builder::from_random_bytes(bytes).into_uuid()
 }
 
 impl Referenced {
@@ -145,6 +172,129 @@ impl Referenced {
         }
     }
 
+    /// Registered aq-git: retain the exact revision under the reference's
+    /// own handle, then confirm central custody of every object through it.
+    async fn pin(&self, state: &AppState, backup: Uuid, operation: Uuid) -> Result<Uuid> {
+        let source = self.consumer_handle(state, backup).await?;
+        let handle = registered::pin(
+            state,
+            self.repo(),
+            &self.head,
+            source,
+            pin_id(operation, self.receipt_id),
+        )
+        .await
+        .map_err(|_| self.problem(backup, None, "aq-git could not retain the exact revision"))?;
+        let digest = self.inventory(state, backup).await?;
+        for object in &self.objects {
+            self.open(state, backup, handle, &digest, object).await?;
+        }
+        Ok(handle)
+    }
+
+    /// The exact revision's inventory digest, after checking it still names
+    /// every object of the receipt with the same size.
+    async fn inventory(&self, state: &AppState, backup: Uuid) -> Result<String> {
+        let (digest, objects) = registered::inventory(state, self.repo(), &self.head)
+            .await
+            .map_err(|_| self.problem(backup, None, "aq-git could not inventory the revision"))?;
+        if let Some(object) = self
+            .objects
+            .iter()
+            .find(|o| objects.get(&o.sha256) != Some(&o.size))
+        {
+            return Err(self.problem(
+                backup,
+                Some(object),
+                "the revision no longer names this object",
+            ));
+        }
+        Ok(digest)
+    }
+
+    /// The live handle under which the receipt's own attempt read this exact
+    /// revision. A checkpoint range has none: aq-git retains revisions, not
+    /// the range exchange of a legacy peer.
+    async fn consumer_handle(&self, state: &AppState, backup: Uuid) -> Result<Uuid> {
+        let unscoped = || {
+            self.problem(
+                backup,
+                None,
+                "the registered aq-git has no retention handle for this source; capture the backup from a current inventory receipt",
+            )
+        };
+        let Some(manifest) = &self.manifest_sha256 else {
+            return Err(unscoped());
+        };
+        let mut db = state.store.pool.acquire().await.map_err(internal)?;
+        let plan = extensions::stored(&mut db, self.attempt_id)
+            .await
+            .map_err(|_| unscoped())?;
+        let described = plan.manifests().any(|d| {
+            d.repository_id == self.repository_id
+                && d.binding_generation == self.binding_generation
+                && d.checkout_head == self.head
+                && d.manifest_sha256 == *manifest
+        });
+        match plan.asset_scopes.get(&self.repository_id) {
+            Some(scope) if described => Ok(scope.handle()),
+            _ => Err(unscoped()),
+        }
+    }
+
+    /// Open one object of the exact revision under `handle`. aq-git verifies
+    /// the durable object's length and SHA-256 before the header.
+    async fn open(
+        &self,
+        state: &AppState,
+        backup: Uuid,
+        handle: Uuid,
+        digest: &str,
+        object: &ObjectId,
+    ) -> Result<tokio::io::BufReader<tokio::net::UnixStream>> {
+        let retained = registered::Retained {
+            head: &self.head,
+            inventory_sha256: digest,
+            handle,
+        };
+        registered::read(
+            state,
+            self.repo(),
+            &retained,
+            None,
+            &object.sha256,
+            object.size,
+        )
+        .await
+        .map_err(|_| {
+            self.problem(
+                backup,
+                Some(object),
+                "aq-git could not verify the retained object",
+            )
+        })
+    }
+
+    /// Registered restore: read every object back through the reference's
+    /// own handle and verify length and SHA-256 independently.
+    async fn restore_pinned(&self, state: &AppState, backup: Uuid) -> Result<()> {
+        let handle = self.pin_handle.ok_or_else(|| {
+            self.problem(
+                backup,
+                None,
+                "the reference was captured without its own retention handle; capture the backup again",
+            )
+        })?;
+        let digest = self.inventory(state, backup).await?;
+        for object in &self.objects {
+            let reader = self.open(state, backup, handle, &digest, object).await?;
+            verified(reader, object)
+                .await
+                .map_err(|cause| self.problem(backup, Some(object), cause.message()))?;
+        }
+        Ok(())
+    }
+
     /// Read one object back through the peer and verify it independently.
     async fn read(&self, socket: &std::path::Path, backup: Uuid, object: &ObjectId) -> Result<()> {
         let opened = match (self.checkpoint(), self.descriptor()) {
@@ -223,8 +373,9 @@ async fn objects(db: &PgPool, receipt: Uuid) -> Result<Vec<ObjectId>> {
         .collect())
 }
 
-const RECEIPT: &str = "SELECT r.receipt_id,r.kind,r.attempt_id,r.repository_id,r.binding_generation,
-    r.operation_id,r.task_ref,r.base,r.head,r.manifest_sha256,r.manifest_size FROM lfs_source_receipts r";
+const RECEIPT: &str =
+    "SELECT r.receipt_id,r.kind,r.attempt_id,r.repository_id,r.binding_generation,
+    r.operation_id,r.task_ref,r.base,r.head,r.manifest_sha256,r.manifest_size";
 
 async fn referenced(db: &PgPool, rows: Vec<sqlx::postgres::PgRow>) -> Result<Vec<Referenced>> {
     let mut out = Vec::with_capacity(rows.len());
@@ -243,6 +394,7 @@ async fn referenced(db: &PgPool, rows: Vec<sqlx::postgres::PgRow>) -> Result<Vec
             manifest_sha256: row.get("manifest_sha256"),
             manifest_size: row.get::<Option<i64>, _>("manifest_size").map(|s| s as u64),
             objects: objects(db, receipt_id).await?,
+            pin_handle: row.try_get::<Option<Uuid>, _>("pin_handle").ok().flatten(),
         });
     }
     Ok(out)
@@ -273,7 +425,7 @@ async fn captured(db: &PgPool, request: &Capture) -> Result<Option<Vec<Reference
         ));
     }
     let rows = sqlx::query(&format!(
-        "{RECEIPT} JOIN lfs_backup_references b USING(receipt_id) WHERE b.operation_id=$1 ORDER BY r.recorded_at_ms,r.receipt_id"
+        "{RECEIPT},b.pin_handle FROM lfs_source_receipts r JOIN lfs_backup_references b USING(receipt_id) WHERE b.operation_id=$1 ORDER BY r.recorded_at_ms,r.receipt_id"
     ))
     .bind(request.operation_id)
     .fetch_all(db)
@@ -320,7 +472,7 @@ pub(crate) async fn capture(state: &AppState, request: &Capture) -> Result<Value
         ));
     }
     let rows = sqlx::query(&format!(
-        "{RECEIPT} WHERE r.task_id=$1 AND r.released_at_ms IS NULL ORDER BY r.recorded_at_ms,r.receipt_id"
+        "{RECEIPT} FROM lfs_source_receipts r WHERE r.task_id=$1 AND r.released_at_ms IS NULL ORDER BY r.recorded_at_ms,r.receipt_id"
     ))
     .bind(request.task_id)
     .fetch_all(db)
@@ -333,10 +485,19 @@ pub(crate) async fn capture(state: &AppState, request: &Capture) -> Result<Value
         ));
     }
     let fence = fence(db).await?;
+    let pinned = registered::available(state).await;
+    let mut pins = std::collections::BTreeMap::new();
     for reference in &references {
-        reference
-            .verify(&rt.config.git_socket, request.backup_id)
-            .await?;
+        if pinned {
+            let handle = reference
+                .pin(state, request.backup_id, request.operation_id)
+                .await?;
+            pins.insert(reference.receipt_id, handle);
+        } else {
+            reference
+                .verify(&rt.config.git_socket, request.backup_id)
+                .await?;
+        }
     }
     let mut tx = db.begin().await.map_err(internal)?;
     sqlx::query("SET LOCAL lock_timeout='5s'")
@@ -372,8 +533,8 @@ pub(crate) async fn capture(state: &AppState, request: &Capture) -> Result<Value
             return Err(release_pending());
         }
         sqlx::query(
-            "INSERT INTO lfs_backup_references(backup_id,receipt_id,operation_id,task_id,repository_id,captured_at_ms,expires_at_ms)
-             VALUES($1,$2,$3,$4,$5,$6,$7)",
+            "INSERT INTO lfs_backup_references(backup_id,receipt_id,operation_id,task_id,repository_id,captured_at_ms,expires_at_ms,pin_handle)
+             VALUES($1,$2,$3,$4,$5,$6,$7,$8)",
         )
         .bind(request.backup_id)
         .bind(reference.receipt_id)
@@ -382,6 +543,7 @@ pub(crate) async fn capture(state: &AppState, request: &Capture) -> Result<Value
         .bind(reference.repository_id)
         .bind(now)
         .bind(request.expires_at_ms as i64)
+        .bind(pins.get(&reference.receipt_id))
         .execute(&mut *tx)
         .await
         .map_err(internal)?;
@@ -398,7 +560,7 @@ pub(crate) async fn restore(state: &AppState, backup: Uuid) -> Result<Value> {
     let _bulk = rt.admit_bulk()?;
     let db = &state.store.pool;
     let rows = sqlx::query(&format!(
-        "{RECEIPT} JOIN lfs_backup_references b USING(receipt_id)
+        "{RECEIPT},b.pin_handle FROM lfs_source_receipts r JOIN lfs_backup_references b USING(receipt_id)
          WHERE b.backup_id=$1 AND b.released_at_ms IS NULL AND b.expires_at_ms>$2
          ORDER BY r.recorded_at_ms,r.receipt_id"
     ))
@@ -414,7 +576,12 @@ pub(crate) async fn restore(state: &AppState, backup: Uuid) -> Result<Value> {
         ));
     }
     let socket = &rt.config.git_socket;
+    let pinned = registered::available(state).await;
     for reference in &references {
+        if pinned {
+            reference.restore_pinned(state, backup).await?;
+            continue;
+        }
         reference.verify(socket, backup).await?;
         for object in &reference.objects {
             reference.read(socket, backup, object).await?;
@@ -438,6 +605,48 @@ pub(crate) async fn release(state: &AppState, backup: Uuid) -> Result<Value> {
     .map_err(internal)?
     .rows_affected();
     Ok(json!({"backup_id": backup, "released": released}))
+}
+
+/// Release the own handle of every ended reference (registered aq-git),
+/// before the sweep asks aq-git to delete bytes no live handle covers. A
+/// release confirmed by aq-git is recorded; anything else repeats next pass.
+pub(crate) async fn release_pins(state: &AppState, now: i64) -> Result<u64> {
+    let ended: Vec<(Uuid, Uuid, Uuid, i64, Uuid)> = sqlx::query_as(
+        "SELECT b.backup_id,b.receipt_id,b.repository_id,r.binding_generation,b.pin_handle
+         FROM lfs_backup_references b JOIN lfs_source_receipts r USING(receipt_id)
+         WHERE b.pin_handle IS NOT NULL AND b.pin_released_at_ms IS NULL AND b.released_at_ms IS NOT NULL
+         ORDER BY b.released_at_ms,b.backup_id,b.receipt_id LIMIT 64",
+    )
+    .fetch_all(&state.store.pool)
+    .await
+    .map_err(internal)?;
+    let mut released = 0;
+    for (backup, receipt, repository, generation, handle) in ended {
+        let repo = aq_delivery::source_checks::Repository {
+            id: repository,
+            generation: generation as u64,
+        };
+        let operation = derived(b"aq-lfs-backup-pin-release", handle, receipt);
+        if registered::release(state, repo, handle, operation, "AQ backup reference ended")
+            .await
+            .is_err()
+        {
+            tracing::warn!(%backup, %repository, %handle, "LFS backup handle release deferred");
+            continue;
+        }
+        sqlx::query(
+            "UPDATE lfs_backup_references SET pin_released_at_ms=$3
+             WHERE backup_id=$1 AND receipt_id=$2 AND pin_released_at_ms IS NULL",
+        )
+        .bind(backup)
+        .bind(receipt)
+        .bind(now)
+        .execute(&state.store.pool)
+        .await
+        .map_err(internal)?;
+        released += 1;
+    }
+    Ok(released)
 }
 
 /// References past their expiry are released; run before each LFS sweep.

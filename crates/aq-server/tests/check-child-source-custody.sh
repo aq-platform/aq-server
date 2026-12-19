@@ -32,3 +32,10 @@ python3 scripts/ci-feature-run.py cargo nextest run --locked --profile ci -p aq-
     -E 'test(/::mapped_child_bundle_survives_offline_parent_and_rechecks_read_share$/)
      | test(/::parent_restore_requires_exact_child_receipt_and_asset_after_restart$/)
      | test(/::sibling_bundle_http_hydrates_hidden_commit_and_refuses_revoked_source$/)'
+
+# Git LFS L9a: the tracked asset read and backup retention through the real
+# service. Its own invocation fails when the filter selects no test.
+python3 scripts/ci-feature-run.py cargo nextest run --locked --profile ci -p aq-server \
+    --features project_environments --test it_native --run-ignored only --no-tests=fail \
+    -E 'test(/^native_initial_grant::published::actual_git::lfs_assets::lfs_asset_reaches_node_exactly_offline_and_refuses_wrong_scope$/)
+     | test(/^native_initial_grant::published::actual_git::lfs_assets::lfs_backups_keep_exact_bytes_until_the_final_reference_across_restart$/)'
