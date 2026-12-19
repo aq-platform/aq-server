@@ -1,0 +1,736 @@
+"""Image backend of the two-worker recovery test (Git workspaces X7).
+
+Builds the X7a native runtime (`checkpoint-runtime`) and the successor-aware
+`handoff-template` from Dockerfile.worker, loads the template on the dedicated
+rootless sandbox daemon, and starts a disposable development stack
+(PostgreSQL, Graph, central aq-git and the server, compose.yaml plus
+compose.dev.yaml) seeded with a local upstream remote. The two workers are
+`aq-worker run --service-config` processes on the runner, each with its own
+enrolled service profile, configuration, state and runtime roots. They run on
+the runner rather than in containers because the docker-local backend bind
+mounts worker-side paths (the agent channel, the transcript and the worker
+binary itself) that the sandbox daemon resolves on its own filesystem. Their
+programs are copied out of the runtime image and must match the identities
+that image recorded at build time.
+
+Everything goes through supported interfaces: Compose, the admin and worker
+HTTP APIs, Graph mutations, central aq-git requests, SIGTERM to a node
+service, and read-only SQL for evidence. Nothing here adds or uses a server
+fault hook, and no credential leaves the disposable stack: the Claude-shaped
+fixture ignores the disposable login material the server leases.
+"""
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import signal
+import subprocess
+import tempfile
+import time
+import urllib.error
+import urllib.request
+import uuid
+
+import handoff_scenarios as hs
+
+ROOT = hs.ROOT
+TEMPLATE_TARGET = "handoff-template"
+RUNTIME_TARGET = "checkpoint-runtime"
+TEMPLATE_VERSION = "2.1.318 (deterministic AQ handoff fixture)"
+# Programs the nodes run, as the runtime image installs them.
+PROGRAMS = {"aq-worker": "/usr/local/bin/aq-worker", "aq-session-host": "/usr/local/bin/aq-session-host",
+            "aq-agent": "/usr/local/bin/aq-agent", "tmux": "/usr/local/bin/tmux", "aq-git": "/usr/local/bin/aq-git"}
+GIT_RUNTIME = "/opt/aq-git-runtime"
+OBSERVATION = "/tmp/aq-handoff-fixture.json"
+# The disposable upstream: a bare repository in central aq-git's own volume, the
+# only local remote dev-stack.py lets D1 delivery push to (/fixture is read-only).
+UPSTREAM = "/var/lib/aq/remotes/handoff.git"
+GIT_IDENTITY = ("-c user.name='AQ Recovery Fixture' -c user.email=fixture@invalid -c core.hooksPath=/dev/null")
+# Bounds for one CI run; each wait records its duration in the case evidence.
+RUNNING_S = 600
+HANDOFF_S = 240
+SETTLE_S = 600
+SHUTDOWN_GRACE_MS = 60000
+POLL_S = 3
+SYNC_EVERY_S = 15
+
+
+def load(name, file):
+    spec = importlib.util.spec_from_file_location(name, ROOT / "scripts" / file)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def sha_file(path):
+    with Path(path).open("rb") as stream:
+        import hashlib
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def verify_programs(identity, directory):
+    """The copied programs are byte for byte the ones the runtime image recorded."""
+    rows = {row["name"]: row for row in identity.get("programs", [])}
+    verified = {}
+    for name in PROGRAMS:
+        row = rows.get(name)
+        if row is None:
+            raise hs.ScenarioError(f"the runtime identity records no {name}")
+        found = sha_file(Path(directory) / name)
+        if found != row["sha256"]:
+            raise hs.ScenarioError(f"{name} copied from the runtime differs from its recorded identity")
+        verified[name] = found
+    return verified
+
+
+def node_document(socket, template_tag, template_id):
+    """What scripts/profiled.py reads as the node's docker-local settings (BASE/worker/node.json)."""
+    return {"docker_local": {"socket": socket, "shared_root_fs": True,
+                             "templates": [{"image": template_tag, "digest": template_id}]}}
+
+
+def shell_quote(text):
+    return "'" + text.replace("'", "'\\''") + "'"
+
+
+def base_script(files, message, *, create=False):
+    """Shell run in the aq-git container: replace the upstream main's tree with `files`."""
+    lines = ["set -eu", f"R={UPSTREAM}", 'W="$R.work"', 'rm -rf "$W"']
+    if create:
+        lines += ['mkdir -p "${R%/*}"', 'test -d "$R" || git init -q --bare --initial-branch=main "$R"']
+    lines += ['git clone -q "$R" "$W" 2>/dev/null', 'cd "$W"', "git rm -q -r --ignore-unmatch -- . >/dev/null"]
+    for name, text in sorted(files.items()):
+        lines += [f"mkdir -p \"$(dirname {shell_quote(name)})\"", f"printf '%s' {shell_quote(text)} > {shell_quote(name)}"]
+    lines += ["git add -A", f"git {GIT_IDENTITY} commit -q --allow-empty -m {shell_quote(message)}",
+              "git push -q origin HEAD:refs/heads/main", "git rev-parse HEAD", 'cd /', 'rm -rf "$W"']
+    return "\n".join(lines) + "\n"
+
+
+def export_base(request_bytes):
+    """The base commit of a launch source export request (profiled_source_exports.request_bytes)."""
+    request = json.loads(request_bytes)
+    base = request.get("base") or {}
+    return base.get("hex")
+
+
+class Node:
+    """One enrolled service machine: its profile, directories, process and identity."""
+
+    def __init__(self, name, home, runtime_root):
+        self.name = name
+        self.home = Path(home)
+        self.runtime_root = Path(runtime_root)
+        self.profile = "aq-" + name
+        self.process = None
+        self.log = None
+        self.peak_rss = 0
+
+    @property
+    def env(self):
+        return {"HOME": str(self.home), "XDG_CONFIG_HOME": str(self.home / "config"),
+                "XDG_STATE_HOME": str(self.home / "state"), "XDG_RUNTIME_DIR": str(self.runtime_root)}
+
+    @property
+    def config_dir(self):
+        return self.home / "config/agent-q/service" / self.profile
+
+    @property
+    def state_root(self):
+        return self.home / "state/agent-q/service" / self.profile
+
+    def slot_worker(self):
+        text = (self.config_dir / "slots/1/worker.toml").read_text()
+        import tomllib
+        return tomllib.loads(text)
+
+    def sample(self):
+        if self.process and self.process.poll() is None:
+            try:
+                for line in Path(f"/proc/{self.process.pid}/status").read_text().splitlines():
+                    if line.startswith("VmHWM:"):
+                        self.peak_rss = max(self.peak_rss, int(line.split()[1]) * 1024)
+            except OSError:
+                pass
+
+
+class ImageBackend:
+    """Disposable stack plus two node services; see the module docstring."""
+    kind = "images"
+
+    def __init__(self, env=None, evidence_dir=None):
+        self.env = dict(os.environ if env is None else env)
+        self.runtime = load("checkpoint_runtime", "checkpoint-runtime.py")
+        self.dev = load("dev_stack", "dev-stack.py")
+        # Created in setup, which runs only after preflight found every fixture.
+        self.work = self.base = None
+        self.evidence = Path(evidence_dir) if evidence_dir else None
+        self.logs = None
+        self.session = None
+        self.project = "aq-handoff-" + uuid.uuid4().hex[:10]
+        self.nodes = {}
+        self.seen = {}
+        self.ids = {}
+        self.last_sync = 0.0
+        self.commands = []
+        self.configured = False
+        self.prepared = {}
+        self.ports = {"AQ_DEV_ADMIN_PORT": "0", "AQ_DEV_WORKER_PORT": "0", "AQ_DEV_GRAPH_PORT": "0"}
+
+    # Commands ---------------------------------------------------------
+
+    def run(self, argv, *, label, input=None, check=True, timeout=600, env=None, secret=False, quiet=False):
+        """Run one command; its output goes to logs/<label>.log. A quiet (polling) command is
+        listed in the evidence only when it fails."""
+        started = hs.utc()
+        result = subprocess.run(argv, cwd=ROOT, input=input, capture_output=True, text=True, timeout=timeout,
+                                env={**os.environ, **self.prepared, **(env or {})})
+        if not secret:
+            (self.logs / f"{label}.log").write_text(result.stdout + result.stderr)
+        if not quiet or result.returncode:
+            self.commands.append({"label": label, "command": hs.sanitize([str(a) for a in argv]),
+                                  "exit_code": result.returncode, "started_at": started, "finished_at": hs.utc()})
+        if check and result.returncode:
+            raise hs.ScenarioError(f"{label} exited {result.returncode} (log logs/{label}.log)")
+        return result.stdout
+
+    def stack_env(self):
+        """The disposable stack's environment: dev-stack.py, profiled.py and Compose read it."""
+        return {"COMPOSE_PROJECT_NAME": self.project, "AQ_STACK_HOME": str(self.base),
+                "AQ_DEV_STATE_DIR": str(self.base / "state"), "AQ_SECRETS_DIR": str(self.base / "secrets"),
+                "AQ_STACK_D1": "1", "AQ_STACK_WORKER_SRC": str(self.work / "worker-source"),
+                "AQ_STACK_TMUX": str(self.base / "runtime/tmux"),
+                "AQ_SERVER_IMAGE": self.env.get("AQ_SERVER_IMAGE") or self.project + "-server:candidate",
+                **self.ports}
+
+    def compose(self, *args, label, **kwargs):
+        return self.run(["docker", "compose", "-f", str(ROOT / "compose.yaml"), "-f", str(ROOT / "compose.dev.yaml"),
+                         *args], label=label, **kwargs)
+
+    def query(self, query, *params, label="sql"):
+        """`query` with :'p0'-style parameters, read through psql on stdin."""
+        args = []
+        for index, value in enumerate(params):
+            args += ["-v", f"p{index}={value}"]
+        out = self.compose("exec", "-T", "postgres", "sh", "-ec",
+                           'export PGPASSWORD="$(cat /run/secrets/postgres_password)"; exec psql -X -q -h 127.0.0.1 -U agent_q '
+                           '-d agent_q -v ON_ERROR_STOP=1 -tA "$@"', "sh", *args, label=label, input=query + "\n",
+                           quiet=True)
+        return out.strip()
+
+    def rows(self, query, *params, label="sql"):
+        """JSON rows: `query` must select one json value per row."""
+        return [json.loads(line) for line in self.query(query, *params, label=label).splitlines() if line.strip()]
+
+    def http(self, url, body=None, *, token=None, expected=(200, 201)):
+        headers = {"X-AQ-Request": "1"}
+        if token:
+            headers["Authorization"] = "Bearer " + token
+        data = None if body is None else json.dumps(body).encode()
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+        request = urllib.request.Request(url, data, headers, method="POST" if data is not None else "GET")
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                status, raw = response.status, response.read()
+        except urllib.error.HTTPError as error:
+            status, raw = error.code, error.read()
+        try:
+            value = json.loads(raw) if raw else None
+        except ValueError:
+            value = {"body": raw[:400].decode(errors="replace")}
+        if expected is not None and status not in expected:
+            raise hs.ScenarioError(f"HTTP {url.split('/', 3)[-1]}: {status} {hs.sanitize(str(value))[:300]}")
+        return status, value
+
+    def wait(self, description, check, seconds):
+        deadline = time.monotonic() + seconds
+        last = None
+        while time.monotonic() < deadline:
+            for node in self.nodes.values():
+                node.sample()
+            self.refresh_sources()
+            try:
+                value = check()
+                if value:
+                    return value
+            except hs.ScenarioError as error:
+                last = error
+            time.sleep(POLL_S)
+        raise hs.ScenarioError(f"timed out after {seconds}s waiting for {description}"
+                               + (f" (last error: {last})" if last else ""))
+
+    # Setup -------------------------------------------------------------
+
+    def setup(self, defer):
+        self.work = Path(tempfile.mkdtemp(prefix="aq-handoff-"))
+        self.base = self.work / "stack"
+        self.evidence = self.evidence or self.work / "evidence"
+        self.logs = self.evidence / "logs"
+        self.logs.mkdir(parents=True, exist_ok=True)
+        defer(("remove the disposable stack, nodes and images", self.teardown))
+        self.require_tools()
+        inputs = self.runtime.verify_inputs()
+        self.ids["worker_candidate"] = {key: inputs.get(key) for key in ("source_revision", "archive_sha256", "version")}
+        self.build_images(inputs)
+        self.extract_runtime()
+        self.start_stack()
+        self.seed()
+        self.configure_execution()
+        self.ids["stack"] = {"project": self.project, "images": self.compose("images", "--format", "json",
+                                                                               label="stack-images")}
+
+    def require_tools(self):
+        for tool in ("docker", "git"):
+            if not shutil.which(tool):
+                raise hs.ScenarioError(f"{tool} is not on PATH")
+        socket = self.env.get("AQ_SANDBOX_SOCKET")
+        if not socket or not os.path.exists(socket):
+            raise hs.ScenarioError("AQ_SANDBOX_SOCKET names no socket: start scripts/ci-sandbox-socket first")
+        self.socket = socket
+
+    def build_images(self, inputs):
+        self.session = self.runtime.Session(self.logs / "images")
+        self.session.socket = self.socket
+        context = self.runtime.snapshot(self.work / "context")
+        images = {}
+        for target in (RUNTIME_TARGET, TEMPLATE_TARGET):
+            tag = f"{self.project}-{target}:candidate"
+            self.session.host_images.append(tag)
+            self.session.run(["docker", "build", "-f", str(context / self.runtime.DOCKERFILE), "--target", target,
+                              *self.runtime.build_args(inputs), "-t", tag, str(context)], label="build-" + target)
+            images[target] = self.session.run(["docker", "image", "inspect", "--format", "{{.Id}}", tag],
+                                              label="inspect-" + target).strip()
+        self.template_tag = f"{self.project}-{TEMPLATE_TARGET}:candidate"
+        self.template = self.runtime.transfer_template(self.session, self.template_tag, images[TEMPLATE_TARGET])
+        version = self.session.run(self.session.sandbox("run", "--rm", "--network", "none", "--entrypoint",
+                                                        "/opt/aq/bin/claude", self.template["sandbox_image_id"],
+                                                        "--version"), label="template-version").strip()
+        if version != TEMPLATE_VERSION:
+            raise hs.ScenarioError(f"the sandbox template reports {version!r}, not the handoff fixture")
+        self.ids["images"] = images
+        self.ids["sandbox_template"] = self.template
+
+    def extract_runtime(self):
+        """Copy the node programs out of the runtime image and check them against its record."""
+        image = f"{self.project}-{RUNTIME_TARGET}:candidate"
+        container = self.session.run(["docker", "create", image], label="runtime-create").strip()
+        self.session.containers.append(container)
+        runtime = self.base / "runtime"
+        runtime.mkdir(parents=True)
+        for name, path in PROGRAMS.items():
+            self.session.run(["docker", "cp", f"{container}:{path}", str(runtime / name)], label="copy-" + name)
+        self.session.run(["docker", "cp", f"{container}:{GIT_RUNTIME}", str(runtime / "git-runtime")],
+                         label="copy-git-runtime")
+        self.session.run(["docker", "cp", f"{container}:{self.runtime.IDENTITY}", str(runtime / "identity.json")],
+                         label="copy-identity")
+        identity = json.loads((runtime / "identity.json").read_text())
+        if identity.get("worker", {}).get("source_revision") != self.ids["worker_candidate"]["source_revision"]:
+            raise hs.ScenarioError("the runtime image records another worker revision")
+        self.ids["runtime_identity"] = identity
+        self.ids["programs"] = verify_programs(identity, runtime)
+        # profiled.py reads the result-local contract bodies from the pinned worker source.
+        source = self.work / "worker-source"
+        source.mkdir()
+        subprocess.run(["tar", "-xzf", str(ROOT / "vendor/aq-worker-source.tar.gz"), "-C", str(source),
+                        "crates/aq-agent-result-local/artifacts"], check=True)
+
+    def start_stack(self):
+        # This process drives one disposable stack: dev-stack.py reads the same environment.
+        os.environ.update(self.stack_env())
+        self.prepared = self.dev.prepare()
+        builds = ["server"] + ([] if self.env.get("AQ_DEV_GRAPH_IMAGE") else ["aq-graph"])
+        self.compose("build", *builds, label="stack-build", timeout=2400)
+        self.compose("up", "-d", "--no-build", "--wait", "--wait-timeout", "300", "postgres", "graph-db-init",
+                     "aq-graph", "aq-git", "server", label="stack-up", timeout=600)
+
+        def port(service, internal):
+            return self.compose("port", service, str(internal), label=f"port-{service}").strip().rsplit(":", 1)[1]
+        self.ports = {"AQ_DEV_ADMIN_PORT": port("server", 8080), "AQ_DEV_WORKER_PORT": port("server", 8081),
+                      "AQ_DEV_GRAPH_PORT": port("aq-graph", 8741)}
+        self.ports.update(AQ_DEV_SERVER_URL="http://127.0.0.1:" + self.ports["AQ_DEV_ADMIN_PORT"],
+                          AQ_DEV_WORKER_URL="http://127.0.0.1:" + self.ports["AQ_DEV_WORKER_PORT"],
+                          AQ_DEV_GRAPH_URL="http://127.0.0.1:" + self.ports["AQ_DEV_GRAPH_PORT"])
+        os.environ.update(self.ports)
+        self.prepared = self.dev.prepare()
+        self.server, self.worker_url, self.graph = (self.ports["AQ_DEV_SERVER_URL"], self.ports["AQ_DEV_WORKER_URL"],
+                                                    self.ports["AQ_DEV_GRAPH_URL"])
+
+    def seed(self):
+        """The disposable upstream with the plain base, the E0 seed and settlement."""
+        self.upstream_base(hs.BASES["plain"], "Recovery fixture base (plain)", create=True)
+        os.environ.update(DEV_SCRATCH_REPO_URL=UPSTREAM, DEV_SCRATCH_LOCAL_REMOTE="1", DEV_SCRATCH_BASE_BRANCH="main",
+                          DEV_SCRATCH_CREDENTIAL_REF="none")
+        self.seeded = self.dev.seed()
+        self.dev.enable_settlement()
+        self.retire(self.dev.TASK, "E0 placeholder task, not part of the recovery test")
+
+    def upstream_base(self, files, message, *, create=False):
+        out = self.compose("exec", "-T", "aq-git", "sh", "-s", label="upstream-base",
+                           input=base_script(files, message, create=create))
+        oid = out.strip().splitlines()[-1] if out.strip() else ""
+        if not re.fullmatch(r"[0-9a-f]{40}", oid):
+            raise hs.ScenarioError("the upstream base commit was not created")
+        return oid
+
+    def upstream(self, *args, label, check=True):
+        return self.compose("exec", "-T", "aq-git", "git", "--git-dir", UPSTREAM, *args, label=label, check=check,
+                            quiet=True)
+
+    def configure_execution(self):
+        """scripts/profiled.py with the copied runtime, then import the disposable login."""
+        state = self.base / "state"
+        worker = self.base / "worker"
+        worker.mkdir(parents=True, exist_ok=True)
+        (worker / "node.json").write_text(json.dumps(node_document(self.socket, self.template_tag,
+                                                                   self.template["sandbox_image_id"])))
+        config = self.base / "node/config"
+        config.mkdir(parents=True, exist_ok=True)
+        # Service machines are allowed through allow_enrolled_nodes; the seed node fills the list.
+        (config / "worker.toml").write_text(f'node_id = "{self.seeded["node_id"]}"\n')
+        self.profiled("source")
+        self.profiled("configure")
+        os.environ.update(AQ_DEV_INTELLIGENCE_FILE=str(self.base / "intelligence.toml"),
+                          AQ_DEV_REPLACE_OPERATOR_SECTION="1")
+        self.prepared = self.dev.prepare()
+        self.compose("up", "-d", "--no-build", "--force-recreate", "--wait", "--wait-timeout", "300", "server",
+                     label="server-with-execution")
+        self.import_login()
+        self.profiled("apply")
+        self.profiled("observe")
+        self.configured = True
+
+    def profiled(self, command):
+        out = self.run(["python3", str(ROOT / "scripts/profiled.py"), command], label="profiled-" + command)
+        return json.loads(out) if out.strip().startswith("{") else out
+
+    def import_login(self):
+        """Disposable login material, generated here and passed on stdin only (as demo.sh import-login)."""
+        token = "aq-handoff-disposable-" + secrets.token_hex(24)
+        base = "/var/lib/aq/credentials/owner-claude-subscription"
+        self.compose("exec", "-T", "server", "sh", "-ec", f"umask 077; mkdir -p {base.rsplit('/', 1)[0]}; "
+                     f"cat > {base}.tmp; mv {base}.tmp {base}", label="login-base", input=token + "\n", secret=True)
+        self.compose("up", "-d", "--no-build", "--force-recreate", "--wait", "--wait-timeout", "300", "server",
+                     label="server-with-login")
+        staged = "/var/lib/aq/.login-import"
+        self.compose("exec", "-T", "server", "sh", "-ec", f"umask 077; cat > {staged}", label="login-stage",
+                     input=token + "\n", secret=True)
+        self.compose("exec", "-T", "server", "sh", "-ec",
+                     f"trap 'rm -f {staged}' EXIT; export PGPASSWORD=\"$(cat /run/secrets/postgres_password)\" "
+                     "DATABASE_URL=postgres://agent_q@postgres:5432/agent_q; vault=/vault; "
+                     "if test -f /vault/settlement/config.toml; then vault=/vault/settlement; fi; "
+                     f"aq-server import-login --vault \"$vault\" --credential owner-claude-subscription@2 "
+                     f"--revision 1 --source {staged}", label="login-import")
+
+    def refresh_sources(self):
+        """D1 named-ref sources need a fresh central fetch and availability observation."""
+        if not self.configured or time.monotonic() - self.last_sync < SYNC_EVERY_S:
+            return
+        self.last_sync = time.monotonic()
+        try:
+            self.profiled("sync")
+            self.profiled("observe")
+        except hs.ScenarioError:
+            pass
+
+    # Graph -------------------------------------------------------------
+
+    def graph_url(self, path):
+        return f"{self.graph}/v1/workspaces/{self.dev.WORKSPACE}{path}"
+
+    def graph_token(self):
+        return (self.base / "secrets/graph_token").read_text().strip()
+
+    def mutate(self, key, reason, operations):
+        return self.http(self.graph_url("/mutations"), {"idempotency_key": key, "reason": reason,
+                                                       "operations": operations}, token=self.graph_token())[1]
+
+    def retire(self, task, reason):
+        _, node = self.http(self.graph_url(f"/nodes/{task}"), token=self.graph_token())
+        node = node.get("node", node)
+        self.mutate("retire-" + task, "two-worker recovery: " + reason, [
+            {"op": "update_node", "id": task, "expected_version": node["version"],
+             "patch": {"retired": True, "retirement_reason": reason}}])
+
+    # Backend interface: fixtures ---------------------------------------
+
+    def repository(self, kind):
+        """The upstream's main replaced by a base of `kind`, then fetched centrally."""
+        oid = self.upstream_base(hs.BASES[kind], f"Recovery fixture base ({kind})")
+        self.last_sync = 0.0
+        self.refresh_sources()
+        return hs.Repository(UPSTREAM, None, {"base": oid},
+                             {"kind": kind, "edit": hs.PLAIN_EDIT, "edit_digest": hs.tree_digest(hs.PLAIN_EDIT)})
+
+    def worker(self, name):
+        if name in self.nodes:
+            return self.nodes[name].record
+        home = self.work / "nodes" / name
+        runtime_root = Path(tempfile.mkdtemp(prefix="aqh-"))
+        home.mkdir(parents=True, mode=0o700)
+        node = Node(name, home, runtime_root)
+        code = self.http(self.server + "/api/enrollments", {})[1]["code"]
+        runtime = self.base / "runtime"
+        self.run([str(runtime / "aq-worker"), "service", "enroll", "--profile", node.profile, "--server",
+                  self.worker_url, "--nodes", "1", "--name", "handoff-" + name, "--machine-key", "handoff-" + name,
+                  "--native-template", str(self.base / "node/config/native.json"),
+                  "--aq-git", str(runtime / "aq-git"), "--git-executable", str(runtime / "git-runtime/bin/git")],
+                 label=f"enroll-{name}", input=code + "\n", env=node.env)
+        service = node.config_dir / "service.toml"
+        text = service.read_text()
+        if "shutdown_grace_ms" not in text:
+            # The default grace (120 s) only bounds how long a stop may take.
+            service.write_text(text.replace("\n[", f"\nshutdown_grace_ms = {SHUTDOWN_GRACE_MS}\n[", 1)
+                               if "\n[" in text else text + f"shutdown_grace_ms = {SHUTDOWN_GRACE_MS}\n")
+        slot = node.slot_worker()
+        node.credential = slot["credential"]
+        node.record = {"name": name, "node_id": slot["node_id"], "store": str(node.state_root)}
+        self.nodes[name] = node
+        return node.record
+
+    def store(self, worker):
+        return worker["store"]
+
+    def task(self, repo, title, blocked_by=None):
+        task = str(uuid.uuid4())
+        operations = [{"op": "create_node", "id": task, "kind": "task", "task_state": "active", "title": title,
+                       "body": "Two-worker recovery fixture task: the deterministic fixture agent edits the file it "
+                               "is given.", "acceptance_criteria": "The fixture agent concludes."}]
+        if blocked_by:
+            operations.append({"op": "add_edge", "source": blocked_by, "target": task, "edge_type": "blocks"})
+        self.mutate("task-" + task, "two-worker recovery fixture", operations)
+        self.seen[task] = []
+        return task
+
+    # Backend interface: nodes ------------------------------------------
+
+    def start(self, worker):
+        node = self.nodes[worker["name"]]
+        if node.process and node.process.poll() is None:
+            return
+        runtime = self.base / "runtime"
+        node.log = (self.logs / f"node-{node.name}.log").open("ab")
+        env = {**self.env, **node.env, "RUST_LOG": "info",
+               "PATH": f"{runtime}:{runtime / 'git-runtime/bin'}:{self.env.get('PATH', os.defpath)}"}
+        node.process = subprocess.Popen([str(runtime / "aq-worker"), "run", "--service-config",
+                                         str(node.config_dir / "service.toml")],
+                                        env=env, stdout=node.log, stderr=subprocess.STDOUT, start_new_session=True)
+
+    def stop(self, worker):
+        node = self.nodes.get(worker["name"])
+        if node and node.process and node.process.poll() is None:
+            node.process.send_signal(signal.SIGTERM)
+            try:
+                node.process.wait(timeout=SHUTDOWN_GRACE_MS / 1000 + 60)
+            except subprocess.TimeoutExpired:
+                node.process.kill()
+                node.process.wait(timeout=30)
+                raise hs.ScenarioError(f"{node.name} did not stop within its grace")
+
+    def attempt_rows(self, task):
+        return self.rows("SELECT json_build_object('attempt_id', a.attempt_id, 'node', a.node_id, "
+                         "'holds_task', a.holds_task, 'base', (SELECT convert_from(e.request_bytes, 'UTF8') "
+                         "FROM profiled_launch_source_exports l JOIN profiled_source_exports e USING (operation_id) "
+                         "WHERE l.attempt_id = a.attempt_id)) FROM execution_attempts a WHERE a.task_id = :'p0'",
+                         task, label="attempts")
+
+    def observe_attempts(self, task):
+        rows = self.attempt_rows(task)
+        known = self.seen.setdefault(task, [])
+        for row in rows:
+            if row["attempt_id"] not in known:
+                known.append(row["attempt_id"])
+        return rows
+
+    def wait_running(self, task, worker):
+        def running():
+            for row in self.observe_attempts(task):
+                if row["node"] == worker["node_id"] and row["holds_task"] and row["base"]:
+                    return {"attempt_id": row["attempt_id"], "node": row["node"], "task": task,
+                            "base": export_base(row["base"])}
+        return self.wait(f"task {task} running on {worker['name']}", running, RUNNING_S)
+
+    def eligible(self, task):
+        _, ready = self.http(self.graph_url("/ready"), token=self.graph_token())
+        return task in {item["id"] for item in ready.get("items", [])}
+
+    def sandbox_observation(self):
+        """The fixture's observation file in the one running sandbox."""
+        sandbox = ["docker", "--host", "unix://" + self.socket]
+        running = self.run([*sandbox, "ps", "-q"], label="sandbox-ps").split()
+        for container in running:
+            out = self.run([*sandbox, "exec", container, "cat", OBSERVATION], label="sandbox-observation",
+                           check=False)
+            if out.strip().startswith("{"):
+                return json.loads(out)
+        return None
+
+    def checkpoint(self, attempt, files):
+        def recorded():
+            seen = self.sandbox_observation()
+            return seen if seen and seen.get("phase") == "first" and seen.get("checkpoint") else None
+        seen = self.wait("the fixture's first checkpoint", recorded, RUNNING_S)
+        if seen.get("edit_digest") != hs.tree_digest(files):
+            raise hs.ScenarioError("the fixture checkpointed another edit than the test expects")
+        return {"oid": seen["checkpoint"]}
+
+    def graceful_stop(self, worker, attempt):
+        self.stop(worker)
+
+        def recorded():
+            rows = self.rows("SELECT json_build_object('reason', h.reason, 'node_id', h.node_id, 'result', "
+                             "EXISTS(SELECT 1 FROM profiled_result_heads r WHERE r.attempt_id = h.attempt_id)) "
+                             "FROM attempt_handoffs h WHERE h.attempt_id = :'p0'", attempt["attempt_id"],
+                             label="handoff-row")
+            return rows[0] if rows and rows[0]["result"] else None
+        row = self.wait("the handoff row and the predecessor's recorded result", recorded, HANDOFF_S)
+        return {"reason": row["reason"], "node_id": row["node_id"]}
+
+    def handoff(self, attempt):
+        rows = self.rows("SELECT row_to_json(h) FROM (SELECT reason, node_id, candidate_oid, candidate_operation_id, "
+                         "note_comment_id FROM attempt_handoffs WHERE attempt_id = :'p0') h", attempt["attempt_id"],
+                         label="handoff")
+        return rows[0] if rows else {}
+
+    def settled_file(self, name):
+        out = self.upstream("show", f"main:{name}", label="upstream-show", check=False)
+        return out or None
+
+    def workspace_digest(self, attempt, files):
+        """What the successor found, as it recorded it in resumed.txt of its settled result."""
+        self.finish(attempt)
+        text = self.settled_file("resumed.txt") or ""
+        found = re.fullmatch(r"resumed from edit ([0-9a-f]{64})\n", text)
+        return found[1] if found else None
+
+    def finish(self, attempt, published=True):
+        def done():
+            rows = self.rows("SELECT json_build_object('result', EXISTS(SELECT 1 FROM profiled_result_heads "
+                             "WHERE attempt_id = :'p0'))", attempt["attempt_id"], label="result")
+            if not rows or not rows[0]["result"]:
+                return None
+            return True if not published else (self.settlements(attempt["task"]) or None)
+        self.wait(f"attempt {attempt['attempt_id']} to finish" + (" and settle" if published else ""), done,
+                  SETTLE_S)
+
+    def settlements(self, task):
+        rows = self.rows("SELECT json_build_object('report_id', s.report_id, 'attempt_id', s.attempt_id, "
+                         "'disposition', s.disposition) FROM profiled_auto_settlements s JOIN execution_attempts a "
+                         "USING (attempt_id) WHERE a.task_id = :'p0' AND s.disposition = 'confirmed' "
+                         "ORDER BY s.report_id", task, label="settlements")
+        head = self.upstream("rev-parse", "main", label="upstream-head").strip()
+        return [dict(row, oid=head) for row in rows]
+
+    def attempts(self, task):
+        self.observe_attempts(task)
+        return list(self.seen[task])
+
+    # Backend interface: fault cases ------------------------------------
+
+    def retire_task(self, task):
+        self.retire(task, "two-worker recovery case finished")
+
+    def block_upstream(self):
+        """Take the disposable upstream offline: aq-git's pushes fail until it is restored."""
+        self.compose("exec", "-T", "aq-git", "sh", "-ec", f'test -d {UPSTREAM}.offline || mv {UPSTREAM} {UPSTREAM}.offline',
+                     label="upstream-offline")
+
+    def restore_upstream(self):
+        self.compose("exec", "-T", "aq-git", "sh", "-ec",
+                     f'test ! -d {UPSTREAM}.offline || mv {UPSTREAM}.offline {UPSTREAM}', label="upstream-online")
+
+    def reconcile_publication(self, attempt):
+        raise hs.ScenarioError("pending: the image backend does not yet drive result.publication.reconcile; "
+                               "the owner's order is the plain checkpoint-handoff case green in CI first")
+
+    def grant(self, attempt, worker):
+        node = self.nodes[worker["name"]]
+        status, body = self.http(f"{self.worker_url}/v1/git/grants/{attempt['attempt_id']}", token=node.credential,
+                                 expected=None)
+        body = body if isinstance(body, dict) else {}
+        return {"status": status, "code": body.get("code") or body.get("error"),
+                "diagnostic": body.get("message") or body.get("detail") or body}
+
+    def revoke(self, worker):
+        self.http(f"{self.server}/api/workers/{worker['node_id']}/revoke", {}, expected=(200, 204))
+
+    def withhold_candidate(self):
+        self.compose("stop", "aq-git", label="aq-git-stop")
+
+    def restore_candidate(self):
+        self.compose("start", "aq-git", label="aq-git-start")
+
+    def wait_hold(self, task):
+        def held():
+            rows = self.rows("SELECT refusal FROM task_offer_refusals WHERE task_id = :'p0'", task, label="hold")
+            return rows[0] if rows and rows[0].get("code") == "handoff_candidate_not_ready" else None
+        return self.wait(f"the handoff hold of task {task}", held, HANDOFF_S)
+
+    # Measurements --------------------------------------------------------
+
+    def transfers(self, task):
+        rows = self.rows("SELECT json_build_object('source_exports', count(*), 'bytes', coalesce(sum(e.charged_bytes), 0)) "
+                         "FROM profiled_launch_source_exports l JOIN profiled_source_exports e USING (operation_id) "
+                         "JOIN execution_attempts a ON a.attempt_id = l.attempt_id WHERE a.task_id = :'p0'", task,
+                         label="transfers")
+        return rows[0] if rows else {}
+
+    def receipts(self, task):
+        rows = self.rows("SELECT to_json(count(*)) FROM profiled_result_heads r JOIN execution_attempts a "
+                         "USING (attempt_id) WHERE a.task_id = :'p0'", task, label="receipts")
+        return rows[0] if rows else 0
+
+    def store_bytes(self, worker):
+        return hs.directory_bytes(worker["store"])
+
+    def peak_memory(self, worker):
+        return self.nodes[worker["name"]].peak_rss
+
+    # Evidence and teardown ----------------------------------------------
+
+    def identities(self):
+        return {**self.ids, "commands": self.commands}
+
+    def diagnostics(self, case):
+        found = {"nodes": {}}
+        for name, node in self.nodes.items():
+            log = self.logs / f"node-{name}.log"
+            found["nodes"][name] = {"running": bool(node.process and node.process.poll() is None),
+                                    "log_tail": log.read_text(errors="replace")[-4000:] if log.exists() else None}
+        try:
+            found["server_log_tail"] = self.compose("logs", "--no-color", "--tail", "80", "server",
+                                                    label=f"server-log-{case}", check=False)[-6000:]
+            found["handoffs"] = self.rows("SELECT row_to_json(h) FROM attempt_handoffs h", label="all-handoffs")
+            found["refusals"] = self.rows("SELECT row_to_json(r) FROM task_offer_refusals r", label="all-refusals")
+        except (hs.ScenarioError, OSError, subprocess.SubprocessError, ValueError) as error:
+            found["error"] = str(error)
+        return found
+
+    def teardown(self):
+        errors = []
+        for node in self.nodes.values():
+            try:
+                self.stop(node.record)
+            except (hs.ScenarioError, OSError) as error:
+                errors.append(str(error))
+            if node.log:
+                node.log.close()
+        if self.prepared:
+            self.compose("logs", "--no-color", "--tail", "400", label="stack-logs", check=False)
+            self.compose("down", "-v", "--remove-orphans", label="stack-down", check=False)
+            left = self.run(["docker", "ps", "-aq", "--filter", "label=com.docker.compose.project=" + self.project],
+                            label="stack-left", check=False).split()
+            if left:
+                errors.append(f"{len(left)} stack containers remain")
+        if self.session:
+            report = self.session.cleanup()
+            self.ids["cleanup"] = report
+            if report.get("sandbox_containers_remaining"):
+                errors.append(f"{report['sandbox_containers_remaining']} sandbox containers remain")
+        shutil.rmtree(self.work, ignore_errors=True)
+        for node in self.nodes.values():
+            shutil.rmtree(node.runtime_root, ignore_errors=True)
+        if errors:
+            raise hs.ScenarioError("; ".join(errors))

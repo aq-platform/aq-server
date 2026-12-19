@@ -313,18 +313,26 @@ class Repository:
 
 
 # The plain parent change a recovery run checkpoints on worker one and must
-# find unchanged on worker two.
+# find unchanged on worker two. scripts/handoff-fixture-agent.py makes exactly
+# this edit (the driver tests keep the two equal).
 PLAIN_BASE = {"README.md": "Two-worker recovery fixture.\n", "value.txt": "red\n"}
 PLAIN_EDIT = {"value.txt": "green\n", "notes/checkpoint.txt": "edited before the managed checkpoint\n"}
+# What the fixture agent does depends on the base it finds (see its docstring):
+# `plain` and `held` make it edit, checkpoint and wait for a handoff; `settled`
+# already holds the edit, so it concludes at once as a resumed attempt would.
+BASES = {"plain": PLAIN_BASE, "held": PLAIN_BASE, "settled": {**PLAIN_BASE, **PLAIN_EDIT}}
+# A refused grant read: the server's authorization and conflict answers.
+REFUSED_STATUSES = (401, 403, 404, 409)
 
 
-def plain_parent(root):
+def plain_parent(root, kind="plain"):
     """A disposable authorized remote with one base commit and the expected edit."""
     remote = init(root / "parent.git", bare=True)
     checkout = init(root / "parent")
-    base = commit(checkout, "Recovery fixture base", PLAIN_BASE)
+    base = commit(checkout, "Recovery fixture base", BASES[kind])
     git(checkout, "push", "--quiet", str(remote), "HEAD:refs/heads/main")
-    return Repository(remote, checkout, {"base": base}, {"edit": PLAIN_EDIT, "edit_digest": tree_digest(PLAIN_EDIT)})
+    return Repository(remote, checkout, {"base": base}, {"kind": kind, "edit": PLAIN_EDIT,
+                                                         "edit_digest": tree_digest(PLAIN_EDIT)})
 
 
 def tree_digest(files):
@@ -404,6 +412,13 @@ def wrong_grant(grant):
     binding["attempt_id"] = "00000000-0000-4000-8000-" + sha256(canonical(grant))[:12]
     if "checkout_head" in altered:
         altered["checkout_head"] = "0" * 40
+    return altered
+
+
+def wrong_attempt(attempt):
+    """The same attempt record naming an attempt that does not exist; its grant must be refused."""
+    altered = copy.deepcopy(attempt)
+    altered["attempt_id"] = "00000000-0000-4000-8000-" + sha256(canonical(attempt))[:12]
     return altered
 
 

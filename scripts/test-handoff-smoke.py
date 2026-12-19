@@ -11,8 +11,10 @@ where a packaged native runtime exists (see scripts/handoff-smoke.py).
 import importlib.util
 import io
 import json
+import os
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -25,6 +27,7 @@ import handoff_scenarios as hs  # noqa: E402
 spec = importlib.util.spec_from_file_location("handoff_smoke", ROOT / "scripts/handoff-smoke.py")
 smoke = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(smoke)
+import handoff_stack as stack  # noqa: E402
 
 
 class RecordedBackend:
@@ -38,11 +41,14 @@ class RecordedBackend:
         self.workers = {}
         self.tasks = {}
         self.running = {}
+        self.handoffs = {}
         self.clock = 1_000
         self.setup_done = False
         self.torn_down = False
-        self.withheld = set()
-        self.interrupted = set()
+        self.withheld = False
+        self.upstream_blocked = False
+        self.unpublished = {}
+        self.revoked = set()
 
     # lifecycle
     def setup(self, defer):
@@ -60,14 +66,9 @@ class RecordedBackend:
     def diagnostics(self, case):
         return {"case": case, "calls": self.calls[-5:]}
 
-    def now_ms(self):
-        self.clock += 1
-        return self.clock
-
     # fixtures
     def repository(self, kind):
-        assert kind == "plain"
-        self.repo = hs.plain_parent(self.root / ("repo-" + uuid.uuid4().hex[:6]))
+        self.repo = hs.plain_parent(self.root / ("repo-" + uuid.uuid4().hex[:6]), kind)
         return self.repo
 
     def worker(self, name):
@@ -83,7 +84,7 @@ class RecordedBackend:
     def task(self, repo, title, blocked_by=None):
         task = str(uuid.uuid4())
         self.tasks[task] = {"title": title, "blocked_by": blocked_by, "attempts": [], "settlements": [],
-                            "candidate": None, "held": None}
+                            "predecessor": None}
         return task
 
     # workers
@@ -93,21 +94,6 @@ class RecordedBackend:
 
     def stop(self, worker):
         worker["online"] = False
-
-    def disconnect(self, worker):
-        worker["online"] = False
-        for task, (attempt, name) in list(self.running.items()):
-            if name == worker["name"]:
-                del self.running[task]
-
-    def disconnect_upstream(self):
-        self.calls.append(("upstream", "down"))
-
-    def reconnect_upstream(self):
-        self.calls.append(("upstream", "up"))
-
-    def restart_server(self):
-        self.calls.append(("server", "restart"))
 
     def eligible(self, task):
         blocker = self.tasks[task]["blocked_by"]
@@ -120,23 +106,36 @@ class RecordedBackend:
         (worker["store"] / attempt["attempt_id"]).write_bytes(b"x" * 128)
         return attempt
 
+    def _candidate(self, task):
+        predecessor = self.tasks[task]["predecessor"]
+        if predecessor is None:
+            return None
+        row = self.handoffs[predecessor["attempt_id"]]
+        if not row["candidate_oid"]:
+            if self.withheld:
+                return None
+            row["candidate_oid"] = hs.commit(self.repo.checkout, "AQ: handoff", {"handoff.txt": predecessor["attempt_id"]})
+        return row["candidate_oid"]
+
     def wait_running(self, task, worker):
         state = self.tasks[task]
         if task in self.running and self.running[task][1] == worker["name"]:
             return self.running[task][0]
         if not self.eligible(task):
             raise RuntimeError("timed out waiting for an ineligible task")
-        blocker, candidate = state["blocked_by"], state["candidate"]
-        if candidate and candidate["oid"] in self.withheld:
-            raise RuntimeError("timed out: the candidate is unavailable")
+        blocker = state["blocked_by"]
         base = self.repo.commits["base"]
         if blocker and "dependent_from_base" not in self.faults:
             base = self.tasks[blocker]["settlements"][0]["oid"]
-        elif candidate and "successor_from_base" not in self.faults:
-            base = candidate["oid"]
+        elif state["predecessor"] is not None:
+            candidate = self._candidate(task)
+            if candidate is None:
+                raise RuntimeError("timed out: the successor is held")
+            if "successor_from_base" not in self.faults:
+                base = candidate
         attempt = self._attempt(task, worker, base)
-        if "duplicate_attempt" in self.faults and candidate:
-            self.tasks[task]["attempts"].append(str(uuid.uuid4()))
+        if "duplicate_attempt" in self.faults and state["predecessor"] is not None:
+            state["attempts"].append(str(uuid.uuid4()))
         return attempt
 
     def checkpoint(self, attempt, files):
@@ -145,35 +144,44 @@ class RecordedBackend:
         edits = dict(files)
         if "lost_edit" in self.faults:
             edits.pop(next(iter(edits)))
-        oid = hs.commit(checkout, "Managed checkpoint", edits)
-        candidate = {"oid": oid, "operation_id": str(uuid.uuid4())}
-        self.tasks[attempt["task"]]["candidate"] = candidate
-        return candidate
+        self.saved = hs.commit(checkout, "Managed checkpoint", edits)
+        return {"oid": self.saved}
+
+    def graceful_stop(self, worker, attempt):
+        worker["online"] = False
+        self.running.pop(attempt["task"], None)
+        self.tasks[attempt["task"]]["predecessor"] = attempt
+        reason = "restart" if "wrong_handoff_reason" in self.faults else "service_stop"
+        self.handoffs[attempt["attempt_id"]] = {"reason": reason, "node_id": worker["node_id"],
+                                                "candidate_oid": None}
+        return dict(self.handoffs[attempt["attempt_id"]])
+
+    def handoff(self, attempt):
+        return dict(self.handoffs.get(attempt["attempt_id"], {}))
 
     def workspace_digest(self, attempt, files):
         found = {}
         for name in files:
             try:
-                found[name] = hs.git(self.repo.checkout, "show", f"{attempt['base']}:{name}") + "\n"
+                found[name] = hs.git(self.repo.checkout, "show", f"{self.saved}:{name}") + "\n"
             except hs.ScenarioError:
                 found[name] = ""
         return hs.tree_digest(found)
 
-    def operation(self, attempt, operation_id):
-        return self.tasks[attempt["task"]]["candidate"]["oid"]
-
-    def finish(self, attempt):
+    def finish(self, attempt, published=True):
         task = attempt["task"]
-        if attempt["attempt_id"] in self.interrupted:
+        self.running.pop(task, None)
+        if self.upstream_blocked:
+            self.unpublished[task] = attempt
             return
         self._settle(task, attempt)
 
     def _settle(self, task, attempt):
         state = self.tasks[task]
-        settlement = {"oid": (state["candidate"] or {}).get("oid", attempt["base"])}
         if not state["settlements"] or "duplicate_settlement" in self.faults:
-            state["settlements"].append(settlement)
-        self.running.pop(task, None)
+            state["settlements"].append({"oid": hs.commit(self.repo.checkout, "settled " + task)})
+            if "duplicate_settlement" in self.faults:
+                state["settlements"].append(dict(state["settlements"][-1]))
 
     def settlements(self, task):
         return list(self.tasks[task]["settlements"])
@@ -181,47 +189,52 @@ class RecordedBackend:
     def attempts(self, task):
         return list(self.tasks[task]["attempts"])
 
-    def interrupt_publication(self, attempt):
-        self.interrupted.add(attempt["attempt_id"])
+    def block_upstream(self):
+        self.upstream_blocked = True
 
-    def resume_publication(self, attempt):
-        self.interrupted.discard(attempt["attempt_id"])
-        self._settle(attempt["task"], attempt)
+    def restore_upstream(self):
+        self.upstream_blocked = False
 
-    def reconcile(self, task):
-        if "duplicate_settlement" in self.faults:
-            self.tasks[task]["settlements"].append(dict(self.tasks[task]["settlements"][0]))
+    def reconcile_publication(self, attempt):
+        if self.upstream_blocked:
+            return
+        task = attempt["task"]
+        if task in self.unpublished or "duplicate_settlement" in self.faults:
+            self.unpublished.pop(task, None)
+            self._settle(task, attempt)
 
-    def grant(self, attempt):
-        return {"binding": {"attempt_id": attempt["attempt_id"]}, "checkout_head": attempt["base"],
-                "expires_at_ms": self.clock + 60_000}
-
-    def revoke(self, attempt):
-        self.calls.append(("revoke", attempt["attempt_id"]))
-
-    def deliver_grant(self, worker, grant):
-        task = next(t for t, s in self.tasks.items() if s["attempts"])
-        if "grant_accepted" in self.faults:
-            self.tasks[task]["attempts"].append(grant["binding"]["attempt_id"])
-            return {"launched": True}
+    def grant(self, attempt, worker):
+        if "grant_accepted" in self.faults or (attempt["attempt_id"] in self.tasks[attempt["task"]]["attempts"]
+                                               and worker["node_id"] == attempt["node"]
+                                               and worker["node_id"] not in self.revoked):
+            return {"status": 200}
         if "refusal_without_diagnostic" in self.faults:
-            return {"launched": False}
-        return {"launched": False, "code": "grant_binding_mismatch",
-                "diagnostic": {"attempt_id": grant["binding"]["attempt_id"]}}
+            return {"status": 404}
+        return {"status": 404, "code": "not_found", "diagnostic": {"attempt_id": attempt["attempt_id"]}}
 
-    def withhold_candidate(self, candidate):
-        self.withheld.add(candidate["oid"])
+    def revoke(self, worker):
+        self.revoked.add(worker["node_id"])
 
-    def restore_candidate(self, candidate):
-        self.withheld.discard(candidate["oid"])
+    def retire_task(self, task):
+        self.running.pop(task, None)
+        self.tasks[task]["retired"] = True
+
+    def withhold_candidate(self):
+        self.withheld = True
+
+    def restore_candidate(self):
+        self.withheld = False
 
     def wait_hold(self, task):
+        state = self.tasks[task]
         if "duplicate_attempt_on_hold" in self.faults:
-            self.tasks[task]["attempts"].append(str(uuid.uuid4()))
+            state["attempts"].append(str(uuid.uuid4()))
+        hold = {"code": "handoff_candidate_not_ready", "reason": "candidate_service_unavailable",
+                "service": "aq-git", "action": "Restore the central aq-git service",
+                "predecessor": state["predecessor"]["attempt_id"]}
         if "hold_without_diagnostic" in self.faults:
-            return {"reason": "handoff_source_unavailable"}
-        return {"reason": "handoff_source_unavailable", "responsible": "aq-git", "next_action": "recheck",
-                "last_change": "2026-12-19T00:00:00Z"}
+            hold.pop("action")
+        return hold
 
     def transfers(self, task):
         return {"bundles": 1, "bytes": 1024}
@@ -263,10 +276,11 @@ class DriverTest(unittest.TestCase):
         self.assertIn("--require-all", record["reproduce"])
         handoff = record["cases"][0]
         self.assertEqual([e["event"] for e in handoff["timeline"]],
-                         ["running", "checkpoint", "server_restarted", "resumed", "dependent_picked_up"])
+                         ["running", "checkpoint", "handed_off", "resumed", "dependent_picked_up"])
+        self.assertIn("graceful_stop_ms", handoff["measurements"])
         self.assertIn("worker-one_store_bytes", handoff["measurements"])
         self.assertIn("checkpoint_ms", handoff["measurements"])
-        self.assertEqual([t["outcome"] for t in handoff["teardown"]], ["done", "done", "done"])
+        self.assertEqual([t["outcome"] for t in handoff["teardown"]], ["done", "done"])
 
     def test_case_faults_fail_the_run(self):
         for fault, case in [("lost_edit", "checkpoint-handoff"), ("successor_from_base", "checkpoint-handoff"),
@@ -274,6 +288,10 @@ class DriverTest(unittest.TestCase):
                             ("duplicate_settlement", "checkpoint-handoff"),
                             ("dependent_from_base", "checkpoint-handoff"),
                             ("shared_store", "checkpoint-handoff"), ("shared_identity", "checkpoint-handoff"),
+                            ("wrong_handoff_reason", "checkpoint-handoff"),
+                            ("duplicate_attempt", "checkpoint-handoff"),
+                            ("successor_from_base", "failed-handoff"),
+                            ("duplicate_attempt", "failed-handoff"),
                             ("grant_accepted", "wrong-grant"), ("grant_accepted", "revoked-grant"),
                             ("refusal_without_diagnostic", "wrong-grant"),
                             ("hold_without_diagnostic", "failed-handoff"),
@@ -378,18 +396,93 @@ class DriverTest(unittest.TestCase):
             self.assertEqual(smoke.main(["handoff-smoke", "--list"]), 0)
         self.assertEqual(out.getvalue().split(), [case.name for case in smoke.CASES])
         evidence = Path(self.directory) / "image"
-        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            status = smoke.main(["handoff-smoke", "--require-all", "--evidence-dir", str(evidence)])
+        saved = os.environ.pop("AQ_SANDBOX_SOCKET", None)
+        try:
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                status = smoke.main(["handoff-smoke", "--require-all", "--evidence-dir", str(evidence)])
+        finally:
+            if saved is not None:
+                os.environ["AQ_SANDBOX_SOCKET"] = saved
         record = json.loads((evidence / "evidence.json").read_text())
         self.assertEqual(status, 1)
-        self.assertIn("native-runtime-image (set AQ_HANDOFF_NATIVE_RUNTIME_IMAGE", record["error"])
+        self.assertEqual(record["backend"], "images")
+        self.assertIn("sandbox-socket (AQ_SANDBOX_SOCKET is unset", record["error"])
         self.assertEqual(record["cases"], [])
+        self.assertFalse((evidence / "logs").exists(), "preflight creates nothing")
 
-    def test_image_fixture_requires_digest_pins(self):
-        fixtures = smoke.image_fixtures({"AQ_HANDOFF_NATIVE_RUNTIME_IMAGE": "aq-native:latest",
-                                         "AQ_HANDOFF_TEMPLATE_IMAGE": "t@sha256:" + "a" * 64})
-        self.assertEqual(fixtures["native-runtime-image"].check(), "AQ_HANDOFF_NATIVE_RUNTIME_IMAGE must be digest-pinned")
-        self.assertIsNone(fixtures["sandbox-template-image"].check())
+
+class ImageBackendTest(unittest.TestCase):
+    """The image backend's pure parts; the stack itself runs only in CI."""
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    def test_copied_programs_must_match_the_runtime_identity(self):
+        rows = []
+        for name in stack.PROGRAMS:
+            (self.root / name).write_bytes(name.encode())
+            rows.append({"name": name, "sha256": hs.sha256(name.encode())})
+        identity = {"programs": rows}
+        self.assertEqual(set(stack.verify_programs(identity, self.root)), set(stack.PROGRAMS))
+        (self.root / "aq-worker").write_bytes(b"altered")
+        with self.assertRaisesRegex(hs.ScenarioError, "aq-worker copied from the runtime differs"):
+            stack.verify_programs(identity, self.root)
+        (self.root / "aq-worker").write_bytes(b"aq-worker")
+        with self.assertRaisesRegex(hs.ScenarioError, "records no tmux"):
+            stack.verify_programs({"programs": [r for r in rows if r["name"] != "tmux"]}, self.root)
+
+    def test_upstream_base_script_replaces_main(self):
+        remote = self.root / "remotes/handoff.git"
+        saved = stack.UPSTREAM
+        stack.UPSTREAM = str(remote)
+        try:
+            def apply(files, create=False):
+                out = subprocess.run(["sh", "-s"], input=stack.base_script(files, "base", create=create), text=True,
+                                     capture_output=True, cwd=self.root, env={**os.environ, **hs.GIT_ENV})
+                self.assertEqual(out.returncode, 0, out.stderr)
+                return out.stdout.strip().splitlines()[-1]
+            first = apply(hs.BASES["plain"], create=True)
+            tree = hs.git(self.root, "--git-dir", str(remote), "ls-tree", "-r", "--name-only", "main")
+            self.assertEqual(tree.split(), sorted(hs.BASES["plain"]))
+            second = apply(hs.BASES["settled"])
+            self.assertEqual(hs.git(self.root, "--git-dir", str(remote), "rev-parse", "main^"), first)
+            self.assertEqual(hs.git(self.root, "--git-dir", str(remote), "rev-parse", "main"), second)
+            self.assertEqual(hs.git(self.root, "--git-dir", str(remote), "show", "main:notes/checkpoint.txt") + "\n",
+                             hs.PLAIN_EDIT["notes/checkpoint.txt"])
+            apply(hs.BASES["plain"])
+            tree = hs.git(self.root, "--git-dir", str(remote), "ls-tree", "-r", "--name-only", "main")
+            self.assertEqual(tree.split(), sorted(hs.BASES["plain"]), "a later base drops earlier files")
+            self.assertFalse(Path(str(remote) + ".work").exists())
+        finally:
+            stack.UPSTREAM = saved
+
+    def test_export_base_and_node_document(self):
+        self.assertEqual(stack.export_base(json.dumps({"base": {"algorithm": "sha1", "hex": "a" * 40}})), "a" * 40)
+        self.assertIsNone(stack.export_base("{}"))
+        document = stack.node_document("/run/user/1/aq-sandbox/podman.sock", "t:candidate", "sha256:" + "b" * 64)
+        self.assertEqual(document["docker_local"]["templates"], [{"image": "t:candidate", "digest": "sha256:" + "b" * 64}])
+        self.assertTrue(document["docker_local"]["shared_root_fs"])
+
+    def test_fixture_agent_makes_the_edit_the_cases_expect(self):
+        spec = importlib.util.spec_from_file_location("handoff_fixture_agent", ROOT / "scripts/handoff-fixture-agent.py")
+        agent = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(agent)
+        self.assertEqual(agent.EDIT, hs.PLAIN_EDIT)
+        self.assertEqual(agent.digest(agent.EDIT), hs.tree_digest(hs.PLAIN_EDIT))
+        self.assertEqual(agent.VERSION, stack.TEMPLATE_VERSION)
+        self.assertTrue(set(hs.PLAIN_EDIT) <= set(hs.BASES["settled"]))
+        self.assertFalse(set(hs.PLAIN_EDIT) - {"value.txt"} & set(hs.BASES["plain"]))
+
+    def test_template_and_ci_wiring(self):
+        dockerfile = (ROOT / "Dockerfile.worker").read_text()
+        stage = dockerfile.split("FROM checkpoint-template AS handoff-template\n", 1)[1]
+        self.assertIn("COPY --chmod=755 scripts/handoff-fixture-agent.py /opt/aq/bin/claude", stage)
+        self.assertIn(stack.TEMPLATE_VERSION, stage)
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        job = workflow.split("\n  checkpoint-handoff:\n", 1)[1].split("\n\n  ", 1)[0]
+        self.assertIn("scripts/ci-sandbox-socket", job)
+        self.assertIn("scripts/handoff-smoke --require-all", job)
+        self.assertIn("name: two-worker recovery", job)
 
 
 class RepositoryFixtureTest(unittest.TestCase):

@@ -249,7 +249,8 @@ def pin(name, artifact_id):
 
 
 def tmux_pin():
-    path = Path("/usr/bin/tmux").resolve()
+    # AQ_STACK_TMUX: the two-worker recovery test pins the runtime's patched tmux.
+    path = Path(os.environ.get("AQ_STACK_TMUX", "/usr/bin/tmux")).resolve()
     data = path.read_bytes()
     return {"path": str(path), "artifact": {"id": "aq.host/tmux", "version": "1", "digest": sha(data)},
             "bytes": len(data)}

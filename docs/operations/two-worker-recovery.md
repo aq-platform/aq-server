@@ -1,14 +1,23 @@
 # Two-worker recovery test
 
-`scripts/handoff-smoke` runs the recovery cases of Git workspaces X7. Each
-case runs against a backend through public interfaces:
+`scripts/handoff-smoke` runs the recovery cases of Git workspaces X7 against
+the current product, through supported interfaces only. No case adds or uses a
+server fault hook, failpoint or test-only gate. None exists.
 
 | Case | Proves |
 | --- | --- |
-| `checkpoint-handoff` | Worker one saves a managed checkpoint. Worker one and the upstream remote then disconnect and the server restarts. Worker two resumes from the checkpoint commit with the same edits. The retained operation identity still resolves, and a repeated reconciliation leaves one settlement. The dependent starts from the settled result. |
-| `interrupted-publication` | Protected delivery is interrupted after the push. Reconciliation settles once and unblocks the dependent. No duplicate attempt is made. |
-| `wrong-grant`, `revoked-grant` | A grant for another attempt or revision, or a revoked grant, launches nothing. The refusal is diagnosable, and no attempt is added. |
-| `failed-handoff` | Worker two cannot get the candidate. The hold names its reason, the responsible service, the next action and the last change. No attempt is spent. Recovery resumes the same candidate once. |
+| `checkpoint-handoff` | Worker one's attempt saves a checkpoint. Its node service then stops gracefully (SIGTERM to `aq-worker run --service-config`). That posts `POST /v1/worker/handoffs` (an `attempt_handoffs` row with reason `service_stop`) and records the attempt's result with the saved work. Worker two continues from the candidate that `successor_base` (`crates/aq-server/src/profiled_execution/handoff.rs`) builds from that result, and finds the same edits. The parent settles once, and then the dependent is picked up from the settled commit. |
+| `interrupted-publication` | The disposable upstream is taken offline during protected delivery. Once it is restored, the existing `result.publication.reconcile` command settles exactly once and unblocks the dependent. No duplicate attempt is made. |
+| `wrong-grant`, `revoked-grant` | `GET /v1/git/grants/{attempt}` is refused in three situations: with another node's credential, for an attempt that does not exist, and after the owning node is revoked. Each refusal carries a status, a code and a diagnostic. No attempt is added. The managed handoff path itself fetches no grant. |
+| `failed-handoff` | The predecessor's result is recorded, but central aq-git is unavailable, so the successor's candidate cannot be built. The task is held with the X7b refusal `handoff_candidate_not_ready`, which names its reason, the service, the next action and the predecessor. No attempt starts from the original base. Once aq-git is back, exactly one successor starts from the candidate. |
+
+Out of scope (owner decision c2c9edf8, option c1):
+- a successor after a node disconnects;
+- the revoke-driven resume of a checkpoint's edits;
+- aq-worker checkpoint salvage;
+- any new publication-interrupt API.
+
+These product gaps are tracked as separate tickets.
 
 ```sh
 scripts/handoff-smoke --list
@@ -25,73 +34,93 @@ A run fails in any of these situations:
 - A case makes no assertion.
 - A teardown action fails. Teardown runs in reverse order on success and on error.
 
+## Image backend
+
+`scripts/handoff_stack.py` needs Docker with BuildKit and the dedicated
+rootless sandbox daemon (`scripts/ci-sandbox-socket`, `AQ_SANDBOX_SOCKET`).
+It does the following:
+
+1. Builds two targets of `Dockerfile.worker` from the pinned worker source
+   ([checkpoint-runtime.md](checkpoint-runtime.md)):
+   - `checkpoint-runtime`, the X7a native runtime;
+   - `handoff-template`, the X7a template whose `/opt/aq/bin/claude` is
+     `scripts/handoff-fixture-agent.py`.
+2. Loads the template on the sandbox daemon and checks its fixture version.
+3. Copies `aq-worker`, `aq-session-host`, `aq-agent`, the patched tmux, aq-git
+   and the Git runtime out of the runtime image. Each program must match the
+   SHA-256 the image recorded at build time.
+4. Starts a disposable `compose.yaml` + `compose.dev.yaml` stack (PostgreSQL,
+   Graph, central aq-git and the server built from this checkout).
+5. Seeds it with `dev-stack.py` against a local bare upstream
+   (`state/fixture/scratch.git`, mounted at `/fixture`), enables settlement,
+   and retires the E0 placeholder task.
+6. Configures profiled execution with `scripts/profiled.py` (D1 delivery:
+   fast-forward of the upstream's main), pinned to the copied programs and the
+   template. It imports a disposable login generated at run time and passed
+   only on stdin, which the fixture never uses.
+7. Enrolls two service machines (`aq-worker service enroll`, one node each,
+   distinct machine keys, configuration, state and runtime roots) and runs
+   them as processes on the runner.
+
+The nodes run on the runner rather than in containers because the docker-local
+backend bind-mounts worker-side paths (the agent channel, the transcript and
+the worker binary). The sandbox daemon resolves those paths on its own
+filesystem.
+
+The fixture agent acts according to the base it finds:
+
+- **First attempt** (no `notes/checkpoint.txt`): makes the edit in
+  `handoff_scenarios.PLAIN_EDIT`, records a checkpoint and waits; only a
+  handoff ends it.
+- **Successor**: checks the edit byte for byte, writes `resumed.txt` naming
+  its digest, and concludes.
+- **Dependent** (`resumed.txt` present): adds `dependent.txt` and concludes.
+
+The driver reads facts from the following places:
+
+- the sandbox (`/tmp/aq-handoff-fixture.json`);
+- read-only SQL on `execution_attempts`, `profiled_launch_source_exports`,
+  `attempt_handoffs`, `profiled_result_heads`, `profiled_auto_settlements` and
+  `task_offer_refusals`;
+- Graph `/ready`;
+- the upstream's `main`.
+
 Evidence goes to `$AQ_HANDOFF_EVIDENCE_DIR`, or to a temporary directory whose
-path the run prints. `evidence.json` contains:
+path the run prints. `evidence.json` holds:
 
-- the pinned `worker-candidate.json` and `git-candidate.json`
-- the backend's image identities
-- each case's outcome and assertion count
-- a sanitized event timeline
-- transfer and receipt counts
-- measured store bytes, memory and timing
-- the command that reproduces the run
+- the pinned worker and Git candidates;
+- image IDs, the template's sandbox ID and the copied program digests;
+- each case's outcome and assertion count, with a sanitized event timeline;
+- transfer and receipt counts, measured store bytes, the node's peak RSS and
+  timing;
+- every command run, and the command that reproduces the run.
 
-Credential-shaped values are redacted.
+`logs/` keeps the build, stack, node and SQL output. Credential-shaped values
+are redacted.
 
-`scripts/handoff_scenarios.py` provides the reusable parts:
+CI runs `scripts/handoff-smoke --require-all` in the `two-worker recovery`
+job (`checkpoint-handoff` in `.github/workflows/ci.yml`). That job is part of
+the `tests` aggregate and `FULL_ONLY` in `scripts/ci-scope.py`, and uploads the
+`two-worker-recovery` artifact.
 
-- the runner
-- deterministic synthetic repositories: a plain parent change, the X5 LFS
-  repository (built without git-lfs, with independently computed digests)
-  and the X5 parent and child gitlink pair
-- wrong and revoked grant mutations
-- measurement helpers
+## Status
 
-## Image backend status
+The owner's order is:
 
-The image backend still refuses in preflight and is not registered as a CI
-job. CI runs only the driver tests, which are not image results.
+1. Get the plain `checkpoint-handoff` case green in that required job.
+2. Then make the fault cases pass.
 
-Git workspaces X7a supplies the runtime the backend is to use
-([checkpoint-runtime.md](checkpoint-runtime.md)): the `checkpoint-runtime`
-and `checkpoint-template` targets of `Dockerfile.worker` and their CI
-preflight. The rest of the backend is not built. Reading the pinned worker
-(`vendor/worker-candidate.json`, aq-worker `d7e5762b`) and this server shows
-that the cases above cannot be produced as written. The owner must choose a
-path before the backend is written:
+The image backend implements every case except one step: it does not yet
+drive `result.publication.reconcile`, so `interrupted-publication` fails with
+a pending error. That command is documented in
+[retained-publication-recovery.md](retained-publication-recovery.md) as an
+owner or supervisor `aq run` command for task-branch publication. Whether it
+applies to this project's fast-forward delivery is still open.
 
-- **Successor after a disconnect.** The server starts no successor on its
-  own when a node disappears. A replacement needs stop proof
-  (`aq-profiled-state/src/replacement.rs`). The only external way to get it
-  for a dead node is the owner revoking the node (`worker.revoke`,
-  migration `0154_node_revocation_releases.sql`). That release excludes
-  attempts that already have agent Graph operations.
-- **Same edits on worker two.** On the managed path (no `node_git`), the
-  agent's checkpoints stay in worker one's aq-git until a stopped capture
-  exports them. `run-native` handles one attempt per fresh store, and
-  `reconcile-native` does not salvage interrupted work into central Git
-  (only service mode's `salvage_interrupted` does). A revoked attempt's
-  successor starts from the launch export, not the checkpoint. A handoff
-  candidate needs a recorded result with confirmed saved source
-  (`profiled_execution/handoff.rs`).
-- **Fixture agent.** The pinned `managed_checkpoint_agent.py` creates
-  `check.sh` with mode `x` and requires a red first run. A successor that
-  starts from its checkpoint fails before any request, so a handoff needs a
-  successor-aware fixture in an extra test template.
-- **Failed handoff.** When the handoff candidate is not ready, the server
-  logs a warning and starts the successor from the original base
-  (`profiled_execution/handoff.rs`, `ready_candidate`). It records no hold,
-  reason or next action, so this case would fail against the current server.
-- **Interrupted publication.** No public interface interrupts delivery
-  between the push and the settlement. A blocked upstream leaves the result
-  indeterminate, and recovery needs the operator command
-  `result.publication.reconcile`.
-- **Wrong or revoked grant.** The managed path fetches no Git grant. Grant
-  refusals are observable only on the `node_git` path or by calling
-  `GET /v1/git/grants/{attempt}` and the Git proxy directly with another
-  node's credential.
+No image result exists yet. The driver tests (`scripts/test-handoff-smoke.py`)
+run against an in-memory recorded backend and are not image results. Read a
+CI run's `two-worker-recovery` artifact before you claim any case passed.
 
-The stack setup is also unproven in CI. `compose.dev.yaml`, aq-graph,
-central aq-git, `scripts/profiled.py`, credential leases, `run-native` with a
-sandbox launch, and publication to a remote have run only on the desktop
-stack (`scripts/demo.sh`).
+The X7b change (#972) is in main. A successor whose candidate is not ready is
+held with a recorded `handoff_candidate_not_ready` refusal and never falls back
+to the original base. The `failed-handoff` case asserts that hold.

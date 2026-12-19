@@ -1,21 +1,36 @@
 #!/usr/bin/env python3
-"""Two-worker recovery test (X7): checkpoint on worker one, resume on worker two.
+"""Two-worker recovery test (X7): graceful stop on worker one, resume on worker two.
 
-Each case drives a backend through public interfaces only and asserts on what
-the server and the two isolated worker stores report:
+Each case drives a backend through supported product interfaces only and
+asserts on what the server and the two isolated worker stores report:
 
-  checkpoint-handoff        save a managed checkpoint on worker one, disconnect
-                            worker one and the upstream remote, restart the
-                            server, resume on worker two with the same edits,
-                            one settlement and the dependent picked up
-  interrupted-publication   interrupt protected delivery after the push and
-                            before settlement; reconciliation settles once and
-                            unblocks the dependent
-  wrong-grant               a grant for another attempt or revision is refused
+  checkpoint-handoff        worker one's attempt saves a checkpoint; its node
+                            service stops gracefully, which records a handoff
+                            (an attempt_handoffs row) and the attempt's result;
+                            worker two continues from the candidate that
+                            successor_base builds from that result, with the
+                            same edits; one settlement, then the dependent is
+                            picked up
+  interrupted-publication   the disposable upstream refuses pushes during
+                            protected delivery; after it is restored the
+                            existing result.publication.reconcile command
+                            settles exactly once and unblocks the dependent
+  wrong-grant               GET /v1/git/grants/{attempt} with another node's
+                            credential, or for another attempt, is refused
                             with diagnostic evidence and no extra attempt
-  revoked-grant             a revoked grant cannot launch; no extra attempt
-  failed-handoff            worker two cannot hydrate the candidate; the task
-                            records a diagnostic and spends no extra attempt
+  revoked-grant             the same request after the node is revoked is
+                            refused; no extra attempt
+  failed-handoff            the successor's candidate cannot be built (central
+                            aq-git unavailable): the task is held with the X7b
+                            reason handoff_candidate_not_ready, no attempt
+                            starts from the original base, and once aq-git is
+                            back exactly one successor starts from the
+                            candidate
+
+Out of scope (owner decision c2c9edf8, option c1): a successor after a node
+disconnects and the revoke-driven resume of its edits, aq-worker checkpoint
+salvage, and any new publication-interrupt API. No case uses a server fault
+hook; there is none.
 
 `--list` prints the cases. CI runs every required case (`--require-all`); a
 missing fixture, an empty or partial selection, a case without assertions or a
@@ -24,11 +39,10 @@ sanitized timelines, transfer counts, measured storage, memory and timing, and
 the reproducing command) is written to $AQ_HANDOFF_EVIDENCE_DIR or a printed
 temporary directory.
 
-The image backend needs a packaged native runtime that can execute run-native
-attempts with a deterministic agent (see `IMAGE_FIXTURES`). The product build
-does not ship one yet, so the image backend refuses in preflight and names
-what is missing. The mocked driver tests (scripts/test-handoff-smoke.py) run
-the same cases against a recorded in-memory backend.
+The image backend (scripts/handoff_stack.py) builds the X7a native runtime and
+a successor-aware template, then runs a disposable stack with two run-native
+service nodes. The mocked driver tests (scripts/test-handoff-smoke.py) run the
+same cases against a recorded in-memory backend; they are not image results.
 """
 import argparse
 import os
@@ -40,7 +54,8 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import handoff_scenarios as hs  # noqa: E402
 
-DIGEST_PINNED = r"[a-z0-9][a-z0-9./:_-]*@sha256:[0-9a-f]{64}"
+HANDOFF_REASON = "service_stop"
+HOLD_CODE = "handoff_candidate_not_ready"
 
 
 # Cases --------------------------------------------------------------------
@@ -56,84 +71,93 @@ def checkpoint_handoff(ctx):
     b.start(first)
     ctx.defer("stop worker-one", lambda: b.stop(first))
     attempt = b.wait_running(parent, first)
-    ctx.event("running", task=parent, attempt=attempt["attempt_id"], node=first["node_id"])
+    ctx.event("running", task=parent, attempt=attempt["attempt_id"], node=first["node_id"], base=attempt["base"])
     ctx.equal(b.eligible(dependent), False, "dependent is not eligible before its blocker settles")
     with hs.measured(ctx, "checkpoint"):
-        candidate = b.checkpoint(attempt, repo.facts["edit"])
-    ctx.event("checkpoint", candidate=candidate["oid"], operation_id=candidate["operation_id"])
-    ctx.check(len(candidate["oid"]) == 40, "checkpoint names a commit")
-    b.disconnect(first)
-    b.disconnect_upstream()
-    ctx.defer("reconnect upstream", b.reconnect_upstream)
-    with hs.measured(ctx, "server_restart"):
-        b.restart_server()
-    ctx.event("server_restarted")
-    b.reconnect_upstream()
+        saved = b.checkpoint(attempt, repo.facts["edit"])
+    ctx.event("checkpoint", commit=saved["oid"])
+    ctx.check(len(saved["oid"]) == 40, "the checkpoint names a commit")
+    with hs.measured(ctx, "graceful_stop"):
+        handoff = b.graceful_stop(first, attempt)
+    ctx.event("handed_off", attempt=attempt["attempt_id"], reason=handoff.get("reason"))
+    ctx.equal(handoff.get("reason"), HANDOFF_REASON, "the graceful stop records a service-stop handoff")
+    ctx.equal(handoff.get("node_id"), first["node_id"], "the handoff belongs to worker one")
     b.start(second)
     ctx.defer("stop worker-two", lambda: b.stop(second))
-    successor = b.wait_running(parent, second)
-    ctx.event("resumed", attempt=successor["attempt_id"], node=second["node_id"], base=successor["base"])
+    with hs.measured(ctx, "successor_pickup"):
+        successor = b.wait_running(parent, second)
+    row = b.handoff(attempt)
+    ctx.event("resumed", attempt=successor["attempt_id"], node=second["node_id"], base=successor["base"],
+              candidate=row.get("candidate_oid"))
     ctx.check(successor["attempt_id"] != attempt["attempt_id"], "the successor is a new attempt")
-    ctx.equal(successor["base"], candidate["oid"], "worker two starts from the checkpoint")
+    ctx.check(bool(row.get("candidate_oid")), "successor_base recorded the handoff candidate")
+    ctx.check(row.get("candidate_oid") != attempt["base"], "the candidate is not the original base")
+    ctx.equal(successor["base"], row.get("candidate_oid"), "worker two starts from the successor candidate")
     ctx.equal(b.workspace_digest(successor, repo.facts["edit"]), repo.facts["edit_digest"],
-              "worker two sees the same edits")
-    ctx.equal(b.operation(successor, candidate["operation_id"]), candidate["oid"],
-              "the retained operation identity resolves to the same commit")
+              "worker two sees the saved edits")
     b.finish(successor)
-    b.reconcile(parent)
     settlements = b.settlements(parent)
-    ctx.equal(len(settlements), 1, "one settlement after a repeated reconciliation")
+    ctx.equal(len(settlements), 1, "one settlement")
     ctx.equal(b.attempts(parent), [attempt["attempt_id"], successor["attempt_id"]], "no duplicate attempt")
     picked = b.wait_running(dependent, second)
     ctx.event("dependent_picked_up", attempt=picked["attempt_id"])
     ctx.equal(picked["base"], settlements[0]["oid"], "the dependent starts from the settled result")
+    b.finish(picked)
     record_costs(ctx, b, parent, (first, second))
 
 
 def interrupted_publication(ctx):
     b = ctx.backend
-    repo = b.repository("plain")
-    worker = b.worker("worker-one")
+    repo = b.repository("settled")
+    worker = b.worker("worker-two")
     parent = b.task(repo, title="Interrupted publication")
     dependent = b.task(repo, title="Dependent of the interrupted publication", blocked_by=parent)
+    b.block_upstream()
+    ctx.defer("restore upstream", b.restore_upstream)
     b.start(worker)
-    ctx.defer("stop worker-one", lambda: b.stop(worker))
+    ctx.defer("stop worker-two", lambda: b.stop(worker))
     attempt = b.wait_running(parent, worker)
-    b.checkpoint(attempt, repo.facts["edit"])
-    b.interrupt_publication(attempt)
-    ctx.event("publication_interrupted", attempt=attempt["attempt_id"])
-    b.finish(attempt)
-    ctx.equal(b.settlements(parent), [], "no settlement while publication is interrupted")
-    b.restart_server()
-    b.resume_publication(attempt)
-    ctx.event("publication_resumed")
+    b.finish(attempt, published=False)
+    ctx.event("publication_blocked", attempt=attempt["attempt_id"])
+    ctx.equal(b.settlements(parent), [], "no settlement while the upstream refuses pushes")
+    ctx.equal(b.eligible(dependent), False, "the dependent waits for the interrupted publication")
+    b.restore_upstream()
+    b.reconcile_publication(attempt)
+    ctx.event("publication_reconciled")
     settlements = b.settlements(parent)
-    ctx.equal(len(settlements), 1, "reconciliation settles once")
-    b.reconcile(parent)
+    ctx.equal(len(settlements), 1, "reconciliation settles exactly once")
+    b.reconcile_publication(attempt)
     ctx.equal(len(b.settlements(parent)), 1, "a repeated reconciliation adds no settlement")
     ctx.equal(b.attempts(parent), [attempt["attempt_id"]], "no duplicate attempt")
     picked = b.wait_running(dependent, worker)
     ctx.equal(picked["base"], settlements[0]["oid"], "the dependent starts from the published result")
+    b.finish(picked)
     record_costs(ctx, b, parent, (worker,))
 
 
 def refused_grant(kind):
     def case(ctx):
         b = ctx.backend
-        repo = b.repository("plain")
-        first, second = b.worker("worker-one"), b.worker("worker-two")
+        repo = b.repository("held")
+        # The revoked node is never used again; later cases keep worker one.
+        first = b.worker("worker-one" if kind == "wrong" else "worker-revoked")
+        second = b.worker("worker-two")
         task = b.task(repo, title=f"{kind} grant")
         b.start(first)
-        ctx.defer("stop worker-one", lambda: b.stop(first))
+        ctx.defer("stop " + first["name"], lambda: b.stop(first))
+        # The fixture holds this attempt open; retire the task before its node stops.
+        ctx.defer("retire the held task", lambda: b.retire_task(task))
         attempt = b.wait_running(task, first)
-        grant = b.grant(attempt)
-        altered = hs.wrong_grant(grant) if kind == "wrong" else hs.revoked_grant(grant, b.now_ms())
-        if kind == "revoked":
-            b.revoke(attempt)
-        refusal = b.deliver_grant(second, altered)
-        ctx.event("grant_refused", kind=kind, code=refusal.get("code"))
-        ctx.check(refusal.get("launched") is False, "the altered grant launches nothing")
-        ctx.check(bool(refusal.get("code")) and bool(refusal.get("diagnostic")), "the refusal is diagnosable")
+        ctx.equal(b.grant(attempt, first).get("status"), 200, "the owning node may read its grant")
+        if kind == "wrong":
+            refusals = [b.grant(attempt, second), b.grant(hs.wrong_attempt(attempt), first)]
+        else:
+            b.revoke(first)
+            refusals = [b.grant(attempt, first)]
+        for refusal in refusals:
+            ctx.event("grant_refused", kind=kind, status=refusal.get("status"), code=refusal.get("code"))
+            ctx.check(refusal.get("status") in hs.REFUSED_STATUSES, f"the {kind} grant request is refused")
+            ctx.check(bool(refusal.get("code")) and bool(refusal.get("diagnostic")), "the refusal is diagnosable")
         ctx.equal(b.attempts(task), [attempt["attempt_id"]], "no duplicate attempt")
     case.__name__ = kind + "_grant"
     return case
@@ -147,21 +171,28 @@ def failed_handoff(ctx):
     b.start(first)
     ctx.defer("stop worker-one", lambda: b.stop(first))
     attempt = b.wait_running(task, first)
-    candidate = b.checkpoint(attempt, repo.facts["edit"])
-    b.disconnect(first)
-    b.withhold_candidate(candidate)
-    ctx.defer("restore candidate", lambda: b.restore_candidate(candidate))
+    b.checkpoint(attempt, repo.facts["edit"])
+    handoff = b.graceful_stop(first, attempt)
+    ctx.equal(handoff.get("reason"), HANDOFF_REASON, "the graceful stop records a handoff")
+    # After the predecessor's result is recorded: only building the candidate fails.
+    b.withhold_candidate()
+    ctx.defer("restore candidate service", b.restore_candidate)
     b.start(second)
     ctx.defer("stop worker-two", lambda: b.stop(second))
-    diagnostic = b.wait_hold(task)
-    ctx.event("handoff_held", reason=diagnostic.get("reason"))
-    for key in ("reason", "responsible", "next_action", "last_change"):
-        ctx.check(bool(diagnostic.get(key)), f"the hold names its {key}")
-    ctx.equal(b.attempts(task), [attempt["attempt_id"]], "a failed handoff spends no extra attempt")
-    b.restore_candidate(candidate)
+    hold = b.wait_hold(task)
+    ctx.event("handoff_held", code=hold.get("code"), reason=hold.get("reason"))
+    ctx.equal(hold.get("code"), HOLD_CODE, "the successor is held with the X7b reason")
+    for key in ("reason", "service", "action", "predecessor"):
+        ctx.check(bool(hold.get(key)), f"the hold names its {key}")
+    ctx.equal(hold.get("predecessor"), attempt["attempt_id"], "the hold names the handed-off attempt")
+    ctx.equal(b.attempts(task), [attempt["attempt_id"]], "a held handoff starts no attempt from the original base")
+    b.restore_candidate()
     successor = b.wait_running(task, second)
-    ctx.equal(successor["base"], candidate["oid"], "recovery resumes the same candidate")
+    row = b.handoff(attempt)
+    ctx.equal(successor["base"], row.get("candidate_oid"), "recovery starts the successor from the candidate")
+    ctx.check(successor["base"] != attempt["base"], "the successor never starts from the original base")
     ctx.equal(len(b.attempts(task)), 2, "exactly one successor after recovery")
+    b.finish(successor)
 
 
 def record_costs(ctx, backend, task, workers):
@@ -174,12 +205,13 @@ def record_costs(ctx, backend, task, workers):
 
 CASES = [
     hs.Case("checkpoint-handoff", checkpoint_handoff, fixtures=("git", "plain-parent"),
-            description="managed checkpoint, disconnect, server restart, resume on worker two"),
+            description="graceful stop, recorded handoff, worker two continues from the successor candidate"),
     hs.Case("interrupted-publication", interrupted_publication, fixtures=("git", "plain-parent"),
-            description="interrupted protected delivery settles once and unblocks a dependent"),
+            description="blocked upstream, result.publication.reconcile settles once, dependent picked up"),
     hs.Case("wrong-grant", refused_grant("wrong"), fixtures=("git", "plain-parent")),
     hs.Case("revoked-grant", refused_grant("revoked"), fixtures=("git", "plain-parent")),
-    hs.Case("failed-handoff", failed_handoff, fixtures=("git", "plain-parent")),
+    hs.Case("failed-handoff", failed_handoff, fixtures=("git", "plain-parent"),
+            description="candidate not ready: held with the X7b reason, then one successor from the candidate"),
 ]
 
 
@@ -194,58 +226,30 @@ def common_fixtures():
 
 def image_fixtures(env):
     """What the image backend needs before it creates anything."""
-    import re
-
-    def pinned(variable, what):
-        def check():
-            value = env.get(variable, "")
-            if not value:
-                return f"set {variable} to the digest-pinned {what}"
-            if not re.fullmatch(DIGEST_PINNED, value):
-                return f"{variable} must be digest-pinned"
-            return None
-        return check
-
     def tool(name):
         return lambda: None if shutil.which(name) else f"{name} is not on PATH"
 
     def sandbox():
-        path = env.get("AQ_HANDOFF_SANDBOX_SOCKET", "/run/aq-sandbox/podman.sock")
-        return None if os.path.exists(path) else f"no dedicated sandbox daemon socket at {path} (scripts/ci-sandbox-socket)"
+        path = env.get("AQ_SANDBOX_SOCKET")
+        if not path:
+            return "AQ_SANDBOX_SOCKET is unset (start the dedicated rootless daemon: scripts/ci-sandbox-socket)"
+        return None if os.path.exists(path) else f"no sandbox daemon socket at {path}"
+
+    def inputs():
+        for name in ("Dockerfile.worker", "vendor/worker-candidate.json", "vendor/aq-worker-source.tar.gz",
+                     "scripts/handoff-fixture-agent.py", "compose.yaml", "compose.dev.yaml"):
+            if not (hs.ROOT / name).is_file():
+                return f"{name} is missing"
+        return None
 
     return {
         "docker": hs.Fixture("docker", tool("docker")),
         "sandbox-socket": hs.Fixture("sandbox-socket", sandbox),
-        # A runtime that executes `aq-worker run-native` with a deterministic
-        # agent: worker, session host, agent client, tmux and the harness
-        # executable built from the vendored worker candidate.
-        "native-runtime-image": hs.Fixture("native-runtime-image",
-                                           pinned("AQ_HANDOFF_NATIVE_RUNTIME_IMAGE", "packaged native worker runtime")),
-        "sandbox-template-image": hs.Fixture("sandbox-template-image",
-                                             pinned("AQ_HANDOFF_TEMPLATE_IMAGE", "admitted sandbox template")),
+        "runtime-inputs": hs.Fixture("runtime-inputs", inputs),
     }
 
 
-IMAGE_FIXTURE_NAMES = ("docker", "sandbox-socket", "native-runtime-image", "sandbox-template-image")
-
-
-class ImageBackend:
-    """Disposable PostgreSQL, Graph, aq-git and server images with two run-native workers.
-
-    Preflight names every missing prerequisite. The product build does not
-    package a native runtime yet, so setup refuses rather than substituting the
-    legacy run-execution harness, which cannot validate this path."""
-    kind = "images"
-
-    def setup(self, defer):
-        raise hs.ScenarioError("the image backend requires a packaged native runtime; "
-                               "the product build provides none (see scripts/handoff-smoke.py)")
-
-    def identities(self):
-        return {}
-
-    def diagnostics(self, case):
-        return {}
+IMAGE_FIXTURE_NAMES = ("docker", "sandbox-socket", "runtime-inputs")
 
 
 def main(argv=None, backend=None, fixtures=None, cases=None):
@@ -261,13 +265,14 @@ def main(argv=None, backend=None, fixtures=None, cases=None):
         for case in cases:
             print(case.name + ("" if case.required else " (optional)"))
         return 0
+    evidence = args.evidence_dir or Path(tempfile.mkdtemp(prefix="aq-handoff-evidence-"))
     if backend is None:
-        backend = ImageBackend()
+        import handoff_stack
+        backend = handoff_stack.ImageBackend(evidence_dir=evidence)
         registered = {**common_fixtures(), **image_fixtures(os.environ)}
         cases = [hs.Case(c.name, c.run, c.required, (*IMAGE_FIXTURE_NAMES, *c.fixtures), c.description) for c in cases]
     else:
         registered = fixtures if fixtures is not None else common_fixtures()
-    evidence = args.evidence_dir or Path(tempfile.mkdtemp(prefix="aq-handoff-evidence-"))
     runner = hs.Runner(cases, registered, backend, evidence, require_all=args.require_all, argv=argv)
     status = runner.run(args.case)
     record = runner.record

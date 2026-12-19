@@ -57,7 +57,7 @@ REQUIRED_MEMBERS = (
 CONTEXT_FILES = (
     DOCKERFILE, ARCHIVE, SHA_FILE, CANDIDATE, "vendor/git-candidate.json",
     "vendor/aq-git-0.2.0/git-2.56.0.tar.xz", "scripts/worker-init-volumes.sh",
-    "scripts/checkpoint-runtime-probe.py",
+    "scripts/checkpoint-runtime-probe.py", "scripts/handoff-fixture-agent.py",
 )
 TARGETS = ("checkpoint-runtime", "checkpoint-template")
 # Product targets this preflight must leave untouched.
