@@ -69,6 +69,11 @@ impl Plan {
                 }
             }
         } else {
+            // A registered aq-git always yields an asset scope; its absence
+            // there is a stale plan, never a reason to ask a legacy command.
+            if registered::available(state).await {
+                return Err(stale());
+            }
             let request = serde_json::to_value(descriptor).map_err(|_| AppError::Internal)?;
             let failure = lfs::check(command_socket(state)?, identity(descriptor), request)
                 .await
@@ -228,10 +233,14 @@ pub(in super::super) async fn transfer(
     // An object outside the checkout's manifest is served only when a
     // retained checkpoint receipt of this task names it for a range ending
     // at (or before) this checkout: a reverted intermediate revision of the
-    // retained history, read from central custody alone.
-    let retained = match entry {
-        Some(_) => None,
-        None => Some(
+    // retained history, read from central custody alone. That range read is
+    // a legacy peer exchange; a registered aq-git serves only the exact
+    // revision its handle retains.
+    let scope = plan.asset_scopes.get(&repository);
+    let retained = match (entry, scope) {
+        (Some(_), _) => None,
+        (None, Some(_)) => return Err(unauthorized()),
+        (None, None) => Some(
             retained_range(&state, attempt, descriptor, &sha256, request.size)
                 .await?
                 .ok_or_else(unauthorized)?,
@@ -245,7 +254,7 @@ pub(in super::super) async fn transfer(
     if current(&state, &node, attempt).await? != plan {
         return Err(stale());
     }
-    let registered = match (entry, plan.asset_scopes.get(&repository)) {
+    let registered = match (entry, scope) {
         (Some(entry), Some(scope)) => Some(
             registered::open_object(&state, descriptor, scope, Some(attempt), entry)
                 .await

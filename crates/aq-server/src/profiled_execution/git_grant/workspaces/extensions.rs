@@ -12,7 +12,7 @@ pub(crate) const SUBMODULE: &str = "submodule_v1";
 const CHUNK: u64 = 32768;
 pub(crate) mod checkpoint;
 mod objects;
-mod registered;
+pub(crate) mod registered;
 mod returned;
 use crate::source_retention::profiled_base::workspace::children as custody;
 use objects::SourceBytes;
@@ -159,6 +159,12 @@ struct Child {
 pub(crate) struct AssetScope {
     handle: Uuid,
     inventory_sha256: String,
+}
+impl AssetScope {
+    /// The live retention handle that authorizes reads of this revision.
+    pub(crate) fn handle(&self) -> Uuid {
+        self.handle
+    }
 }
 
 #[derive(Deserialize, Serialize)]
