@@ -580,6 +580,111 @@ async fn a_handoff_successor_refused_on_every_poll_is_held_once_stuck_not_before
     assert_eq!(rows[0].3.as_deref(), Some("task_closed"), "{rows:?}");
 }
 
+/// X7b: the successor of a handoff whose saved checkpoint is not yet confirmed is held with its
+/// reason, responsible service, next action and last change in the work view. No attempt
+/// starts and nothing is exported from the original base. Once the saved source is confirmed
+/// the next poll starts the successor from the handoff candidate, exactly once: later polls
+/// add no attempt and no second candidate operation.
+#[tokio::test]
+async fn a_handoff_successor_is_held_until_its_candidate_is_ready_then_starts_once() {
+    let (c, predecessor) = handed_off().await;
+    let pool = &c.env.env.pool;
+    let task = c.env.lineage.task_id;
+    let count = |sql: &'static str| async move {
+        sqlx::query_scalar::<_, i64>(sql)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    };
+    let transfer = |state: &'static str| async move {
+        let moved = sqlx::query("UPDATE source_transfers SET state=$2 WHERE attempt_id=$1")
+            .bind(predecessor)
+            .bind(state)
+            .execute(pool)
+            .await
+            .unwrap();
+        assert_eq!(moved.rows_affected(), 1);
+    };
+    const ATTEMPTS: &str = "SELECT count(*) FROM execution_attempts";
+    const EXPORTS: &str = "SELECT count(*) FROM profiled_source_exports";
+    const CANDIDATES: &str =
+        "SELECT count(*) FROM delivery_intents WHERE operation='candidate.create'";
+    // The worker's checkpoint upload is not centrally confirmed yet.
+    transfer("import_pending").await;
+    let exports = count(EXPORTS).await;
+    refused_poll(&c).await;
+    assert_eq!(count(ATTEMPTS).await, 1, "no attempt is spent");
+    assert_eq!(
+        count(EXPORTS).await,
+        exports,
+        "nothing from the original base"
+    );
+    assert_eq!(count(CANDIDATES).await, 0);
+    let hold = |readiness: &Value| {
+        assert_eq!(readiness["state"], "held", "{readiness}");
+        (readiness["reasons"].as_array().unwrap().iter())
+            .find(|r| r["code"] == "handoff_candidate_not_ready")
+            .cloned()
+            .unwrap_or_else(|| panic!("{readiness}"))
+    };
+    let held = hold(&super::holds::work(&c, task).await);
+    assert_eq!(held["predecessor"], json!(predecessor), "{held}");
+    assert_eq!(held["reason"], "saved_source_unconfirmed", "{held}");
+    assert!(
+        held["service"]
+            .as_str()
+            .unwrap()
+            .contains("source retention"),
+        "{held}"
+    );
+    assert!(!held["action"].as_str().unwrap().is_empty(), "{held}");
+    let changed = held["recorded_at_ms"].as_i64().expect("the last change");
+    assert!(changed > 0, "{held}");
+    // Repeated reconciliation of the unchanged hold keeps it, and its last change, as it was.
+    refused_poll(&c).await;
+    let again = hold(&super::holds::work(&c, task).await);
+    assert_eq!(again, held);
+    assert_eq!(count(ATTEMPTS).await, 1);
+    assert_eq!(count(EXPORTS).await, exports);
+
+    // The saved source is confirmed: the successor starts from the candidate.
+    transfer("retained").await;
+    let (status, body) = native_offer::poll_offered(&c).await;
+    assert_eq!(status, 200, "{body}");
+    let successor = sole_offer(&body);
+    let attempt = successor.offered.offer.binding.attempt_id;
+    assert_ne!(attempt, predecessor);
+    let (_, request) = export_of(&c, attempt).await;
+    assert_eq!(request["base"]["hex"], HANDOFF_CANDIDATE, "{request}");
+    assert_eq!(
+        request["source_retention_handle"],
+        json!(handoff::candidate_operation(predecessor))
+    );
+    let holds: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM task_offer_refusals WHERE task_id=$1")
+            .bind(task)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(holds, 0, "the hold is released");
+    // Later polls start nothing more for the task: at most they redeliver the
+    // successor's own published offer.
+    for _ in 0..2 {
+        let (status, body) = native_offer::poll(&c).await;
+        assert_eq!(status, 200, "{body}");
+        let ControlReply::Poll(page) = decode_reply(&serde_json::to_vec(&body).unwrap()).unwrap()
+        else {
+            panic!("{body}")
+        };
+        for offer in &page.offers {
+            assert_eq!(offer.offered.offer.binding.attempt_id, attempt);
+        }
+        native_offer::assembled(&c).await;
+    }
+    assert_eq!(count(ATTEMPTS).await, 2, "exactly one successor");
+    assert_eq!(count(CANDIDATES).await, 1, "one candidate operation");
+}
+
 async fn workspace_poll(c: &Case) -> Value {
     workspace_poll_with_history(c, false).await
 }

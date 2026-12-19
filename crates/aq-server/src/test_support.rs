@@ -81,6 +81,59 @@ pub async fn lfs_retain_inventories(
     plan.retain_inventories(state, attempt).await
 }
 
+/// Git LFS L9d: the shared preparation AQ runs before a first export or a
+/// grant. `reference` is the allowed upstream ref, or `None` for local
+/// custody only. Returns the exact refusal text on failure.
+#[cfg(feature = "test-support")]
+pub async fn lfs_prepare(
+    state: &crate::AppState,
+    repository: (Uuid, u64),
+    head: &str,
+    handle: Uuid,
+    operation: Uuid,
+    reference: Option<&str>,
+) -> Result<(), String> {
+    use crate::profiled_execution::git_grant::workspaces::extensions::registered;
+    registered::prepare(
+        state,
+        registered::Custody {
+            repo: aq_delivery::source_checks::Repository {
+                id: repository.0,
+                generation: repository.1,
+            },
+            head,
+            handle,
+            operation,
+            upstream: reference.map_or(registered::Upstream::Local, registered::Upstream::Ref),
+        },
+    )
+    .await
+    .map_err(|error| match error {
+        crate::error::AppError::WorkspaceSource(detail) => detail,
+        other => format!("{other:?}"),
+    })
+}
+
+/// One `lfs.fetch` exactly as preparation sends it, with a caller-chosen
+/// inventory digest: the aq-git error code on refusal.
+#[cfg(feature = "test-support")]
+pub async fn lfs_fetch_inventory(
+    state: &crate::AppState,
+    repository: (Uuid, u64),
+    head: &str,
+    handle: Uuid,
+    inventory_sha256: &str,
+) -> Result<(), String> {
+    crate::profiled_execution::git_grant::workspaces::extensions::registered::fetch_with_inventory(
+        state,
+        repository,
+        head,
+        handle,
+        inventory_sha256,
+    )
+    .await
+}
+
 /// One central LFS release pass of the source-retention sweep.
 #[cfg(feature = "test-support")]
 pub async fn lfs_collect(state: &crate::AppState) -> Result<usize, crate::error::AppError> {

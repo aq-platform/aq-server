@@ -491,6 +491,14 @@ impl Child {
         }
     }
 
+    /// Keep an exact source refusal (for example a Git LFS cause) and
+    /// report any other custody failure as unavailable child custody.
+    pub(crate) fn custody_refused(&self, error: AppError) -> AppError {
+        match error {
+            AppError::WorkspaceSource(_) => error,
+            _ => self.retention_unavailable(),
+        }
+    }
     pub(crate) fn retention_unavailable(&self) -> AppError {
         AppError::WorkspaceSource(format!(
             "Repository {} revision {}, path {:?}: aq-git could not verify exact child source custody. Restore the retained child revision and its assets in the registered child repository and recheck.",
