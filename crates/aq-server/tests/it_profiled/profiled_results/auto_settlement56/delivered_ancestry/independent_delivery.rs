@@ -23,9 +23,13 @@ struct Case {
 
 impl Case {
     async fn new() -> Self {
+        Box::pin(Self::with(transport::ProcessOutcome::Failed)).await
+    }
+
+    async fn with(outcome: transport::ProcessOutcome) -> Self {
         let mut held = Box::pin(granted_profiled(
             fixture().await,
-            transport::ProcessOutcome::Failed,
+            outcome,
             Some(read_only_profile()),
         ))
         .await;
@@ -973,4 +977,98 @@ async fn independent_delivery_refuses_stale_unrelated_or_gated_evidence() {
     )
     .await;
     assert!(env.holds_task().await);
+}
+
+/// Task f1f50943, the M8 shape: a successful result's own pull request never
+/// merged. A repair pull request carried the change to protected main with
+/// rewritten commits, and the task's acceptance criteria changed meanwhile.
+/// The supervisor re-pins the decision at the current task version with a
+/// recorded reason, and the guarded Graph completion expects that version.
+#[tokio::test]
+async fn a_repair_merge_after_an_acceptance_change_settles_by_explicit_repin() {
+    let c = Box::pin(Case::with(transport::ProcessOutcome::Success)).await;
+    let env = &c.held.env;
+    super::super::replacement::seed_agent_binding(env, &read_only_profile()).await;
+    env.recovery.cas.store(true, Ordering::SeqCst);
+    // The repair rewrote the commits: main carries DELIVERED, not the retained head.
+    assert_ne!(c.held.head, DELIVERED);
+    let pinned = c.show().await["basis"].clone();
+    assert!(pinned.get("acceptance_basis").is_none(), "{pinned}");
+    let pinned_version = pinned["task_version"].as_u64().unwrap();
+    // An unchanged basis takes no re-pin.
+    let mut unneeded = c.decision(&pinned);
+    unneeded["repin_reason"] = json!("Nothing changed.");
+    c.refuses(unneeded, "repin_reason applies only").await;
+
+    let criteria = "1. The M8 change is on protected main.\n2. CI is green on main.";
+    env.recovery.edit_task(|node| {
+        node["acceptance_criteria"] = json!(criteria);
+        node["content_revision"] = json!(node["content_revision"].as_u64().unwrap() + 1);
+    });
+    let shown = c.show().await;
+    let basis = &shown["basis"];
+    let repin = &basis["acceptance_basis"];
+    assert_eq!(repin["kind"], "repinned_to_current_task_version", "{shown}");
+    assert_eq!(repin["pinned_task"]["version"], pinned_version);
+    assert_eq!(
+        repin["pinned_acceptance_criteria"],
+        pinned["acceptance_criteria"]
+    );
+    assert_eq!(basis["task_version"], pinned_version + 1);
+    assert_eq!(repin["task"]["version"], basis["task_version"]);
+    assert_eq!(
+        basis["acceptance_criteria"],
+        json!([{"id":"authorized-task-text-1","text":criteria}])
+    );
+    assert!(repin["action"].as_str().unwrap().contains("repin_reason"));
+    assert_eq!(c.decisions().await, 0, "show records nothing");
+
+    // Without a reason the changed basis is refused with the next step.
+    let decision = c.decision(basis);
+    for reason in ["pinned acceptance basis changed", "repin_reason"] {
+        c.refuses(decision.clone(), reason).await;
+    }
+    let mut decided = decision;
+    decided["repin_reason"] = json!(
+        "Repair PR #950 carried the M8 change after its migration repair; each current criterion holds on protected main."
+    );
+    let mut stale = decided.clone();
+    stale["task_version"] = json!(pinned_version);
+    c.refuses(stale, "read result.delivery.independent.show again")
+        .await;
+
+    let (status, accepted) = c.call(Some(decided.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{accepted}");
+    let receipt = &accepted["receipt"];
+    let recorded = &receipt["task"]["acceptance_basis"];
+    assert_eq!(recorded["reason"], decided["repin_reason"]);
+    assert_eq!(recorded["pinned_task"]["version"], pinned_version);
+    assert_eq!(
+        recorded["acceptance_criteria"],
+        basis["acceptance_criteria"]
+    );
+    assert!(recorded.get("action").is_none(), "{recorded}");
+    assert_eq!(
+        receipt["task"]["expected"]["version"],
+        basis["task_version"]
+    );
+    assert_eq!(receipt["original"]["outcome"], "success");
+    assert_eq!(receipt["provenance"]["delivered_head"], DELIVERED);
+    assert_eq!(receipt["acceptance"], decided["acceptance"]);
+    assert_eq!(accepted["settlement"]["disposition"], "confirmed");
+    assert!(!env.holds_task().await);
+    {
+        let bodies = env.bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(
+            bodies[0]["operations"],
+            json!([{"op":"update_node","id":c.task,"expected_version":basis["task_version"],
+                "patch":{"task_state":"completed"}}])
+        );
+    }
+    let (status, replayed) = c.call(Some(decided)).await;
+    assert_eq!(status, StatusCode::OK, "{replayed}");
+    assert_eq!(replayed, accepted);
+    assert_eq!(c.decisions().await, 1);
+    assert_eq!(env.writes.load(Ordering::SeqCst), 1);
 }

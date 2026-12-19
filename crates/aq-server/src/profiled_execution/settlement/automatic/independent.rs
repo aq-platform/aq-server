@@ -10,6 +10,7 @@
 //! restart and a delivery playbook's `work.complete` all drive the same
 //! frozen intent ([`drive`]); none of them prepares a second one.
 use super::*;
+use aq_admission::{TaskRevision, outcome::Criterion};
 use aq_delivery::{
     commands::{GitTarget, onboarded_target},
     github::GitHubApp,
@@ -47,6 +48,12 @@ pub(crate) struct Decision {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub reviewed_paths: BTreeMap<String, String>,
     pub reason: String,
+    /// Why the work fulfills the task's current content after its acceptance
+    /// basis changed since the attempt was pinned. Required exactly when
+    /// `result.delivery.independent.show` reports a re-pin; omitted from the
+    /// request digest otherwise, so earlier decisions replay unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repin_reason: Option<String>,
 }
 
 impl Decision {
@@ -68,6 +75,10 @@ impl Decision {
             || self.acceptance.is_empty()
             || self.acceptance.len() > 32
             || self.reviewed_paths.values().any(|text| !has_evidence(text))
+            || self
+                .repin_reason
+                .as_deref()
+                .is_some_and(|text| !has_evidence(text))
         {
             return Err(AppError::BadRequest(
                 "a fresh operation ID, the exact attempt and generation, the task version, three exact commit IDs, executed CI commands, criterion evidence and a reason are required".into(),
@@ -357,8 +368,7 @@ async fn prior(tx: &mut PgConnection, report: Uuid, request: &str) -> Result<Opt
     Ok(receipt)
 }
 
-fn validate_acceptance(r: &results::RecordedResult, d: &Decision) -> Result<()> {
-    let criteria = &r.outcome.acceptance_criteria;
+fn validate_acceptance(criteria: &[Criterion], d: &Decision) -> Result<()> {
     if criteria.len() != d.acceptance.len()
         || !criteria.iter().all(|c| {
             d.acceptance
@@ -371,6 +381,101 @@ fn validate_acceptance(r: &results::RecordedResult, d: &Decision) -> Result<()> 
         ));
     }
     Ok(())
+}
+
+/// The task revision and criteria an independent decision is judged at.
+/// `repin` is set when the task's content changed since the attempt was
+/// pinned: the decision must then judge the current criteria and say why
+/// (`repin_reason`), and the completion expects exactly that revision.
+struct Judged {
+    revision: TaskRevision,
+    criteria: Vec<Criterion>,
+    repin: Option<Value>,
+}
+
+const REPIN_ROUTE: &str = "read result.delivery.independent.show again, judge each current acceptance criterion and accept with its task_version and a repin_reason";
+
+/// Observe the task outside all locks. A metadata-only edit rebases on the
+/// current version as before. A content edit of the same active task is an
+/// explicit re-pin at the current version, never a dead end.
+async fn observe_judged(state: &AppState, r: &results::RecordedResult) -> Result<Judged> {
+    let runtime = state.agent_access.as_deref().ok_or_else(unavailable)?;
+    let pinned = &r.spec.task;
+    let current = runtime
+        .scheduling_context_latest(pinned, state)
+        .await
+        .map_err(|_| unavailable())?;
+    let unchanged = |revision: TaskRevision| Judged {
+        revision,
+        criteria: r.outcome.acceptance_criteria.clone(),
+        repin: None,
+    };
+    if current.revision == *pinned {
+        return Ok(unchanged(current.revision));
+    }
+    let mut tx = state.store.pool.begin().await.map_err(db)?;
+    let original = rebase::retained_context(&mut tx, r).await;
+    tx.rollback().await.map_err(db)?;
+    if let Some(revision) = original
+        .and_then(|original| aq_profiled_state::task_content::rebased(pinned, &original, &current))
+    {
+        return Ok(unchanged(revision));
+    }
+    let now = &current.revision;
+    let node = &current.context["node"];
+    if (now.workspace_id, now.task_id) != (pinned.workspace_id, pinned.task_id)
+        || now.version <= pinned.version
+        || now.content_revision < pinned.content_revision
+        || current.truncated
+        || current.context["truncated"] != false
+        || node["version"] != json!(now.version)
+        || node["content_revision"] != json!(now.content_revision)
+    {
+        return Err(refused(
+            "the task's pinned acceptance basis changed and its current revision cannot be read completely; retry result.delivery.independent.show",
+        ));
+    }
+    let criteria = crate::profiled_execution::producer::task_criteria(node).map_err(|why| {
+        refused(&format!(
+            "the task's pinned acceptance basis changed and its current criteria are unusable ({why}); edit the task's acceptance criteria"
+        ))
+    })?;
+    let repin = json!({"kind":"repinned_to_current_task_version",
+        "pinned_task":pinned,"task":now,
+        "pinned_acceptance_criteria":r.outcome.acceptance_criteria,
+        "acceptance_criteria":criteria,
+        "action":REPIN_ROUTE});
+    Ok(Judged {
+        revision: now.clone(),
+        criteria,
+        repin: Some(repin),
+    })
+}
+
+/// The decision names the judged basis: a re-pin needs its reason, an
+/// unchanged basis refuses one, and the task version is the judged one.
+fn check_judged(judged: &Judged, d: &Decision) -> Result<()> {
+    match (&judged.repin, &d.repin_reason) {
+        (Some(repin), None) => {
+            return Err(refused(&format!(
+                "the task's pinned acceptance basis changed (version {} to {}); {REPIN_ROUTE}",
+                repin["pinned_task"]["version"], judged.revision.version
+            )));
+        }
+        (None, Some(_)) => {
+            return Err(AppError::BadRequest(
+                "repin_reason applies only when result.delivery.independent.show reports a changed acceptance basis; omit it".into(),
+            ));
+        }
+        _ => {}
+    }
+    if judged.revision.version != d.task_version {
+        return Err(refused(&format!(
+            "task_version {} is not the task's current version {}; read result.delivery.independent.show again",
+            d.task_version, judged.revision.version
+        )));
+    }
+    validate_acceptance(&judged.criteria, d)
 }
 
 async fn fence_actor(
@@ -406,18 +511,22 @@ pub(crate) async fn show(state: &AppState, s: &Subject<'_>, supervisor: bool) ->
         .effects_quiescent;
     // Read-only: an effect reconciliation is kept only by the decision.
     tx.rollback().await.map_err(db)?;
-    let task = observe_reviewed_overlap_task(state, &r).await?;
+    let judged = observe_judged(state, &r).await?;
     let b = &r.report.binding;
-    Ok(json!({"basis":{
+    let mut shown = json!({"basis":{
         "project_id":s.project,"report_id":s.report,"revision":s.revision,
         "repository_id":frozen.main.repository_id,"binding_generation":frozen.main.binding_generation,
         "attempt_id":b.attempt_id,"assignment_generation":b.assignment_generation,
-        "task_id":r.spec.task.task_id,"task_version":task.version,
+        "task_id":r.spec.task.task_id,"task_version":judged.revision.version,
         "original_outcome":r.report.outcome,"source_receipt_ids":r.report.source_receipt_ids,
         "reference":frozen.main.reference,"published_head":frozen.main.head,
         "effects_quiescent":quiescent,"review_requirement":r.outcome.review,
-        "acceptance_criteria":r.outcome.acceptance_criteria,
-    }}))
+        "acceptance_criteria":judged.criteria,
+    }});
+    if let Some(repin) = judged.repin {
+        shown["basis"]["acceptance_basis"] = repin;
+    }
+    Ok(shown)
 }
 
 /// `result.delivery.independent.accept`: verify, record the decision and the
@@ -447,7 +556,6 @@ pub(crate) async fn accept(
         return replay(state, s.report, receipt).await;
     }
     eligible_locked(state, &mut tx, &r, s, Some(d), supervisor).await?;
-    validate_acceptance(&r, d)?;
     let frozen = freeze(state, &mut tx, &r).await?;
     tx.rollback().await.map_err(db)?;
     if frozen.main.head != d.published_head {
@@ -470,13 +578,9 @@ pub(crate) async fn accept(
     )
     .await?
     .map_err(|(reason, detail)| refused(&format!("{reason}: {detail}")))?;
-    let observed = observe_reviewed_overlap_task(state, &r).await?;
-    if observed.version != d.task_version {
-        return Err(refused(&format!(
-            "task_version {} is not the task's current version {}",
-            d.task_version, observed.version
-        )));
-    }
+    let judged = observe_judged(state, &r).await?;
+    check_judged(&judged, d)?;
+    let observed = judged.revision.clone();
     let required_ci = verify_ci(state, &frozen).await?;
 
     let mut tx = begin_waiting(state).await?;
@@ -561,6 +665,14 @@ pub(crate) async fn accept(
         "recorded_at_ms":time});
     if let Some(proof) = checkout {
         receipt["original"]["retained_checkout"] = proof;
+    }
+    if let (Some(mut repin), Some(why)) = (judged.repin, &d.repin_reason) {
+        repin["reason"] = json!(why);
+        repin
+            .as_object_mut()
+            .ok_or(AppError::Internal)?
+            .remove("action");
+        receipt["task"]["acceptance_basis"] = repin;
     }
     let inserted = sqlx::query(
         "INSERT INTO independent_delivery_decisions(report_id,attempt_id,task_id,operation_id,

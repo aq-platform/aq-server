@@ -167,6 +167,15 @@ pub struct LfsPeer {
     pub lose_upload_reply: std::sync::atomic::AtomicBool,
     /// Fail the next release after central deletion, before its reply.
     pub lose_release_reply: std::sync::atomic::AtomicBool,
+    /// Objects the repository's central credential profile may not read.
+    pub denied: Mutex<std::collections::BTreeSet<String>>,
+    /// The central binding moved on: every LFS read or upload refuses with
+    /// `binding_generation_mismatch`.
+    pub wrong_generation: std::sync::atomic::AtomicBool,
+    /// The upstream is unreachable: only verified central copies serve.
+    pub upstream_offline: std::sync::atomic::AtomicBool,
+    /// Upstream objects by SHA-256 besides the fixture asset.
+    pub upstream: Mutex<BTreeMap<String, Vec<u8>>>,
 }
 
 pub fn lfs_fixture_bytes() -> Vec<u8> {
@@ -219,38 +228,135 @@ pub fn lfs_range(bare: &Path, base: &str, head: &str) -> Option<BTreeMap<String,
 }
 
 impl LfsPeer {
-    fn answer(&self, request: &Value) -> (Value, Option<Vec<u8>>) {
+    /// Verified central bytes of `sha` in `repo`, else (upstream online) the
+    /// upstream copy; the cause when neither serves.
+    fn central(&self, repo: &str, sha: &str, upstream: bool) -> Result<Vec<u8>, &'static str> {
+        if self.denied.lock().unwrap().contains(sha) {
+            return Err("denied");
+        }
+        if let Some(bytes) = self.store.lock().unwrap().get(&(repo.into(), sha.into())) {
+            return if Digest::of(bytes).as_str() == sha {
+                Ok(bytes.clone())
+            } else {
+                Err("corrupt")
+            };
+        }
+        if !upstream || self.upstream_offline.load(Ordering::SeqCst) {
+            return Err("missing");
+        }
+        let fixture = lfs_fixture_bytes();
+        if Digest::of(&fixture).as_str() == sha {
+            return Ok(fixture);
+        }
+        self.upstream
+            .lock()
+            .unwrap()
+            .get(sha)
+            .cloned()
+            .ok_or("missing")
+    }
+
+    /// Why a range object is not verified centrally, if it is not.
+    pub fn coverage_cause(&self, repo: &str, sha: &str) -> Option<&'static str> {
+        self.central(repo, sha, false).err()
+    }
+
+    fn generation_refused(&self) -> Option<Value> {
+        self.wrong_generation.load(Ordering::SeqCst).then(|| {
+            json!({"refused":{"code":"binding_generation_mismatch","message":"the repository binding changed","details":{},"retry":"refresh_inputs"}})
+        })
+    }
+
+    fn answer(
+        &self,
+        request: &Value,
+        root: &Path,
+        manifests: &BTreeMap<String, Vec<u8>>,
+    ) -> (Value, Option<Vec<u8>>) {
+        if let Some(refused) = self.generation_refused() {
+            return (refused, None);
+        }
         let params = &request["params"];
+        let repo = request["repository_id"].as_str().unwrap().to_owned();
+        let fault = *self.fault.lock().unwrap();
+        let upstream = fault.filter(|f| matches!(*f, "missing" | "denied" | "corrupt"));
+        let fixture = lfs_fixture_bytes();
+        let fixture_digest = aq_admission::Digest::of(&fixture);
+        if let Some(checkpoint) = params.get("checkpoint") {
+            // A retained range read: only an object of that exact range, and
+            // only from verified central custody.
+            assert_eq!(request["operation"], "source.lfs_object");
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            let bare = root.join("git-http-repositories").join(&repo);
+            let sha = params["sha256"].as_str().unwrap();
+            let range = lfs_range(
+                &bare,
+                checkpoint["base"].as_str().unwrap(),
+                checkpoint["head"].as_str().unwrap(),
+            );
+            if range.as_ref().and_then(|r| r.get(sha)) != params["size"].as_u64().as_ref() {
+                return (
+                    json!({"refused":{"code":"not_found","message":"object outside the range","details":{},"retry":"manual"}}),
+                    None,
+                );
+            }
+            let header = json!({"checkpoint":checkpoint,"sha256":sha,"size":params["size"]});
+            return match self.central(&repo, sha, false) {
+                Ok(bytes) => (header, Some(bytes)),
+                Err(cause) => {
+                    let mut header = header;
+                    header["failure"] = json!(cause);
+                    (header, None)
+                }
+            };
+        }
         let descriptor = &params["descriptor"];
         assert_eq!(descriptor["repository_id"], request["repository_id"]);
         assert_eq!(
             descriptor["binding_generation"],
             request["expected_binding_generation"]
         );
-        let fault = *self.fault.lock().unwrap();
-        let upstream = fault.filter(|f| matches!(*f, "missing" | "denied" | "corrupt"));
-        let mut data = lfs_fixture_bytes();
-        let digest = aq_admission::Digest::of(&data);
-        let size = data.len();
         if request["operation"] == "source.lfs_check" {
-            let failure = upstream.map(|cause| json!({"sha256":digest,"size":size,"cause":cause}));
+            let failure = upstream
+                .map(|cause| json!({"sha256":fixture_digest,"size":fixture.len(),"cause":cause}))
+                .or_else(|| {
+                    let bytes = manifests.get(descriptor["manifest_sha256"].as_str()?)?;
+                    let manifest: Value = serde_json::from_slice(bytes).ok()?;
+                    let mut seen = std::collections::BTreeSet::new();
+                    manifest["entries"].as_array()?.iter().find_map(|e| {
+                        let sha = e["sha256"].as_str()?;
+                        // Each distinct object is verified once.
+                        if !seen.insert(sha.to_owned()) {
+                            return None;
+                        }
+                        let cause = self.central(&repo, sha, true).err()?;
+                        Some(json!({"sha256":sha,"size":e["size"],"cause":cause}))
+                    })
+                });
             return (
                 json!({"descriptor":descriptor,"available":failure.is_none(),"failure":failure}),
                 None,
             );
         }
         self.reads.fetch_add(1, Ordering::SeqCst);
-        assert_eq!(params["sha256"], json!(digest));
-        assert_eq!(params["size"], size);
-        let response =
-            json!({"descriptor":descriptor,"sha256":digest,"size":size,"failure":upstream});
+        let sha = params["sha256"].as_str().unwrap();
+        let size = params["size"].as_u64().unwrap();
+        let (mut data, failure) = match upstream {
+            Some(cause) => (fixture, Some(cause)),
+            None => match self.central(&repo, sha, true) {
+                Ok(bytes) => (bytes, None),
+                Err(cause) => (Vec::new(), Some(cause)),
+            },
+        };
+        let response = json!({"descriptor":descriptor,"sha256":sha,"size":size,"failure":failure});
+        let len = data.len();
         match fault {
-            Some("interrupted") => data.truncate(size / 2),
-            Some("changed") => data[size - 1] ^= 1,
+            Some("interrupted") => data.truncate(len / 2),
+            Some("changed") => data[len - 1] ^= 1,
             Some("overlong") => data.push(0),
             _ => {}
         }
-        (response, upstream.is_none().then_some(data))
+        (response, failure.is_none().then_some(data))
     }
 }
 impl Drop for Case {
@@ -898,7 +1004,8 @@ async fn setup_with(
                 json!({"descriptor":descriptor,"offset":offset,"bytes":bytes.get(offset..(offset+count).min(bytes.len())).unwrap_or_default()})
             },
             "source.lfs_check" | "source.lfs_object" => {
-                let (reply, object) = lfs.answer(&r);
+                let manifests = manifests.lock().unwrap().clone();
+                let (reply, object) = lfs.answer(&r, &root, &manifests);
                 raw = object;
                 reply
             }
@@ -992,6 +1099,10 @@ async fn setup_with(
                 assert!(matches!(status.code(), Some(0 | 1)));
                 json!({"contains":status.success(),"semantics":"strict_commit_ancestry_v1"})
             }
+            "source.lfs_checkpoint" | "source.lfs_checkpoint_put" if lfs.wrong_generation.load(Ordering::SeqCst) => {
+                lfs.requests.lock().unwrap().push(r.clone());
+                lfs.generation_refused().unwrap()
+            }
             "source.lfs_checkpoint" | "source.lfs_checkpoint_put" => {
                 use tokio::io::AsyncReadExt as _;
                 lfs.requests.lock().unwrap().push(r.clone());
@@ -1024,12 +1135,20 @@ async fn setup_with(
                         json!({"checkpoint":checkpoint,"object":p["object"]})
                     }
                     Some(range) => {
-                        let store = lfs.store.lock().unwrap();
                         let objects: Vec<Value> = range.iter().map(|(sha, size)| json!({"sha256":sha,"size":size})).collect();
-                        let missing: Vec<Value> = range.iter()
-                            .filter(|(sha, _)| !store.contains_key(&(repo.clone(), (*sha).clone())))
-                            .map(|(sha, size)| json!({"sha256":sha,"size":size})).collect();
-                        json!({"checkpoint":checkpoint,"missing":missing,"objects":objects})
+                        // The peer verifies every central copy: an absent one is
+                        // missing, a mismatching one corrupt, an unreadable one denied.
+                        let causes: Vec<(&String, &u64, &str)> = range.iter()
+                            .filter_map(|(sha, size)| lfs.coverage_cause(&repo, sha).map(|cause| (sha, size, cause)))
+                            .collect();
+                        let missing: Vec<Value> = causes.iter().map(|(sha, size, _)| json!({"sha256":sha,"size":size})).collect();
+                        let failures: Vec<Value> = causes.iter().filter(|(_, _, cause)| *cause != "missing")
+                            .map(|(sha, size, cause)| json!({"sha256":sha,"size":size,"cause":cause})).collect();
+                        let mut reply = json!({"checkpoint":checkpoint,"missing":missing,"objects":objects});
+                        if !failures.is_empty() {
+                            reply["failures"] = json!(failures);
+                        }
+                        reply
                     }
                 }
             }
