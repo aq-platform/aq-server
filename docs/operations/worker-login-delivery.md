@@ -385,6 +385,11 @@ receipts, a project or global supervisor with the `enqueue` scope calls
 the project from the sealed launch and slot assignment, as for diagnosis. It
 then requires a current worker hold for that slot, a cancelling unreleased
 claim, or a recorded stop with released compute and a retained task claim.
+A recorded stop with released compute is addressed by its own attempt,
+generation and boot even after another claim reuses its slot: neither the
+request nor the receipt inventory refuses it with `slot_reassigned`, and the
+new occupant is never read or changed. An unreleased claim whose slot another
+claim uses is still refused.
 Migration 254 keeps these operations in `worker_receipt_recoveries`, apart from
 the read-only diagnosis queue. The reason stays in the server audit.
 
@@ -396,7 +401,9 @@ quiescent effects. A recorded Git push can establish source custody even
 when the report has no transfer receipt IDs. Check the report and delivery
 decision. An earlier receiver failure alone gives no reason to restart the
 worker or cancel a successor. A null observation means the assignment could
-not be matched. This read grants no permission to release or retry work.
+not be matched. `slot_reassigned` in `current_attempt` reports that another
+claim now uses the original slot; it does not block recovery of a stopped,
+released attempt. This read grants no permission to release or retry work.
 
 The job goes out on the diagnostics poll only to a receiver that sends
 `X-AQ-Receiver-Version: 2` and names `receipt_recovery_v1` in
