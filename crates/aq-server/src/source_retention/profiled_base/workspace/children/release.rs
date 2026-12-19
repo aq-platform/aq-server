@@ -5,7 +5,7 @@ fn tables(_state: &AppState) -> bool {
     return _state
         .store
         .fixture_profile
-        .is_none_or(|version| version >= 314);
+        .is_none_or(|version| version >= 315);
     #[cfg(not(feature = "test-support"))]
     true
 }

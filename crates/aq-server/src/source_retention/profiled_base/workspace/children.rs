@@ -507,7 +507,7 @@ pub(crate) async fn has_dependencies(state: &AppState, parent: Parent<'_>) -> Re
     if state
         .store
         .fixture_profile
-        .is_some_and(|version| version < 314)
+        .is_some_and(|version| version < 315)
     {
         return Ok(false);
     }

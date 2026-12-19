@@ -35,4 +35,4 @@ CREATE TABLE source_child_dependencies (
 CREATE INDEX source_child_dependencies_export ON source_child_dependencies(export_id);
 CREATE INDEX source_child_dependencies_task ON source_child_dependencies(task_id);
 
-UPDATE meta SET value='314' WHERE key='state_format_version';
+UPDATE meta SET value='315' WHERE key='state_format_version';
