@@ -95,13 +95,214 @@ async fn send(h: &Harness, path: &str, bearer: &str, body: Option<Value>) -> (St
     let request = request
         .body(body.map_or(Body::empty(), |b| Body::from(b.to_string())))
         .unwrap();
-    let response = h.worker.clone().oneshot(request).await.unwrap();
+    response(&h.worker, request).await
+}
+
+async fn response(router: &Router, request: Request<Body>) -> (StatusCode, Value) {
+    let response = router.clone().oneshot(request).await.unwrap();
     let status = response.status();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     (
         status,
         serde_json::from_slice(&bytes).unwrap_or(Value::Null),
     )
+}
+
+#[tokio::test]
+async fn owner_admits_a_reviewed_prebuilt_postgres_at_an_exact_version() {
+    let h = harness().await;
+    let binding: Value = sqlx::query_scalar(
+        "UPDATE project_execution_bindings SET binding=binding||$2 WHERE project_id=$1 RETURNING binding",
+    )
+    .bind(h.project)
+    .bind(json!({"default_environment": "aq-base", "allowed_environments": ["aq-base", "postgres17-canary@2"]}))
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    h.state
+        .store
+        .invite_user(
+            "viewer@localhost",
+            aq_server::store::Role::Viewer,
+            (h.state.clock)(),
+        )
+        .await
+        .unwrap();
+    let admin = aq_server::build_admin_router(h.state.clone());
+    let owner_path = "/api/environments/admit";
+    let exact_path = "/api/environments/postgres17-canary/2";
+    let worker_path = "/v1/worker/environments";
+    let ready_path = "/v1/worker/environments/ready";
+    let call = |path: &str, email: &str, body: Option<Value>| {
+        let request = Request::builder()
+            .method(if body.is_some() { "POST" } else { "GET" })
+            .uri(path)
+            .header("x-aq-dev-email", email)
+            .header("x-aq-request", "1")
+            .header("content-type", "application/json")
+            .body(body.map_or(Body::empty(), |b| Body::from(b.to_string())))
+            .unwrap();
+        response(&admin, request)
+    };
+    let owner = "owner@localhost";
+    let operation = Uuid::new_v4();
+    let codex = aq_admission::DOCKER_LOCAL_PROFILES
+        .iter()
+        .find(|profile| profile.harness == "codex")
+        .unwrap();
+    let environment = json!({
+        "id": "postgres17-canary",
+        "version": "2",
+        "digest": DIGEST,
+        "image": format!("registry.example/postgres17-canary@{DIGEST}"),
+        "provides": ["postgres"],
+        "harnesses": [{"harness": codex.harness, "version": codex.cli_version}],
+    });
+    let review = "desktop-pg-admit-1214/fixture-image-review";
+    let request =
+        json!({"operation_id": operation, "evidence": review, "environment": environment});
+    assert_eq!(call(exact_path, owner, None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        send(&h, worker_path, NODE, None).await,
+        (StatusCode::OK, json!({"environments": []}))
+    );
+    assert_eq!(
+        send(&h, ready_path, NODE, Some(json!({"ready": [DIGEST]}))).await,
+        (StatusCode::OK, json!({"ready": []}))
+    );
+    assert_eq!(
+        call(owner_path, "viewer@localhost", Some(request.clone()))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        send(&h, owner_path, NODE, Some(request.clone())).await.0,
+        StatusCode::NOT_FOUND
+    );
+    let mut unpinned = request.clone();
+    unpinned["environment"]["digest"] = json!(format!("sha256:{}", "c".repeat(64)));
+    assert_eq!(
+        call(owner_path, owner, Some(unpinned)).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let mut unqualified = request.clone();
+    unqualified["environment"]["harnesses"][0]["harness"] = json!("unknown");
+    assert_eq!(
+        call(owner_path, owner, Some(unqualified)).await.0,
+        StatusCode::BAD_REQUEST
+    );
+
+    let request_admission = || call(owner_path, owner, Some(request.clone()));
+    let ((status, receipt), replay) = tokio::join!(request_admission(), request_admission());
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert_eq!(receipt["operation_id"], json!(operation));
+    assert_eq!(receipt["environment"], environment);
+    assert_eq!(receipt["evidence"], review);
+    assert_eq!(receipt["created"], true);
+    assert_eq!(replay, (StatusCode::OK, receipt.clone()));
+
+    let mut conflict = request.clone();
+    conflict["evidence"] = json!("different-review");
+    assert_eq!(
+        call(owner_path, owner, Some(conflict)).await.0,
+        StatusCode::CONFLICT
+    );
+    let mut conflict = request.clone();
+    conflict["operation_id"] = json!(Uuid::new_v4());
+    conflict["environment"]["provides"] = json!(["node"]);
+    assert_eq!(
+        call(owner_path, owner, Some(conflict)).await.0,
+        StatusCode::CONFLICT
+    );
+    let audit: Vec<(Uuid, Uuid, Value)> = sqlx::query_as(
+        "SELECT audit_id,caller_id,target->'receipt' FROM command_audit \
+         WHERE command='environment.admit_prebuilt' AND operation_id=$1 AND decision='allow'",
+    )
+    .bind(operation)
+    .fetch_all(&h.pool)
+    .await
+    .unwrap();
+    let actor = h
+        .state
+        .store
+        .find_user_by_binding("dev", owner)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        audit,
+        vec![(
+            serde_json::from_value(receipt["audit_id"].clone()).unwrap(),
+            actor.id,
+            receipt.clone()
+        )]
+    );
+    assert_eq!(receipt["actor_id"], json!(actor.id));
+    let saved_binding: Value =
+        sqlx::query_scalar("SELECT binding FROM project_execution_bindings WHERE project_id=$1")
+            .bind(h.project)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!(saved_binding, binding);
+    assert_eq!(
+        call(exact_path, owner, None).await,
+        (StatusCode::OK, environment.clone())
+    );
+    assert_eq!(
+        send(&h, worker_path, "unknown", None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, listed) = send(&h, worker_path, NODE, None).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(listed["environments"].as_array().unwrap().len(), 1);
+    let entry = &listed["environments"][0];
+    for field in ["id", "version", "image", "digest", "harnesses"] {
+        assert_eq!(entry[field], environment[field]);
+    }
+    let boot = aq_environments::BootEnvironments::new([], None);
+    let catalog = aq_environments::Catalog::load(&h.pool, &boot)
+        .await
+        .unwrap();
+    let definition = serde_json::from_value(entry["definition"].clone()).unwrap();
+    assert!(catalog.serves(&definition, &["postgres".into()]));
+
+    let ready = || {
+        sqlx::query_scalar::<_, Value>("SELECT digests FROM environment_ready WHERE node_id=$1")
+            .bind(h.nodes[2])
+            .fetch_one(&h.pool)
+    };
+    assert_eq!(ready().await.unwrap(), json!([]));
+    let report = json!({"ready": [entry["digest"]]});
+    assert_eq!(
+        send(&h, ready_path, "unknown", Some(report.clone()))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        send(&h, ready_path, NODE, Some(report.clone())).await,
+        (StatusCode::OK, report)
+    );
+    assert_eq!(ready().await.unwrap(), json!([DIGEST]));
+
+    // A prebuilt with this digest does not count as the AQ recipe build base.
+    let base = aq_environments::commands::Base {
+        id: "aq-base".into(),
+        image: format!("registry.example/aq-base@{DIGEST}"),
+        harnesses: vec![],
+    };
+    assert!(
+        aq_environments::commands::record_base(&h.pool, &base)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !aq_environments::commands::record_base(&h.pool, &base)
+            .await
+            .unwrap()
+    );
 }
 
 async fn job(h: &Harness, kind: &str) -> Uuid {

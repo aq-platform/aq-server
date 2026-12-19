@@ -50,6 +50,8 @@
     {"path": "/api/agent-operations/{operation}", "class": "owner_admin", "note": "Owner-only (RequireOwner/DashboardUser) administration or REST mutation outside the command surface."},
     {"path": "/api/agent-operations/{operation}/cancel", "class": "owner_admin", "note": "Owner-only (RequireOwner/DashboardUser) administration or REST mutation outside the command surface."},
     {"path": "/api/agent-operations/{operation}/retry", "class": "owner_admin", "note": "Owner-only (RequireOwner/DashboardUser) administration or REST mutation outside the command surface."},
+    {"path": "/api/environments/admit", "class": "owner_admin", "note": "With project_environments, direct authenticated owner admission of a reviewed image. Uses the admin CSRF guard and records an operation receipt with review evidence."},
+    {"path": "/api/environments/{id}/{version}", "class": "owner_admin", "note": "With project_environments, owner read-back of one exact prebuilt environment version."},
     {"path": "/api/execution/fixtures", "class": "owner_admin", "note": "Owner-only (RequireOwner/DashboardUser) administration or REST mutation outside the command surface."},
     {"path": "/api/execution/replace-incarnation", "class": "owner_admin", "note": "Owner-only (RequireOwner/DashboardUser) administration or REST mutation outside the command surface."},
     {"path": "/api/execution/test-bulk", "class": "owner_admin", "note": "Owner-only (RequireOwner/DashboardUser) administration or REST mutation outside the command surface."},

@@ -39,14 +39,104 @@ The home checkout remains at `/aq/work`; sibling sources appear under `/aq/proje
 
 Docker-local workers with node Git and a private state-directory mapping advertise workspace support when polling. The managed worker launcher derives that mapping from its own state bind. When using the Compose worker overlay, set `AQ_WORKER_DAEMON_STATE_ROOT` to the location where the dedicated sandbox daemon can read the worker's journal volume. That path must identify the same underlying directory mounted at `/state` in the worker container. A machine without that mapping can continue to run ordinary tasks.
 
-The server's Git transport currently comes with the `delivery_playbook` build feature. Enable `project_environments` for database-backed tasks. An approved environment that advertises `postgres` must have PostgreSQL server and client tools installed. The template builder checks those binaries, and the sandbox runs a SQL readiness query before starting the harness. Other toolchain requirements use the existing task `needs` and environment `provides` mechanism.
+Enable `project_environments` to admit catalog versions. An environment that advertises `postgres` must have PostgreSQL server and client tools installed. The template builder checks those binaries, and the sandbox runs a SQL readiness query before starting the harness. Other toolchain requirements use the existing task `needs` and environment `provides` mechanism.
 
-On a template build host, use the bundled worker revision to run `aq-worker template build "$recipe_json" --build-config "$builder_json" --output "$output_dir"`. Use a pinned AQ OS parent and the reviewed PGDG PostgreSQL 17 server and client packages. The builder scans the OCI image before adding it to the allowlist. Make the verified image digest available to a workspace-capable Docker-local worker. Register a boot environment definition referencing that image with `"provides": ["postgres"]` and allow the same environment and qualified harness on the project and worker. If a task requests a workspace service, AQ keeps the role's configured or previous environment when it provides that service. When that environment lacks the service, AQ selects a project-allowed environment that provides every task requirement and uses the same role, execution profile, and permission ceilings. Installations running a Host12 delivery playbook with `environment.build` and `environment.admit` can use the named recipe flow.
+On a template build host, use the bundled worker revision to run `aq-worker template build "$recipe_json" --build-config "$builder_json" --output "$output_dir"`. Use a pinned AQ OS parent and the reviewed PGDG PostgreSQL 17 server and client packages. The builder scans the OCI image before adding it to the allowlist. Installations running a Host12 delivery playbook with `environment.build` and `environment.admit` can use its project recipe flow.
+
+### Admit a reviewed prebuilt image
+
+An installation owner can admit a prebuilt image on the admin listener with
+`POST /api/environments/admit`. First review the build provenance, scan, and
+PostgreSQL and harness preflight for the exact OCI digest. Use the existing
+owner session and send `X-AQ-Request: 1`. The request names an unqualified
+environment ID (lowercase letters, digits and hyphens, starting with a letter
+or digit, up to 64 bytes), an explicit version, and a durable review reference
+in `evidence`. Use a different ID from the configured AQ build base.
+
+For example, from the authenticated admin origin, substitute the reviewed
+digest, repository, evidence reference and installed harness version before
+running this request. List each reviewed Docker-local harness and its exact
+CLI version.
+
+```js
+const digest = "sha256:<reviewed-manifest-hex>";
+const admission = {
+  operation_id: crypto.randomUUID(),
+  evidence: "<retained-review-reference>",
+  environment: {
+    id: "postgres17-canary",
+    version: "2",
+    image: `registry.example/aq/postgres17-canary@${digest}`,
+    digest,
+    provides: ["postgres"],
+    harnesses: [{ harness: "codex", version: "<installed-cli-version>" }]
+  }
+};
+const reply = await fetch("/api/environments/admit", {
+  method: "POST",
+  headers: { "Content-Type": "application/json", "X-AQ-Request": "1" },
+  body: JSON.stringify(admission)
+});
+if (!reply.ok) throw new Error(await reply.text());
+const receipt = await reply.json();
+```
+
+Keep the request and receipt. Replaying the same operation as the same owner
+returns the original receipt. A changed request under that operation ID or
+changed environment content at the same ID and version returns HTTP 409. To
+admit changed content, review it and use a new version and operation ID.
+The receipt records `evidence` alongside `operation_id`, `audit_id`, the
+authenticated owner, and the admitted metadata in the same transaction as the
+catalog write. The audit row in `command_audit` contains the receipt at
+`target->'receipt'`. The owner controls operator enrollment, project binding
+updates, fleet activation and merge approval.
+
+### Verify current-boot eligibility
+
+1. Read `GET /api/environments/postgres17-canary/2` as owner and compare the
+   image, digest, capabilities and harness versions to the receipt. From the
+   enrolled worker, confirm that its authenticated
+   `GET /v1/worker/environments` lists the exact ID, version, digest and
+   definition reference.
+2. Check the worker can pull and run that digest with its current Docker-local
+   daemon, and that its configured, registry-qualified harness matches the
+   admitted harness and CLI version. Confirm the worker reports the digest via
+   `POST /v1/worker/environments/ready` after startup. The response's `ready`
+   array contains only admitted digests. On the server, confirm the node's
+   `environment_ready.digests` contains the digest and `reported_at` follows
+   this worker startup. A saved `environment_ready` entry can survive a reboot.
+3. Check that the worker's newly accepted inventory is unexpired and belongs
+   to the currently running worker boot. With read-only database access, look
+   up the node in `intelligence_node_snapshots`. Compare its `boot_id` to
+   the current worker boot, inspect `snapshot.observed_at_ms` and
+   `snapshot.expires_at_ms`, and find the qualified harness in
+   `snapshot.harnesses` with the exact `environment` reference from the
+   worker list. Check that the target project binding already allows
+   `postgres17-canary@2` and the applicable harness. A worker must send a
+   fresh inventory after reporting the image ready for placement to see it.
+
+### Hosted Git and PostgreSQL 17 rollout (#774)
+
+The hosted workspace rollout has its own prerequisites. Configure the
+server's aq-git transport (`[delivery].git_http_socket` and source retention),
+onboard the project repository and verify its execution binding. Use an
+enrolled Docker-local worker with node Git enabled, the private state-directory
+mapping described above, and workspace support (`AQ-Workspace-Expansion: 1`)
+on its polls. Deploy the #774 workspace changes and their schema migration
+before qualifying hosted Git and PostgreSQL 17 placement. The owner can
+admit the image as soon as the admission API is deployed.
+See [delivery enrollment](delivery-enrollment.md) for server setup.
+
+When a task requests a workspace service, AQ keeps the role's configured or
+previous environment when it provides that service. Otherwise it selects a
+project-allowed environment that provides every task requirement while keeping
+the same role, execution profile and permission ceilings.
 
 The sandbox daemon must be able to run the environment's unprivileged agent
 account. Rootless installations need a UID and GID mapping that includes this
-account. Run a task that executes `psql "$DATABASE_URL" -c 'SELECT 1'` when
-qualifying a worker environment for PostgreSQL.
+account. For hosted qualification, run an approved task that checks out its
+Git sources and executes `psql "$DATABASE_URL" -c 'SHOW server_version' -c 'SELECT 1'`
+against the provisioned PostgreSQL 17 service.
 
 ## Agent Git history
 

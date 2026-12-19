@@ -324,7 +324,7 @@ fn summary(result: &Value) -> Answer {
 }
 
 /// Recipe names: `[a-z0-9][a-z0-9-]{0,63}`.
-fn recipe_name(name: &str) -> bool {
+pub(crate) fn recipe_name(name: &str) -> bool {
     let mut bytes = name.bytes();
     bytes
         .next()
@@ -586,7 +586,21 @@ pub async fn record_base(pool: &PgPool, base: &Base) -> sqlx::Result<bool> {
         .split_once('@')
         .map(|(_, d)| d)
         .unwrap_or_default();
-    let newest = store::base(pool).await?;
+    let mut tx = pool.begin().await?;
+    store::lock_global_name(&mut tx, &base.id).await?;
+    let is_prebuilt: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM environment_versions WHERE environment_id=$1 AND prebuilt)",
+    )
+    .bind(&base.id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if is_prebuilt {
+        return Err(sqlx::Error::Protocol(format!(
+            "AQ build base {} already names a prebuilt environment",
+            base.id
+        )));
+    }
+    let newest = store::base(&mut *tx).await?;
     if newest
         .as_deref()
         .and_then(|b| b.split_once('@'))
@@ -604,8 +618,9 @@ pub async fn record_base(pool: &PgPool, base: &Base) -> sqlx::Result<bool> {
     .bind(digest)
     .bind(&base.image)
     .bind(json!(base.harnesses))
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     tracing::info!(base = %base.image, "AQ base template admitted from the boot config");
     Ok(true)
 }
@@ -618,7 +633,7 @@ pub async fn base_changes(
     limit: u32,
 ) -> sqlx::Result<Vec<(Uuid, String)>> {
     sqlx::query_as(
-        "WITH base AS (SELECT template_digest AS digest FROM environment_versions WHERE project_id IS NULL \
+        "WITH base AS (SELECT template_digest AS digest FROM environment_versions WHERE project_id IS NULL AND NOT prebuilt \
          ORDER BY admitted_at DESC,(CASE WHEN version ~ '^[0-9]{1,18}$' THEN version::bigint END) DESC NULLS LAST LIMIT 1), \
          newest AS (SELECT DISTINCT ON (environment_id) project_id,base_digest FROM environment_versions \
          WHERE project_id IS NOT NULL ORDER BY environment_id,admitted_at DESC,\
