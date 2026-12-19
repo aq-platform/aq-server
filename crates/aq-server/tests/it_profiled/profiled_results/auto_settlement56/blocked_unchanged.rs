@@ -4,6 +4,9 @@ use super::*;
 use aq_delivery::git_grant::{Pushed, PushedRef};
 use aq_server::profiled_execution::{replacement as admission, source_exports};
 
+#[path = "blocked_unchanged/completed_recovery.rs"]
+mod completed_recovery;
+
 const BLOCKED: &str =
     "Outcome: blocked; Changes: none; Copied: none; Codex exit 0; Result: missing input";
 

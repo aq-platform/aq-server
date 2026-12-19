@@ -501,6 +501,29 @@ was refused with `digest_mismatch`, the attempt still holds its task, its stop
 is verified, compute is released, effects are quiescent and ordinary
 reconciliation has not already retained the source.
 
+### Settle a no-change attempt after a completed recovery
+
+A no-change attempt never pushes source, so no source receipt arrives for it
+even when its receipt recovery completed (`recovered` or `already_complete`,
+no refusal). `task.work` still names `inspect_source_handoff`. For this case
+`attempt.source_handoff.dispose` also accepts `no_changes`, with the completed
+recovery as `recovery_operation_id`, when all of these hold:
+
+- the recovery is the assignment's newest one and completed without refusal;
+- the current report says the checkout is unchanged;
+- AQ Git shows the attempt's task ref at the grant's prepared head (its lease,
+  or else its base). `attempt.source_handoff.show` reports both heads under
+  `git`;
+- the claim is held, the stop is verified, compute is released and effects
+  are quiescent.
+
+`retained_source` is refused after a completed recovery. Otherwise the typed
+blockers are `no_eligible_recovery`, `task_ref_unconfirmed`,
+`task_ref_not_at_prepared_head`, `report_not_unchanged`, `compute_held`,
+`effects_not_quiescent`, `stop_unverified`, `no_report`, `claim_released` and
+`source_already_retained`. The recorded evidence names the completed recovery,
+the prepared head and the task ref head.
+
 When the command succeeds, the disposition becomes the attempt's
 retained-source receipt (`aq.source-handoff-disposition/<operation_id>`). The
 audit row in `source_handoff_dispositions` records the actor, reason and
