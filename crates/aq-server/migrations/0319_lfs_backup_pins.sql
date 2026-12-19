@@ -12,4 +12,4 @@ ALTER TABLE lfs_backup_references
         CHECK (pin_released_at_ms IS NULL OR (pin_handle IS NOT NULL AND released_at_ms IS NOT NULL));
 CREATE INDEX lfs_backup_references_pins ON lfs_backup_references (receipt_id)
     WHERE pin_handle IS NOT NULL AND pin_released_at_ms IS NULL;
-UPDATE meta SET value='318' WHERE key='state_format_version';
+UPDATE meta SET value='319' WHERE key='state_format_version';

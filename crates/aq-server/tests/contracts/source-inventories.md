@@ -262,7 +262,7 @@ retains LFS assets with registered commands only:
   retention_handle}` pins the exact revision under a new handle covered by
   the consumer's live handle. The operation (and handle) ID is derived from
   the capture operation and receipt, so a replay asks for the same handle.
-  The handle is recorded on the reference (`pin_handle`, migration 0318).
+  The handle is recorded on the reference (`pin_handle`, migration 0319).
   Every object is then opened under it with `lfs.read`. A checkpoint-range
   receipt has no registered handle and is refused with an actionable message.
 * Backup restore reads every object back under the reference's own handle
