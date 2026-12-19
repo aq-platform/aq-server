@@ -36,7 +36,7 @@ pub fn action(blocker: &str, delivery: bool) -> Option<Action> {
         "missed_source_handoff" => (
             "project_supervisor",
             "inspect_source_handoff",
-            "Source receipt still missing after the worker handoff window. Inspect worker.receipt_recovery.show for the exact assignment and compare the retained Git head. Recover a matching receipt or identify the missing evidence. After a digest_mismatch refusal, read attempt.source_handoff.show for the expected and observed digests; once you have verified the source, record it with attempt.source_handoff.dispose (no_changes or retained_source). Preserve the claim, branch and report. Never retry work or waive custody from this notice.",
+            "Source receipt still missing after the worker handoff window. Inspect worker.receipt_recovery.show for the exact assignment and compare the retained Git head. Recover a matching receipt or identify the missing evidence. After a digest_mismatch refusal, read attempt.source_handoff.show for the expected and observed digests; once you have verified the source, record it with attempt.source_handoff.dispose (no_changes or retained_source). When the recovery completed for a no-change attempt whose task ref is at its prepared head, attempt.source_handoff.dispose no_changes settles it too. Preserve the claim, branch and report. Never retry work or waive custody from this notice.",
         ),
         "source_unavailable" => (
             "project_supervisor",
