@@ -165,6 +165,7 @@ pub(super) async fn exercise(
     assert_eq!(current["holds_task"], true);
     assert_eq!(current["receipts_reconciled"], false);
     assert!(current["git_head"].is_null());
+    assert_eq!(current["slot_reassigned"], false);
     assert!(poll(app, token, FEATURES, &json!({})).await.1["operation_id"].is_null());
 }
 
