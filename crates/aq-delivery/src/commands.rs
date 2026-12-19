@@ -30,9 +30,11 @@ mod requeue;
 mod retired;
 pub use retired::{REFUSAL_HOLD, RetiredPullRequest, finished_elsewhere, retirement};
 
+pub(crate) use git::empty_push;
 pub use git::{
-    CheckpointCandidate, GitFailure, GitPort, RefDeletion, RefPublication, RetainedRef, SocketGit,
-    TASK_BRANCH_PREFIX, TRY_PREFIX, object_id,
+    CheckpointCandidate, GitFailure, GitPort, RefDeletion, RefPublication, RetainedRef,
+    ReturnCheckout, ReturnOperations, ReturnRequest, SocketGit, TASK_BRANCH_PREFIX, TRY_PREFIX,
+    object_id,
 };
 pub use host::{
     Accepting, DeliveryRuntime, DueOperations, accepted_head, due_operations, frozen_request,

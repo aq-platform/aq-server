@@ -567,3 +567,6 @@ mod sibling_bundle;
 
 #[path = "actual_git/lfs_assets.rs"]
 mod lfs_assets;
+
+#[path = "actual_git/returned_checkouts.rs"]
+mod returned_checkouts;

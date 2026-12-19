@@ -673,6 +673,8 @@ mod disk_accounting;
 mod lfs_checkpoints;
 #[path = "source_inventories/lfs_recovery.rs"]
 mod lfs_recovery;
+#[path = "source_inventories/returned_checkouts.rs"]
+mod returned_checkouts;
 #[path = "source_inventories/scheduler_matrix.rs"]
 mod scheduler_matrix;
 
@@ -687,6 +689,104 @@ fn repository_path(case: &Case) -> std::path::PathBuf {
         .git_root
         .join("git-http-repositories")
         .join(case.env.frozen.project.binding.repository_id.to_string())
+}
+
+/// Serve the test's central repository over the fake Git HTTP socket and
+/// configure the server's trusted receive-pack to use it.
+async fn serve_git_http(
+    case: &mut Case,
+    repository: Uuid,
+    base: &str,
+) -> aq_delivery::git_grant::fake::FakeGitHttp {
+    let root = repository_path(case);
+    let dir = root.parent().unwrap().parent().unwrap().to_owned();
+    let http =
+        aq_delivery::git_grant::fake::FakeGitHttp::serve(&dir, repository, base.into()).await;
+    let config = Arc::make_mut(&mut case.env.env.state.config);
+    config.delivery.as_mut().unwrap().git_http_socket = Some(http.socket.clone());
+    http
+}
+
+/// Every ref of the central repository and its commit.
+fn refs(bare: &std::path::Path) -> std::collections::BTreeMap<String, String> {
+    git(bare, &["for-each-ref", "--format=%(refname) %(objectname)"])
+        .lines()
+        .map(|line| {
+            let (name, oid) = line.split_once(' ').unwrap();
+            (name.to_owned(), oid.to_owned())
+        })
+        .collect()
+}
+
+/// The returned checkout used only registered aq-git operations, with the
+/// exact lease and main head, and one scoped receive-pack of the task ref.
+fn assert_returned_operations(
+    case: &Case,
+    http: &aq_delivery::git_grant::fake::FakeGitHttp,
+    (task_ref, lease, main, merged): (&str, &str, &str, &str),
+) {
+    let sent = case.lfs_peer.return_operations.lock().unwrap().clone();
+    let names: Vec<_> = sent
+        .iter()
+        .map(|r| r["operation"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "candidate.create",
+            "candidate.create",
+            "artifact.import",
+            "retention.release",
+            "retention.release",
+            "retention.release"
+        ]
+    );
+    let registered: Value =
+        serde_json::from_str(include_str!("../../../../../../vendor/git-candidate.json")).unwrap();
+    let registered = registered["contract"]["operations"].as_array().unwrap();
+    assert!(names.iter().all(|name| registered.contains(&json!(name))));
+    let ids = aq_delivery::commands::ReturnOperations::new(
+        &aq_delivery::commands::GitTarget {
+            repository_id: case.env.frozen.project.binding.repository_id,
+            binding_generation: 1,
+        },
+        task_ref,
+        lease,
+        main,
+    );
+    let oid = |hex: &str| json!({"algorithm":"sha1","hex":hex});
+    assert_eq!(sent[0]["operation_id"], json!(ids.retain));
+    assert_eq!(sent[0]["params"]["base"], oid(lease));
+    assert_eq!(sent[1]["operation_id"], json!(ids.merge));
+    assert_eq!(sent[1]["params"]["base"], oid(main));
+    assert_eq!(
+        sent[1]["params"]["sources"],
+        json!([{"oid":oid(lease),"retention_handle":ids.retain}])
+    );
+    assert_eq!(sent[2]["operation_id"], json!(ids.import));
+    assert_eq!(
+        sent[2]["params"],
+        json!({"artifact_handle":ids.incoming,"attempt_id":ids.scope,"base":oid(main),
+            "source":oid(merged),"task_ref":task_ref})
+    );
+    let pushes: Vec<_> = http
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|h| {
+            h.get("content-type")
+                .is_some_and(|v| v == "application/x-git-receive-pack-request")
+        })
+        .cloned()
+        .collect();
+    assert_eq!(pushes.len(), 1);
+    let header = |name: &str| pushes[0][name].to_str().unwrap().to_owned();
+    assert_eq!(header("aq-operation"), ids.import.to_string());
+    assert_eq!(header("aq-attempt"), ids.scope.to_string());
+    assert_eq!(header("aq-base"), main);
+    assert_eq!(header("aq-task-ref"), task_ref);
+    assert_eq!(header("aq-binding-generation"), "1");
 }
 
 #[tokio::test]
@@ -749,20 +849,27 @@ async fn returned_grant_replans_after_main_introduces_lfs_and_keeps_returned_wor
     case.pin_source(base.clone()).await;
     enroll(&mut case, true);
     let repository = case.env.frozen.project.binding.repository_id;
+    // The trusted receive-pack reaches the same central repository.
+    let http = serve_git_http(&mut case, repository, &base).await;
     for head in [&base, &retained] {
         install_inventory(&case, repository, head, vec![], false);
     }
     install_inventory(&case, repository, &upstream, vec![], true);
     let descriptor = install_inventory(&case, repository, &merged, vec![], true).unwrap();
-    case.lfs_peer.return_heads.lock().unwrap().extend([
-        ((retained.clone(), base), retained.clone()),
-        ((retained.clone(), upstream.clone()), merged.clone()),
-        ((merged.clone(), upstream.clone()), merged.clone()),
-    ]);
+    // Only the lease that lacks main merges; a lease containing main is its
+    // own checkout, so the peer is never asked to merge it again.
+    case.lfs_peer
+        .return_heads
+        .lock()
+        .unwrap()
+        .insert((retained.clone(), upstream.clone()), merged.clone());
     sqlx::query("INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms,update_from_main)
                  VALUES ($1,$2,'returned','merge_conflict',1,true)")
         .bind(Uuid::new_v4()).bind(task).execute(&case.env.env.pool).await.unwrap();
     let stale = feature_offer(&case, false).await;
+    // The lease already contains that main: a no-op return merges nothing
+    // and moves no ref.
+    assert!(case.lfs_peer.return_operations.lock().unwrap().is_empty());
     let original = stale.offered.offer.binding.attempt_id;
     let orig_clock = case.env.env.state.clock.clone();
     let c = setup_from(case, stale).await;
@@ -771,6 +878,7 @@ async fn returned_grant_replans_after_main_introduces_lfs_and_keeps_returned_wor
     assert_eq!(err.error, "workspace_source_unavailable");
     ungranted(&c).await;
     assert_eq!(git(&bare, &["rev-parse", &task_ref]), retained);
+    let refs_before = refs(&bare);
 
     // Exercise the existing expiry and release path for the stale preparation.
     let now = c
@@ -813,6 +921,11 @@ async fn returned_grant_replans_after_main_introduces_lfs_and_keeps_returned_wor
         git(&bare, &["show", &format!("{merged}:returned.txt")]),
         "work from review"
     );
+    // Only the granted task ref moved, from the exact lease to the merge.
+    let mut expected = refs_before;
+    expected.insert(task_ref.clone(), merged.clone());
+    assert_eq!(refs(&bare), expected);
+    assert_returned_operations(&c.case, &http, (&task_ref, &retained, &upstream, &merged));
     let prepared = grant(&c).await.unwrap();
     assert_eq!(
         grant(&c).await.unwrap().original.grant.grant_id,
