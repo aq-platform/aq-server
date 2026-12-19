@@ -51,7 +51,7 @@ impl Service {
             payload,
         } = host;
         let registry = self.registry();
-        let c = registry.events.get(contract).ok_or(Error::Invalid)?;
+        let c = aq_playbook_host::served_event(registry, contract).ok_or(Error::Invalid)?;
         let at = self.now()?;
         // `aq.delivery.completed` names no subject or revision: the join
         // correlates it by the operation.
@@ -79,7 +79,7 @@ impl Service {
             observed_at_ms: Some(at),
             payload,
         };
-        aq_playbook_host::model::validate_event(&event, registry).map_err(|_| Error::Invalid)?;
+        aq_playbook_host::validate_served_event(&event, registry).map_err(|_| Error::Invalid)?;
         self.seal_outbox(
             tx,
             OutboxEntry {

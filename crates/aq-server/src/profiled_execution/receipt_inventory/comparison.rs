@@ -59,6 +59,54 @@ fn stopped_wire(request: &[u8], ack: &[u8]) -> Result<(Digest, Value), AppError>
     Err(AppError::Internal)
 }
 
+/// The central digests receipt-inventory-v2 compares a sealed outbox against.
+struct Central {
+    started: Option<(Digest, Value)>,
+    stopped: Option<(Digest, Value)>,
+    /// The current report's body digest and whether it reports no changes.
+    result: Option<(Digest, bool)>,
+}
+
+fn central(row: &PgRow) -> Result<Central, AppError> {
+    let started = row
+        .get::<Option<Vec<u8>>, _>("started_request")
+        .as_deref()
+        .map(|q| {
+            started_wire(
+                q,
+                row.get::<Option<Vec<u8>>, _>("started_receipt").as_deref(),
+            )
+        })
+        .transpose()?;
+    let stopped = row
+        .get::<Option<Vec<u8>>, _>("stopped_request")
+        .as_deref()
+        .map(|q| {
+            let ack = row
+                .get::<Option<Vec<u8>>, _>("stopped_receipt")
+                .ok_or(AppError::Internal)?;
+            stopped_wire(q, &ack)
+        })
+        .transpose()?;
+    let result = row
+        .get::<Option<Vec<u8>>, _>("report_bytes")
+        .as_deref()
+        .map(|b| {
+            let r =
+                aq_admission::result_record::decode_report(b).map_err(|_| AppError::Internal)?;
+            Ok::<_, AppError>((
+                Digest::of(&encode(&r)?),
+                aq_delivery::git_grant::reports_no_changes(&r),
+            ))
+        })
+        .transpose()?;
+    Ok(Central {
+        started,
+        stopped,
+        result,
+    })
+}
+
 pub(super) fn inspect(
     request: &Request,
     item: &Item,
@@ -94,43 +142,23 @@ pub(super) fn inspect(
     if boot_id != request.boot_id {
         return Ok(Err("boot_mismatch"));
     }
-    if row.get::<i32, _>("slot") != item.slot as i32 || row.get::<bool, _>("slot_reassigned") {
+    // A stopped attempt whose compute is released no longer owns its slot, so
+    // a newer occupant there says nothing about its receipts. Compare it by its
+    // own attempt, generation and boot; the occupant is never read or changed.
+    let archived = row.get::<Option<Vec<u8>>, _>("stopped_request").is_some()
+        && row.get::<Option<bool>, _>("compute_released") == Some(true);
+    if row.get::<i32, _>("slot") != item.slot as i32
+        || (row.get::<bool, _>("slot_reassigned") && !archived)
+    {
         return Ok(Err("slot_reassigned"));
     }
 
-    let started = row
-        .get::<Option<Vec<u8>>, _>("started_request")
-        .as_deref()
-        .map(|q| {
-            started_wire(
-                q,
-                row.get::<Option<Vec<u8>>, _>("started_receipt").as_deref(),
-            )
-        })
-        .transpose()?;
-    let stopped = row
-        .get::<Option<Vec<u8>>, _>("stopped_request")
-        .as_deref()
-        .map(|q| {
-            let ack = row
-                .get::<Option<Vec<u8>>, _>("stopped_receipt")
-                .ok_or(AppError::Internal)?;
-            stopped_wire(q, &ack)
-        })
-        .transpose()?;
+    let Central {
+        started,
+        stopped,
+        result,
+    } = central(row)?;
     let stop = stopped.as_ref().map(|(digest, _)| digest);
-    let result = row
-        .get::<Option<Vec<u8>>, _>("report_bytes")
-        .as_deref()
-        .map(|b| {
-            let r =
-                aq_admission::result_record::decode_report(b).map_err(|_| AppError::Internal)?;
-            Ok::<_, AppError>((
-                Digest::of(&encode(&r)?),
-                aq_delivery::git_grant::reports_no_changes(&r),
-            ))
-        })
-        .transpose()?;
     let report_id = row.get::<Option<Uuid>, _>("report_id");
     if stop.is_some_and(|d| d != &item.stopped_digest) {
         return Ok(Err("digest_mismatch"));
@@ -198,4 +226,96 @@ pub(super) fn inspect(
         "started":started.map(|(_,view)|view),"stopped":stopped.map(|(_,view)|view),
         "release":{"state":release,"at_ms":null},"handoff":{"state":handoff,"report_id":report_id}}),
     ))
+}
+
+/// The server's side of the comparison, as `attempt.source_handoff.show` reports it.
+pub(super) fn expected(row: &PgRow) -> Result<Value, AppError> {
+    let c = central(row)?;
+    Ok(json!({
+        "started_digest": c.started.as_ref().map(|(d, _)| d),
+        "stopped_digest": c.stopped.as_ref().map(|(d, _)| d),
+        "result": c.result.as_ref().map(|(digest, unchanged)| json!({
+            "report_id": row.get::<Option<Uuid>, _>("report_id"),
+            "body_digest": digest, "no_changes": unchanged,
+            "task_ref": row.get::<Option<String>, _>("task_ref"),
+            "pushed_head": row.get::<Option<String>, _>("pushed_head"),
+            "prepared_ref": row.get::<Option<String>, _>("prepared_ref"),
+            "prepared_head": row.get::<Option<String>, _>("prepared_head"),
+        })),
+    }))
+}
+
+/// Both sides of a `digest_mismatch` refusal and the fields that differ. The
+/// worker's sealed digests are evidence only; they never replace a central receipt.
+pub(super) fn mismatch(item: &Item, row: &PgRow) -> Result<Value, AppError> {
+    let expected = expected(row)?;
+    let c = central(row)?;
+    let mut differs = Vec::new();
+    if c.stopped
+        .as_ref()
+        .is_some_and(|(d, _)| *d != item.stopped_digest)
+    {
+        differs.push("stopped_digest".to_owned());
+    }
+    match (&c.result, &item.result) {
+        (Some(_), None) => differs.push("result_missing_from_worker".to_owned()),
+        (Some((digest, _)), Some(r)) => {
+            if Some(r.report_id) != row.get::<Option<Uuid>, _>("report_id") {
+                differs.push("result_report_id".to_owned());
+            }
+            if r.body_digest != *digest {
+                differs.push("result_body_digest".to_owned());
+            }
+            let recorded = r.pushed_ref == row.get::<Option<String>, _>("task_ref")
+                && r.pushed_head == row.get::<Option<String>, _>("pushed_head");
+            let prepared = r.pushed_ref == row.get::<Option<String>, _>("prepared_ref")
+                && r.pushed_head == row.get::<Option<String>, _>("prepared_head");
+            if !recorded && !prepared {
+                differs.push("result_pushed_ref".to_owned());
+            }
+        }
+        _ => {}
+    }
+    for e in &item.outbox {
+        let central = match e.kind {
+            Kind::Started => c.started.as_ref().map(|(d, _)| d),
+            Kind::Stopped => c.stopped.as_ref().map(|(d, _)| d),
+            Kind::Result => c.result.as_ref().map(|(d, _)| d),
+            Kind::Event => None,
+        };
+        let sealed_pair = match e.kind {
+            Kind::Stopped => e.digest == item.stopped_digest,
+            Kind::Result => item
+                .result
+                .as_ref()
+                .is_some_and(|r| r.body_digest == e.digest),
+            _ => true,
+        };
+        if !sealed_pair
+            || central.is_some_and(|d| *d != e.digest)
+            || (central.is_none() && e.kind == Kind::Started)
+        {
+            differs.push(format!("outbox:{}:{}", e.local_seq, kind_name(e.kind)));
+        }
+    }
+    let observed = json!({
+        "stopped_digest": item.stopped_digest,
+        "result": item.result.as_ref().map(|r| json!({
+            "report_id": r.report_id, "body_digest": r.body_digest,
+            "pushed_ref": r.pushed_ref, "pushed_head": r.pushed_head,
+        })),
+        "outbox": item.outbox.iter().map(|e| json!({
+            "local_seq": e.local_seq, "kind": kind_name(e.kind), "digest": e.digest,
+        })).collect::<Vec<_>>(),
+    });
+    Ok(json!({"expected": expected, "observed": observed, "differs": differs}))
+}
+
+fn kind_name(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Started => "started",
+        Kind::Stopped => "stopped",
+        Kind::Result => "result",
+        Kind::Event => "event",
+    }
 }

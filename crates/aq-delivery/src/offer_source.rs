@@ -8,6 +8,8 @@ use uuid::Uuid;
 
 const MAX_FRAME: usize = 262_144;
 
+pub mod lfs;
+
 #[derive(Debug, thiserror::Error)]
 pub enum ReadError {
     #[error("source Git socket unavailable")]

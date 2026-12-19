@@ -19,6 +19,7 @@ pub const RENUMBER_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// One renumbering of a task's forge branch.
 pub struct RenumberScope<'a> {
     pub branch: TaskOperation<'a>,
+    pub version_tool_enabled: bool,
     /// The heads the forge branch may be at: the result head, the head the
     /// last publication left (its lease) and the head a recorded refresh made.
     pub accepted: Vec<&'a str>,
@@ -38,6 +39,7 @@ impl Delivery {
     pub async fn branch_renumber_migrations(&self, scope: RenumberScope<'_>) -> Run {
         let RenumberScope {
             branch,
+            version_tool_enabled,
             accepted,
             now_ms,
             output_bytes,
@@ -49,6 +51,7 @@ impl Delivery {
         let reference = task_branch(branch.task);
         let scratch = self.scratch.clone().unwrap_or_else(std::env::temp_dir);
         let job = RenumberJob {
+            version_tool_enabled,
             remote: &remote,
             branch: &reference,
             default_branch: &branch.target.default_branch,

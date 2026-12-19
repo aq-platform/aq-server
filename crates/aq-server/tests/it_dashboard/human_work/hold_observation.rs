@@ -186,6 +186,14 @@ impl GitHubAdapter for Forge {
         Ok(MergeOutcome::Queued)
     }
 
+    async fn queue_membership(
+        &self,
+        _: &GitHubRepository,
+        _: &PullRequest,
+    ) -> GitHubResult<Option<QueueEntry>> {
+        Ok(matches!(self, Self::Queue).then_some(QueueEntry { position: Some(2) }))
+    }
+
     async fn merge_observed(
         &self,
         _: &GitHubRepository,
@@ -231,14 +239,8 @@ impl GitHubAdapter for Forge {
     }
 }
 
-async fn forge(x: &Fixture, report: Uuid, stage: Forge, observed_at: i64) {
-    let project = x.f.selection.lineage.project_id;
-    let task = x.held();
-    let command = match stage {
-        Forge::Checks | Forge::Unavailable => "pull_request.await_checks",
-        Forge::Queue | Forge::BranchMissing => "pull_request.merge",
-    };
-    let target = DeliveryTarget {
+fn delivery_target(x: &Fixture) -> DeliveryTarget {
+    DeliveryTarget {
         git: GitTarget {
             repository_id: x.f.profiled.source.repository_id,
             binding_generation: 1,
@@ -248,7 +250,17 @@ async fn forge(x: &Fixture, report: Uuid, stage: Forge, observed_at: i64) {
             name: "repo".into(),
         },
         default_branch: "main".into(),
+    }
+}
+
+async fn forge(x: &Fixture, report: Uuid, stage: Forge, observed_at: i64) {
+    let project = x.f.selection.lineage.project_id;
+    let task = x.held();
+    let command = match stage {
+        Forge::Checks | Forge::Unavailable => "pull_request.await_checks",
+        Forge::Queue | Forge::BranchMissing => "pull_request.merge",
     };
+    let target = delivery_target(x);
     let head = stage.pull().head_sha;
     let request = json!({"project":project,"task":task,"pull_request":42,"result_head":head,
         "check_target":target,"deadline_at_ms":observed_at+1000,"longest_check_wait_ms":1000,
@@ -711,4 +723,115 @@ fn pinned_work_observations_match_the_owner_contract() {
             );
         }
     }
+}
+
+async fn assert_queued(x: &Fixture, expiry: Option<i64>) {
+    for all in [true, false] {
+        let rows = x.rows(all, "state=held").await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let row = &rows[0];
+        assert_eq!(row["id"], json!(x.held()));
+        assert_eq!(row["state"], "held");
+        if let Some(until) = expiry {
+            assert_eq!(
+                row["reason"],
+                json!({"code":"merge_queued","valid_until_ms":until}),
+                "{row}"
+            );
+        } else {
+            assert_ne!(row["reason"]["code"], "merge_queued", "{row}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn held_lists_only_show_current_queue_membership_and_exact_owner_requeues() {
+    let (x, request) = started_fixture().await;
+    x.put_mutual(&[(x.held(), task(x.held(), x.w(), "Work", "active"))]);
+    stop(&x, &request, READ + 10).await;
+    let report = result(&x, None, READ + 30).await;
+    delivery_source(&x, report).await;
+    pull_request(&x).await;
+    forge(&x, report, Forge::Queue, READ + 50).await;
+    at(&x, READ + 60);
+    assert_queued(&x, Some(READ + 1050)).await;
+    let approval = playbook_approval(&x, 1).await;
+    assert_queued(&x, None).await;
+    resolve_approval(&x, approval).await;
+    forge(&x, report, Forge::Unavailable, READ + 65).await;
+    at(&x, READ + 70);
+    assert_queued(&x, None).await;
+    forge(&x, report, Forge::Queue, READ + 75).await;
+    at(&x, READ + 80);
+    assert_queued(&x, Some(READ + 1075)).await;
+    at(&x, READ + 1075);
+    assert_queued(&x, None).await;
+
+    let project = x.f.selection.lineage.project_id;
+    let pool = x.pool().await;
+    let mut db = pool.acquire().await.unwrap();
+    at(&x, READ + 1100);
+    commands::record_queue(
+        &mut db,
+        project,
+        42,
+        Some((&"b".repeat(40), None)),
+        READ + 1100,
+        120_000,
+    )
+    .await;
+    assert_queued(&x, None).await;
+    let head = "a".repeat(40);
+    commands::record_queue(
+        &mut db,
+        project,
+        42,
+        Some((&head, None)),
+        READ + 1100,
+        120_000,
+    )
+    .await;
+    assert_queued(&x, Some(READ + 181100)).await;
+    let work = x.work(x.held()).await;
+    assert_eq!(work["hold_observation"]["code"], "merge_queued", "{work}");
+    assert_eq!(work["hold_observation"]["valid_until_ms"], READ + 181100);
+    commands::record_queue(&mut db, project, 42, None, READ + 1110, 0).await;
+    commands::record_queue(
+        &mut db,
+        project,
+        42,
+        Some((&head, None)),
+        READ + 1105,
+        120_000,
+    )
+    .await;
+    at(&x, READ + 1120);
+    assert_queued(&x, None).await;
+    for (stage, time, expiry) in [
+        (Forge::Queue, 1120, Some(READ + 181120)),
+        (Forge::Checks, 1125, None),
+        (Forge::Queue, 1130, Some(READ + 181130)),
+    ] {
+        let delivery = Delivery::new(
+            Arc::new(SocketGit::new(x._dir.path().join("unused-git.sock"))),
+            Arc::new(stage),
+        );
+        at(&x, READ + time);
+        delivery
+            .observe_held_queue(
+                &mut db,
+                project,
+                &delivery_target(&x),
+                &stage.pull(),
+                READ + time,
+                120_000,
+            )
+            .await;
+        assert_queued(&x, expiry).await;
+    }
+    drop(db);
+    let corrected = result(&x, Some(report), READ + 1140).await;
+    delivery_source(&x, corrected).await;
+    at(&x, READ + 1150);
+    assert_queued(&x, None).await;
 }

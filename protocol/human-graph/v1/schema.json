@@ -196,6 +196,9 @@
           "graph_ready": {
             "type": "boolean"
           },
+          "hosted_workspace": {
+            "$ref": "#/components/schemas/HumanHostedWorkspace"
+          },
           "admission": {
             "oneOf": [
               {
@@ -319,6 +322,53 @@
                           "observed_at_ms"
                         ],
                         "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "code": {
+                            "const": "hosted_workspace_unavailable"
+                          },
+                          "missing": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": {
+                              "enum": [
+                                "git_home",
+                                "inventory",
+                                "qualified_boot",
+                                "docker_local_bind_paths",
+                                "postgres_template"
+                              ]
+                            }
+                          }
+                        },
+                        "required": [
+                          "code",
+                          "missing"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "code": {
+                            "const": "hosted_workspace_no_idle_slot"
+                          },
+                          "nodes": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": {
+                              "type": "string",
+                              "format": "uuid"
+                            }
+                          }
+                        },
+                        "required": [
+                          "code",
+                          "nodes"
+                        ],
+                        "additionalProperties": false
                       }
                     ]
                   }
@@ -362,6 +412,116 @@
           "version",
           "graph_ready",
           "admission"
+        ],
+        "additionalProperties": false
+      },
+      "HumanHostedWorkspaceComponent": {
+        "type": "object",
+        "properties": {
+          "component": {
+            "enum": [
+              "git_home",
+              "inventory",
+              "qualified_boot",
+              "docker_local_bind_paths",
+              "postgres_template"
+            ]
+          },
+          "state": {
+            "enum": [
+              "ready",
+              "excluded",
+              "unavailable"
+            ]
+          },
+          "evidence": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "observed_at_ms": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "component",
+          "state"
+        ],
+        "additionalProperties": false
+      },
+      "HumanHostedWorkspace": {
+        "description": "Present when the task needs its project's hosted Git history and PostgreSQL 17 workspace. `git_home` is the server's side (source retention, Git HTTP, delivery enrollment). Each node eligible for the project lists its inventory boot and freshness and four components: `inventory` (an unexpired report from the registered, online boot without an offer hold), `qualified_boot` (the operator's multi-UID rootless qualification maps the node to this boot), `docker_local_bind_paths` (the node's latest poll on this boot had the DockerLocal runtime, container confinement and workspace bind paths; process-local evidence) and `postgres_template` (an allowed, admitted PostgreSQL 17 environment listed with container confinement and its template ready on this boot). A component that is not ready names its `evidence`. `admitted` is true only when every component is ready. Admission reserves no slot: `available_slots` is the most available slots any slot of the node advertised in its latest poll on this boot within the online window (process-local evidence, observed at `slots_observed_at_ms`); zero means no slot is idle.",
+        "type": "object",
+        "properties": {
+          "environment": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "observed_at_ms": {
+            "type": "integer"
+          },
+          "git_home": {
+            "$ref": "#/components/schemas/HumanHostedWorkspaceComponent"
+          },
+          "nodes": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "node_id": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "boot_id": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "qualified_boot_id": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "inventory_observed_at_ms": {
+                  "type": "integer"
+                },
+                "inventory_expires_at_ms": {
+                  "type": "integer"
+                },
+                "fresh": {
+                  "type": "boolean"
+                },
+                "admitted": {
+                  "type": "boolean"
+                },
+                "components": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/HumanHostedWorkspaceComponent"
+                  }
+                },
+                "available_slots": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "slots_observed_at_ms": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "node_id",
+                "fresh",
+                "admitted",
+                "components"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "environment",
+          "observed_at_ms",
+          "git_home",
+          "nodes"
         ],
         "additionalProperties": false
       },
@@ -2079,6 +2239,9 @@
                     "type": "string",
                     "format": "uuid"
                   },
+                  "git_refusal": {
+                    "$ref": "#/components/schemas/HumanGitRefusal"
+                  },
                   "wait_ms": {
                     "type": "integer",
                     "minimum": 0
@@ -2231,6 +2394,25 @@
           "completed_without_changes": {
             "const": true,
             "description": "Present on a completed task whose latest confirmed default-policy settlement found no file change (delivery state no_change)."
+          },
+          "hold_extension": {
+            "description": "One supervisor or owner intervention on the current attempt. Only automatic expiry is deferred. An inactive receipt cannot be renewed.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["project_id", "task_id", "attempt_id", "operation_id", "result_id", "actor", "reason", "next_action", "recorded_at_ms", "expires_at_ms", "active"],
+            "properties": {
+              "project_id": { "type": "string", "format": "uuid" },
+              "task_id": { "type": "string", "format": "uuid" },
+              "attempt_id": { "type": "string", "format": "uuid" },
+              "operation_id": { "type": "string", "format": "uuid" },
+              "result_id": { "anyOf": [{ "type": "string", "format": "uuid" }, { "type": "null" }] },
+              "actor": { "type": "object" },
+              "reason": { "type": "string" },
+              "next_action": { "type": "string" },
+              "recorded_at_ms": { "type": "integer" },
+              "expires_at_ms": { "type": "integer" },
+              "active": { "type": "boolean" }
+            }
           },
           "delivery_holds": {
             "type": "array",
@@ -3725,6 +3907,29 @@
         ],
         "additionalProperties": false
       },
+      "HumanGitRefusal": {
+        "description": "The bounded part of an aq-git refusal of the Git operation named next to it: the aq-git error code (only `[a-z0-9_]{1,64}`; absent when Git sent none or another form) and the operation state the response carried (absent when the response omitted it, as aq-git does for a request it refused before journaling it). `retry_after_ms` is when AQ next asks Git for a followed branch it parked after a spent busy budget. Adapter messages and details are never kept.",
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "operation_state": {
+            "enum": [
+              "pending",
+              "complete",
+              "failed"
+            ]
+          },
+          "retry_after_ms": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
       "HumanSourceFailure": {
         "enum": [
           "read_contention",
@@ -4083,6 +4288,13 @@
                 "type": "string",
                 "maxLength": 128
               },
+              "git_operation_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "git_refusal": {
+                "$ref": "#/components/schemas/HumanGitRefusal"
+              },
               "message": {
                 "type": "string",
                 "maxLength": 512
@@ -4261,6 +4473,51 @@
               "recorded_at_ms"
             ],
             "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "description": "The successor of handed-off attempt `predecessor` is held because the candidate built from its saved work is not ready; no attempt starts from the original base. `reason` is the server reason code, `service` who acts and `action` the next action; `recorded_at_ms` is the last change. Cleared once the candidate is ready.",
+            "properties": {
+              "code": {
+                "const": "handoff_candidate_not_ready"
+              },
+              "predecessor": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 96
+              },
+              "service": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "action": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              },
+              "message": {
+                "type": "string",
+                "maxLength": 1024
+              },
+              "recorded_at_ms": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "code",
+              "predecessor",
+              "reason",
+              "service",
+              "action",
+              "message",
+              "recorded_at_ms"
+            ],
+            "additionalProperties": false
           }
         ]
       },
@@ -4299,7 +4556,7 @@
       },
       "HumanListReason": {
         "type": "object",
-        "description": "The most important readiness reason of an open task: blockers_unsatisfied (count of unsatisfied prerequisites), a hierarchy code (count of such relationships), or the code of the first readiness reason (plus hold_reason for task_held).",
+        "description": "Current merge queue evidence for a held task or the most important readiness reason of an open task: blockers_unsatisfied (count of unsatisfied prerequisites), a hierarchy code (count of such relationships), or the code of the first readiness reason (plus hold_reason for task_held).",
         "properties": {
           "code": {
             "type": "string",
@@ -4307,6 +4564,11 @@
             "maxLength": 128
           },
           "count": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "valid_until_ms": {
+            "description": "Exclusive UTC epoch millisecond expiry of the merge_queued observation.",
             "type": "integer",
             "minimum": 1
           },

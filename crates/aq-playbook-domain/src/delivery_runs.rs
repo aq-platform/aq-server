@@ -75,7 +75,7 @@ pub async fn origin(
     let ready: Option<Value> = sqlx::query_scalar(
         "SELECT engine_receipt->'result_ready' FROM playbook_outbox
          WHERE namespace_id=$1 AND generation=$2 AND producer='aq.host.bridge@1'
-         AND (engine_receipt->'runs') ? $3",
+         AND engine_receipt ? 'result_ready' AND (engine_receipt->'runs') ? $3",
     )
     .bind(namespace.namespace_id)
     .bind(namespace.generation)
@@ -142,6 +142,9 @@ pub trait DeliveryOps: Send + Sync {
         _origin: &ResultReady,
     ) -> Result<MergeReadiness> {
         Ok(MergeReadiness::Proceed)
+    }
+    async fn repair_pending(&self, _db: &mut PgConnection, _result: Uuid) -> Result<bool> {
+        Ok(false)
     }
     /// The title and body of the task's pull request.
     async fn pull_request_text(&self, workspace: Uuid, task: Uuid) -> Result<(String, String)>;
@@ -585,7 +588,9 @@ impl DeliveryRuns<'_> {
             // Task a013e310: a merge whose recorded merge already settled its
             // result has nothing left to do, whatever its cleanup still waits on.
             if command == "pull_request.merge"
-                && delivery_decisions::merge_settled(db, operation, origin.result_id).await?
+                && (delivery_decisions::merge_settled(db, operation, origin.result_id).await?
+                    || delivery_decisions::merged_elsewhere_settled(db, request, origin.result_id)
+                        .await?)
             {
                 return Ok(Some(Completion::new("merged", json!({}))));
             }

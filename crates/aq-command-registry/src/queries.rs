@@ -106,6 +106,8 @@ const LABEL_PROGRESS: &[QueryParam] = &[
         r#"{"type":"integer","minimum":1,"maximum":100,"default":50,"description":"Groups per read"}"#,
     ),
 ];
+/// aq-human-work label_durations.rs `Query`: one project and one exact label.
+const LABEL_DURATIONS: &[QueryParam] = &[req("project_id", UUID), req("label", LABEL)];
 const PLAYBOOK_LIMIT: QueryParam = opt(
     "limit",
     r#"{"type":"integer","minimum":1,"maximum":25,"default":25}"#,
@@ -401,6 +403,10 @@ pub fn declared(path: &str) -> Option<&'static [QueryParam]> {
         "/api/human/projects/{project}/knowledge" => HUMAN_PAGE,
         // agent_access/human.rs::label_progress (aq-human-work `label_progress::Query`)
         "/api/human/work/label-progress" => LABEL_PROGRESS,
+        // agent_access/human.rs::label_durations (aq-human-work `label_durations::Query`)
+        "/api/human/work/label-durations" => LABEL_DURATIONS,
+        // agent_access/human.rs::project_durations (aq-human-work `label_durations::ProjectQuery`)
+        "/api/human/work/project-durations" => const { &[req("project_id", UUID)] },
         // agent_access/human.rs::task; human/work.rs::summary, ::work
         "/api/human/projects/{project}/tasks/{node}"
         | "/api/human/projects/{project}/tasks/{node}/summary"
@@ -588,9 +594,10 @@ fn operational_query(path: &str) -> Option<&'static [QueryParam]> {
         | "/api/settings/global-supervisor-document"
         | "/api/intelligence/registry" => NONE,
         // repository_onboarding.rs::show; profiled_execution/disposition.rs::read;
-        // aq-supervisor-control api.rs::operation
+        // disposition/source_handoff.rs::read; aq-supervisor-control api.rs::operation
         "/api/repositories/onboard/{operation_id}"
         | "/api/execution/attempts/{id}/disposition"
+        | "/api/execution/projects/{project}/attempts/{id}/source-handoff"
         | "/api/supervisors/{id}/operations/{operation}" => NONE,
         // aq-playbook-authoring http.rs::list, ::read; aq-internal-work http.rs::read,
         // ::operation, ::run; routing/http.rs::policy, ::routes

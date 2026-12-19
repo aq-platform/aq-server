@@ -113,22 +113,27 @@ matters.
 
 ### Adding a migration
 
-Migrations in `crates/aq-server/migrations/` are numbered without gaps
-(`python3 scripts/migration_catalog.py` checks them; see
-[`docs/development.md`](docs/development.md#database-migrations)). When
-another PR has taken your number, do not renumber by hand: after
-`git fetch origin` and merging `origin/main`, run
-`python3 scripts/renumber-migrations.py`. It renames the migrations your
-branch adds to follow main's newest one and rewrites the number where your
-branch wrote it (`value='N'`, `supported >= N`, `COUNTS_N`, `PRIORS_N`,
-`*_FORMAT N`, `const FORMAT: u32 = N;`, `migration N`). `--check` only reports and exits 1 when
-renumbering is needed. Its test is `python3 scripts/test-renumber-migrations.py`.
-CI ran against an older main, so run `python3 scripts/renumber-migrations.py --check`
-again right before merging (after `git fetch`). For delivered task results the
-host can do this itself: host catalog 2.10.0's `branch.renumber_migrations`
-merges main into the task branch, runs main's copy of the script, commits and
-re-publishes, when the delivery playbook asks for it
-([`docs/implementation/delivery-migration-renumber-rule.md`](docs/implementation/delivery-migration-renumber-rule.md)).
+Numbers in `crates/aq-server/migrations/` must be unique and gap-free. Use
+a provisional number while developing. Follow the
+[database migration conventions](docs/development.md#database-migrations).
+
+1. Finish the change. In a branch you can update, run `git fetch origin`
+   and merge `origin/main`. Resolve conflicts within scope, preserving both
+   changes. An AQ-managed checkout uses the supplied base. Inspect AQ's
+   checkout notes and resolve any flagged paths. A frozen history mount
+   cannot confirm the live tip. Leave commits and publication to AQ when
+   it manages them.
+2. Once integrated, run `python3 scripts/renumber-migrations.py --check`.
+   If it reports a collision, run `python3 scripts/renumber-migrations.py`
+   and repeat the check. The tool renames the branch's new migrations and
+   updates their state-format stamps and supported references.
+3. Run `python3 scripts/migration_catalog.py`, review the diff including
+   version references, and rerun the affected checks. If changing the
+   renumbering tool, run `python3 scripts/test-renumber-migrations.py`.
+4. Report unresolved paths, unavailable Git operations and missing checks.
+   If you control the merge, check the current target again before merging.
+   During AQ delivery, `branch.renumber_migrations` can merge a newer main
+   and run its tools on the original branch when the playbook requests it.
 
 ### CI wall time
 
@@ -136,10 +141,10 @@ re-publishes, when the delivery playbook asks for it
 | --- | --- |
 | `tests` | 10 min |
 | `fmt and clippy` | 10 min |
-| Each image or smoke job (`smoke`, `execution-smoke`, `recovery-smoke`, `update-lifecycle`) | 15 min |
+| Each image or smoke job (`smoke`, `execution-smoke`, `recovery-smoke`, `update-lifecycle`, `checkpoint-runtime`) | 15 min |
 | Whole workflow (critical path, push to last green job) | 20 min |
 
-**The server selects merge-queue tests from the combined diff against protected main.** Operations Markdown changes skip Rust and image suites. Changes confined to named integration-test directories run those domain binaries and the feature configurations. Delivery and supervisor inbox changes in the paths listed in `scripts/ci-scope.py` run all Rust suites and skip the four image and lifecycle exercises. Mixed changes take the broader scope. Unknown paths, deleted files, and changes to CI or shared fixtures get full queue coverage. Pull requests keep the fast gate. Manual CI runs always exercise the full suite. A push to main runs only what the merge queue did not run on that exact commit (`queue_left` in `scripts/ci-scope.py`), so the deploy does not wait for the same tests twice: nothing after a full queue run, the four image and lifecycle exercises after a queue run that skipped only those. After any other scoped queue run, or when the queue run cannot be read, the push runs everything. Run affected tests locally before handing off.
+**The server selects merge-queue tests from the combined diff against protected main.** Operations Markdown changes skip Rust and image suites. Changes confined to named integration-test directories run those domain binaries and the feature configurations. Delivery and supervisor inbox changes in the paths listed in `scripts/ci-scope.py` run all Rust suites and skip the five image and lifecycle exercises. Mixed changes take the broader scope. Unknown paths, deleted files, and changes to CI or shared fixtures get full queue coverage. Pull requests keep the fast gate. Manual CI runs always exercise the full suite. A push to main runs only what the merge queue did not run on that exact commit (`queue_left` in `scripts/ci-scope.py`), so the deploy does not wait for the same tests twice: nothing after a full queue run, the five image and lifecycle exercises after a queue run that skipped only those. After any other scoped queue run, or when the queue run cannot be read, the push runs everything. Run affected tests locally before handing off.
 
 The `tests` check is a fan-out of jobs in `ci.yml`, and the `tests` job at the
 end is the one aggregate check (it fails unless every job below succeeded):

@@ -68,6 +68,15 @@ pub enum OfferRefusal {
         claim_id: Option<Uuid>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stage: Option<String>,
+        /// The Git operation the source read was waiting for when it failed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        git_operation_id: Option<Uuid>,
+        /// aq-git's bounded refusal of that operation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        git_refusal: Option<SourceGitRefusal>,
+    },
+    WorkspaceSourceUnavailable {
+        detail: String,
     },
     HostedWorkspaceCapacityUnavailable,
     HostedEnvironmentIdentityConflict {
@@ -93,6 +102,30 @@ pub enum OfferRefusal {
         /// read separately so withdrawing a request takes effect immediately.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         additional_needs: Vec<String>,
+    },
+    /// A direct child source of the parent commit cannot be mounted. Names
+    /// the literal parent path, the exact gitlink, the responsible source and
+    /// service, and the next action. `recorded_at_ms` is the last change: an
+    /// unchanged refusal is not recorded again.
+    SubmoduleSource {
+        cause: String,
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        required_oid: Option<String>,
+        source: String,
+        service: String,
+        action: String,
+    },
+    /// The successor of handed-off attempt `predecessor` waits for the
+    /// candidate built from its saved work, so nothing starts from the
+    /// original base. Names why the candidate is not ready (`reason`), the
+    /// responsible service and the next action. `recorded_at_ms` is the last
+    /// change: an unchanged hold is not recorded again.
+    HandoffCandidateNotReady {
+        predecessor: Uuid,
+        reason: String,
+        service: String,
+        action: String,
     },
     /// The offer needs more than one slot of node `node_id` provides.
     SlotResourcesShort {
@@ -224,6 +257,21 @@ impl DeliveryAncestryWait {
     }
 }
 
+/// The bounded part of an aq-git refusal recorded with a source failure: the
+/// error code (`[a-z0-9_]{1,64}` only), the operation state the response
+/// carried (absent when omitted) and, for a parked followed branch, when AQ
+/// next asks Git. No adapter message or details.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceGitRefusal {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
+}
+
 /// Bounded source diagnostics. No adapter text or repository data is retained.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -325,6 +373,7 @@ impl OfferRefusal {
             Self::PlatformTextMissing { .. } => "platform_text_missing",
             Self::DeliveryAncestry { .. } => "delivery_ancestry_wait",
             Self::SourceObservation { .. } => "source_observation",
+            Self::WorkspaceSourceUnavailable { .. } => "workspace_source_unavailable",
             Self::RouteApprovalMissing => "route_approval_missing",
             Self::RouteToolUnavailable { .. } => "route_tool_unavailable",
             Self::HostedWorkspaceCapacityUnavailable => "hosted_workspace_capacity_unavailable",
@@ -336,6 +385,8 @@ impl OfferRefusal {
             #[cfg(feature = "project_environments")]
             Self::NoNodeHasEnvironment { .. } => "no_node_has_environment",
             Self::SlotResourcesShort { .. } => "slot_resources_short",
+            Self::SubmoduleSource { .. } => "submodule_source",
+            Self::HandoffCandidateNotReady { .. } => "handoff_candidate_not_ready",
         }
     }
     /// Which of the two limits is the one exceeded.
@@ -403,6 +454,7 @@ impl OfferRefusal {
                 wait.message()
             ),
             Self::SourceObservation { reason, .. } => reason.message().into(),
+            Self::WorkspaceSourceUnavailable { detail } => detail.clone(),
             Self::RouteApprovalMissing => "Check that the level allows automatic routing and a candidate is approved for this route's risk and capabilities in Settings.".into(),
             Self::RouteToolUnavailable { tool } => format!(
                 "This route requires {tool}. Check the task's workspace, execution environment and role permissions."
@@ -420,6 +472,28 @@ impl OfferRefusal {
             #[cfg(feature = "project_environments")]
             Self::NoNodeHasEnvironment { environment, .. } => format!(
                 "AQ does not offer this task yet: no node lists environment `{environment}` in its inventory. It is offered once a node can run that environment."
+            ),
+            Self::SubmoduleSource {
+                cause,
+                path,
+                required_oid,
+                source,
+                service,
+                action,
+            } => format!(
+                "AQ does not offer this task: child source `{path}`{} is blocked ({cause}) at {source}. Responsible: {service}. Next: {action} AQ rechecks the task when the configuration changes.",
+                required_oid
+                    .as_deref()
+                    .map(|oid| format!(" at {oid}"))
+                    .unwrap_or_default()
+            ),
+            Self::HandoffCandidateNotReady {
+                predecessor,
+                reason,
+                service,
+                action,
+            } => format!(
+                "AQ holds this task: the saved work of handed-off attempt {predecessor} is not ready ({reason}), and its successor does not start from the original base. Responsible: {service}. Next: {action} AQ rechecks on each scheduling pass and starts the successor once from the saved work."
             ),
             Self::SlotResourcesShort {
                 node_id,
@@ -572,13 +646,14 @@ pub async fn clear(pool: &PgPool, task: Uuid) {
 
 /// Composition resolves startup refusals. Keep an ancestry wait until the
 /// current Graph prerequisites and the exact export pass the publication fence,
-/// and keep source, slot and hosted workspace refusals until publication.
+/// and keep source, slot, hosted workspace and handoff candidate refusals until
+/// publication (the handoff hold also clears once its candidate is ready).
 pub async fn clear_after_compose(pool: &PgPool, task: Uuid) {
     clear_matching(pool, task, false).await;
 }
 
 async fn clear_matching(pool: &PgPool, task: Uuid, include_ancestry: bool) {
-    let cleared = sqlx::query("DELETE FROM task_offer_refusals WHERE task_id=$1 AND ($2 OR refusal->>'code' NOT IN ('delivery_ancestry_wait','slot_resources_short','source_observation','hosted_workspace_capacity_unavailable'))")
+    let cleared = sqlx::query("DELETE FROM task_offer_refusals WHERE task_id=$1 AND ($2 OR refusal->>'code' NOT IN ('delivery_ancestry_wait','slot_resources_short','source_observation','hosted_workspace_capacity_unavailable','workspace_source_unavailable','submodule_source','handoff_candidate_not_ready'))")
         .bind(task)
         .bind(include_ancestry)
         .execute(pool)
@@ -682,6 +757,35 @@ mod tests {
         );
     }
 
+    #[test]
+    fn handoff_candidate_hold_names_reason_service_action_and_last_change() {
+        let predecessor = uuid::Uuid::new_v4();
+        let hold = super::OfferRefusal::HandoffCandidateNotReady {
+            predecessor,
+            reason: "saved_source_unconfirmed".into(),
+            service: "aq-server source retention".into(),
+            action: "Confirm the saved checkpoint's central retention.".into(),
+        };
+        let shown = hold.shown(42);
+        assert_eq!(shown["code"], "handoff_candidate_not_ready");
+        assert_eq!(shown["predecessor"], serde_json::json!(predecessor));
+        assert_eq!(shown["reason"], "saved_source_unconfirmed");
+        assert_eq!(shown["service"], "aq-server source retention");
+        assert_eq!(shown["recorded_at_ms"], 42);
+        let message = shown["message"].as_str().unwrap();
+        assert!(
+            message.contains("not start from the original base"),
+            "{message}"
+        );
+        assert!(message.contains("Next: Confirm"), "{message}");
+        assert!(super::is_refusal(&hold.refusal()));
+        assert_eq!(
+            serde_json::from_value::<super::OfferRefusal>(serde_json::to_value(&hold).unwrap())
+                .unwrap(),
+            hold
+        );
+    }
+
     use super::{OfferRefusal, SourceBytes};
 
     #[test]
@@ -749,6 +853,8 @@ mod tests {
             reason: SourceFailure::ExportCapacityBusy,
             claim_id: None,
             stage: None,
+            git_operation_id: None,
+            git_refusal: None,
         };
         assert_eq!(busy.shown(7)["reason"], "export_capacity_busy");
         assert!(busy.message().contains("No new reservation"));

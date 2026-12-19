@@ -21,7 +21,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::{Postgres, Row, Transaction};
+use sqlx::{PgPool, Postgres, Row, Transaction};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -141,6 +141,18 @@ pub fn admin_routes() -> Router<AppState> {
         .route(
             "/api/projects/{project}/source-transfers/{transfer}/reconcile",
             post(finalize::reconcile),
+        )
+        .route(
+            "/api/source-retention/lfs-backups",
+            post(lfs::backup::capture_route),
+        )
+        .route(
+            "/api/source-retention/lfs-backups/{backup}/restore",
+            post(lfs::backup::restore_route),
+        )
+        .route(
+            "/api/source-retention/lfs-backups/{backup}/release",
+            post(lfs::backup::release_route),
         )
         .layer(DefaultBodyLimit::max(16384))
 }
@@ -419,3 +431,5 @@ pub mod profiled_base;
 pub mod result_retention;
 
 pub mod gc;
+
+pub(crate) mod lfs;

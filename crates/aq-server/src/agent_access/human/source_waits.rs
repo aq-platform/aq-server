@@ -33,6 +33,8 @@ pub(super) async fn refresh(
         reason: previous,
         claim_id,
         stage,
+        git_operation_id,
+        git_refusal,
     }) = serde_json::from_value(value.clone())
     else {
         return Ok(false);
@@ -80,6 +82,8 @@ pub(super) async fn refresh(
             reason,
             claim_id: claim_id.filter(|_| same_reason),
             stage: stage.filter(|_| same_reason),
+            git_operation_id: git_operation_id.filter(|_| same_reason),
+            git_refusal: git_refusal.filter(|_| same_reason),
         })
         .map_err(|_| unavailable())?;
         sqlx::query("UPDATE task_offer_refusals SET refusal=$5,recorded_at_ms=$6 WHERE task_id=$1 AND project_id=$2 AND refusal=$3 AND recorded_at_ms=$4")

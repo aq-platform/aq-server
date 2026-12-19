@@ -48,11 +48,42 @@ pub(super) async fn refusal(
             && !aq_delivery::retained_publication::exact_published(tx, r.report.report_id, &head)
                 .await
                 .map_err(db)?
+            && !repair_published(tx, r, &head).await?
         {
             return Ok(Some(Undeliverable::DeliveryMissing));
         }
     }
     Ok(None)
+}
+
+async fn repair_published(
+    tx: &mut Transaction<'_, Postgres>,
+    r: &results::RecordedResult,
+    head: &str,
+) -> Result<bool> {
+    let task = r.spec.task.task_id;
+    let alias: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM delivery_git_grants WHERE attempt_id=$1 AND task_ref<>$2)",
+    )
+    .bind(r.report.binding.attempt_id)
+    .bind(aq_delivery::commands::task_branch(task))
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(db)?;
+    if !alias {
+        return Ok(false);
+    }
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM delivery_repairs WHERE repair_task=$1 AND repair_result=$2
+                       AND project_id=$3 AND published_head=$4)",
+    )
+    .bind(task)
+    .bind(r.report.report_id)
+    .bind(r.spec.lifecycle.project_id)
+    .bind(head)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(db)
 }
 
 pub(crate) async fn source_locked(

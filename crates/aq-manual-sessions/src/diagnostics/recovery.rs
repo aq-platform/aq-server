@@ -324,6 +324,24 @@ pub(super) async fn save(conn: &mut PgConnection, node: Uuid, id: Uuid, body: Va
     Ok(())
 }
 
+/// Current reports after `after` whose handoff an accepted exact-binding recovery
+/// (`recovered` or `already_complete`) proved delivered, while their stopped attempt
+/// still lacks retained source or quiescent effects. `only` limits it to one report.
+/// A trigger for the facts owner, never proof of custody or authority to replay.
+pub async fn delivered_handoffs(
+    conn: &mut PgConnection,
+    after: Option<Uuid>,
+    limit: i64,
+    only: Option<Uuid>,
+) -> sqlx::Result<Vec<Uuid>> {
+    sqlx::query_scalar(include_str!("recovery/delivered_handoff.sql"))
+        .bind(after)
+        .bind(limit)
+        .bind(only)
+        .fetch_all(conn)
+        .await
+}
+
 /// Classify a missed source handoff for a stopped claim. Only the caller
 /// knows whether the source is still missing after ordinary reconciliation.
 pub async fn source_handoff(
@@ -331,14 +349,11 @@ pub async fn source_handoff(
     attempt: Uuid,
     project: Uuid,
     now: i64,
-) -> sqlx::Result<String> {
-    Ok(
-        sqlx::query_scalar(include_str!("recovery/source_handoff.sql"))
-            .bind(attempt)
-            .bind(project)
-            .bind(now)
-            .fetch_optional(pool)
-            .await?
-            .unwrap_or_else(|| "no_matching_request".into()),
-    )
+) -> sqlx::Result<Option<(String, Uuid)>> {
+    sqlx::query_as(include_str!("recovery/source_handoff.sql"))
+        .bind(attempt)
+        .bind(project)
+        .bind(now)
+        .fetch_optional(pool)
+        .await
 }

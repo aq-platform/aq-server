@@ -1067,3 +1067,6 @@ mod pressure;
 
 #[path = "profiled_source_exports/bundles.rs"]
 mod bundles;
+
+#[path = "profiled_source_exports/scan.rs"]
+mod scan;

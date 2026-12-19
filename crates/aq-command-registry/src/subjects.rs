@@ -113,6 +113,8 @@ pub fn subject(kind: &str) -> Option<SubjectRule> {
         | "task.route.clear"
         | "task.dependency.add"
         | "task.dependency.remove"
+        | "task.dependency.cross_project.add"
+        | "task.dependency.cross_project.remove"
         | "task.parent.set" => TASK,
         "knowledge.correct" | "knowledge.verify" | "knowledge.retire" | "knowledge.restore" => {
             RECORD

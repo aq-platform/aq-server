@@ -100,6 +100,28 @@ impl Task {
         result: Uuid,
         waiting: Option<Uuid>,
     ) -> sqlx::Result<Option<ExternalRevision>> {
+        self.receipt_revision(db, result, waiting, false).await
+    }
+
+    /// Task 44e974bc: the exact external receipt of the held result,
+    /// whatever its holds' activations or older running merge rows say. Only
+    /// an owner or supervisor release of a queue hold names this tuple; it
+    /// approves nothing by itself and cannot retire a wait.
+    pub async fn merged_revision(
+        self,
+        db: &mut PgConnection,
+        result: Uuid,
+    ) -> sqlx::Result<Option<ExternalRevision>> {
+        self.receipt_revision(db, result, None, true).await
+    }
+
+    async fn receipt_revision(
+        self,
+        db: &mut PgConnection,
+        result: Uuid,
+        waiting: Option<Uuid>,
+        any_hold: bool,
+    ) -> sqlx::Result<Option<ExternalRevision>> {
         let row: Option<(String, Uuid)> = sqlx::query_as(
             "SELECT r.report_digest,g.repository_id FROM delivery_external_merges x
              JOIN delivery_merge_evidence m USING(operation_id)
@@ -110,7 +132,7 @@ impl Task {
              JOIN project_execution_bindings b ON b.project_id=m.project_id
              WHERE b.deleted IS NULL AND b.paused IS NULL AND x.report_id=$1 AND x.task_id=$2 AND m.project_id=$3
                AND p.state='merged' AND p.number=m.pull_request AND p.checks_head=m.expected_head_sha
-               AND (
+               AND ($5 OR
                  ($4::uuid IS NULL AND EXISTS (SELECT 1 FROM delivery_admission_holds h
                    JOIN delivery_admission_releases r USING(hold_id)
                    WHERE h.project_id=m.project_id AND h.task_id=x.task_id AND h.mode='queue'
@@ -130,7 +152,7 @@ impl Task {
                )
              FOR SHARE OF b,p",
         )
-        .bind(result).bind(self.task).bind(self.project).bind(waiting)
+        .bind(result).bind(self.task).bind(self.project).bind(waiting).bind(any_hold)
         .fetch_optional(&mut *db).await?;
         let Some((digest, repository_id)) = row else {
             return Ok(None);

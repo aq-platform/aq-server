@@ -717,7 +717,7 @@ async fn check_missing_head_redispatch(f: &Fixture, report: &ResultReport, prior
     .await
     .unwrap();
     let retained = identity(
-        &pool,
+        &mut pool.acquire().await.unwrap(),
         f.selection.lineage.project_id,
         id,
         &revision,
@@ -778,3 +778,6 @@ async fn observe_missing_head(f: &Fixture, id: Uuid) {
 
 #[path = "pushed_ref/lapsed.rs"]
 mod lapsed;
+
+#[path = "pushed_ref/returned.rs"]
+mod returned;

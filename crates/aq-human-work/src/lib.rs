@@ -11,6 +11,7 @@ pub mod graph_page;
 pub mod history;
 pub mod hold_observation;
 pub mod knowledge_actions;
+pub mod label_durations;
 pub mod label_progress;
 pub mod list_states;
 pub mod overview;

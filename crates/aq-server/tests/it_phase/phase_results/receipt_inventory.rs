@@ -216,6 +216,18 @@ async fn inventory_case(unchanged: bool) {
         assert!(refused["started"].is_null());
         assert!(refused.get("stopped").is_none());
     }
+    // Task a7c3e1d2: the last digest_mismatch keeps both sides for attempt.source_handoff.show.
+    let kept: Value = sqlx::query_scalar(
+        "SELECT evidence FROM receipt_inventory_mismatches WHERE attempt_id=$1 AND node_id=$2",
+    )
+    .bind(binding.attempt_id)
+    .bind(node_id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(kept["observed"]["stopped_digest"], json!(Digest::of(b"conflict")));
+    assert_eq!(kept["expected"]["stopped_digest"], json!(stop_digest), "{kept}");
+    assert!(kept["differs"].as_array().unwrap().contains(&json!("stopped_digest")));
     let (mut tx, free) = aq_server::test_support::slot_poll_open(&env.state, &auth, slot as u32)
         .await
         .unwrap();
@@ -231,17 +243,52 @@ async fn inventory_case(unchanged: bool) {
         .await
         .unwrap();
     tx.commit().await.unwrap();
+    // Task b2307a46: the stopped, released attempt is compared by its own identity
+    // even though another claim now uses its slot.
     let reused = inventory(&app, &env.credential, &req).await;
-    assert_eq!(reused["refusal"], "slot_reassigned");
-    assert!(reused["started"].is_null());
-    assert!(reused.get("stopped").is_none());
-    assert!(
-        sqlx::query_scalar::<_, bool>(
-            "SELECT stopped_at_ms IS NULL FROM manual_agent_sessions WHERE id=$1"
-        )
-        .bind(occupant)
-        .fetch_one(&env.pool)
-        .await
-        .unwrap()
+    assert_eq!(reused, pending);
+    assert!(reused["refusal"].is_null());
+    let mut wrong_slot = req.clone();
+    wrong_slot["items"][0]["slot"] = json!(slot + 1);
+    assert_eq!(
+        inventory(&app, &env.credential, &wrong_slot).await["refusal"],
+        "slot_reassigned"
     );
+    // An attempt that still holds compute is refused while another claim uses its slot.
+    let set_released = |released: bool| {
+        let pool = env.pool.clone();
+        async move {
+            let mut tx = pool.begin().await.unwrap();
+            sqlx::query("SET LOCAL session_replication_role=replica")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE execution_attempt_compute SET released=$2 WHERE attempt_id=$1")
+                .bind(binding.attempt_id)
+                .bind(released)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
+    };
+    set_released(false).await;
+    let held = inventory(&app, &env.credential, &req).await;
+    assert_eq!(held["refusal"], "slot_reassigned");
+    assert!(held["started"].is_null());
+    assert!(held.get("stopped").is_none());
+    set_released(true).await;
+    // The occupant is never read for evidence or changed.
+    let (stopped_at, slots): (Option<i64>, i64) = sqlx::query_as(
+        "SELECT m.stopped_at_ms,(SELECT count(*) FROM manual_agent_slots s
+            WHERE s.session_id=m.id AND s.node_id=$2 AND s.slot=$3)
+         FROM manual_agent_sessions m WHERE m.id=$1 AND m.status='running'",
+    )
+    .bind(occupant)
+    .bind(node_id)
+    .bind(slot)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!((stopped_at, slots), (None, 1));
 }

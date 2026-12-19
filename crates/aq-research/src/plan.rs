@@ -118,6 +118,16 @@ pub enum PlanError {
     },
 }
 
+/// The id of the batch that playbook run `run` names `name` in loop
+/// `loop_id`: the same name in the same run is the same batch, so a repeated
+/// start answers for the batch the first one created.
+pub fn batch_id(loop_id: Uuid, run: &str, name: &str) -> Uuid {
+    Uuid::new_v5(
+        &loop_id,
+        format!("aq.research.batch/{run}/{name}").as_bytes(),
+    )
+}
+
 /// Deterministic: the same (batch_id, spec) always yields the same ids and chunks.
 ///
 /// Each item plans its run task and, when the spec has a score template, the

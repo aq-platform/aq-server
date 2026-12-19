@@ -679,6 +679,18 @@ pub async fn run_step(
                     }
                     Some(with_refresh(db, request, target, task, now_ms).await?)
                 }
+                // A custom playbook can call the legacy command directly.
+                // Only enable the additional repository hook for a project
+                // that explicitly selected it in Settings.
+                None if command == "branch.renumber_migrations" => {
+                    let mut prepared = request.clone();
+                    let enabled: bool = sqlx::query_scalar(
+                        "SELECT EXISTS(SELECT FROM scoped_playbook_settings WHERE key=$1 AND value='true'::jsonb)"
+                    ).bind(format!("project.{project}.delivery.renumber_migrations"))
+                        .fetch_one(&mut *db).await?;
+                    prepared["version_tool_enabled"] = json!(enabled);
+                    Some(prepared)
+                }
                 None => None,
             };
             let prepared = FrozenCommand::new(operation, command, with.as_ref().unwrap_or(request));
@@ -1055,14 +1067,26 @@ impl MergeStep<'_> {
             .observe_default_branch(pool, self.project, target, self.now_ms)
             .await
         {
-            tracing::warn!(project = %self.project, %error, "post-merge default branch checks deferred");
+            tracing::warn!(project = %self.project, forge_error_class = error.forge_class(), %error,
+                "post-merge default branch checks deferred");
         }
+        let repair_head: Option<String> = sqlx::query_scalar(
+            "SELECT to_jsonb(r)->>'repair_head' FROM delivery_branch_refreshes r
+             WHERE task_id=$1 AND project_id=$2 AND repository_id=$3 AND result_head=$4",
+        )
+        .bind(self.task)
+        .bind(self.project)
+        .bind(target.git.repository_id)
+        .bind(result)
+        .fetch_optional(db)
+        .await?
+        .flatten();
         Ok(Some(
             delivery
                 .finish_merge(
                     TaskOperation::new(operation, target, self.task),
                     pr,
-                    (result, pin),
+                    (repair_head.as_deref().unwrap_or(result), pin),
                 )
                 .await,
         ))

@@ -75,18 +75,23 @@ fn criteria(context: &Value, task: Uuid) -> Result<Vec<Criterion>, AppError> {
         .as_array()
         .and_then(|a| a.iter().find(|n| n["id"] == task.to_string()))
         .ok_or_else(|| refused("root task missing from context"))?;
+    task_criteria(root).map_err(refused)
+}
+/// The pinned acceptance criteria of a Graph task node: its acceptance
+/// criteria text (or its body when that is blank) in chunks of at most
+/// 8192 bytes. A later revision of the task yields the criteria an explicit
+/// re-pin judges, with the same identities the attempt was pinned with.
+pub(crate) fn task_criteria(root: &Value) -> Result<Vec<Criterion>, &'static str> {
     let acceptance = root["acceptance_criteria"]
         .as_str()
-        .ok_or_else(|| refused("task acceptance criteria missing"))?;
+        .ok_or("task acceptance criteria missing")?;
     let body = if acceptance.trim().is_empty() {
-        root["body"]
-            .as_str()
-            .ok_or_else(|| refused("task body missing"))?
+        root["body"].as_str().ok_or("task body missing")?
     } else {
         acceptance
     };
     if body.trim().is_empty() || body.len() > 16384 {
-        return Err(refused("task criterion blank or oversized"));
+        return Err("task criterion blank or oversized");
     }
     let mut result = Vec::new();
     let mut rest = body;
@@ -97,7 +102,7 @@ fn criteria(context: &Value, task: Uuid) -> Result<Vec<Criterion>, AppError> {
         }
         result.push(Criterion {
             id: aq_admission::Label::new(format!("authorized-task-text-{}", result.len() + 1))
-                .map_err(|_| refused("criterion label"))?,
+                .map_err(|_| "criterion label")?,
             text: rest[..end].into(),
         });
         rest = &rest[end..];
@@ -186,7 +191,8 @@ pub struct Assembly<'a> {
     pub generation: u64,
     pub enrolled: bool,
     pub supports_git_author: bool,
-    pub workspace: &'a crate::task_workspace_resume::Scope,
+    pub workspace: crate::task_workspace_resume::Scope,
+    pub git: Option<aq_delivery::git_grant::GitGrant>,
 }
 /// Re-derives the frozen confinement mode from the selection's placement facts
 /// and the role's execution profile.
@@ -203,6 +209,81 @@ fn confinement_mode(
     aq_selection::admit_confinement(decision.inputs.placement.as_ref(), &confinement, harness)
         .map_err(|_| refused("selected confinement admission"))
 }
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn checkout(
+    state: &AppState,
+    compiled: &Compiled,
+    source: &Observation,
+    task: &TaskRevision,
+    context: &serde_json::Value,
+    workspace: &crate::task_workspace_resume::Scope,
+    generation: u64,
+    enrolled: bool,
+) -> Result<
+    (
+        crate::task_workspace_resume::Scope,
+        Option<aq_delivery::git_grant::GitGrant>,
+    ),
+    AppError,
+> {
+    let mut workspace = workspace.clone();
+    // The persisted grant and the review requirement are published together.
+    let mut git = if enrolled {
+        #[cfg(feature = "research_loops")]
+        if let Some(base_task) = aq_research::base::Origin::from_observation(&source.bytes)
+            .and_then(|base| base.pushed_from)
+        {
+            let retention = state
+                .source_retention
+                .as_ref()
+                .ok_or_else(|| refused("source retention unavailable"))?;
+            let current = aq_delivery::git_grant::base_task_ref_matches(
+                &retention.config.git_socket,
+                &source.admission,
+                base_task,
+            )
+            .await;
+            if !matches!(current, Ok(true)) {
+                return Err(refused("research base task ref unavailable or moved"));
+            }
+        }
+        Some(super::super::git_grant::offer(state, source, task.task_id).await?)
+    } else {
+        None
+    };
+    let project = &compiled.frozen.project.binding;
+    let returned = if let Some(grant) = &mut git {
+        let main_ref = project
+            .publication
+            .as_ref()
+            .map_or("refs/heads/main", |p| p.target.as_str());
+        super::super::git_grant::workspaces::extensions::prepare_return(
+            state, source, main_ref, grant,
+        )
+        .await?
+    } else {
+        None
+    };
+    let sources: Vec<super::super::git_grant::workspaces::Source> =
+        serde_json::from_value(workspace.evidence["sources"].clone())
+            .map_err(|_| refused("workspace source identities"))?;
+    workspace.extensions = super::super::git_grant::workspaces::extensions::discover(
+        state,
+        source,
+        git.as_ref(),
+        &sources,
+        generation as i64,
+        task.task_id,
+        context,
+    )
+    .await?;
+    workspace.extensions.returned = returned;
+    if workspace.extensions.has_resources() {
+        workspace.requires_workspace = true;
+    }
+    Ok((workspace, git))
+}
+
 pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
     let Assembly {
         stage,
@@ -219,7 +300,8 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         generation,
         enrolled,
         supports_git_author,
-        workspace,
+        mut workspace,
+        git,
     } = input;
     let selected: &ResolvedSelection = decision
         .outcome
@@ -320,30 +402,35 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         &source_operation,
         &canonical(&(decision.decision_id, node, generation))?,
     );
-    // The persisted grant and the review requirement are published together.
-    let git = if enrolled {
-        #[cfg(feature = "research_loops")]
-        if let Some(base_task) = aq_research::base::Origin::from_observation(&source.bytes)
-            .and_then(|base| base.pushed_from)
-        {
-            let retention = state
-                .source_retention
-                .as_ref()
-                .ok_or_else(|| refused("source retention unavailable"))?;
-            let current = aq_delivery::git_grant::base_task_ref_matches(
-                &retention.config.git_socket,
-                &source.admission,
-                base_task,
+    let ready_node = ready
+        .items
+        .iter()
+        .find(|r| &r.revision == task)
+        .map(|r| &r.node)
+        .ok_or_else(|| refused("ready task metadata missing"))?;
+    let optional_history = workspace.history.optional_history;
+    workspace.history = match super::super::git_grant::history::offer(
+        state,
+        &source,
+        ready_node,
+        &compiled.effective,
+        workspace.read_only_git && git.is_some(),
+    )
+    .await
+    {
+        Ok(history) => history,
+        Err(tool) => {
+            let reason = aq_role_settings::refusals::OfferRefusal::RouteToolUnavailable { tool };
+            return Err(crate::role_settings::offer_refused(
+                state,
+                task.task_id,
+                source.admission.project_id,
+                &reason,
             )
-            .await;
-            if !matches!(current, Ok(true)) {
-                return Err(refused("research base task ref unavailable or moved"));
-            }
+            .await);
         }
-        Some(super::super::git_grant::offer(state, &source, task.task_id, attempt_id).await?)
-    } else {
-        None
     };
+    workspace.history.optional_history = optional_history;
     let policy_retry_pin = if let Some((input, pin)) = &compiled.policy_retry {
         if git
             .as_ref()
@@ -691,6 +778,27 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         .collect::<Result<Vec<_>, _>>()?;
     let mode = confinement_mode(&compiled, &decision, harness)?;
     let required_caps = capabilities(mode)?;
+    if workspace.extensions.has_resources() {
+        workspace.extensions.require(&harness.capabilities)?;
+        let mut tx = state.store.pool.begin().await.map_err(crate::error::db)?;
+        let registered =
+            super::super::registration::admitted_runtime_locked(&mut tx, node.0, runtime.boot_id)
+                .await?;
+        workspace
+            .extensions
+            .require(&registered.request.capabilities)?;
+        let qualified = configuration
+            .qualified_runtimes
+            .iter()
+            .find(|q| q.runtime == runtime.runtime && q.qualification == runtime.qualification)
+            .ok_or_else(|| refused("runtime qualification"))?;
+        workspace.extensions.require(&qualified.capabilities)?;
+        tx.commit().await.map_err(crate::error::db)?;
+        let bytes = workspace.extensions.verify_objects(state).await?;
+        if workspace.extensions.manifests().next().is_some() {
+            workspace.extensions.source_bytes = Some(bytes);
+        }
+    }
     let spending_budget = project
         .ceilings
         .cost_limit_microunits
@@ -889,7 +997,7 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         decision,
         deadline,
         supports_git_author,
-        workspace: workspace.clone(),
+        workspace,
         git,
         policy_retry_pin,
     })

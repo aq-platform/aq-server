@@ -165,6 +165,35 @@ pub async fn merge_settled(db: &mut PgConnection, operation: Uuid, result: Uuid)
     .await?)
 }
 
+/// Task 44e974bc: whether a merge of `request`'s exact pull request and head
+/// recorded under another operation (an external merge receipt) has
+/// completed `result`. A merge wait left running for that PR has nothing
+/// left to dispatch and answers `merged`, as [`merge_settled`] does.
+pub async fn merged_elsewhere_settled(
+    db: &mut PgConnection,
+    request: &serde_json::Value,
+    result: Uuid,
+) -> Result<bool> {
+    let number = request["pull_request"].as_i64();
+    let head = request["pull_request_head"]
+        .as_str()
+        .or_else(|| request["expected_head_sha"].as_str());
+    let (Some(number), Some(head)) = (number, head) else {
+        return Ok(false);
+    };
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM delivery_merge_evidence m
+           JOIN delivery_decisions d ON d.result_id=m.result_id
+         WHERE m.result_id=$1 AND m.pull_request=$2 AND m.expected_head_sha=$3
+           AND d.decision IN ('completed','evidence_only'))",
+    )
+    .bind(result)
+    .bind(number)
+    .bind(head)
+    .fetch_one(db)
+    .await?)
+}
+
 /// Delivery failures superseded by proof of delivery. Scope and owner gates are excluded.
 pub const MERGE_SUPERSEDES: [&str; 14] = [
     "policy",
@@ -198,7 +227,12 @@ pub async fn merge_holds_allow(db: &mut PgConnection, task: Uuid, result: Uuid) 
                  WHERE r.hold_id=h.hold_id AND r.result_id=$1
                    AND (h.mode='publish' OR EXISTS(SELECT 1 FROM delivery_merge_evidence m
                        WHERE m.result_id=$1 AND r.pull_request=m.pull_request
-                         AND r.published_head=m.expected_head_sha))))",
+                         AND r.published_head=COALESCE((
+                            SELECT x.published_head FROM delivery_approved_merge_dispatches x
+                            WHERE x.operation_id=m.operation_id AND x.result_id=m.result_id
+                              AND x.task_id=m.task_id AND x.pull_request=m.pull_request
+                            LIMIT 1
+                         ),m.expected_head_sha)))))",
     ).bind(result).bind(&MERGE_SUPERSEDES[..])
     .bind(task).fetch_one(db).await?)
 }

@@ -74,11 +74,19 @@ jobs:
       - name: Verify the pinned independent session contract
         run: python3 scripts/check-session-contract.py
       - name: Verify pinned aq-git sources and Docker build stages
-        run: python3 scripts/check-git-candidate.py --official
+        run: |
+          python3 scripts/check-git-candidate.py --official
+          python3 scripts/refresh-runtime-inputs.py stages --check
+      - name: Git runtime pin, refresh and image-driver tests (fixtures and mocked probes)
+        run: |
+          python3 scripts/test-git-candidate.py
+          python3 scripts/test-git-image-checks.py
       - name: Verify the pinned dashboard release and server image wiring
         run: |
           python3 scripts/check-dashboard-candidate.py
           python3 scripts/test-dashboard-candidate.py
+      - name: Checkpoint test runtime inputs, refusals and managed checkpoint fixture tests (no Docker)
+        run: python3 scripts/test-checkpoint-runtime.py -v
       - name: Verify the supervisor image's content-addressed cargo cache
         run: |
           python3 scripts/test-content-mtimes.py
@@ -372,9 +380,12 @@ jobs:
           | test(=native_offers::handoff::workspace_requests::unavailable_service_request_is_refused_without_recording_or_checkpointing)
           | test(/^granted_closure::attested::/) | test(/::successor_needs_requires_an_exact_quiescent_predecessor$/)
           | test(/^profiled_results::auto_settlement56::playbook::/)'
+      - name: Qualify retained parent and child source custody
+        if: needs.postgres-only.outputs.scope != 'domains' || contains(needs.postgres-only.outputs.domains, 'it_native') || contains(needs.postgres-only.outputs.domains, 'it_profiled')
+        run: bash crates/aq-server/tests/check-child-source-custody.sh
       # One aq-server build with the research loops flag (epic research-loops).
       - name: Research loops
-        run: python3 scripts/ci-feature-run.py cargo nextest run --locked --profile ci -p aq-server --features research_loops --test it_schema --test it_native --test it_playbook -E 'test(/^research_batch::/) | test(/^research_loops_migration::/) | test(/^native_offers::ancestry::/) | test(/^native_offers::project_execution::/) | test(/^playbook_authoring::registration::a_source_may_register_research_commands_and_the_round_event$/)'
+        run: python3 scripts/ci-feature-run.py cargo nextest run --locked --profile ci -p aq-server --features research_loops --test it_schema --test it_native --test it_playbook -E 'test(/^research_batch::/) | test(/^research_loop::/) | test(/^research_loops_migration::/) | test(/^native_offers::ancestry::/) | test(/^native_offers::project_execution::/) | test(/^playbook_authoring::registration::a_source_may_register_research_commands_and_the_round_event$/)'
       - name: Research loops host catalog 2.11.0 and Settings
         run: python3 scripts/ci-feature-run.py cargo nextest run --locked --profile ci -p aq-playbook-domain -p aq-playbook-host -p aq-playbook-authoring -p aq-role-settings -p aq-research --lib --features research_loops
       - name: Recovery authority and reserved control capacity regressions
@@ -512,7 +523,7 @@ jobs:
   # run (and fail) when a shard fails or is skipped, instead of being skipped.
   tests:
     name: tests
-    needs: [postgres-only, tests-build, tests-shard-1, tests-shard-2, tests-shard-3, tests-shard-4, tests-shard-5, tests-shard-6, tests-extra, tests-release-features, tests-scoped-playbooks, tests-doc, smoke, execution-smoke, recovery-smoke, update-lifecycle, musl]
+    needs: [postgres-only, tests-build, tests-shard-1, tests-shard-2, tests-shard-3, tests-shard-4, tests-shard-5, tests-shard-6, tests-extra, tests-release-features, tests-scoped-playbooks, tests-doc, smoke, execution-smoke, recovery-smoke, update-lifecycle, checkpoint-runtime, musl]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -541,7 +552,8 @@ jobs:
               if scope in {"full", "rust"}:
                   expected.add("tests-doc")
               if scope == "full" or jobs["postgres-only"]["outputs"].get("images") == "true":
-                  expected.update(["smoke", "execution-smoke", "recovery-smoke", "update-lifecycle"])
+                  expected.update(["smoke", "execution-smoke", "recovery-smoke", "update-lifecycle",
+                                   "checkpoint-runtime"])
           missing = (expected | shards) - jobs.keys()
           if missing:
               raise SystemExit(f"Missing CI results: {sorted(missing)}")
@@ -664,6 +676,36 @@ jobs:
           name: synthetic-execution
           path: ${{ runner.temp }}/synthetic-execution
           if-no-files-found: ignore
+
+  # CI-only managed checkpoint test runtime (Git workspaces X7a): builds the
+  # checkpoint-runtime and checkpoint-template targets of Dockerfile.worker,
+  # launches the template on the dedicated rootless sandbox daemon and the
+  # runtime as that socket's owner, and runs the in-image probe and fixture
+  # tests (docs/operations/checkpoint-runtime.md).
+  checkpoint-runtime:
+    needs: postgres-only
+    name: native checkpoint test runtime
+    if: github.event_name != 'pull_request' && (needs.postgres-only.outputs.scope == 'full' || needs.postgres-only.outputs.images == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Start the dedicated rootless sandbox daemon
+        run: scripts/ci-sandbox-socket
+      - name: scripts/checkpoint-runtime.py ci
+        env:
+          AQ_CHECKPOINT_EVIDENCE_DIR: ${{ runner.temp }}/checkpoint-runtime
+        run: python3 scripts/checkpoint-runtime.py ci
+      - name: Retain checkpoint runtime evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: checkpoint-runtime
+          path: ${{ runner.temp }}/checkpoint-runtime
+          if-no-files-found: ignore
+          retention-days: 7
 
   recovery-smoke:
     needs: postgres-only

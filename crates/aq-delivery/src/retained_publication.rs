@@ -41,9 +41,21 @@ pub struct Identity {
     pub head: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint: Option<RetainedCheckpoint>,
+    /// Git submodules M9b: aq-git's trusted pin-update candidate whose head
+    /// is the result's head. It was created from the retained transport
+    /// source (which keeps the old pin) and is published as is; ordinary
+    /// task-ref publication would carry the old pin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin_candidate: Option<Uuid>,
 }
 impl Identity {
     pub(crate) fn candidate(&self) -> Option<CheckpointCandidate<'_>> {
+        if let Some(id) = self.pin_candidate {
+            return Some(CheckpointCandidate {
+                id,
+                head: &self.head,
+            });
+        }
         self.checkpoint.as_ref().map(|_| CheckpointCandidate {
             id: Uuid::new_v5(&self.report_id, b"aq.retained-publication.checkpoint.v1"),
             head: &self.head,
@@ -55,6 +67,11 @@ impl Identity {
         delivery: &Delivery,
         target: &DeliveryTarget,
     ) -> std::result::Result<(), Step> {
+        // A pin candidate is ready in aq-git already; `publish` re-proves its
+        // child receipt and the old pin before any dispatch.
+        if self.pin_candidate.is_some() {
+            return Ok(());
+        }
         if let Some((checkpoint, candidate)) = self.checkpoint.as_ref().zip(self.candidate()) {
             delivery
                 .prepare_checkpoint(target, candidate, checkpoint.retention_handle)
@@ -107,7 +124,7 @@ impl Identity {
 }
 /// The admitted repository, report digest and centrally retained commit must all agree.
 pub async fn identity(
-    db: impl sqlx::PgExecutor<'_>,
+    db: &mut PgConnection,
     project: Uuid,
     report: Uuid,
     revision: &str,
@@ -130,7 +147,7 @@ pub async fn identity(
     .bind(revision)
     .bind(repository)
     .bind(project)
-    .fetch_optional(db)
+    .fetch_optional(&mut *db)
     .await?
     .ok_or(DeliveryError::InvalidInput(MISSING_RESULT))?;
     let checkpoint = row
@@ -139,6 +156,8 @@ pub async fn identity(
             receipt_id,
             retention_handle: row.get("artifact_id"),
         });
+    let head: String = row.get("head");
+    let pin_candidate = pin_candidate(db, report, &head).await?;
     Ok(Identity {
         project_id: project,
         repository_id: repository,
@@ -148,9 +167,28 @@ pub async fn identity(
         attempt_id: row.get("attempt_id"),
         report_id: report,
         revision: revision.into(),
-        head: row.get("head"),
+        head,
         checkpoint,
+        pin_candidate,
     })
+}
+
+/// Git submodules M9b: the pin candidate recorded as `report`'s head, if any.
+async fn pin_candidate(db: &mut PgConnection, report: Uuid, head: &str) -> Result<Option<Uuid>> {
+    let exists: bool =
+        sqlx::query_scalar("SELECT to_regclass('submodule_pin_candidates') IS NOT NULL")
+            .fetch_one(&mut *db)
+            .await?;
+    if !exists {
+        return Ok(None);
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT candidate_id FROM submodule_pin_candidates WHERE report_id=$1 AND candidate_head=$2",
+    )
+    .bind(report)
+    .bind(head)
+    .fetch_optional(db)
+    .await?)
 }
 /// Retains the pre-dispatch marker alongside a specific cause without changing
 /// the playbook catalog's closed set of refusal reasons.
@@ -368,11 +406,18 @@ pub async fn in_flight(
 /// unissued first retry an exact external merge superseded). Each is the ID of a
 /// running delivery operation of the result, of a publication request no dispatch
 /// consumed yet, or of a dispatch kept visible against an external merge.
-const ACTIVE_MARKERS: &str = "SELECT o.operation_id FROM playbook_host_operations o
+///
+/// Filter before checking merge evidence. Otherwise PostgreSQL estimates
+/// the cost of that check across the entire history and can trigger JIT
+/// compilation while holding the attempt lock, even with no running rows.
+const ACTIVE_MARKERS: &str = "WITH running AS MATERIALIZED (
+           SELECT o.operation_id,o.command_name,o.subject_id,o.request FROM playbook_host_operations o
            WHERE o.request#>>'{result_ready,result_id}'=$1::text AND o.status='running'
            AND (o.command_name IN ('branch.publish','branch.renumber_migrations')
                 OR o.command_name LIKE 'pull_request.%')
-           AND NOT (o.command_name='pull_request.merge' AND EXISTS (
+         )
+         SELECT o.operation_id FROM running o
+           WHERE NOT (o.command_name='pull_request.merge' AND EXISTS (
                SELECT 1 FROM delivery_merge_evidence m
                LEFT JOIN delivery_external_merges x USING(operation_id)
                WHERE m.operation_id IN (o.operation_id,
@@ -594,7 +639,14 @@ pub async fn validate_target(
             .bind(report)
             .fetch_one(pool)
             .await?;
-    let admitted = identity(pool, project, report, &revision, target.git.repository_id).await?;
+    let admitted = identity(
+        &mut *pool.acquire().await?,
+        project,
+        report,
+        &revision,
+        target.git.repository_id,
+    )
+    .await?;
     if !admitted.matches(frozen.request, &admitted.task_id.to_string())
         || !admitted.matches_target(frozen.request, target)
     {
@@ -1369,7 +1421,7 @@ pub async fn authorize_redispatch_for(
     expected_dispatch: Option<Uuid>,
 ) -> Result<Value> {
     let recorded = self::identity(
-        pool,
+        &mut *pool.acquire().await?,
         identity.project_id,
         identity.report_id,
         &identity.revision,

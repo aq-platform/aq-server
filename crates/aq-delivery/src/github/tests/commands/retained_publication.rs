@@ -12,6 +12,7 @@ fn identity() -> Identity {
         revision: "c".repeat(64),
         head: sha('a'),
         checkpoint: None,
+        pin_candidate: None,
     }
 }
 fn request(id: &Identity) -> Value {

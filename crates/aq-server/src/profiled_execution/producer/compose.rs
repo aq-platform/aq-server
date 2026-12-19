@@ -120,10 +120,7 @@ pub async fn compile(
         &execution.harnesses,
     );
     #[cfg(not(feature = "project_environments"))]
-    let (environment, workspace_alternative) = {
-        let _ = workspace;
-        (execution.environment.clone(), false)
-    };
+    let (environment, workspace_alternative) = (execution.environment.clone(), false);
     #[cfg(feature = "project_environments")]
     let workers = aq_environments::WorkerScope {
         binding,
@@ -138,7 +135,7 @@ pub async fn compile(
     let (catalog, environment, workspace_alternative, needs) = {
         let catalog = super::super::definitions::catalog(state, &state.store.pool).await?;
         let (pool, pinned) = (&state.store.pool, execution.environment.as_deref());
-        let hosted = workspace.read_only_git.then_some(postgres);
+        let hosted = workspace.hosted_postgres.then_some(postgres);
         let needs_pg17 = requirements.iter().any(|c| c == "postgres_17")
             && workspace.service_needs().iter().any(|s| s == "postgres");
         if hosted.is_some() || needs_pg17 {
@@ -146,29 +143,46 @@ pub async fn compile(
                 .harnesses
                 .iter()
                 .find(|h| catalog.is_admitted(postgres, &h.environment));
-            let ready = execution
+            let shortfall = if !execution
                 .confinement
                 .execution_confinement()
                 .require_container
-                && binding.allowed_environments.iter().any(|e| e == postgres)
-                && match (&snapshot.target, listed) {
+            {
+                Some(HostedShortfall::Task(
+                    "hosted_workspace_execution_not_container",
+                ))
+            } else if !binding.allowed_environments.iter().any(|e| e == postgres) {
+                Some(HostedShortfall::Task(
+                    "hosted_workspace_environment_not_allowed",
+                ))
+            } else {
+                match (&snapshot.target, listed) {
                     (aq_selection::ExecutionTarget::Worker { boot_id, .. }, Some(h)) => {
-                        crate::task_workspace_resume::hosted_template_ready(
+                        (!crate::task_workspace_resume::hosted_template_ready(
                             pool,
                             node,
                             *boot_id,
                             binding.project_id,
                             &h.environment,
                         )
-                        .await?
+                        .await?)
+                            .then_some(HostedShortfall::Node(
+                                "hosted_workspace_template_not_ready_on_boot",
+                            ))
                     }
-                    _ => false,
-                };
-            if !ready {
+                    _ => Some(HostedShortfall::Node(
+                        "hosted_workspace_environment_not_listed",
+                    )),
+                }
+            };
+            if let Some(shortfall) = shortfall {
                 return Err(hosted_unavailable(
                     state,
+                    binding,
+                    node,
                     context.revision.task_id,
-                    binding.project_id,
+                    metadata,
+                    shortfall,
                 )
                 .await);
             }
@@ -274,11 +288,12 @@ pub async fn compile(
     }
     let requested = roles::requested_permissions(launch.role, project, repository);
     let effective = requested.effective(&ceilings, &ceilings);
+    let writable = effective.iter().any(|p| p.operation == roles::SOURCE_WRITE);
     let requested = requested.into_permissions();
     if !requirements.is_empty() {
         #[cfg(feature = "project_environments")]
         let tools = RouteTools {
-            writable: effective.iter().any(|p| p.operation == roles::SOURCE_WRITE),
+            writable,
             git: workspace.read_only_git,
             // The admitted hosted template is the one qualified for v17.
             // A generic postgres service alone proves no specific version.
@@ -293,7 +308,8 @@ pub async fn compile(
         };
         #[cfg(not(feature = "project_environments"))]
         let tools = RouteTools {
-            writable: effective.iter().any(|p| p.operation == roles::SOURCE_WRITE),
+            writable,
+            git: workspace.read_only_git,
             ..Default::default()
         };
         if let Some(tool) = tools.missing(requirements) {
@@ -343,7 +359,7 @@ pub async fn compile(
             && (needs.is_empty() || catalog.serves(&h.environment, &needs))
     });
     #[cfg(feature = "project_environments")]
-    if workspace.read_only_git || requirements.iter().any(|s| s == "postgres_17") {
+    if workspace.hosted_postgres || requirements.iter().any(|s| s == "postgres_17") {
         harnesses.retain(|h| {
             h.capabilities.iter().any(|c| {
                 c.version == 1
@@ -351,7 +367,16 @@ pub async fn compile(
             }) && catalog.is_admitted(postgres, &h.environment)
         });
         if harnesses.is_empty() {
-            return Err(hosted_unavailable(state, context.revision.task_id, project).await);
+            let shortfall = HostedShortfall::Node("hosted_workspace_harness_container_unavailable");
+            return Err(hosted_unavailable(
+                state,
+                binding,
+                node,
+                context.revision.task_id,
+                metadata,
+                shortfall,
+            )
+            .await);
         }
     }
     harnesses.sort_by(|a, b| {
@@ -459,7 +484,7 @@ pub async fn compile(
         )
         .await?;
         let admitted_startup_limit = limit.max(startup.rendered.len() as u64);
-        let startup = if let Some((input, _)) = &policy_retry {
+        let mut startup = if let Some((input, _)) = &policy_retry {
             let text = match input.startup(admitted_startup_limit, startup.rendered.len()) {
                 Ok(text) => text,
                 Err(error) => {
@@ -488,6 +513,14 @@ pub async fn compile(
         } else {
             startup.with_retry_evidence(|used| retry_check.as_ref()?.startup(limit, used))
         };
+        if writable {
+            advise_handoff(
+                &mut startup,
+                admitted_startup_limit,
+                binding.publication.as_ref().map(|p| p.target.as_str()),
+                workspace.read_only_git,
+            );
+        }
         let policy = GraphAccessPolicy {
             schema_version: 1,
             kind: GraphAccessPolicyKind::PreselectionGraphAccessPolicyV1,
@@ -542,10 +575,121 @@ pub async fn compile(
         policy_retry,
     })
 }
-pub(super) async fn hosted_unavailable(state: &AppState, task: Uuid, project: Uuid) -> AppError {
+/// Apply to every writable launch, including custom roles and environments.
+/// Required context and retained evidence have first claim on the byte budget.
+fn advise_handoff(startup: &mut StartupText, limit: u64, target: Option<&str>, history: bool) {
+    let Some((roles::StartupPart::Platform, platform)) = startup.instructions.first_mut() else {
+        return;
+    };
+    let mut note = String::from(
+        "\n\nBefore handoff, follow the repository's AGENTS.md and .aq/PRIME.md when present. Finish the change, then integrate the latest target branch if authorized. In a managed checkout use AQ's supplied base and leave publication to AQ. Resolve in-scope conflicts before calculating versions or migration numbers with repository tools. Review the diff and rerun affected checks. Report unresolved paths and any sync still needed. Numbers are provisional until delivery.",
+    );
+    if let Some(target) = target {
+        note.push_str(&format!(" Configured publication ref {target:?}."));
+    }
+    if history {
+        note.push_str(
+            " Mounted history is a frozen snapshot. Inspect AQ's checkout notes before using it.",
+        );
+    }
+    if (startup.rendered.len() + note.len()) as u64 <= limit {
+        startup.rendered.insert_str(platform.len(), &note);
+        platform.push_str(&note);
+    }
+}
+
+#[test]
+fn handoff_guidance_preserves_custom_context_and_its_limit() {
+    use roles::StartupPart;
+    let mut startup = StartupText {
+        instructions: vec![
+            (StartupPart::Platform, "Custom environment".into()),
+            (StartupPart::Role, "Custom role".into()),
+        ],
+        rendered: "Custom environment\n\nCustom role".into(),
+    }
+    .with_retry_evidence(|_| Some("Retained patch".into()));
+    let original = startup.clone();
+    let target = Some("refs/heads/release/2");
+    advise_handoff(&mut startup, u64::MAX, target, true);
+    assert!(startup.rendered.contains("refs/heads/release/2"));
+    assert!(startup.rendered.contains("frozen snapshot"));
+    assert!(startup.rendered.ends_with("Custom role\n\nRetained patch"));
+    assert_eq!(
+        startup.rendered,
+        startup
+            .instructions
+            .iter()
+            .map(|(_, s)| s.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    );
+    let mut tight = original.clone();
+    advise_handoff(&mut tight, startup.rendered.len() as u64 - 1, target, true);
+    assert_eq!(tight, original);
+}
+
+/// A poll declined a task's hosted Git and PostgreSQL workspace. The poll
+/// decision names the exact cause with the evidence names
+/// `task.admission.inspect` reports for each node component.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HostedShortfall {
+    /// The polling node lacks a component another node may still provide.
+    Node(&'static str),
+    /// No node can provide the workspace until the server, project or task
+    /// changes.
+    Task(&'static str),
+}
+
+/// The poll decisions of [`HostedShortfall`]. A shortfall returned from
+/// composition carries one of these after [`HOSTED_SHORTFALL`].
+pub(super) const HOSTED_CODES: [&str; 11] = [
+    "hosted_workspace_git_home_unavailable",
+    "hosted_workspace_execution_not_container",
+    "hosted_workspace_environment_not_allowed",
+    "hosted_workspace_node_not_qualified",
+    "hosted_workspace_qualified_boot_differs",
+    "hosted_workspace_backend_not_docker_local",
+    "hosted_workspace_container_confinement_unavailable",
+    "hosted_workspace_bind_paths_unadvertised",
+    "hosted_workspace_environment_not_listed",
+    "hosted_workspace_harness_container_unavailable",
+    "hosted_workspace_template_not_ready_on_boot",
+];
+pub(super) const HOSTED_SHORTFALL: &str = "hosted workspace shortfall: ";
+
+impl HostedShortfall {
+    pub(super) fn code(self) -> &'static str {
+        match self {
+            Self::Node(code) | Self::Task(code) => code,
+        }
+    }
+}
+
+/// The decision code of a shortfall [`compile`] returned.
+pub(super) fn hosted_code(reason: &str) -> Option<&'static str> {
+    let code = reason.strip_prefix(HOSTED_SHORTFALL)?;
+    HOSTED_CODES.into_iter().find(|known| *known == code)
+}
+
+/// Record `shortfall` for `task` and return the poll's refusal.
+///
+/// First-placement preflight owns the fleet-wide observation of a task
+/// without attempt history. A task with history, including a retry, is held
+/// with `hosted_workspace_capacity_unavailable` only when no node can host
+/// it: a node-local shortfall does not hold the task while another node is
+/// admitted with every hosted component ready at this poll. That node's own
+/// poll still decides its slots, claims and boot.
+pub(super) async fn hosted_unavailable(
+    state: &AppState,
+    binding: &crate::project_bindings::domain::ProjectBinding,
+    node: Uuid,
+    task: Uuid,
+    metadata: &Value,
+    shortfall: HostedShortfall,
+) -> AppError {
     let refusal = refusals::OfferRefusal::HostedWorkspaceCapacityUnavailable;
-    // First-placement preflight owns the fleet-wide observation. It skips
-    // every task with attempt history, including a never-granted attempt.
+    let project = binding.project_id;
     let has_history = sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(SELECT FROM execution_attempts WHERE task_id=$1)",
     )
@@ -556,11 +700,61 @@ pub(super) async fn hosted_unavailable(state: &AppState, task: Uuid, project: Uu
         |error| tracing::warn!(%task, %error, "could not check hosted workspace attempt history"),
     )
     .unwrap_or(false);
-    if has_history {
-        crate::role_settings::offer_refused(state, task, project, &refusal).await
-    } else {
-        AppError::Conflict(refusal.refusal())
+    let served_elsewhere = match shortfall {
+        HostedShortfall::Node(_) if has_history => {
+            admitted_elsewhere(state, binding, node, metadata).await
+        }
+        _ => None,
+    };
+    if has_history && served_elsewhere.is_none() {
+        crate::role_settings::offer_refused(state, task, project, &refusal).await;
+    } else if let Some(other) = served_elsewhere {
+        tracing::debug!(
+            %task, %node, admitted = %other, code = shortfall.code(),
+            "hosted workspace shortfall is local to this node; another node is admitted"
+        );
     }
+    AppError::Conflict(format!("{HOSTED_SHORTFALL}{}", shortfall.code()))
+}
+
+/// Another node admitted for the task's hosted workspace now, by the
+/// evidence `task.admission.inspect` reports. `None` on a read failure, so
+/// the hold is recorded as before.
+#[cfg(feature = "project_environments")]
+async fn admitted_elsewhere(
+    state: &AppState,
+    binding: &crate::project_bindings::domain::ProjectBinding,
+    node: Uuid,
+    metadata: &Value,
+) -> Option<Uuid> {
+    let pool = &state.store.pool;
+    let environment =
+        crate::task_workspace_resume::hosted_environment(&binding.allowed_environments, metadata);
+    let catalog = super::super::definitions::catalog(state, pool).await.ok()?;
+    let scope = aq_environments::WorkerScope {
+        binding,
+        projects: &state.config.projects,
+        offline_after_secs: state.config.workers.offline_after_secs,
+        harnesses: None,
+    };
+    let now = (state.clock)().timestamp_millis();
+    let nodes = aq_environments::hosted::inspect(pool, scope, &catalog, environment, now)
+        .await
+        .inspect_err(|error| tracing::warn!(%error, "could not inspect hosted workspace nodes"))
+        .ok()?;
+    nodes
+        .into_iter()
+        .find(|n| n.node_id != node && n.admitted)
+        .map(|n| n.node_id)
+}
+#[cfg(not(feature = "project_environments"))]
+async fn admitted_elsewhere(
+    _: &AppState,
+    _: &crate::project_bindings::domain::ProjectBinding,
+    _: Uuid,
+    _: &Value,
+) -> Option<Uuid> {
+    None
 }
 /// This node does not list `environment`: another node may take the task, or,
 /// when no node lists it, the task waits with that reason (spec 0017 §5.4).

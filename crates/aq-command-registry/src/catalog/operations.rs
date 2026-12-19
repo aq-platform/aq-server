@@ -92,6 +92,16 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         ),
     ),
     owner_write(
+        "task.hold.extend",
+        "project.admin",
+        "While actively resolving a stopped task, defer automatic expiry once by one configured hold interval. Give the concrete reason and next action. Read task.work for the deadline. Does not change budgets, approvals, delivery or explicit retries.",
+        post_route(
+            "/api/projects/{project_id}/tasks/{task_id}/delivery-holds/extend",
+            &[],
+            r#"{"type":"object","additionalProperties":false,"required":["project_id","task_id","attempt_id","operation_id","reason","next_action"],"properties":{"project_id":{"type":"string","format":"uuid"},"task_id":{"type":"string","format":"uuid"},"attempt_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid"},"reason":{"type":"string","minLength":1,"maxLength":2048},"next_action":{"type":"string","minLength":1,"maxLength":512}}}"#,
+        ),
+    ),
+    owner_write(
         "task.delivery.hold",
         "project.admin",
         "Hold a task before delivery. Publish mode retains the result without publishing it. Queue mode permits a reviewable pull request and requires separate approval before enqueue.",
@@ -154,6 +164,16 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             "/api/projects/{id}/pause",
             &[("id", "project_id")],
             r#"{"type":"object","additionalProperties":false,"required":["project_id","operation_id","reason"],"properties":{"project_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"reason":{"type":"string","minLength":1,"maxLength":4096,"description":"Why the project is paused; the owner and the digest show it"}}}"#,
+        ),
+    ),
+    owner_write(
+        "project.branch.change",
+        "project.admin",
+        "Move a project to another branch of its repository (owner only): new tasks start from and publish to it; the project ID, task history, knowledge, supervisor conversation and results stay. Pause the project first. Refused with typed blockers (project_not_paused, live_attempts, pending_deliveries) until it is paused and quiet, and with branch_not_found when the remote has no such branch. Work from before the change never delivers to the new branch. Retry with the same operation_id",
+        post_route(
+            "/api/projects/{id}/branch",
+            &[("id", "project_id")],
+            r#"{"type":"object","additionalProperties":false,"required":["project_id","operation_id","expected_revision","branch"],"properties":{"project_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"expected_revision":{"type":"integer","minimum":1,"description":"The project's current revision (project.show)"},"branch":{"type":"string","minLength":1,"maxLength":255,"description":"The branch name, such as main or release/v1.4.0, without refs/heads/"}}}"#,
         ),
     ),
     owner_write(
@@ -224,6 +244,26 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             "/api/execution/projects/{project}/attempts/{id}/closed-launch-settlement",
             &[("project", "project_id"), ("id", "attempt_id")],
             r#"{"type":"object","additionalProperties":false,"required":["project_id","attempt_id","operation_id","reason"],"properties":{"project_id":{"type":"string","format":"uuid","description":"The attempt's project"},"attempt_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"reason":{"type":"string","minLength":1,"maxLength":4096,"description":"Why the launch is over, recorded with your identity"}}}"#,
+        ),
+    ),
+    read(
+        "attempt.source_handoff.show",
+        "dashboard.read",
+        TargetRule::Own,
+        "For a stopped attempt whose worker.receipt_recovery was refused with digest_mismatch, or completed while a no-change attempt's source receipt is still missing (task.work next action inspect_source_handoff): the newest recovery and its handoff, the server's expected digests and the worker's observed sealed digests with the fields that differ, the task ref head in AQ Git and the prepared head, any recorded disposition, and which dispositions are open. Read only",
+    )
+    .with_owner(Some(Route::get(
+        "/api/execution/projects/{project}/attempts/{id}/source-handoff",
+        &[("project", "project_id"), ("id", "attempt_id")],
+    ))),
+    owner_write(
+        "attempt.source_handoff.dispose",
+        "attempt.control",
+        "Record a verified source disposition for a stopped attempt whose newest worker.receipt_recovery was refused with digest_mismatch, after attempt.source_handoff.show: no_changes when its report says the checkout is unchanged, or retained_source when AQ Git holds git_head on its task ref. After a recovery that completed without refusal, only no_changes is accepted, and only while AQ Git shows the task ref at the prepared head. Needs a held claim, released compute and quiescent effects. The report and receipts are kept, the disposition becomes the retained-source receipt with your identity and reason, and the task claim is released through ordinary replacement; a remaining hold is returned. Never abandons the attempt",
+        post_route(
+            "/api/execution/projects/{project}/attempts/{id}/source-handoff",
+            &[("project", "project_id"), ("id", "attempt_id")],
+            r#"{"type":"object","additionalProperties":false,"required":["project_id","attempt_id","operation_id","recovery_operation_id","report_id","disposition","reason"],"properties":{"project_id":{"type":"string","format":"uuid","description":"The attempt's project"},"attempt_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"recovery_operation_id":{"type":"string","format":"uuid","description":"The newest receipt recovery (refused with digest_mismatch, or completed), as attempt.source_handoff.show names it"},"report_id":{"type":"string","format":"uuid","description":"The attempt's current report, as attempt.source_handoff.show names it"},"disposition":{"enum":["no_changes","retained_source"]},"git_head":{"type":"string","pattern":"^[0-9a-f]{40}$","description":"Required for retained_source and refused for no_changes: the head the task ref holds"},"reason":{"type":"string","minLength":1,"maxLength":4096,"description":"What you verified, recorded with your identity"}}}"#,
         ),
     ),
     owner_write(

@@ -572,6 +572,24 @@ pub(super) async fn work(
     let capture_policy = crate::milestones::policy(&r.pool, p, id).await?;
     data["milestone"] = json!(capture_policy.is_some());
     data["capture_policy"] = json!(capture_policy);
+    if let Some(attempt) = data["execution"]["attempt_id"]
+        .as_str()
+        .and_then(|id| id.parse::<Uuid>().ok())
+        && let Some(extension) = sqlx::query_scalar::<_, Value>(
+            "SELECT to_jsonb(x) || jsonb_build_object('active',a.holds_task AND x.expires_at_ms>$4)
+             FROM task_hold_extensions x JOIN execution_attempts a USING(attempt_id)
+             WHERE x.project_id=$1 AND x.task_id=$2 AND x.attempt_id=$3",
+        )
+        .bind(p)
+        .bind(id)
+        .bind(attempt)
+        .bind((s.clock)().timestamp_millis())
+        .fetch_optional(&r.pool)
+        .await
+        .map_err(crate::error::db)?
+    {
+        data["hold_extension"] = extension;
+    }
     if !delivery_holds.is_empty() {
         data["delivery_holds"] = json!(delivery_holds);
     }
@@ -775,28 +793,67 @@ pub(super) async fn list_readiness(
 ) -> Result<std::collections::HashMap<Uuid, (Value, Option<Value>)>> {
     use futures_util::{StreamExt, TryStreamExt};
     // Boxed as Send futures: a stream of borrowing closures is not provably Send in a handler.
-    type One<'a> = std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<(Uuid, (Value, Option<Value>))>> + Send + 'a>,
-    >;
+    type One<'a> =
+        std::pin::Pin<Box<dyn std::future::Future<Output = Result<ListRow>> + Send + 'a>>;
     let reads: Vec<One<'_>> = tasks
         .into_iter()
         .map(|t| Box::pin(list_one(s, pool, requested, t)) as One<'_>)
         .collect();
-    futures_util::stream::iter(reads)
+    let rows: Vec<_> = futures_util::stream::iter(reads)
         .buffer_unordered(LIST_CONCURRENCY)
         .try_collect()
-        .await
+        .await?;
+    let mut found = std::collections::HashMap::with_capacity(rows.len());
+    let mut held = Vec::new();
+    for (id, readiness, node, subject) in rows {
+        found.insert(id, (readiness, node));
+        held.extend(subject);
+    }
+    if !held.is_empty() {
+        let query =
+            sqlx::query_as::<_, (Uuid, Uuid, Uuid, i64)>(include_str!("work/merge_queue.sql"))
+                .bind(Value::Array(held))
+                .bind(stamp(s))
+                .fetch_all(pool);
+        if let Ok(result) = tokio::time::timeout(Duration::from_millis(500), query).await
+            && let Ok(entries) = result
+                .inspect_err(|error| tracing::debug!(%error,"Work queue observations unavailable"))
+        {
+            for (task, attempt, report, until) in entries {
+                if let Some((readiness, _)) = found.get_mut(&task)
+                    && let Some(reasons) = readiness["reasons"].as_array()
+                    && aq_human_work::hold_observation::workspace_approval(
+                        reasons,
+                        Some(attempt),
+                        Some(report),
+                    )
+                    .is_none()
+                {
+                    readiness["merge_queued_until_ms"] = json!(until);
+                }
+            }
+        }
+    }
+    Ok(found)
 }
 
-async fn list_one(
-    s: &AppState,
-    pool: &PgPool,
-    requested: i64,
-    t: ListTask<'_>,
-) -> Result<(Uuid, (Value, Option<Value>))> {
+type ListRow = (Uuid, Value, Option<Value>, Option<Value>);
+
+async fn list_one(s: &AppState, pool: &PgPool, requested: i64, t: ListTask<'_>) -> Result<ListRow> {
     let mut node = None;
+    let mut subject = None;
     let readiness = if t.task_state == "active" {
         let assessed = assess(s, pool, t.record, requested, t.id).await?;
+        if assessed.readiness["state"] == "held"
+            && let Some(attempt) = assessed.execution["attempt_id"].as_str()
+        {
+            let b = &t.record.binding;
+            subject = Some(
+                json!({"task": t.id, "attempt": attempt, "project": b.project_id,
+                "workspace": b.graph_workspace_id, "repository": b.repository_id,
+                "generation": b.repository_binding_generation, "version": assessed.root["version"]}),
+            );
+        }
         node = Some(assessed.raw["node"].clone());
         assessed.readiness
     } else {
@@ -810,5 +867,5 @@ async fn list_one(
     if aq_human_work::list_states::state(&readiness).is_none() {
         return Err(unavailable());
     }
-    Ok((t.id, (readiness, node)))
+    Ok((t.id, readiness, node, subject))
 }

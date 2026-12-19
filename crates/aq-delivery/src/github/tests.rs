@@ -114,6 +114,11 @@ async fn handle(State(mock): State<Mock>, request: Request) -> Response {
     }
     response
 }
+fn live_base() -> Value {
+    json!({"name":"main","prefix":"refs/heads/","repository":{"nameWithOwner":"Acme/widgets"},
+           "target":{"oid":"d".repeat(40)}})
+}
+
 /// GraphQL's look at pull request 7's merge queue: whether its base has one,
 /// its entry, and its last queue event (`[typename, reason, createdAt]`).
 fn queue_look(enabled: bool, entry: Option<&str>, last: Option<(&str, &str, &str)>) -> Value {
@@ -123,6 +128,7 @@ fn queue_look(enabled: bool, entry: Option<&str>, last: Option<(&str, &str, &str
         .collect();
     json!({"data": {"repository": {"pullRequest": {
         "id": "PR_7", "isDraft": false, "isMergeQueueEnabled": enabled,
+        "baseRefName":"main", "baseRefOid":"c".repeat(40), "baseRef":live_base(),
         "mergeQueueEntry": entry.map(|state| json!({"state": state})),
         "timelineItems": {"nodes": nodes}
     }}}})

@@ -121,7 +121,13 @@ async fn record(
     {
         Verdict::Merged(merged) => merged,
         Verdict::Refused { reason, detail } => {
-            return Err(refused(&format!("{reason} {detail}")));
+            let next = match reason {
+                external_merge::WRONG_CHANGE | external_merge::NO_MERGED_PULL_REQUEST => {
+                    "; when another pull request merged the work, review it with result.delivery.correction.show, or decide from acceptance evidence with result.delivery.independent.show"
+                }
+                _ => "",
+            };
+            return Err(refused(&format!("{reason} {detail}{next}")));
         }
     };
     let mut tx = s.store.pool.begin().await.map_err(db)?;
@@ -185,10 +191,13 @@ pub(crate) async fn record_task_branch_merge(
         return Ok(false);
     };
     // A result without a Git grant or a pushed head has no task branch pull request.
-    let Ok(id) =
-        aq_delivery::retained_publication::identity(pool, project, report, &revision, repository)
-            .await
-    else {
+    let mut conn = pool.acquire().await.map_err(db)?;
+    let identified = aq_delivery::retained_publication::identity(
+        &mut conn, project, report, &revision, repository,
+    )
+    .await;
+    drop(conn);
+    let Ok(id) = identified else {
         return Ok(false);
     };
     let recorded: bool = sqlx::query_scalar(

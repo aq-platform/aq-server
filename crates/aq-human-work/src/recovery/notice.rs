@@ -9,6 +9,10 @@ pub struct Action {
     pub request: &'static str,
 }
 
+pub fn inspect_handoff(status: &str) -> bool {
+    matches!(status, "receipt_still_missing" | "digest_mismatch")
+}
+
 pub fn action(blocker: &str, delivery: bool) -> Option<Action> {
     let (owner, name, request) = match blocker {
         "replacement_effects_unreconciled" | "failed_checkpoint_effects_outstanding"
@@ -36,7 +40,7 @@ pub fn action(blocker: &str, delivery: bool) -> Option<Action> {
         "missed_source_handoff" => (
             "project_supervisor",
             "inspect_source_handoff",
-            "Source receipt still missing after the worker handoff window. Inspect worker.receipt_recovery.show for the exact assignment and compare the retained Git head. Recover a matching receipt or identify the missing evidence. Preserve the claim, branch and report. Never retry work or waive custody from this notice.",
+            "Check worker.receipt_recovery.show for the exact assignment. If recovery completed (including already_complete) or refused with digest_mismatch, read attempt.source_handoff.show now. Compare the current report, digests and Git heads. A completed recovery can still lack a receipt for unchanged work. Resolve verified source with attempt.source_handoff.dispose only when authorized and eligible. It can release the claim. Use no_changes for verified unchanged work or retained_source for a verified retained head after digest_mismatch. Otherwise recover the missing evidence. Preserve the branch, report and any pending owner decision. This notice does not authorize retry or abandonment.",
         ),
         "source_unavailable" => (
             "project_supervisor",
@@ -72,7 +76,7 @@ pub fn action(blocker: &str, delivery: bool) -> Option<Action> {
         "delivery_policy_held" => (
             "project_supervisor",
             "review_delivery_policy",
-            "Check the retained result, pull request, required checks and delivery decision. Reconcile the existing publication or identify the exact outstanding policy decision. Preserve the claim and approvals. Do not start a new attempt.",
+            "Review task.work, the retained result and any decisions. Reconcile any existing publication or repair first. For a stopped failure with verified saved work and a clear way forward, use task.retry within existing authority and budgets. Verify pickup with attempt.activity. Respect cancellation and provider safeguards. Escalate only the specific missing evidence or authority.",
         ),
         code if holds::is_budget_hold(code) => (
             "project_supervisor",
@@ -90,4 +94,29 @@ pub fn action(blocker: &str, delivery: bool) -> Option<Action> {
         name,
         request,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::action;
+
+    #[test]
+    fn policy_review_points_to_retained_work_without_granting_a_retry() {
+        let policy = action("delivery_policy_held", false).unwrap();
+        assert_eq!(policy.owner, "project_supervisor");
+        assert_eq!(policy.name, "review_delivery_policy");
+        assert!(policy.request.contains("task.retry"));
+        for blocker in [
+            "missed_source_handoff",
+            "replacement_effects_unreconciled",
+            "replacement_delivery_effects_pending",
+        ] {
+            assert!(
+                !action(blocker, false)
+                    .unwrap()
+                    .request
+                    .contains("task.retry")
+            );
+        }
+    }
 }

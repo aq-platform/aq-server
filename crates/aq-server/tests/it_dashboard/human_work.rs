@@ -24,6 +24,7 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 mod hold_observation;
+mod label_durations;
 mod labels;
 mod list_states;
 mod offer_waits;
@@ -39,6 +40,8 @@ struct Graph {
     cursors: Arc<Mutex<Vec<Option<String>>>>,
     /// A first history page served instead of the synthetic one.
     history: Arc<Mutex<Option<Value>>>,
+    /// Whole history pages by task, served before `history`.
+    histories: Arc<Mutex<HashMap<Uuid, Value>>>,
     revisions: Arc<Mutex<HashMap<u64, Value>>>,
     /// Graph's blocker aggregate per task; a task without one answers 404.
     readiness: Arc<Mutex<HashMap<Uuid, Value>>>,
@@ -93,10 +96,14 @@ async fn list_nodes(State(g): State<Graph>, Query(q): Query<HashMap<String, Stri
 }
 async fn read_history(
     State(g): State<Graph>,
+    Path((_, id)): Path<(Uuid, Uuid)>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let cursor = q.get("cursor").cloned();
     g.cursors.lock().unwrap().push(cursor.clone());
+    if let Some(page) = g.histories.lock().unwrap().get(&id) {
+        return reply(200, page);
+    }
     if let Some(page) = g.history.lock().unwrap().clone() {
         return reply(200, &page);
     }

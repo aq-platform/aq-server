@@ -132,7 +132,7 @@ fn kind(text: &str) -> Option<Kind> {
         "ABORT [",
         "Summary [",
     ];
-    if text.starts_with("thread '") && text.contains("' panicked at ") {
+    if text.starts_with("thread '") && text.contains(" panicked at ") {
         Some(Kind::Panic)
     } else if text.starts_with("error[E") || text.starts_with("error:") {
         Some(Kind::Error)
@@ -232,6 +232,24 @@ mod tests {
              error: test run failed\n\
              ##[error]Process completed with exit code 100."
         );
+    }
+
+    #[test]
+    fn a_panic_with_a_thread_id_keeps_the_cause_before_the_generic_error() {
+        let log = github(&[
+            "FAIL [   2.626s] aq-server::it_native returned_grant",
+            "\u{1b}[31;1mthread 'returned_grant' (9643) panicked at source_inventories.rs:642:5:\u{1b}[0m",
+            "Downloading design/brand logo.bin",
+            "Smudge error: batch request: missing protocol",
+            "Authorization: Bearer test-only-value",
+            "",
+            "error: external filter 'git-lfs filter-process' failed",
+        ]);
+        let raw = excerpt(&log.repeat(2), 4096);
+        let text = super::super::log_tail::log_tail(raw.as_bytes(), 4096).unwrap();
+        assert_eq!(text.matches("source_inventories.rs:642:5").count(), 1);
+        assert!(text.contains("[redacted]") && !text.contains("test-only-value"));
+        assert!(text.contains("batch request: missing protocol"), "{text}");
     }
 
     #[test]

@@ -3,6 +3,7 @@
 pub mod api;
 mod artifacts;
 mod build;
+pub(crate) use build::task_criteria;
 mod compose;
 pub(crate) mod fairness;
 use super::native_offer::observation;

@@ -129,6 +129,11 @@ pub enum Error {
     /// installed in the engine nor kept by AQ. Nothing was changed.
     #[error("playbook_rollback_target_unavailable")]
     RollbackUnavailable(String),
+    /// A host command refused for a reason its contract has no outcome for
+    /// (catalog 2.11.0's `loop_not_found`). Nothing was done. Its text is the
+    /// reason the engine records, so the policy's error edge sees it.
+    #[error("{0}")]
+    Refused(&'static str),
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -168,7 +173,8 @@ impl Error {
             Error::Invalid
             | Error::Conflict
             | Error::PublicationHeld
-            | Error::RollbackUnavailable(_) => FailureClass::Permanent,
+            | Error::RollbackUnavailable(_)
+            | Error::Refused(_) => FailureClass::Permanent,
         }
     }
 }
@@ -578,7 +584,9 @@ impl IntoResponse for Error {
             Error::Forbidden | Error::DeadlineExpired | Error::DeadlineElapsed => {
                 StatusCode::NOT_FOUND
             }
-            Error::Conflict | Error::PublicationHeld | Error::Fenced => StatusCode::CONFLICT,
+            Error::Conflict | Error::PublicationHeld | Error::Fenced | Error::Refused(_) => {
+                StatusCode::CONFLICT
+            }
             Error::RollbackUnavailable(ref artifact) => {
                 return (
                     StatusCode::CONFLICT,

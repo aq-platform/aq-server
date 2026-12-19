@@ -27,10 +27,32 @@ pub(super) fn project_work(project: Uuid, work: &Value, latest: Value) -> Value 
                 "wake_condition":reason["wake_condition"]})
         })
         .collect::<Vec<_>>();
-    json!({"project_id":project,"task_id":work["task_id"],
+    let mut snapshot = json!({"project_id":project,"task_id":work["task_id"],
         "task_state":work["task_state"],"version":work["version"],
         "readiness":work["readiness"]["state"],"holds":reasons,
-        "latest":latest})
+        "latest":latest});
+    // A delivery hold masks dependency progress. Keep this bounded even for a
+    // large fan-in. Graph's counts include prerequisites outside our scope.
+    let readiness = &work["readiness"];
+    if readiness["state"] == "held"
+        && let Some(blockers) = readiness["blockers"].as_array()
+    {
+        let mut open = blockers.iter().filter(|b| b["satisfied"] != true);
+        let counts = readiness.get("blocker_counts").cloned().unwrap_or_else(|| {
+            let pending = open.clone().count();
+            json!({"total":blockers.len().to_string(),"unsatisfied":pending.to_string()})
+        });
+        snapshot["prerequisites"] = json!({
+            "coverage_complete":readiness["complete"] == true,
+            "total":counts["total"],"unsatisfied":counts["unsatisfied"],
+            "first_visible_pending_id":open.next().map(|b| &b["id"]),
+            "hierarchy_pending":readiness.get("hierarchy").is_some(),
+        });
+    }
+    if let Some(extension) = work.get("hold_extension") {
+        snapshot["hold_extension"] = extension.clone();
+    }
+    snapshot
 }
 
 pub(super) fn add_context(

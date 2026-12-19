@@ -413,9 +413,15 @@ impl Case {
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-        let id = publication::identity(&pool, project, report, &revision, repo)
-            .await
-            .unwrap();
+        let id = publication::identity(
+            &mut pool.acquire().await.unwrap(),
+            project,
+            report,
+            &revision,
+            repo,
+        )
+        .await
+        .unwrap();
         let target = DeliveryTarget {
             git: GitTarget {
                 repository_id: repo,
@@ -825,9 +831,15 @@ async fn wrong_project_repository_result_revision_binding_and_cancelled_claim_ar
         ),
     ] {
         assert!(
-            publication::identity(&c.pool, project, report, &revision, repo)
-                .await
-                .is_err()
+            publication::identity(
+                &mut c.pool.acquire().await.unwrap(),
+                project,
+                report,
+                &revision,
+                repo
+            )
+            .await
+            .is_err()
         );
     }
     let mut wrong = c.target.clone();

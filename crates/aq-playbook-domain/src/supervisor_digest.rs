@@ -345,6 +345,9 @@ pub struct Finding {
     /// Whether the detail includes a pinned result read. Used only when rendering.
     #[serde(skip)]
     pinned_result_read: bool,
+    /// Set only for an active attempt with a trustworthy observation source.
+    #[serde(skip)]
+    silent_attempt: Option<Uuid>,
 }
 
 /// Untrusted or free text, short and on one line.
@@ -387,6 +390,7 @@ fn finding(
         since_ms,
         detail,
         pinned_result_read: false,
+        silent_attempt: None,
     }
 }
 
@@ -394,7 +398,7 @@ fn finding(
 /// only. The global digest holds the fleet's, those of projects
 /// without a supervisor of their own, supervisor liveness, repeated
 /// overrides, and a count line for each supervised project with findings.
-/// Missing retry inputs remain visible in both project and global digests.
+/// Missing retry inputs and stale active attempts remain visible in both scopes.
 pub fn compose(scope: Scope, now: i64, settings: &Settings, sources: &Sources) -> Vec<Finding> {
     let supervised: BTreeSet<Uuid> = sources
         .supervisors
@@ -628,39 +632,40 @@ fn project_findings(
                 ));
                 continue;
             }
-            if !a.observation_enrolled {
-                out.push(finding(
-                    Signal::NoProgress,
-                    "no harness activity observed on a heartbeating worker",
-                    Some(a.project),
-                    a.task.to_string(),
-                    (1, a.active_at_ms),
+            let elapsed = age(now - a.active_at_ms);
+            let (cause, detail) = if a.observation_enrolled {
+                let cause = match &a.stall_rung {
+                    Some(rung) => {
+                        format!("no session event, commit or command; stall ladder {rung}")
+                    }
+                    None => "no session event, commit or command".to_owned(),
+                };
+                (
+                    cause,
                     format!(
-                        "Task {} attempt {} has had no observed harness activity for {} while the worker continues to heartbeat.",
-                        a.task,
-                        a.attempt,
-                        age(now - a.active_at_ms)
+                        "task {}, attempt {}: no progress for {elapsed}",
+                        a.task, a.attempt
                     ),
-                ));
-                continue;
-            }
-            let cause = match &a.stall_rung {
-                Some(rung) => format!("no session event, commit or command; stall ladder {rung}"),
-                None => "no session event, commit or command".to_owned(),
+                )
+            } else {
+                (
+                    "no harness activity observed on a heartbeating worker".to_owned(),
+                    format!(
+                        "Task {} attempt {} has had no observed harness activity for {elapsed} while the worker continues to heartbeat.",
+                        a.task, a.attempt
+                    ),
+                )
             };
-            out.push(finding(
+            let mut item = finding(
                 Signal::NoProgress,
                 cause,
                 Some(a.project),
                 a.task.to_string(),
                 (1, a.active_at_ms),
-                format!(
-                    "task {}, attempt {}: no progress for {}",
-                    a.task,
-                    a.attempt,
-                    age(now - a.active_at_ms)
-                ),
-            ));
+                detail,
+            );
+            item.silent_attempt = Some(a.attempt);
+            out.push(item);
         }
     }
     for c in sources.completions.iter().filter(|c| mine(c.project)) {
@@ -999,14 +1004,26 @@ fn supervisor_findings(
     }
 }
 
-/// One line per supervised project with findings: their counts by signal.
+/// Count each supervised project's findings and surface stale attempts individually.
 fn project_counts(out: &mut Vec<Finding>, now: i64, settings: &Settings, sources: &Sources) {
     for s in &sources.supervisors {
         let Some(project) = s.project else { continue };
         let mut counts: BTreeMap<Signal, usize> = BTreeMap::new();
-        for f in compose(Scope::Project(project), now, settings, sources) {
+        for mut f in compose(Scope::Project(project), now, settings, sources) {
             if f.project == Some(project) {
                 *counts.entry(f.signal).or_default() += 1;
+                // Unrelated project activity can keep a supervisor current while a
+                // run is stuck. Identify each replacement even if counts are flat.
+                if let Some(attempt) = f.silent_attempt
+                    && reached(now, f.since_ms, settings.limits.digest_stale_finding_ms)
+                {
+                    f.subject = attempt.to_string();
+                    f.detail = format!(
+                        "project {project}, {}. Check task.work and worker activity. Preserve edits and respect provider safeguards. Verify progress or record the blocker and next check",
+                        f.detail.trim_end_matches('.')
+                    );
+                    out.push(f);
+                }
             }
         }
         if counts.is_empty() {
@@ -1079,7 +1096,8 @@ pub fn render(scope: Scope, now: i64, findings: &[Finding]) -> String {
     let mut groups = BTreeMap::<_, Vec<&Finding>>::new();
     for f in findings {
         let hold = matches!(f.signal, Signal::Hold | Signal::NeverStarted);
-        let leading = first.is_some_and(|read| read.signal == f.signal && read.cause == f.cause);
+        let leading = first.is_some_and(|read| read.signal == f.signal && read.cause == f.cause)
+            || (scope == Scope::Global && f.silent_attempt.is_some());
         groups
             .entry((!leading, !hold, f.signal, &f.cause))
             .or_default()

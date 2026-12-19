@@ -1,6 +1,9 @@
-//! Graph, aq-git and database ports for research batches.
+//! Graph, aq-git and database ports for research batches, and the owner's
+//! `research.loop.start`.
 use crate::{
     AppState,
+    authz::RequireOwner,
+    error::AppError,
     playbooks::host_adapters::{GatewayGraph, WorkGraph},
 };
 use aq_research::{
@@ -8,6 +11,11 @@ use aq_research::{
     output::{OUTPUT_PATH, OutputError},
     start::{self, Graph},
     summary::Direction,
+};
+use axum::{
+    Json, Router,
+    extract::{Path, State},
+    routing::post,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -29,6 +37,60 @@ pub async fn start_loop(
         (state.clock)(),
     )
     .await
+}
+
+/// Starts a loop for `project` running the policy source `source_id`, and
+/// its round 1 exactly as `research.round.start` starts a round: its
+/// `aq.research.round_started` is sent by the playbook driver.
+pub async fn start_loop_and_round(
+    state: &AppState,
+    project: Uuid,
+    source_id: String,
+    direction: Direction,
+) -> Result<Uuid, StartRefusal> {
+    let id = start_loop(state, project, source_id, direction).await?;
+    let operation = Uuid::new_v5(&id, b"aq.research.loop.start");
+    aq_research::rounds::start(&state.store.pool, id, operation, (state.clock)()).await?;
+    Ok(id)
+}
+
+/// The owner's routes: `research.loop.start`.
+pub(crate) fn admin_routes() -> Router<AppState> {
+    Router::new().route("/api/projects/{project}/research/loops", post(owner_start))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LoopStart {
+    source_id: String,
+    direction: Direction,
+}
+
+/// `research.loop.start`: the owner, or a supervisor through the owner
+/// bridge, which admits a project supervisor for its own project only.
+async fn owner_start(
+    State(state): State<AppState>,
+    RequireOwner(_): RequireOwner,
+    Path(project): Path<Uuid>,
+    Json(body): Json<LoopStart>,
+) -> Result<Json<Value>, AppError> {
+    crate::project_bindings::current(&state, project).await?;
+    let source = aq_playbook_authoring::get(&state.store.pool, &body.source_id)
+        .await
+        .map_err(|_| AppError::Internal)?;
+    if source.is_none() {
+        return Err(AppError::NotFound(format!(
+            "There is no playbook source {}",
+            body.source_id
+        )));
+    }
+    match start_loop_and_round(&state, project, body.source_id, body.direction).await {
+        Ok(id) => Ok(Json(json!({ "loop": id }))),
+        Err(StartRefusal::BatchOpen) => Err(AppError::Conflict(
+            "A research loop is already running for this project; stop it first".into(),
+        )),
+        Err(_) => Err(AppError::Internal),
+    }
 }
 
 pub async fn stop_loop(state: &AppState, loop_id: Uuid, reason: &str) -> Result<(), StartRefusal> {

@@ -27,6 +27,7 @@ mod tests;
 use crate::commands::{
     GitFailure, GitTarget, SocketGit, TASK_BRANCH_PREFIX, object_id, task_branch,
 };
+pub mod history;
 use aq_admission::{SourceAdmission, SourceSelection};
 use bytes::{Bytes, BytesMut};
 use http::{Method, Request, Response, header};
@@ -464,7 +465,11 @@ pub async fn lookup(pool: &PgPool, attempt: Uuid, node: Uuid) -> sqlx::Result<Lo
 
 /// Smart HTTP authority expires when the attempt releases its hold or
 /// records a result. Discovery via `lookup` is independent of this fence.
-pub async fn live(pool: &PgPool, attempt: Uuid, node: Uuid) -> sqlx::Result<Option<GitGrant>> {
+pub async fn live<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    attempt: Uuid,
+    node: Uuid,
+) -> sqlx::Result<Option<GitGrant>> {
     let row = sqlx::query(
         "SELECT g.repository_id,g.base,g.task_ref,g.lease,g.update_from_main \
          FROM delivery_git_grants g JOIN execution_attempts a USING(attempt_id) \
@@ -473,7 +478,7 @@ pub async fn live(pool: &PgPool, attempt: Uuid, node: Uuid) -> sqlx::Result<Opti
     )
     .bind(attempt)
     .bind(node)
-    .fetch_optional(pool)
+    .fetch_optional(db)
     .await?;
     Ok(row.map(|row| decode_grant(&row, row.get("repository_id"))))
 }
@@ -684,13 +689,13 @@ pub async fn serve<B>(
     socket: &Path,
     node: Uuid,
     (repository, path): (Uuid, &str),
-    request: Request<B>,
+    mut request: Request<B>,
 ) -> Result<Served, Refusal>
 where
     B: Body<Data = Bytes> + Send + Unpin + 'static,
     B::Error: Into<BoxError>,
 {
-    route(request.method(), path, request.uri().query())?;
+    let push = route(request.method(), path, request.uri().query())?;
     let attempt = (request.headers().get(ATTEMPT_HEADER))
         .and_then(|v| Uuid::try_parse(v.to_str().ok()?).ok())
         .ok_or(Refusal::BadRequest(
@@ -701,6 +706,9 @@ where
         .map_err(|_| Refusal::Unavailable)?;
     let grant = (grant.filter(|g| g.repository_id == repository))
         .ok_or(Refusal::Forbidden("no live git grant for this request"))?;
+    if !push {
+        history::authorize(pool, attempt, &mut request).await?;
+    }
     forward(
         pool,
         socket,
@@ -813,7 +821,7 @@ where
 /// [`FORWARDED`] client headers and the grant headers of `(base, task_ref,
 /// max_push_bytes)` (and `AQ-Try-Ref`, if any), and returns aq-git's
 /// response with only [`RETURNED`].
-async fn to_aq_git<B>(
+pub(crate) async fn to_aq_git<B>(
     (socket, repository, path): (&Path, Uuid, &str),
     parts: http::request::Parts,
     body: B,
@@ -829,6 +837,9 @@ where
         uri = format!("{uri}?{query}");
     }
     let mut out = Request::builder().method(parts.method).uri(uri);
+    if let Some(pin) = parts.extensions.get::<history::Retained>() {
+        out = out.header("aq-retained-refs", pin.0.to_string());
+    }
     for name in FORWARDED {
         for value in parts.headers.get_all(&name) {
             out = out.header(&name, value);
@@ -994,6 +1005,54 @@ where
     fn is_end_stream(&self) -> bool {
         self.prefix.is_none() && self.inner.is_end_stream()
     }
+}
+
+/// The trusted central update of a task ref to a commit already in central
+/// custody: a receive-pack of an empty pack whose scope headers name an
+/// accepted `artifact.import` receipt for exactly `(base, new)`. aq-git's
+/// pre-receive hook checks that receipt, and Git's old-value check is the
+/// lease. Returns the report-status text; the caller checks the ref itself.
+pub(crate) async fn push_accepted(
+    socket: &Path,
+    repo: &GitTarget,
+    (task_ref, old, new): (&str, &str, &str),
+    (base, import, scope): (&str, Uuid, Uuid),
+    max_push_bytes: u64,
+) -> Result<String, Refusal> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let body = crate::commands::empty_push(task_ref, old, new);
+    let request = Request::post(format!("/{}/git-receive-pack", repo.repository_id))
+        .header(header::HOST, "aq-git")
+        .header(
+            header::CONTENT_TYPE,
+            "application/x-git-receive-pack-request",
+        )
+        .header("aq-repository", repo.repository_id.to_string())
+        .header("aq-base", base)
+        .header("aq-task-ref", task_ref)
+        .header("aq-max-push-bytes", max_push_bytes.to_string())
+        .header("aq-operation", import.to_string())
+        .header(ATTEMPT_HEADER, scope.to_string())
+        .header("aq-binding-generation", repo.binding_generation.to_string())
+        .body(http_body_util::Full::new(Bytes::from(body)))
+        .map_err(|_| Refusal::BadRequest("invalid git request"))?;
+    let response = exchange(socket, request, deadline).await?;
+    let ok = response.status().is_success();
+    let bytes = tokio::time::timeout_at(deadline, response.into_body().collect())
+        .await
+        .map_err(|_| Refusal::Unavailable)?
+        .map_err(|_| Refusal::Unavailable)?
+        .to_bytes();
+    // Report-status lines are short and fixed; keep them bounded and printable.
+    let text: String = String::from_utf8_lossy(&bytes)
+        .chars()
+        .filter(|c| !c.is_control() || *c == '\n')
+        .take(512)
+        .collect();
+    if !ok {
+        return Err(Refusal::Unavailable);
+    }
+    Ok(text)
 }
 
 async fn exchange<B>(

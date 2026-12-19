@@ -1154,7 +1154,7 @@ async fn queue_first(
             .await
             .unwrap();
     let id = publication::identity(
-        &pool,
+        &mut pool.acquire().await.unwrap(),
         source.project_id,
         report,
         &revision,

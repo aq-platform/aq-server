@@ -385,6 +385,11 @@ receipts, a project or global supervisor with the `enqueue` scope calls
 the project from the sealed launch and slot assignment, as for diagnosis. It
 then requires a current worker hold for that slot, a cancelling unreleased
 claim, or a recorded stop with released compute and a retained task claim.
+A recorded stop with released compute is addressed by its own attempt,
+generation and boot even after another claim reuses its slot: neither the
+request nor the receipt inventory refuses it with `slot_reassigned`, and the
+new occupant is never read or changed. An unreleased claim whose slot another
+claim uses is still refused.
 Migration 254 keeps these operations in `worker_receipt_recoveries`, apart from
 the read-only diagnosis queue. The reason stays in the server audit.
 
@@ -396,7 +401,20 @@ quiescent effects. A recorded Git push can establish source custody even
 when the report has no transfer receipt IDs. Check the report and delivery
 decision. An earlier receiver failure alone gives no reason to restart the
 worker or cancel a successor. A null observation means the assignment could
-not be matched. This read grants no permission to release or retry work.
+not be matched. `slot_reassigned` in `current_attempt` reports that another
+claim now uses the original slot; it does not block recovery of a stopped,
+released attempt. This read grants no permission to release or retry work.
+
+While `receipts_reconciled` is false, `current_attempt.custody_blocker` names
+the first missing central evidence: `compute_not_released`, `result_missing`,
+`stop_unproven`, `source_not_pushed` (AQ Git holds no pushed head for the
+report), `source_unrecorded` (the head is pushed but retention is not yet
+recorded), `effects_unreconciled` or `attempt_unfinished`. An accepted
+`recovered` or `already_complete` acknowledgment whose delivered handoff names
+the current report also triggers the completed-facts sweep while delivery is
+still pending. The sweep records retained source from the pushed task ref or a
+confirmed import receipt, and quiescent effects from a final ledger. It replays
+nothing and decides, releases or retries nothing.
 
 The job goes out on the diagnostics poll only to a receiver that sends
 `X-AQ-Receiver-Version: 2` and names `receipt_recovery_v1` in
@@ -443,3 +461,81 @@ after dispatch and the acknowledgment is lost, a receiver that also names
 `receipt_recovery_cached_v1` is handed the job again with that kind, and it
 returns its saved report without replaying again. Task completion, effects and
 source retention still settle through their ordinary owners.
+
+### Resolve a digest_mismatch refusal
+
+A receipt recovery refused with `digest_mismatch` means the worker's sealed
+outbox disagrees with what the server recorded for the attempt. Replaying
+cannot fix it, so the attempt keeps its stopped claim with source custody
+pending. `task.work` then names the next action `inspect_source_handoff`.
+
+When `task.work` suggests `attempt.source_handoff.show` in `recovery.inspection`,
+check the live report and Git heads before taking action. This also applies
+when the worker returned `already_complete` but source custody is still pending.
+A new matching recovery can produce the same status. AQ includes its operation
+ID in the supervisor notice so the supervisor can review the latest evidence.
+
+When the receipt inventory refuses with `digest_mismatch`, it keeps both
+sides for that attempt and node in `receipt_inventory_mismatches` (migration
+315). This is evidence only and never replaces a central receipt.
+
+`attempt.source_handoff.show` (`project_id`, `attempt_id`) is read-only. It
+returns:
+
+- the newest receipt recovery for the exact assignment, with its refusal and
+  the worker's `handoff`;
+- `digests.expected`, the server's current started and stopped request digests
+  and report body digest, plus the report ID, pushed and prepared refs and
+  whether the report says no changes;
+- `digests.inventory`, the worker's observed digests from its last refused
+  comparison, with `expected` and `differs` as recorded then;
+- the task ref head in AQ Git;
+- any recorded disposition;
+- `blockers` and the `eligible` dispositions.
+
+The owner, the global supervisor or the attempt's project supervisor can then
+use `attempt.source_handoff.dispose` with a new `operation_id`, the refused
+`recovery_operation_id`, the current `report_id`, a `reason` and one of these
+dispositions:
+
+- `no_changes`: the current report says the checkout is unchanged.
+- `retained_source` with `git_head`: AQ Git must confirm that the attempt's
+  task ref holds this head when the command runs.
+
+The command is refused unless the recovery is the assignment's newest one and
+was refused with `digest_mismatch`, the attempt still holds its task, its stop
+is verified, compute is released, effects are quiescent and ordinary
+reconciliation has not already retained the source.
+
+### Settle a no-change attempt after a completed recovery
+
+A no-change attempt never pushes source, so no source receipt arrives for it
+even when its receipt recovery completed (`recovered` or `already_complete`,
+no refusal). `task.work` still names `inspect_source_handoff`. For this case
+`attempt.source_handoff.dispose` also accepts `no_changes`, with the completed
+recovery as `recovery_operation_id`, when all of these hold:
+
+- the recovery is the assignment's newest one and completed without refusal;
+- the current report says the checkout is unchanged;
+- AQ Git shows the attempt's task ref at the grant's prepared head (its lease,
+  or else its base). `attempt.source_handoff.show` reports both heads under
+  `git`;
+- the claim is held, the stop is verified, compute is released and effects
+  are quiescent.
+
+`retained_source` is refused after a completed recovery. Otherwise the typed
+blockers are `no_eligible_recovery`, `task_ref_unconfirmed`,
+`task_ref_not_at_prepared_head`, `report_not_unchanged`, `compute_held`,
+`effects_not_quiescent`, `stop_unverified`, `no_report`, `claim_released` and
+`source_already_retained`. The recorded evidence names the completed recovery,
+the prepared head and the task ref head.
+
+When the command succeeds, the disposition becomes the attempt's
+retained-source receipt (`aq.source-handoff-disposition/<operation_id>`). The
+audit row in `source_handoff_dispositions` records the actor, reason and
+recorded evidence. The report, stop and effect receipts are unchanged, and
+the attempt is not abandoned. The ordinary replacement owner then releases
+the claim. The response's `release` is `released`, or `held` with the hold
+that still applies, such as a delivery policy hold. Resolve that hold with its
+own command. Repeating the same operation returns the same receipt and retries
+the release.

@@ -395,7 +395,8 @@ pub(crate) async fn has_scope(
     }
     sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM task_workspace_git_grants WHERE attempt_id=$1)
-         OR EXISTS(SELECT 1 FROM task_workspace_sources WHERE home_project_id=$2 AND task_id=$3 AND state IN ('pending','approved'))",
+         OR EXISTS(SELECT 1 FROM task_workspace_sources WHERE home_project_id=$2 AND task_id=$3 AND state IN ('pending','approved'))
+         OR EXISTS(SELECT 1 FROM task_workspace_offer_fences WHERE attempt_id=$1 AND scope#>'{source_extensions,primary_lfs_v1}' IS NOT NULL)",
     ).bind(attempt).bind(project).bind(task).fetch_one(db).await.map_err(crate::error::db)
 }
 

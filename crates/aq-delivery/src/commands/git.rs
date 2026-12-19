@@ -20,6 +20,10 @@ pub const TASK_BRANCH_PREFIX: &str = "refs/heads/aq/";
 /// Spec 0017 §6.2: the namespace of the attempts' try refs, never published.
 pub const TRY_PREFIX: &str = "refs/heads/aq-try/";
 
+mod returned;
+pub(crate) use returned::empty_push;
+pub use returned::{ReturnCheckout, ReturnOperations, ReturnRequest};
+
 /// A commit retained under a handle by `repo.retain_ref`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RetainedRef {
@@ -248,6 +252,68 @@ impl SocketGit {
             return Err(GitFailure::protocol());
         }
         Ok(())
+    }
+
+    /// Git submodules M9: retain one exact commit of the central pool (an
+    /// empty candidate at it) under `operation`, whose ID is the handle.
+    pub async fn retain_source(
+        &self,
+        repo: &GitTarget,
+        operation: Uuid,
+        head: &str,
+    ) -> Result<(), GitFailure> {
+        self.retain_exact(repo, operation, head, None, "Retain parent source")
+            .await
+    }
+
+    /// Git submodules M9: `candidate.create` with the one authorized pin
+    /// transition. The candidate starts at the parent commit the transition
+    /// names, merges the unchanged-pin `source` (none for a pin-only update)
+    /// and ends in aq-git's trusted pin commit. Returns that commit after
+    /// checking the echoed base, sources, handle and transition. A replay
+    /// under the same operation ID answers the same candidate.
+    pub async fn create_pin_candidate(
+        &self,
+        repo: &GitTarget,
+        operation: Uuid,
+        (base, source): (&str, Option<(&str, Uuid)>),
+        pin: &crate::PinUpdate,
+        message: &str,
+    ) -> Result<String, GitFailure> {
+        let base_oid = sha1(base)?;
+        if !pin.valid()
+            || pin.parent_commit.hex != base
+            || pin.parent_repository_id != repo.repository_id
+        {
+            return Err(GitFailure::protocol());
+        }
+        let mut sources = Vec::new();
+        if let Some((oid, handle)) = source {
+            sources.push(json!({"oid":sha1(oid)?,"retention_handle":handle}));
+        }
+        let transition = serde_json::to_value(pin).map_err(|_| GitFailure::protocol())?;
+        let params = json!({
+            "base": base_oid, "sources": sources,
+            "commit": {"name":"AQ", "email":"aq@example.invalid", "message":message},
+            "pin_update": transition,
+        });
+        let result = self
+            .call((operation, "candidate.create"), repo, params)
+            .await?;
+        let id = json!(operation);
+        let candidate = sha1_hex(&result["candidate"])?;
+        if result["state"] != "ready"
+            || result["candidate_id"] != id
+            || result["retention_handle"] != id
+            || result["base"] != base_oid
+            || result["sources"] != json!(sources)
+            || result["clean_prefix"] != result["candidate"]
+            || result["pin_update"] != transition
+            || candidate == base
+        {
+            return Err(GitFailure::protocol());
+        }
+        Ok(candidate)
     }
 
     pub fn new(socket: impl Into<PathBuf>) -> Self {

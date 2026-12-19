@@ -27,6 +27,17 @@ impl DeliverySettlement for ServerSettlement {
         settled.map_err(|e| pending("work.complete", result, e))
     }
     async fn send_back(&self, result: Uuid, reason: &str) -> Result<Settled> {
+        if repair_return(reason)
+            && super::delivery_repairs::supported(&self.0)
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM delivery_repairs WHERE original_result=$1)",
+            )
+            .bind(result)
+            .fetch_one(&self.0.store.pool)
+            .await?
+        {
+            return Ok(Settled::Stale);
+        }
         use crate::profiled_execution::settlement::return_by_playbook as send_back;
         let settled = send_back(&self.0, result, reason).await;
         settled.map_err(|e| pending("work.return", result, e))
@@ -75,6 +86,23 @@ impl DeliverySettlement for ServerSettlement {
                 Error::Unknown
             })
     }
+    async fn repair_holds(&self) -> Result<Vec<Uuid>> {
+        if !super::delivery_repairs::supported(&self.0) {
+            return Ok(Vec::new());
+        }
+        Ok(sqlx::query_scalar(
+            "SELECT DISTINCT r.original_result FROM delivery_repairs r
+             JOIN delivery_decisions d ON d.result_id=r.original_result AND d.decision='held'",
+        )
+        .fetch_all(&self.0.store.pool)
+        .await?)
+    }
+}
+fn repair_return(reason: &str) -> bool {
+    matches!(
+        reason,
+        "checks_failed" | "merge_conflict" | decisions::HOLD_EXPIRED
+    )
 }
 fn pending(command: &str, result: Uuid, error: crate::error::AppError) -> Error {
     tracing::warn!(command, %result, ?error, "playbook decision remains pending");
@@ -159,10 +187,8 @@ impl Service {
         self.finish(intent, &identity, answer).await
     }
 
-    /// A refused settlement cannot release the attempt. Stop automatic reannouncement
-    /// and expiry, preserving final decisions and gates with their own owner action.
-    /// Only returned decisions can carry detail, so record the owner and wake
-    /// condition in the same transaction on the refusing effect.
+    /// Preserve an active repair's recheck. Other refused returns wait for
+    /// an explicit owner action. Record the wake on the refusing effect.
     pub(super) async fn hold_refused_return(
         &self,
         db: &mut PgConnection,
@@ -170,6 +196,19 @@ impl Service {
         receipt: &mut Value,
     ) -> Result<()> {
         let (task, result) = decision_subject(input)?;
+        if input["reason"].as_str().is_some_and(repair_return)
+            && self.host.as_ref().is_some_and(|host| super::delivery_repairs::supported(&host.state))
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM delivery_repairs WHERE original_result=$1 AND original_task=$2)",
+            ).bind(result).bind(task).fetch_one(&mut *db).await?
+        {
+            receipt["return_hold"] = json!({
+                "task_id": task,
+                "result_id": result,
+                "wake_condition": "checks recover or an owner resolves the delivery hold",
+            });
+            return Ok(());
+        }
         let held = sqlx::query(
             "INSERT INTO delivery_decisions AS d (result_id,task_id,decision,reason,decided_at_ms)
              VALUES ($1,$2,'held','policy',$3)

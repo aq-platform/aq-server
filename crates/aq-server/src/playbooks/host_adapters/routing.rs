@@ -394,7 +394,7 @@ impl Service {
         let output = match version {
             "2.6.0" | "2.7.0" | "2.8.0" | "2.9.0" | "2.12.0" => {
                 let conclusion = match &latest {
-                    Some(l) => self.final_message(task, l).await?,
+                    Some(l) => self.final_message(&l.ready(task, asked)).await?,
                     None => None,
                 };
                 let conclusion = conclusion
@@ -423,17 +423,15 @@ impl Service {
         Ok(host_result("observed", output))
     }
 
-    /// The whole final message the worker posted as a task comment for the
-    /// attempt of `latest` (the report's conclusion is bounded to 512 bytes).
-    async fn final_message(
+    /// The whole final message posted by this result's worker attempt.
+    pub(super) async fn final_message(
         &self,
-        task: Uuid,
-        latest: &aq_playbook_domain::delivery_store::Latest,
+        result: &aq_playbook_domain::host10::ResultReady,
     ) -> Result<Option<String>> {
         use aq_task_comments::{Author, MAX_LIMIT, Thread};
         let thread = Thread {
-            project_id: latest.project_id,
-            task_id: task,
+            project_id: result.project_id,
+            task_id: result.task_id,
         };
         // shortcut: only the newest page of comments is searched; the worker posts the final message right after the result, so it is there when delivery reads it. Page with `before` if tasks gather 100+ comments after a result.
         let (comments, _) = aq_task_comments::list(&self.pool, thread, None, MAX_LIMIT)
@@ -441,7 +439,7 @@ impl Service {
             .map_err(|_| Error::Unknown)?;
         // Only the attempt itself can author a comment as it.
         Ok(comments.iter().find_map(|c| match c.author {
-            Author::Agent { attempt_id, .. } if attempt_id == latest.attempt_id => {
+            Author::Agent { attempt_id, .. } if attempt_id == result.attempt_id => {
                 aq_playbook_domain::host10::final_message(c.body.as_deref()?, attempt_id)
                     .map(str::to_owned)
             }
