@@ -107,7 +107,8 @@ async fn pass(state: &AppState, operations: &ServerDelivery) {
                     )
                     .await
                 {
-                    tracing::warn!(%project, %error, "default branch checks deferred");
+                    tracing::warn!(%project, forge_error_class = error.forge_class(), %error,
+                        "default branch checks deferred");
                 }
             }
             Ok(None) => {}

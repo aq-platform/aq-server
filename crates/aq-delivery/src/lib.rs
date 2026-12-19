@@ -86,15 +86,24 @@ pub enum DeliveryError {
     Protocol,
     #[error("aq-git transport unavailable; retry the same non-publication operation")]
     Transport,
+    /// A GitHub App (forge) read failed. Never reported as aq-git transport:
+    /// `class` is [`github::GitHubApiError::code`], `reason` its message with
+    /// credentials redacted and bounded (task 1017809c).
+    #[error("GitHub App read failed ({class}): {reason}")]
+    Forge { class: &'static str, reason: String },
     #[error("aq-git temporarily refused the main read")]
     GitReadBusy {
         code: Option<String>,
         operation_state: Option<OperationStatus>,
+        /// The sanitized class of the underlying remote failure, when aq-git
+        /// described one (see [`main_sync::remote_failure_class`]).
+        failure_class: Option<&'static str>,
     },
     #[error("aq-git refused the main read")]
     GitReadRefused {
         code: Option<String>,
         operation_state: Option<OperationStatus>,
+        failure_class: Option<&'static str>,
     },
     #[error("retained main observation expired before use")]
     ObservationExpired,
@@ -102,6 +111,25 @@ pub enum DeliveryError {
     Database(#[from] sqlx::Error),
     #[error("delivery serialization error")]
     Json(#[from] serde_json::Error),
+}
+/// Most bytes of a forge reason kept in a [`DeliveryError::Forge`].
+const FORGE_REASON_BYTES: usize = 512;
+impl DeliveryError {
+    /// A GitHub App failure, keeping its class and sanitized reason.
+    pub fn forge(error: &github::GitHubApiError) -> Self {
+        let reason = github::redact_credentials(&error.to_string());
+        Self::Forge {
+            class: error.code(),
+            reason: commands::bounded_text(&reason, FORGE_REASON_BYTES).to_owned(),
+        }
+    }
+    /// The forge error class of a [`Self::Forge`] failure.
+    pub fn forge_class(&self) -> Option<&'static str> {
+        match self {
+            Self::Forge { class, .. } => Some(class),
+            _ => None,
+        }
+    }
 }
 impl From<std::io::Error> for DeliveryError {
     fn from(_: std::io::Error) -> Self {
