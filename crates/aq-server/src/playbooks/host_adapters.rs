@@ -92,6 +92,12 @@ pub trait WorkGraph: Send + Sync {
     async fn activation_tree(&self, _workspace: Uuid, _id: Uuid) -> Result<Value> {
         Err(Error::Unknown)
     }
+    /// The task's incoming relationships with their nodes (a Graph context,
+    /// one level deep): what [`aq_playbook_domain::delivery_input::blockers`]
+    /// reads. `Null`, no dependencies, where a port has no Graph.
+    async fn dependencies(&self, _workspace: Uuid, _id: Uuid) -> Result<Value> {
+        Ok(Value::Null)
+    }
     /// Check the exact prior request without sending a new mutation.
     async fn mutation_recorded(&self, _workspace: Uuid, _body: &Value) -> Result<bool> {
         Err(Error::Unknown)
@@ -118,6 +124,15 @@ impl WorkGraph for GatewayGraph {
         tokio::time::timeout(
             GRAPH_CALL,
             crate::agent_access::activation_tree(&self.0, workspace, task),
+        )
+        .await
+        .map_err(|_| Error::Unknown)?
+        .map_err(|_| Error::Unknown)
+    }
+    async fn dependencies(&self, workspace: Uuid, task: Uuid) -> Result<Value> {
+        tokio::time::timeout(
+            GRAPH_CALL,
+            crate::agent_access::dependency_context(&self.0, workspace, task),
         )
         .await
         .map_err(|_| Error::Unknown)?

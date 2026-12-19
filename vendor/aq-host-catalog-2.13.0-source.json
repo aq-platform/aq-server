@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "source_repository": "aq-playbooks",
+  "source_revision": "b1beecf9ce451321780f37f34694d78ec03c85a5",
+  "publication_profile": "Exact AQ host catalog 2.13.0 data bundle (contracts/aq-host-2.13.0 of aq-playbooks, branch sr/p21-catalog). The delivery lineage of 2.9.0 with the server's branch.renumber_migrations (its 2.10.0) and milestone fact (its work.read 2.12.0); work.read 2.13.0 adds stated_outcome, agent_turns, input_revision, attempt_input_revision and pending_question, work.return 2.13.0 adds the reason new_input and work.hold 2.13.0 takes any reason code; supersedes 2.10.0.",
+  "catalog_version": "2.13.0",
+  "catalog_fingerprint": "sha256:897432d966f24a1ce5df892b476226d347b67dfc07227ec61964aa1009d5e459",
+  "vendor_root": "vendor/aq-host-catalog-2.13.0",
+  "files": [
+    {
+      "path": "README.md",
+      "mode": "100644",
+      "bytes": 2174,
+      "sha256": "e58cc6f62353f696280fd4237a41450b489a73f5ad6ff3abed1885190998b35a"
+    },
+    {
+      "path": "fixtures.json",
+      "mode": "100644",
+      "bytes": 19212,
+      "sha256": "ae0e0eaf923db84c37dfac90d2de78ceddccaf69a689a9a09c802cc3c9a176e3"
+    },
+    {
+      "path": "manifest.json",
+      "mode": "100644",
+      "bytes": 1003,
+      "sha256": "d373e8dd5e1d190da8410a8f571ad042d44fb0a678664e271647ad98d6a501d1"
+    },
+    {
+      "path": "notes.json",
+      "mode": "100644",
+      "bytes": 46558,
+      "sha256": "90317dc0b58e69b369c8c667b4111cc917b8b7a645a1e5ea310b63adff919c44"
+    },
+    {
+      "path": "registry.json",
+      "mode": "100644",
+      "bytes": 322636,
+      "sha256": "d1b73de5860ea50940dad81f36af44d7b0178f90629836b33298aa5b98b1f87d"
+    }
+  ]
+}

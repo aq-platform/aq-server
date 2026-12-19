@@ -148,6 +148,16 @@ pub trait DeliveryOps: Send + Sync {
     }
     /// The title and body of the task's pull request.
     async fn pull_request_text(&self, workspace: Uuid, task: Uuid) -> Result<(String, String)>;
+    /// Catalog 2.13.0 `input_revision` of `task`
+    /// ([`crate::delivery_input`]), `None` where the Graph cannot be read.
+    async fn task_input(
+        &self,
+        _db: &mut PgConnection,
+        _workspace: Uuid,
+        _task: Uuid,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
 }
 
 pub struct DeliveryRuns<'a> {

@@ -291,10 +291,13 @@ impl Service {
         }
         #[cfg(feature = "scoped_playbooks")]
         let detail = detail.or_else(|| intent.input["detail"].as_str());
+        let at = (latest.workspace_id, latest.project_id, task);
+        let ops = self.ports()?.delivery_ops.as_ref();
+        let facts = aq_playbook_domain::delivery_store::hold_digest(&mut tx, ops, at).await?;
         decisions::hold(
             &mut tx,
             (task, latest.result_id),
-            &intent.input,
+            (&intent.input, &facts),
             detail,
             self.now()?,
         )

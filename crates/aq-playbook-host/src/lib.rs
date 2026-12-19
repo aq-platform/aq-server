@@ -1497,7 +1497,7 @@ pub fn accepts_command(registry: &Registry, contract: &CommandContract) -> bool 
         return accepts_command(&registry, &legacy);
     }
     let current = registry.commands.get(&contract.name);
-    if current == Some(contract) {
+    if current == Some(contract) || delivery_2_13(contract) {
         return true;
     }
     #[cfg(feature = "scoped_playbooks")]
@@ -1565,6 +1565,36 @@ pub fn accepts_command(registry: &Registry, contract: &CommandContract) -> bool 
         };
     }
     false
+}
+
+/// Catalog 2.13.0 (blocked is an answer), the delivery source's: its
+/// `work.read`, `work.return` and `work.hold`. Every namespace takes them; the
+/// host serves each under its name. With `scoped_playbooks` the read may ask
+/// the project facts and the hold may carry its `detail`.
+pub fn catalog_2_13() -> &'static Registry {
+    static CATALOG: OnceLock<Registry> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        serde_json::from_str(include_str!(
+            "../../../vendor/aq-host-catalog-2.13.0/registry.json"
+        ))
+        .expect("vendored AQ host catalog parses")
+    })
+}
+
+fn delivery_2_13(contract: &CommandContract) -> bool {
+    if contract.version != "2.13.0" {
+        return false;
+    }
+    #[allow(unused_mut)]
+    let mut contract = contract.clone();
+    #[cfg(feature = "scoped_playbooks")]
+    {
+        if let Some(clean) = project_facts::without_facts(&contract) {
+            contract = clean;
+        }
+        contract = project_facts::without_detail(contract);
+    }
+    catalog_2_13().commands.get(&contract.name) == Some(&contract)
 }
 
 /// The installation's milestone read extends only the delivery facts. Match

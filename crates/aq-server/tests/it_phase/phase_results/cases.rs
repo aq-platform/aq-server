@@ -65,7 +65,7 @@ async fn ready_with_stop_reason(
 }
 
 #[tokio::test]
-async fn native_outcome_blocked_is_bound_to_the_current_assignment() {
+async fn native_outcome_blocked_is_the_stated_outcome() {
     use aq_admission::transport::StopReason;
     use aq_playbook_domain::delivery_store::{DeliveryPort, PgDelivery, observed};
 
@@ -104,16 +104,19 @@ async fn native_outcome_blocked_is_bound_to_the_current_assignment() {
     assert_eq!(latest.outcome, "failed");
     let scope = (latest.workspace_id, latest.project_id);
     let mut conn = pool.acquire().await.unwrap();
-    for (at, labels, expected) in [
-        (version, Vec::<&str>::new(), "agent_blocked"),
-        (version, vec!["review-only"], "agent_blocked"),
-        (version + 1, vec![], "failed"),
+    // Catalog 2.13.0: the outcome stays the worker's; what the agent said is
+    // its own fact, for the delivery document to weigh.
+    for (at, labels) in [
+        (version, Vec::<&str>::new()),
+        (version, vec!["review-only"]),
+        (version + 1, vec![]),
     ] {
         let node = json!({"version":at,"labels":labels});
-        let output = observed(&mut conn, task, scope, Some(&latest), &node, (false, 0, 1))
+        let output = observed(&mut conn, task, scope, Some(&latest), &node, ((false, 0, 1), ""))
             .await
             .unwrap();
-        assert_eq!(output["facts"]["outcome"], expected);
+        assert_eq!(output["facts"]["outcome"], "failed");
+        assert_eq!(output["facts"]["stated_outcome"], "blocked");
     }
 
     let mut correction = report.clone();
@@ -126,18 +129,19 @@ async fn native_outcome_blocked_is_bound_to_the_current_assignment() {
         .unwrap();
     let corrected = port.latest(task).await.unwrap().unwrap();
     assert_eq!(corrected.result_id, correction.report_id);
-    for candidate in [&latest, &corrected] {
+    for (candidate, stated) in [(&latest, "blocked"), (&corrected, "done")] {
         let output = observed(
             &mut conn,
             task,
             scope,
             Some(candidate),
             &json!({"version":version}),
-            (false, 0, 1),
+            ((false, 0, 1), ""),
         )
         .await
         .unwrap();
         assert_eq!(output["facts"]["outcome"], "failed");
+        assert_eq!(output["facts"]["stated_outcome"], stated);
     }
 }
 

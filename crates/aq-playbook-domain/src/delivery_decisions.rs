@@ -585,11 +585,14 @@ pub async fn record(db: &mut PgConnection, d: &Decision<'_>, now_ms: i64) -> Res
     Ok(recorded)
 }
 
-/// Record a hold after locking the named result.
+/// Record a hold after locking the named result, with the digest of the
+/// facts it is held under (`facts`, [`crate::delivery_store::hold_digest`]):
+/// delivery announces the result again when they move. A hold placed again
+/// on a result already held records its new reason and facts.
 pub async fn hold(
     db: &mut PgConnection,
     (task, result): (Uuid, Uuid),
-    input: &Value,
+    (input, facts): (&Value, &str),
     detail: Option<&str>,
     now: i64,
 ) -> Result<()> {
@@ -612,6 +615,13 @@ pub async fn hold(
         now,
     )
     .await?;
+    sqlx::query("UPDATE delivery_decisions SET reason=$2,detail=$3,facts_digest=$4 WHERE result_id=$1 AND decision='held'")
+        .bind(result)
+        .bind(text(input, "reason")?)
+        .bind(detail)
+        .bind(facts)
+        .execute(db)
+        .await?;
     Ok(())
 }
 

@@ -119,19 +119,22 @@ pub fn extend(mut registry: Registry) -> Registry {
 // Only the optional explanation differs. Never accept a change to the reason
 // enum, authority, outcome or any other part of the installed contract.
 pub(crate) fn hold_compatible(current: &CommandContract, proposed: &CommandContract) -> bool {
-    fn legacy(mut hold: CommandContract) -> CommandContract {
-        if let Schema::Object {
+    without_detail(current.clone()) == without_detail(proposed.clone())
+}
+
+/// `work.hold` without the optional `detail` [`extend`] adds.
+pub(crate) fn without_detail(mut hold: CommandContract) -> CommandContract {
+    if hold.name == "work.hold"
+        && let Schema::Object {
             properties,
             required,
         } = &mut hold.input
-            && !required.contains("detail")
-            && properties.get("detail") == Some(&Schema::string(1024))
-        {
-            properties.remove("detail");
-        }
-        hold
+        && !required.contains("detail")
+        && properties.get("detail") == Some(&Schema::string(1024))
+    {
+        properties.remove("detail");
     }
-    legacy(current.clone()) == legacy(proposed.clone())
+    hold
 }
 
 pub fn requested(contract: &CommandContract) -> bool {
