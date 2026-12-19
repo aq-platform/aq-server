@@ -421,9 +421,7 @@ async fn evidence_events_are_correlated_and_carry_no_payload_paths_or_credential
             assert!(line.contains(&id), "{id} missing from {line}");
         }
         let handle = format!("handle={}", correlation.handle.unwrap());
-        for id in [handle] {
-            assert!(line.contains(&id), "{id} missing from {line}");
-        }
+        assert!(line.contains(&handle), "{handle} missing from {line}");
     }
     for field in [
         "event=\"git_call\"",
