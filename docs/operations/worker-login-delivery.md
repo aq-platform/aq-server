@@ -443,3 +443,52 @@ after dispatch and the acknowledgment is lost, a receiver that also names
 `receipt_recovery_cached_v1` is handed the job again with that kind, and it
 returns its saved report without replaying again. Task completion, effects and
 source retention still settle through their ordinary owners.
+
+### Resolve a digest_mismatch refusal
+
+A receipt recovery refused with `digest_mismatch` means the worker's sealed
+outbox disagrees with what the server recorded for the attempt. Replaying
+cannot fix it, so the attempt keeps its stopped claim with source custody
+pending. `task.work` then names the next action `inspect_source_handoff`.
+
+When the receipt inventory refuses with `digest_mismatch`, it keeps both
+sides for that attempt and node in `receipt_inventory_mismatches` (migration
+315). This is evidence only and never replaces a central receipt.
+
+`attempt.source_handoff.show` (`project_id`, `attempt_id`) is read-only. It
+returns:
+
+- the newest receipt recovery for the exact assignment, with its refusal and
+  the worker's `handoff`;
+- `digests.expected`, the server's current started and stopped request digests
+  and report body digest, plus the report ID, pushed and prepared refs and
+  whether the report says no changes;
+- `digests.inventory`, the worker's observed digests from its last refused
+  comparison, with `expected` and `differs` as recorded then;
+- the task ref head in AQ Git;
+- any recorded disposition;
+- `blockers` and the `eligible` dispositions.
+
+The owner, the global supervisor or the attempt's project supervisor can then
+use `attempt.source_handoff.dispose` with a new `operation_id`, the refused
+`recovery_operation_id`, the current `report_id`, a `reason` and one of these
+dispositions:
+
+- `no_changes`: the current report says the checkout is unchanged.
+- `retained_source` with `git_head`: AQ Git must confirm that the attempt's
+  task ref holds this head when the command runs.
+
+The command is refused unless the recovery is the assignment's newest one and
+was refused with `digest_mismatch`, the attempt still holds its task, its stop
+is verified, compute is released, effects are quiescent and ordinary
+reconciliation has not already retained the source.
+
+When the command succeeds, the disposition becomes the attempt's
+retained-source receipt (`aq.source-handoff-disposition/<operation_id>`). The
+audit row in `source_handoff_dispositions` records the actor, reason and
+recorded evidence. The report, stop and effect receipts are unchanged, and
+the attempt is not abandoned. The ordinary replacement owner then releases
+the claim. The response's `release` is `released`, or `held` with the hold
+that still applies, such as a delivery policy hold. Resolve that hold with its
+own command. Repeating the same operation returns the same receipt and retries
+the release.
