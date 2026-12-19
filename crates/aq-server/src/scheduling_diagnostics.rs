@@ -135,7 +135,12 @@ async fn flush(pool: PgPool, mut receiver: mpsc::Receiver<Observation>, dropped:
     }
 }
 
-async fn write(pool: &PgPool, batch: &[Observation], losses: u64, now: i64) -> anyhow::Result<()> {
+pub(crate) async fn write(
+    pool: &PgPool,
+    batch: &[Observation],
+    losses: u64,
+    now: i64,
+) -> anyhow::Result<()> {
     let mut tx = pool.begin().await?;
     sqlx::query("SET LOCAL statement_timeout='750ms';")
         .execute(&mut *tx)

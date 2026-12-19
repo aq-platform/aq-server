@@ -130,11 +130,12 @@ FROM performance_fleet_minutes f LEFT JOIN performance_machine_minutes m ON m.mi
 WHERE f.minute_ms>=$1 AND f.minute_ms<=$2
 GROUP BY f.minute_ms,f.ready_count,f.ready_by_project ORDER BY f.minute_ms";
 
-/// Poll-decision counts and their distinct task IDs in the same recorded minute.
+/// Poll-decision counts in the latest recorded minute, with the distinct task
+/// IDs whose decision with that reason spans the minute.
 const WAITING: &str = "
 SELECT m.reason,m.count,ARRAY(
  SELECT DISTINCT d.task_id FROM performance_scheduling_decisions d
- WHERE d.reason=m.reason AND d.observed_at_ms>=m.minute_ms AND d.observed_at_ms<m.minute_ms+60000
+ WHERE d.reason=m.reason AND d.last_seen_at_ms>=m.minute_ms AND d.first_seen_at_ms<m.minute_ms+60000
  AND d.task_id<>'00000000-0000-0000-0000-000000000000'::uuid ORDER BY d.task_id)
 FROM performance_scheduling_minute m
 WHERE m.reason<>'dropped_observation'

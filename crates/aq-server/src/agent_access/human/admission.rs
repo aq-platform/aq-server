@@ -275,9 +275,9 @@ async fn latest_decision(state: &AppState, pool: &PgPool, task: Uuid) -> Result<
     }
     let now = stamp(state);
     let decision: Option<(String, i64)> = sqlx::query_as(
-        "SELECT reason,observed_at_ms FROM performance_scheduling_decisions
-         WHERE task_id=$1 AND observed_at_ms BETWEEN $2 AND $3
-         ORDER BY observed_at_ms DESC,operation_id DESC,reason LIMIT 1",
+        "SELECT reason,last_seen_at_ms FROM performance_scheduling_decisions
+         WHERE task_id=$1 AND last_seen_at_ms BETWEEN $2 AND $3
+         ORDER BY last_seen_at_ms DESC,reason LIMIT 1",
     )
     .bind(task)
     .bind(now.saturating_sub(300_000))

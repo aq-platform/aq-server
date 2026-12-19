@@ -14,15 +14,10 @@ WITH window_claims AS (
         ON t.attempt_id = c.attempt_id AND t.task_id = c.task_id AND t.generation::text = c.generation
         AND t.claimed_at_ms >= c.recorded_at_ms AND t.claimed_at_ms <= $2
 ), counts AS (
-    SELECT reason, sum(count) AS count FROM (
-        SELECT reason, count FROM performance_scheduling_minute
-        WHERE minute_ms >= $1 AND minute_ms + 59999 <= $2 AND reason <> 'dropped_observation'
-        UNION ALL
-        SELECT reason, count(*) FROM performance_scheduling_decisions
-        WHERE observed_at_ms BETWEEN $1 AND $2
-          AND (observed_at_ms / 60000 * 60000 < $1 OR observed_at_ms / 60000 * 60000 + 59999 > $2)
-        GROUP BY reason
-    ) observations GROUP BY reason
+    -- Whole minutes: a window that starts or ends inside a minute counts all of it.
+    SELECT reason, sum(count) AS count FROM performance_scheduling_minute
+    WHERE minute_ms + 59999 >= $1 AND minute_ms <= $2 AND reason <> 'dropped_observation'
+    GROUP BY reason
 ), examples AS (
     SELECT item
     FROM performance_scheduling_examples CROSS JOIN LATERAL jsonb_array_elements(example) AS item
