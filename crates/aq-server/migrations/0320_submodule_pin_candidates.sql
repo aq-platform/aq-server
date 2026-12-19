@@ -65,4 +65,4 @@ END $$;
 CREATE TRIGGER submodule_pin_candidates_immutable BEFORE UPDATE ON submodule_pin_candidates
     FOR EACH ROW EXECUTE FUNCTION submodule_pin_candidates_immutable();
 
-UPDATE meta SET value='319' WHERE key='state_format_version';
+UPDATE meta SET value='320' WHERE key='state_format_version';

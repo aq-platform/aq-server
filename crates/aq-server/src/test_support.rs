@@ -37,7 +37,6 @@ pub async fn lfs_require_pushed(
     .await
 }
 
-<<<<<<< HEAD
 /// Git submodules M9b: create (or replay) the trusted pin candidate of one
 /// result from its transport source; `(candidate_id, source, head)`.
 #[cfg(feature = "test-support")]
@@ -65,7 +64,8 @@ pub async fn pin_for_base(
 ) -> Result<Option<aq_delivery::PinUpdate>, String> {
     use crate::profiled_execution::git_grant::workspaces::submodules::pin_update::candidate;
     candidate::for_base(state, attempt, task, base).await
-=======
+}
+
 /// Record one custody receipt per inventory the attempt's plan admitted, as
 /// the terminal result owner does before acknowledging the parent.
 #[cfg(feature = "test-support")]
@@ -79,7 +79,6 @@ pub async fn lfs_retain_inventories(
             .await?;
     drop(db);
     plan.retain_inventories(state, attempt).await
->>>>>>> refs/remotes/central/main
 }
 
 /// One central LFS release pass of the source-retention sweep.

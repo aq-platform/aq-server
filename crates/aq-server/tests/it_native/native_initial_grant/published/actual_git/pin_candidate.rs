@@ -9,6 +9,11 @@
 //! that unchanged-pin source (or from P alone), records C, and that candidate
 //! is what is published.
 use super::*;
+use crate::common::native_started;
+use aq_admission::{
+    Label,
+    transport::{Feature, ProcessOutcome, ResultReport},
+};
 use aq_delivery::{
     CommitMetadata, DeliveryService, OperationContext, PinUpdate, PublishRequest, PublishResult,
     commands::{CheckpointCandidate, GitPort, GitTarget, RefPublication, SocketGit, task_branch},
@@ -127,6 +132,82 @@ async fn stop(process: &mut tokio::process::Child) {
     };
     kill(Pid::from_raw(process.id().unwrap() as i32), Signal::SIGTERM).unwrap();
     assert!(process.wait().await.unwrap().success());
+}
+
+/// The actual Started owner for the granted parent attempt.
+async fn started(c: &Prepared, grant: &InitialGrantDelivery) -> aq_admission::started::Request {
+    let state = &c.case.env.env.state;
+    let g = &grant.original;
+    let mut start: aq_admission::started::Request = serde_json::from_str(include_str!(
+        "../../../../../../aq-admission/artifacts/started.fixture.json"
+    ))
+    .unwrap();
+    let runtime = &state
+        .config
+        .profiled_execution
+        .as_ref()
+        .unwrap()
+        .qualified_runtimes[0];
+    start.operation_id = Uuid::new_v4();
+    start.binding = g.grant.binding.clone();
+    start.grant_id = g.grant.grant_id;
+    (start.guardian_id, start.launch_id) = (g.guardian_id, g.launch_id);
+    start.reservation_id = g.reservation_id;
+    start.runtime = runtime.runtime.clone();
+    start.qualification = runtime.qualification.clone();
+    start.journal_revision = 3;
+    let intent = &mut start.observation.guardian.intent;
+    intent.launch_id = g.launch_id;
+    intent.session = start.binding.session.clone();
+    intent.manifest_digest = start.binding.launch_manifest_digest.clone();
+    start.observation_digest = start.observation.digest().unwrap();
+    aq_server::profiled_execution::started::record(state, &auth(c).await, &start)
+        .await
+        .unwrap();
+    start
+}
+
+/// The synthetic host advertises stop evidence for the stop and result
+/// owners; the original registration is restored afterwards.
+async fn with_stop_evidence<F: std::future::Future<Output = ()>>(c: &Case, body: F) {
+    use aq_server::profiled_execution::registration;
+    let pool = &c.env.env.pool;
+    let node = c.request.identity.node_id;
+    let native: Value =
+        sqlx::query_scalar("SELECT state->'native' FROM execution_nodes WHERE node_id=$1")
+            .bind(node)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let mut capable: registration::NativeRegistration =
+        serde_json::from_value(native.clone()).unwrap();
+    if !capable
+        .request
+        .features
+        .contains(&Feature::HostStopEvidenceV1)
+    {
+        capable.request.features.push(Feature::HostStopEvidenceV1);
+    }
+    capable.semantic_digest = registration::semantic_digest(&capable.request).unwrap();
+    let set = |value: Value| async move {
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SET LOCAL session_replication_role=replica")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE execution_nodes SET state=jsonb_set(state,'{native}',$2) WHERE node_id=$1",
+        )
+        .bind(node)
+        .bind(value)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    };
+    set(json!(capable)).await;
+    body.await;
+    set(native).await;
 }
 
 fn sha1(hex: &str) -> aq_worker_protocol::ObjectId {
@@ -293,7 +374,7 @@ async fn authorized_pin_update_is_published_only_through_the_real_aq_git_candida
         offered.unwrap_or_else(|| panic!("the authorized parent must be offered: {refusal:?}")),
     )
     .await;
-    grant(&prepared).await.unwrap();
+    let granted = grant(&prepared).await.unwrap();
     let env = &prepared.case.env.env;
     let state = env.state.clone();
     let attempt = prepared.request.binding.attempt_id;
@@ -485,6 +566,90 @@ async fn authorized_pin_update_is_published_only_through_the_real_aq_git_candida
     assert_eq!(shown["candidate"]["hex"], head);
     assert_eq!(shown["pin_update"], serde_json::to_value(&pin).unwrap());
 
+    // The real result path: the parent's actual Started and Stopped owners,
+    // then a successful report naming the task ref pushed at the edit.
+    // Recording it replays the original candidate operation and binds the
+    // checked candidate (not the transport source) as the delivery head that
+    // protected publication, its checks and settlement read.
+    let start = started(&prepared, &granted).await;
+    let node_auth = auth(&prepared).await;
+    let real_report = ResultReport {
+        schema_version: 1,
+        operation_id: Uuid::new_v4(),
+        report_id: Uuid::new_v4(),
+        identity: prepared.case.request.identity.clone(),
+        binding: start.binding.clone(),
+        supersedes: None,
+        outcome: ProcessOutcome::Success,
+        stop: native_started::stop_request(&start).evidence,
+        source_receipt_ids: vec![],
+        pending_effect_ids: vec![],
+        conclusion: Label::new("Parent edit with the authorized pin update").unwrap(),
+    };
+    let mut pushed_headers = axum::http::HeaderMap::new();
+    pushed_headers.insert("aq-pushed-ref", task_ref.parse().unwrap());
+    pushed_headers.insert("aq-pushed-head", edit.parse().unwrap());
+    with_stop_evidence(&prepared.case, async {
+        aq_server::profiled_execution::stopped::record(
+            &state,
+            &node_auth,
+            &native_started::stop_request(&start),
+        )
+        .await
+        .unwrap();
+        for _ in 0..2 {
+            aq_server::profiled_execution::results::record_pushed(
+                &state,
+                &node_auth,
+                &real_report,
+                &pushed_headers,
+            )
+            .await
+            .unwrap();
+        }
+    })
+    .await;
+    let real: (Uuid, String, String) = sqlx::query_as(
+        "SELECT candidate_id,source_head,candidate_head FROM submodule_pin_candidates
+         WHERE report_id=$1",
+    )
+    .bind(real_report.report_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(real, (candidate_id, edit.clone(), head.clone()));
+    let (bound, digest): (Option<String>, String) = sqlx::query_as(
+        "SELECT p.head,r.report_digest::text FROM delivery_pushed_results p
+         JOIN profiled_result_reports r USING(report_id) WHERE p.report_id=$1",
+    )
+    .bind(real_report.report_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(bound.as_deref(), Some(head.as_str()), "the delivery head");
+    let identity = {
+        let mut db = pool.acquire().await.unwrap();
+        aq_delivery::retained_publication::identity(
+            &mut db,
+            home,
+            real_report.report_id,
+            &digest,
+            parent_repository,
+        )
+        .await
+        .unwrap()
+    };
+    assert_eq!(
+        (identity.head.as_str(), identity.pin_candidate),
+        (head.as_str(), Some(candidate_id)),
+        "protected publication binds the checked candidate"
+    );
+    assert_eq!(
+        git_port.show_ref(&target, &task_ref).await.unwrap(),
+        Some(edit.clone()),
+        "the transport source stays on the task ref until publication"
+    );
+
     // Interrupted creation: aq-git is down after the intent is recorded.
     // The same report resumes under its original operation once it is back.
     stop(&mut process).await;
@@ -528,9 +693,10 @@ async fn authorized_pin_update_is_published_only_through_the_real_aq_git_candida
     // Protected task-branch publication of the candidate, a lost
     // publication answer, and a fresh tree from the remote.
     let publish = Uuid::new_v4();
+    // The publication reads the recorded result's identity: its candidate.
     let candidate = CheckpointCandidate {
-        id: candidate_id,
-        head: &head,
+        id: identity.pin_candidate.unwrap(),
+        head: &identity.head,
     };
     for _ in 0..2 {
         assert_eq!(

@@ -37,7 +37,7 @@ pub(crate) fn tables(_state: &AppState) -> bool {
     return _state
         .store
         .fixture_profile
-        .is_none_or(|version| version >= 319);
+        .is_none_or(|version| version >= 320);
     #[cfg(not(feature = "test-support"))]
     true
 }

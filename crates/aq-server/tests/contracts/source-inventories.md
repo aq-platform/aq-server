@@ -548,7 +548,9 @@ withdrawal. `native_initial_grant::published::actual_git::pin_candidate`
 (explicitly selected by `tests/check-child-source-custody.sh` against the
 pinned aq-git) runs a real offer, refused and accepted Git HTTP pushes,
 pin-plus-edit and pin-only candidates, replay, interrupted creation, parent
-retry, task-branch and automatic publication, a moved main, and aq-git's
+retry, a real Started/Stopped/result report whose recorded delivery head and
+retained-publication identity are the candidate, task-branch and automatic
+publication, a moved main, and aq-git's
 refusals of stale, wrong-path, altered-metadata, unrelated, wrong-generation,
 task-tip and released receipts. Real worker execution and a real forge merge
 are covered by their owning repositories' checks.
