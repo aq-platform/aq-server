@@ -392,18 +392,14 @@ and no gaps. Cargo's `build.rs` rejects duplicates, gaps and invalid ordering
 before compiling the server. CI also runs `python3 scripts/migration_catalog.py`
 and the focused catalog regressions.
 
-Coordinate the next unused numbers before parallel work: reserve distinct
-consecutive numbers and integrate in that order. Two branches adding, for example,
-`0061_first_change.sql` and `0062_second_change.sql` only add their own files;
-merging them needs no registry edits. The second branch's catalog check will
-reject the missing 0061 until it includes the first migration. If both branches
-choose 0061, the combined catalog fails CI even when Git merges their different
-filenames cleanly. Renumber only an unpublished, unapplied migration after
-coordination. Never rename, renumber or edit a migration already applied to a
-database; add a new migration instead. To move a branch's unpublished
-migrations behind main's newest one, run `python3 scripts/renumber-migrations.py`
-(`--check` only reports); it renames the files and rewrites the number in the
-branch's own lines, and the catalog passes afterwards.
+Use provisional numbers while developing. Merge the current target branch
+and resolve conflicts before renumbering the branch's new migrations.
+Follow the [handoff procedure](../AGENTS.md#adding-a-migration) for the exact
+commands and managed checkout instructions. Never renumber or edit a migration
+already applied to a database. Add a new migration instead.
+
+For downstream projects, see [Version preparation during delivery](operations/version-preparation.md)
+for project settings, independent sequences, linked values and CI checks.
 
 Each migration must set `meta.state_format_version` to its number in the same
 transaction. `store.rs` registration, `STATE_FORMAT_VERSION`, and

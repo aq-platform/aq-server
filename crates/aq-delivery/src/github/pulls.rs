@@ -659,7 +659,10 @@ impl GitHubAdapter for GitHubApp {
             expected_head_sha,
             expected_base,
             queue,
-            &mut MergeObservation::default(),
+            &mut MergeObservation {
+                verify_migrations: true,
+                ..MergeObservation::default()
+            },
         )
         .await
     }
