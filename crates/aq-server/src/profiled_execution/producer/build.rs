@@ -209,11 +209,13 @@ fn confinement_mode(
     aq_selection::admit_confinement(decision.inputs.placement.as_ref(), &confinement, harness)
         .map_err(|_| refused("selected confinement admission"))
 }
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn checkout(
     state: &AppState,
     compiled: &Compiled,
     source: &Observation,
     task: &TaskRevision,
+    context: &serde_json::Value,
     workspace: &crate::task_workspace_resume::Scope,
     generation: u64,
     enrolled: bool,
@@ -276,6 +278,7 @@ pub(super) async fn checkout(
         &sources,
         generation as i64,
         task.task_id,
+        context,
     )
     .await?;
     workspace.extensions.returned = returned;
