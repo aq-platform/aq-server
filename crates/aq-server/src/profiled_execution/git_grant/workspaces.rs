@@ -49,6 +49,10 @@ struct GrantList {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     read_only_git: bool,
     services: Vec<Service>,
+    /// Git submodules M9: the one authorized child pin transition of this
+    /// attempt, sealed in its workspace fence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    submodule_pin_update_v1: Option<submodules::pin_update::Envelope>,
 }
 
 #[derive(Serialize)]
@@ -352,6 +356,7 @@ async fn list(
         .collect();
     tx.commit().await.map_err(crate::error::db)?;
     let response = GrantList {
+        submodule_pin_update_v1: plan.pin_update.as_ref().map(|p| p.envelope(id)),
         primary_lfs_v1: plan.primary_lfs_v1,
         workspaces,
         read_only_git,

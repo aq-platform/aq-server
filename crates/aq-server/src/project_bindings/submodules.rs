@@ -41,11 +41,40 @@ struct CheckRequest {
     commit: String,
 }
 
+/// Git submodules M9: the structured request a parent task carries when it
+/// is blocked by a writable child task whose delivery updates the pin.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PinUpdateRequest {
+    /// Repeats of the same request with this ID replay the stored one.
+    operation_id: Uuid,
+    parent_task_id: Uuid,
+    child_task_id: Uuid,
+    /// The literal parent path of the mapped child.
+    path: String,
+    /// The pin A the parent records now; only A -> C is authorized.
+    old_oid: String,
+    /// The committed `.gitmodules` blob and the reviewed declaration identity.
+    modules_blob_oid: String,
+    declaration_sha256: String,
+    /// The child binding the owner reviewed.
+    child_repository_id: Uuid,
+    child_binding_generation: u64,
+}
+
 pub(crate) fn owner_routes() -> Router<AppState> {
     Router::new()
         .route("/api/projects/{parent}/submodules", get(list).post(map))
         .route("/api/projects/{parent}/submodules/{mapping}", delete(unmap))
         .route("/api/projects/{parent}/submodules/check", post(check))
+        .route(
+            "/api/projects/{parent}/submodules/pin-updates",
+            get(list_pin_updates).post(request_pin_update),
+        )
+        .route(
+            "/api/projects/{parent}/submodules/pin-updates/{task}",
+            get(show_pin_update).delete(withdraw_pin_update),
+        )
 }
 
 async fn owner(tx: &mut sqlx::PgConnection, actor: Uuid) -> Result<()> {
@@ -300,4 +329,215 @@ async fn check(
     extensions::check(&s, parent, repo, &req.commit)
         .await
         .map(Json)
+}
+
+fn hex(value: &str, digits: usize) -> bool {
+    value.len() == digits
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn pin_tables(s: &AppState) -> Result<()> {
+    if submodules::pin_update::tables(s) {
+        Ok(())
+    } else {
+        Err(AppError::Maintenance(
+            "submodule pin updates need state format 317".into(),
+        ))
+    }
+}
+
+/// Record the structured pin update of a parent task. The child's mapping,
+/// binding and standing share must be current; the old pin, metadata and
+/// child binding are the reviewed values the transition must still match.
+/// Nothing is authorized here: only the child's verified delivery does.
+async fn request_pin_update(
+    State(s): State<AppState>,
+    RequireOwner(actor): RequireOwner,
+    Path(parent): Path<Uuid>,
+    Json(req): Json<PinUpdateRequest>,
+) -> Result<Json<Value>> {
+    pin_tables(&s)?;
+    if req.operation_id.is_nil() || req.parent_task_id.is_nil() || req.child_task_id.is_nil() {
+        return Err(bad(
+            "operation, parent task and child task IDs must not be nil",
+        ));
+    }
+    if req.parent_task_id == req.child_task_id {
+        return Err(bad(
+            "the child task must be a different task than the parent",
+        ));
+    }
+    if !submodules::safe_path(&req.path) {
+        return Err(bad(
+            "path must be a literal relative path without `..`, `.git` or absolute components",
+        ));
+    }
+    if !hex(&req.old_oid, 40) || !hex(&req.modules_blob_oid, 40) {
+        return Err(bad(
+            "old_oid and modules_blob_oid must be full 40-digit object IDs",
+        ));
+    }
+    if !hex(&req.declaration_sha256, 64) {
+        return Err(bad("declaration_sha256 must be 64 lower-case hex digits"));
+    }
+    let home = super::current(&s, parent).await?;
+    if !home.binding.enabled {
+        return Err(conflict("parent project is disabled"));
+    }
+    let mut tx = s.store.pool.begin().await.map_err(db)?;
+    owner(&mut tx, actor.id).await?;
+    lock(&mut tx, parent).await?;
+    let mapping = submodules::mappings(&mut tx, parent)
+        .await
+        .map_err(db)?
+        .into_iter()
+        .find(|m| m.path == req.path)
+        .ok_or_else(|| {
+            AppError::NotFound(format!(
+                "`{}` is not a mapped child of this project; map it first",
+                req.path
+            ))
+        })?;
+    if mapping.declaration_sha256 != req.declaration_sha256
+        || mapping.child_repository_id != req.child_repository_id
+        || mapping.child_binding_generation as u64 != req.child_binding_generation
+    {
+        return Err(conflict(
+            "the mapping's reviewed declaration or child binding differs from the request",
+        ));
+    }
+    let child = super::current(&s, mapping.child_project_id).await?;
+    let b = &child.binding;
+    if !b.enabled
+        || b.repository_id != req.child_repository_id
+        || b.repository_binding_generation != req.child_binding_generation
+    {
+        return Err(conflict(
+            "child project binding changed; review its current repository and generation",
+        ));
+    }
+    standing(parent, &child)?;
+    let existing = submodules::pin_update::load(&mut tx, req.parent_task_id)
+        .await
+        .map_err(db)?;
+    if let Some(existing) = existing {
+        let same = existing.operation_id == req.operation_id
+            && existing.parent_project_id == parent
+            && existing.child_task_id == req.child_task_id
+            && existing.path == req.path
+            && existing.old_oid == req.old_oid
+            && existing.modules_blob_oid == req.modules_blob_oid
+            && existing.declaration_sha256 == req.declaration_sha256
+            && existing.child_repository_id == req.child_repository_id
+            && existing.child_binding_generation as u64 == req.child_binding_generation;
+        if same {
+            return Ok(Json(json!(existing)));
+        }
+        return Err(conflict(
+            "the parent task already carries a different pin update; withdraw it first",
+        ));
+    }
+    let now = (s.clock)().timestamp_millis();
+    let inserted = sqlx::query(
+        "INSERT INTO submodule_pin_updates(parent_task_id,parent_project_id,parent_repository_id,
+           parent_binding_generation,path,old_oid,modules_blob_oid,declaration_sha256,mapping_id,
+           child_task_id,child_project_id,child_repository_id,child_binding_generation,
+           operation_id,requested_by,requested_at_ms)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(req.parent_task_id)
+    .bind(parent)
+    .bind(home.binding.repository_id)
+    .bind(home.binding.repository_binding_generation as i64)
+    .bind(&req.path)
+    .bind(&req.old_oid)
+    .bind(&req.modules_blob_oid)
+    .bind(&req.declaration_sha256)
+    .bind(mapping.mapping_id)
+    .bind(req.child_task_id)
+    .bind(mapping.child_project_id)
+    .bind(req.child_repository_id)
+    .bind(req.child_binding_generation as i64)
+    .bind(req.operation_id)
+    .bind(actor.id)
+    .bind(now)
+    .execute(&mut *tx)
+    .await
+    .map_err(db)?;
+    if inserted.rows_affected() != 1 {
+        return Err(conflict(
+            "the operation ID already names another pin update",
+        ));
+    }
+    let created = submodules::pin_update::load(&mut tx, req.parent_task_id)
+        .await
+        .map_err(db)?
+        .ok_or(AppError::Internal)?;
+    tx.commit().await.map_err(db)?;
+    recheck(&s, parent, vec![req.parent_task_id]).await;
+    Ok(Json(json!(created)))
+}
+
+async fn list_pin_updates(
+    State(s): State<AppState>,
+    RequireOwner(_): RequireOwner,
+    Path(parent): Path<Uuid>,
+) -> Result<Json<Value>> {
+    pin_tables(&s)?;
+    super::current(&s, parent).await?;
+    let rows: Vec<submodules::pin_update::Request> = sqlx::query_as(
+        "SELECT * FROM submodule_pin_updates WHERE parent_project_id=$1 ORDER BY requested_at_ms, parent_task_id",
+    )
+    .bind(parent)
+    .fetch_all(&s.store.pool)
+    .await
+    .map_err(db)?;
+    Ok(Json(json!({"project_id": parent, "pin_updates": rows})))
+}
+
+async fn show_pin_update(
+    State(s): State<AppState>,
+    RequireOwner(_): RequireOwner,
+    Path((parent, task)): Path<(Uuid, Uuid)>,
+) -> Result<Json<Value>> {
+    pin_tables(&s)?;
+    let mut conn = s.store.pool.acquire().await.map_err(db)?;
+    let row = submodules::pin_update::load(&mut conn, task)
+        .await
+        .map_err(db)?
+        .filter(|r| r.parent_project_id == parent)
+        .ok_or_else(|| AppError::NotFound("submodule pin update not found".into()))?;
+    Ok(Json(json!(row)))
+}
+
+/// Withdraw a pin update. A sealed plan that still names it no longer
+/// passes its fence, so a stale delivered mount is never served again.
+async fn withdraw_pin_update(
+    State(s): State<AppState>,
+    RequireOwner(actor): RequireOwner,
+    Path((parent, task)): Path<(Uuid, Uuid)>,
+) -> Result<Json<Value>> {
+    pin_tables(&s)?;
+    let mut tx = s.store.pool.begin().await.map_err(db)?;
+    owner(&mut tx, actor.id).await?;
+    lock(&mut tx, parent).await?;
+    let removed: Option<Uuid> = sqlx::query_scalar(
+        "DELETE FROM submodule_pin_updates WHERE parent_task_id=$1 AND parent_project_id=$2 RETURNING operation_id",
+    )
+    .bind(task)
+    .bind(parent)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(db)?;
+    let Some(operation) = removed else {
+        return Err(AppError::NotFound("submodule pin update not found".into()));
+    };
+    tx.commit().await.map_err(db)?;
+    recheck(&s, parent, vec![task]).await;
+    Ok(Json(
+        json!({"parent_task_id": task, "operation_id": operation, "withdrawn": true}),
+    ))
 }
