@@ -778,3 +778,6 @@ async fn observe_missing_head(f: &Fixture, id: Uuid) {
 
 #[path = "pushed_ref/lapsed.rs"]
 mod lapsed;
+
+#[path = "pushed_ref/returned.rs"]
+mod returned;

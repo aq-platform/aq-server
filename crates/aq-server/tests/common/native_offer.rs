@@ -149,6 +149,9 @@ pub struct Case {
     pub graph_url: String,
     /// Each `add_edge` the synthetic Graph peer committed.
     pub edges: Arc<std::sync::Mutex<Vec<Value>>>,
+    /// Direct `blocks` prerequisites of the task, `(task_id, task_state)`,
+    /// returned in its Graph Context (for example a cross-project child task).
+    pub blockers: Arc<std::sync::Mutex<Vec<(Uuid, &'static str)>>>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -518,6 +521,8 @@ async fn setup_with(
     let updated = node.clone();
     let edges = Arc::new(std::sync::Mutex::new(Vec::new()));
     let added = edges.clone();
+    let blockers = Arc::new(std::sync::Mutex::new(Vec::<(Uuid, &'static str)>::new()));
+    let peer_blockers = blockers.clone();
     let mutations = axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
         let mut node = updated.clone();
         let op = &body["operations"][0];
@@ -537,6 +542,7 @@ async fn setup_with(
         std::future::ready(([("X-AQ-Graph-API-Version", "1")], axum::Json(result)))
     });
     let app = axum::Router::new().fallback(axum::routing::get(move |uri: axum::http::Uri| {
+        let listed_blockers = peer_blockers.lock().unwrap().clone();
         let mut node = node.clone();
         let other = other.clone();
         node["metadata"] = peer_metadata.lock().unwrap().clone();
@@ -661,7 +667,21 @@ async fn setup_with(
                     _ => json!({}),
                 };
                 let truncated = !omitted.as_object().unwrap().is_empty();
-                json!({"node":node,"nodes":[],"edges":[],"pinned_revisions":[],"truncated":truncated,"omitted_relationships":omitted})
+                let mut nodes = Vec::new();
+                let mut edges = Vec::new();
+                for (id, state) in &listed_blockers {
+                    let mut blocker = node.clone();
+                    blocker["id"] = json!(id);
+                    blocker["title"] = json!("Blocking child task");
+                    blocker["task_state"] = json!(state);
+                    blocker["metadata"] = json!({});
+                    nodes.push(blocker);
+                    edges.push(json!({"id":Uuid::new_v5(id, b"aq.test.blocks"),"workspace_id":workspace,
+                        "source":id,"target":task,"edge_type":"blocks","source_revision":null,
+                        "target_revision":null,"version":1,"deleted":false,
+                        "created_at":"2026-01-01T00:00:00Z","description":null}));
+                }
+                json!({"node":node,"nodes":nodes,"edges":edges,"pinned_revisions":[],"truncated":truncated,"omitted_relationships":omitted})
             } else {
                 json!({"items":[],"next_cursor":null})
             };
@@ -1232,6 +1252,7 @@ async fn setup_with(
         export_journal,
         source_pins,
         source_inventories,
+        blockers,
         lfs_manifests,
         lfs_peer,
         second_task,

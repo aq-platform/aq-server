@@ -24,7 +24,8 @@ const RETURNS_MAX: u32 = 1000;
 /// report's on its conclusion, which 2.7.0 raises to the report's new bound.
 const ACCEPTANCE_CRITERIA_BYTES: usize = 8192;
 const CONCLUSION_BYTES_2_6: usize = 512;
-const CONCLUSION_BYTES_2_7: usize = 4096;
+/// Wire bound for a conclusion in work.read from catalog 2.7.0 onward.
+pub const CONCLUSION_BYTES_2_7: usize = 4096;
 const PULL_REQUEST_MAX: u64 = 1_000_000_000;
 
 /// The branch of a task's result in the central git (`aq/<task-id>`).

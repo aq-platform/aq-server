@@ -137,7 +137,23 @@ async fn setup_sources(
     enrolled: bool,
     writable_lfs_sibling: bool,
 ) -> (Prepared, Value) {
-    let mut case = native_offer::setup_source_features().await;
+    let (mut case, descriptor) =
+        source_case(children, true, primary_lfs, writable_lfs_sibling).await;
+    enroll(&mut case, enrolled);
+    let offer = feature_offer(&case, true).await;
+    let c = setup_from(case, offer).await;
+    (c, descriptor)
+}
+/// The source fixture before any poll: with `children`, a mapped direct
+/// child (tracking LFS when `child_lfs`) beside an ordinary read-only
+/// sibling; a primary LFS inventory with `primary_lfs`.
+async fn source_case(
+    children: bool,
+    child_lfs: bool,
+    primary_lfs: bool,
+    writable_lfs_sibling: bool,
+) -> (Case, Value) {
+    let case = native_offer::setup_source_features().await;
     let primary = case.env.frozen.project.binding.repository_id;
     let primary_head = "a".repeat(40);
     let mut links = Vec::new();
@@ -167,7 +183,7 @@ async fn setup_sources(
                 repository,
                 &primary_head,
                 vec![],
-                child || writable_lfs_sibling,
+                (child && child_lfs) || writable_lfs_sibling,
             );
             if child {
                 case.retain_fixture_child(project, repository, &primary_head)
@@ -200,10 +216,7 @@ async fn setup_sources(
         }
         super::submodule_mappings::map_all(&case, &primary_head, &mapped).await;
     }
-    enroll(&mut case, enrolled);
-    let offer = feature_offer(&case, true).await;
-    let c = setup_from(case, offer).await;
-    (c, descriptor)
+    (case, descriptor)
 }
 
 fn enroll(case: &mut Case, enrolled: bool) {
@@ -395,10 +408,16 @@ async fn incompatible_runtime_receives_no_partial_primary_or_workspace_grant() {
         .await;
         assert_eq!(status, 409, "{}", String::from_utf8_lossy(&bytes));
         let body: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(
-            body,
-            json!({"error":"workspace_source_unavailable","message":"Workspace preparation requires lfs_v1 version 1 on the current qualified runtime and environment."})
-        );
+        assert_eq!(body["error"], "workspace_source_unavailable");
+        let message = body["message"].as_str().unwrap();
+        for expected in [
+            "Workspace preparation requires lfs_v1 version 1 on the current qualified runtime and environment.",
+            "Responsible: worker runtime and environment qualification.",
+            "Next: register a worker",
+            "AQ rechecks this task when worker capabilities change",
+        ] {
+            assert!(message.contains(expected), "{message}");
+        }
     }
     assert!(grant(&c).await.is_err());
     ungranted(&c).await;
@@ -648,10 +667,14 @@ async fn capacity_wait_counts_cached_objects_once_and_each_checkout_path() {
     );
 }
 
+#[path = "source_inventories/disk_accounting.rs"]
+mod disk_accounting;
 #[path = "source_inventories/lfs_checkpoints.rs"]
 mod lfs_checkpoints;
 #[path = "source_inventories/lfs_recovery.rs"]
 mod lfs_recovery;
+#[path = "source_inventories/scheduler_matrix.rs"]
+mod scheduler_matrix;
 
 fn repository_path(case: &Case) -> std::path::PathBuf {
     case.env

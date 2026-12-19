@@ -97,6 +97,14 @@ pub(crate) struct Plan {
     /// requirements this plan does not cover. Never on the wire.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_v1: Option<MergeGuard>,
+    /// Git submodules M9: the one authorized A -> C transition. The grant
+    /// list serves it per attempt as `submodule_pin_update_v1`.
+    #[serde(
+        default,
+        rename = "submodule_pin_update_v1",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub pin_update: Option<super::submodules::pin_update::Sealed>,
 }
 impl Plan {
     pub(crate) fn needs_fence(&self) -> bool {
@@ -244,10 +252,12 @@ impl Plan {
         aq_session_protocol::require_capabilities(&[], caps).map_err(|_| stale())?;
         for required in self.required() {
             if !caps.contains(&required) {
-                return Err(AppError::WorkspaceSource(format!(
-                    "Workspace preparation requires {} version {} on the current qualified runtime and environment.",
-                    required.id.as_str(),
-                    required.version
+                let capability = format!("{} version {}", required.id.as_str(), required.version);
+                return Err(AppError::WorkspaceSource(capability_wait(
+                    &format!(
+                        "Workspace preparation requires {capability} on the current qualified runtime and environment."
+                    ),
+                    &capability,
                 )));
             }
         }
@@ -263,6 +273,14 @@ impl Plan {
         self.source_bytes
             .map_or(0, |bytes| bytes.cache.saturating_add(bytes.checkout))
     }
+}
+/// The durable wait when no compatible worker provides a source feature:
+/// what is missing, who is responsible, the next action and the recheck.
+/// Only the affected feature is ineligible; ordinary work is unaffected.
+pub(crate) fn capability_wait(missing: &str, capabilities: &str) -> String {
+    format!(
+        "{missing} Responsible: worker runtime and environment qualification. Next: register a worker whose admitted and qualified runtime and selected environment advertise {capabilities}. AQ rechecks this task when worker capabilities change; ordinary work stays eligible."
+    )
 }
 pub(super) async fn inspect(
     state: &AppState,
@@ -284,6 +302,7 @@ pub(super) async fn inspect(
 /// declared paths, authorized by the child's standing share. Gitlink OIDs,
 /// never child branch names, select their checkout; undeclared, unmapped or
 /// recursive children refuse with an actionable reason before any checkout.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn discover(
     state: &AppState,
     source: &Observation,
@@ -291,6 +310,7 @@ pub(crate) async fn discover(
     sources: &[Source],
     generation: i64,
     task: Uuid,
+    context: &Value,
 ) -> Result<Plan, AppError> {
     let a = &source.admission;
     let repo = Repository {
@@ -313,7 +333,7 @@ pub(crate) async fn discover(
         inspect(state, repo, head).await?
     };
     let primary = inventory(&inspected, repo, head)?;
-    let children = match &primary {
+    let mut children = match &primary {
         Some(i) => {
             let facts = facts(a.project_id, repo.id, head, i);
             let claims = super::submodules::claims(&inspected["source_inventory_v1"]);
@@ -324,6 +344,22 @@ pub(crate) async fn discover(
             }
         }
         None => Vec::new(),
+    };
+    // A requested pin update mounts the child's verified delivered commit
+    // while the parent still records the old pin; nothing else can.
+    let pin_update = match super::submodules::pin_update::transition(
+        state,
+        context,
+        (a.project_id, repo),
+        task,
+        head,
+        &mut children,
+    )
+    .await
+    {
+        Ok(sealed) => sealed,
+        Err(Ok(blocked)) => return Err(refuse(state, a.project_id, task, &blocked).await),
+        Err(Err(error)) => return Err(error),
     };
     if !children.is_empty() || !sources.is_empty() {
         use super::submodules::Prepared;
@@ -361,6 +397,7 @@ pub(crate) async fn discover(
     }
     let mut plan = primary_plan(primary, &children, sources, &heads)?;
     plan.merge_v1 = guard;
+    plan.pin_update = pin_update;
     if lease.is_some() && head != a.resolved_object.hex {
         let base = custody::Parent {
             project: a.project_id,
@@ -386,7 +423,22 @@ pub(crate) async fn discover(
             &child.declaration_sha256,
         )
         .await;
-        let pin = pin.map_err(|_| child.retention_unavailable())?;
+        let mut pin = pin.map_err(|_| child.retention_unavailable())?;
+        // The parent commit keeps the old pin it records and, during an
+        // authorized transition, also owns the delivered commit it mounts.
+        if let Some(delivered) = child.delivered.as_deref() {
+            pin = custody::retain_as(
+                state,
+                parent,
+                child.target_project_id,
+                child.repository(),
+                &child.link,
+                &child.declaration_sha256,
+                custody::Role::Delivered(delivered),
+            )
+            .await
+            .map_err(|_| child.retention_unavailable())?;
+        }
         plan.child_exports
             .insert(child.target_project_id, pin.export_id);
     }
@@ -624,7 +676,7 @@ fn primary_plan(
                     s.target_project_id == child.target_project_id
                         && s.repository_id == child.repository_id
                         && s.binding_generation == child.binding_generation
-                        && heads.get(&s.target_project_id) == Some(&child.link.gitlink_oid)
+                        && heads.get(&s.target_project_id).map(String::as_str) == Some(child.mount())
                         && s.access == "read"
                 })
                 .ok_or_else(|| AppError::WorkspaceSource(format!(
@@ -929,21 +981,54 @@ pub(crate) async fn fence_locked(
             source_head(&mut **tx, s, a.generation).await?
         };
         if let Some(link) = &ext.submodule_v1 {
-            if head != link.gitlink_oid || s.access != "read" {
+            let generation = source["repository_binding_generation"]
+                .as_u64()
+                .ok_or_else(stale)?;
+            let transition = plan.pin_update.as_ref().filter(|p| p.targets(link));
+            let mount = transition.map_or(link.gitlink_oid.as_str(), |p| {
+                p.payload.delivered_oid.as_str()
+            });
+            if head != mount || s.access != "read" {
                 return Err(stale());
+            }
+            if let Some(p) = transition {
+                let exact = p.child_project_id == *project
+                    && p.payload.old_oid == link.gitlink_oid
+                    && p.payload.modules_blob_oid == link.modules_blob_oid
+                    && p.payload.parent_commit == primary_head
+                    && p.payload.parent_commit == link.parent_commit
+                    && p.payload.child_repository_id == s.repository_id
+                    && p.payload.child_binding_generation == s.binding_generation as u64
+                    && p.parent_binding_generation == generation
+                    && p.payload.validate();
+                // The request, authorization and receipt are still exactly
+                // the ones sealed; a withdrawn or changed one never mounts C.
+                if !exact
+                    || !super::submodules::pin_update::current_locked(
+                        tx,
+                        a.task_id,
+                        p,
+                        primary_head,
+                    )
+                    .await
+                    .map_err(crate::error::db)?
+                {
+                    return Err(stale());
+                }
             }
             let parent = custody::Parent {
                 project: a.home_project_id,
                 task: a.task_id,
                 repository: Repository {
                     id: a.home_repository,
-                    generation: source["repository_binding_generation"]
-                        .as_u64()
-                        .ok_or_else(stale)?,
+                    generation,
                 },
                 commit: primary_head,
             };
-            let pin = child_pin(tx, parent, s, link).await?;
+            let role = transition.map_or(custody::Role::Gitlink, |p| {
+                custody::Role::Delivered(&p.payload.delivered_oid)
+            });
+            let pin = child_pin(tx, parent, s, link, role).await?;
             if plan.child_exports.get(project) != Some(&pin.export_id) {
                 return Err(stale());
             }
@@ -953,6 +1038,17 @@ pub(crate) async fn fence_locked(
                 || lfs.binding_generation != s.binding_generation as u64
                 || lfs.checkout_head != head)
         {
+            return Err(stale());
+        }
+    }
+    // A sealed transition targets exactly one child of this plan.
+    if let Some(p) = &plan.pin_update {
+        let targeted = plan
+            .siblings
+            .iter()
+            .filter(|(_, ext)| ext.submodule_v1.as_ref().is_some_and(|l| p.targets(l)))
+            .count();
+        if targeted != 1 || p.payload.parent_repository_id != primary_repository {
             return Err(stale());
         }
     }
@@ -1138,12 +1234,13 @@ pub(super) async fn child_pin(
     parent: custody::Parent<'_>,
     s: &Source,
     link: &Submodule,
+    role: custody::Role<'_>,
 ) -> Result<custody::Pin, AppError> {
     let declaration = super::submodules::authorized_declaration(tx, parent.project, s, link)
         .await
         .map_err(crate::error::db)?
         .ok_or_else(unauthorized)?;
-    custody::retained(
+    custody::retained_as(
         tx,
         parent,
         s.target_project_id,
@@ -1153,8 +1250,30 @@ pub(super) async fn child_pin(
         },
         link,
         Some(&declaration),
+        role,
     )
     .await
+}
+
+/// The gitlinks and `.gitmodules` blob of one commit, from the trusted
+/// peer's inventory of its exact tree. `None` for legacy Git without an
+/// inventory.
+pub(crate) async fn links(
+    state: &AppState,
+    repo: Repository,
+    commit: &str,
+) -> Result<Option<super::submodules::pin_update::Links>, AppError> {
+    let inspected = inspect(state, repo, commit).await?;
+    Ok(
+        inventory(&inspected, repo, commit)?.map(|i| super::submodules::pin_update::Links {
+            gitlinks: i
+                .submodules
+                .into_iter()
+                .map(|c| (c.link.path, c.link.gitlink_oid))
+                .collect(),
+            modules: i.modules_v1.map(|m| m.blob_oid),
+        }),
+    )
 }
 
 /// A checkpoint or result owns the children of its own committed tree. A

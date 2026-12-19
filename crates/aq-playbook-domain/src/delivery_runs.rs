@@ -75,7 +75,7 @@ pub async fn origin(
     let ready: Option<Value> = sqlx::query_scalar(
         "SELECT engine_receipt->'result_ready' FROM playbook_outbox
          WHERE namespace_id=$1 AND generation=$2 AND producer='aq.host.bridge@1'
-         AND (engine_receipt->'runs') ? $3",
+         AND engine_receipt ? 'result_ready' AND (engine_receipt->'runs') ? $3",
     )
     .bind(namespace.namespace_id)
     .bind(namespace.generation)

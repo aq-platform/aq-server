@@ -11,6 +11,13 @@
 //! the attempt's retained-source receipt. The report, stop and effect receipts
 //! stay as they are; the ordinary replacement owner then releases the claim,
 //! so the lineage continues and no retained result is abandoned.
+//!
+//! Task 796aa6a6: a no-change attempt never pushes source, so its receipt can
+//! also be missing after a recovery that *completed* (`recovered` or
+//! `already_complete`, no refusal). `no_changes` then answers that recovery
+//! too, but only when the report says the checkout is unchanged and AQ Git
+//! confirms the task ref still holds the grant's prepared head. Every other
+//! case keeps a typed blocker.
 use super::super::{receipt_inventory, replacement, results, settlement};
 use super::db;
 use crate::{AppState, admin_api::ApiJson, authz::RequireOwner, error::AppError};
@@ -28,6 +35,43 @@ use uuid::Uuid;
 
 /// The only receipt recovery refusal this command resolves.
 pub const REFUSAL: &str = "digest_mismatch";
+/// Worker statuses of a completed recovery that replayed or found nothing to replay.
+const COMPLETED: [&str; 2] = ["recovered", "already_complete"];
+
+/// Which newest recovery a disposition can answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Basis {
+    /// Refused with `digest_mismatch`: either disposition, as verified.
+    DigestMismatch,
+    /// Completed without refusal: only `no_changes` with the prepared head in AQ Git.
+    CompletedUnchanged,
+}
+
+fn basis(recovery: Option<&PgRow>) -> Option<Basis> {
+    let r = recovery?;
+    let result = r.get::<Option<Value>, _>("result")?;
+    let refusal = r.get::<Option<String>, _>("refusal");
+    if refusal.as_deref() == Some(REFUSAL) {
+        return Some(Basis::DigestMismatch);
+    }
+    (result["ok"] == true
+        && refusal.is_none()
+        && r.get::<Option<String>, _>("unavailable_reason").is_none()
+        && result["details"]["status"]
+            .as_str()
+            .is_some_and(|s| COMPLETED.contains(&s)))
+    .then_some(Basis::CompletedUnchanged)
+}
+
+/// For a completed recovery: whether AQ Git shows the task ref at the prepared head.
+fn prepared_head_blocker(facts: &PgRow, task_ref: Option<&Option<String>>) -> Option<&'static str> {
+    let prepared = facts.get::<Option<String>, _>("prepared_head");
+    match task_ref {
+        None => Some("task_ref_unconfirmed"),
+        Some(head) if prepared.is_some() && *head == prepared => None,
+        Some(_) => Some("task_ref_not_at_prepared_head"),
+    }
+}
 const RECEIPT_PREFIX: &str = "aq.source-handoff-disposition/";
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -68,9 +112,11 @@ fn conflict(why: &str) -> AppError {
 
 const FACTS: &str = "SELECT a.task_id,a.node_id,a.holds_task,c.released AS compute_released,
     h.state#>>'{stop,kind}' AS stop,h.state#>>'{retention,kind}' AS retention,
-    h.state#>>'{effects,kind}' AS effects,head.report_id
+    h.state#>>'{effects,kind}' AS effects,head.report_id,
+    COALESCE(g.lease,g.base) AS prepared_head
  FROM execution_attempts a JOIN profiled_launches l USING(attempt_id)
  JOIN profiled_authority_hot h USING(attempt_id)
+ LEFT JOIN delivery_git_grants g USING(attempt_id)
  LEFT JOIN execution_attempt_compute c USING(attempt_id)
  LEFT JOIN profiled_result_heads head USING(attempt_id)
  WHERE a.attempt_id=$1 AND a.kind='profiled_v1'
@@ -114,13 +160,20 @@ async fn recovery(
 }
 
 /// What still prevents a disposition, from the attempt's current facts.
-fn blockers(facts: &PgRow, refusal: Option<&str>) -> Vec<&'static str> {
+/// `task_ref` is AQ Git's answer, checked only against a completed recovery.
+fn blockers(
+    facts: &PgRow,
+    basis: Option<Basis>,
+    task_ref: Option<&Option<String>>,
+) -> Vec<&'static str> {
     let mut out = Vec::new();
     if !facts.get::<bool, _>("holds_task") {
         out.push("claim_released");
     }
-    if refusal != Some(REFUSAL) {
-        out.push("no_digest_mismatch_refusal");
+    match basis {
+        None => out.push("no_eligible_recovery"),
+        Some(Basis::CompletedUnchanged) => out.extend(prepared_head_blocker(facts, task_ref)),
+        Some(Basis::DigestMismatch) => {}
     }
     if facts.get::<Option<Uuid>, _>("report_id").is_none() {
         out.push("no_report");
@@ -149,6 +202,7 @@ pub async fn show(state: &AppState, project: Uuid, attempt: Uuid) -> Result<Valu
     let refusal = recovery
         .as_ref()
         .and_then(|r| r.get::<Option<String>, _>("refusal"));
+    let basis = basis(recovery.as_ref());
     let recovery_view = recovery.as_ref().map(|r| {
         let result = r.get::<Option<Value>, _>("result");
         json!({
@@ -191,10 +245,13 @@ pub async fn show(state: &AppState, project: Uuid, attempt: Uuid) -> Result<Valu
         .as_deref()
         .map(|r| r.config.git_socket.as_path());
     let head = aq_delivery::git_grant::granted_ref_head(&state.store.pool, socket, attempt).await;
-    let blockers = blockers(&facts, refusal.as_deref());
+    let mut blockers = blockers(&facts, basis, head.as_ref());
     let unchanged = expected
         .as_ref()
         .is_some_and(|e| e["result"]["no_changes"] == true);
+    if basis == Some(Basis::CompletedUnchanged) && !unchanged {
+        blockers.push("report_not_unchanged");
+    }
     let open = blockers.is_empty() && disposition.is_none();
     Ok(json!({
         "project_id": project,
@@ -211,12 +268,13 @@ pub async fn show(state: &AppState, project: Uuid, attempt: Uuid) -> Result<Valu
         // `expected` is the server's current record; `inventory` is the worker's
         // sealed outbox as of its last refused comparison (null if none was kept).
         "digests": {"expected": expected, "inventory": observed},
-        "git": {"task_ref_checked": head.is_some(), "task_ref_head": head.flatten()},
+        "git": {"task_ref_checked": head.is_some(), "task_ref_head": head.flatten(),
+            "prepared_head": facts.get::<Option<String>, _>("prepared_head")},
         "disposition": disposition,
         "blockers": blockers,
         "eligible": {
             "no_changes": open && unchanged,
-            "retained_source": open,
+            "retained_source": open && basis == Some(Basis::DigestMismatch),
         },
     }))
 }
@@ -256,13 +314,15 @@ pub async fn dispose(
         return Ok(json!({"disposition": receipt, "release": release}));
     }
     // Ask AQ Git before taking locks; the locked write records what it said.
+    let socket = state
+        .source_retention
+        .as_deref()
+        .map(|r| r.config.git_socket.as_path());
+    let observed =
+        aq_delivery::git_grant::granted_ref_head(&state.store.pool, socket, attempt).await;
     let task_ref = if let Some(head) = &request.git_head {
-        let socket = state
-            .source_retention
-            .as_deref()
-            .map(|r| r.config.git_socket.as_path());
-        match aq_delivery::git_grant::granted_ref_head(&state.store.pool, socket, attempt).await {
-            Some(Some(current)) if current == *head => Some(current),
+        match &observed {
+            Some(Some(current)) if current == head => Some(current.clone()),
             Some(_) => return Err(conflict("the task ref does not hold git_head")),
             None => return Err(conflict("AQ Git could not confirm the task ref")),
         }
@@ -287,14 +347,24 @@ pub async fn dispose(
     let before = facts(&mut tx, project, attempt).await?;
     task.get_or_insert(before.get::<Uuid, _>("task_id"));
     let latest = recovery(&mut tx, project, attempt).await?;
-    let refusal = latest
-        .as_ref()
-        .filter(|r| r.get::<Uuid, _>("operation_id") == request.recovery_operation_id)
-        .and_then(|r| r.get::<Option<String>, _>("refusal"));
-    if refusal.as_deref() != Some(REFUSAL) {
-        return Err(conflict(
-            "recovery_operation_id is not the newest receipt recovery of this assignment refused with digest_mismatch",
-        ));
+    let basis = basis(
+        latest
+            .as_ref()
+            .filter(|r| r.get::<Uuid, _>("operation_id") == request.recovery_operation_id),
+    );
+    match basis {
+        Some(Basis::DigestMismatch) => {}
+        Some(Basis::CompletedUnchanged) if request.disposition == Disposition::NoChanges => {}
+        Some(Basis::CompletedUnchanged) => {
+            return Err(conflict(
+                "a completed receipt recovery admits only no_changes; retained_source needs a digest_mismatch refusal",
+            ));
+        }
+        None => {
+            return Err(conflict(
+                "recovery_operation_id is not the newest receipt recovery of this assignment, refused with digest_mismatch or completed without refusal",
+            ));
+        }
     }
     // Ordinary reconciliation first: a recovered source or a changed effect
     // ledger is recorded by its own owner and never overridden here.
@@ -306,7 +376,7 @@ pub async fn dispose(
         ));
     }
     let now = facts(&mut tx, project, attempt).await?;
-    let blocked = blockers(&now, refusal.as_deref());
+    let blocked = blockers(&now, basis, observed.as_ref());
     if let Some(first) = blocked.first() {
         return Err(conflict(first));
     }
@@ -330,12 +400,19 @@ pub async fn dispose(
     .await
     .map_err(db)?;
     let recorded_at_ms = (state.clock)().timestamp_millis();
-    let evidence = json!({
+    let mut evidence = json!({
         "report": r.receipt_artifact, "stopped": r.receipt.stopped_receipt,
         "recovery_operation_id": request.recovery_operation_id, "refusal": REFUSAL,
         "disposition": request.disposition.name(), "git_head": task_ref,
         "inventory": inventory, "actor_id": actor.id(), "reason": request.reason,
     });
+    // A completed recovery is answered by the prepared head AQ Git confirmed.
+    if basis == Some(Basis::CompletedUnchanged) {
+        evidence["refusal"] = Value::Null;
+        evidence["recovery"] = json!("completed");
+        evidence["prepared_head"] = json!(now.get::<Option<String>, _>("prepared_head"));
+        evidence["task_ref_head"] = json!(observed.flatten());
+    }
     let id = format!("{RECEIPT_PREFIX}{}", request.operation_id);
     hot.retention = Retention::Retained {
         receipt: settlement::evidence_reference(id, &evidence)?,

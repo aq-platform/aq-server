@@ -66,6 +66,7 @@ fn mapped(primary: &Option<Inventory>, sources: &[Source]) -> Vec<super::super::
                 binding_generation: c.binding_generation.unwrap() as i64,
                 declaration_sha256: "0".repeat(64),
                 link: c.link.clone(),
+                delivered: None,
             }
         })
         .collect()
@@ -104,6 +105,7 @@ fn wire(plan: &Plan, sources: &[Source], resumed: bool) -> Value {
         services: vec![Service {
             service: "postgres".into(),
         }],
+        submodule_pin_update_v1: None,
     })
     .unwrap()
 }
@@ -170,7 +172,8 @@ fn legacy_inventory_omission_is_ordinary_and_null_is_rejected() {
             workspaces: vec![],
             primary_lfs_v1: None,
             read_only_git: false,
-            services: vec![]
+            services: vec![],
+            submodule_pin_update_v1: None,
         })
         .unwrap(),
         json!({"workspaces":[],"services":[]})

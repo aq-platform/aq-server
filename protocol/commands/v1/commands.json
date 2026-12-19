@@ -579,7 +579,7 @@
       "principals": {
         "owner": {
           "body": "params",
-          "params_digest": "sha256:836d175fe2aeb5923dcf5cb71407ffd3fda810444de4beae1a353f417b3768bf",
+          "params_digest": "sha256:770ab43b8a36e06a939aa7bfa0d3702be7cef903cc48df69779489b9f312793e",
           "params_schema": {
             "additionalProperties": false,
             "properties": {
@@ -615,7 +615,7 @@
                 "type": "string"
               },
               "recovery_operation_id": {
-                "description": "The refused receipt recovery, as attempt.source_handoff.show names it",
+                "description": "The newest receipt recovery (refused with digest_mismatch, or completed), as attempt.source_handoff.show names it",
                 "format": "uuid",
                 "type": "string"
               },
@@ -643,7 +643,7 @@
         },
         "supervisor": {
           "body": "params",
-          "params_digest": "sha256:836d175fe2aeb5923dcf5cb71407ffd3fda810444de4beae1a353f417b3768bf",
+          "params_digest": "sha256:770ab43b8a36e06a939aa7bfa0d3702be7cef903cc48df69779489b9f312793e",
           "params_schema": {
             "additionalProperties": false,
             "properties": {
@@ -679,7 +679,7 @@
                 "type": "string"
               },
               "recovery_operation_id": {
-                "description": "The refused receipt recovery, as attempt.source_handoff.show names it",
+                "description": "The newest receipt recovery (refused with digest_mismatch, or completed), as attempt.source_handoff.show names it",
                 "format": "uuid",
                 "type": "string"
               },
@@ -706,7 +706,7 @@
           }
         }
       },
-      "summary": "Record a verified source disposition for a stopped attempt whose newest worker.receipt_recovery was refused with digest_mismatch, after attempt.source_handoff.show: no_changes when its report says the checkout is unchanged, or retained_source when AQ Git holds git_head on its task ref. Needs a held claim, released compute and quiescent effects. The report and receipts are kept, the disposition becomes the retained-source receipt with your identity and reason, and the task claim is released through ordinary replacement; a remaining hold is returned. Never abandons the attempt",
+      "summary": "Record a verified source disposition for a stopped attempt whose newest worker.receipt_recovery was refused with digest_mismatch, after attempt.source_handoff.show: no_changes when its report says the checkout is unchanged, or retained_source when AQ Git holds git_head on its task ref. After a recovery that completed without refusal, only no_changes is accepted, and only while AQ Git shows the task ref at the prepared head. Needs a held claim, released compute and quiescent effects. The report and receipts are kept, the disposition becomes the retained-source receipt with your identity and reason, and the task claim is released through ordinary replacement; a remaining hold is returned. Never abandons the attempt",
       "target": {
         "rule": "own"
       }
@@ -781,7 +781,7 @@
           }
         }
       },
-      "summary": "For a stopped attempt whose worker.receipt_recovery was refused with digest_mismatch (task.work next action inspect_source_handoff): the newest recovery and its handoff, the server's expected digests and the worker's observed sealed digests with the fields that differ, the task ref head in AQ Git, any recorded disposition, and which dispositions are open. Read only",
+      "summary": "For a stopped attempt whose worker.receipt_recovery was refused with digest_mismatch, or completed while a no-change attempt's source receipt is still missing (task.work next action inspect_source_handoff): the newest recovery and its handoff, the server's expected digests and the worker's observed sealed digests with the fields that differ, the task ref head in AQ Git and the prepared head, any recorded disposition, and which dispositions are open. Read only",
       "target": {
         "rule": "own"
       }

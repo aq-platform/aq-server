@@ -529,6 +529,57 @@ pub(crate) async fn require_complete(
     .await
 }
 
+/// Judge the pushed head's gitlinks and `.gitmodules` against the start of
+/// the attempt. A direct pin edit refuses the result with precise evidence;
+/// the pushed task branch is kept.
+async fn require_pins(
+    state: &AppState,
+    plan: &Plan,
+    attempt: Uuid,
+    repo: Repository,
+    (main, start): (&str, &str),
+    head: &str,
+) -> Result<(), AppError> {
+    use super::super::submodules::pin_update;
+    if head == start {
+        return Ok(());
+    }
+    let Some(before) = links(state, repo, start).await? else {
+        return Ok(());
+    };
+    let after = links(state, repo, head).await?.ok_or_else(stale)?;
+    let main = if main != start {
+        links(state, repo, main).await?
+    } else {
+        None
+    };
+    let sealed = plan.pin_update.as_ref().map(|p| &p.payload);
+    let Err(violation) = pin_update::judge(&before, main.as_ref(), &after, sealed) else {
+        return Ok(());
+    };
+    let detail = violation.describe(head);
+    let task: Option<Uuid> =
+        sqlx::query_scalar("SELECT task_id FROM execution_attempts WHERE attempt_id=$1")
+            .bind(attempt)
+            .fetch_optional(&state.store.pool)
+            .await
+            .map_err(crate::error::db)?;
+    if let Some(task) = task
+        && pin_update::tables(state)
+    {
+        let blocked = super::super::submodules::Blocked::new(
+            super::super::submodules::Cause::PinConflict,
+            &violation.path,
+            violation.to.as_deref(),
+            format!("repository:{}@{head}", repo.id),
+            detail.clone(),
+        );
+        pin_update::record_refusal(state, task, &blocked).await;
+    }
+    tracing::warn!(%attempt, path = %violation.path, "parent result changes a submodule pin without authority");
+    Err(AppError::WorkspaceSource(detail))
+}
+
 /// [`require_complete`] for the attempt, report and operation IDs of a
 /// result report. A cancelled attempt gets the existing terminal
 /// `execution cancelled` answer instead of an authority refusal, so its
@@ -615,6 +666,24 @@ async fn require_pushed_once(
         ),
         (None, _) => return Ok(()),
     };
+    // Git submodules M9: a parent with children changes a gitlink only by
+    // its authorized pin transition (or by adopting main's own value).
+    if plan.pin_update.is_some() || plan.siblings.values().any(|s| s.submodule_v1.is_some()) {
+        let start = primary_start(&plan, &grant).to_owned();
+        let repo = Repository {
+            id: repository,
+            generation,
+        };
+        require_pins(
+            state,
+            &plan,
+            attempt,
+            repo,
+            (&grant.base, &start),
+            &pushed.head,
+        )
+        .await?;
+    }
     let covered =
         custody::covering(pool, attempt, repository, generation, &base, &pushed.head).await?;
     // An ordinary primary without an LFS checkpoint keeps its legacy path.
