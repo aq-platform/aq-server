@@ -10,7 +10,7 @@ async fn retained(h: &D, original: &Pending) -> publication::Identity {
             .await
             .unwrap();
     publication::identity(
-        &pool,
+        &mut pool.acquire().await.unwrap(),
         original.project_id,
         original.result_id,
         &revision,

@@ -106,16 +106,19 @@ impl<'a, F: Fn() -> u64> MainFollower<'a, F> {
             let retryable = matches!(operation_state, None | Some(OperationStatus::Pending))
                 && error.retryable_candidate();
             // The envelope accepts arbitrary strings. Keep only short code identifiers.
+            let failure_class = super::remote_failure_class(&error);
             let code = retain_state::bounded_code(&error.code).then_some(error.code);
             if retryable {
                 DeliveryError::GitReadBusy {
                     code,
                     operation_state,
+                    failure_class,
                 }
             } else {
                 DeliveryError::GitReadRefused {
                     code,
                     operation_state,
+                    failure_class,
                 }
             }
         })?;
@@ -325,8 +328,18 @@ fn warn_deferred(project: Uuid, operation: Uuid, error: &DeliveryError) {
     let refusal = GitRefusal::of(error);
     let git_error_code = refusal.as_ref().and_then(|r| r.code.as_deref());
     let git_operation_state = refusal.as_ref().and_then(|r| r.operation_state);
+    let git_failure_class = git_failure_class(error);
     tracing::warn!(%project, %operation, reason = super::source_failure(error).code(),
-        git_error_code, git_operation_state, "main sync deferred");
+        git_error_code, git_operation_state, git_failure_class, "main sync deferred");
+}
+
+/// The sanitized remote failure class an aq-git refusal carried, if any.
+fn git_failure_class(error: &DeliveryError) -> Option<&'static str> {
+    match error {
+        DeliveryError::GitReadBusy { failure_class, .. }
+        | DeliveryError::GitReadRefused { failure_class, .. } => *failure_class,
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -552,7 +565,7 @@ mod tests {
         let error = follower.refresh(&scope, &limits).await.unwrap_err();
         let elapsed = started.elapsed();
         assert!(
-            matches!(&error, DeliveryError::GitReadBusy { code: Some(code), operation_state: None } if code == "overloaded"),
+            matches!(&error, DeliveryError::GitReadBusy { code: Some(code), operation_state: None, .. } if code == "overloaded"),
             "{error:?}"
         );
         // Bounded: delays of 50, 100 and 200 ms fit the 400 ms budget, 400 does not.
@@ -647,11 +660,80 @@ mod tests {
                 DeliveryError::GitReadBusy {
                     code: Some("overloaded".into()),
                     operation_state: Some(OperationStatus::Pending),
+                    failure_class: None,
                 },
                 SourceFailure::GitReadBusy,
             ),
         ] {
             assert_eq!(super::super::source_failure(&error), failure);
         }
+    }
+
+    #[tokio::test]
+    async fn a_remote_unavailable_deferral_logs_the_sanitized_failure_class() {
+        // Built at runtime so no credential-shaped literal is in the source.
+        let token = format!("{}{}", "ghs_", "0123456789abcdefghijABCDEFGHIJ");
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("git.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let stderr = format!(
+            "fatal: unable to access 'https://x-access-token:{token}@github.com/o/r.git/': \
+             Could not resolve host: github.com"
+        );
+        let peer = tokio::spawn(async move {
+            let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+            let mut request = String::new();
+            stream.read_line(&mut request).await.unwrap();
+            let body: serde_json::Value = serde_json::from_str(&request).unwrap();
+            let reply = json!({
+                "protocol_version": 1, "request_id": body["request_id"],
+                "operation_id": body["operation_id"], "ok": false,
+                "operation_state": "failed",
+                "error": {"code": "remote_unavailable", "message": "git fetch exited with 128",
+                          "details": {"stderr": stderr}, "retry": "manual"}
+            });
+            stream
+                .get_mut()
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+        });
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy_with(sqlx::postgres::PgConnectOptions::new());
+        let follower = MainFollower::new(&pool, &socket, || 10_000);
+        let scope = Scope::new(Uuid::new_v4(), Uuid::new_v4(), 1, "refs/heads/main");
+        let operation = Uuid::new_v4();
+        let error = follower
+            .retain(&scope, operation, 1500, Duration::from_millis(1500))
+            .await
+            .unwrap_err();
+        peer.await.unwrap();
+        assert!(
+            matches!(&error, DeliveryError::GitReadRefused { code: Some(code), failure_class: Some("dns"), .. } if code == "remote_unavailable"),
+            "{error:?}"
+        );
+        assert!(!format!("{error:?}").contains(&token));
+
+        let mut log = tempfile::tempfile().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(log.try_clone().unwrap())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            warn_deferred(scope.project_id, operation, &error);
+        });
+        log.rewind().unwrap();
+        let mut warning = String::new();
+        log.read_to_string(&mut warning).unwrap();
+        assert!(warning.contains("main sync deferred"), "{warning}");
+        assert!(
+            warning.contains("git_error_code=\"remote_unavailable\""),
+            "{warning}"
+        );
+        assert!(warning.contains("git_failure_class=\"dns\""), "{warning}");
+        assert!(!warning.contains(&token), "{warning}");
+        assert!(!warning.contains("x-access-token"), "{warning}");
+        assert!(!warning.contains("github.com"), "{warning}");
     }
 }

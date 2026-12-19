@@ -249,6 +249,7 @@ fn identity(head: &str) -> Identity {
         revision: "d".repeat(64),
         head: head.into(),
         checkpoint: None,
+        pin_candidate: None,
     }
 }
 fn target() -> DeliveryTarget {

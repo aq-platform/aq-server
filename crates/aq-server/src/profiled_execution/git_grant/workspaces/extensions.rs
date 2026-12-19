@@ -423,7 +423,7 @@ pub(crate) async fn discover(
             &child.declaration_sha256,
         )
         .await;
-        let mut pin = pin.map_err(|_| child.retention_unavailable())?;
+        let mut pin = pin.map_err(|error| child.custody_refused(error))?;
         // The parent commit keeps the old pin it records and, during an
         // authorized transition, also owns the delivered commit it mounts.
         if let Some(delivered) = child.delivered.as_deref() {
@@ -437,7 +437,7 @@ pub(crate) async fn discover(
                 custody::Role::Delivered(delivered),
             )
             .await
-            .map_err(|_| child.retention_unavailable())?;
+            .map_err(|error| child.custody_refused(error))?;
         }
         plan.child_exports
             .insert(child.target_project_id, pin.export_id);
@@ -445,12 +445,22 @@ pub(crate) async fn discover(
     if inspected["registered_source_v1"] == true
         && let Some(lfs) = plan.primary_lfs_v1.clone()
     {
-        let handle = if lease.is_none() {
-            serde_json::from_value(body["retention_handle"].clone()).map_err(|_| stale())?
+        // A lease is unpublished task work: only local custody serves it.
+        let (handle, upstream) = if lease.is_none() {
+            let handle =
+                serde_json::from_value(body["retention_handle"].clone()).map_err(|_| stale())?;
+            let upstream = match &a.selection {
+                aq_admission::SourceSelection::NamedRef { reference } => {
+                    registered::Upstream::Ref(reference.as_str())
+                }
+                aq_admission::SourceSelection::Immutable { .. } => registered::Upstream::Local,
+            };
+            (handle, upstream)
         } else {
-            custody::parent_handle(state, parent).await?
+            let handle = custody::parent_handle(state, parent).await?;
+            (handle, registered::Upstream::Local)
         };
-        plan.add_asset_scope(state, lfs, handle).await?;
+        plan.add_asset_scope(state, lfs, handle, upstream).await?;
     }
     for s in sources {
         let repo = Repository {
@@ -479,7 +489,8 @@ pub(crate) async fn discover(
                     .await?
                 }
             };
-            plan.add_asset_scope(state, lfs, handle).await?;
+            let upstream = registered::Upstream::Followed(s.target_project_id);
+            plan.add_asset_scope(state, lfs, handle, upstream).await?;
         }
     }
     if serde_json::to_vec(&plan)
@@ -1189,16 +1200,30 @@ impl Plan {
         }
     }
 
+    /// Bind reads of `lfs` to `handle`. A grant can skip an export, so the
+    /// revision's objects are made available in central custody first.
     async fn add_asset_scope(
         &mut self,
         state: &AppState,
         lfs: Lfs,
         handle: Uuid,
+        upstream: registered::Upstream<'_>,
     ) -> Result<(), AppError> {
         let repo = Repository {
             id: lfs.repository_id,
             generation: lfs.binding_generation,
         };
+        registered::prepare(
+            state,
+            registered::Custody {
+                repo,
+                head: &lfs.checkout_head,
+                handle,
+                operation: handle,
+                upstream,
+            },
+        )
+        .await?;
         let assets = registered::assets(state, repo, &lfs.checkout_head).await?;
         if assets.descriptor() != lfs {
             return Err(stale());
@@ -1326,10 +1351,10 @@ pub(crate) async fn checkpoint_children(
             )
             .await
         }
-        .map_err(|_| child.retention_unavailable())?;
+        .map_err(|error| child.custody_refused(error))?;
         custody::verify(state, &pin)
             .await
-            .map_err(|_| child.retention_unavailable())?;
+            .map_err(|error| child.custody_refused(error))?;
         let child_inspection = inspect(state, child.repository(), pin.commit()).await?;
         if let Some(lfs) =
             inventory(&child_inspection, child.repository(), pin.commit())?.and_then(|i| i.lfs_v1)
@@ -1338,7 +1363,9 @@ pub(crate) async fn checkpoint_children(
                 primary_lfs_v1: Some(lfs.clone()),
                 ..Default::default()
             };
-            plan.add_asset_scope(state, lfs, pin.export_id).await?;
+            let upstream = registered::Upstream::Followed(child.target_project_id);
+            plan.add_asset_scope(state, lfs, pin.export_id, upstream)
+                .await?;
             plan.verify_objects(state).await?;
         }
         receipts.push(

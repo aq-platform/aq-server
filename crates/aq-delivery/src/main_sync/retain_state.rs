@@ -59,10 +59,12 @@ impl GitRefusal {
             DeliveryError::GitReadBusy {
                 code,
                 operation_state,
+                ..
             }
             | DeliveryError::GitReadRefused {
                 code,
                 operation_state,
+                ..
             } => Some(Self {
                 code: code.clone().filter(|code| bounded_code(code)),
                 operation_state: operation_state.as_ref().map(state_name),
@@ -80,6 +82,7 @@ impl GitRefusal {
                 Some("failed") => Some(OperationStatus::Failed),
                 _ => None,
             },
+            failure_class: None,
         }
     }
 }
@@ -400,6 +403,7 @@ mod tests {
         let refusal = GitRefusal::of(&DeliveryError::GitReadBusy {
             code: Some("Private Adapter Text".into()),
             operation_state: Some(OperationStatus::Pending),
+            failure_class: None,
         })
         .unwrap();
         assert_eq!(refusal.code, None);

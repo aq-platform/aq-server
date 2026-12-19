@@ -1067,7 +1067,8 @@ impl MergeStep<'_> {
             .observe_default_branch(pool, self.project, target, self.now_ms)
             .await
         {
-            tracing::warn!(project = %self.project, %error, "post-merge default branch checks deferred");
+            tracing::warn!(project = %self.project, forge_error_class = error.forge_class(), %error,
+                "post-merge default branch checks deferred");
         }
         let repair_head: Option<String> = sqlx::query_scalar(
             "SELECT to_jsonb(r)->>'repair_head' FROM delivery_branch_refreshes r

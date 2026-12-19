@@ -315,6 +315,62 @@ checks the examples against the server's types locally;
 `it_native` `actual_git::lfs_assets` compares the live responses of the pinned
 aq-git with them in protected CI (`tests/check-child-source-custody.sh`).
 
+## Cold start from the upstream (Git LFS L9d)
+
+`repo.sync` and `repo.retain_ref` bring Git objects and pointers only, and
+aq-git `artifact.export` refuses a revision whose tracked objects are not in
+central custody. Before the first export of a revision and before a grant
+binds reads to a handle, the server runs one shared preparation
+(`extensions::registered::prepare`) against the registered command socket:
+
+1. `capabilities`: a peer without the registered protocol is unchanged.
+2. `repo.show`: the binding generation must match; `no_attributes_v1` stops
+   here.
+3. `lfs.inventory` `{commit}` gives `inventory_sha256` and the objects. An
+   ordinary revision (no tracked objects) stops here: no Git LFS request.
+4. Local custody first: `lfs.fetch` `{commit,inventory_sha256,source:{kind:
+   "retention",retention_handle}}` under the consumer's live handle, which
+   holds the exact commit. Present and verified objects need nothing more, so
+   offline, resumed and unpublished checkpoint work never contacts the
+   upstream.
+5. Only when objects are missing or corrupt and the consumer has upstream
+   authority: `repo.observation` `{refs:[ref]}` resolves the latest completed
+   observation of that allowed ref in the current generation, including one a
+   coalesced sync completed for another caller. Then `lfs.fetch`
+   `{commit,inventory_sha256,source:{kind:"observation",observation_id,ref}}`.
+   aq-git checks that the ref is allowed and that the commit is the observed
+   head or its ancestor, loads the binding's HTTPS credential and runs the
+   official client for the missing objects only. No upstream locator or
+   credential reaches AQ or a worker.
+
+Upstream authority by consumer: the primary export uses the source's
+configured named ref (an immutable, handoff, retained or leased source is
+local custody only); a read-only sibling and a mapped direct child use the
+ref AQ follows for that project (its latest `profiled_main_syncs` reference,
+else its configured named ref). A retention handle, task ref or operation ID
+never selects an upstream.
+
+Each `lfs.fetch` operation ID is UUIDv5 of the consumer's operation (export,
+child pin or grant scope handle) and the exact request parameters, and the
+fetch uses the transfer deadline (`git_deadline_ms`). aq-git leaves
+`lfs_object_unavailable`, `lfs_object_corrupt`, `lfs_credentials_unavailable`,
+`lfs_grant_revoked` and `lfs_remote_denied` pending, so a later poll or a
+restart repeats the same operation after repair and never starts a second
+transfer for the same observation. aq-git installs each object only after
+verifying its length and SHA-256: a failure leaves no partial bytes, no
+export and no grant. The receipt must echo repository, generation, commit,
+inventory digest and the object and byte counts.
+
+A refusal is the task's recorded `workspace_source_unavailable` reason,
+naming repository, generation, revision, the ref and the exact aq-git code,
+for example `... revision R: Git LFS objects unavailable via refs/heads/main
+(lfs_object_unavailable): the authorized upstream does not provide every
+tracked object. Next: ...`. Only that task is skipped; the poll continues.
+
+The worker contract above is unchanged. `it_native`
+`actual_git::lfs_cold_start` runs this against the pinned aq-git, Git LFS
+3.8.1 and aq-git's own loopback HTTPS Git LFS fixture in protected CI.
+
 ## Direct child mounts (Git submodules M7)
 
 Children are decided by the server, not by the peer. `source_inventory_v1`
@@ -501,10 +557,35 @@ trusted worker (aq-node-git `pin_update`) applies
 receipts and replays an interrupted update once against the actual old pin.
 
 Result and final checks: when the plan has children, an acknowledged parent
-result may change a gitlink only by exactly the sealed A -> C transition with
-unchanged `.gitmodules`, or by adopting protected main's own value. Any other
-pin edit (including adding or removing a gitlink) refuses the result with the
-path, both values and the next action, and keeps the pushed task branch.
+result may change a gitlink only by adopting protected main's own value. A
+pushed source never carries a pin change, not even the sealed A -> C (aq-git's
+Git HTTP `pre-receive`, `artifact.import`, checkpoints and try refs refuse it
+too). Any pin edit (including adding or removing a gitlink) refuses the
+result with the path, both values and the next action, and keeps the pushed
+task branch.
+
+Publication (M9b): before a successful result of a parent whose plan sealed a
+transition is recorded, AQ issues aq-git `candidate.create` with the sealed
+parent commit as `base`, the unchanged-pin transport source (the confirmed
+pushed head or retained source, retained under a deterministic operation; no
+source for a pin-only update) and one `pin_update`. Its
+`delivery_receipt_id` is the child's completed `repo.retain_commit`
+operation for C: the active `source_child_pins.pin_id` of the parent commit's
+`delivered` dependency, rechecked as held in aq-git. The protected delivery
+evidence stays the separate proof stored in `submodule_pin_updates`. The
+candidate operation is deterministic for the authorization, parent commit and
+source, so a lost answer, a restart or a parent retry with the same source
+replays one candidate. `submodule_pin_candidates` keeps both identities (the
+transport source and the checked candidate). The candidate must record exactly
+C at the path, keep `.gitmodules` and every other pin of the source, and
+contain the source. A delivery result's `delivery_pushed_results.head` is
+the candidate, so `branch.publish` publishes that candidate (`publish` with
+its `candidate_id`), and the pull request, checks and settlement bind to it.
+The central automatic candidate path freezes the same transition, rebuilt
+for a moved base only while that base still records A with the reviewed
+metadata. Refusals (`pin_update_denied`, `pin_conflict`, `binding_conflict`,
+revoked share, released child receipt) record evidence on the request and
+keep the work.
 Before automatic publication of a parent with a pin update, the final
 candidate is checked against the protected main it applies to: rights and
 the receipt are current, main still records A (or C), and the candidate
@@ -519,5 +600,13 @@ child repository (A, child main B, task tip T squash-delivered as C, later
 main E): pending and unverified refusals, unrelated receipts, exactly one
 authorization, the served envelope and mount at C, both retained pins,
 stale, untrusted, guessed-tip, metadata and revocation refusals, and
-withdrawal. Real worker execution, aq-git's own gitlink protection and a
-real forge merge are covered by their owning repositories' checks.
+withdrawal. `native_initial_grant::published::actual_git::pin_candidate`
+(explicitly selected by `tests/check-child-source-custody.sh` against the
+pinned aq-git) runs a real offer, refused and accepted Git HTTP pushes,
+pin-plus-edit and pin-only candidates, replay, interrupted creation, parent
+retry, a real Started/Stopped/result report whose recorded delivery head and
+retained-publication identity are the candidate, task-branch and automatic
+publication, a moved main, and aq-git's
+refusals of stale, wrong-path, altered-metadata, unrelated, wrong-generation,
+task-tip and released receipts. Real worker execution and a real forge merge
+are covered by their owning repositories' checks.

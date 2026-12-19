@@ -9,7 +9,7 @@
 //! `repository_id`, `expected_binding_generation`, `params`). The operation
 //! id is aq-git's idempotency key, so a repeated call with the same id is
 //! safe. Mechanism only: nothing here decides whether to publish.
-use super::{GitTarget, task_branch};
+use super::GitTarget;
 use crate::{DeliveryError, protocol};
 use serde_json::{Value, json};
 use std::{path::PathBuf, time::Duration};
@@ -19,6 +19,10 @@ use uuid::Uuid;
 pub const TASK_BRANCH_PREFIX: &str = "refs/heads/aq/";
 /// Spec 0017 §6.2: the namespace of the attempts' try refs, never published.
 pub const TRY_PREFIX: &str = "refs/heads/aq-try/";
+
+mod returned;
+pub(crate) use returned::empty_push;
+pub use returned::{ReturnCheckout, ReturnOperations, ReturnRequest};
 
 /// A commit retained under a handle by `repo.retain_ref`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -250,6 +254,68 @@ impl SocketGit {
         Ok(())
     }
 
+    /// Git submodules M9: retain one exact commit of the central pool (an
+    /// empty candidate at it) under `operation`, whose ID is the handle.
+    pub async fn retain_source(
+        &self,
+        repo: &GitTarget,
+        operation: Uuid,
+        head: &str,
+    ) -> Result<(), GitFailure> {
+        self.retain_exact(repo, operation, head, None, "Retain parent source")
+            .await
+    }
+
+    /// Git submodules M9: `candidate.create` with the one authorized pin
+    /// transition. The candidate starts at the parent commit the transition
+    /// names, merges the unchanged-pin `source` (none for a pin-only update)
+    /// and ends in aq-git's trusted pin commit. Returns that commit after
+    /// checking the echoed base, sources, handle and transition. A replay
+    /// under the same operation ID answers the same candidate.
+    pub async fn create_pin_candidate(
+        &self,
+        repo: &GitTarget,
+        operation: Uuid,
+        (base, source): (&str, Option<(&str, Uuid)>),
+        pin: &crate::PinUpdate,
+        message: &str,
+    ) -> Result<String, GitFailure> {
+        let base_oid = sha1(base)?;
+        if !pin.valid()
+            || pin.parent_commit.hex != base
+            || pin.parent_repository_id != repo.repository_id
+        {
+            return Err(GitFailure::protocol());
+        }
+        let mut sources = Vec::new();
+        if let Some((oid, handle)) = source {
+            sources.push(json!({"oid":sha1(oid)?,"retention_handle":handle}));
+        }
+        let transition = serde_json::to_value(pin).map_err(|_| GitFailure::protocol())?;
+        let params = json!({
+            "base": base_oid, "sources": sources,
+            "commit": {"name":"AQ", "email":"aq@example.invalid", "message":message},
+            "pin_update": transition,
+        });
+        let result = self
+            .call((operation, "candidate.create"), repo, params)
+            .await?;
+        let id = json!(operation);
+        let candidate = sha1_hex(&result["candidate"])?;
+        if result["state"] != "ready"
+            || result["candidate_id"] != id
+            || result["retention_handle"] != id
+            || result["base"] != base_oid
+            || result["sources"] != json!(sources)
+            || result["clean_prefix"] != result["candidate"]
+            || result["pin_update"] != transition
+            || candidate == base
+        {
+            return Err(GitFailure::protocol());
+        }
+        Ok(candidate)
+    }
+
     pub fn new(socket: impl Into<PathBuf>) -> Self {
         Self {
             socket: socket.into(),
@@ -313,44 +379,6 @@ impl SocketGit {
 }
 
 impl SocketGit {
-    /// The trusted peer atomically prepares a merge of the two exact heads
-    /// on the existing task branch. It compares both refs before updating
-    /// the task ref and rejects conflicts without changing it.
-    pub async fn prepare_return_checkout(
-        &self,
-        repo: &GitTarget,
-        task: Uuid,
-        lease: &str,
-        main_ref: &str,
-        main: &str,
-    ) -> Result<String, GitFailure> {
-        let task_ref = task_branch(task);
-        let params = json!({
-            "task_ref":task_ref, "lease":sha1(lease)?,
-            "main_ref":main_ref, "main":sha1(main)?
-        });
-        let operation = Uuid::new_v5(
-            &repo.repository_id,
-            &serde_json::to_vec(&("source.prepare_return", repo.binding_generation, &params))
-                .map_err(|_| GitFailure::protocol())?,
-        );
-        let result = self
-            .call((operation, "source.prepare_return"), repo, params.clone())
-            .await?;
-        if result["repository_id"] != json!(repo.repository_id)
-            || result["binding_generation"] != repo.binding_generation
-            || result["inputs"] != params
-            || result["checkout"]["algorithm"] != "sha1"
-        {
-            return Err(GitFailure::protocol());
-        }
-        result["checkout"]["hex"]
-            .as_str()
-            .filter(|head| crate::source_checks::hex40(head))
-            .map(str::to_owned)
-            .ok_or_else(GitFailure::protocol)
-    }
-
     /// `ref.show {ref}` (spec 0016 §5.1): the commit a branch of the central
     /// repository is at, or `None` when the branch is absent. A read.
     pub async fn show_ref(
