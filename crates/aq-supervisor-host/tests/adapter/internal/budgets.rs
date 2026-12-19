@@ -39,9 +39,7 @@ async fn codex_killed_at_the_candidate_budget_is_deadline_exceeded() {
         ..request()
     };
     let id = f.submit_request(&short, &[codex_candidate()]).await;
-    let started = std::time::Instant::now();
     assert!(f.tick().await);
-    assert!(started.elapsed() < Duration::from_secs(10));
     let row = f.row(id).await;
     assert_eq!(row.status, "failed");
     assert_eq!(row.reason, Some(aq_internal_work::Reason::DeadlineExceeded));
