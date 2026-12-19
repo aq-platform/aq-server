@@ -86,6 +86,47 @@ This makes both deferrals show their real cause. **It does not restore
 readiness or the main sync.** The cause of the GitHub failures is not
 established.
 
+## Idle transactions seen at 15:55Z (attempt after 818aa58c)
+
+The 15:55Z diagnostics showed a session `idle in transaction (ClientRead)` for
+43 s on `SELECT pg_try_advisory_xact_lock`, and the hypothesis was a leaked
+transaction holding the playbook driver's lock. The source does not support
+that:
+
+- **The 43 s session is the stall follow-through reconciler, by design.**
+  `stall::followthrough::sweep` runs its sweep under `stall::xact_lock::guarded`
+  (key `RECONCILER = 0x41514654`, `SWEEP_BOUND` 45 s). The guard's last
+  statement is `SELECT pg_try_advisory_xact_lock($1)`. Its connection then
+  stays idle while the sweep's body uses other connections (graph, aq-git
+  ancestry evidence), and it sets `idle_in_transaction_session_timeout` to
+  bound + 15 s = 60 s. 43 s is inside the 45 s bound. That key is used by
+  nothing else, and the playbook driver takes no lock the guard holds.
+- **Reproduced on disposable PostgreSQL 17.** Replaying the guard's statements
+  (timeout scaled to 6 s) gives the same `pg_stat_activity` row the diagnostics
+  `STATEMENTS` query reports: `idle in transaction | Client | ClientRead |
+  SELECT pg_try_advisory_xact_lock(1095845460)`. PostgreSQL then ends it with
+  `FATAL: terminating connection due to idle-in-transaction timeout`, and no
+  advisory lock stays held.
+- **The other sites that end on that statement release promptly or are
+  bounded too.** Delivery `lock_refresh` (`aq.delivery.refresh/<repository>`),
+  the supervisor digest and `cross_project::lock_task` all run more statements
+  or end the transaction right after the lock. Source-export owners
+  (`orphans::try_own_operation`) stay idle during aq-git I/O by design, bounded
+  by `OWNER_IDLE` (15 min). sqlx 0.8.6 flushes the queued `ROLLBACK` of a
+  dropped transaction when the connection is released (`return_to_pool` pings
+  it), so cancelling a step does not leave a transaction open.
+- **Namespace 83e72304 bound to project `e0000000-…0002`** is the installation
+  routing namespace. It is pinned to the installation's host project, and
+  `require_installation_workspace` (`playbooks/service/namespace.rs`) lets it
+  serve every project's admissions. The `e0000000-…` IDs are the production
+  defaults (`AQ_GRAPH_WORKSPACE`, `docs/operations.md`), not test fixtures.
+
+The `delivery_dispatch` tick of that namespace (claimed 5, completed 0) means
+each claimed step returned "still running" (`run_step` gave `None`). The
+`failed` count would show a step error. A wait or merge step returns `None`
+while GitHub has not answered, so this fits the GitHub failure above. The tick
+does not log which command each claimed operation was or why it waited.
+
 ## Still needed (operator, with host access)
 
 1. The default branch check warning once main ffbe3caa or later is deployed:
@@ -102,6 +143,11 @@ established.
    playbook status` (`automatic_driver_state`, `automatic_driver_reason`).
    Nothing above shows the aq-git readiness component failing. If `aq_git`
    reads `ready`, the FAILING part is the database or the playbook driver.
+5. For the stalled delivery dispatch: `SELECT command_name, observed_at_ms,
+   request->>'pull_request' FROM playbook_host_operations WHERE
+   namespace_id='83e72304-…' AND status='running'`. Also the `failed` count of
+   the `delivery dispatch tick: operations` debug line, and any `delivery step
+   failed; retried next pass` warnings.
 
 ## Regression coverage
 
