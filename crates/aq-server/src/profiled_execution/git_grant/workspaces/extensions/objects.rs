@@ -245,73 +245,52 @@ pub(in super::super) async fn transfer(
     if current(&state, &node, attempt).await? != plan {
         return Err(stale());
     }
-<<<<<<< HEAD
-    let peer = match &retained {
-        None => {
-            lfs::open(
-                command_socket(&state)?,
-                identity(descriptor),
-                serde_json::to_value(descriptor).map_err(|_| AppError::Internal)?,
-                &sha256,
-                request.size,
-            )
-            .await
-        }
-        Some(range) => {
-            lfs::open_retained(
-                command_socket(&state)?,
-                identity(descriptor),
-                range,
-                &sha256,
-                request.size,
-            )
-            .await
-        }
-    }
-    .map_err(|_| AppError::WorkspaceSource(problem("central LFS stream unavailable")))?;
-    if current(&state, &node, attempt).await? != plan {
-        return Err(stale());
-    }
-    let reader = match peer {
-        lfs::Object::Bytes(reader) => reader,
-        lfs::Object::Refused(cause) => {
-            return Err(AppError::WorkspaceSource(problem(cause.message())));
-=======
-    let reader = if let Some(scope) = plan.asset_scopes.get(&repository) {
-        registered::open_object(&state, descriptor, scope, Some(attempt), entry)
-            .await
-            .map_err(|_| {
-                AppError::WorkspaceSource(problem(
-                    descriptor,
-                    entry,
-                    "aq-git could not verify the retained object",
-                ))
-            })?
+    let registered = match (entry, plan.asset_scopes.get(&repository)) {
+        (Some(entry), Some(scope)) => Some(
+            registered::open_object(&state, descriptor, scope, Some(attempt), entry)
+                .await
+                .map_err(|_| {
+                    AppError::WorkspaceSource(problem(
+                        "aq-git could not verify the retained object",
+                    ))
+                })?,
+        ),
+        _ => None,
+    };
+    let reader = if let Some(reader) = registered {
+        reader
     } else {
-        let peer = lfs::open(
-            command_socket(&state)?,
-            identity(descriptor),
-            serde_json::to_value(descriptor).map_err(|_| AppError::Internal)?,
-            &sha256,
-            request.size,
-        )
-        .await
-        .map_err(|_| {
-            AppError::WorkspaceSource(problem(descriptor, entry, "central LFS stream unavailable"))
-        })?;
+        let peer = match &retained {
+            None => {
+                lfs::open(
+                    command_socket(&state)?,
+                    identity(descriptor),
+                    serde_json::to_value(descriptor).map_err(|_| AppError::Internal)?,
+                    &sha256,
+                    request.size,
+                )
+                .await
+            }
+            Some(range) => {
+                lfs::open_retained(
+                    command_socket(&state)?,
+                    identity(descriptor),
+                    range,
+                    &sha256,
+                    request.size,
+                )
+                .await
+            }
+        }
+        .map_err(|_| AppError::WorkspaceSource(problem("central LFS stream unavailable")))?;
         if current(&state, &node, attempt).await? != plan {
             return Err(stale());
         }
         match peer {
             lfs::Object::Bytes(reader) => reader,
             lfs::Object::Refused(cause) => {
-                return Err(AppError::WorkspaceSource(problem(
-                    descriptor,
-                    entry,
-                    cause.message(),
-                )));
+                return Err(AppError::WorkspaceSource(problem(cause.message())));
             }
->>>>>>> refs/remotes/central/main
         }
     };
     let stream = VerifiedStream {
