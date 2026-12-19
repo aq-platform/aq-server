@@ -671,13 +671,10 @@ async fn capacity_wait_counts_cached_objects_once_and_each_checkout_path() {
 mod disk_accounting;
 #[path = "source_inventories/lfs_checkpoints.rs"]
 mod lfs_checkpoints;
-<<<<<<< HEAD
-#[path = "source_inventories/scheduler_matrix.rs"]
-mod scheduler_matrix;
-=======
 #[path = "source_inventories/lfs_recovery.rs"]
 mod lfs_recovery;
->>>>>>> refs/remotes/central/main
+#[path = "source_inventories/scheduler_matrix.rs"]
+mod scheduler_matrix;
 
 fn repository_path(case: &Case) -> std::path::PathBuf {
     case.env

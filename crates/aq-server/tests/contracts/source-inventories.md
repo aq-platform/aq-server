@@ -325,6 +325,9 @@ placement need accepts the plan the scheduler selected, cold or warm.
 `native_offers::git_grant::source_inventories::scheduler_matrix` runs the
 ordinary, asset-only (primary without siblings), linked-only and combined
 cases on compatible, legacy, stale and low-space nodes, an unrelated task
-beside a waiting one, and resumption after capability or space returns.
+beside a waiting one, and resumption after capability or space returns,
+including when the capability change fires no wake and the server restarts
+(new store, no in-process skip memory): the durable wait is rechecked on the
+next poll and the same task is placed once.
 `source_inventories::disk_accounting` places a nonempty inventory at exactly
 its need and accepts the actual v2 hold before and after hydration.

@@ -295,30 +295,7 @@ async fn restored_capabilities_and_space_resume_the_same_task_once() {
         // Conditions improve: the worker re-registers its features, or
         // frees disk. The next poll places the same task exactly once.
         match node {
-            Node::Legacy => {
-                set_registration(&case, true).await;
-                let mut snapshot: Value = sqlx::query_scalar(
-                    "SELECT snapshot FROM intelligence_node_snapshots WHERE node_id=$1",
-                )
-                .bind(case.env.env.node)
-                .fetch_one(&case.env.env.pool)
-                .await
-                .unwrap();
-                for harness in snapshot["harnesses"].as_array_mut().unwrap() {
-                    for id in FEATURES {
-                        harness["capabilities"]
-                            .as_array_mut()
-                            .unwrap()
-                            .push(json!({"id":id,"version":1}));
-                    }
-                }
-                sqlx::query("UPDATE intelligence_node_snapshots SET snapshot=$2 WHERE node_id=$1")
-                    .bind(case.env.env.node)
-                    .bind(snapshot)
-                    .execute(&case.env.env.pool)
-                    .await
-                    .unwrap();
-            }
+            Node::Legacy => restore_features(&case, false).await,
             _ => case.request.available.disk_bytes = 2_147_483_648,
         }
         aq_machine_control::skip_memo::forget(task);
@@ -336,4 +313,73 @@ async fn restored_capabilities_and_space_resume_the_same_task_once() {
         );
         assert_eq!(attempts(&case, task).await, 1, "{node:?}");
     }
+}
+
+/// The worker advertises its source features again. With `lost`, the
+/// inventory change fires no wake (as if its notification were lost).
+async fn restore_features(case: &Case, lost: bool) {
+    set_registration(case, true).await;
+    let pool = &case.env.env.pool;
+    let mut snapshot: Value =
+        sqlx::query_scalar("SELECT snapshot FROM intelligence_node_snapshots WHERE node_id=$1")
+            .bind(case.env.env.node)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    for harness in snapshot["harnesses"].as_array_mut().unwrap() {
+        for id in FEATURES {
+            harness["capabilities"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"id":id,"version":1}));
+        }
+    }
+    let mut tx = pool.begin().await.unwrap();
+    if lost {
+        sqlx::query("SET LOCAL session_replication_role=replica")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    sqlx::query("UPDATE intelligence_node_snapshots SET snapshot=$2 WHERE node_id=$1")
+        .bind(case.env.env.node)
+        .bind(snapshot)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn lost_capability_event_and_server_restart_recover_to_one_assignment() {
+    let mut case = feature_case(Feature::Combined).await;
+    on_node(&mut case, Node::Legacy).await;
+    let task = case.env.lineage.task_id;
+    assert!(offered(&case).await.is_none());
+    let (wait, _) = refusal(&case, task).await.expect("a durable wait");
+    assert_eq!(wait["code"], "workspace_source_unavailable");
+    // The worker regains its features, but no wake reaches the scheduler.
+    restore_features(&case, true).await;
+    // The server restarts: a new store connection and no in-process memory
+    // of earlier skips. Only durable state carries over.
+    case.env.env.state.store = aq_server::store::Store::connect_with(case.env.env._db.options())
+        .await
+        .unwrap();
+    aq_machine_control::skip_memo::forget(task);
+    assert_eq!(
+        refusal(&case, task).await.map(|(r, _)| r),
+        Some(wait),
+        "the wait survives the restart"
+    );
+    // The next ordinary poll rechecks the durable wait and places the same
+    // task once; a duplicate poll creates no second attempt.
+    let (offered_task, offer, workspace) = offered(&case).await.expect("recovered");
+    assert_eq!(offered_task, task);
+    assert!(workspace);
+    assert!(refusal(&case, task).await.is_none());
+    let again = offered(&case)
+        .await
+        .map(|(_, o, _)| o.offered.offer.binding);
+    assert!(again.is_none_or(|binding| binding == offer.offered.offer.binding));
+    assert_eq!(attempts(&case, task).await, 1);
 }
