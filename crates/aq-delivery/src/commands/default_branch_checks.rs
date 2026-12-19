@@ -2,7 +2,6 @@
 use crate::{
     ChecksState, DeliveryError,
     commands::{Delivery, DeliveryTarget},
-    github::GitHubApiError,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
@@ -28,17 +27,6 @@ pub struct Observation {
     pub red_since_ms: Option<i64>,
 }
 
-/// Why one default-branch observation was not recorded.
-#[derive(Debug, thiserror::Error)]
-pub enum ObserveError {
-    /// The GitHub read failed, with GitHub's own reason. The read never uses
-    /// aq-git, so it must not be reported as an aq-git transport failure.
-    #[error("default branch read through the GitHub App failed: {0}")]
-    Forge(#[source] GitHubApiError),
-    #[error(transparent)]
-    Record(#[from] DeliveryError),
-}
-
 impl Delivery {
     /// Read through the App, record the observation, and roll per-project history.
     /// A forge failure records nothing; the next sync can try again. It is
@@ -50,18 +38,13 @@ impl Delivery {
         project: Uuid,
         target: &DeliveryTarget,
         now: i64,
-    ) -> Result<(), ObserveError> {
+    ) -> Result<(), DeliveryError> {
         let read = self
             .github
             .default_branch_checks(&target.github, &target.default_branch)
             .await
-<<<<<<< HEAD
-            .map_err(ObserveError::Forge)?;
-        Ok(record(pool, project, &read, now).await?)
-=======
             .map_err(|error| DeliveryError::forge(&error))?;
         record(pool, project, &read, now).await
->>>>>>> refs/remotes/central/main
     }
 }
 
@@ -107,46 +90,4 @@ pub async fn record(
 }
 
 #[cfg(test)]
-<<<<<<< HEAD
-mod tests {
-    use super::*;
-    use crate::commands::GitTarget;
-    use crate::policy::GitHubRepository;
-
-    /// A forge failure is reported with the forge's reason, never as aq-git
-    /// transport (deploy of 1d6dc129: every project logged "aq-git transport
-    /// unavailable" although this read never reaches aq-git).
-    #[tokio::test]
-    async fn a_forge_failure_is_not_reported_as_aq_git_transport() {
-        let dir = tempfile::tempdir().unwrap();
-        // No aq-git listens here: the read must not need it.
-        let delivery = Delivery::configured(&dir.path().join("absent.sock"), None);
-        // Never connected: a forge failure records nothing.
-        let pool = PgPool::connect_lazy("postgres://unused@127.0.0.1:1/unused").unwrap();
-        let target = DeliveryTarget {
-            git: GitTarget {
-                repository_id: Uuid::new_v4(),
-                binding_generation: 1,
-            },
-            github: GitHubRepository {
-                owner: "acme".into(),
-                name: "widgets".into(),
-            },
-            default_branch: "main".into(),
-        };
-        let error = delivery
-            .observe_default_branch(&pool, Uuid::new_v4(), &target, 0)
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(error, ObserveError::Forge(GitHubApiError::Unconfigured)),
-            "{error:?}"
-        );
-        let message = error.to_string();
-        assert!(message.contains("github_unconfigured"), "{message}");
-        assert!(!message.contains("aq-git"), "{message}");
-    }
-}
-=======
 mod tests;
->>>>>>> refs/remotes/central/main

@@ -21,7 +21,7 @@ host access was available (sandbox without the AQ CLI or diagnostics).
 `Delivery::observe_default_branch` (`crates/aq-delivery/src/commands/default_branch_checks.rs`)
 makes one GitHub App read (`GitHubAdapter::default_branch_checks`: `GET
 /branches/{branch}` and the head's check runs and statuses), then writes
-PostgreSQL. Until this change it mapped every GitHub error to
+PostgreSQL. Before task 1017809c it mapped every GitHub error to
 `DeliveryError::Transport`, whose text is "aq-git transport unavailable; retry
 the same non-publication operation". So the warning said "aq-git" for a
 GitHub failure and dropped GitHub's reason: `github_unconfigured`,
@@ -64,23 +64,33 @@ over HTTPS from aq-git), not at the aq-git socket.
 - **L9a (1d6dc129).** Its changes (LFS backup pins, registered aq-git sweep,
   migration 0319) call aq-git only. None of them calls GitHub.
 
-## Change
+## Change (task 1017809c, PR #971)
 
-`observe_default_branch` now returns `ObserveError`.
-`ObserveError::Forge(GitHubApiError)` displays as "default branch read through
-the GitHub App failed: <GitHub's reason>". `ObserveError::Record(DeliveryError)`
-covers the database write. Both callers (the main-sync cadence in
-`aq-server` `profiled_execution/source/default_branch_checks.rs` and
-post-merge evidence in `aq-delivery` `commands/host.rs`) only log the error,
-so behaviour is unchanged except the message. `DeliveryError` is unchanged.
+The relabel was delivered separately by task 1017809c (main ffbe3caa).
+`observe_default_branch` maps a GitHub App failure to `DeliveryError::Forge {
+class, reason }` (`crates/aq-delivery/src/lib.rs`). The class is
+`GitHubApiError::code`, and the reason has its credentials redacted and is
+bounded to 512 bytes. It displays as "GitHub App read failed (<class>):
+<reason>". Both callers (the main-sync cadence in `aq-server`
+`profiled_execution/source/default_branch_checks.rs` and post-merge evidence in
+`aq-delivery` `commands/host.rs`) log it with a `forge_error_class` field. A
+real aq-git socket failure is still `DeliveryError::Transport`.
 
-This makes the deferral show its real cause. **It does not restore readiness
-or the main sync.** The cause of the GitHub failures is not established.
+The aq-git refusals of main sync now carry a sanitized remote failure class
+(`main_sync::remote_failure_class`: `dns`, `tls`, `connect_timeout`,
+`connection_refused`, `network_unreachable`, `connection_reset`, `auth`,
+`repository_not_found` or `http_<status>`). The `main sync deferred` warning
+logs it as `git_failure_class` and never logs git's stderr text.
+
+This makes both deferrals show their real cause. **It does not restore
+readiness or the main sync.** The cause of the GitHub failures is not
+established.
 
 ## Still needed (operator, with host access)
 
-1. The default branch check warning after this change is deployed: its
-   `github_*` reason identifies the forge failure.
+1. The default branch check warning once main ffbe3caa or later is deployed:
+   its `forge_error_class` and reason identify the forge failure. Also the
+   `git_failure_class` of `main sync deferred`.
 2. aq-git's stderr for the `repo.retain_ref` failures of aq-server (`docker
    compose logs aq-git`), and `aq-git --socket /run/aq-git/central.sock --json
    repo show` for its binding's `remote_url` and `credential_profile`.
@@ -95,7 +105,9 @@ or the main sync.** The cause of the GitHub failures is not established.
 
 ## Regression coverage
 
-- `aq-delivery` `commands::default_branch_checks::tests::a_forge_failure_is_not_reported_as_aq_git_transport`:
-  with no aq-git socket and no GitHub App, the read fails as
-  `ObserveError::Forge(github_unconfigured)`, and the message does not name
-  aq-git.
+- `aq-delivery` `commands::default_branch_checks::tests` (task 1017809c):
+  forge network failure, auth failure, rate-limit hold, unconfigured App,
+  credential redaction, and a genuine aq-git transport failure that still
+  reads as aq-git.
+- `aq-delivery` `main_sync::tests::remote_failures_are_reduced_to_a_closed_class`
+  and `main_sync::follower::tests::a_remote_unavailable_deferral_logs_the_sanitized_failure_class`.
