@@ -430,3 +430,208 @@ async fn a_missing_source_handoff_reaches_a_supervisor_once_without_expiring_the
     sqlx::query("UPDATE task_attempt_recovery SET evidence_checked=evidence_checked||'{\"report_revision\":\"stale\"}'::jsonb WHERE attempt_id=$1").bind(attempt).execute(&pool).await.unwrap();
     assert!(inspect().await.get("source_handoff").is_none());
 }
+
+/// Task a7c3e1d2: a digest_mismatch refusal is inspected, then a supervisor's
+/// no_changes disposition reconciles source custody and releases the claim
+/// through ordinary replacement, keeping the report and its receipts.
+#[tokio::test]
+async fn a_digest_mismatch_refusal_is_inspected_then_dispositioned_without_abandonment() {
+    use aq_server::profiled_execution::disposition::source_handoff::{
+        Disposition, Request, dispose, show,
+    };
+    // An unchanged report whose effects are quiescent and source still pending.
+    let (f, report, _peer) = Box::pin(blocked(BLOCKED)).await;
+    let pool = f.db.pool().await;
+    let attempt = report.binding.attempt_id;
+    let project = f.selection.lineage.project_id;
+    let actor = f.state.store.find_user(f.actor).await.unwrap().unwrap();
+    let facts = settlement::record_replacement_facts(&f.state, report.report_id)
+        .await
+        .unwrap();
+    assert!(
+        !facts.source_retained && facts.effects_quiescent,
+        "{facts:?}"
+    );
+    // The delivery policy hold is separate from source custody; clear it so
+    // only the disposition decides whether the claim can be released.
+    sqlx::query("DELETE FROM delivery_decisions WHERE result_id=$1")
+        .bind(report.report_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO execution_attempt_slots(attempt_id,node_id,slot) VALUES($1,$2,1) ON CONFLICT DO NOTHING")
+        .bind(attempt).bind(f.node.node_id).execute(&pool).await.unwrap();
+    let recovery = Uuid::new_v4();
+    let target = serde_json::json!({
+        "node_id": f.node.node_id, "slot": 1, "machine_id": "fixture",
+        "boot_id": f.node.boot_id, "expected_attempt_id": attempt,
+        "expected_generation": report.binding.assignment_generation,
+    });
+    let refused = serde_json::json!({"ok":false,"phase":"receipt_recovery","details":{
+        "status":"inventory_refused","refusal":"digest_mismatch",
+        "replayed":{"stopped":false,"result":false,"outbox_kinds":[]},
+        "release":{"state":"released","at_ms":null},"handoff":{"state":"none","report_id":null},
+        "inventory_contract":"receipt-inventory-v2"}});
+    sqlx::query("INSERT INTO worker_receipt_recoveries(operation_id,actor_id,project_id,node_id,target,reason,
+            requested_at_ms,expires_at_ms,receiver_boot_id,dispatched_at_ms,received_at_ms,result)
+        VALUES($1,$2,$3,$4,$5,'replay sealed receipts',1,2,$6,1,2,$7)")
+        .bind(recovery).bind(f.actor).bind(project).bind(f.node.node_id).bind(&target)
+        .bind(f.node.boot_id).bind(&refused).execute(&pool).await.unwrap();
+    // The worker's sealed outbox as the inventory kept it at refusal time.
+    let sealed = format!("sha256:{}", "1".repeat(64));
+    sqlx::query("INSERT INTO receipt_inventory_mismatches(attempt_id,node_id,boot_id,generation,evidence,first_seen_at_ms,recorded_at_ms)
+        VALUES($1,$2,$3,$4,$5,1,1)")
+        .bind(attempt).bind(f.node.node_id).bind(f.node.boot_id)
+        .bind(report.binding.assignment_generation as i64)
+        .bind(serde_json::json!({"expected":{"stopped_digest":"central"},
+            "observed":{"stopped_digest":sealed},"differs":["stopped_digest"]}))
+        .execute(&pool).await.unwrap();
+    // The affected attempts have released compute; this fixture's node never reported it.
+    sqlx::query("UPDATE execution_attempt_compute SET released=true WHERE attempt_id=$1")
+        .bind(attempt)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let before = show(&f.state, project, attempt).await.unwrap();
+    assert_eq!(
+        before["recovery"]["operation_id"],
+        serde_json::json!(recovery),
+        "{before}"
+    );
+    assert_eq!(before["recovery"]["refusal"], "digest_mismatch");
+    assert_eq!(before["recovery"]["status"], "refused");
+    assert_eq!(before["report_id"], serde_json::json!(report.report_id));
+    assert_eq!(
+        before["digests"]["inventory"]["observed"]["stopped_digest"],
+        serde_json::json!(sealed)
+    );
+    assert_eq!(
+        before["digests"]["inventory"]["differs"],
+        serde_json::json!(["stopped_digest"])
+    );
+    let expected = &before["digests"]["expected"];
+    // This fixture's stop has no phase envelope, so only the report is compared.
+    assert!(expected.get("stopped_digest").is_some(), "{before}");
+    assert!(
+        expected["result"]["body_digest"]
+            .as_str()
+            .is_some_and(|d| d.len() == 64)
+    );
+    assert_eq!(
+        expected["result"]["report_id"],
+        serde_json::json!(report.report_id)
+    );
+    assert_eq!(expected["result"]["no_changes"], true);
+    assert_eq!(before["blockers"], serde_json::json!([]), "{before}");
+    assert_eq!(before["eligible"]["no_changes"], true);
+    assert_eq!(before["holds_task"], true);
+    assert_ne!(before["source"], "retained");
+    assert!(before["disposition"].is_null());
+    // Another project cannot read it.
+    assert!(show(&f.state, Uuid::new_v4(), attempt).await.is_err());
+
+    let request = Request {
+        operation_id: Uuid::new_v4(),
+        recovery_operation_id: recovery,
+        report_id: report.report_id,
+        disposition: Disposition::NoChanges,
+        git_head: None,
+        reason: "worker journal shows a byte-identical checkout".into(),
+    };
+    // retained_source needs a head; a wrong recovery is refused.
+    let mut bad = request.clone();
+    bad.disposition = Disposition::RetainedSource;
+    assert!(
+        dispose(&f.state, &actor, project, attempt, &bad)
+            .await
+            .is_err()
+    );
+    let mut bad = request.clone();
+    bad.recovery_operation_id = Uuid::new_v4();
+    assert!(
+        dispose(&f.state, &actor, project, attempt, &bad)
+            .await
+            .is_err()
+    );
+
+    let done = dispose(&f.state, &actor, project, attempt, &request)
+        .await
+        .unwrap();
+    assert_eq!(done["disposition"]["disposition"], "no_changes", "{done}");
+    assert_eq!(done["disposition"]["actor_id"], serde_json::json!(f.actor));
+    // Custody is reconciled; a result-bearing predecessor still needs retry
+    // authority, which the disposition reports and never grants.
+    assert_eq!(done["release"]["state"], "held", "{done}");
+    assert_eq!(
+        done["release"]["blocker"],
+        "replacement_result_retry_required"
+    );
+    let (holds, retention): (bool, String) = sqlx::query_as(
+        "SELECT a.holds_task,h.state#>>'{retention,kind}'
+         FROM execution_attempts a JOIN profiled_authority_hot h USING(attempt_id) WHERE attempt_id=$1",
+    )
+    .bind(attempt)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(holds);
+    assert_eq!(retention, "retained");
+    // An owner retry decision for this predecessor; repeating the same
+    // operation replays the receipt and the ordinary owner releases the claim.
+    sqlx::query("INSERT INTO task_limit_overrides(operation_id,task_id,attempt_id,hold_code,reason,actor,recorded_at_ms)
+        VALUES($1,$2,$3,'replacement_result_retry_required','retry after source disposition','owner',$4)")
+        .bind(Uuid::new_v4()).bind(f.selection.lineage.task_id).bind(attempt).bind(NOW as i64)
+        .execute(&pool).await.unwrap();
+    let done = dispose(&f.state, &actor, project, attempt, &request)
+        .await
+        .unwrap();
+    assert_eq!(done["release"]["state"], "released", "{done}");
+    let (holds, retention, receipt_id): (bool, String, String) = sqlx::query_as(
+        "SELECT a.holds_task,h.state#>>'{retention,kind}',h.state#>>'{retention,receipt,id}'
+         FROM execution_attempts a JOIN profiled_authority_hot h USING(attempt_id) WHERE attempt_id=$1",
+    )
+    .bind(attempt)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(!holds);
+    assert_eq!(retention, "retained");
+    assert_eq!(
+        receipt_id,
+        format!("aq.source-handoff-disposition/{}", request.operation_id)
+    );
+    // Audit record kept; the attempt was not abandoned and its report stays the head.
+    let (audited, abandoned, head): (i64, i64, Uuid) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM source_handoff_dispositions WHERE attempt_id=$1 AND reason=$2),
+                (SELECT count(*) FROM profiled_stopped_dispositions WHERE attempt_id=$1),
+                (SELECT report_id FROM profiled_result_heads WHERE attempt_id=$1)",
+    )
+    .bind(attempt)
+    .bind(&request.reason)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((audited, abandoned, head), (1, 0, report.report_id));
+    // The same operation still replays its receipt; a different one is refused.
+    let again = dispose(&f.state, &actor, project, attempt, &request)
+        .await
+        .unwrap();
+    assert_eq!(again["disposition"], done["disposition"]);
+    let mut other = request.clone();
+    other.operation_id = Uuid::new_v4();
+    assert!(
+        dispose(&f.state, &actor, project, attempt, &other)
+            .await
+            .is_err()
+    );
+    // A replay must name the attempt's own project.
+    assert!(
+        dispose(&f.state, &actor, Uuid::new_v4(), attempt, &request)
+            .await
+            .is_err()
+    );
+    let after = show(&f.state, project, attempt).await.unwrap();
+    assert_eq!(after["disposition"], done["disposition"]);
+    assert_eq!(after["holds_task"], false);
+}
