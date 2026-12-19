@@ -574,6 +574,7 @@ async fn authorized_pin_update_is_published_only_through_the_real_aq_git_candida
     let start = started(&prepared, &granted).await;
     let node_auth = auth(&prepared).await;
     let real_report = ResultReport {
+        agent_turns: None,
         schema_version: 1,
         operation_id: Uuid::new_v4(),
         report_id: Uuid::new_v4(),

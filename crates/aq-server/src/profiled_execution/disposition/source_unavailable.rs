@@ -83,7 +83,7 @@ pub(super) async fn record_locked(
         .map_err(db)?;
     if !r.is_current_report_head
         || r.receipt.recorded_at_ms > cutoff.max(0) as u64
-        || !(hot.cancellation_id.is_some() || r.report.platform_interrupted())
+        || !(hot.cancellation_id.is_some() || node_interrupted(&r.report))
     {
         return Err(conflict());
     }
@@ -137,4 +137,12 @@ pub(super) async fn record_locked(
     // abandon_inner records the terminal disposition and releases the claim in
     // this transaction. Retention stays unknown; the old source is never reused.
     Ok(())
+}
+
+/// A typed interruption on the authenticated, exact stopped receipt (the
+/// candidate query's `guardian_failure`). Claims and tool text do not establish this.
+fn node_interrupted(report: &aq_admission::transport::ResultReport) -> bool {
+    use aq_admission::transport::{ProcessOutcome, StopReason};
+    matches!(report.outcome, ProcessOutcome::Failed)
+        && matches!(report.stop.reason, StopReason::GuardianFailure)
 }

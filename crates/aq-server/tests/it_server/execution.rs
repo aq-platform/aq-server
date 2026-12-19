@@ -432,7 +432,7 @@ async fn reconciliation_does_not_extend_grants_or_take_over_old_incarnations() {
 }
 
 #[tokio::test]
-async fn expired_unaccepted_offer_and_explicit_decline_release_task_claim() {
+async fn expired_unaccepted_offer_releases_task_claim() {
     let h = Harness::new().await;
     let task = Uuid::new_v4();
     let offer = h.offer(task).await;
@@ -450,24 +450,6 @@ async fn expired_unaccepted_offer_and_explicit_decline_release_task_claim() {
             .unwrap()
             .offers
             .is_empty()
-    );
-    let next = make_offer(&h.identity);
-    h.store.execution_offer(task, &next).await.unwrap();
-    let decline = DeclineRequest {
-        identity: h.identity.clone(),
-        operation_id: Uuid::new_v4(),
-        offer_id: next.offer_id,
-        reason: "capacity changed".into(),
-    };
-    let ack = h.store.execution_decline(&decline).await.unwrap();
-    assert_eq!(h.store.execution_decline(&decline).await.unwrap(), ack);
-    assert_eq!(
-        h.store
-            .execution_get(next.attempt.attempt_id)
-            .await
-            .unwrap()
-            .status,
-        AuthorityStatus::Declined
     );
 }
 
@@ -1316,97 +1298,6 @@ async fn maintenance_preserves_authorized_cancellation_but_blocks_new_fixture_wo
             .0,
         StatusCode::SERVICE_UNAVAILABLE
     );
-}
-
-#[tokio::test]
-async fn no_start_decline_can_reconcile_terminal_unaccepted_old_boot_offers() {
-    let h = Harness::new().await;
-    let offer = h.offer(Uuid::new_v4()).await;
-    let next = NodeIdentity {
-        node_id: h.identity.node_id,
-        boot_id: Uuid::new_v4(),
-    };
-    h.store
-        .execution_reconcile(&recovery(&next), NOW)
-        .await
-        .unwrap();
-    h.store.execution_register(&register(&next)).await.unwrap();
-    let decline = DeclineRequest {
-        identity: h.identity.clone(),
-        operation_id: Uuid::new_v4(),
-        offer_id: offer.offer_id,
-        reason: "recovered before any launch".into(),
-    };
-    let ack = h.store.execution_decline(&decline).await.unwrap();
-    assert_eq!(h.store.execution_decline(&decline).await.unwrap(), ack);
-    let mut wrong = decline.clone();
-    wrong.identity = next;
-    wrong.operation_id = Uuid::new_v4();
-    is_error(
-        h.store.execution_decline(&wrong).await,
-        ErrorCode::StaleBoot,
-    );
-    assert_eq!(
-        h.store
-            .execution_get(offer.attempt.attempt_id)
-            .await
-            .unwrap()
-            .status,
-        AuthorityStatus::Declined
-    );
-    // No-grant results still cannot fabricate accepted execution evidence.
-    let mut never_started = report(&offer);
-    never_started.stop_certainty = StopCertainty::NotStarted;
-    is_error(
-        h.store.execution_result(&never_started, NOW).await,
-        ErrorCode::InvalidRequest,
-    );
-}
-
-#[tokio::test]
-async fn decline_racing_acceptance_either_fences_launch_or_requires_result() {
-    let h = Harness::new().await;
-    let offer = h.offer(Uuid::new_v4()).await;
-    let decline = DeclineRequest {
-        identity: h.identity.clone(),
-        operation_id: Uuid::new_v4(),
-        offer_id: offer.offer_id,
-        reason: "local reservation expired before start".into(),
-    };
-    let acceptance = acceptance(&offer);
-    let (accepted, declined) = tokio::join!(
-        h.store.execution_accept(&acceptance, NOW),
-        h.store.execution_decline(&decline)
-    );
-    assert_ne!(accepted.is_ok(), declined.is_ok());
-    if accepted.is_ok() {
-        is_error(declined, ErrorCode::IdConflict);
-        is_error(
-            h.store.execution_decline(&decline).await,
-            ErrorCode::IdConflict,
-        );
-        let mut stopped = report(&offer);
-        stopped.stop_certainty = StopCertainty::NotStarted;
-        stopped.outcome = ProcessOutcome::Expired;
-        stopped.claimed_success = false;
-        assert!(
-            h.store
-                .execution_result(&stopped, NOW)
-                .await
-                .unwrap()
-                .retention_release
-        );
-    } else {
-        is_error(accepted, ErrorCode::IdConflict);
-        assert_eq!(
-            h.store
-                .execution_get(offer.attempt.attempt_id)
-                .await
-                .unwrap()
-                .status,
-            AuthorityStatus::Declined
-        );
-    }
 }
 
 #[cfg(feature = "recovery-test-support")]

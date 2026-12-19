@@ -593,6 +593,12 @@ pub(super) async fn work(
     if !delivery_holds.is_empty() {
         data["delivery_holds"] = json!(delivery_holds);
     }
+    let mut conn = r.pool.acquire().await.map_err(crate::error::db)?;
+    let closure = aq_profiled_state::replacement_sql::early_closure(&mut conn, (None, Some(id)));
+    if let Some(closure) = closure.await.map_err(|_| AppError::Internal)? {
+        data["last_closure"] = closure;
+    }
+    drop(conn);
     data["workspace_services"] = crate::task_workspace_resume::service_status(&s, p, id).await?;
     crate::role_settings::show(&mut data, &raw["node"], &a.record.binding.default_role);
     aq_human_work::show_no_change_settlement(&mut data, &r.pool, id).await;

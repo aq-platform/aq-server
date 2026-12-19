@@ -48,6 +48,7 @@ async fn ready_with_stop_reason(
         panic!()
     };
     let report = ResultReport {
+        agent_turns: None,
         schema_version: 1,
         operation_id: Uuid::new_v4(),
         identity: WorkerIdentity { node_id, boot_id },

@@ -145,7 +145,7 @@ impl DeliveryPort for PgDelivery {
                  JOIN delivery_external_merges x USING(operation_id) WHERE x.report_id=h.report_id) \
              AND NOT EXISTS(SELECT 1 FROM profiled_auto_settlements s WHERE s.report_id=h.report_id AND s.reason='workspace_expansion_requested') \
              AND NOT ",
-             aq_machine_control::platform_interruption_sql!("r.report_bytes"),
+             aq_machine_control::launch_failure_sql!("r"),
              " \
              ORDER BY GREATEST(COALESCE(t.emitted_at_ms,0),COALESCE(t.checked_at_ms,0)),h.report_id \
              LIMIT $2",
@@ -270,7 +270,7 @@ impl DeliveryPort for PgDelivery {
             "SELECT h.report_id FROM profiled_result_heads h ",
             "JOIN profiled_result_reports r ON (r.attempt_id,r.report_id)=(h.attempt_id,h.report_id) ",
             "WHERE h.attempt_id=$1 AND NOT ",
-            aq_machine_control::platform_interruption_sql!("r.report_bytes"),
+            aq_machine_control::launch_failure_sql!("r"),
             " AND NOT EXISTS (SELECT 1 FROM reviewed_revision_deliveries d WHERE d.report_id=h.report_id) ",
             " AND NOT EXISTS (SELECT 1 FROM profiled_auto_settlements s WHERE s.report_id=h.report_id ",
             "AND s.disposition='rework_required' ",

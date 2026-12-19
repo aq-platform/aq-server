@@ -42,6 +42,7 @@ async fn receipt_recovery_ack_requires_replayed_terminal_evidence() {
     sqlx::query("INSERT INTO worker_receipt_recoveries(operation_id,actor_id,project_id,node_id,target,reason,receiver_boot_id,requested_at_ms,expires_at_ms,dispatched_at_ms) VALUES($1,$2,$3,$4,$5,'Fixture dispatch',$6,1,60001,2)")
         .bind(id).bind(Uuid::new_v4()).bind(f.c.env.lineage.project_id).bind(node_id).bind(target).bind(boot_id).execute(pool).await.unwrap();
     let report = ResultReport {
+        agent_turns: None,
         schema_version: 1,
         operation_id: Uuid::new_v4(),
         identity: WorkerIdentity { node_id, boot_id },

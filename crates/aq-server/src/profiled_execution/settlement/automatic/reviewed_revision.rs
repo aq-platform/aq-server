@@ -224,9 +224,9 @@ pub(crate) async fn reviewed_revision_owner_gates(
             "an explicit owner decision is required".into(),
         ));
     }
-    if r.report.platform_interrupted() {
+    if r.launch_failed {
         return Err(AppError::Conflict(
-            "the original attempt was interrupted by the platform".into(),
+            "the original attempt stopped before its agent's first turn".into(),
         ));
     }
     Ok(())

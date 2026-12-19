@@ -500,3 +500,166 @@ async fn observed_node_lock_race_issued_authority_wins_and_closure_cannot_erase_
     .unwrap();
     assert_eq!(records, 0);
 }
+
+async fn decline_call(
+    router: &axum::Router,
+    credential: &str,
+    body: serde_json::Value,
+) -> (axum::http::StatusCode, serde_json::Value) {
+    use tower::ServiceExt;
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri("/v2/worker/decline")
+        .header("authorization", format!("Bearer {credential}"))
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap();
+    let response = router.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap_or_default())
+}
+
+/// P1: the holding worker's decline closes a preparing attempt at once (no
+/// clock advance), frees its task and keeps the worker's stage and error.
+#[tokio::test]
+async fn worker_decline_closes_a_preparing_attempt_at_once_with_its_error() {
+    use axum::http::StatusCode;
+    let (f, attempt, pool) = setup().await;
+    let material = lease(&f, attempt, &pool, NOW + 60000).await;
+    let mut hot = preparing_hot(&f);
+    plan(&f, &mut hot, &pool, material, NOW + 60000).await;
+    sqlx::query("UPDATE profiled_authority_hot SET state=$2 WHERE attempt_id=$1")
+        .bind(attempt)
+        .bind(json!(hot))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let router = aq_server::build_worker_router(f.state.clone());
+    let body = json!({"attempt_id": attempt, "stage": "preparation", "error": "git fetch failed: no route to host"});
+    let (status, reply) = decline_call(&router, &f.credential, body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["reason"], "worker_declined");
+    assert_eq!(reply["changed"], true);
+    let (reason, detail, closed_at): (String, Option<String>, i64) = sqlx::query_as(
+        "SELECT reason,detail,closed_at_ms FROM profiled_never_granted_closures WHERE attempt_id=$1",
+    )
+    .bind(attempt)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(reason, "worker_declined");
+    assert_eq!(
+        detail.as_deref(),
+        Some("preparation: git fetch failed: no route to host")
+    );
+    assert_eq!(closed_at, NOW as i64, "closed at once, before any deadline");
+    let state: String =
+        sqlx::query_scalar("SELECT state FROM admission_material_leases WHERE lease_id=$1")
+            .bind(material)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(state, "revoked");
+    // The task is free: no attempt holds it and none was charged.
+    let counts = no_grant::attempt_counts(&pool, f.selection.lineage.task_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        (counts.started, counts.history, counts.never_granted),
+        (0, 1, 1)
+    );
+    let mut tx = pool.begin().await.unwrap();
+    let view = authority::load_locked(
+        &f.state,
+        &mut tx,
+        &f.profiled.offer.binding.session,
+        Policy::IdentityOnly,
+    )
+    .await
+    .unwrap();
+    assert_eq!(view.status, Status::NeverGranted);
+    assert!(!view.holds_task);
+    // No later grant: the closed attempt has no active authority.
+    assert!(view.active_at(NOW).is_err());
+    tx.rollback().await.unwrap();
+    // attempt.show and task.work name the closure and the worker's error.
+    let mut conn = pool.acquire().await.unwrap();
+    let shown = aq_profiled_state::replacement_sql::inspect(&mut conn, attempt, NOW)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(shown["closure"]["reason"], "worker_declined");
+    assert_eq!(
+        shown["closure"]["detail"],
+        "preparation: git fetch failed: no route to host"
+    );
+    let last = aq_profiled_state::replacement_sql::early_closure(
+        &mut conn,
+        (None, Some(f.selection.lineage.task_id)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(last["attempt_id"], json!(attempt));
+    drop(conn);
+    // A second decline is a no-op.
+    let (status, reply) = decline_call(&router, &f.credential, body).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["changed"], false);
+    let records: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM profiled_never_granted_closures WHERE attempt_id=$1",
+    )
+    .bind(attempt)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(records, 1);
+}
+
+/// P1: only the holding node may decline, only before a grant, and the error
+/// is bounded.
+#[tokio::test]
+async fn decline_is_refused_after_a_grant_from_another_node_or_oversized() {
+    use axum::http::StatusCode;
+    let (f, attempt, pool) = setup().await;
+    let router = aq_server::build_worker_router(f.state.clone());
+    let other =
+        common::profiled::fixture_on(f.db.clone(), Some((f.actor, f.selection.lineage.clone())))
+            .await;
+    let decline = |error: &str| json!({"attempt_id": attempt, "stage": "launch", "error": error});
+    let (status, _) = decline_call(&router, &other.credential, decline("not mine")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = decline_call(&router, &f.credential, decline(&"x".repeat(1025))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let mut hot = preparing_hot(&f);
+    for granted in [false, true] {
+        if granted {
+            hot.status = Status::Granted;
+            hot.execution_deadline_ms = Some(NOW + 60000);
+            hot.grant = Some(aq_session_protocol::ProfiledGrant {
+                binding: f.profiled.offer.binding.clone(),
+                grant_id: Uuid::new_v4(),
+                expires_at_ms: NOW + 1,
+            });
+        }
+        sqlx::query("UPDATE profiled_authority_hot SET state=$2 WHERE attempt_id=$1")
+            .bind(attempt)
+            .bind(json!(hot))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let (status, _) = decline_call(&router, &f.credential, decline("too late")).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let records: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM profiled_never_granted_closures WHERE attempt_id=$1",
+    )
+    .bind(attempt)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(records, 0);
+}

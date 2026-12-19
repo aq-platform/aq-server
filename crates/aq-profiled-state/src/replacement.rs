@@ -72,8 +72,8 @@ pub struct Prior {
     /// An owner_stop or service_stop handoff (spec 0007 Q1): not charged to
     /// any lineage budget.
     pub exempt: bool,
-    /// Server receipt time of the current, verified worker interruption report.
-    pub platform_interrupted_at_ms: Option<u64>,
+    /// Server receipt time of the current report, when it is a launch failure (no agent turn).
+    pub launch_failed_at_ms: Option<u64>,
     /// Offered before the owner's latest override of a budget hold: the budget started again
     /// after it, so the attempt is charged to nothing (and uses up no exemption).
     pub forgiven: bool,
@@ -146,20 +146,20 @@ fn failed(prior: &Prior, now: u64) -> bool {
 fn uncharged(ordered: &[&Prior], limits: &Limits) -> Vec<bool> {
     let exempt = ordered
         .iter()
-        .map(|p| p.exempt && !p.forgiven && !p.uncharged_platform_failure());
+        .map(|p| p.exempt && !p.forgiven && !p.uncharged_launch_failure());
     let capped = aq_machine_control::cap_exempt(exempt, limits.max_uncharged_continuations);
     (ordered.iter().zip(capped))
-        .map(|(p, exempt)| p.forgiven || p.uncharged_platform_failure() || exempt)
+        .map(|(p, exempt)| p.forgiven || p.uncharged_launch_failure() || exempt)
         .collect()
 }
 
 impl Prior {
-    fn uncharged_platform_failure(&self) -> bool {
-        self.proven_nonstart() || self.platform_interrupted()
+    fn uncharged_launch_failure(&self) -> bool {
+        self.proven_nonstart() || self.launch_failed()
     }
 
-    fn platform_interrupted(&self) -> bool {
-        self.platform_interrupted_at_ms.is_some()
+    fn launch_failed(&self) -> bool {
+        self.launch_failed_at_ms.is_some()
     }
 
     /// The closure settlement owner writes this state only after verifying the
@@ -178,7 +178,7 @@ fn launch_stop_receipt(receipt: &ArtifactRef) -> bool {
 pub const LAUNCH_BACKOFF: &str = "launch_retry_backoff";
 
 /// The first verified worker failure can continue right away. Repeated nonstarts
-/// wait from claim release. Repeated stopped interruptions wait from the receipt
+/// wait from claim release. Repeated launch failures wait from the receipt
 /// of the original result, including when the scheduler can release and offer in one poll.
 pub fn launch_retry_after(priors: &[Prior], backoff: LaunchRetryBackoff) -> Option<(Uuid, u64)> {
     let mut ordered = priors.iter().collect::<Vec<_>>();
@@ -191,17 +191,17 @@ fn launch_retry_after_ordered(
     backoff: LaunchRetryBackoff,
 ) -> Option<(Uuid, u64)> {
     let last = ordered.last()?;
-    let (anchor, same_kind): (u64, fn(&Prior) -> bool) =
-        if let Some(at) = last.platform_interrupted_at_ms {
-            last.verify_settlement().ok()?;
-            last.receipts().ok()?;
-            (at, Prior::platform_interrupted)
-        } else {
-            if last.holds_task {
-                return None;
-            }
-            (last.released_at_ms?, Prior::proven_nonstart)
-        };
+    let (anchor, same_kind): (u64, fn(&Prior) -> bool) = if let Some(at) = last.launch_failed_at_ms
+    {
+        last.verify_settlement().ok()?;
+        last.receipts().ok()?;
+        (at, Prior::launch_failed)
+    } else {
+        if last.holds_task {
+            return None;
+        }
+        (last.released_at_ms?, Prior::proven_nonstart)
+    };
     let consecutive = ordered
         .iter()
         .rev()
@@ -491,7 +491,7 @@ mod tests {
             cancelled_settled: false,
             completion: None,
             exempt: false,
-            platform_interrupted_at_ms: None,
+            launch_failed_at_ms: None,
             forgiven: false,
         }
     }
@@ -639,11 +639,11 @@ mod tests {
     }
 
     #[test]
-    fn repeated_platform_interruptions_wait_before_same_poll_release() {
+    fn repeated_launch_failures_wait_before_same_poll_release() {
         let mut first = released(failed_prior(1_000));
-        first.platform_interrupted_at_ms = Some(1_500);
+        first.launch_failed_at_ms = Some(1_500);
         let mut second = failed_prior(3_000);
-        second.platform_interrupted_at_ms = Some(3_500);
+        second.launch_failed_at_ms = Some(3_500);
         let limits = budget();
         let history = [first, second];
         let next = 3_500 + limits.launch_retry_backoff.initial_delay_ms;
@@ -664,9 +664,9 @@ mod tests {
     }
 
     #[test]
-    fn a_platform_interruption_spends_neither_repair_nor_handoff_allowance() {
+    fn a_launch_failure_spends_neither_repair_nor_handoff_allowance() {
         let mut interrupted = released(failed_prior(1_000));
-        interrupted.platform_interrupted_at_ms = Some(1_500);
+        interrupted.launch_failed_at_ms = Some(1_500);
         interrupted.exempt = true;
         let mut owner_stop = released(failed_prior(2_000));
         owner_stop.exempt = true;

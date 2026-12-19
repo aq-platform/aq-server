@@ -13,7 +13,7 @@ use crate::{AppState, error::AppError, profiled_execution::results};
 use aq_admission::transport::ProcessOutcome;
 use aq_delivery::git_grant::{cancelled_retry_report, held_report, is_retry_report};
 use aq_machine_control::failed_checkpoint::Gap;
-use aq_playbook_domain::delivery_decisions::{Settled, record_platform_return};
+use aq_playbook_domain::delivery_decisions::Settled;
 use aq_profiled_state::default_policy::{self as policy, Acceptance, Delivery, Verdict};
 use aq_profiled_state::graph_completion::{
     self, GRAPH_PERMISSION, RECEIPT_CONFLICT, VERSION_CONFLICT, terminal_conflict,
@@ -329,7 +329,7 @@ async fn locked_identity(
 }
 
 /// Prove retained source and quiescent effects before replacement can release
-/// the claim, including after a verified platform interruption or a delivery hold.
+/// the claim, including after a launch failure or a delivery hold.
 pub async fn record_replacement_facts(
     state: &AppState,
     report_id: Uuid,
@@ -558,7 +558,7 @@ async fn replacement_facts(
         .as_ref()
         .map(status)
         .transpose()?;
-    let platform_retry = r.report.platform_interrupted()
+    let launch_failed = r.launch_failed
         && !view.revoked
         && view.cancellation_id.is_none()
         && settlement
@@ -579,8 +579,7 @@ async fn replacement_facts(
         None => false,
     };
     // Only a retry without an existing settlement can introduce new rework evidence.
-    let operation =
-        owner_operation.filter(|_| !reworked && !platform_retry && settlement.is_none());
+    let operation = owner_operation.filter(|_| !reworked && !launch_failed && settlement.is_none());
     let publication_retry = match operation {
         Some(op) => publication_retry::evidence(&mut tx, &r, op).await?,
         None => None,
@@ -601,7 +600,7 @@ async fn replacement_facts(
     };
     let cancelled_report = view.cancellation_id.is_some() && view.stopped;
     if !(reworked
-        || platform_retry
+        || launch_failed
         || cancelled_report
         || publication_retry.is_some()
         || checkpoint_retry.is_some())
@@ -623,7 +622,7 @@ async fn replacement_facts(
     if !owner_retry
         && reworked
         && settlement.is_none()
-        && !platform_retry
+        && !launch_failed
         && !view.revoked
         && view.cancellation_id.is_none()
         && matches!(hot.retention, Retention::Pending)
@@ -641,11 +640,11 @@ async fn replacement_facts(
         _ => gap,
     };
     if facts.source_retained && facts.effects_quiescent {
-        // These proofs are mutually exclusive. Only platform retries also return
-        // the report to delivery, including when the rework was already recorded.
-        let retry = if platform_retry {
-            let evidence = json!({"policy_actor":ACTOR,"decided_by":"platform_retry","report":r.receipt_artifact});
-            Some((aq_machine_control::platform_retry::REASON, evidence))
+        // These proofs are mutually exclusive. A launch failure never reaches
+        // delivery: this settlement alone lets its task be offered again.
+        let retry = if launch_failed {
+            let evidence = json!({"policy_actor":ACTOR,"decided_by":"launch_failed","report":r.receipt_artifact});
+            Some((aq_machine_control::launch_failure::REASON, evidence))
         } else if let Some(evidence) = publication_retry {
             Some((publication_retry::REASON, evidence))
         } else {
@@ -659,12 +658,8 @@ async fn replacement_facts(
             )
             .await
             .map_err(db)?;
-            if !platform_retry {
+            if !launch_failed {
                 recorded.ok_or(AppError::Internal)?;
-            } else if has_delivery_grant(&mut *tx, attempt).await? {
-                record_platform_return(&mut tx, task, report_id, time)
-                    .await
-                    .map_err(|_| AppError::Internal)?;
             }
         }
     }
@@ -718,6 +713,15 @@ async fn retain_replacement_source_locked(
             )?,
         };
         return Ok(true);
+    }
+    // A launch failure changed nothing: its own input export is its source, as
+    // for a launch that never started.
+    if r.launch_failed {
+        use crate::profiled_execution::closure::settlement::source_receipt_locked;
+        if let Ok(receipt) = source_receipt_locked(tx, attempt).await {
+            hot.retention = Retention::Retained { receipt };
+            return Ok(true);
+        }
     }
     Ok(false)
 }
@@ -1190,7 +1194,7 @@ async fn playbook_locked<'a>(
         .await
         .map_err(db)?;
     let fenced = r.is_current_report_head
-        && !r.report.platform_interrupted()
+        && !r.launch_failed
         && v.holds_task
         && v.stopped
         && hot.stop.known_stopped()
@@ -1226,7 +1230,7 @@ pub(crate) async fn require_squash_eligible(
     let refused = |reason| {
         crate::error::AppError::Conflict(format!("verified squash settlement refused: {reason}"))
     };
-    if !outcome_acceptable(r.report.outcome) || r.report.platform_interrupted() {
+    if !outcome_acceptable(r.report.outcome) || r.launch_failed {
         return Err(refused(
             aq_playbook_domain::delivery_decisions::NOT_DELIVERABLE,
         ));

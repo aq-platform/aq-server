@@ -738,6 +738,7 @@ async fn exercise_same_boot_renewal(
         200
     );
     let report = aq_admission::transport::ResultReport {
+        agent_turns: None,
         schema_version: 1,
         operation_id: Uuid::new_v4(),
         report_id: Uuid::new_v4(),
@@ -1531,6 +1532,7 @@ async fn exercise_ended_readoption(
         "readoption replay and stopped retry extend no authority"
     );
     let report = aq_admission::transport::ResultReport {
+        agent_turns: None,
         schema_version: 1,
         operation_id: Uuid::new_v4(),
         report_id: Uuid::new_v4(),

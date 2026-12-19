@@ -113,7 +113,6 @@ pub fn worker_routes(state: AppState) -> Router<AppState> {
         .merge(
             Router::new()
                 .route("/v2/worker/poll", post(poll))
-                .route("/v2/worker/decline", post(decline))
                 .route("/v2/worker/renew", post(renew))
                 .route("/v2/worker/observe", post(observe))
                 .route("/v2/worker/directive-ack", post(directive_ack))
@@ -244,7 +243,6 @@ timed_handler!(
     ReconcileResponse,
     execution_reconcile
 );
-handler!(decline, DeclineRequest, Ack, execution_decline);
 handler!(observe, Observation, Ack, execution_observe);
 handler!(directive_ack, DirectiveAck, Ack, execution_directive_ack);
 
