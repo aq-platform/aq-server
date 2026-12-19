@@ -124,3 +124,105 @@ LABEL org.opencontainers.image.title="aq-worker-synthetic-runtime" \
       io.agent-q.state-format="${AQ_STATE_FORMAT}" \
       io.agent-q.fixture="synthetic-runtime"
 COPY --from=synthetic-build /out-synthetic/aq-worker /out-synthetic/aq-fixture-agent /usr/local/bin/
+
+# CI-only managed checkpoint test runtime and template (Git workspaces X7a).
+# Never pushed; scripts/checkpoint-runtime.py builds, launches and removes them
+# (docs/operations/checkpoint-runtime.md). These stages come after every
+# product target, so building `worker` or `synthetic-runtime` never reaches them.
+# The worker source archive is verified again before any member is used.
+FROM debian:bookworm-slim@sha256:99c0b25c46d0214d5a2091092e7908907dcaecd6a962cde0ac700acee222b6f3 AS checkpoint-inputs
+ARG AQ_SOURCE_REVISION
+ARG AQ_WORKER_ARCHIVE_SHA256
+WORKDIR /candidate
+COPY vendor/aq-worker-source.tar.gz vendor/worker-candidate.sha256 vendor/worker-candidate.json ./
+RUN sha256sum --check worker-candidate.sha256 \
+    && test "$AQ_WORKER_ARCHIVE_SHA256" = "$(cut -d ' ' -f 1 worker-candidate.sha256)" \
+    && test -n "$AQ_SOURCE_REVISION" \
+    && grep -F "\"source_revision\": \"$AQ_SOURCE_REVISION\"" worker-candidate.json \
+    && mkdir /source /inputs \
+    && tar -xzf aq-worker-source.tar.gz -C /source \
+       tools/qualification/qualify-managed-checkpoints.py tools/qualification/managed_checkpoint_agent.py \
+       tools/qualification/tests/test_managed_checkpoints.py \
+       packaging/tmux/tmux-3.4-vs16-padding.patch packaging/native-runtime/pins.json \
+    && echo '2d87c9026274d8d024114eea34524c9edab7d7e1f640c852d98a38e6cd4dabf4  /source/packaging/tmux/tmux-3.4-vs16-padding.patch' | sha256sum -c - \
+    && mv /source/tools/qualification /inputs/qualification \
+    && mv /source/packaging/tmux/tmux-3.4-vs16-padding.patch /source/packaging/native-runtime/pins.json /inputs/ \
+    && rm -rf /source
+
+# tmux 3.4 with the worker source's pinned VS16 padding patch, as its native
+# runtime and sandbox OS build it. libevent is static so the same binary runs in
+# the runtime and in the template.
+FROM rust:1.96.1-bookworm@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663 AS checkpoint-tmux
+RUN apt-get update && apt-get install -y --no-install-recommends libevent-dev libncurses-dev pkg-config bison patch \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=checkpoint-inputs /inputs/tmux-3.4-vs16-padding.patch /tmp/tmux.patch
+RUN curl -fsSL --proto '=https' --tlsv1.2 -o /tmp/tmux.tar.gz 'https://github.com/tmux/tmux/releases/download/3.4/tmux-3.4.tar.gz' \
+    && echo '551ab8dea0bf505c0ad6b7bb35ef567cdde0ccb84357df142c254f35a23e19aa  /tmp/tmux.tar.gz' | sha256sum -c - \
+    && echo '2d87c9026274d8d024114eea34524c9edab7d7e1f640c852d98a38e6cd4dabf4  /tmp/tmux.patch' | sha256sum -c - \
+    && mkdir /tmux && tar -xzf /tmp/tmux.tar.gz -C /tmux --strip-components=1 \
+    && patch -d /tmux -p1 --forward --fuzz=0 < /tmp/tmux.patch
+WORKDIR /tmux
+RUN ./configure --prefix=/opt/tmux LIBEVENT_CORE_CFLAGS=-I/usr/include \
+        LIBEVENT_CORE_LIBS=/usr/lib/x86_64-linux-gnu/libevent_core.a \
+    && make -j4 && make install \
+    && ! ldd /opt/tmux/bin/tmux | grep libevent \
+    && test "$(/opt/tmux/bin/tmux -V)" = 'tmux 3.4'
+
+# The native worker and its companions from the same verified revision, built
+# as packaging/native-runtime/Dockerfile builds them, reusing the build stage's
+# extracted source and digest-keyed target cache.
+FROM build AS checkpoint-build
+ARG AQ_WORKER_ARCHIVE_SHA256
+ARG CARGO_PROFILE=release
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=aq-worker-${AQ_WORKER_ARCHIVE_SHA256},sharing=locked,target=/build/target \
+    case "$CARGO_PROFILE" in release) set --;; ci-image) set -- --config 'profile.ci-image.inherits="release"' --config profile.ci-image.lto=false --config profile.ci-image.opt-level=0 --config 'profile.ci-image.package."*".opt-level=1' --config profile.ci-image.codegen-units=16;; *) echo "unsupported CARGO_PROFILE=$CARGO_PROFILE" >&2; exit 1;; esac \
+    && cargo build --locked "$@" --profile "$CARGO_PROFILE" --features aq-worker/project_environments \
+       -p aq-worker --bin aq-worker -p aq-session-host --bin aq-session-host -p aq-agent-client --bin aq-agent \
+    && mkdir /out-checkpoint \
+    && cp "target/$CARGO_PROFILE/aq-worker" "target/$CARGO_PROFILE/aq-session-host" "target/$CARGO_PROFILE/aq-agent" /out-checkpoint/
+
+# The runtime: worker-base (pinned aq-git, Git and Git LFS) plus the native
+# worker, session host, agent client, patched tmux and the deterministic fixture.
+FROM worker-base AS checkpoint-runtime
+ARG AQ_SOURCE_REVISION
+ARG AQ_VERSION
+USER 0:0
+RUN apt-get update && apt-get install -y --no-install-recommends bash curl libtinfo6 ncurses-term procps python3 tini \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /opt/aq-checkpoint
+COPY --from=checkpoint-build /out-checkpoint/aq-worker /out-checkpoint/aq-session-host /out-checkpoint/aq-agent /usr/local/bin/
+COPY --from=checkpoint-tmux /opt/tmux/bin/tmux /usr/local/bin/tmux
+COPY --from=checkpoint-inputs /inputs/qualification /opt/aq-checkpoint/qualification
+COPY --from=checkpoint-inputs /inputs/pins.json /usr/share/agent-q/checkpoint-native-pins.json
+COPY --from=checkpoint-inputs /inputs/tmux-3.4-vs16-padding.patch /usr/share/agent-q/checkpoint-tmux.patch
+COPY scripts/checkpoint-runtime-probe.py /usr/local/lib/aq-checkpoint-runtime-probe.py
+RUN ln -s /usr/local/bin/tmux /usr/bin/tmux \
+    && chmod -R a+rX,go-w /opt/aq-checkpoint \
+    && python3 -I -B /usr/local/lib/aq-checkpoint-runtime-probe.py record
+LABEL org.opencontainers.image.title="aq-worker-checkpoint-runtime" \
+      org.opencontainers.image.revision="${AQ_SOURCE_REVISION}" \
+      org.opencontainers.image.version="${AQ_VERSION}" \
+      io.agent-q.fixture="checkpoint-runtime"
+USER 10001:10001
+ENTRYPOINT ["/usr/bin/tini", "--", "aq-worker"]
+CMD ["--help"]
+
+# The matching Docker-local template: Bash, /usr/bin/python3, curl and the
+# patched tmux, with the deterministic Claude-shaped program as Claude Code.
+FROM debian:bookworm-slim@sha256:99c0b25c46d0214d5a2091092e7908907dcaecd6a962cde0ac700acee222b6f3 AS checkpoint-template
+RUN apt-get update && apt-get install -y --no-install-recommends bash ca-certificates curl libtinfo6 ncurses-term python3 \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 runner && useradd --uid 10001 --gid runner --create-home --shell /bin/bash runner \
+    && groupadd --gid 10002 agent && useradd --uid 10002 --gid agent --create-home --shell /bin/bash agent \
+    && mkdir -p /opt/aq/bin /usr/share/aq-sandbox
+COPY --from=checkpoint-tmux /opt/tmux/bin/tmux /usr/local/bin/tmux
+COPY --from=checkpoint-inputs --chmod=755 /inputs/qualification/managed_checkpoint_agent.py /opt/aq/bin/claude
+RUN test "$(/opt/aq/bin/claude --version)" = '2.1.318 (deterministic AQ qualification fixture)' \
+    && test "$(tmux -V)" = 'tmux 3.4' && bash --version >/dev/null && curl --version >/dev/null \
+    && /usr/bin/python3 --version \
+    && sha256sum /opt/aq/bin/claude /usr/local/bin/tmux > /usr/share/aq-sandbox/checkpoint-template.sha256
+LABEL org.opencontainers.image.title="aq-checkpoint-template" \
+      io.agent-q.fixture="checkpoint-template"
+ENV PATH="/opt/aq/bin:/usr/local/bin:/usr/bin:/bin" LANG=C.UTF-8 TERM=xterm-256color
+WORKDIR /workspace
