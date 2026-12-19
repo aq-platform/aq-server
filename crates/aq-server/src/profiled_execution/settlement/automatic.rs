@@ -343,6 +343,12 @@ pub async fn record_replacement_facts(
 /// its effects' quiescence, so `attempt.show` does not keep reporting them
 /// pending and unknown. Facts only: nothing is released, decided or retried
 /// here, and an unfinished effect ledger leaves the effects unknown.
+///
+/// Task a36fb034: an accepted exact-binding receipt recovery whose delivered
+/// handoff names this current report (`already_complete` included) is the same
+/// trigger while delivery is still pending. Without it the stopped attempt kept
+/// its source pending: no other owner records facts for a result in delivery.
+/// Nothing is replayed; source custody comes only from central Git evidence.
 pub(crate) async fn record_delivered_facts(
     state: &AppState,
     report_id: Uuid,
@@ -360,7 +366,18 @@ pub(crate) async fn record_delivered_facts(
     .map_err(db)?;
     let attempt = r.report.binding.attempt_id;
     let hot = lock_hot_state(&mut tx, attempt).await.map_err(db)?;
-    let facts = if confirmed && r.is_current_report_head && hot.stop.known_stopped() {
+    let recovered = !confirmed
+        && !aq_manual_sessions::receipt_recovery::delivered_handoffs(
+            &mut tx,
+            None,
+            1,
+            Some(report_id),
+        )
+        .await
+        .map_err(db)?
+        .is_empty();
+    let facts = if (confirmed || recovered) && r.is_current_report_head && hot.stop.known_stopped()
+    {
         let mut facts = refresh_stopped_facts_locked(&mut tx, &r).await?;
         if !facts.source_retained
             && let Some(merge) = deliverable::merged_locked(&mut tx, &r).await?
@@ -384,7 +401,12 @@ pub(crate) async fn delivered_without_facts(
     after: Option<Uuid>,
     limit: i64,
 ) -> Result<Vec<Uuid>> {
-    sqlx::query_scalar(
+    let mut conn = state.store.pool.acquire().await.map_err(db)?;
+    let recovered =
+        aq_manual_sessions::receipt_recovery::delivered_handoffs(&mut conn, after, limit, None)
+            .await
+            .map_err(db)?;
+    let confirmed: Vec<Uuid> = sqlx::query_scalar(
         "SELECT s.report_id FROM profiled_auto_settlements s
          JOIN profiled_result_heads h USING(attempt_id,report_id)
          JOIN profiled_authority_hot a USING(attempt_id)
@@ -396,9 +418,15 @@ pub(crate) async fn delivered_without_facts(
     )
     .bind(after)
     .bind(limit)
-    .fetch_all(&state.store.pool)
+    .fetch_all(&mut *conn)
     .await
-    .map_err(db)
+    .map_err(db)?;
+    // One keyset cursor over both triggers: the smallest reports first.
+    let mut reports = [confirmed, recovered].concat();
+    reports.sort_unstable();
+    reports.dedup();
+    reports.truncate(usize::try_from(limit).unwrap_or(0));
+    Ok(reports)
 }
 
 pub(crate) async fn refresh_stopped_facts_locked(
