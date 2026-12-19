@@ -81,6 +81,8 @@ jobs:
         run: |
           python3 scripts/test-git-candidate.py
           python3 scripts/test-git-image-checks.py
+      - name: Two-worker recovery driver tests (recorded backend; not image results)
+        run: python3 scripts/test-handoff-smoke.py
       - name: Verify the pinned dashboard release and server image wiring
         run: |
           python3 scripts/check-dashboard-candidate.py
