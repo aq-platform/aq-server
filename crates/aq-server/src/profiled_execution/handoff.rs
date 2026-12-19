@@ -2,7 +2,9 @@
 //! `attempt_handoffs` row) starts from the predecessor's saved work. The saved
 //! checkpoint becomes an aq-git candidate on the predecessor's admitted base;
 //! the successor gets a fresh export of that commit, never the predecessor's
-//! export. The handoff note goes on the task thread once.
+//! export. The handoff note goes on the task thread once. Until that candidate
+//! is ready the task is held with a recorded reason; the successor never falls
+//! back to the original base.
 use super::{replacement::Replacement, results::RecordedResult};
 use crate::{
     AppState,
@@ -12,6 +14,7 @@ use crate::{
     error::AppError,
 };
 use aq_machine_control::HandoffRow;
+use aq_role_settings::refusals::OfferRefusal;
 use aq_task_comments::{Author, Thread};
 use aq_worker_protocol::{ObjectAlgorithm, ObjectId};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,6 +32,11 @@ fn internal<E>(_: E) -> AppError {
 pub use aq_machine_control::handoff_candidate_operation as candidate_operation;
 
 /// `None` keeps the replacement's old behaviour (the predecessor's export).
+/// A handoff whose candidate is not ready is held: the task is refused with a
+/// recorded [`OfferRefusal::HandoffCandidateNotReady`] (the offer path's
+/// `offer_refused` conflict), so no attempt starts from the original base. A
+/// later poll rebuilds the same candidate operation and starts the successor
+/// from it once it is ready.
 pub async fn successor_base(
     state: &AppState,
     task: Uuid,
@@ -42,15 +50,20 @@ pub async fn successor_base(
         warn_missing_delivery(predecessor);
         return Ok(None);
     };
-    let Some(saved) = saved_source(state, task, predecessor).await? else {
-        return Ok(None);
+    let saved = match saved_source(state, task, predecessor).await? {
+        Ok(saved) => saved,
+        Err((why, project)) => return Err(hold(state, (task, project), predecessor, why).await),
     };
     let operation = candidate_operation(predecessor);
     let request = saved
         .candidate_request(&delivery, predecessor, operation)
         .await?;
-    let Some(oid) = ready_candidate(&delivery, request, predecessor).await else {
-        return Ok(None);
+    let oid = match ready_candidate(&delivery, request, predecessor).await {
+        Ok(oid) => oid,
+        Err(why) => {
+            let project = Some(saved.record.spec.source.project_id);
+            return Err(hold(state, (task, project), predecessor, why).await);
+        }
     };
     let note = handoff_note(state, &saved.record, predecessor, row).await;
     let mut conn = state.store.pool.acquire().await.map_err(internal)?;
@@ -64,11 +77,83 @@ pub async fn successor_base(
         },
     )
     .await?;
+    drop(conn);
+    release_hold(state, task).await;
     Ok(Some(HandoffBase {
         oid,
         retention_handle: operation,
         predecessor,
     }))
+}
+
+/// Why a handoff candidate is not ready: a server reason code, who acts on
+/// it and what happens next. Never worker text.
+#[derive(Debug)]
+struct NotReady {
+    reason: &'static str,
+    service: &'static str,
+    action: String,
+}
+impl NotReady {
+    fn new(reason: &'static str, service: &'static str, action: impl Into<String>) -> Self {
+        Self {
+            reason,
+            service,
+            action: action.into(),
+        }
+    }
+}
+const START_OVER: &str = "If the saved work cannot be recovered, cancel this task and create a new one to start from the current source.";
+
+/// Record the hold for the task's work read and refuse this offer of it. The
+/// project is the recorded result's, else the predecessor's offer's.
+async fn hold(
+    state: &AppState,
+    (task, project): (Uuid, Option<Uuid>),
+    predecessor: Uuid,
+    why: NotReady,
+) -> AppError {
+    tracing::warn!(%task, %predecessor, reason = why.reason, "handoff candidate not ready; the successor is held");
+    let refusal = OfferRefusal::HandoffCandidateNotReady {
+        predecessor,
+        reason: why.reason.into(),
+        service: why.service.into(),
+        action: why.action,
+    };
+    let project = match project {
+        Some(project) => Some(project),
+        None => sqlx::query_scalar(
+            "SELECT (state#>>'{offer,manifest,bindings,project_id}')::UUID FROM execution_attempts
+             WHERE attempt_id=$1 AND task_id=$2",
+        )
+        .bind(predecessor)
+        .bind(task)
+        .fetch_optional(&state.store.pool)
+        .await
+        .ok()
+        .flatten(),
+    };
+    match project {
+        Some(project) => crate::role_settings::offer_refused(state, task, project, &refusal).await,
+        None => AppError::Conflict(refusal.refusal()),
+    }
+}
+
+/// The candidate is ready: the task's handoff hold no longer applies. A
+/// failure only logs; publication of the successor's offer clears it too.
+async fn release_hold(state: &AppState, task: Uuid) {
+    if !crate::role_settings::tables(state) {
+        return;
+    }
+    let cleared = sqlx::query(
+        "DELETE FROM task_offer_refusals WHERE task_id=$1 AND refusal->>'code'='handoff_candidate_not_ready'",
+    )
+    .bind(task)
+    .execute(&state.store.pool)
+    .await;
+    if let Err(error) = cleared {
+        tracing::warn!(%task, %error, "handoff hold not cleared");
+    }
 }
 
 async fn predecessor_handoff(
@@ -102,7 +187,7 @@ async fn saved_source(
     state: &AppState,
     task: Uuid,
     predecessor: Uuid,
-) -> Result<Option<SavedSource>, AppError> {
+) -> Result<Result<SavedSource, (NotReady, Option<Uuid>)>, AppError> {
     let pool = &state.store.pool;
     let report: Option<Uuid> =
         sqlx::query_scalar("SELECT report_id FROM profiled_result_heads WHERE attempt_id=$1")
@@ -111,7 +196,14 @@ async fn saved_source(
             .await
             .map_err(internal)?;
     let Some(report) = report else {
-        return Ok(None);
+        let why = NotReady::new(
+            "predecessor_result_missing",
+            "aq-worker",
+            format!(
+                "The predecessor's worker records its result with the saved checkpoint. {START_OVER}"
+            ),
+        );
+        return Ok(Err((why, None)));
     };
     let mut tx = pool.begin().await.map_err(internal)?;
     let record = super::results::load_locked(state, &mut tx, report).await?;
@@ -119,11 +211,29 @@ async fn saved_source(
         .await?
         .map(|(operation, _)| operation);
     tx.rollback().await.map_err(internal)?;
-    let (Some(source), true) = (source, record.spec.task.task_id == task) else {
-        tracing::warn!(%predecessor, "handoff has no confirmed saved source; using the original base");
-        return Ok(None);
+    let project = Some(record.spec.source.project_id);
+    if record.spec.task.task_id != task {
+        let why = NotReady::new(
+            "saved_source_task_mismatch",
+            "aq-server",
+            format!(
+                "The predecessor's recorded result names another task; ask the AQ operator to check it. {START_OVER}"
+            ),
+        );
+        // Not that task's project: the predecessor's offer names the task's.
+        return Ok(Err((why, None)));
+    }
+    let Some(source) = source else {
+        let why = NotReady::new(
+            "saved_source_unconfirmed",
+            "aq-worker checkpoint upload and aq-git source retention",
+            format!(
+                "The worker uploads the saved checkpoint and AQ confirms its central retention. {START_OVER}"
+            ),
+        );
+        return Ok(Err((why, project)));
     };
-    Ok(Some(SavedSource { record, source }))
+    Ok(Ok(SavedSource { record, source }))
 }
 
 impl SavedSource {
@@ -177,7 +287,7 @@ async fn ready_candidate(
     delivery: &DeliveryService,
     request: CandidateRequest,
     predecessor: Uuid,
-) -> Option<String> {
+) -> Result<String, NotReady> {
     let operation = request.context.operation_id;
     let outcome = delivery.create_candidate(request).await.map(|r| r.outcome);
     let ready = match &outcome {
@@ -186,11 +296,44 @@ async fn ready_candidate(
         }
         _ => None,
     };
-    if ready.is_none() {
-        let outcome = outcome.map(|o| o.map(|c| (c.state, c.conflict_step)));
-        tracing::warn!(%predecessor, ?outcome, "handoff candidate not ready; using the original base");
+    if let Some(oid) = ready {
+        return Ok(oid);
     }
-    ready
+    let shown = outcome
+        .as_ref()
+        .map(|o| o.as_ref().map(|c| (&c.state, c.conflict_step)));
+    tracing::warn!(%predecessor, outcome = ?shown, "handoff candidate not ready");
+    Err(match outcome {
+        Err(_) => NotReady::new(
+            "candidate_service_unavailable",
+            "aq-git",
+            format!(
+                "Restore the central aq-git service; AQ then replays candidate operation {operation}."
+            ),
+        ),
+        Ok(Err(_)) => NotReady::new(
+            "candidate_refused",
+            "aq-git",
+            format!("Check aq-git's refusal of candidate operation {operation}. {START_OVER}"),
+        ),
+        Ok(Ok(c)) if c.state == CandidateState::Conflicted => NotReady::new(
+            "candidate_conflicted",
+            "project owner",
+            format!(
+                "The saved work conflicts with its admitted base{} in candidate operation {operation}. {START_OVER}",
+                c.conflict_step
+                    .map(|step| format!(" at step {step}"))
+                    .unwrap_or_default()
+            ),
+        ),
+        Ok(Ok(_)) => NotReady::new(
+            "candidate_receipt_invalid",
+            "aq-git",
+            format!(
+                "Ask the AQ operator to check the receipt of candidate operation {operation}. {START_OVER}"
+            ),
+        ),
+    })
 }
 
 async fn handoff_note(

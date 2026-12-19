@@ -1804,7 +1804,19 @@ async fn offers(
                 .await?;
         let handoff = match &replacement {
             Some(r) => {
-                on_heap(|| super::super::handoff::successor_base(state, task.task_id, r)).await?
+                match on_heap(|| super::super::handoff::successor_base(state, task.task_id, r))
+                    .await
+                {
+                    // The handoff candidate is not ready: the task is held with
+                    // its recorded reason and nothing starts from the original
+                    // base. A later poll resumes the same candidate.
+                    Err(AppError::Conflict(reason)) if not_offered(&reason) => {
+                        diagnostics.record(Some(task.task_id), "handoff_candidate_not_ready");
+                        skipped.insert(task.task_id);
+                        continue;
+                    }
+                    handoff => handoff?,
+                }
             }
             None => None,
         };
