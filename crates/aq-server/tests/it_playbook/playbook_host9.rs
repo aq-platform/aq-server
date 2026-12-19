@@ -3087,6 +3087,8 @@ mod delivery {
                 result.output["project_facts"]["renumber_migrations"],
                 json!(false)
             );
+            assert_eq!(result.output["project_facts"]["max_returns"], json!(3));
+            assert_eq!(result.output["project_facts"]["max_check_runs"], json!(5));
             // The same namespace/grant serves both projects; a historical
             // read still returns exactly its original output shape.
             assert!(h.read(task).await.output.get("project_facts").is_none());

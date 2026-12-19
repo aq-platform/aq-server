@@ -15,7 +15,10 @@ fn catalog_defaults_and_scope_access() {
         json!(false),
         json!(3),
         json!(3),
+        json!(3),
+        json!(5),
     ];
+    assert_eq!(PATTERNS.len(), defaults.len());
     for (pattern, default) in PATTERNS.iter().zip(defaults) {
         assert_eq!(default_value(pattern), default);
         let key = pattern.base(pattern.project_scoped().then_some(project));
@@ -59,6 +62,15 @@ fn required_checks_states_and_validation() {
         assert!(!validate_value(&PATTERNS[6], &bad));
     }
     assert!(validate_value(&PATTERNS[6], &json!(0)));
+    for limit in &PATTERNS[8..] {
+        assert!(limit.key.ends_with("max_returns") || limit.key.ends_with("max_check_runs"));
+        for good in [json!(0), json!(1), json!(7)] {
+            assert!(validate_value(limit, &good), "{}", limit.key);
+        }
+        for bad in [json!(-1), json!(1.5), json!("3"), Value::Null] {
+            assert!(!validate_value(limit, &bad), "{}", limit.key);
+        }
+    }
     assert!(!validate_value(&PATTERNS[5], &json!("false")));
 }
 
@@ -119,11 +131,11 @@ fn one_playbook_reads_two_projects_check_names() {
     run_shared_playbook(&[
         (
             Uuid::from_u128(1),
-            json!({"project_id":Uuid::from_u128(1),"required_checks":["correctness"],"renumber_migrations":false,"repository":"org/repo-a"}),
+            json!({"project_id":Uuid::from_u128(1),"required_checks":["correctness"],"renumber_migrations":false,"repository":"org/repo-a","max_returns":3,"max_check_runs":5}),
         ),
         (
             Uuid::from_u128(2),
-            json!({"project_id":Uuid::from_u128(2),"required_checks":["check","deployment"],"renumber_migrations":true,"repository":"org/repo-b"}),
+            json!({"project_id":Uuid::from_u128(2),"required_checks":["check","deployment"],"renumber_migrations":true,"repository":"org/repo-b","max_returns":0,"max_check_runs":1}),
         ),
     ]);
 }

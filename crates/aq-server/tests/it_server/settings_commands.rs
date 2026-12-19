@@ -646,6 +646,16 @@ async fn scoped_playbook_dashboard_settings_use_one_revision_per_key() {
             Value::Null,
             Some(json!([])),
         ),
+        (
+            format!("{prefix}.delivery.max_returns"),
+            json!(3),
+            Some(json!(0)),
+        ),
+        (
+            format!("{prefix}.delivery.max_check_runs"),
+            json!(5),
+            Some(json!(2)),
+        ),
     ] {
         let read = format!("{path}?key={key}");
         let (status, current) = f.request(None, "GET", &read, Value::Null).await;
