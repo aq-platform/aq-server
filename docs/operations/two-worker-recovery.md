@@ -63,3 +63,33 @@ from the vendored worker candidate. The product `Dockerfile.worker` ships only
 Until such a runtime is packaged, the image backend refuses in preflight. It
 names each missing prerequisite and is not registered as a CI job. CI runs
 only the driver tests, which are not image results.
+
+### Path to a deterministic native runtime
+
+The pinned worker source (`vendor/worker-candidate.json`, aq-worker
+`d7e5762b`) already provides a deterministic agent path. A worker-source change
+is not needed for it:
+
+- Building `aq-worker` with `--features test-support` adds
+  `run-native --development-loopback --development-provider http://127.0.0.1:PORT/`
+  (`crates/aq-worker/src/bin/aq-worker/native_fixture.rs`). Real Codex then
+  talks to a local scripted Responses endpoint instead of OpenAI, as
+  `tools/packaging/probe_codex_tools.py` does in the worker repository.
+  Production builds omit the flag.
+- The fixture refuses unless the worker binary is confined at
+  `/opt/aq-qualification/aq-worker` on a read-only mount
+  (`native_fixture::verify_environment`). The worker's
+  `scripts/native-runner-fixture.py` shows the expected state layout.
+- The executor is `codex-trusted-node-named-readonly-result-local-v1`. aq-server
+  already has the server half (`profiled_execution/producer/result_startup.rs`).
+  The only server-backed `run-native` configuration in this repository,
+  `scripts/profiled.py`, defines `claude-docker-local-result-local-v1` with a
+  real Claude credential. So the image backend also needs Codex intelligence and
+  profile definitions with program pins observed in the built image.
+- The worker's `packaging/native-runtime/Dockerfile` builds the worker, session
+  host, `aq-agent`, aq-git, Git, Git LFS, tmux and Codex. It builds
+  `project_environments`, not `test-support`. So the test runtime needs a CI-only
+  variant of that recipe, and the result must never be pushed.
+
+Each of these steps has to be built and run with Docker and the sandbox daemon.
+No result exists yet.
