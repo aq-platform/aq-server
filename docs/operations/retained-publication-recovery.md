@@ -591,6 +591,15 @@ different head requires investigation. After all required approvals and
 the original run's completion, the replay uses the receipt without another
 forge write. If the evidence does not satisfy the condition, keep the hold.
 
+A queue hold recorded before publication, or one with an older merge wait
+still running, shows no pull request or head in `current_revision` after the
+merge. Its release can still name the receipt's exact `pull_request` and
+`published_head`, or omit both to take them from the exact
+`aq.external-merge.v1` receipt. Any other pull request or head is refused.
+Once every hold is released for that tuple, delivery reconciliation settles
+the result from the recorded merge through the normal gates. A merge wait for
+the same pull request and head then answers `merged`.
+
 ## An amended pull request merged while queue approval was pending
 
 For a queue hold that stopped AQ before dispatch, AQ checks the numbered

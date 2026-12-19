@@ -252,6 +252,8 @@ async fn offered_parent(n: usize) -> (Prepared, Vec<Child>, Vec<Value>) {
             oid: gitlink(i),
         };
         install_child(&case, &child, false);
+        case.retain_fixture_child(child.project, child.repository, &child.oid)
+            .await;
         children.push(child);
     }
     let head = main_head();
@@ -429,6 +431,12 @@ async fn unregistered_child_waits_and_restoring_the_mapping_rechecks_once() {
         oid: gitlink(0),
     }];
     install_child(&case, &children[0], false);
+    case.retain_fixture_child(
+        children[0].project,
+        children[0].repository,
+        &children[0].oid,
+    )
+    .await;
     let head = main_head();
     install_parent(&case, &head, &children, Some(&modules_text(&children)));
     // A URL or the task itself establishes nothing: without a mapping the
@@ -522,6 +530,12 @@ async fn plain_parent_commit_keeps_the_ordinary_offer_beside_configured_mappings
         oid: gitlink(0),
     }];
     install_child(&case, &children[0], false);
+    case.retain_fixture_child(
+        children[0].project,
+        children[0].repository,
+        &children[0].oid,
+    )
+    .await;
     let head = main_head();
     install_parent(&case, &head, &children, Some(&modules_text(&children)));
     map_all(&case, &head, &children).await;

@@ -1,6 +1,6 @@
-//! Assumed peer contract: `inspect(oid)` may return `source_inventory_v1`.
-//! Missing inventory means legacy Git. A present inventory is complete and
-//! bound to the inspected revision; it never contains URLs or credentials.
+//! Workspace metadata is bound to one registered repository and an exact
+//! checkout. Resolve the metadata through the trusted source service and
+//! send only immutable descriptors in the supplemental grant.
 use super::*;
 use aq_delivery::offer_source::lfs::{self, MAX_MANIFEST, digest, safe_path as path};
 use aq_delivery::source_checks::{Repository, hex40};
@@ -12,7 +12,9 @@ pub(crate) const SUBMODULE: &str = "submodule_v1";
 const CHUNK: u64 = 32768;
 pub(crate) mod checkpoint;
 mod objects;
+mod registered;
 mod returned;
+use crate::source_retention::profiled_base::workspace::children as custody;
 use objects::SourceBytes;
 pub(super) use objects::transfer as transfer_object;
 pub(crate) use returned::{ReturnCheckout, prepare_return};
@@ -85,6 +87,10 @@ pub(crate) struct Plan {
     pub siblings: BTreeMap<Uuid, Extensions>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_bytes: Option<SourceBytes>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub asset_scopes: BTreeMap<Uuid, AssetScope>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    child_exports: BTreeMap<Uuid, Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub returned: Option<ReturnCheckout>,
     /// Fence-only: the returned branch merges a main whose source
@@ -140,7 +146,14 @@ struct Child {
     #[serde(rename = "submodule_v1")]
     link: Submodule,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AssetScope {
+    handle: Uuid,
+    inventory_sha256: String,
+}
+
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
     repository_id: Uuid,
@@ -148,7 +161,7 @@ struct Manifest {
     checkout_head: String,
     entries: Vec<Entry>,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Entry {
     path: String,
@@ -251,14 +264,15 @@ pub(super) async fn inspect(
     head: &str,
 ) -> Result<Value, AppError> {
     let rt = state.source_retention.as_ref().ok_or_else(unavailable)?;
-    aq_delivery::offer_source::read(
+    let inspected = aq_delivery::offer_source::read(
         &rt.config.git_socket,
         repo,
         "inspect",
         json!({"oid":{"algorithm":"sha1","hex":head}}),
     )
     .await
-    .map_err(|_| unavailable())
+    .map_err(|_| unavailable())?;
+    registered::supplement(state, repo, head, inspected).await
 }
 /// Children come only from owner mappings of the exact parent commit's
 /// declared paths, authorized by the child's standing share. Gitlink OIDs,
@@ -280,7 +294,13 @@ pub(crate) async fn discover(
     let body: Value = serde_json::from_slice(&source.bytes).map_err(|_| stale())?;
     let lease = git.and_then(|g| g.lease.as_deref());
     let head = lease.unwrap_or(&a.resolved_object.hex);
-    let main_inspection = &body["evidence"]["commit_inspection"];
+    let main_inspection = registered::supplement(
+        state,
+        repo,
+        &a.resolved_object.hex,
+        body["evidence"]["commit_inspection"].clone(),
+    )
+    .await?;
     let inspected = if lease.is_none() {
         main_inspection.clone()
     } else {
@@ -316,7 +336,7 @@ pub(crate) async fn discover(
     // describes the lease when main adds a gitlink or an LFS rule.
     let guard = match git {
         Some(g) if g.update_from_main && head != a.resolved_object.hex => {
-            let main = inventory(main_inspection, repo, &a.resolved_object.hex)?;
+            let main = inventory(&main_inspection, repo, &a.resolved_object.hex)?;
             introduces(state, main.as_ref(), primary.as_ref())
                 .await?
                 .then(|| MergeGuard {
@@ -335,13 +355,74 @@ pub(crate) async fn discover(
     }
     let mut plan = primary_plan(primary, &children, sources, &heads)?;
     plan.merge_v1 = guard;
+    if lease.is_some() && head != a.resolved_object.hex {
+        let base = custody::Parent {
+            project: a.project_id,
+            task,
+            repository: repo,
+            commit: &a.resolved_object.hex,
+        };
+        checkpoint_children(state, base, true).await?;
+    }
+    let parent = custody::Parent {
+        project: a.project_id,
+        task,
+        repository: repo,
+        commit: head,
+    };
+    for child in &children {
+        let pin = custody::retain(
+            state,
+            parent,
+            child.target_project_id,
+            child.repository(),
+            &child.link,
+            &child.declaration_sha256,
+        )
+        .await;
+        let pin = pin.map_err(|_| child.retention_unavailable())?;
+        plan.child_exports
+            .insert(child.target_project_id, pin.export_id);
+    }
+    if inspected["registered_source_v1"] == true
+        && let Some(lfs) = plan.primary_lfs_v1.clone()
+    {
+        let handle = if lease.is_none() {
+            serde_json::from_value(body["retention_handle"].clone()).map_err(|_| stale())?
+        } else {
+            custody::parent_handle(state, parent).await?
+        };
+        plan.add_asset_scope(state, lfs, handle).await?;
+    }
     for s in sources {
         let repo = Repository {
             id: s.repository_id,
             generation: s.binding_generation as u64,
         };
         let head = heads.get(&s.target_project_id).ok_or_else(stale)?;
-        add_sibling(&mut plan, s, head, &inspect(state, repo, head).await?)?;
+        let inspected = inspect(state, repo, head).await?;
+        add_sibling(&mut plan, s, head, &inspected)?;
+        if inspected["registered_source_v1"] == true
+            && let Some(lfs) = plan
+                .siblings
+                .get(&s.target_project_id)
+                .and_then(|ext| ext.lfs_v1.clone())
+        {
+            let handle = match plan.child_exports.get(&s.target_project_id) {
+                Some(handle) => *handle,
+                None => {
+                    crate::source_retention::profiled_base::workspace::recover_handle(
+                        state,
+                        s.target_project_id,
+                        repo.id,
+                        repo.generation,
+                        head,
+                    )
+                    .await?
+                }
+            };
+            plan.add_asset_scope(state, lfs, handle).await?;
+        }
     }
     if serde_json::to_vec(&plan)
         .map_err(|_| AppError::Internal)?
@@ -538,7 +619,7 @@ fn primary_plan(
                         && s.repository_id == child.repository_id
                         && s.binding_generation == child.binding_generation
                         && heads.get(&s.target_project_id) == Some(&child.link.gitlink_oid)
-                        && matches!(s.access.as_str(), "read" | "write")
+                        && s.access == "read"
                 })
                 .ok_or_else(|| AppError::WorkspaceSource(format!(
                     "Repository {} revision {}, path {:?}, gitlink {} requires current approval for child repository {} at that commit.",
@@ -575,6 +656,17 @@ fn command_socket(state: &AppState) -> Result<&std::path::Path, AppError> {
     Ok(&rt.config.git_socket)
 }
 async fn manifest(state: &AppState, lfs: &Lfs) -> Result<(Vec<u8>, Manifest), AppError> {
+    if registered::available(state).await {
+        let repo = Repository {
+            id: lfs.repository_id,
+            generation: lfs.binding_generation,
+        };
+        let assets = registered::assets(state, repo, &lfs.checkout_head).await?;
+        if assets.descriptor() != *lfs {
+            return Err(stale());
+        }
+        return Ok((assets.bytes, assets.manifest));
+    }
     manifest_from(command_socket(state)?, lfs).await
 }
 async fn manifest_from(
@@ -830,15 +922,25 @@ pub(crate) async fn fence_locked(
         } else {
             source_head(&mut **tx, s, a.generation).await?
         };
-        if let Some(link) = &ext.submodule_v1
-            && (head != link.gitlink_oid
-                || link.parent_repository_id != a.home_repository
-                || link.parent_commit != primary_head
-                || !super::submodules::standing_current(tx, a.home_project_id, a.task_id, s, link)
-                    .await
-                    .map_err(crate::error::db)?)
-        {
-            return Err(stale());
+        if let Some(link) = &ext.submodule_v1 {
+            if head != link.gitlink_oid || s.access != "read" {
+                return Err(stale());
+            }
+            let parent = custody::Parent {
+                project: a.home_project_id,
+                task: a.task_id,
+                repository: Repository {
+                    id: a.home_repository,
+                    generation: source["repository_binding_generation"]
+                        .as_u64()
+                        .ok_or_else(stale)?,
+                },
+                commit: primary_head,
+            };
+            let pin = child_pin(tx, parent, s, link).await?;
+            if plan.child_exports.get(project) != Some(&pin.export_id) {
+                return Err(stale());
+            }
         }
         if let Some(lfs) = &ext.lfs_v1
             && (lfs.repository_id != s.repository_id
@@ -874,6 +976,22 @@ pub(crate) async fn verify_attempt(
         .ok_or_else(unauthorized)?;
     tx.commit().await.map_err(crate::error::db)?;
     let verified = async {
+        for (project, handle) in &plan.child_exports {
+            let link = plan
+                .siblings
+                .get(project)
+                .and_then(|ext| ext.submodule_v1.as_ref())
+                .ok_or_else(stale)?;
+            let proof = async {
+                let pin = custody::load(&state.store.pool, *handle).await?;
+                custody::verify(state, &pin).await
+            }
+            .await;
+            proof.map_err(|_| AppError::WorkspaceSource(format!(
+                "Child project {project} revision {}, path {:?}: aq-git could not verify the retained source receipt. Restore the exact child handle and bundle from source custody and recheck.",
+                link.gitlink_oid, link.path
+            )))?;
+        }
         let bytes = plan.verify_objects(state).await?;
         if plan.source_bytes.is_some_and(|expected| bytes != expected) {
             return Err(stale());
@@ -938,7 +1056,7 @@ pub(super) async fn transfer(
         .find(|l| l.repository_id == repository && l.manifest_sha256 == digest)
         .cloned()
         .ok_or_else(unauthorized)?;
-    let (bytes, _) = manifest(&state, &descriptor).await?;
+    let (bytes, _) = plan.manifest(&state, &descriptor).await?;
     if objects::current(&state, &node, attempt).await? != plan {
         return Err(stale());
     }
@@ -950,6 +1068,161 @@ pub(super) async fn transfer(
         bytes,
     )
         .into_response())
+}
+
+impl Plan {
+    pub(super) fn child_export(&self, child: Uuid) -> Result<Option<Uuid>, AppError> {
+        match self
+            .siblings
+            .get(&child)
+            .and_then(|ext| ext.submodule_v1.as_ref())
+        {
+            Some(_) => self
+                .child_exports
+                .get(&child)
+                .copied()
+                .map(Some)
+                .ok_or_else(stale),
+            None => Ok(None),
+        }
+    }
+
+    async fn add_asset_scope(
+        &mut self,
+        state: &AppState,
+        lfs: Lfs,
+        handle: Uuid,
+    ) -> Result<(), AppError> {
+        let repo = Repository {
+            id: lfs.repository_id,
+            generation: lfs.binding_generation,
+        };
+        let assets = registered::assets(state, repo, &lfs.checkout_head).await?;
+        if assets.descriptor() != lfs {
+            return Err(stale());
+        }
+        self.asset_scopes.insert(
+            repo.id,
+            AssetScope {
+                handle,
+                inventory_sha256: assets.inventory_digest,
+            },
+        );
+        Ok(())
+    }
+
+    async fn manifest(&self, state: &AppState, lfs: &Lfs) -> Result<(Vec<u8>, Manifest), AppError> {
+        if let Some(scope) = self.asset_scopes.get(&lfs.repository_id) {
+            let repo = Repository {
+                id: lfs.repository_id,
+                generation: lfs.binding_generation,
+            };
+            let assets = registered::assets(state, repo, &lfs.checkout_head).await?;
+            if assets.inventory_digest != scope.inventory_sha256 || assets.descriptor() != *lfs {
+                return Err(stale());
+            }
+            return Ok((assets.bytes, assets.manifest));
+        }
+        manifest(state, lfs).await
+    }
+}
+
+pub(super) async fn child_pin(
+    tx: &mut PgConnection,
+    parent: custody::Parent<'_>,
+    s: &Source,
+    link: &Submodule,
+) -> Result<custody::Pin, AppError> {
+    let declaration = super::submodules::authorized_declaration(tx, parent.project, s, link)
+        .await
+        .map_err(crate::error::db)?
+        .ok_or_else(unauthorized)?;
+    custody::retained(
+        tx,
+        parent,
+        s.target_project_id,
+        Repository {
+            id: s.repository_id,
+            generation: s.binding_generation as u64,
+        },
+        link,
+        Some(&declaration),
+    )
+    .await
+}
+
+/// A checkpoint or result owns the children of its own committed tree. A
+/// restore validates the saved associations and full receipts against that tree.
+pub(crate) async fn checkpoint_children(
+    state: &AppState,
+    parent: custody::Parent<'_>,
+    retain: bool,
+) -> Result<Vec<Value>, AppError> {
+    let recorded = custody::has_dependencies(state, parent).await?;
+    if !recorded && !registered::available(state).await {
+        return Ok(Vec::new());
+    }
+    let inspected = inspect(state, parent.repository, parent.commit).await?;
+    let Some(inv) = inventory(&inspected, parent.repository, parent.commit)? else {
+        return if recorded {
+            Err(stale())
+        } else {
+            Ok(Vec::new())
+        };
+    };
+    let facts = facts(parent.project, parent.repository.id, parent.commit, &inv);
+    let claims = super::submodules::claims(&inspected["source_inventory_v1"]);
+    let children = match super::submodules::resolve(state, &facts, &claims).await {
+        Ok(children) => children,
+        Err(Ok(blocked)) => return Err(refuse(state, parent.project, parent.task, &blocked).await),
+        Err(Err(error)) => return Err(error),
+    };
+    let mut receipts = Vec::with_capacity(children.len());
+    for child in children {
+        let pin = if retain {
+            custody::retain(
+                state,
+                parent,
+                child.target_project_id,
+                child.repository(),
+                &child.link,
+                &child.declaration_sha256,
+            )
+            .await
+        } else {
+            let mut db = state.store.pool.acquire().await.map_err(crate::error::db)?;
+            custody::retained(
+                &mut db,
+                parent,
+                child.target_project_id,
+                child.repository(),
+                &child.link,
+                Some(&child.declaration_sha256),
+            )
+            .await
+        }
+        .map_err(|_| child.retention_unavailable())?;
+        custody::verify(state, &pin)
+            .await
+            .map_err(|_| child.retention_unavailable())?;
+        let child_inspection = inspect(state, child.repository(), pin.commit()).await?;
+        if let Some(lfs) =
+            inventory(&child_inspection, child.repository(), pin.commit())?.and_then(|i| i.lfs_v1)
+        {
+            let mut plan = Plan {
+                primary_lfs_v1: Some(lfs.clone()),
+                ..Default::default()
+            };
+            plan.add_asset_scope(state, lfs, pin.export_id).await?;
+            plan.verify_objects(state).await?;
+        }
+        receipts.push(
+            json!({"child_project_id":child.target_project_id,"submodule_v1":child.link,
+            "repository_id":pin.repository().id,"binding_generation":pin.repository().generation,
+            "receipt":pin.evidence()?}),
+        );
+    }
+    Ok(receipts)
 }
 
 #[cfg(test)]

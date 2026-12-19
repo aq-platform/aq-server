@@ -248,12 +248,10 @@ async fn exact_receipt_ends_only_the_finishing_wait_and_replay_requires_owner_re
     );
     unchanged(&c, receipt).await;
     let approved = release(&c, &key, c.id.report_id, Some(&c.id.head));
+    // A hold activated at another revision can still be released against the
+    // exact receipt (task 44e974bc, tested below). A receipt that no longer
+    // holds cannot.
     for (change, restore, original) in [
-        (
-            "UPDATE delivery_admission_holds SET activation='{}'",
-            "UPDATE delivery_admission_holds SET activation=$1",
-            current["activation"].clone(),
-        ),
         (
             "UPDATE repository_onboardings SET state=state || jsonb_build_object('binding_generation',42)",
             "UPDATE repository_onboardings SET state=state || jsonb_build_object('binding_generation',$1::jsonb)",
@@ -616,4 +614,117 @@ async fn exact_head_merged_before_a_held_merge_ends_only_the_wait() {
     tx.commit().await.unwrap();
     assert_eq!(replay["state"], "queued");
     assert!(c.env.holds_task().await);
+}
+
+/// Task 44e974bc (task a931e165, PR #839, hold 8d853d71, merge dde692ef): the
+/// queue holds predate publication, so no activation names the merged tuple,
+/// and the playbook's merge kept waiting after the exact head merged on
+/// GitHub. With the receipt recorded, no open revision remained, release
+/// refused and the wait never ended. A release now names (or derives) the
+/// receipt's exact PR and head, the recorded merge settles the result through
+/// the normal gates, and the stale wait answers `merged`.
+#[tokio::test]
+async fn a_queue_hold_from_before_publication_is_released_against_the_external_merge() {
+    use aq_server::playbooks::{
+        domain::delivery_decisions as decisions, host_adapters::ServerSettlement,
+    };
+    let c = Box::pin(Case::new()).await;
+    c.journal.push_allowed.store(true, Ordering::SeqCst);
+    c.forge.green_queue.store(true, Ordering::SeqCst);
+    *c.forge.branch.lock().unwrap() = Some(None);
+    let named = hold(c.id.project_id, c.id.task_id, "queue", "owner accepts PR");
+    let derived = hold(c.id.project_id, c.id.task_id, "queue", "checks passed");
+    for queue in [&named, &derived] {
+        let saved = apply(&c, "task.delivery.hold", queue.clone()).await;
+        assert!(saved["activation"]["pull_request"].is_null());
+    }
+    let host = Host::new(&c).await;
+    let run = host.announce(c.id.report_id).await;
+    host.publish_and_check(&c, &run, &c.id.head).await;
+    let merge = host.intent(
+        &c,
+        &run,
+        "pull_request.merge",
+        json!({"method":"merge","expected_head_sha":c.id.head}),
+    );
+    let waiting: Uuid = serde_json::from_value(host.accept(&merge).await).unwrap();
+    assert_eq!(host.pass().await, 0, "the queue holds gate the merge");
+
+    // The exact head merged on GitHub and its receipt is recorded. The
+    // reported state: no open revision is left to name.
+    let (receipt, _) = record(&c, Fit::Exact).await;
+    let scope = json!({"project_id":c.id.project_id,"task_id":c.id.task_id});
+    let holds = || async { apply(&c, "task.delivery.show", scope.clone()).await["holds"].clone() };
+    for held in holds().await.as_array().unwrap() {
+        assert_eq!(held["active"], true);
+        assert!(held["current_revision"]["published_head"].is_null());
+    }
+
+    // Only the receipt's exact PR and head can be approved.
+    let mut other_pr = release(&c, &named, c.id.report_id, Some(&c.id.head));
+    other_pr["pull_request"] = json!(2);
+    let mut head_only = release(&c, &named, c.id.report_id, Some(&c.id.head));
+    head_only.as_object_mut().unwrap().remove("pull_request");
+    for refused in [
+        release(&c, &named, c.id.report_id, Some(&"5".repeat(40))),
+        other_pr,
+        head_only,
+        release(&c, &named, Uuid::new_v4(), Some(&c.id.head)),
+    ] {
+        let (status, body) = command(&c.env.f.state, "task.delivery.release", refused).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    }
+    let none: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM delivery_admission_releases WHERE result_id=$1")
+            .bind(c.id.report_id)
+            .fetch_one(&c.pool)
+            .await
+            .unwrap();
+    assert_eq!(none, 0);
+
+    // Omitted, the tuple comes from the receipt; named, it must match it.
+    let omitted = release(&c, &derived, c.id.report_id, None);
+    let first = apply(&c, "task.delivery.release", omitted.clone()).await;
+    assert_eq!(first["pull_request"], json!(1));
+    assert_eq!(first["published_head"], json!(c.id.head));
+    assert_eq!(apply(&c, "task.delivery.release", omitted).await, first);
+    poll_again(&c);
+    assert_eq!(host.pass().await, 0, "one hold is still active");
+    let approved = release(&c, &named, c.id.report_id, Some(&c.id.head));
+    let second = apply(&c, "task.delivery.release", approved.clone()).await;
+    assert_eq!(apply(&c, "task.delivery.release", approved).await, second);
+    for released in holds().await.as_array().unwrap() {
+        assert_eq!(released["active"], false);
+        assert_eq!(released["current_revision"]["pull_request"], json!(1));
+        assert_eq!(
+            released["current_revision"]["published_head"],
+            json!(c.id.head)
+        );
+    }
+    poll_again(&c);
+    assert_eq!(host.pass().await, 0, "the old wait never dispatches");
+    assert_no_enqueue(&c).await;
+    assert!(c.env.holds_task().await);
+
+    // The recorded merge settles the result through the normal gates.
+    let port = ServerSettlement(c.env.f.state.clone());
+    let ids = (c.id.task_id, c.id.report_id);
+    let decided = decisions::settle_recorded_merge(&port, &c.pool, NOW as i64, ids);
+    assert_eq!(decided.await.unwrap().as_deref(), Some("completed"));
+    assert!(!c.env.holds_task().await);
+
+    // The stale merge wait settles as merged, with no forge write.
+    poll_again(&c);
+    assert_eq!(host.pass().await, 1);
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM playbook_host_operations WHERE operation_id=$1")
+            .bind(waiting)
+            .fetch_one(&c.pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "merged");
+    assert_ne!(waiting, receipt);
+    assert_no_enqueue(&c).await;
+    assert_eq!(c.pushes().len(), 1);
+    assert_eq!(c.forge.merge_reads.load(Ordering::SeqCst), 0);
 }
