@@ -15,4 +15,4 @@ UPDATE delivery_decisions SET facts_digest=''
 -- The hold timer is gone: a hold ends when its facts move (and on task.retry).
 DROP TABLE delivery_hold_watch;
 DROP TABLE task_hold_extensions;
-UPDATE meta SET value='321' WHERE key='state_format_version';
+UPDATE meta SET value='322' WHERE key='state_format_version';
