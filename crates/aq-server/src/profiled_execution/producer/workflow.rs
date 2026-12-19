@@ -805,65 +805,6 @@ fn frozen_commit<'a>(
         _ => Some(observed.admission.resolved_object.hex.as_str()),
     }
 }
-/// The task gates of a result delivery holds.
-const DELIVERY_HOLDS: [&str; 3] = [
-    "delivery_policy_held",
-    "returns_exhausted",
-    "delivery_result_held",
-];
-
-/// A result delivery holds goes back to an agent with reason `new_input` once the task moved
-/// past its attempt's input: a Graph edit (text, criteria, dependencies; `version` is the
-/// ready read's) or a comment by a person or supervisor since the attempt was offered. An owner
-/// retry still ends the hold too. shortcut: until delivery runs again on a held result's
-/// changed facts, the server returns it here, which replaces the delivery decision.
-async fn return_on_new_input(state: AppState, task: Uuid, version: u64) {
-    let pool = &state.store.pool;
-    let held: Result<Option<Uuid>, sqlx::Error> = sqlx::query_scalar(
-        "SELECT d.result_id FROM execution_attempts a JOIN profiled_launches l USING(attempt_id)
-         JOIN profiled_result_heads h USING(attempt_id)
-         JOIN delivery_decisions d ON d.result_id=h.report_id AND d.task_id=a.task_id
-         WHERE a.task_id=$1 AND a.holds_task AND d.decision='held'
-           AND ((l.execution_spec#>>'{task,version}')::bigint<$2
-             OR EXISTS(SELECT 1 FROM task_comments c WHERE c.task_id=$1
-               AND c.author_kind IN ('owner','supervisor')
-               AND GREATEST(c.created_at,c.edited_at)>to_timestamp(
-                 (l.graph_task_observation#>>'{native_offer,offered,clock,server_time_ms}')::bigint/1000.0)))
-         LIMIT 1",
-    )
-    .bind(task)
-    .bind(i64::try_from(version).unwrap_or(i64::MAX))
-    .fetch_optional(pool)
-    .await;
-    let result = match held {
-        Ok(Some(result)) => result,
-        Ok(None) => return,
-        Err(error) => {
-            tracing::warn!(%task, %error, "held result's input not read");
-            return;
-        }
-    };
-    let port = crate::playbooks::host_adapters::ServerSettlement(state.clone());
-    let now = (state.clock)().timestamp_millis();
-    let input = serde_json::json!({"reason": "new_input", "update_from_main": true});
-    let returned = aq_playbook_domain::delivery_decisions::settle(
-        &port,
-        pool,
-        || Ok(now),
-        "work.return",
-        &input,
-        (task, result),
-    );
-    match returned.await {
-        Ok(answer) => {
-            tracing::info!(%task, %result, outcome = %answer.outcome, "held result returned for new input")
-        }
-        Err(error) => {
-            tracing::warn!(%task, %result, ?error, "held result not returned for new input")
-        }
-    }
-}
-
 async fn first_eligible_task<F, Fut>(
     ready: &crate::agent_access::scheduling::ReadyPage,
     skipped: &std::collections::BTreeSet<Uuid>,
@@ -1427,11 +1368,6 @@ async fn offers(
                             {
                                 a = Assessment::Blocked(code);
                             }
-                        }
-                        if let (Assessment::Blocked(code), Some(version)) = (&a, version)
-                            && DELIVERY_HOLDS.contains(code)
-                        {
-                            tokio::spawn(return_on_new_input(state.clone(), task, version));
                         }
                         match (&a, print) {
                             (Assessment::Blocked(reason), Some(print)) => {
