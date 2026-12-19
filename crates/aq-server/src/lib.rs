@@ -36,6 +36,8 @@ mod credential_reload;
 mod delivery_holds;
 pub mod platform_diagnostics;
 pub mod playbooks;
+#[cfg(feature = "project_environments")]
+mod prebuilt_environments;
 pub mod profiled_execution;
 pub mod project_bindings;
 pub mod protected_storage;
@@ -372,6 +374,13 @@ pub fn build_admin_router_with_optional_owners(
         .merge(agent_access::admin_routes(state.clone()))
         .merge(hibernation::admin_routes())
         .merge(source_retention::admin_routes())
+        .merge({
+            #[cfg(feature = "project_environments")]
+            let routes = prebuilt_environments::routes();
+            #[cfg(not(feature = "project_environments"))]
+            let routes = Router::new();
+            routes
+        })
         .merge(profiled_execution::source_exports::orphans::routes())
         .merge(profiled_execution::source_exports::pressure::routes())
         .merge(execution::api::admin_routes(state.clone()))
