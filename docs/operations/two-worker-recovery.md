@@ -49,47 +49,49 @@ Credential-shaped values are redacted.
 
 ## Image backend status
 
-The image backend needs digest-pinned images in
-`AQ_HANDOFF_NATIVE_RUNTIME_IMAGE` and `AQ_HANDOFF_TEMPLATE_IMAGE`. It also
-needs the dedicated sandbox daemon from `scripts/ci-sandbox-socket`.
+The image backend still refuses in preflight and is not registered as a CI
+job. CI runs only the driver tests, which are not image results.
 
-The native runtime image is a worker runtime that can execute
-`aq-worker run-native` with a deterministic agent. That requires the worker,
-the session host, the agent client, tmux and a harness executable, all built
-from the vendored worker candidate. The product `Dockerfile.worker` ships only
-`aq-worker` and the Git runtime. Its legacy `synthetic-runtime` target drives
-`run-execution`, which cannot validate this path.
+Git workspaces X7a supplies the runtime the backend is to use
+([checkpoint-runtime.md](checkpoint-runtime.md)): the `checkpoint-runtime`
+and `checkpoint-template` targets of `Dockerfile.worker` and their CI
+preflight. The rest of the backend is not built. Reading the pinned worker
+(`vendor/worker-candidate.json`, aq-worker `d7e5762b`) and this server shows
+that the cases above cannot be produced as written. The owner must choose a
+path before the backend is written:
 
-Until such a runtime is packaged, the image backend refuses in preflight. It
-names each missing prerequisite and is not registered as a CI job. CI runs
-only the driver tests, which are not image results.
+- **Successor after a disconnect.** The server starts no successor on its
+  own when a node disappears. A replacement needs stop proof
+  (`aq-profiled-state/src/replacement.rs`). The only external way to get it
+  for a dead node is the owner revoking the node (`worker.revoke`,
+  migration `0154_node_revocation_releases.sql`). That release excludes
+  attempts that already have agent Graph operations.
+- **Same edits on worker two.** On the managed path (no `node_git`), the
+  agent's checkpoints stay in worker one's aq-git until a stopped capture
+  exports them. `run-native` handles one attempt per fresh store, and
+  `reconcile-native` does not salvage interrupted work into central Git
+  (only service mode's `salvage_interrupted` does). A revoked attempt's
+  successor starts from the launch export, not the checkpoint. A handoff
+  candidate needs a recorded result with confirmed saved source
+  (`profiled_execution/handoff.rs`).
+- **Fixture agent.** The pinned `managed_checkpoint_agent.py` creates
+  `check.sh` with mode `x` and requires a red first run. A successor that
+  starts from its checkpoint fails before any request, so a handoff needs a
+  successor-aware fixture in an extra test template.
+- **Failed handoff.** When the handoff candidate is not ready, the server
+  logs a warning and starts the successor from the original base
+  (`profiled_execution/handoff.rs`, `ready_candidate`). It records no hold,
+  reason or next action, so this case would fail against the current server.
+- **Interrupted publication.** No public interface interrupts delivery
+  between the push and the settlement. A blocked upstream leaves the result
+  indeterminate, and recovery needs the operator command
+  `result.publication.reconcile`.
+- **Wrong or revoked grant.** The managed path fetches no Git grant. Grant
+  refusals are observable only on the `node_git` path or by calling
+  `GET /v1/git/grants/{attempt}` and the Git proxy directly with another
+  node's credential.
 
-### Path to a deterministic native runtime
-
-The pinned worker source (`vendor/worker-candidate.json`, aq-worker
-`d7e5762b`) already provides a deterministic agent path. A worker-source change
-is not needed for it:
-
-- Building `aq-worker` with `--features test-support` adds
-  `run-native --development-loopback --development-provider http://127.0.0.1:PORT/`
-  (`crates/aq-worker/src/bin/aq-worker/native_fixture.rs`). Real Codex then
-  talks to a local scripted Responses endpoint instead of OpenAI, as
-  `tools/packaging/probe_codex_tools.py` does in the worker repository.
-  Production builds omit the flag.
-- The fixture refuses unless the worker binary is confined at
-  `/opt/aq-qualification/aq-worker` on a read-only mount
-  (`native_fixture::verify_environment`). The worker's
-  `scripts/native-runner-fixture.py` shows the expected state layout.
-- The executor is `codex-trusted-node-named-readonly-result-local-v1`. aq-server
-  already has the server half (`profiled_execution/producer/result_startup.rs`).
-  The only server-backed `run-native` configuration in this repository,
-  `scripts/profiled.py`, defines `claude-docker-local-result-local-v1` with a
-  real Claude credential. So the image backend also needs Codex intelligence and
-  profile definitions with program pins observed in the built image.
-- The worker's `packaging/native-runtime/Dockerfile` builds the worker, session
-  host, `aq-agent`, aq-git, Git, Git LFS, tmux and Codex. It builds
-  `project_environments`, not `test-support`. So the test runtime needs a CI-only
-  variant of that recipe, and the result must never be pushed.
-
-Each of these steps has to be built and run with Docker and the sandbox daemon.
-No result exists yet.
+The stack setup is also unproven in CI. `compose.dev.yaml`, aq-graph,
+central aq-git, `scripts/profiled.py`, credential leases, `run-native` with a
+sandbox launch, and publication to a remote have run only on the desktop
+stack (`scripts/demo.sh`).
