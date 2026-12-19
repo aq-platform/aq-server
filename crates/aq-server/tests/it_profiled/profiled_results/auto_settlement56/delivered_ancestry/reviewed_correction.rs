@@ -584,6 +584,9 @@ async fn reviewed_overlap_refuses_stale_or_incomplete_evidence() {
     });
     c.refuses(review.clone(), "pinned acceptance basis changed")
         .await;
+    // The refusal names the route that re-pins the changed basis.
+    c.refuses(review.clone(), "result.delivery.independent.show")
+        .await;
     sqlx::query("DELETE FROM delivery_pushed_results WHERE report_id=$1")
         .bind(c.id.report_id)
         .execute(&c.pool)
@@ -611,6 +614,13 @@ async fn corrected_467_settles_once_without_changing_the_failed_result() {
         exact.1.to_string().contains("retained_head_not_merged"),
         "{exact:?}"
     );
+    // The refusal names the routes for work merged through another change.
+    for next in [
+        "result.delivery.correction.show",
+        "result.delivery.independent.show",
+    ] {
+        assert!(exact.1.to_string().contains(next), "{next}: {exact:?}");
+    }
     assert_eq!(
         settlement::complete_by_playbook(state, c.id.report_id)
             .await
