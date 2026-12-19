@@ -296,8 +296,8 @@ pub async fn predecessor_project_revision<'e>(
 /// generation of the attempt's launch binding: the value an owner or supervisor names in
 /// `result.delivery.ancestry` and `result.delivery.merged` for this attempt's result.
 /// `slot_recovery_candidate` is an inventory observation for an unreleased cancelling claim.
-/// Format 321: a no-grant closure can be a worker's decline, with its detail.
-const LAUNCH_FAILURE_FORMAT: u32 = 321;
+/// Format 322: a no-grant closure can be a worker's decline, with its detail.
+const LAUNCH_FAILURE_FORMAT: u32 = 322;
 
 /// How `attempt`, or the latest of `task`'s attempts that did, ended before
 /// its agent's first turn: its no-grant closure (the reason, and the declining

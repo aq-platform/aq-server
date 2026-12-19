@@ -178,7 +178,7 @@ pub async fn decline(
         }
         Some(_) => {}
     }
-    // Read by profiled_close_ungranted (migration 321) for this transaction only.
+    // Read by profiled_close_ungranted (migration 322) for this transaction only.
     sqlx::query("SELECT set_config('aq.worker_decline',$1,true)")
         .bind(format!("{stage}: {error}"))
         .execute(&mut *tx)

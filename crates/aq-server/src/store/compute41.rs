@@ -12,12 +12,12 @@ pub(super) fn function_body(name: &str) -> Result<&'static str> {
 const IDS: &str = include_str!("../../migrations/0149_admission_contract_ids.sql");
 const NODE_ROW: &str =
     include_str!("../../migrations/0185_node_allocation_and_compute_release.sql");
-const DECLINE: &str = include_str!("../../migrations/0321_worker_launch_failures.sql");
+const DECLINE: &str = include_str!("../../migrations/0322_worker_launch_failures.sql");
 /// Format 149 redefines the two admission-contract owners to key on the contract id;
 /// format 185 has `profiled_close_ungranted` check the node row FOR KEY SHARE;
-/// format 321 lets it close a worker's decline at once.
+/// format 322 lets it close a worker's decline at once.
 pub(super) fn contract_ids(supported: u32, name: &str) -> Option<&'static str> {
-    if supported >= 321
+    if supported >= 322
         && let Some(body) = aq_profiled_state::sql_function_body(DECLINE, name)
     {
         return Some(body);

@@ -138,4 +138,4 @@ BEGIN
  RETURN QUERY SELECT raw,hashed,TRUE;
 END $$;
 
-UPDATE meta SET value='321' WHERE key='state_format_version';
+UPDATE meta SET value='322' WHERE key='state_format_version';
