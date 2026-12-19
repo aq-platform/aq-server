@@ -87,4 +87,4 @@ ALTER TABLE source_child_dependencies
     DROP CONSTRAINT source_child_dependencies_pkey,
     ADD PRIMARY KEY(parent_project_id,task_id,parent_repository_id,parent_binding_generation,parent_oid,path,role);
 
-UPDATE meta SET value='317' WHERE key='state_format_version';
+UPDATE meta SET value='318' WHERE key='state_format_version';

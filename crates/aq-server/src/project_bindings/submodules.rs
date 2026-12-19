@@ -343,7 +343,7 @@ fn pin_tables(s: &AppState) -> Result<()> {
         Ok(())
     } else {
         Err(AppError::Maintenance(
-            "submodule pin updates need state format 317".into(),
+            "submodule pin updates need state format 318".into(),
         ))
     }
 }
