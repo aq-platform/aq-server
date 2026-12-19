@@ -44,13 +44,13 @@ async fn platform_retry_owns_only_verified_stopped_result_and_spends_no_budget()
     use aq_manual_sessions::receipt_recovery::source_handoff;
     assert_eq!(
         source_handoff(&pool, attempt, project, 10).await.unwrap(),
-        "receiver_unavailable"
+        Some(("receiver_unavailable".into(), operation))
     );
     assert_eq!(
         source_handoff(&pool, attempt, Uuid::new_v4(), 10)
             .await
             .unwrap(),
-        "no_matching_request"
+        None
     );
     let later = Uuid::new_v4();
     sqlx::query("INSERT INTO worker_receipt_recoveries(operation_id,actor_id,project_id,node_id,target,reason,requested_at_ms,expires_at_ms,receiver_boot_id,dispatched_at_ms,received_at_ms,result)
@@ -60,7 +60,7 @@ async fn platform_retry_owns_only_verified_stopped_result_and_spends_no_budget()
         .bind(operation).execute(&pool).await.unwrap();
     assert_eq!(
         source_handoff(&pool, attempt, project, 10).await.unwrap(),
-        "digest_mismatch"
+        Some(("digest_mismatch".into(), later))
     );
     // A later poll can persist expiry. It must not change the reported cause.
     for reason in [None, Some("recovery_expired")] {
@@ -74,7 +74,7 @@ async fn platform_retry_owns_only_verified_stopped_result_and_spends_no_budget()
         .unwrap();
         assert_eq!(
             source_handoff(&pool, attempt, project, 10).await.unwrap(),
-            "request_expired"
+            Some(("request_expired".into(), later))
         );
     }
     sqlx::query("UPDATE worker_receipt_recoveries SET received_at_ms=5,result=$1,unavailable_reason=NULL WHERE operation_id=$2")
@@ -84,7 +84,7 @@ async fn platform_retry_owns_only_verified_stopped_result_and_spends_no_budget()
         .bind(Uuid::new_v4()).bind(later).execute(&pool).await.unwrap();
     assert_eq!(
         source_handoff(&pool, attempt, project, 10).await.unwrap(),
-        "receiver_unavailable"
+        Some(("receiver_unavailable".into(), operation))
     );
     drop(pool);
     let mut stopped = super::super::super::native_started::stop_request(&start);

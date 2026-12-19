@@ -29,6 +29,19 @@ async fn reply(
     request: Value,
     limit: usize,
 ) -> Result<(Value, Reader), AppError> {
+    reply_within(state, request, limit, Duration::from_secs(6)).await
+}
+
+/// A retention or sweep mutation can wait for repository coordination and
+/// a connectivity check, so it gets the aq-git deadline it states.
+const MUTATION: Duration = Duration::from_secs(30);
+
+async fn reply_within(
+    state: &AppState,
+    request: Value,
+    limit: usize,
+    within: Duration,
+) -> Result<(Value, Reader), AppError> {
     let call = async {
         let mut socket = tokio::net::UnixStream::connect(command_socket(state)?)
             .await
@@ -55,9 +68,16 @@ async fn reply(
         }
         Ok((response["result"].clone(), reader))
     };
-    tokio::time::timeout(Duration::from_secs(6), call)
+    tokio::time::timeout(within, call)
         .await
         .map_err(|_| unavailable())?
+}
+
+fn mutation(repo: Repository, operation: &str, operation_id: Uuid, params: Value) -> Value {
+    let mut value = request(Some(repo), operation, params);
+    value["operation_id"] = json!(operation_id);
+    value["deadline_ms"] = json!(MUTATION.as_millis() as u64 - 1000);
+    value
 }
 
 async fn query(
@@ -79,7 +99,9 @@ fn bound(value: &Value, repo: Repository, head: &str) -> bool {
         && value["commit"] == oid(head)
 }
 
-pub(super) async fn available(state: &AppState) -> bool {
+/// Whether the trusted aq-git advertises the registered source protocol.
+/// Only then does LFS custody use `lfs.inventory`, `lfs.read` and handles.
+pub(crate) async fn available(state: &AppState) -> bool {
     reply(state, request(None, "capabilities", json!({})), 65536)
         .await
         .is_ok_and(|(features, _)| {
@@ -268,21 +290,136 @@ pub(super) async fn open_object(
         id: descriptor.repository_id,
         generation: descriptor.binding_generation,
     };
-    let commit = oid(&descriptor.checkout_head);
-    let mut params = json!({"commit":commit,"inventory_sha256":scope.inventory_sha256,
-        "source":{"kind":"retention","retention_handle":scope.handle},"sha256":entry.sha256,"size":entry.size});
+    let object = Retained {
+        head: &descriptor.checkout_head,
+        inventory_sha256: &scope.inventory_sha256,
+        handle: scope.handle,
+    };
+    read(state, repo, &object, attempt, &entry.sha256, entry.size).await
+}
+
+/// One exact revision read under one live retention handle.
+pub(crate) struct Retained<'a> {
+    pub head: &'a str,
+    pub inventory_sha256: &'a str,
+    pub handle: Uuid,
+}
+
+/// Open one object of the exact retained revision. aq-git verifies the
+/// handle, revision, inventory digest, SHA-256 and size, and the durable
+/// object's length and digest, before it sends the header; the caller still
+/// verifies the raw bytes that follow.
+pub(crate) async fn read(
+    state: &AppState,
+    repo: Repository,
+    object: &Retained<'_>,
+    attempt: Option<Uuid>,
+    sha256: &str,
+    size: u64,
+) -> Result<Reader, AppError> {
+    let mut params = json!({"commit":oid(object.head),"inventory_sha256":object.inventory_sha256,
+        "source":{"kind":"retention","retention_handle":object.handle},"sha256":sha256,"size":size});
     if let Some(attempt) = attempt {
         params["attempt_id"] = json!(attempt);
     }
     let (header, reader) = reply(state, request(Some(repo), "lfs.read", params), 65536).await?;
-    if !bound(&header, repo, &descriptor.checkout_head)
-        || header["inventory_sha256"] != scope.inventory_sha256
-        || header["sha256"] != entry.sha256
-        || header["size"] != entry.size
+    if !bound(&header, repo, object.head)
+        || header["inventory_sha256"] != object.inventory_sha256
+        || header["sha256"] != sha256
+        || header["size"] != size
         || header["encoding"] != "raw"
         || header["attempt_id"] != json!(attempt)
     {
         return Err(stale());
     }
     Ok(reader)
+}
+
+/// The verified inventory digest and object list of one exact revision.
+pub(crate) async fn inventory(
+    state: &AppState,
+    repo: Repository,
+    head: &str,
+) -> Result<(String, BTreeMap<String, u64>), AppError> {
+    let assets = assets(state, repo, head).await?;
+    let mut objects = BTreeMap::new();
+    for entry in assets.manifest.entries {
+        objects.insert(entry.sha256, entry.size);
+    }
+    Ok((assets.inventory_digest, objects))
+}
+
+/// Retain `head` under a new handle that a live `source` handle covers.
+/// Each consumer releases its own handle; a replay of `operation` returns
+/// the same handle. Nested gitlinks are refused by aq-git.
+pub(crate) async fn pin(
+    state: &AppState,
+    repo: Repository,
+    head: &str,
+    source: Uuid,
+    operation: Uuid,
+) -> Result<Uuid, AppError> {
+    let info = query(state, repo, "repo.show", json!({})).await?;
+    let identity = repository_identity(&info, repo.id, repo.generation).ok_or_else(stale)?;
+    let params =
+        json!({"repository_identity":identity,"commit":oid(head),"retention_handle":source});
+    let call = mutation(repo, "repo.retain_commit", operation, params);
+    let (pinned, _) = reply_within(state, call, 65536, MUTATION).await?;
+    if !bound(&pinned, repo, head)
+        || pinned["repository_identity"] != identity
+        || pinned["retention_handle"] != json!(operation)
+    {
+        return Err(stale());
+    }
+    Ok(operation)
+}
+
+/// Release a handle this server created. A handle already released, for
+/// example by a replay after a lost reply, is the same outcome.
+pub(crate) async fn release(
+    state: &AppState,
+    repo: Repository,
+    handle: Uuid,
+    operation: Uuid,
+    reason: &str,
+) -> Result<(), AppError> {
+    let record = query(
+        state,
+        repo,
+        "retention.inspect",
+        json!({"handle_id":handle}),
+    )
+    .await?;
+    if record["id"] != json!(handle)
+        || record["repository_id"] != json!(repo.id)
+        || record["binding_generation"] != repo.generation
+    {
+        return Err(stale());
+    }
+    if record["state"] == "released" {
+        return Ok(());
+    }
+    let params = json!({"handle_id":handle,"expected_generation":record["generation"],
+        "refs":record["refs"],"reason":reason});
+    let call = mutation(repo, "retention.release", operation, params);
+    let (released, _) = reply_within(state, call, 65536, MUTATION).await?;
+    if released["id"] != json!(handle) || released["state"] != "released" {
+        return Err(stale());
+    }
+    Ok(())
+}
+
+/// Delete central LFS bytes that no live retention handle covers. Returns
+/// the number of objects aq-git removed.
+pub(crate) async fn sweep(
+    state: &AppState,
+    repo: Repository,
+    operation: Uuid,
+) -> Result<u64, AppError> {
+    let call = mutation(repo, "maintenance", operation, json!({"kind":"lfs"}));
+    let (swept, _) = reply_within(state, call, 65536, MUTATION).await?;
+    if swept["kind"] != "lfs" {
+        return Err(stale());
+    }
+    swept["removed_objects"].as_u64().ok_or_else(stale)
 }

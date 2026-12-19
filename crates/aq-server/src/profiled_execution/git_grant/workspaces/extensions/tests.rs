@@ -782,3 +782,97 @@ fn merge_from_main_guard_detects_new_gitlinks_declarations_and_lfs_rules() {
     let old: Plan = serde_json::from_value(json!({})).unwrap();
     assert_eq!(old.merge_v1, None);
 }
+
+/// The committed worker contract (`tests/contracts/lfs-workspace-read.json`)
+/// is what this server produces: the scoped manifest bytes, the descriptor
+/// that names them and the fixture object. The real aq-git qualification
+/// (`it_native` `actual_git::lfs_assets`) compares the live routes with it.
+#[test]
+fn lfs_workspace_read_examples_are_the_server_bytes() {
+    use sha1::Digest as _;
+    let doc: Value = serde_json::from_str(include_str!(
+        "../../../../../tests/contracts/lfs-workspace-read.json"
+    ))
+    .unwrap();
+    let id = &doc["identities"];
+    let fixture = &doc["fixture"];
+    let asset: Vec<u8> = (0..=255u8).cycle().take(256 * 4096).collect();
+    let sha256 = aq_admission::Digest::of(&asset).as_str().to_owned();
+    let pointer = format!(
+        "version https://git-lfs.github.com/spec/v1\noid sha256:{sha256}\nsize {}\n",
+        asset.len()
+    );
+    let mut blob = sha1::Sha1::new();
+    blob.update(format!("blob {}\0", pointer.len()));
+    blob.update(&pointer);
+    let blob_oid = hex::encode(blob.finalize());
+    assert_eq!(fixture["pointer"], pointer);
+    assert_eq!(fixture["blob_oid"], blob_oid);
+    assert_eq!(fixture["sha256"], sha256);
+    assert_eq!(fixture["size"], asset.len());
+    let manifest = Manifest {
+        repository_id: serde_json::from_value(id["repository_id"].clone()).unwrap(),
+        binding_generation: id["binding_generation"].as_u64().unwrap(),
+        checkout_head: id["checkout_head"].as_str().unwrap().into(),
+        entries: vec![Entry {
+            path: fixture["path"].as_str().unwrap().into(),
+            mode: "100644".into(),
+            blob_oid,
+            sha256: sha256.clone(),
+            size: asset.len() as u64,
+        }],
+    };
+    let bytes = serde_json::to_vec(&manifest).unwrap();
+    let exchange = |name: &str| {
+        doc["exchanges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == name)
+            .unwrap()
+            .clone()
+    };
+    let shown = exchange("manifest");
+    assert_eq!(
+        shown["response"]["body"].as_str().unwrap().as_bytes(),
+        bytes
+    );
+    let descriptor: Lfs = serde_json::from_value(doc["primary_lfs_v1"].clone()).unwrap();
+    assert_eq!(
+        descriptor.manifest_sha256,
+        aq_admission::Digest::of(&bytes).as_str()
+    );
+    assert_eq!(descriptor.manifest_size, bytes.len() as u64);
+    assert_eq!(shown["response"]["body_sha256"], descriptor.manifest_sha256);
+    verify_manifest(&descriptor, &bytes).unwrap();
+    assert!(
+        shown["request"]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!(
+                "/workspaces/lfs/{}/{}",
+                descriptor.repository_id, descriptor.manifest_sha256
+            ))
+    );
+    let object = exchange("object");
+    assert_eq!(object["response"]["headers"]["aq-source-sha256"], sha256);
+    assert_eq!(
+        object["response"]["headers"]["aq-source-size"],
+        asset.len().to_string()
+    );
+    let query = object["request"]["path"]
+        .as_str()
+        .unwrap()
+        .split_once('?')
+        .unwrap()
+        .1;
+    assert_eq!(
+        query,
+        format!(
+            "binding_generation={}&checkout_head={}&size={}",
+            descriptor.binding_generation,
+            descriptor.checkout_head,
+            asset.len()
+        )
+    );
+}

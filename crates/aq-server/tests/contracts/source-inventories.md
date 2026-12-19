@@ -233,6 +233,88 @@ CI discovers these tests in the existing library and `it_native` binaries; the
 feature configuration also runs the hosted-environment cases. Actual multi-service
 worker launch/decoding is owned by the separate worker task.
 
+## Registered aq-git reads and retention (Git LFS L9a)
+
+The pinned aq-git service (`vendor/git-candidate.json`, revision
+`71a9f7bd3edf807403d548492361b75c4c70a89e`) does not implement
+`source.lfs_manifest`, `source.lfs_check`, `source.lfs_object` or
+`source.lfs_release`. When its capabilities advertise
+`git.historical_child_retention: "authorized_commit_v1"`, the server reads and
+retains LFS assets with registered commands only:
+
+* Manifest: `lfs.inventory` `{commit}` for the exact revision. The server
+  checks repository ID, binding generation and commit, recomputes
+  `inventory_sha256` over the canonical inventory, and maps the entries to
+  the scoped AQ manifest below. A plan records the inventory digest and the
+  live retention handle the source was admitted under (`asset_scopes`).
+* Object: `lfs.read` `{commit,inventory_sha256,source:{kind:"retention",
+  retention_handle},sha256,size,attempt_id?}` on the command socket. aq-git
+  verifies handle, revision, inventory digest, SHA-256, size and the durable
+  object before its header; the header echoes `repository_id`,
+  `binding_generation`, `commit`, `inventory_sha256`, `sha256`, `size`,
+  `encoding: "raw"` and `attempt_id`, and exactly `size` raw bytes follow.
+  The server checks every echoed field and verifies length, SHA-256 and clean
+  EOF itself before releasing the final chunk. An object outside the exact
+  revision's manifest is refused (403); the legacy retained-range read is
+  not used with a registered service.
+* Backup capture: for each inventory receipt, `repo.show` supplies the
+  repository identity and `repo.retain_commit` `{repository_identity,commit,
+  retention_handle}` pins the exact revision under a new handle covered by
+  the consumer's live handle. The operation (and handle) ID is derived from
+  the capture operation and receipt, so a replay asks for the same handle.
+  The handle is recorded on the reference (`pin_handle`, migration 0319).
+  Every object is then opened under it with `lfs.read`. A checkpoint-range
+  receipt has no registered handle and is refused with an actionable message.
+* Backup restore reads every object back under the reference's own handle
+  and verifies length, SHA-256 and EOF independently.
+* Release sweep: after expiry, ended references' handles are released with
+  `retention.inspect` and `retention.release` (an already released handle is
+  the same outcome) and recorded in `pin_released_at_ms`. A batch of objects
+  no receipt or live reference holds is then confirmed with `maintenance`
+  `{kind:"lfs"}` under the batch's recorded operation ID: aq-git deletes the
+  bytes no live handle covers and keeps bytes another consumer's handle
+  still covers. A failed call leaves the batch `releasing` and the next pass
+  repeats it.
+
+A peer that does not advertise the registered protocol keeps the legacy
+`source.lfs_*` exchanges above. The checkpoint write path
+(`source.lfs_checkpoint`, `source.lfs_checkpoint_put`) still uses the legacy
+exchange; the registered `/aq-lfs/candidate` upload is separate work.
+
+### Worker read contract
+
+The canonical worker contract is the existing authenticated
+`/v1/git/grants/{attempt}/workspaces/lfs/{repository}` prefix.
+`lfs-workspace-read.json` holds executable examples with request headers and
+exact response bytes for the `design/brand logo.bin` fixture:
+
+* `GET /{manifest_sha256}` returns `content-type: application/json`,
+  `cache-control: no-store` and the exact hashed manifest bytes: compact JSON
+  `{"repository_id","binding_generation","checkout_head","entries":[{"path",
+  "mode","blob_oid","sha256","size"}]}` in that field order. `checkout_head`
+  is the granted commit. The bytes hash to the descriptor's
+  `manifest_sha256` and have its `manifest_size`.
+* `GET /{sha256}/object?binding_generation=N&checkout_head=H&size=S` streams
+  the raw object with `content-type: application/octet-stream`,
+  `cache-control: no-store`, `aq-source-sha256` and `aq-source-size`.
+* Every request rechecks the node, the attempt's current grant, the plan and
+  the retention handle, also when the worker already holds the bytes. A
+  different generation, revision, size, object, manifest digest, repository
+  or attempt is 403; no credential is 401. A corrupt or short central object
+  is refused before any byte; an interrupted stream ends without clean EOF.
+
+Changes against the previously shipped worker (`vendor/aq-worker-source.tar.gz`):
+the worker posted `manifest`, `authorize` and `object` to
+`/v1/worker/profiled/source/{attempt}/lfs/{member}` and decoded an
+entries-only manifest with unknown fields denied. The server has never served
+those routes. The worker must use the GET routes above and accept the scoped
+manifest, checking `repository_id`, `binding_generation` and `checkout_head`
+against its descriptor. The previously documented routes and bytes are
+unchanged. `extensions::tests::lfs_workspace_read_examples_are_the_server_bytes`
+checks the examples against the server's types locally;
+`it_native` `actual_git::lfs_assets` compares the live responses of the pinned
+aq-git with them in protected CI (`tests/check-child-source-custody.sh`).
+
 ## Direct child mounts (Git submodules M7)
 
 Children are decided by the server, not by the peer. `source_inventory_v1`

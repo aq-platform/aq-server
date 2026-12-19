@@ -349,14 +349,11 @@ pub async fn source_handoff(
     attempt: Uuid,
     project: Uuid,
     now: i64,
-) -> sqlx::Result<String> {
-    Ok(
-        sqlx::query_scalar(include_str!("recovery/source_handoff.sql"))
-            .bind(attempt)
-            .bind(project)
-            .bind(now)
-            .fetch_optional(pool)
-            .await?
-            .unwrap_or_else(|| "no_matching_request".into()),
-    )
+) -> sqlx::Result<Option<(String, Uuid)>> {
+    sqlx::query_as(include_str!("recovery/source_handoff.sql"))
+        .bind(attempt)
+        .bind(project)
+        .bind(now)
+        .fetch_optional(pool)
+        .await
 }

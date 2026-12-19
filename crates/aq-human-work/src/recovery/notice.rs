@@ -9,6 +9,10 @@ pub struct Action {
     pub request: &'static str,
 }
 
+pub fn inspect_handoff(status: &str) -> bool {
+    matches!(status, "receipt_still_missing" | "digest_mismatch")
+}
+
 pub fn action(blocker: &str, delivery: bool) -> Option<Action> {
     let (owner, name, request) = match blocker {
         "replacement_effects_unreconciled" | "failed_checkpoint_effects_outstanding"
@@ -36,7 +40,7 @@ pub fn action(blocker: &str, delivery: bool) -> Option<Action> {
         "missed_source_handoff" => (
             "project_supervisor",
             "inspect_source_handoff",
-            "Source receipt still missing after the worker handoff window. Inspect worker.receipt_recovery.show for the exact assignment and compare the retained Git head. Recover a matching receipt or identify the missing evidence. After a digest_mismatch refusal, read attempt.source_handoff.show for the expected and observed digests; once you have verified the source, record it with attempt.source_handoff.dispose (no_changes or retained_source). Preserve the claim, branch and report. Never retry work or waive custody from this notice.",
+            "Check worker.receipt_recovery.show for the exact assignment. If recovery completed (including already_complete) or refused with digest_mismatch, read attempt.source_handoff.show now. Compare the current report, digests and Git heads. A completed recovery can still lack a receipt for unchanged work. Resolve verified source with attempt.source_handoff.dispose only when authorized and eligible. It can release the claim. Use no_changes for verified unchanged work or retained_source for a verified retained head after digest_mismatch. Otherwise recover the missing evidence. Preserve the branch, report and any pending owner decision. This notice does not authorize retry or abandonment.",
         ),
         "source_unavailable" => (
             "project_supervisor",
