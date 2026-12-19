@@ -33,4 +33,4 @@ CREATE TABLE source_handoff_dispositions (
 );
 
 SET LOCAL lock_timeout TO DEFAULT;
-UPDATE meta SET value='315' WHERE key='state_format_version';
+UPDATE meta SET value='316' WHERE key='state_format_version';
