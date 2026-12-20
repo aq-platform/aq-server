@@ -1,0 +1,32 @@
+$ cargo test -p aq-server --test it_profiled --locked --features recovery-test-support profiled_source::real_git:: -- --ignored --nocapture
+Exit: 101
+
+running 2 tests
+SOURCE_RETENTION_OWNER group=10365 start=21037907 session=9725 root=/tmp/.tmp6VWdEO/central
+RETAINED_RECOVERY_ENTRY capabilities={"artifact_format_version":1,"direct_only_operations":["recovery.clear-fence"],"git":{"checkout_profile":"no_attributes_v1","credential_profile_config":"available","credential_profile_labels":[],"credential_profiles":true,"metadata_attributes":["whitespace_diagnostics_v1"],"object_formats":["sha1"],"persistent_object_readers":true,"process_limits":{"max_address_space_bytes":1073741824,"max_children":16,"max_output_bytes":16777216,"timeout":{"nanos":0,"secs":300}},"unsupported_features":["shallow","partial","submodules","lfs","attributes","signing","pruning"],"verification":{"probe_on":"repo.register","status":"unverified"}},"limits":{"artifact":{"disk_reserve_bytes":268435456,"max_bundle_bytes":1073741824,"max_expanded_bytes":10737418240},"batch_items":100,"batch_response_bytes":1048576,"cache_bytes":16777216,"cache_entries":4096,"candidate_sources":64,"concurrent_mutations":4,"concurrent_reads":32,"connections":64,"git_child_waiters":64,"query_response_bytes":65536,"request_admission":64,"request_bytes":1048576,"response_bytes":8388608,"socket_io_workers":4},"operations":["capabilities","operation.show","service.metrics","repo.register","repo.binding-update","repo.show","repo.sync","repo.observation","inspect","tree","diff","contains","query.batch","repo.retain_ref","workspace.create","workspace.inspect","workspace.checkpoint","workspace.retire","workspace.snapshot","candidate.create","candidate.show","artifact.export","artifact.import","retention.inspect","retention.release","repo.cache-evict","doctor","maintenance","publish","operation.reconcile","operation.resolve","ref.delete"],"performance_acceptance":"not_certified","protocol_version":1,"publication":{"ref_delete":true,"target_prefixes":true,"update_modes":["fast_forward","replace"]},"state_format_version":1,"version":"0.2.0"}
+SOURCE_RETENTION_OWNER group=10430 start=21037986 session=9725 root=/tmp/.tmpsSqU4V/central
+RETAINED_RECOVERY_ENTRY capabilities={"artifact_format_version":1,"direct_only_operations":["recovery.clear-fence"],"git":{"checkout_profile":"no_attributes_v1","credential_profile_config":"available","credential_profile_labels":[],"credential_profiles":true,"metadata_attributes":["whitespace_diagnostics_v1"],"object_formats":["sha1"],"persistent_object_readers":true,"process_limits":{"max_address_space_bytes":1073741824,"max_children":16,"max_output_bytes":16777216,"timeout":{"nanos":0,"secs":300}},"unsupported_features":["shallow","partial","submodules","lfs","attributes","signing","pruning"],"verification":{"probe_on":"repo.register","status":"unverified"}},"limits":{"artifact":{"disk_reserve_bytes":268435456,"max_bundle_bytes":1073741824,"max_expanded_bytes":10737418240},"batch_items":100,"batch_response_bytes":1048576,"cache_bytes":16777216,"cache_entries":4096,"candidate_sources":64,"concurrent_mutations":4,"concurrent_reads":32,"connections":64,"git_child_waiters":64,"query_response_bytes":65536,"request_admission":64,"request_bytes":1048576,"response_bytes":8388608,"socket_io_workers":4},"operations":["capabilities","operation.show","service.metrics","repo.register","repo.binding-update","repo.show","repo.sync","repo.observation","inspect","tree","diff","contains","query.batch","repo.retain_ref","workspace.create","workspace.inspect","workspace.checkpoint","workspace.retire","workspace.snapshot","candidate.create","candidate.show","artifact.export","artifact.import","retention.inspect","retention.release","repo.cache-evict","doctor","maintenance","publish","operation.reconcile","operation.resolve","ref.delete"],"performance_acceptance":"not_certified","protocol_version":1,"publication":{"ref_delete":true,"target_prefixes":true,"update_modes":["fast_forward","replace"]},"state_format_version":1,"version":"0.2.0"}
+RETAINED_RECOVERY_ENTRY binding={"allow_file_transport":true,"allowed_refs":["refs/heads/main"],"allowed_targets":["refs/heads/main"],"binding_generation":1,"credential_profile":null,"feature_profile":null,"identity":"retained-recovery-qualification","mode":"central","object_format":"sha1","remote_url":"/tmp/.tmp6VWdEO/remote.git","repository_id":"472a7b16-b533-415a-b3c6-2f3bb99d703f"}
+RETAINED_RECOVERY_ENTRY task=00000000-0000-0000-0000-000000000003 fixture_attempt=ba318422-fc94-4ced-9111-73543249e824 source=f904e0b69ad9d61241020ff4f0e2d64324cf2bc1 retained=c6538196d901952ede2bdce5a15d864f10140a4e target=f2840baef8533f98012309ab29d5efd31c6e1ee8
+RETAINED_RECOVERY_ENTRY admission_error=None
+SOURCE_RETENTION_OWNER_DRAINED group=10365
+RETAINED_RECOVERY_ENTRY binding={"allow_file_transport":true,"allowed_refs":["refs/heads/main"],"allowed_targets":["refs/heads/main"],"binding_generation":1,"credential_profile":null,"feature_profile":null,"identity":"retained-recovery-qualification","mode":"central","object_format":"sha1","remote_url":"/tmp/.tmpsSqU4V/remote.git","repository_id":"9b84ce66-6c6f-4464-b649-22921916530e"}
+test profiled_source::real_git::named_main_admits_the_exact_external_commit_before_retained_recovery ... ok
+RETAINED_RECOVERY_ENTRY task=00000000-0000-0000-0000-000000000003 fixture_attempt=86208eb6-2357-400f-880c-9d593d2c8f35 source=f904e0b69ad9d61241020ff4f0e2d64324cf2bc1 retained=c6538196d901952ede2bdce5a15d864f10140a4e target=dd7230b45ded8c862a6707a33e564589ada1ade3
+RETAINED_RECOVERY_ENTRY admission_error=None
+RETAINED_RECOVERY_ENTRY unchanged_main_admission_error=Some(SourceObservation(ObservationExpired))
+SOURCE_RETENTION_OWNER_DRAINED group=10430
+
+thread 'profiled_source::real_git::unchanged_main_refreshes_before_retained_recovery_admission' (10139) panicked at crates/aq-server/tests/it_profiled/profiled_source/real_git.rs:194:13:
+unchanged named-main refresh must admit retained recovery: SourceObservation(ObservationExpired)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test profiled_source::real_git::unchanged_main_refreshes_before_retained_recovery_admission ... FAILED
+
+failures:
+
+failures:
+    profiled_source::real_git::unchanged_main_refreshes_before_retained_recovery_admission
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 543 filtered out; finished in 8.96s
+
+error: test failed, to rerun pass `-p aq-server --test it_profiled`
