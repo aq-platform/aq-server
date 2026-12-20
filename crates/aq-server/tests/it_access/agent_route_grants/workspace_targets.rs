@@ -551,7 +551,15 @@ async fn documented_request_shapes_pass_the_command_dispatcher() {
                     ),
                     "{request}: {status} {body}"
                 );
-                assert_ne!(body["error"], "invalid_request", "{request}: {body}");
+                let reason = if cfg!(feature = "project_environments") {
+                    "no live worker"
+                } else {
+                    "project_environments"
+                };
+                assert!(
+                    body["message"].as_str().unwrap().contains(reason),
+                    "{request}: {body}"
+                );
             } else {
                 assert_eq!(status, StatusCode::OK, "{request}: {body}");
                 let requested = json!(requested.unwrap());

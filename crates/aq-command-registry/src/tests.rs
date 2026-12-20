@@ -2284,21 +2284,23 @@ fn workspace_withdraw_routes_identify_one_request_and_preserve_task_scope() {
 
 #[cfg(feature = "supervisor_full_access")]
 #[test]
-fn published_workspace_withdraw_matches_registry() {
+fn published_workspace_request_and_withdraw_match_registry() {
     let registry = Registry::new(&actions()).unwrap();
     let generated = document(&registry, &BTreeMap::new());
     let published: Value =
         serde_json::from_str(include_str!("../../../protocol/commands/v1/commands.json")).unwrap();
-    let entry = |doc: &Value| {
-        doc["commands"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|command| command["name"] == "task.workspace.withdraw")
-            .unwrap()
-            .clone()
-    };
-    assert_eq!(entry(&generated), entry(&published));
+    for name in ["task.workspace.request", "task.workspace.withdraw"] {
+        let entry = |doc: &Value| {
+            doc["commands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|command| command["name"] == name)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(entry(&generated), entry(&published), "{name}");
+    }
 }
 
 #[test]
