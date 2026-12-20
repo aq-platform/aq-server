@@ -551,11 +551,12 @@ async fn proxy(
         return Err(super::refusal(Refusal::StaleLease));
     }
     // The workspace grants no try refs. Hold the relevant approval, binding,
-    // and attempt locks through the upstream request.
-    let response = aq_delivery::git_grant::forward(
+    // and attempt locks through the upstream request. A push of a head this
+    // attempt's accepted LFS candidate covers carries that exchange's scope.
+    let response = aq_delivery::git_grant::forward_workspace(
         pool,
         socket,
-        (&grant.grant, None),
+        (&grant.grant, id),
         (repository, &path),
         request,
     )

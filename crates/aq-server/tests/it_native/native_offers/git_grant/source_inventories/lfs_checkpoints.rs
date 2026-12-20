@@ -47,9 +47,12 @@ pub(super) struct Fixture {
     pub(super) task_ref: String,
     /// The independently authorized read-only LFS sibling, if any.
     pub(super) secondary: Option<Secondary>,
+    /// Every sibling source the fixture added, in order.
+    pub(super) siblings: Vec<Secondary>,
 }
 
 /// A read-only sibling source whose inventory tracks one secondary asset.
+#[derive(Clone)]
 pub(super) struct Secondary {
     pub(super) repository: Uuid,
     pub(super) head: String,
@@ -63,16 +66,16 @@ pub(super) fn secondary_bytes() -> Vec<u8> {
     bytes
 }
 
-/// Register a read-only sibling of the task whose inventory at `head` tracks
-/// `bytes`; central storage already holds them.
-async fn add_secondary(case: &Case, bytes: Vec<u8>) -> Secondary {
+/// Register a sibling of the task with `access` whose inventory at `head`
+/// tracks `bytes`; central storage already holds them.
+async fn add_secondary(case: &Case, bytes: Vec<u8>, access: &str) -> Secondary {
     {
         let (project, repository, head) = (Uuid::new_v4(), Uuid::new_v4(), "e".repeat(40));
         let pool = &case.env.env.pool;
         sqlx::query("INSERT INTO project_execution_bindings(project_id,revision,binding,validated_at_ms,binding_observation) VALUES($1,1,jsonb_build_object('enabled',true,'repository_id',$2::text,'repository_binding_generation',1),1,'{}')")
             .bind(project).bind(repository.to_string()).execute(pool).await.unwrap();
-        sqlx::query("INSERT INTO task_workspace_sources(home_project_id,task_id,target_project_id,project_revision,repository_id,binding_generation,commit_oid,access,state) VALUES($1,$2,$3,1,$4,1,$5,'read','approved')")
-            .bind(case.env.lineage.project_id).bind(case.env.lineage.task_id).bind(project).bind(repository).bind(&head)
+        sqlx::query("INSERT INTO task_workspace_sources(home_project_id,task_id,target_project_id,project_revision,repository_id,binding_generation,commit_oid,access,state) VALUES($1,$2,$3,1,$4,1,$5,$6,'approved')")
+            .bind(case.env.lineage.project_id).bind(case.env.lineage.task_id).bind(project).bind(repository).bind(&head).bind(access)
             .execute(pool).await.unwrap();
         let digest = Digest::of(&bytes);
         let manifest = serde_json::to_vec(&json!({"repository_id":repository,"binding_generation":1,"checkout_head":head,
@@ -108,6 +111,16 @@ async fn fixture(lfs: bool) -> Fixture {
 /// [`fixture`], optionally beside a read-only LFS sibling. The bare
 /// repository logs every task ref update, so ref advances can be counted.
 pub(super) async fn fixture_with(lfs: bool, secondary: bool) -> Fixture {
+    let sources: &[(&str, Vec<u8>)] = if secondary {
+        &[("read", secondary_bytes())]
+    } else {
+        &[]
+    };
+    fixture_sources(lfs, sources).await
+}
+
+/// [`fixture_with`] beside one sibling per `(access, asset bytes)`.
+pub(super) async fn fixture_sources(lfs: bool, sources: &[(&str, Vec<u8>)]) -> Fixture {
     let mut case = native_offer::setup_source_features().await;
     let work = tempfile::tempdir().unwrap();
     git(work.path(), &["init", "-b", "main"]);
@@ -134,13 +147,15 @@ pub(super) async fn fixture_with(lfs: bool, secondary: bool) -> Fixture {
             bytes,
         );
     }
-    let secondary = if secondary {
-        Some(add_secondary(&case, secondary_bytes()).await)
-    } else {
-        None
-    };
+    let mut siblings = Vec::new();
+    for (access, bytes) in sources {
+        siblings.push(add_secondary(&case, bytes.clone(), access).await);
+    }
+    let secondary = (sources.first())
+        .filter(|(access, _)| *access == "read")
+        .and(siblings.first().cloned());
     enroll(&mut case, true);
-    let offer = feature_offer(&case, lfs || secondary.is_some()).await;
+    let offer = feature_offer(&case, lfs || !siblings.is_empty()).await;
     let c = setup_from(case, offer).await;
     let granted = grant(&c).await.unwrap();
     let task_ref = aq_delivery::commands::task_branch(c.case.env.lineage.task_id);
@@ -153,6 +168,7 @@ pub(super) async fn fixture_with(lfs: bool, secondary: bool) -> Fixture {
         base,
         task_ref,
         secondary,
+        siblings,
     }
 }
 
