@@ -389,7 +389,7 @@ operation as `AQ-Operation`, `AQ-Attempt`, `AQ-Binding-Generation`, the range
 base as `AQ-Base`, the task ref and, for a primary with `environment_try`,
 the attempt's try ref. The import operation is created once per attempt,
 checkpoint operation and repository and recorded with the transfer, artifact
-handle, bundle size and digest (`lfs_checkpoint_imports`, migration 0321), so
+handle, bundle size and digest (`lfs_checkpoint_imports`, migration 0334), so
 a restart, a lost reply or a concurrent identical request resumes the same
 aq-git operation instead of starting another. Writable siblings that share
 one checkpoint operation get one import each, isolated by repository.

@@ -47,4 +47,4 @@ CREATE INDEX lfs_checkpoint_imports_staging ON lfs_checkpoint_imports (updated_a
     WHERE NOT staging_released;
 CREATE INDEX lfs_checkpoint_imports_handles ON lfs_checkpoint_imports (attempt_id, checkpoint_operation_id)
     WHERE state = 'accepted' AND handle_released_at_ms IS NULL;
-UPDATE meta SET value='321' WHERE key='state_format_version';
+UPDATE meta SET value='334' WHERE key='state_format_version';
