@@ -127,6 +127,16 @@ pub enum OfferRefusal {
         service: String,
         action: String,
     },
+    /// Node `node_id` has not passed the project's `sandbox_check` for
+    /// `harness` at its current boot and worker build: its qualification job
+    /// is queued or running (`output_tail` absent), or the commands failed
+    /// there with this output.
+    NodeNotQualified {
+        node_id: Uuid,
+        harness: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_tail: Option<String>,
+    },
     /// The offer needs more than one slot of node `node_id` provides.
     SlotResourcesShort {
         node_id: Uuid,
@@ -385,6 +395,7 @@ impl OfferRefusal {
             #[cfg(feature = "project_environments")]
             Self::NoNodeHasEnvironment { .. } => "no_node_has_environment",
             Self::SlotResourcesShort { .. } => "slot_resources_short",
+            Self::NodeNotQualified { .. } => "node_not_qualified",
             Self::SubmoduleSource { .. } => "submodule_source",
             Self::HandoffCandidateNotReady { .. } => "handoff_candidate_not_ready",
         }
@@ -460,7 +471,7 @@ impl OfferRefusal {
                 "This route requires {tool}. Check the task's workspace, execution environment and role permissions."
             ),
             Self::HostedEnvironmentIdentityConflict { environment } => format!("AQ has already used {environment} for a different environment definition. An owner must approve a new, unused version of the admitted PostgreSQL 17 image in the project settings."),
-            Self::HostedWorkspaceCapacityUnavailable => "AQ is waiting for a Git Home worktree and a qualified multi-UID rootless DockerLocal worker with workspace bind paths and the admitted PostgreSQL 17 template ready on its current boot.".into(),
+            Self::HostedWorkspaceCapacityUnavailable => "AQ is waiting for a Git Home worktree and a multi-UID rootless DockerLocal worker with workspace bind paths and the admitted PostgreSQL 17 template ready on its current boot.".into(),
             #[cfg(feature = "project_environments")]
             Self::EnvironmentMissingCapability {
                 environment,
@@ -494,6 +505,18 @@ impl OfferRefusal {
                 action,
             } => format!(
                 "AQ holds this task: the saved work of handed-off attempt {predecessor} is not ready ({reason}), and its successor does not start from the original base. Responsible: {service}. Next: {action} AQ rechecks on each scheduling pass and starts the successor once from the saved work."
+            ),
+            Self::NodeNotQualified {
+                node_id,
+                harness,
+                output_tail: None,
+            } => format!(
+                "AQ does not offer this task on node {node_id} yet: the node is running the project's sandbox_check for {harness} first. It is offered there once the check passes."
+            ),
+            Self::NodeNotQualified {
+                node_id, harness, ..
+            } => format!(
+                "AQ does not offer this task on node {node_id}: the project's sandbox_check failed there for {harness} (output_tail). It runs again when main moves, the node reboots or updates, or the Setting changes; an empty sandbox_check qualifies every node."
             ),
             Self::SlotResourcesShort {
                 node_id,
@@ -658,7 +681,7 @@ pub async fn clear_after_compose(pool: &PgPool, task: Uuid) {
 }
 
 async fn clear_matching(pool: &PgPool, task: Uuid, include_ancestry: bool) {
-    let cleared = sqlx::query("DELETE FROM task_offer_refusals WHERE task_id=$1 AND ($2 OR refusal->>'code' NOT IN ('delivery_ancestry_wait','slot_resources_short','source_observation','hosted_workspace_capacity_unavailable','workspace_source_unavailable','submodule_source','handoff_candidate_not_ready'))")
+    let cleared = sqlx::query("DELETE FROM task_offer_refusals WHERE task_id=$1 AND ($2 OR refusal->>'code' NOT IN ('delivery_ancestry_wait','slot_resources_short','node_not_qualified','source_observation','hosted_workspace_capacity_unavailable','workspace_source_unavailable','submodule_source','handoff_candidate_not_ready'))")
         .bind(task)
         .bind(include_ancestry)
         .execute(pool)
@@ -867,6 +890,29 @@ mod tests {
             SourceFailure::ExportCapacityBusy.code(),
             "source_export_capacity_busy"
         );
+    }
+
+    #[test]
+    fn an_unqualified_node_shows_its_output_tail_beside_a_bounded_message() {
+        let node = uuid::Uuid::new_v4();
+        let pending = OfferRefusal::NodeNotQualified {
+            node_id: node,
+            harness: "claude".into(),
+            output_tail: None,
+        };
+        let shown = pending.shown(3);
+        assert_eq!(shown["code"], "node_not_qualified");
+        assert!(shown.get("output_tail").is_none(), "{shown}");
+        let failed = OfferRefusal::NodeNotQualified {
+            node_id: node,
+            harness: "claude".into(),
+            output_tail: Some("x".repeat(4096)),
+        };
+        let shown = failed.shown(4);
+        assert_eq!(shown["output_tail"].as_str().unwrap().len(), 4096);
+        for refusal in [pending, failed] {
+            assert!(refusal.message().len() <= 512, "{}", refusal.message());
+        }
     }
 
     #[test]

@@ -453,6 +453,11 @@ pub async fn compile(
     // An admitted version's own platform text wins over the shipped one.
     #[cfg(feature = "project_environments")]
     let platform = catalog.platform_text(&environment).unwrap_or(platform);
+    // Node qualification (and so its check list) exists only with project environments.
+    #[cfg(feature = "project_environments")]
+    let sandbox_check = super::qualification::sandbox_check(&state.store.pool, project).await?;
+    #[cfg(not(feature = "project_environments"))]
+    let sandbox_check: Vec<String> = Vec::new();
     let mut prepared = Vec::new();
     for harness in harnesses {
         let reporting = super::result_startup::for_adapter(state, &harness.adapter)?;
@@ -520,6 +525,7 @@ pub async fn compile(
                 admitted_startup_limit,
                 binding.publication.as_ref().map(|p| p.target.as_str()),
                 workspace.read_only_git,
+                &sandbox_check,
             );
         }
         let policy = GraphAccessPolicy {
@@ -578,7 +584,13 @@ pub async fn compile(
 }
 /// Apply to every writable launch, including custom roles and environments.
 /// Required context and retained evidence have first claim on the byte budget.
-fn advise_handoff(startup: &mut StartupText, limit: u64, target: Option<&str>, history: bool) {
+fn advise_handoff(
+    startup: &mut StartupText,
+    limit: u64,
+    target: Option<&str>,
+    history: bool,
+    sandbox_check: &[String],
+) {
     let Some((roles::StartupPart::Platform, platform)) = startup.instructions.first_mut() else {
         return;
     };
@@ -592,6 +604,14 @@ fn advise_handoff(startup: &mut StartupText, limit: u64, target: Option<&str>, h
         note.push_str(
             " Mounted history is a frozen snapshot. Inspect AQ's checkout notes before using it.",
         );
+    }
+    // The project's `sandbox_check`, the commands every node qualified with.
+    if !sandbox_check.is_empty() {
+        let commands: Vec<String> = sandbox_check.iter().map(|c| format!("`{c}`")).collect();
+        note.push_str(&format!(
+            " Before handing back, run: {}.",
+            commands.join("; ")
+        ));
     }
     if (startup.rendered.len() + note.len()) as u64 <= limit {
         startup.rendered.insert_str(platform.len(), &note);
@@ -612,7 +632,18 @@ fn handoff_guidance_preserves_custom_context_and_its_limit() {
     .with_retry_evidence(|_| Some("Retained patch".into()));
     let original = startup.clone();
     let target = Some("refs/heads/release/2");
-    advise_handoff(&mut startup, u64::MAX, target, true);
+    advise_handoff(&mut startup, u64::MAX, target, true, &[]);
+    assert!(!startup.rendered.contains("Before handing back"));
+    let mut checked = original.clone();
+    let checks = ["cargo test -p aq-git".to_string(), "pg_isready".to_string()];
+    advise_handoff(&mut checked, u64::MAX, target, true, &checks);
+    assert!(
+        checked
+            .rendered
+            .contains("Before handing back, run: `cargo test -p aq-git`; `pg_isready`."),
+        "{}",
+        checked.rendered
+    );
     assert!(startup.rendered.contains("refs/heads/release/2"));
     assert!(startup.rendered.contains("frozen snapshot"));
     assert!(startup.rendered.ends_with("Custom role\n\nRetained patch"));
@@ -626,7 +657,13 @@ fn handoff_guidance_preserves_custom_context_and_its_limit() {
             .join("\n\n")
     );
     let mut tight = original.clone();
-    advise_handoff(&mut tight, startup.rendered.len() as u64 - 1, target, true);
+    advise_handoff(
+        &mut tight,
+        startup.rendered.len() as u64 - 1,
+        target,
+        true,
+        &[],
+    );
     assert_eq!(tight, original);
 }
 
@@ -644,12 +681,10 @@ pub(super) enum HostedShortfall {
 
 /// The poll decisions of [`HostedShortfall`]. A shortfall returned from
 /// composition carries one of these after [`HOSTED_SHORTFALL`].
-pub(super) const HOSTED_CODES: [&str; 11] = [
+pub(super) const HOSTED_CODES: [&str; 9] = [
     "hosted_workspace_git_home_unavailable",
     "hosted_workspace_execution_not_container",
     "hosted_workspace_environment_not_allowed",
-    "hosted_workspace_node_not_qualified",
-    "hosted_workspace_qualified_boot_differs",
     "hosted_workspace_backend_not_docker_local",
     "hosted_workspace_container_confinement_unavailable",
     "hosted_workspace_bind_paths_unadvertised",

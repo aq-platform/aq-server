@@ -142,7 +142,6 @@ async fn admit(
         || !binding.allowed_environments.iter().any(|e| e == SOURCE)
         || !projects.hosted_git_postgres_projects.contains(&project)
         || !binding.eligible_node(projects, request.node_id)
-        || projects.hosted_git_postgres_nodes.get(&request.node_id) != Some(&request.boot_id)
     {
         return Err(conflict(
             "project or node is outside the approved PostgreSQL 17 scope",
