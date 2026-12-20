@@ -102,6 +102,22 @@ path the run prints. `evidence.json` holds:
 `logs/` keeps the build, stack, node and SQL output. Credential-shaped values
 are redacted.
 
+Under GitHub Actions a failed run also prints up to eight `::error`
+annotations. The first one for a failed case gives its error, the events it
+reached, its measurements and the commands that failed. The others hold each
+node's log tail, the server log tail and the handoff and refusal rows. A check
+run's annotations can be read without repository access, for example from
+`GET /repos/aq-platform/aq-server/check-runs/<job id>/annotations`. The job
+log and the artifact both need credentials. When a wait times out, its error
+names what was still missing. For pickup, that is the task's attempts and offer
+refusals. For the checkpoint, it is the fixture's observation. For the graceful
+stop, it is the handoff row, result head, source receipt IDs and source
+transfers, each checked separately.
+
+The driver stops a node with SIGTERM and waits for the `shutdown_grace_ms`
+that enrollment wrote to its `service.toml` (120 s by default), plus the
+service's 30 s stop margin and 30 s of slack. Only then does it kill the node.
+
 CI runs `scripts/handoff-smoke --case checkpoint-handoff` in the `two-worker recovery`
 job (`checkpoint-handoff` in `.github/workflows/ci.yml`). That job is part of
 the `tests` aggregate and `FULL_ONLY` in `scripts/ci-scope.py`, and uploads the
@@ -126,6 +142,15 @@ The plain handoff's image result is pending. Its first packaged merge-group
 run (50654662070) stopped in setup when the server recreated with the
 generated `[result_media]` section exited. The root that section names did not
 exist, and the server requires it at startup. Setup step 6 now creates it.
+The second run (50662773108, group on main 006b407e) completed setup. It then
+failed inside `checkpoint-handoff` about six minutes into the case, which
+points at the graceful stop. Its cause could not be read without repository
+access: the job log and the artifact both need credentials, and that run
+printed no annotations. Two driver defects are fixed. The driver used to add
+`shutdown_grace_ms` only when `service.toml` lacked it, but enrollment always
+writes it, so the edit never applied. The driver then killed a stopping node
+after 120 s, the same as its grace. Also, a timed-out wait now names the
+missing evidence in a public annotation.
 Read the hosted run's
 `two-worker-recovery` artifact for the image scenario outcome. The driver
 tests (`scripts/test-handoff-smoke.py`) exercise a recorded backend.

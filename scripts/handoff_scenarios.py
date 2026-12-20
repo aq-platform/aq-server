@@ -40,7 +40,9 @@ ROOT = Path(__file__).resolve().parents[1]
 # bearer credential. The prefixes are assembled at run time so this file holds
 # no credential-shaped literal.
 SECRET_KEY = re.compile(r"(credential|token|secret|password|authorization|cookie|private|material)", re.I)
-SECRET_VALUE = re.compile(r"\b(?:%s)[A-Za-z0-9_\-]{8,}|\bBearer\s+\S+|\beyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+" % "|".join(
+# The last alternative is the stack's disposable login (handoff_stack.import_login).
+SECRET_VALUE = re.compile(r"\b(?:%s)[A-Za-z0-9_\-]{8,}|\bBearer\s+\S+|\beyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+"
+                          r"|\baq-handoff-disposable-[0-9a-f]{8,}" % "|".join(
     prefix + "_" for prefix in ("aq" + "n", "aq" + "a", "aq" + "t", "sk" + "-ant")))
 REDACTED = "[redacted]"
 

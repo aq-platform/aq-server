@@ -54,7 +54,10 @@ GIT_IDENTITY = ("-c user.name='AQ Recovery Fixture' -c user.email=fixture@invali
 RUNNING_S = 600
 HANDOFF_S = 240
 SETTLE_S = 600
-SHUTDOWN_GRACE_MS = 60000
+# What `aq-worker service enroll` writes (aq-node-service ServiceConfig): the stop grace, after
+# which the service forces its slots, and the margin its unit allows beyond it (STOP_MARGIN).
+DEFAULT_GRACE_MS = 120000
+STOP_MARGIN_S = 30
 POLL_S = 3
 SYNC_EVERY_S = 15
 
@@ -125,6 +128,20 @@ def media_root_script(root):
     return f"mkdir -p {quoted}\nchmod 0700 {quoted}\ntest -O {quoted}\n"
 
 
+def service_grace_ms(text):
+    """The stop grace an enrolled node's service.toml sets (the service's default when absent)."""
+    import tomllib
+    grace = tomllib.loads(text).get("shutdown_grace_ms", DEFAULT_GRACE_MS)
+    if not isinstance(grace, int) or grace <= 0:
+        raise hs.ScenarioError(f"service.toml sets no usable shutdown_grace_ms ({grace!r})")
+    return grace
+
+
+def stop_wait_s(grace_ms):
+    """How long a SIGTERM'd node may take: its grace, then its forced stop inside the stop margin."""
+    return grace_ms / 1000 + STOP_MARGIN_S + 30
+
+
 def export_base(request_bytes):
     """The base commit of a launch source export request (profiled_source_exports.request_bytes)."""
     request = json.loads(request_bytes)
@@ -143,6 +160,7 @@ class Node:
         self.process = None
         self.log = None
         self.peak_rss = 0
+        self.grace_ms = DEFAULT_GRACE_MS
 
     @property
     def env(self):
@@ -510,12 +528,8 @@ class ImageBackend:
                   "--native-template", str(self.base / "node/config/native.json"),
                   "--aq-git", str(runtime / "aq-git"), "--git-executable", str(runtime / "git-runtime/bin/git")],
                  label=f"enroll-{name}", input=code + "\n", env=node.env)
-        service = node.config_dir / "service.toml"
-        text = service.read_text()
-        if "shutdown_grace_ms" not in text:
-            # The default grace (120 s) only bounds how long a stop may take.
-            service.write_text(text.replace("\n[", f"\nshutdown_grace_ms = {SHUTDOWN_GRACE_MS}\n[", 1)
-                               if "\n[" in text else text + f"shutdown_grace_ms = {SHUTDOWN_GRACE_MS}\n")
+        # Enrollment always writes shutdown_grace_ms; a graceful stop may use all of it.
+        node.grace_ms = service_grace_ms((node.config_dir / "service.toml").read_text())
         slot = node.slot_worker()
         node.credential = slot["credential"]
         node.record = {"name": name, "node_id": slot["node_id"], "store": str(node.state_root)}
@@ -555,11 +569,12 @@ class ImageBackend:
         if node and node.process and node.process.poll() is None:
             node.process.send_signal(signal.SIGTERM)
             try:
-                node.process.wait(timeout=SHUTDOWN_GRACE_MS / 1000 + 60)
+                node.process.wait(timeout=stop_wait_s(node.grace_ms))
             except subprocess.TimeoutExpired:
                 node.process.kill()
                 node.process.wait(timeout=30)
-                raise hs.ScenarioError(f"{node.name} did not stop within its grace")
+                raise hs.ScenarioError(f"{node.name} did not stop within its {node.grace_ms} ms grace "
+                                       f"and {STOP_MARGIN_S} s stop margin")
 
     def attempt_rows(self, task):
         return self.rows("SELECT json_build_object('attempt_id', a.attempt_id, 'node', a.node_id, "
@@ -579,10 +594,17 @@ class ImageBackend:
 
     def wait_running(self, task, worker):
         def running():
-            for row in self.observe_attempts(task):
+            rows = self.observe_attempts(task)
+            for row in rows:
                 if row["node"] == worker["node_id"] and row["started"] and row["base"]:
                     return {"attempt_id": row["attempt_id"], "node": row["node"], "task": task,
                             "base": export_base(row["base"])}
+            # Not yet: what the server holds for the task, for the timeout message.
+            seen = [{"attempt_id": r["attempt_id"], "node": r["node"], "started": r["started"],
+                     "exported": bool(r["base"])} for r in rows]
+            refusals = self.rows("SELECT refusal FROM task_offer_refusals WHERE task_id = :'p0'", task,
+                                 label="task-refusals")
+            raise hs.ScenarioError(f"attempts so far: {json.dumps(seen)}; offer refusals: {json.dumps(refusals)}")
         return self.wait(f"task {task} running on {worker['name']}", running, RUNNING_S)
 
     def eligible(self, task):
@@ -603,7 +625,9 @@ class ImageBackend:
     def checkpoint(self, attempt, files):
         def recorded():
             seen = self.sandbox_observation()
-            return seen if seen and seen.get("phase") == "first" and seen.get("checkpoint") else None
+            if seen and seen.get("phase") == "first" and seen.get("checkpoint"):
+                return seen
+            raise hs.ScenarioError(f"fixture observation so far: {json.dumps(seen, sort_keys=True)}")
         seen = self.wait("the fixture's first checkpoint", recorded, RUNNING_S)
         if seen.get("edit_digest") != hs.tree_digest(files):
             raise hs.ScenarioError("the fixture checkpointed another edit than the test expects")
@@ -625,8 +649,27 @@ class ImageBackend:
                 "WHERE h.attempt_id = :'p0' AND t.attempt_id = h.attempt_id AND t.node_id = h.node_id "
                 "AND t.state = 'retained' AND t.central_receipt IS NOT NULL "
                 "ORDER BY source.position LIMIT 1", attempt["attempt_id"], label="handoff-row")
-            return rows[0] if rows else None
+            if rows:
+                return rows[0]
+            # Not yet: name which part of the evidence is still missing for the timeout message.
+            raise hs.ScenarioError("handoff evidence so far: " + json.dumps(self.handoff_state(attempt), sort_keys=True))
         return self.wait("the handoff and the predecessor's retained result checkpoint", recorded, HANDOFF_S)
+
+    def handoff_state(self, attempt):
+        """The parts graceful_stop's evidence query joins, each on its own."""
+        rows = self.rows(
+            "SELECT json_build_object("
+            "'holds_task', (SELECT holds_task FROM execution_attempts WHERE attempt_id = :'p0'), "
+            "'handoff', (SELECT reason FROM attempt_handoffs WHERE attempt_id = :'p0'), "
+            "'result_head', (SELECT report_id FROM profiled_result_heads WHERE attempt_id = :'p0'), "
+            "'source_receipt_ids', (SELECT convert_from(p.report_bytes, 'UTF8')::jsonb -> 'source_receipt_ids' "
+            "FROM profiled_result_heads r JOIN profiled_result_reports p USING (attempt_id, report_id) "
+            "WHERE r.attempt_id = :'p0'), "
+            "'transfers', (SELECT coalesce(json_agg(json_build_object('import_operation_id', import_operation_id, "
+            "'state', state, 'central_receipt', central_receipt IS NOT NULL, "
+            "'checkpoint', manifest #>> '{checkpoint,hex}') ORDER BY created_at), '[]') "
+            "FROM source_transfers WHERE attempt_id = :'p0'))", attempt["attempt_id"], label="handoff-state")
+        return rows[0] if rows else {}
 
     def handoff(self, attempt):
         rows = self.rows("SELECT row_to_json(h) FROM (SELECT reason, node_id, candidate_oid, candidate_operation_id, "

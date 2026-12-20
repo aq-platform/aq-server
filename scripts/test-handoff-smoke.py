@@ -395,6 +395,8 @@ class DriverTest(unittest.TestCase):
         text = json.dumps(record)
         self.assertNotIn(token, text)
         self.assertEqual(record["cases"][0]["timeline"][0]["authorization"], hs.REDACTED)
+        login = "aq-handoff-disposable-" + "0f" * 24
+        self.assertEqual(hs.sanitize(f"server read {login} once"), f"server read {hs.REDACTED} once")
 
     def test_failed_ci_run_states_its_cause_in_public_annotations(self):
         saved = os.environ.get("GITHUB_ACTIONS")
@@ -538,6 +540,36 @@ class ImageBackendTest(unittest.TestCase):
         backend.attempt_rows = lambda task: [offered, started]
         backend.wait = lambda title, check, seconds: check()
         self.assertEqual(backend.wait_running("task", node)["attempt_id"], "executed")
+
+    def test_stop_waits_out_the_grace_enrollment_writes(self):
+        # aq-worker service enroll always writes shutdown_grace_ms (120000); the driver once
+        # meant to lower it only when absent, so it waited 120 s for a 120 s grace.
+        enrolled = ('schema_version = 1\nprofile = "aq-worker-one"\nshutdown_grace_ms = 120000\n'
+                    '[aq_git]\nbinary = "/x/aq-git"\n')
+        self.assertEqual(stack.service_grace_ms(enrolled), 120000)
+        self.assertEqual(stack.service_grace_ms('profile = "p"\n'), stack.DEFAULT_GRACE_MS)
+        with self.assertRaisesRegex(hs.ScenarioError, "no usable shutdown_grace_ms"):
+            stack.service_grace_ms("shutdown_grace_ms = 0\n")
+        self.assertGreater(stack.stop_wait_s(120000), 120 + stack.STOP_MARGIN_S)
+        self.assertNotIn("write_text", inspect.getsource(stack.ImageBackend.worker),
+                         "the driver leaves the enrolled service.toml as written")
+
+    def test_timed_out_waits_name_the_missing_evidence(self):
+        backend = stack.ImageBackend()
+        backend.wait = lambda title, check, seconds: check()
+        node = {"name": "worker-one", "node_id": "worker-one-id"}
+        backend.attempt_rows = lambda task: [{"attempt_id": "a1", "node": "other", "started": False, "base": None}]
+        backend.rows = lambda query, *params, label="sql": [{"code": "no_capacity"}] if label == "task-refusals" else []
+        with self.assertRaisesRegex(hs.ScenarioError, r'"attempt_id": "a1".*"exported": false.*no_capacity'):
+            backend.wait_running("task", node)
+        state = {"handoff": None, "result_head": "r1", "transfers": []}
+        backend.stop = lambda worker: None
+        backend.rows = lambda query, *params, label="sql": [state] if label == "handoff-state" else []
+        with self.assertRaisesRegex(hs.ScenarioError, r'handoff evidence so far: .*"handoff": null.*"result_head": "r1"'):
+            backend.graceful_stop(node, {"attempt_id": "a1"})
+        backend.sandbox_observation = lambda: {"phase": "first"}
+        with self.assertRaisesRegex(hs.ScenarioError, r'fixture observation so far: \{"phase": "first"\}'):
+            backend.checkpoint({"attempt_id": "a1"}, hs.PLAIN_EDIT)
 
     def test_fixture_agent_makes_the_edit_the_cases_expect(self):
         spec = importlib.util.spec_from_file_location("handoff_fixture_agent", ROOT / "scripts/handoff-fixture-agent.py")
