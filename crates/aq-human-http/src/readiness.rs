@@ -85,6 +85,51 @@ mod tests {
         }
     }
 
+    /// A stand-in aq-git that answers every `capabilities` request correctly.
+    fn serve_capabilities(path: &std::path::Path) -> tokio::task::JoinHandle<()> {
+        let listener = tokio::net::UnixListener::bind(path).unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let mut reader = BufReader::new(stream);
+                let mut line = Vec::new();
+                if reader.read_until(b'\n', &mut line).await.is_err() {
+                    continue;
+                }
+                let request: serde_json::Value = serde_json::from_slice(&line).unwrap();
+                let mut reply = serde_json::to_vec(&serde_json::json!({
+                    "protocol_version": 1, "request_id": request["request_id"], "ok": true,
+                    "result": {"protocol_version": 1, "operations": ["capabilities", "repo.show"]},
+                }))
+                .unwrap();
+                reply.push(b'\n');
+                let _ = reader.get_mut().write_all(&reply).await;
+            }
+        })
+    }
+
+    /// Task 6a1f0d3e: after aq-git is killed (its socket file left behind) and
+    /// started again on the same path, readiness recovers without restarting
+    /// the server: each probe opens a new connection and keeps no state.
+    #[tokio::test]
+    async fn git_probe_recovers_when_aq_git_restarts_on_the_same_socket() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("central.sock");
+        let first = serve_capabilities(&path);
+        assert!(git_ready(&path).await);
+
+        first.abort();
+        let _ = first.await;
+        assert!(path.exists(), "a killed aq-git leaves its socket file");
+        assert!(!git_ready(&path).await);
+
+        // The restarted aq-git replaces the stale socket.
+        std::fs::remove_file(&path).unwrap();
+        let second = serve_capabilities(&path);
+        assert!(git_ready(&path).await);
+        assert!(git_ready(&path).await);
+        second.abort();
+    }
+
     #[tokio::test]
     async fn graph_probe_rejects_false_success_and_stalled_http() {
         for body in [
