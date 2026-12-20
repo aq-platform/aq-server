@@ -58,6 +58,13 @@ python3 scripts/ci-feature-run.py cargo nextest run --locked --profile ci -p aq-
     --features project_environments --test it_native --run-ignored only --no-tests=fail \
     -E 'test(/^native_initial_grant::published::actual_git::lfs_cold_start::lfs_cold_start_fetches_before_first_export_and_serves_offline$/)'
 
+# Git LFS L10: first branch publication, denied upstream upload, reverted
+# intermediate bytes, lost successful reply and restart, then a fresh PR-head
+# checkout through the official Git LFS filter. Never count a fake peer here.
+python3 scripts/ci-feature-run.py cargo nextest run --locked --profile ci -p aq-server \
+    --features project_environments --test it_native --run-ignored only --no-tests=fail \
+    -E 'test(/^native_initial_grant::published::actual_git::lfs_cold_start::lfs_first_branch_publication_uploads_reverted_history_before_ref_and_recovers_lost_reply$/)'
+
 # Git workspaces X5r: a classified return prepared with the operations the
 # pinned service registers, for an ordinary, an asset-only, a direct-child and
 # a combined main, and a conflict. Its own invocation fails when the filter selects no test.

@@ -3427,6 +3427,7 @@ mod delivery {
         };
         use aq_server::playbooks::host_adapters::DeliveryOps;
         mod enqueue_guard;
+        mod lfs_publication;
         // Task 6e732601: a rejected first read recovers on the timer to one publication.
         mod queue_recovery;
         mod read_recovery;

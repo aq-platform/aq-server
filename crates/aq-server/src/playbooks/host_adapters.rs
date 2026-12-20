@@ -37,6 +37,7 @@ mod cancellation;
 mod context;
 mod delivery_commands;
 mod delivery_decisions;
+pub(crate) mod delivery_lfs;
 mod delivery_port;
 #[cfg(feature = "scoped_playbooks")]
 mod delivery_receipts;
