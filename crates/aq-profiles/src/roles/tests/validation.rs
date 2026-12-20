@@ -408,7 +408,8 @@ fn byte_limits_come_from_the_caller() {
     );
     assert_has(
         &from_source,
-        "role `developer`: name: is over the limit of 3 bytes",
+        // The longest document reports only its size, so check a shorter one.
+        "role `reviewer`: name: is over the limit of 3 bytes",
     );
     assert_has(
         &from_source,
@@ -445,7 +446,7 @@ fn compile_collects_parse_and_validation_problems() {
     };
     assert!(
         parse.starts_with(
-            "role document `roles/developer.md`: line 21: unknown heading `## Rulez`;"
+            "role document `roles/developer.md`: line 26: unknown heading `## Rulez`;"
         ),
         "{found:#?}"
     );

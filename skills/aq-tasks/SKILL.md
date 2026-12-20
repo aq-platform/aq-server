@@ -44,6 +44,19 @@ target revision before submitting. Reconcile revision conflicts by rereading
 and reviewing the requested change. Use `aq operation show` in the sandbox or
 the owner operation lookup for uncertain mutations before resubmitting.
 
+### Acceptance criteria an agent can meet
+
+1. Every acceptance criterion is something the agent can show inside its
+   sandbox: a test, a command and its output, a file.
+2. Each criterion names the interface that delivers it (the command, route,
+   Setting, file or function).
+3. "CI passes on the exact revision", "merged", "deployed" and "verified live"
+   are never agent criteria. Delivery, the owner or an operator checks those
+   after the result.
+4. Work in another project is filed in that project, and the task that needs
+   it gets a dependency edge (`task.dependency.cross_project.add`), not a
+   criterion that reaches into the other repository.
+
 ## Estimate story points
 
 When estimating work, save the estimate in the task’s numeric `story_points`
