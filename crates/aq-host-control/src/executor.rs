@@ -16,6 +16,7 @@ use crate::output;
 use crate::protocol::{
     ErrorCode, Kind, Mark, Outcome, Phase, RECEIPT_SCHEMA, Receipt, Request, bounded, valid_commit,
 };
+use crate::rollout::RolloutFailure;
 use async_trait::async_trait;
 use std::time::Duration;
 
@@ -43,6 +44,11 @@ pub trait Steps: Send + Sync {
     async fn logs(&self, _request: &Request, _step: &str) -> String {
         String::new()
     }
+    /// The supervisor rollout failure the first failed step since the last
+    /// call left, if any (see [`crate::rollout`]). Taking it clears it.
+    fn take_rollout_failure(&self) -> Option<RolloutFailure> {
+        None
+    }
 }
 
 fn finish(
@@ -61,6 +67,7 @@ fn finish(
         detail: bounded(detail),
         commit,
         finished_at_ms: now_ms,
+        rollout: None,
     }
 }
 
@@ -70,12 +77,23 @@ async fn unhealthy(steps: &dyn Steps, request: &Request, what: String, probe: &s
     output::with_logs(&format!("{what}; last probe: {probe}"), &logs)
 }
 
-/// Carries out `request` and returns the receipt to write.
+/// Carries out `request` and returns the receipt to write. A receipt that is
+/// not a success carries the supervisor rollout failure a step left.
 pub async fn execute(
     steps: &dyn Steps,
     request: &Request,
     now_ms: &(dyn Fn() -> i64 + Sync),
 ) -> Receipt {
+    // Nothing an earlier request left may reach this receipt.
+    let _ = steps.take_rollout_failure();
+    let mut receipt = run(steps, request, now_ms).await;
+    if receipt.outcome != Outcome::Succeeded {
+        receipt.rollout = steps.take_rollout_failure();
+    }
+    receipt
+}
+
+async fn run(steps: &dyn Steps, request: &Request, now_ms: &(dyn Fn() -> i64 + Sync)) -> Receipt {
     let fail = |code: ErrorCode, detail: &str| {
         finish(request, Outcome::Failed, Some(code), detail, None, now_ms())
     };

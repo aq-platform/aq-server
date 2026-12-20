@@ -177,6 +177,12 @@ impl Lfs {
 /// way a worker supplies it: from the checkout's `.git/lfs/objects` through
 /// `workspace.checkpoint`, whose handle the admitted source retains.
 async fn setup_lfs() -> Lfs {
+    setup_lfs_with(false).await
+}
+
+/// [`setup_lfs`]; `delivery` enrolls the project in Git delivery through the
+/// real aq-git's Git HTTP socket, so the attempt holds a live Git grant.
+async fn setup_lfs_with(delivery: bool) -> Lfs {
     let mut case = native_offer::setup_source_features().await;
     let dir = case.env.env._dir.path().to_owned();
     let asset = native_offer::lfs_fixture_bytes();
@@ -256,6 +262,14 @@ async fn setup_lfs() -> Lfs {
         )
         .unwrap(),
     ));
+    if delivery {
+        Arc::make_mut(&mut case.env.env.state.config).delivery =
+            Some(aq_delivery::github::DeliveryConfig {
+                git_http_socket: Some(socket.with_extension("http")),
+                project_allowlist: std::collections::BTreeSet::from([case.env.lineage.project_id]),
+                ..Default::default()
+            });
+    }
     aq_server::profiled_execution::policies::install(&case.env.env.state)
         .await
         .unwrap();
@@ -634,3 +648,7 @@ async fn lfs_backups_keep_exact_bytes_until_the_final_reference_across_restart()
         pins.iter().map(|(_, p)| p).collect::<Vec<_>>()
     );
 }
+
+// Git LFS L9b: checkpoint ranges through aq-git's verified candidate exchange.
+#[path = "lfs_assets/checkpoint.rs"]
+mod checkpoint;

@@ -320,6 +320,14 @@ pub(crate) async fn collect(state: &AppState) -> Result<usize> {
     backup::expire(pool, now).await?;
     // Only a registered aq-git creates a reference's own handle.
     backup::release_pins(state, now).await?;
+    // Git LFS L9b: incoming checkpoint artifacts aq-git no longer reads, and
+    // transfer handles no live receipt or backup reference holds.
+    if let Err(error) =
+        crate::profiled_execution::git_grant::workspaces::extensions::checkpoint::exchange::sweep_staging(state)
+            .await
+    {
+        tracing::warn!(?error, "LFS checkpoint staging release deferred");
+    }
     // Asked once, and only when a batch awaits confirmation.
     let mut registered = None;
     let candidates: Vec<Uuid> = sqlx::query_scalar(&format!(

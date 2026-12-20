@@ -34,9 +34,28 @@ impl Body for Bytewise {
 async fn check(grant: &GitGrant, body: &str) -> Result<Bytes, Refusal> {
     let read = commands(&mut Bytewise(body.bytes().collect()), grant, &[], None).await;
     read.map(|(read, update)| {
-        assert_ne!(update, Update::Try);
+        assert!(!matches!(update, Update::Try(_)));
         read
     })
+}
+
+#[tokio::test]
+async fn the_checked_update_names_the_pushed_commit() {
+    let (old, new) = ("b".repeat(40), "c".repeat(40));
+    let g = grant(Some(&old));
+    let body = format!(
+        "{}0000PACK",
+        pkt(&format!("{old} {new} {}\0report-status\n", g.task_ref))
+    );
+    let (_, update) = commands(&mut Bytewise(body.bytes().collect()), &g, &[], None)
+        .await
+        .unwrap();
+    assert_eq!(update, Update::Task(new.clone()));
+    assert_eq!(update.head(), Some(new.as_str()));
+    let (_, probe) = commands(&mut Bytewise("0000PACK".bytes().collect()), &g, &[], None)
+        .await
+        .unwrap();
+    assert_eq!((probe.clone(), probe.head()), (Update::Nothing, None));
 }
 
 #[test]
@@ -133,7 +152,11 @@ fn only_the_attempts_own_try_ref_moves_from_any_head() {
         check_command(line(old, new, r).as_bytes(), &leased, &[], Some(&mine))
     };
     for from in [ZERO_OID, old.as_str(), new.as_str()] {
-        assert_eq!(check(from, &new, &mine), Ok(Update::Try), "from {from}");
+        assert_eq!(
+            check(from, &new, &mine),
+            Ok(Update::Try(new.clone())),
+            "from {from}"
+        );
     }
     assert!(matches!(
         check(&old, ZERO_OID, &mine),

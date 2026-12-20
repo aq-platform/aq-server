@@ -35,6 +35,8 @@ pub(super) struct Host {
     stored: bool,
     pub(super) runner:
         Option<Arc<aq_playbook_host::runner::Engine<aq_playbook_host::runner::MemoryStorage>>>,
+    /// The start-up reinstall's state, when a test reads it.
+    reinstalls: Option<authoring::complete::reinstall::Reinstalls>,
 }
 
 /// A fake engine and grant store: it records installs, grants and activations.
@@ -53,6 +55,24 @@ struct Engine {
     /// whether the delete had to wait is recorded.
     delete_during_activation: Option<i64>,
     delete_waited: Option<bool>,
+    /// The next this many installs and activations are refused as the
+    /// server's engine refuses them while its bridge is busy.
+    overloaded: usize,
+    /// Every activation for this source is refused.
+    refuses_source: Option<String>,
+}
+
+/// What the server's deployer answers while the engine bridge is busy.
+fn capacity_exhausted() -> Error {
+    Error::Conflict("The playbook engine refused: playbook_capacity_exhausted".into())
+}
+
+impl Engine {
+    fn busy(&mut self) -> bool {
+        let busy = self.overloaded > 0;
+        self.overloaded = self.overloaded.saturating_sub(1);
+        busy
+    }
 }
 
 impl authoring::Deployer for Host {
@@ -90,6 +110,9 @@ impl authoring::Deployer for Host {
     }
     async fn install(&self, artifact: &authoring::model::Artifact) -> authoring::Result<()> {
         let mut engine = self.engine.lock().unwrap();
+        if engine.busy() {
+            return Err(capacity_exhausted());
+        }
         engine.installed.insert(artifact.digest.clone());
         if let Some(runner) = &self.runner {
             runner.install(artifact.clone()).unwrap();
@@ -134,6 +157,9 @@ impl authoring::Deployer for Host {
         let mut engine = self.engine.lock().unwrap();
         if engine.refuses_activation {
             return Err(Error::Conflict("the engine is busy".into()));
+        }
+        if engine.busy() || engine.refuses_source.as_deref() == Some(_source) {
+            return Err(capacity_exhausted());
         }
         assert!(
             engine.installed.contains(digest),
@@ -217,6 +243,9 @@ impl authoring::Server for Host {
     fn now_ms(&self) -> i64 {
         clock_ms()
     }
+    fn reinstalls(&self) -> authoring::complete::reinstall::Reinstalls {
+        self.reinstalls.clone().unwrap_or_default()
+    }
     async fn submit(&self, id: Uuid, request: &Request) -> authoring::Result<()> {
         (request.validate()).map_err(|e| Error::Invalid(e.to_string()))?;
         let candidates = [login_candidate()];
@@ -289,6 +318,7 @@ async fn setup() -> (TestDb, Host) {
         engine: Arc::default(),
         stored: false,
         runner: None,
+        reinstalls: None,
     };
     (db, host)
 }
@@ -611,6 +641,7 @@ mod owner_api;
 mod reconciliation;
 mod recovery;
 mod registration;
+mod reinstall;
 mod requests;
 mod results;
 mod scoped;

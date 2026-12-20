@@ -11,10 +11,12 @@ use crate::{
 #[cfg(feature = "scoped_playbooks")]
 pub mod defaults;
 mod family;
+pub mod reinstall;
 mod saving;
 use aq_internal_work::{Outcome, Reason, store as internal};
 use aq_playbooks_model::Artifact;
 use aq_playbooks_simulation::cases::{Outcome as Authored, quote};
+pub use reinstall::reinstall_active;
 #[cfg(feature = "delivery_enrollment")]
 pub use saving::enrollment;
 use serde_json::{Value, json};
@@ -651,65 +653,6 @@ pub async fn remove<S: Server>(s: &S, source: &str) -> Result<()> {
     Ok(())
 }
 
-/// Installs and activates every active run's artifact again, as the server
-/// does at start: an engine that lost one, or a stop between recording a
-/// save and activating it, is repaired. Returns how many are active.
-pub async fn reinstall_active<S: Server>(s: &S) -> Result<usize> {
-    let pool: &PgPool = s.as_ref();
-    let (_gate, tx) = crate::calls::lock(pool).await?;
-    type Row = (i64, String, String, sqlx::types::Json<Value>);
-    let rows: Vec<Row> = sqlx::query_as(
-        "SELECT r.id,r.source_id,s.binding,r.artifact FROM playbook_authoring_runs r
-         JOIN playbook_sources s ON s.id=r.source_id
-         WHERE r.status='saved' AND r.active AND s.deleted_at_ms IS NULL
-           AND s.parent_source_id IS NULL ORDER BY r.id",
-    )
-    .fetch_all(pool)
-    .await?;
-    // One source that cannot be put back does not keep the others out.
-    let mut first = Ok(rows.len());
-    for (run, source, binding, artifact) in &rows {
-        if let Err(e) = reinstall_set(s, *run, source, binding, &artifact.0).await {
-            tracing::warn!(%source, error = %e, "active playbook not reinstalled");
-            first = first.and(Err(e));
-        }
-    }
-    tx.commit().await?;
-    first
-}
-
-async fn reinstall_set(
-    s: &impl Server,
-    run: i64,
-    source: &str,
-    binding: &str,
-    artifact: &Value,
-) -> Result<()> {
-    let children = family::bindings(s.as_ref(), source).await?;
-    if children.is_empty() {
-        return reinstall(s, source, binding, artifact).await;
-    }
-    let record = store::get(s.as_ref(), source)
-        .await?
-        .ok_or_else(|| not_found(source))?;
-    if !cfg!(feature = "scoped_playbooks") {
-        s.ensure_grant(source, &record.capabilities).await?;
-    }
-    let artifact = serde_json::from_value(artifact.clone()).map_err(|_| Error::Corrupt)?;
-    family::publish(s, s.as_ref(), &record, run, artifact, children).await
-}
-
-async fn reinstall<S: Server>(s: &S, source: &str, binding: &str, artifact: &Value) -> Result<()> {
-    let artifact: Artifact =
-        serde_json::from_value(artifact.clone()).map_err(|_| Error::Corrupt)?;
-    let record = (store::get(s.as_ref(), source).await?).ok_or_else(|| not_found(source))?;
-    if !cfg!(feature = "scoped_playbooks") {
-        s.ensure_grant(source, &record.capabilities).await?;
-    }
-    s.install(&artifact).await?;
-    s.activate(source, binding, &artifact.digest).await
-}
-
 /// One pass over the unfinished runs: a run without its internal task gets
 /// it submitted, and a run whose task has ended has the result recorded.
 /// Returns how many runs it looked at.
@@ -792,7 +735,7 @@ pub async fn deploy<S: Server>(s: &S, id: i64) -> Result<bool> {
     let Some((binding, artifact)) = row else {
         return Ok(false);
     };
-    reinstall(s, &source, &binding, &artifact.0).await?;
+    reinstall::reinstall(s, &source, &binding, &artifact.0).await?;
     sqlx::query("UPDATE playbook_authoring_runs SET deployed=TRUE WHERE id=$1")
         .bind(id)
         .execute(&mut *tx)
@@ -845,16 +788,17 @@ pub fn internal_error(e: aq_internal_work::Error) -> Error {
     }
 }
 
-/// Runs [`tick`] every [`config::POLL_MS`](crate::config::POLL_MS) until `stop`, after putting the active
-/// playbooks back in the engine ([`reinstall_active`], tried until it
-/// succeeds once: the engine may open after the server does).
+/// Runs [`tick`] every [`config::POLL_MS`](crate::config::POLL_MS) until `stop`, while putting the active
+/// playbooks back in the engine ([`reinstall::pass`]): each source until it
+/// is back, a failed one again after its backoff (the engine may open after
+/// the server does, or be busy recovering). [`Server::reinstalls`] shows where
+/// each source is.
 pub async fn serve<S: Server>(s: S, mut stop: tokio::sync::watch::Receiver<bool>) {
     let poll = Duration::from_millis(crate::config::POLL_MS);
-    let mut reinstalled = false;
+    let reinstalls = s.reinstalls();
     for pass in 0_u64.. {
-        // Every 15th pass until it has succeeded once.
-        if !reinstalled && pass % 15 == 0 {
-            reinstalled = reinstall_active(&s).await.is_ok();
+        if !reinstalls.complete() {
+            reinstall::pass(&s, &reinstalls).await;
         }
         if let Err(e) = tick(&s).await {
             tracing::warn!(error = %e, "authoring runs not advanced");
@@ -866,9 +810,14 @@ pub async fn serve<S: Server>(s: S, mut stop: tokio::sync::watch::Receiver<bool>
         {
             crate::catch_up(&s, &record).await;
         }
+        // A reinstall retry due before the next poll is not kept waiting.
+        let due = (reinstalls.next_due_ms()).map(|at| at.saturating_sub(reinstalls.now_ms()));
+        let wait = due.map_or(poll, |ms| {
+            poll.min(Duration::from_millis(u64::try_from(ms).unwrap_or(0)))
+        });
         tokio::select! {
             _ = stop.wait_for(|stop| *stop) => return,
-            () = tokio::time::sleep(poll) => {}
+            () = tokio::time::sleep(wait) => {}
         }
     }
 }
