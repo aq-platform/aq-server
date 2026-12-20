@@ -96,9 +96,9 @@ is asked or answered. `task.retry` on a held result runs delivery again
 without starting an agent.
 
 For longer repairs, link a real prerequisite with `task.dependency.add`. Use
-`resume_held` only for an eligible override you can authorize. For a failed
-policy result, verify the dependency and use the authorized retained retry
-path. Verify pickup after the prerequisite clears.
+`resume_held` only for an eligible override you can authorize. For a held
+result, verify the dependency: delivery decides again when it clears. Verify
+pickup after the prerequisite clears.
 
 ## Asking the owner
 

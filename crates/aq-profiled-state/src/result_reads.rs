@@ -362,25 +362,3 @@ pub async fn reworked_without_facts(
     .fetch_all(pool)
     .await
 }
-
-/// Only a failed, policy-held result of this specific predecessor can
-/// require a retained retry plan. The caller owns the admission transaction.
-pub async fn policy_held_report(
-    conn: &mut PgConnection,
-    task: Uuid,
-    predecessor: Uuid,
-) -> sqlx::Result<Option<Uuid>> {
-    sqlx::query_scalar(concat!(
-        "SELECT h.report_id FROM execution_attempts a JOIN profiled_result_heads h USING(attempt_id)
-         JOIN profiled_result_reports r USING(attempt_id,report_id)
-         JOIN delivery_decisions d ON d.result_id=h.report_id AND d.task_id=a.task_id
-         WHERE a.task_id=$1 AND a.attempt_id=$2 AND d.decision='held' AND d.reason='policy'
-         AND convert_from(r.report_bytes,'UTF8')::jsonb->>'outcome'='failed' AND NOT ",
-        aq_machine_control::launch_failure_sql!("r"),
-        " FOR SHARE OF h,d"
-    ))
-    .bind(task)
-    .bind(predecessor)
-    .fetch_optional(conn)
-    .await
-}

@@ -4,10 +4,7 @@ use crate::{
     AppState,
     agent_access::scheduling::TaskContext,
     error::AppError,
-    profiled_execution::{
-        context_projection::{self, Projection},
-        policy_retry,
-    },
+    profiled_execution::context_projection::{self, Projection},
     project_bindings::domain::{EligibilityRequest, FrozenProjectBinding, ProjectRecord},
 };
 use aq_profiles::{
@@ -45,7 +42,6 @@ pub struct Compiled {
     pub route: Option<aq_routing::RouteLimits>,
     pub workspace_alternative: bool,
     pub integration: Option<aq_delivery::local_integration::Plan>,
-    pub policy_retry: Option<(policy_retry::Input, aq_admission::Digest)>,
 }
 impl Compiled {
     pub fn launch(&self) -> Result<roles::Launch<'_>, AppError> {
@@ -253,20 +249,6 @@ pub async fn compile(
     let integration = {
         let mut conn = state.store.pool.acquire().await.map_err(crate::error::db)?;
         super::super::local_integration::active(&mut conn, context.revision.task_id).await?
-    };
-    let policy_retry = {
-        let mut conn = state.store.pool.acquire().await.map_err(crate::error::db)?;
-        // No predecessor means no retry input, even with retained blocker results.
-        let retry = policy_retry::active(&mut conn, context.revision.task_id, predecessor).await?;
-        if let Some(retry) = &retry {
-            retry.check_scope(
-                binding,
-                record.revision,
-                &context.revision,
-                &context.context,
-            )?;
-        }
-        retry.map(|retry| (retry.input, retry.pin))
     };
     if let Some(plan) = &integration {
         let raw = &context.context;
@@ -490,28 +472,7 @@ pub async fn compile(
         )
         .await?;
         let admitted_startup_limit = limit.max(startup.rendered.len() as u64);
-        let mut startup = if let Some((input, _)) = &policy_retry {
-            let text = match input.startup(admitted_startup_limit, startup.rendered.len()) {
-                Ok(text) => text,
-                Err(error) => {
-                    let refusal =
-                        aq_role_settings::refusals::OfferRefusal::RetryPatchExceedsBudget {
-                            predecessor: predecessor.ok_or(AppError::Internal)?,
-                            bytes: input.startup_bytes(startup.rendered.len())?,
-                            limit: admitted_startup_limit,
-                        };
-                    crate::role_settings::offer_refused(
-                        state,
-                        context.revision.task_id,
-                        project,
-                        &refusal,
-                    )
-                    .await;
-                    return Err(error);
-                }
-            };
-            startup.with_retry_evidence(|_| Some(text))
-        } else if let Some(plan) = &integration {
+        let mut startup = if let Some(plan) = &integration {
             let text = plan
                 .startup(limit, startup.rendered.len())
                 .ok_or_else(|| refused("retained integration input exceeds startup budget"))?;
@@ -579,7 +540,6 @@ pub async fn compile(
         workspace_alternative,
         snapshot: active,
         integration,
-        policy_retry,
     })
 }
 /// Apply to every writable launch, including custom roles and environments.

@@ -98,17 +98,6 @@ a node's build changes. An owner retry with a reason still ends any of them.
 `task.pause` (with a reason and the task version) holds a task until
 `task.resume`; a running attempt continues, but nothing new starts.
 
-## Recover an oversized retained retry patch
-
-For a ready task that is routed but receives no attempt, read `task.work` and
-its digest finding. `retry_patch_exceeds_budget` means retained retry input
-exceeds the configured startup budget. A supervisor can use `task.retry` with
-`fresh=true`, the current expected task version, and a reason to discard that
-input. The next attempt checks out the published task branch head (merging the
-current source as required), without applying the retained patch. Earlier
-results and retained evidence remain on record. Verify a new Started receipt.
-Alternatively, raise the startup budget in Settings and let admission try again.
-
 ## Milestones and capture requirements
 
 Mark a task as a milestone when it delivers a user-visible step forward worth

@@ -94,7 +94,7 @@ fn task_and_worker_summary(kind: &str) -> Option<&'static str> {
         }
         "task.resume" => "End a task's pause, with a reason, so AQ offers it again",
         "task.retry" => {
-            "Release a settled attempt for replacement; with enqueue=true, explicitly allow delivery after a supervisor dequeue; with fresh, use current source after a changed binding or unpublished delivery, or discard an oversized retained retry patch and resume the published task branch. Local fast-forward recovery supplies the retained patch and original criteria to one integration attempt; result.integration.check records its separate CI receipt"
+            "Release a settled attempt for replacement, or send a result delivery holds back to delivery, which decides again and starts no agent; with enqueue=true, explicitly allow delivery after a supervisor dequeue; with fresh, use current source after a changed binding or unpublished delivery. Local fast-forward recovery supplies the retained patch and original criteria to one integration attempt; result.integration.check records its separate CI receipt"
         }
         "task.needs.set" => {
             "Set or clear a task’s environment capabilities before admission or after stopped work is reconciled"

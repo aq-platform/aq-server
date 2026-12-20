@@ -408,15 +408,6 @@ impl<'a> PollDiagnostics<'a> {
         }
     }
 
-    async fn record_retry(&self, state: &AppState, subject: RefusedTask, reason: &str) {
-        use super::super::policy_retry;
-        policy_retry::record_refusal(state, subject.project, subject.task, reason).await;
-        self.record(
-            Some(subject.task),
-            policy_retry::refusal_code(reason).expect("known retry reason"),
-        );
-    }
-
     fn record(&self, task: Option<Uuid>, reason: &'static str) {
         self.record_with_assembly(task, reason, None);
     }
@@ -1364,7 +1355,7 @@ async fn offers(
                             let mut conn = pool.acquire().await.map_err(db)?;
                             let predecessor = a.replacement().map(|r| r.predecessor);
                             if let Some(code) =
-                                replacement::result_retry_hold(&mut conn, task, predecessor).await?
+                                replacement::result_hold(&mut conn, task, predecessor).await?
                             {
                                 a = Assessment::Blocked(code);
                             }
@@ -1385,26 +1376,6 @@ async fn offers(
                             .is_some()
                             {
                                 return Ok(Assessment::Blocked("owner_retry_pending"));
-                            }
-                            if replacement.needs_release
-                                && super::super::policy_retry::report_of(
-                                    &mut connection,
-                                    task,
-                                    replacement.predecessor,
-                                )
-                                .await?
-                                .is_some()
-                            {
-                                let reason = super::super::policy_retry::missing_reason(
-                                    "retained_local_integrations.plan",
-                                );
-                                super::super::policy_retry::record_refusal(
-                                    state, project, task, &reason,
-                                )
-                                .await;
-                                return Ok(Assessment::Blocked(
-                                    super::super::policy_retry::NEEDS_RETRY,
-                                ));
                             }
                         }
                         if let Assessment::Blocked(reason) = a {
@@ -1714,13 +1685,6 @@ async fn offers(
             )
         };
         let compiled = match on_heap(compile).await {
-            Err(AppError::Conflict(reason))
-                if super::super::policy_retry::refusal_code(&reason).is_some() =>
-            {
-                diagnostics.record_retry(state, refused_task, &reason).await;
-                skipped.insert(task.task_id);
-                continue;
-            }
             Err(AppError::SourceObservation(reason)) => {
                 record_source_failure(state, &diagnostics, refused_task, &claim, reason).await;
                 if reason.node_wide() {
@@ -1805,7 +1769,6 @@ async fn offers(
                     let code = match reason.as_str() {
                         replacement::OWNER_QUESTION_PENDING => replacement::OWNER_QUESTION_PENDING,
                         BLOCKED => BLOCKED,
-                        replacement::RETRY_REQUIRED => replacement::RETRY_REQUIRED,
                         aq_delivery::git_grant::PUBLICATION_REDISPATCH_PENDING => {
                             aq_delivery::git_grant::PUBLICATION_REDISPATCH_PENDING
                         }
@@ -1886,18 +1849,7 @@ async fn offers(
             }
             None => None,
         };
-        // The policy retry carries its own patch and can follow the moving ref.
-        // Other replacements follow the existing stale-base checks.
         let fresh_base = match replacement.as_ref().filter(|_| retained.is_some()) {
-            Some(_)
-                if compiled.policy_retry.is_some()
-                    && matches!(
-                        policy_record.source,
-                        aq_admission::SourceSelection::NamedRef { .. }
-                    ) =>
-            {
-                true
-            }
             Some(r) if enrolled => {
                 let fresh = || {
                     replacement::fresh_base(state, task.task_id, r.predecessor, &context.context)
@@ -2193,13 +2145,6 @@ async fn offers(
                 )
             };
             let mut compiled = match on_heap(compile).await {
-                Err(AppError::Conflict(reason))
-                    if super::super::policy_retry::refusal_code(&reason).is_some() =>
-                {
-                    diagnostics.record_retry(state, refused_task, &reason).await;
-                    skipped.insert(task.task_id);
-                    return Ok(false);
-                }
                 Err(AppError::SourceObservation(reason)) => {
                     record_source_failure(state, &diagnostics, refused_task, &claim, reason).await;
                     if reason.node_wide() {
@@ -2448,13 +2393,6 @@ async fn offers(
                     )
                     .await;
                     diagnostics.record(Some(task.task_id), refusal.code());
-                    skipped.insert(task.task_id);
-                    return Ok(false);
-                }
-                Err(AppError::Conflict(reason))
-                    if super::super::policy_retry::refusal_code(&reason).is_some() =>
-                {
-                    diagnostics.record_retry(state, refused_task, &reason).await;
                     skipped.insert(task.task_id);
                     return Ok(false);
                 }

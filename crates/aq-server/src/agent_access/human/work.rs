@@ -132,12 +132,8 @@ impl TaskWork<'_> {
         }
     }
     async fn offer_hold(&self, open: bool, execution: &Value, raw: &Value) -> Option<Value> {
-        if !open || !crate::role_settings::tables(self.state) {
+        if !open || !execution.is_null() || !crate::role_settings::tables(self.state) {
             return None;
-        }
-        if !execution.is_null() {
-            let reason = aq_role_settings::refusals::shown(self.pool, self.id).await?;
-            return (reason["code"] == "policy_retry_input_missing").then_some(reason);
         }
         if let Err(error) =
             super::offer_waits::refresh(self.state, &self.record.binding, self.id, raw).await
@@ -395,12 +391,6 @@ impl TaskWork<'_> {
         let owner_retry_operation = owner_retry
             .as_ref()
             .and_then(|reason| reason["operation_id"].as_str()?.parse::<Uuid>().ok());
-        let retry_custody = if open && hold.is_none() {
-            crate::profiled_execution::policy_retry::work_reason(pool, self.record, id, &raw)
-                .await?
-        } else {
-            None
-        };
         let delivery_holds = crate::delivery_holds::inspect(s, p, id).await?;
         let admission = delivery_holds
             .iter()
@@ -429,7 +419,6 @@ impl TaskWork<'_> {
             .chain(role_hold)
             .chain(offer_hold)
             .chain(graph_wait)
-            .chain(retry_custody)
             .chain(aq_human_work::launch_retry_wait(pool, id, (s.clock)().timestamp_millis()).await)
             .chain(owner_retry.filter(|reason| {
                 !supervised_recovery_available
@@ -462,25 +451,6 @@ impl TaskWork<'_> {
                 readiness["state"] = json!("waiting");
             }
             readiness["blocker_counts"] = summary.counts();
-        }
-        if readiness["state"] == "ready"
-            && let Some((attempt, report)) = crate::profiled_execution::replacement::retry_review(
-                pool,
-                p,
-                id,
-                now_ms.max(0) as u64,
-            )
-            .await?
-        {
-            readiness["state"] = json!("held");
-            readiness["reasons"] = json!([{
-                "code": "task_held",
-                "hold_reason": crate::profiled_execution::replacement::RETRY_REQUIRED,
-                "attempt_id": attempt,
-                "result_id": report,
-                "status": "stopped",
-                "message": "Review the retained result and any existing pull request. Starting another attempt requires a new retry authorization."
-            }]);
         }
         let route_policy = aq_routing::CompactRoute::from_metadata(&raw["node"]["metadata"])
             .ok()
