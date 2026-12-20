@@ -7,13 +7,9 @@
 //! step; for `logs`, the step that failed).
 use crate::executor::Steps;
 use crate::output::{self, Tail};
-<<<<<<< HEAD
-use crate::protocol::{self, Request};
+use crate::protocol::{self, Mark, PROGRESS_SCHEMA, Progress, Request};
 use crate::rollout::{self, RolloutFailure};
-=======
-use crate::protocol::{Mark, PROGRESS_SCHEMA, Progress, Request};
 use crate::spool::Spool;
->>>>>>> refs/remotes/central/main
 use async_trait::async_trait;
 use serde::Deserialize;
 use std::{path::PathBuf, process::ExitStatus, sync::Mutex, time::Duration};
@@ -73,18 +69,15 @@ pub struct HostConfig {
     /// Restores `AQ_HOST_PREVIOUS_COMMIT` (or the build before the last
     /// activation) and restarts the service.
     pub rollback: Option<Vec<String>>,
-<<<<<<< HEAD
     /// The log the supervisor rollout in `activate` (or another step) writes,
     /// such as the roll-supervisors log. When a step fails and this file was
     /// written while it ran, the receipt keeps its failing `prove_delivery`
     /// probe and its redacted last lines (see [`crate::rollout`]).
     pub supervisor_rollout_log: Option<PathBuf>,
-=======
     /// Prints, for the receipt, what the host knows about the failed
     /// `AQ_HOST_STEP` (a probe result, the tail of a log the step keeps, the
     /// server's log after a failed health check). Optional.
     pub logs: Option<Vec<String>>,
->>>>>>> refs/remotes/central/main
     /// Opt in to creating private repositories through the host GitHub CLI,
     /// exclusively under this organization. Separate from the host shell.
     pub private_repository_owner: Option<String>,
@@ -156,16 +149,8 @@ impl CommandHost {
         argv: &[String],
         request: &Request,
         commit: Option<&str>,
-<<<<<<< HEAD
-    ) -> Result<(), String> {
-        let Some(argv) = command else {
-            return Err(format!("the host file configures no {name} command"));
-        };
-        let started = std::time::SystemTime::now();
-=======
         step: &str,
     ) -> Result<(Option<String>, Tail, Tail), String> {
->>>>>>> refs/remotes/central/main
         let mut child = Command::new(&argv[0]);
         child
             .args(&argv[1..])
@@ -210,12 +195,28 @@ impl CommandHost {
             Ok(Ok(status)) if status.success() => None,
             Ok(Ok(status)) => Some(ended(status)),
         };
-<<<<<<< HEAD
-        let (err, out) = (
-            err.into_inner().unwrap_or_else(|e| e.into_inner()),
-            out.into_inner().unwrap_or_else(|e| e.into_inner()),
-        );
-        let mut detail = output::failure(name, argv, &ending, &err, &out, &self.secrets);
+        let tail = |t: Mutex<Tail>| t.into_inner().unwrap_or_else(|e| e.into_inner());
+        Ok((ending, tail(err), tail(out)))
+    }
+
+    async fn run(
+        &self,
+        name: &str,
+        command: &Option<Vec<String>>,
+        request: &Request,
+        commit: Option<&str>,
+    ) -> Result<(), String> {
+        let Some(argv) = command else {
+            return Err(format!("the host file configures no {name} command"));
+        };
+        let started = std::time::SystemTime::now();
+        let (ending, err, out) = self
+            .capture(argv, request, commit, name)
+            .await
+            .map_err(|e| format!("{name}: {e}"))?;
+        let Some(ending) = ending else { return Ok(()) };
+        let logs = self.logs(request, name).await;
+        let mut detail = output::failure(name, argv, &ending, &err, &out, &logs, &self.secrets);
         let log = self
             .config
             .supervisor_rollout_log
@@ -231,29 +232,6 @@ impl CommandHost {
             let mut kept = self.rollout.lock().unwrap_or_else(|e| e.into_inner());
             kept.get_or_insert(failure);
         }
-=======
-        let tail = |t: Mutex<Tail>| t.into_inner().unwrap_or_else(|e| e.into_inner());
-        Ok((ending, tail(err), tail(out)))
-    }
-
-    async fn run(
-        &self,
-        name: &str,
-        command: &Option<Vec<String>>,
-        request: &Request,
-        commit: Option<&str>,
-    ) -> Result<(), String> {
-        let Some(argv) = command else {
-            return Err(format!("the host file configures no {name} command"));
-        };
-        let (ending, err, out) = self
-            .capture(argv, request, commit, name)
-            .await
-            .map_err(|e| format!("{name}: {e}"))?;
-        let Some(ending) = ending else { return Ok(()) };
-        let logs = self.logs(request, name).await;
-        let detail = output::failure(name, argv, &ending, &err, &out, &logs, &self.secrets);
->>>>>>> refs/remotes/central/main
         tracing::warn!(operation = %request.operation_id, step = name, %detail, "host command failed");
         Err(detail)
     }
@@ -326,13 +304,12 @@ impl Steps for CommandHost {
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
     }
-<<<<<<< HEAD
     fn take_rollout_failure(&self) -> Option<RolloutFailure> {
         self.rollout
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take()
-=======
+    }
     fn progress(&self, request: &Request, phases: &[Mark]) {
         let progress = Progress {
             schema: PROGRESS_SCHEMA.into(),
@@ -361,7 +338,6 @@ impl Steps for CommandHost {
             Err(e) => format!("(the logs command failed: {e})"),
         };
         output::redact(text.trim(), &self.secrets)
->>>>>>> refs/remotes/central/main
     }
 }
 
@@ -542,7 +518,7 @@ mod tests {
         assert!(receipt.well_formed(), "{receipt:?}");
         assert!(
             receipt.detail.starts_with(
-                "activate: supervisor rollout failed: prove_delivery probe fresh_command (canary codex-canary) failed\nactivate: `sh "
+                "the rollback did not restore a healthy server; activate: supervisor rollout failed: prove_delivery probe fresh_command (canary codex-canary) failed\nactivate: `sh "
             ),
             "{}",
             receipt.detail
@@ -577,7 +553,10 @@ mod tests {
         .unwrap();
         let receipt = execute(&h, &req, &|| 0).await;
         assert!(
-            receipt.detail.starts_with("activate: `sh ") && !receipt.detail.contains("probe"),
+            receipt
+                .detail
+                .starts_with("the rollback did not restore a healthy server; activate: `sh ")
+                && !receipt.detail.contains("prove_delivery"),
             "{}",
             receipt.detail
         );

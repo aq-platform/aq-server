@@ -146,7 +146,20 @@ the owner chat.
    `stage: pull release`, `stage: docker build`, `stage: migration check`,
    `stage: image tag`), and print why it exits non-zero.
 
-<<<<<<< HEAD
+   **A rollout script must put its failing probe and log tail in the
+   receipt.** A step that sends a sub-command's output to a file (a supervisor
+   rollout writing `fleet-activation.log`) leaves only its own exit in the
+   tails above. Either print the probe result and the last lines of that log
+   to stderr before exiting non-zero, or configure `logs` to print them. The
+   `logs` output is redacted the same way, kept after the stderr and stdout
+   tails under `--- host logs (last lines) ---`, and given up to half of the
+   2048 bytes.
+
+   A failed health check's detail names what was expected, the last probe
+   (`GET <health_url>:` and the connection error, or the HTTP status and the
+   `database` and `source_revision` it answered), then the `logs` output for
+   `health`.
+
    **Supervisor rollout failures.** When `activate` also rolls the
    supervisor fleet, set `supervisor_rollout_log` in the host file to the log
    that rollout writes (for example the roll-supervisors log). When a step
@@ -165,8 +178,10 @@ the owner chat.
    When no probe can be identified, the detail keeps the generic text and
    `rollout` keeps only the tail. Without the key, a probe is still read from
    the command's own stdout and stderr. The operation (`rollout` in
-   `server.operations`), `server.status` (`control.last_operation.rollout`;
-   the log tail is shown only to the owner) and the owner notice show both.
+   `server.operations`), `server.status` (`control.last_operation.rollout`)
+   and the owner notice show both. A viewer's `server.status` and the agent
+   command `server.deployment` show the probe, scope and canary but not the
+   log tail.
 
    The probe comes from this contract, which the rollout script should
    follow: as its last line on failure, to the log or to stderr, print
@@ -191,21 +206,6 @@ the owner chat.
    file, and install and restart `aq-host-control` from this release. Deploy
    the server release first: an older server cannot read a receipt with a
    `rollout` member and settles that operation as `host_timeout`.
-=======
-   **A rollout script must put its failing probe and log tail in the
-   receipt.** A step that sends a sub-command's output to a file (a supervisor
-   rollout writing `fleet-activation.log`) leaves only its own exit in the
-   tails above. Either print the probe result and the last lines of that log
-   to stderr before exiting non-zero, or configure `logs` to print them. The
-   `logs` output is redacted the same way, kept after the stderr and stdout
-   tails under `--- host logs (last lines) ---`, and given up to half of the
-   2048 bytes.
-
-   A failed health check's detail names what was expected, the last probe
-   (`GET <health_url>:` and the connection error, or the HTTP status and the
-   `database` and `source_revision` it answered), then the `logs` output for
-   `health`.
->>>>>>> refs/remotes/central/main
 
    `health_url` is the server's loopback `/readyz` as the host reaches it. The
    host waits for `database: ok` and, for a deploy, `source_revision` equal to

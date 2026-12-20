@@ -66,11 +66,7 @@ pub fn routes() -> Router<AppState> {
         )
 }
 
-<<<<<<< HEAD
-const COLUMNS: &str = "operation_id,kind,commit_sha,previous_commit,reason,requested_by,requested_via,requested_at_ms,deadline_ms,boot_id,state,error_code,detail,finished_at_ms,settled_boot_id,rollout";
-=======
-const COLUMNS: &str = "operation_id,kind,commit_sha,previous_commit,reason,requested_by,requested_via,requested_at_ms,deadline_ms,boot_id,state,error_code,detail,finished_at_ms,settled_boot_id,progress";
->>>>>>> refs/remotes/central/main
+const COLUMNS: &str = "operation_id,kind,commit_sha,previous_commit,reason,requested_by,requested_via,requested_at_ms,deadline_ms,boot_id,state,error_code,detail,finished_at_ms,settled_boot_id,progress,rollout";
 
 fn view(row: &PgRow) -> Value {
     json!({
@@ -89,24 +85,15 @@ fn view(row: &PgRow) -> Value {
         "detail": row.get::<String, _>("detail"),
         "finished_at_ms": row.get::<Option<i64>, _>("finished_at_ms"),
         "settled_boot_id": row.get::<Option<Uuid>, _>("settled_boot_id"),
-<<<<<<< HEAD
+        "progress": row.get::<Value, _>("progress"),
         "rollout": row.get::<Option<Value>, _>("rollout"),
     })
 }
 
-/// An operation as `/api/status` shows it to any signed-in user: no reason,
-/// requester or detail (the owner reads those from the audit log). A failed
-/// supervisor rollout's probe and redacted log tail are kept, so
-/// `server.status` says why a deploy rolled back; [`for_viewer`] drops the
-/// tail for a user who is not the owner.
-=======
-        "progress": row.get::<Value, _>("progress"),
-    })
-}
-
 /// An operation as `/api/status` shows it to a viewer and `server.deployment`
-/// to an agent: no reason, requester or detail.
->>>>>>> refs/remotes/central/main
+/// to an agent: no reason, requester or detail. A failed supervisor rollout's
+/// probe (and scope and canary) is kept, so it says why a deploy rolled back;
+/// the rollout log tail is the owner's only.
 fn brief(full: &Value) -> Value {
     let keep = [
         "operation_id",
@@ -117,17 +104,18 @@ fn brief(full: &Value) -> Value {
         "requested_via",
         "requested_at_ms",
         "finished_at_ms",
-<<<<<<< HEAD
-        "rollout",
-=======
         "progress",
->>>>>>> refs/remotes/central/main
     ];
-    Value::Object(
-        keep.iter()
-            .map(|k| ((*k).to_string(), full[*k].clone()))
-            .collect(),
-    )
+    let mut brief: serde_json::Map<String, Value> = keep
+        .iter()
+        .map(|k| ((*k).to_string(), full[*k].clone()))
+        .collect();
+    let mut rollout = full["rollout"].clone();
+    if let Some(r) = rollout.as_object_mut() {
+        r.remove("log_tail");
+    }
+    brief.insert("rollout".into(), rollout);
+    Value::Object(brief)
 }
 
 enum Failure {
@@ -458,16 +446,6 @@ async fn submit(state: &AppState, call: Call) -> Result<(StatusCode, Json<Value>
         .await
         .map_err(db)?;
     Ok((StatusCode::ACCEPTED, Json(view(&row))))
-}
-
-/// `control` as a user who is not the owner sees it: no rollout log tail.
-pub fn for_viewer(mut control: Value) -> Value {
-    for key in ["open_operation", "last_operation"] {
-        if let Some(rollout) = control[key]["rollout"].as_object_mut() {
-            rollout.remove("log_tail");
-        }
-    }
-    control
 }
 
 /// Gives an open operation its outcome. True when this call did, so exactly

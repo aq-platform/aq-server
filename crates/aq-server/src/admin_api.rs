@@ -106,30 +106,17 @@ struct StatusResponse {
     control: serde_json::Value,
 }
 
-<<<<<<< HEAD
-async fn status(State(state): State<AppState>, user: CurrentUser) -> Json<StatusResponse> {
-    let control = crate::server_control::status(&state, crate::server_control::boot()).await;
-    let control = match user.0.role {
-        Role::Owner => control,
-        _ => crate::server_control::for_viewer(control),
-    };
-=======
 async fn status(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
 ) -> Json<StatusResponse> {
     let owner = user.role == Role::Owner;
->>>>>>> refs/remotes/central/main
     Json(StatusResponse {
         version: version_info(),
         health: "ok",
         update: crate::updates::status_summary(&state),
         worker_install: state.config.workers.install.published(),
-<<<<<<< HEAD
-        control,
-=======
         control: crate::server_control::status(&state, crate::server_control::boot(), owner).await,
->>>>>>> refs/remotes/central/main
     })
 }
 

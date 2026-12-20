@@ -639,8 +639,11 @@ impl Steps for RollingHost {
     async fn rollback(&self, r: &aq_host_control::Request) -> Result<(), String> {
         self.host.rollback(r).await
     }
-    async fn healthy(&self, expect: Option<&str>, _: Duration) -> bool {
-        expect == Some(self.previous.as_str())
+    async fn healthy(&self, expect: Option<&str>, _: Duration) -> Result<(), String> {
+        match expect == Some(self.previous.as_str()) {
+            true => Ok(()),
+            false => Err("not the previous build".into()),
+        }
     }
     fn take_rollout_failure(&self) -> Option<aq_host_control::rollout::RolloutFailure> {
         self.host.take_rollout_failure()
@@ -754,11 +757,14 @@ async fn a_failed_supervisor_rollout_is_recorded_with_its_probe_and_log_tail() {
     assert_eq!(last["operation_id"], json!(op));
     assert_eq!(last["rollout"]["probe"], "fresh_command");
     assert_eq!(last["rollout"]["log_tail"], tail);
+    // A viewer and server.deployment see the probe but not the log.
+    let boot = server_control::boot();
+    let brief = &server_control::status(&f.state, boot, false).await["last_operation"];
+    assert_eq!(brief["rollout"]["probe"], "fresh_command");
+    assert_eq!(brief["rollout"]["canary"], "codex-canary");
     assert!(
-        server_control::for_viewer(whole["control"].clone())["last_operation"]["rollout"]
-            .get("log_tail")
-            .is_none(),
-        "a viewer does not see the log"
+        brief["rollout"].get("log_tail").is_none(),
+        "a viewer does not see the log: {brief}"
     );
 
     // The owner notice names the probe and carries the tail.

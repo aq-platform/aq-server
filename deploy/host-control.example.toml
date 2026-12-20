@@ -16,16 +16,13 @@ build    = ["/usr/local/bin/aq-host-build"]
 activate = ["/usr/local/bin/aq-host-activate"]   # ln -sfn /opt/aq/builds/$AQ_HOST_COMMIT /opt/aq/current && systemctl --user restart aq-server
 restart  = ["systemctl", "--user", "restart", "aq-server"]
 rollback = ["/usr/local/bin/aq-host-rollback"]   # same, with $AQ_HOST_PREVIOUS_COMMIT
-<<<<<<< HEAD
+# Optional: after a failed step ($AQ_HOST_STEP) or health check (health), print
+# the probe result and log tail for the receipt.
+# logs   = ["journalctl", "--user", "-u", "aq-server", "-n", "40", "--no-pager"]
 # Optional: the log the supervisor rollout in `activate` writes. When a step
 # fails and this file was written while it ran, the receipt keeps the failing
 # prove_delivery probe and the log's last lines, redacted.
 # supervisor_rollout_log = "/var/log/aq/roll-supervisors.log"
-=======
-# Optional: after a failed step ($AQ_HOST_STEP) or health check (health), print
-# the probe result and log tail for the receipt.
-# logs   = ["journalctl", "--user", "-u", "aq-server", "-n", "40", "--no-pager"]
->>>>>>> refs/remotes/central/main
 
 # Optional for the separate aq-host-exec.service. Keep the deploy configuration
 # under its existing service account. See docs/operations/host-exec.md.

@@ -36,14 +36,6 @@ pub trait Steps: Send + Sync {
     /// Makes the previous build the one the service runs and restarts it.
     async fn rollback(&self, request: &Request) -> Result<(), String>;
     /// Waits up to `timeout` for the server to answer its readiness check, as
-<<<<<<< HEAD
-    /// `expect` when one is named. False on timeout.
-    async fn healthy(&self, expect: Option<&str>, timeout: Duration) -> bool;
-    /// The supervisor rollout failure the first failed step since the last
-    /// call left, if any (see [`crate::rollout`]). Taking it clears it.
-    fn take_rollout_failure(&self) -> Option<RolloutFailure> {
-        None
-=======
     /// `expect` when one is named. On timeout, what the last probe saw.
     async fn healthy(&self, expect: Option<&str>, timeout: Duration) -> Result<(), String>;
     /// Records the phases started so far, newest last. Best effort.
@@ -51,7 +43,11 @@ pub trait Steps: Send + Sync {
     /// The host's redacted log tail after `step` failed; empty when it keeps none.
     async fn logs(&self, _request: &Request, _step: &str) -> String {
         String::new()
->>>>>>> refs/remotes/central/main
+    }
+    /// The supervisor rollout failure the first failed step since the last
+    /// call left, if any (see [`crate::rollout`]). Taking it clears it.
+    fn take_rollout_failure(&self) -> Option<RolloutFailure> {
+        None
     }
 }
 
@@ -75,18 +71,14 @@ fn finish(
     }
 }
 
-<<<<<<< HEAD
-/// Carries out `request` and returns the receipt to write. A receipt that is
-/// not a success carries the supervisor rollout failure a step left.
-=======
 /// A failed health check's detail: what was expected, the last probe and the host's logs.
 async fn unhealthy(steps: &dyn Steps, request: &Request, what: String, probe: &str) -> String {
     let logs = steps.logs(request, "health").await;
     output::with_logs(&format!("{what}; last probe: {probe}"), &logs)
 }
 
-/// Carries out `request` and returns the receipt to write.
->>>>>>> refs/remotes/central/main
+/// Carries out `request` and returns the receipt to write. A receipt that is
+/// not a success carries the supervisor rollout failure a step left.
 pub async fn execute(
     steps: &dyn Steps,
     request: &Request,
