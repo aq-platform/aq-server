@@ -499,6 +499,7 @@ impl OfferRefusal {
                 node_id, harness, ..
             } => format!(
                 "AQ does not offer this task on node {node_id}: the project's sandbox_check failed there for {harness} (output_tail). It runs again when main moves, the node reboots or updates, or the Setting changes; an empty sandbox_check qualifies every node."
+            ),
             Self::NodeLacksCapability { node_id, capability } => format!(
                 "AQ does not offer this task on node {node_id}: its worker does not register {capability}, which this task's start needs. Another node whose worker registers it gets the task; AQ rechecks when the worker registers again."
             ),
