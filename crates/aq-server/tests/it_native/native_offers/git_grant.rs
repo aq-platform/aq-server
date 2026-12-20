@@ -233,6 +233,47 @@ impl NodeGit {
             refused(&client(dir, headers, &["ls-remote", url]).await, status);
         }
     }
+    /// A live attempt reads its own repository's `main` and any task branch,
+    /// another task's included (the agent's mid-run fetch, aq-worker
+    /// `/v1/agent/workspace/fetch`); writes stay on its own task ref.
+    async fn check_reads_project_branches(&self, work: &Path, fake: &FakeGitHttp) {
+        let other = format!("refs/heads/aq/{}", Uuid::new_v4());
+        let sibling = git(
+            &fake.repository,
+            &[
+                "commit-tree",
+                "-m",
+                "sibling",
+                &format!("{}^{{tree}}", fake.base),
+                "-p",
+                &fake.base,
+            ],
+        );
+        git(&fake.repository, &["update-ref", &other, &sibling]);
+        for (reference, head) in [(other.as_str(), &sibling), ("refs/heads/main", &fake.base)] {
+            let spec = format!(
+                "{reference}:refs/fetched/{}",
+                reference.trim_start_matches("refs/heads/")
+            );
+            let out = client(work, &self.node, &["fetch", "-q", &self.url, &spec]).await;
+            assert!(out.status.success(), "fetch {reference}: {out:?}");
+            let fetched = format!(
+                "refs/fetched/{}",
+                reference.trim_start_matches("refs/heads/")
+            );
+            assert_eq!(&git(work, &["rev-parse", &fetched]), head);
+        }
+        refused(
+            &client(
+                work,
+                &self.node,
+                &["push", "-q", "--force", &self.url, &format!("HEAD:{other}")],
+            )
+            .await,
+            "403",
+        );
+        assert_eq!(git(&fake.repository, &["rev-parse", &other]), sibling);
+    }
     /// The attempt's next push moves the task ref on from the head its first
     /// push left there (the grant's lease is "absent": the ref now exists).
     async fn push_again(&self, c: &Case, attempt: Uuid, pushed: &PushedWork, grant: &GitGrant) {
@@ -476,6 +517,8 @@ async fn a_node_clones_and_pushes_only_its_attempts_task_ref_through_v1_git() {
     let node = NodeGit::new(&c, origin, attempt, &grant);
     let dir = tempfile::tempdir().unwrap();
     let pushed = node.clone_and_push(dir.path(), &fake, &grant).await;
+    node.check_reads_project_branches(&pushed.directory, &fake)
+        .await;
     node.check_access(&c, attempt, dir.path()).await;
     node.push_again(&c, attempt, &pushed, &grant).await;
     node.check_ref_protection(&pushed.directory, &grant, &fake)
