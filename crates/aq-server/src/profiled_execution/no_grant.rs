@@ -46,8 +46,13 @@ impl ClosureProof {
             || self.observed_record_revision == 0
             || self.applicable_deadline_ms == 0
             || self.closed_at_ms < self.applicable_deadline_ms
-            || !["offer_expired", "preparation_expired", "cancelled"]
-                .contains(&self.reason.as_str())
+            || ![
+                "offer_expired",
+                "preparation_expired",
+                "cancelled",
+                "worker_declined",
+            ]
+            .contains(&self.reason.as_str())
             || self.material_leases_revoked.len() > 64
             || self.material_leases_revoked.iter().any(Uuid::is_nil)
             || self.pending_deliveries_staled.len() > 256
@@ -111,6 +116,105 @@ pub async fn close_expired(
     let result = close_locked(state, &mut tx, node, attempt, None).await?;
     tx.commit().await.map_err(|_| AppError::Internal)?;
     Ok(result)
+}
+
+/// `POST /v2/worker/launch-failure`: the node holding an offered or preparing
+/// attempt will not launch it, and says at which stage and why.
+#[derive(Debug, Clone, serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Decline {
+    pub attempt_id: Uuid,
+    pub stage: String,
+    pub error: String,
+}
+pub const MAX_DECLINE_STAGE_BYTES: usize = 64;
+pub const MAX_DECLINE_ERROR_BYTES: usize = 1024;
+
+/// Closes a declined attempt at once through [`close_locked`], with
+/// `"<stage>: <error>"` as the closure's detail. Only the holding node may
+/// decline, and only before a grant. A second decline, or one after another
+/// no-grant closure, returns that closure unchanged.
+pub async fn decline(
+    state: &AppState,
+    node: &crate::worker_api::AuthenticatedNode,
+    request: &Decline,
+) -> Result<Closure, AppError> {
+    let (stage, error) = (request.stage.trim(), request.error.trim());
+    if stage.is_empty()
+        || stage.len() > MAX_DECLINE_STAGE_BYTES
+        || error.is_empty()
+        || request.error.len() > MAX_DECLINE_ERROR_BYTES
+    {
+        return Err(AppError::BadRequest(
+            "decline needs a stage of at most 64 bytes and an error of at most 1024 bytes".into(),
+        ));
+    }
+    let mut tx = state.store.pool.begin().await.map_err(crate::error::db)?;
+    for sql in [
+        "SET LOCAL lock_timeout='2s'",
+        "SET LOCAL statement_timeout='3s'",
+    ] {
+        sqlx::query(sql)
+            .execute(&mut *tx)
+            .await
+            .map_err(crate::error::db)?;
+    }
+    crate::worker_api::lock_current_node(&mut tx, node).await?;
+    let holder: Option<(Uuid, String)> =
+        sqlx::query_as("SELECT node_id,kind FROM execution_attempts WHERE attempt_id=$1")
+            .bind(request.attempt_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(crate::error::db)?;
+    match holder {
+        None => return Err(AppError::NotFound("attempt not found".into())),
+        Some((holder, _)) if holder != node.id() => {
+            return Err(AppError::Forbidden(
+                "attempt is held by another node".into(),
+            ));
+        }
+        Some((_, kind)) if kind != "profiled_v1" => {
+            return Err(AppError::Conflict("not a native attempt".into()));
+        }
+        Some(_) => {}
+    }
+    // Read by profiled_close_ungranted (migration 322) for this transaction only.
+    sqlx::query("SELECT set_config('aq.worker_decline',$1,true)")
+        .bind(format!("{stage}: {error}"))
+        .execute(&mut *tx)
+        .await
+        .map_err(crate::error::db)?;
+    let closure = close_locked(state, &mut tx, node.id(), request.attempt_id, None)
+        .await?
+        .ok_or(AppError::Internal)?;
+    tx.commit().await.map_err(crate::error::db)?;
+    if closure.changed {
+        tracing::warn!(attempt_id = %request.attempt_id, node_id = %node.id(), %stage, %error, "worker declined the launch");
+    }
+    Ok(closure)
+}
+
+pub fn routes(state: AppState) -> axum::Router<AppState> {
+    axum::Router::new()
+        .route(
+            "/v2/worker/launch-failure",
+            axum::routing::post(decline_route),
+        )
+        .layer(axum::extract::DefaultBodyLimit::max(4096))
+        .with_state(state.control_view())
+}
+async fn decline_route(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    headers: axum::http::HeaderMap,
+    crate::admin_api::ApiJson(request): crate::admin_api::ApiJson<Decline>,
+) -> Result<axum::Json<serde_json::Value>, AppError> {
+    let node = crate::worker_api::authenticate_context(&state, &headers).await?;
+    let closure = decline(&state, &node, &request).await?;
+    Ok(axum::Json(serde_json::json!({
+        "attempt_id": request.attempt_id,
+        "reason": closure.proof.reason,
+        "changed": closure.changed,
+    })))
 }
 
 /// Reuse the actual absence owner while the caller holds node ownership.

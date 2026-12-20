@@ -71,6 +71,7 @@ async fn inventory_case(unchanged: bool) {
     let start_digest = Digest::of(&serde_json::to_vec(&start).unwrap());
     let stop_digest = Digest::of(&serde_json::to_vec(&stop).unwrap());
     let report = ResultReport {
+        agent_turns: None,
         schema_version: 1,
         operation_id: Uuid::new_v4(),
         identity: WorkerIdentity { node_id, boot_id },

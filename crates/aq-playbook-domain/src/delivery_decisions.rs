@@ -544,8 +544,7 @@ pub struct Decision<'a> {
 
 /// Records `d`: a first decision on the result, or one that ends a hold. A
 /// final decision is never replaced, and a hold never replaces a decision. A
-/// result sent back for the first time adds one to the task's `returns`
-/// unless the exact report proves an interruption by the platform.
+/// result sent back for the first time adds one to the task's `returns`.
 /// Returns whether it recorded anything.
 pub async fn record(db: &mut PgConnection, d: &Decision<'_>, now_ms: i64) -> Result<bool> {
     let recorded = sqlx::query_scalar::<_, Uuid>(
@@ -575,39 +574,13 @@ pub async fn record(db: &mut PgConnection, d: &Decision<'_>, now_ms: i64) -> Res
             .execute(&mut *db)
             .await?;
     }
-    if recorded
-        && d.decision == "returned"
-        && !aq_machine_control::platform_retry::report_interrupted(db, d.task, d.result).await?
-    {
+    if recorded && d.decision == "returned" {
         sqlx::query("INSERT INTO delivery_tasks(task_id,returns) VALUES($1,1) ON CONFLICT(task_id) DO UPDATE SET returns=LEAST(delivery_tasks.returns+1,1000)")
             .bind(d.task)
             .execute(&mut *db)
             .await?;
     }
     Ok(recorded)
-}
-
-/// Project the settlement owner's verified platform return into delivery.
-/// The accounting path checks the typed report rather than the reason string.
-pub async fn record_platform_return(
-    db: &mut PgConnection,
-    task: Uuid,
-    result: Uuid,
-    now_ms: i64,
-) -> Result<bool> {
-    record(
-        db,
-        &Decision {
-            task,
-            result,
-            decision: "returned",
-            reason: Some(aq_machine_control::platform_retry::REASON),
-            detail: None,
-            update_from_main: Some(false),
-        },
-        now_ms,
-    )
-    .await
 }
 
 /// Record a hold after locking the named result.

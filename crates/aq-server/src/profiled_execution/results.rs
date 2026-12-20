@@ -87,10 +87,26 @@ pub async fn record(
         }
         return Ok(receipt);
     }
+    // A launch failure goes to no settlement or delivery: its replacement facts
+    // free the task now (the rework sweep repeats this if it is deferred).
+    let mut conn = pool.acquire().await.map_err(db)?;
+    let launch_failed =
+        aq_machine_control::launch_failure::report_failed(&mut conn, report.report_id);
+    let launch_failed = launch_failed.await.map_err(db)?;
+    drop(conn);
+    if launch_failed
+        && let Err(error) =
+            super::settlement::record_replacement_facts(state, report.report_id).await
+    {
+        tracing::warn!(report_id = %report.report_id, ?error, "launch failure facts deferred");
+    }
     if enrolled {
         if let Err(error) = super::settlement::record_facts(state, report.report_id).await {
             tracing::warn!(report_id = %report.report_id, ?error, "result facts deferred");
         }
+        return Ok(receipt);
+    }
+    if launch_failed {
         return Ok(receipt);
     }
     match super::settlement::settle_after_record(state, report.report_id).await {
@@ -462,6 +478,9 @@ pub struct RecordedResult {
     pub outcome_descriptor: aq_admission::RetainedArtifact,
     pub head_report_id: Uuid,
     pub is_current_report_head: bool,
+    /// Stopped before the agent's first turn and left nothing
+    /// ([`aq_machine_control::launch_failure`]): closed like a non-start.
+    pub launch_failed: bool,
 }
 /// Historical read under common node/attempt locks. No current machine
 /// credential, launch allowlist or fresh node incarnation is required. The
@@ -533,7 +552,11 @@ pub async fn load_locked(
     let head = aq_profiled_state::result_reads::head_report(tx, binding.attempt_id);
     let head_report_id = head.await.map_err(db)?.ok_or(AppError::Internal)?;
     let receipt_artifact = receipt.artifact(&report).map_err(|_| AppError::Internal)?;
+    let launch_failed = aq_machine_control::launch_failure::report_failed(tx, report.report_id)
+        .await
+        .map_err(db)?;
     Ok(RecordedResult {
+        launch_failed,
         origin: result_origin,
         is_current_report_head: head_report_id == report.report_id,
         head_report_id,

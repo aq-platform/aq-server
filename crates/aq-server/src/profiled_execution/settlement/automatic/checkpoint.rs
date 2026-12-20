@@ -79,7 +79,7 @@ pub(super) async fn evidence(
     let authority =
         authority::load_locked(state, tx, &r.report.binding.session, Policy::IdentityOnly).await?;
     if !r.is_current_report_head
-        || r.report.platform_interrupted()
+        || r.launch_failed
         || !authority.holds_task
         || !authority.stopped
         || authority.revoked

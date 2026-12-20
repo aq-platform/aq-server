@@ -29,12 +29,12 @@ pub use owner_availability::{
 };
 pub mod lapse;
 pub mod launch;
+pub mod launch_failure;
 pub mod limits;
 pub mod lost;
 pub mod management;
 pub mod offer_assembly;
 pub mod owner_retry;
-pub mod platform_retry;
 pub mod recent;
 pub mod settings_backend;
 pub mod skip_memo;

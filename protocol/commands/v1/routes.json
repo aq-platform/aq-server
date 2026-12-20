@@ -239,6 +239,7 @@
     {"path": "/v2/worker/artifact-handoff", "class": "node", "note": "Node/worker protocol under the node credential (worker_api::authenticate_context); never reachable through the agent channel, which refuses this namespace."},
     {"path": "/v2/worker/decline", "class": "node", "note": "Node/worker protocol under the node credential (worker_api::authenticate_context); never reachable through the agent channel, which refuses this namespace."},
     {"path": "/v2/worker/directive-ack", "class": "node", "note": "Node/worker protocol under the node credential (worker_api::authenticate_context); never reachable through the agent channel, which refuses this namespace."},
+    {"path": "/v2/worker/launch-failure", "class": "node", "note": "Node/worker protocol under the node credential (worker_api::authenticate_context); never reachable through the agent channel, which refuses this namespace."},
     {"path": "/v2/worker/messages/ack", "class": "node", "note": "Node/worker protocol under the node credential (worker_api::authenticate_context); never reachable through the agent channel, which refuses this namespace."},
     {"path": "/v2/worker/messages/poll", "class": "node", "note": "Node/worker protocol under the node credential (worker_api::authenticate_context); never reachable through the agent channel, which refuses this namespace."},
     {"path": "/v2/worker/observe", "class": "node", "note": "Node/worker protocol under the node credential (worker_api::authenticate_context); never reachable through the agent channel, which refuses this namespace."},

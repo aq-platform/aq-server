@@ -198,7 +198,7 @@ pub async fn settle(
     Ok(ClosureSettlement::Settled)
 }
 
-async fn source_receipt_locked(
+pub(crate) async fn source_receipt_locked(
     tx: &mut Transaction<'_, Postgres>,
     attempt: Uuid,
 ) -> Result<ArtifactRef, AppError> {

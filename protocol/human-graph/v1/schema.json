@@ -2419,6 +2419,18 @@
             "minItems": 1,
             "items": { "$ref": "#/components/schemas/HumanDeliveryHold" }
           },
+          "last_closure": {
+            "description": "The latest of the task's attempts that ended before its agent's first turn, and how: a no-grant closure (offer_expired, preparation_expired, cancelled, or worker_declined with the worker's stage and error as detail) or launch_failed (it stopped with no agent turn and no change; the worker's stop text is the detail). Neither is charged to the retry budget.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["attempt_id", "reason", "detail", "at_ms"],
+            "properties": {
+              "attempt_id": { "type": "string", "format": "uuid" },
+              "reason": { "enum": ["offer_expired", "preparation_expired", "cancelled", "worker_declined", "launch_failed"] },
+              "detail": { "type": ["string", "null"] },
+              "at_ms": { "type": "integer" }
+            }
+          },
           "pull_request_interventions": {
             "type": "array",
             "maxItems": 10,
