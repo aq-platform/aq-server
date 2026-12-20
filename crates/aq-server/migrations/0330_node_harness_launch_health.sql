@@ -19,4 +19,4 @@ CREATE TABLE node_harness_launch_health(
  notified BOOLEAN NOT NULL DEFAULT FALSE,
  PRIMARY KEY(node_id,harness));
 
-UPDATE meta SET value='327' WHERE key='state_format_version';
+UPDATE meta SET value='330' WHERE key='state_format_version';

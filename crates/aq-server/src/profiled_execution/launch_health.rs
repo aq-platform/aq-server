@@ -17,7 +17,7 @@ pub(crate) fn limits(d: &aq_profiles::roles::SelectionDefaults) -> Limits {
 pub(crate) fn supported(_state: &AppState) -> bool {
     #[cfg(feature = "test-support")]
     {
-        const FORMAT: u32 = 327;
+        const FORMAT: u32 = 330;
         if _state.store.fixture_profile.is_some_and(|v| v < FORMAT) {
             return false;
         }
