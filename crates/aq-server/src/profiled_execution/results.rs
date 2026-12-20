@@ -155,6 +155,9 @@ pub async fn record_pushed(
     report: &ResultReport,
     headers: &axum::http::HeaderMap,
 ) -> Result<Receipt, AppError> {
+    if let Some(receipt) = superseded(state, node, report).await? {
+        return Ok(receipt);
+    }
     super::git_grant::workspaces::extensions::checkpoint::require_complete(
         state, node, report, headers,
     )
@@ -162,6 +165,72 @@ pub async fn record_pushed(
     super::git_grant::confirm(state, node.id(), report, headers).await?;
     pin_candidate(state, report, headers).await?;
     record(state, node, report).await
+}
+/// The answer to a new report of an attempt that no longer holds its task
+/// (completed, abandoned or retried through another attempt): it can change
+/// nothing, so it is acknowledged without being recorded and the worker
+/// archives the attempt and frees its slot. Its pushed head is never checked,
+/// its source never retained and nothing is delivered. `None`: the attempt
+/// holds its task, or the report is recorded (a replay), and takes the normal
+/// path. Only the stop the server acknowledged for the attempt is answered.
+async fn superseded(
+    state: &AppState,
+    node: &AuthenticatedNode,
+    report: &ResultReport,
+) -> Result<Option<Receipt>, AppError> {
+    let (pool, binding) = (&state.store.pool, &report.binding);
+    let SessionIdentity::Remote { node_id, .. } = binding.session else {
+        return Ok(None);
+    };
+    if node_id != node.id()
+        || !aq_machine_control::attempt_released(pool, binding.attempt_id, node_id).await
+    {
+        return Ok(None);
+    }
+    result_record::validate_report(report)
+        .map_err(|_| AppError::BadRequest("invalid result report".into()))?;
+    let mut tx = pool.begin().await.map_err(db)?;
+    crate::worker_api::lock_current_node(&mut tx, node).await?;
+    let view =
+        authority::load_locked(state, &mut tx, &binding.session, Policy::IdentityOnly).await?;
+    let recorded: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM profiled_result_reports WHERE report_id=$1)",
+    )
+    .bind(report.report_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(db)?;
+    if view.holds_task || recorded {
+        return Ok(None);
+    }
+    if view.kind != Kind::ProfiledV1
+        || view.offer_id != binding.offer_id
+        || view.launch_manifest_digest.as_ref() != Some(&binding.launch_manifest_digest)
+        || view.execution_spec_digest != binding.execution_spec_digest.as_str()
+    {
+        return Err(conflict());
+    }
+    let grant = view.grant_id.ok_or_else(conflict)?;
+    let terminal = origin::load_locked(&mut tx, node_id, binding, grant, false).await?;
+    terminal.require_report(report)?;
+    let (_, spec) = load_outcome_locked(&mut tx, binding, view.project_id).await?;
+    let receipt = Receipt {
+        schema_version: 1,
+        operation_id: report.operation_id,
+        report_id: report.report_id,
+        binding: binding.clone(),
+        report_digest: result_record::report_digest(report).map_err(|_| conflict())?,
+        expected_outcome: spec.outcome_artifact,
+        stopped_receipt: terminal.artifact()?,
+        recorded_at_ms: u64::try_from((state.clock)().timestamp_millis())
+            .map_err(|_| conflict())?,
+        // The only disposition the worker accepts as settled; nothing is stored.
+        disposition: Disposition::Recorded,
+    };
+    receipt.validate_for(report).map_err(|_| conflict())?;
+    tracing::info!(report_id = %report.report_id, attempt_id = %binding.attempt_id,
+        "result of an attempt that no longer holds its task acknowledged as superseded, not recorded");
+    Ok(Some(receipt))
 }
 /// Git submodules M9b: before a successful result of a parent whose plan
 /// sealed a pin transition is recorded, create (or replay) the trusted
