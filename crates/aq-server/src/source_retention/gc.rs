@@ -3,14 +3,13 @@
 use super::profiled_base::workspace::children;
 use super::*;
 use chrono::{DateTime, Utc};
-use evidence::{Checkpoint, Correlation, Disposition, GitCall, Intent, Step};
+use evidence::{Checkpoint, Correlation, Disposition, GitCall, Intent, Outcome, Stage, Step};
+use std::collections::HashSet;
 use tokio::sync::watch;
 
 pub mod evidence;
 pub mod exports;
 
-/// Budget sent with a retention inspection: one aq-git metadata record read.
-const INSPECT_DEADLINE: Duration = Duration::from_secs(5);
 /// Budget sent with a retention release: aq-git 0.2.0's whole budget for
 /// `retention.release` (its 10 s default class; a longer request is capped).
 /// Releasing a transfer handle reads every record of aq-git's operation
@@ -19,11 +18,19 @@ const INSPECT_DEADLINE: Duration = Duration::from_secs(5);
 /// `deadline_exceeded` and keeps the operation pending; the next sweep replays
 /// it, so a budget below the scan time can never converge.
 const RELEASE_DEADLINE: Duration = Duration::from_secs(10);
-/// How long past the budget sent to wait for aq-git's own answer. aq-git
-/// finishes the journal scan before it checks the budget, so its reply (for
-/// example `deadline_exceeded` with the operation pending) arrives after the
-/// budget; a local timeout at the budget would turn it into an opaque error.
-const REPLY_GRACE: Duration = Duration::from_secs(5);
+// The GC socket deadline is the Settings value `source-retention-limits`
+// (`gc_socket_deadline_ms`, default 5 s), read at every tick. It is the budget
+// sent with a retention inspection (one aq-git metadata record read) and how
+// long past any request's budget the sweep waits for aq-git's own answer.
+// aq-git finishes the journal scan before it checks the budget, so its reply
+// (for example `deadline_exceeded` with the operation pending) arrives after
+// the budget; a local timeout at the budget would lose that answer.
+
+/// A retryable deferral of one candidate to a later sweep: never `Internal`,
+/// and never an acknowledgement. The text is fixed.
+fn deferred(reason: &'static str) -> AppError {
+    AppError::Maintenance(reason.into())
+}
 
 // A receipt of execution alone is not task acceptance. These are the actual
 // task-completion and publication owners. Use the latest settlement timestamp
@@ -44,6 +51,98 @@ const SETTLED: &str = "
 #[derive(Default)]
 pub struct Sweep {
     after: Option<Uuid>,
+}
+
+/// What one sweep tick carries across its candidates.
+struct Tick {
+    /// The GC socket deadline read from Settings for this tick.
+    deadline: Duration,
+    /// Repositories whose aq-git call hit the deadline during this tick. aq-git
+    /// serializes a repository's operations, so a held repository would make
+    /// each of its later candidates wait out the whole deadline in turn; they
+    /// are deferred to the next tick without a call instead. Other
+    /// repositories are unaffected.
+    held: HashSet<Uuid>,
+    /// The aq-git call that failed for the current task, for its deferral log.
+    failure: Option<Failure>,
+}
+
+/// The sanitized facts of one failed (or skipped) aq-git call.
+#[derive(Clone, Copy)]
+struct Failure {
+    operation: &'static str,
+    handle: Option<Uuid>,
+    stage: &'static str,
+    cause: &'static str,
+    elapsed: Duration,
+}
+
+/// The deferral log fields of the failed call, `-` when the candidate failed
+/// outside an aq-git call.
+struct Facts {
+    operation: &'static str,
+    handle: String,
+    stage: &'static str,
+    cause: &'static str,
+    call_elapsed: evidence::Ms,
+}
+
+impl Tick {
+    fn new(deadline: Duration) -> Self {
+        Self {
+            deadline,
+            held: HashSet::new(),
+            failure: None,
+        }
+    }
+    /// The GC socket deadline Setting in force now.
+    async fn read(state: &AppState) -> Result<Self> {
+        let mut conn = state.store.pool.acquire().await.map_err(internal)?;
+        let configured = limits(&mut conn).await?.gc_socket_deadline_ms;
+        Ok(Self::new(Duration::from_millis(configured)))
+    }
+    fn deadline_ms(&self) -> u128 {
+        self.deadline.as_millis()
+    }
+    /// Defer a candidate of a repository already held this tick, without a call.
+    fn skip_held(
+        &mut self,
+        repository: Uuid,
+        operation: &'static str,
+        handle: Option<Uuid>,
+    ) -> Result<()> {
+        if !self.held.contains(&repository) {
+            return Ok(());
+        }
+        self.failure = Some(Failure {
+            operation,
+            handle,
+            stage: Stage::Admission.as_str(),
+            cause: "repository_held",
+            elapsed: Duration::ZERO,
+        });
+        Err(deferred("source retention repository held this sweep"))
+    }
+    /// Take the facts of the current candidate's failed call for its log.
+    fn facts(&mut self) -> Facts {
+        let failure = self.failure.take();
+        let field = |f: fn(&Failure) -> &'static str| failure.as_ref().map_or("-", f);
+        Facts {
+            operation: field(|f| f.operation),
+            handle: failure
+                .and_then(|f| f.handle)
+                .map_or_else(|| "-".to_owned(), |h| h.to_string()),
+            stage: field(|f| f.stage),
+            cause: field(|f| f.cause),
+            call_elapsed: evidence::Ms(failure.map(|f| f.elapsed)),
+        }
+    }
+}
+
+/// A transient deferral (a deadline or a held repository), as opposed to a
+/// mismatch, refusal or store error. Every deferred candidate is retried.
+fn retryable(error: &AppError) -> bool {
+    matches!(error, AppError::Maintenance(_))
 }
 
 /// A held claim includes stopped attempts whose source/effects remain uncertain
@@ -88,6 +187,7 @@ impl Sweep {
     /// unavailable handle cannot permanently starve other settled tasks.
     pub async fn tick(&mut self, state: &AppState) -> Result<usize> {
         let rt = runtime(state)?;
+        let mut tick = Tick::read(state).await?;
         let tasks: Vec<(Uuid, i64)> = sqlx::query_as(SETTLED)
             .bind(self.after)
             .fetch_all(&state.store.pool)
@@ -106,12 +206,28 @@ impl Sweep {
                 sweep,
                 task,
                 transfer: None,
+                handle: None,
             };
-            match collect_task(state, &rt, correlation, settled_at).await {
+            tick.failure = None;
+            match collect_task(state, &rt, &mut tick, correlation, settled_at).await {
                 Ok(count) => released += count,
                 Err(error) => {
                     let elapsed_ms = started.elapsed().as_millis();
-                    tracing::warn!(%task, %sweep, elapsed_ms, ?error, "source retention GC deferred")
+                    let facts = tick.facts();
+                    tracing::warn!(
+                        %task,
+                        %sweep,
+                        operation = facts.operation,
+                        handle = %facts.handle,
+                        stage = facts.stage,
+                        cause = facts.cause,
+                        call_elapsed_ms = %facts.call_elapsed,
+                        elapsed_ms,
+                        configured_deadline_ms = tick.deadline_ms(),
+                        retryable = retryable(&error),
+                        ?error,
+                        "source retention GC deferred"
+                    )
                 }
             }
         }
@@ -143,6 +259,7 @@ async fn task_protected(state: &AppState, task: Uuid) -> Result<bool> {
 async fn collect_task(
     state: &AppState,
     rt: &Runtime,
+    tick: &mut Tick,
     correlation: Correlation,
     settled_at: i64,
 ) -> Result<usize> {
@@ -173,10 +290,11 @@ async fn collect_task(
         let transfer: Uuid = row.get("transfer_id");
         let correlation = Correlation {
             transfer: Some(transfer),
+            handle: Some(row.get("artifact_id")),
             ..correlation
         };
         let mut evidence = Checkpoint::new(correlation, reason);
-        let result = release_one(state, rt, row, &mut evidence).await;
+        let result = release_one(state, rt, tick, row, &mut evidence).await;
         evidence.finish(match &result {
             Ok(true) => Disposition::Released,
             Ok(false) => Disposition::Protected,
@@ -196,12 +314,23 @@ async fn collect_task(
 async fn release_one(
     state: &AppState,
     rt: &Runtime,
+    tick: &mut Tick,
     row: &sqlx::postgres::PgRow,
     evidence: &mut Checkpoint,
 ) -> Result<bool> {
     let task = evidence.correlation.task;
     let transfer: Uuid = row.get("transfer_id");
-    let request = saved_release_request(state, rt, row, evidence).await?;
+    let next = if row.get::<Option<Value>, _>("request").is_some() {
+        "retention.release"
+    } else {
+        "retention.inspect"
+    };
+    let handle = evidence.correlation.handle;
+    if let Err(error) = tick.skip_held(row.get("repository_id"), next, handle) {
+        evidence.step = Step::Held;
+        return Err(error);
+    }
+    let request = saved_release_request(state, rt, tick, row, evidence).await?;
     evidence.operation_id = request["operation_id"]
         .as_str()
         .and_then(|s| s.parse().ok());
@@ -212,7 +341,7 @@ async fn release_one(
     if protected {
         return Ok(false);
     }
-    release_checkpoint(state, rt, transfer, &request, evidence).await?;
+    release_checkpoint(state, rt, tick, transfer, &request, evidence).await?;
     tracing::info!(%task, %transfer, handle=%request["params"]["handle_id"], generation=%request["params"]["expected_generation"], reason=%request["params"]["reason"], "source retention released");
     Ok(true)
 }
@@ -226,13 +355,14 @@ async fn retained_checkpoints(state: &AppState, task: Uuid) -> Result<Vec<sqlx::
 async fn release_checkpoint(
     state: &AppState,
     rt: &Runtime,
+    tick: &mut Tick,
     transfer: Uuid,
     request: &Value,
     evidence: &mut Checkpoint,
 ) -> Result<()> {
     evidence.step = Step::Release;
     let request = &with_release_deadline(request);
-    let response = exchange(rt, request, evidence.correlation).await?;
+    let response = exchange(rt, tick, request, evidence.correlation).await?;
     evidence.release_replied = evidence.mark();
     evidence.step = Step::Record;
     if !aq_delivery::source_transport::release_confirmed(request, &response) {
@@ -246,6 +376,7 @@ async fn release_checkpoint(
 async fn saved_release_request(
     state: &AppState,
     rt: &Runtime,
+    tick: &mut Tick,
     row: &sqlx::postgres::PgRow,
     evidence: &mut Checkpoint,
 ) -> Result<Value> {
@@ -262,8 +393,8 @@ async fn saved_release_request(
     if manifest.artifact_id != handle || manifest.source.repository_id != repository {
         return Err(conflict("retained source identity mismatch"));
     }
-    let inspect = json!({"protocol_version":1,"request_id":Uuid::new_v4(),"operation":"retention.inspect","repository_id":repository,"expected_binding_generation":manifest.source.binding_generation,"params":{"handle_id":handle,"limit":1},"deadline_ms":INSPECT_DEADLINE.as_millis() as u64});
-    let record = exchange(rt, &inspect, evidence.correlation).await?;
+    let inspect = json!({"protocol_version":1,"request_id":Uuid::new_v4(),"operation":"retention.inspect","repository_id":repository,"expected_binding_generation":manifest.source.binding_generation,"params":{"handle_id":handle,"limit":1},"deadline_ms":tick.deadline.as_millis() as u64});
+    let record = exchange(rt, tick, &inspect, evidence.correlation).await?;
     evidence.inspected = evidence.mark();
     evidence.step = Step::Intent;
     let request = release_request(&manifest, &record, reason)?;
@@ -314,27 +445,58 @@ fn with_release_deadline(saved: &Value) -> Value {
 }
 
 /// How long to wait for aq-git's reply to `request`: the budget it carries
-/// (the fixed inspection budget when absent or malformed), plus the grace.
-fn reply_wait(request: &Value) -> Duration {
+/// (the GC socket deadline when absent or malformed, and at most the larger
+/// of the release budget and that deadline), plus the GC socket deadline as
+/// the grace for aq-git's own answer.
+fn reply_wait(request: &Value, deadline: Duration) -> Duration {
     let budget = request["deadline_ms"]
         .as_u64()
-        .map_or(INSPECT_DEADLINE, Duration::from_millis);
-    budget.min(RELEASE_DEADLINE) + REPLY_GRACE
+        .map_or(deadline, Duration::from_millis);
+    budget.min(RELEASE_DEADLINE.max(deadline)) + deadline
 }
 
 /// One bounded aq-git call; `evidence::GitCall::call` holds the unchanged
 /// connect, dispatch, reply and confirmation steps and records their timings.
-async fn exchange(rt: &Runtime, request: &Value, correlation: Correlation) -> Result<Value> {
-    let mut call = GitCall::new(correlation, request, reply_wait(request));
-    let Ok(_permit) = rt.bulk.try_acquire() else {
-        call.busy();
-        call.emit();
-        return Err(conflict("source retention busy"));
+/// A call that fails records its sanitized facts for the task's deferral log,
+/// and one that hits the deadline marks its repository held for this tick.
+async fn exchange(
+    rt: &Runtime,
+    tick: &mut Tick,
+    request: &Value,
+    correlation: Correlation,
+) -> Result<Value> {
+    let mut call = GitCall::new(correlation, request, reply_wait(request, tick.deadline));
+    call.configured_deadline = Some(tick.deadline);
+    let result = match rt.bulk.try_acquire() {
+        Ok(_permit) => {
+            let connect = tokio::net::UnixStream::connect(&rt.config.git_socket);
+            call.call(connect, request).await
+        }
+        Err(_) => {
+            call.busy();
+            Err(conflict("source retention busy"))
+        }
     };
-    let connect = tokio::net::UnixStream::connect(&rt.config.git_socket);
-    let result = call.call(connect, request).await;
     call.emit();
+    if result.is_err() {
+        if call.outcome == Some(Outcome::TimedOut)
+            && let Some(repository) = uuid_of(&request["repository_id"])
+        {
+            tick.held.insert(repository);
+        }
+        tick.failure = Some(Failure {
+            operation: call.operation,
+            handle: correlation.handle,
+            stage: call.stage.as_str(),
+            cause: call.outcome.map_or("unknown", Outcome::as_str),
+            elapsed: call.elapsed,
+        });
+    }
     result
+}
+
+fn uuid_of(value: &Value) -> Option<Uuid> {
+    value.as_str()?.parse().ok()
 }
 
 fn confirm_operation(reply: &Value, request: &Value) -> Result<()> {

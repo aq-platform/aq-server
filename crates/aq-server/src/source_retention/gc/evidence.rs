@@ -2,13 +2,14 @@
 //!
 //! A sweep tick gets one sweep UUID. Every aq-git call emits one `git_call`
 //! event and every checkpoint the sweep acts on emits one `checkpoint` event,
-//! both on the [`TARGET`] log target and both carrying the sweep, task and
-//! transfer UUIDs plus the aq-git request and operation UUIDs. Times are
-//! cumulative milliseconds from the start of that call or checkpoint, so the
-//! last recorded mark shows which stage consumed the budget. A call's
+//! both on the [`TARGET`] log target and both carrying the sweep, task,
+//! transfer and retention handle UUIDs plus the aq-git request and operation
+//! UUIDs. Times are cumulative milliseconds from the start of that call or
+//! checkpoint, so the last recorded mark shows which stage consumed the budget. A call's
 //! `deadline_ms` is how long aq-server waits for the reply and its
 //! `git_deadline_ms` the budget the request gave aq-git: a reply after the
-//! latter but before the former is aq-git's own answer to an overrun. Fields
+//! latter but before the former is aq-git's own answer to an overrun.
+//! `configured_deadline_ms` is the GC socket deadline Setting in force. Fields
 //! are fixed: UUIDs, fixed stage and outcome names, millisecond counts and a
 //! reply byte count. Request and reply payloads, refs, object IDs, error text, credentials
 //! and filesystem paths are never recorded. Elapsed time uses tokio's clock,
@@ -28,6 +29,8 @@ pub struct Correlation {
     pub sweep: Uuid,
     pub task: Uuid,
     pub transfer: Option<Uuid>,
+    /// The checkpoint's aq-git retention handle.
+    pub handle: Option<Uuid>,
 }
 
 /// The aq-git call stage in flight (or reached) when the call ended.
@@ -78,6 +81,8 @@ pub struct GitCall {
     pub deadline: Duration,
     /// The budget the request gave aq-git (`deadline_ms`), when it carries one.
     pub git_deadline: Option<Duration>,
+    /// The GC socket deadline Setting this call was made under.
+    pub configured_deadline: Option<Duration>,
     started: Instant,
     pub stage: Stage,
     pub connected: Option<Duration>,
@@ -109,6 +114,7 @@ impl GitCall {
             operation_id: uuid_field(request, "operation_id"),
             deadline,
             git_deadline: request["deadline_ms"].as_u64().map(Duration::from_millis),
+            configured_deadline: None,
             started: Instant::now(),
             stage: Stage::Admission,
             connected: None,
@@ -130,7 +136,9 @@ impl GitCall {
     }
 
     /// Run one request over `connect`'s stream within the call deadline. The
-    /// errors are the sweep's original errors; only the evidence is added.
+    /// errors are the sweep's original errors, except that an elapsed deadline
+    /// is a typed retryable deferral rather than `Internal`; only the evidence
+    /// is added.
     pub async fn call<S, C>(&mut self, connect: C, request: &Value) -> Result<Value>
     where
         C: Future<Output = std::io::Result<S>>,
@@ -191,7 +199,7 @@ impl GitCall {
             Ok(Ok(_)) => Outcome::Confirmed,
             Ok(Err(_)) => self.outcome.unwrap_or(Outcome::Failed),
         });
-        result.map_err(internal)?
+        result.map_err(|_| deferred("source retention aq-git deadline elapsed"))?
     }
 
     pub fn emit(&self) {
@@ -204,6 +212,7 @@ impl GitCall {
                     sweep = %c.sweep,
                     task = %c.task,
                     transfer = %Id(c.transfer),
+                    handle = %Id(c.handle),
                     operation = self.operation,
                     request_id = %Id(self.request_id),
                     operation_id = %Id(self.operation_id),
@@ -218,6 +227,7 @@ impl GitCall {
                     elapsed_ms = %Ms(Some(self.elapsed)),
                     deadline_ms = %Ms(Some(self.deadline)),
                     git_deadline_ms = %Ms(self.git_deadline),
+                    configured_deadline_ms = %Ms(self.configured_deadline),
                     "source retention GC git call"
                 )
             };
@@ -252,6 +262,9 @@ pub enum Step {
     Authority,
     Release,
     Record,
+    /// Not attempted: an earlier aq-git call for the same repository hit the
+    /// deadline during this sweep.
+    Held,
     Done,
 }
 
@@ -322,6 +335,7 @@ impl Checkpoint {
                     sweep = %c.sweep,
                     task = %c.task,
                     transfer = %Id(c.transfer),
+                    handle = %Id(c.handle),
                     operation_id = %Id(self.operation_id),
                     reason = self.reason,
                     intent = self.intent.as_str(),
@@ -359,7 +373,7 @@ names!(Stage { Admission => "admission", Connect => "connect", Dispatch => "disp
 names!(Arrival { None => "none", Partial => "partial", Complete => "complete" });
 names!(Outcome { Confirmed => "confirmed", Busy => "busy", Failed => "failed", Closed => "closed", Invalid => "invalid", Unconfirmed => "unconfirmed", TimedOut => "timed_out" });
 names!(Intent { None => "none", Saved => "saved", Created => "created", Existing => "existing" });
-names!(Step { Inspect => "inspect", Intent => "intent", IntentConfirm => "intent_confirm", Authority => "authority", Release => "release", Record => "record", Done => "done" });
+names!(Step { Inspect => "inspect", Intent => "intent", IntentConfirm => "intent_confirm", Authority => "authority", Release => "release", Record => "record", Held => "held", Done => "done" });
 names!(Disposition { Released => "released", Protected => "protected", Deferred => "deferred" });
 
 /// Whole milliseconds, or `-` for a stage that was not reached.
