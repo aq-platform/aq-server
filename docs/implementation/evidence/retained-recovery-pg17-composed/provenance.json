@@ -1,0 +1,36 @@
+{
+  "prepared_commit": "4152c02f3cccc4854a3226a3c184e17ef3f1dd34",
+  "prepared_tree": "16e129b27318792abba3c5fe84d5070745c67e4e",
+  "task_head": "3aebc46de269f1cd9bc39ab4cdadaaad6274c325",
+  "supplied_main": "8fdd024233acf1ebe2227b46b4bbff065ec081ef",
+  "aq_git_source": "32a40c7f6248b39480af78af90a96a7d46327f02",
+  "aq_git_source_directory": "/tmp/aq-git-32a40c7f6248b39480af78af90a96a7d46327f02",
+  "aq_git_build_directory": "/tmp/aq-git-target",
+  "server_build_directory": "/tmp/aq-target",
+  "sha256": {
+    "/tmp/aq-git-target/debug/aq-git": "4dc9e1985215366b93c877e6b75574593e748214b3d661abe4741cb8384b057b",
+    "/tmp/aq-git-32a40c7.tar.gz": "8a319d626133722fcae7db3c157f2413fa348dce7f7a1e58aa26af289bc8e378",
+    "/usr/local/bin/git": "19eb3422593d82ccc1404badfd901ec3ababb70f07d4ca5ff4bbfdbb284cbeb1",
+    "/opt/aq/bin/aq-git": "3feca63cffa5065566f2c604fd00d4ad92e1bc367c62ec69bedd42c2b37f35d2"
+  },
+  "git --version": {
+    "exit": 0,
+    "stdout": "git version 2.56.0",
+    "stderr": ""
+  },
+  "cargo --version": {
+    "exit": 0,
+    "stdout": "cargo 1.96.1 (356927216 2026-06-26)",
+    "stderr": ""
+  },
+  "rustc --version": {
+    "exit": 0,
+    "stdout": "rustc 1.96.1 (31fca3adb 2026-06-26)",
+    "stderr": ""
+  },
+  "psql -Atc show server_version": {
+    "exit": 0,
+    "stdout": "17.12 (Debian 17.12-1.pgdg12+1)",
+    "stderr": ""
+  }
+}

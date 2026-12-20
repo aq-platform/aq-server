@@ -890,3 +890,6 @@ async fn performance_first_route_uses_published_offer_clock() {
     assert_eq!(route["recorded_at_ms"], published_at);
     assert_eq!(route["clock_basis"], "offer_publication");
 }
+
+#[path = "native_offers/retained_real_git.rs"]
+mod retained_real_git;
