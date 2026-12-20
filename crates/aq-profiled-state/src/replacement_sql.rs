@@ -416,7 +416,7 @@ async fn inspect_replacement(
 
 /// State format that records the server's settlement of a stopped attempt
 /// without a result (`stopped_attempt_settlements`).
-pub const STOPPED_SETTLEMENT_FORMAT: u32 = 334;
+pub const STOPPED_SETTLEMENT_FORMAT: u32 = 337;
 
 /// How the server settled a stopped attempt that reported no result: its
 /// trigger, the effects and source dispositions and their evidence.

@@ -24,4 +24,4 @@ CREATE TABLE stopped_attempt_settlements (
 );
 CREATE INDEX stopped_attempt_settlements_task ON stopped_attempt_settlements(task_id);
 SET LOCAL lock_timeout TO DEFAULT;
-UPDATE meta SET value='334' WHERE key='state_format_version';
+UPDATE meta SET value='337' WHERE key='state_format_version';
