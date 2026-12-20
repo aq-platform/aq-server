@@ -18,6 +18,48 @@ pub const DELIVERY: &str = "delivery";
 /// `DELIVERY_BINDING`; a server test keeps the two equal).
 pub const DELIVERY_BINDING: &str = "aq.delivery";
 
+/// The id of the library playbook a task's agent starts to run its project's
+/// required checks on its branch before it hands in (P34).
+pub const CHECKS: &str = "checks";
+/// Its binding; an agent starts it by its id (`playbook_id=checks`).
+pub const CHECKS_BINDING: &str = "aq.checks";
+
+/// The record of the `checks` source (catalog 2.14.0): it reads the task's
+/// facts, publishes the task branch's current head, opens a draft pull
+/// request, reruns failed checks of a head that already failed, waits for the
+/// project's required checks and answers with their state, the failed names
+/// and the log excerpt. It has no trigger: a task's own agent starts it.
+pub fn checks() -> SourceRecord {
+    let commands = [
+        "work.read",
+        "branch.publish",
+        "pull_request.open",
+        "pull_request.await_checks",
+        "pull_request.rerun_checks",
+    ]
+    .map(String::from)
+    .into();
+    let mut record = SourceRecord {
+        id: CHECKS.into(),
+        kind: SourceKind::Builtin,
+        binding: CHECKS_BINDING.into(),
+        scope: "project".into(),
+        purpose: "Run the project's required checks on a task's branch for its agent".into(),
+        judgment_purpose: Purpose::PlaybookCall,
+        commands,
+        events: BTreeSet::new(),
+        capabilities: BTreeSet::new(),
+        facts: vec![],
+        callees: Vec::new(),
+        revision: 0,
+    };
+    let registry = crate::request::pinned_catalog(&record).expect("the checks catalog parses");
+    record.capabilities = draft::retain_registry(&registry, &record.commands, &record.events)
+        .map(|(_, capabilities)| capabilities)
+        .unwrap_or_default();
+    record
+}
+
 /// The record of the `routing` source: it reads a task, asks a structured
 /// judgment and writes the route (or says the document allows nobody), when
 /// the server says a task needs a route. Its judgments run as routing
@@ -63,14 +105,14 @@ pub fn routing() -> SourceRecord {
 /// whose checks failed) and
 /// settles it with the delivery commands of catalog 2.3.0: publish,
 /// open a pull request, wait for checks, merge, complete, return or hold, and
-/// with catalog 2.10.0's `branch.renumber_migrations`. It
+/// with `branch.renumber_migrations`. It
 /// may ask a structured judgment (`judgment.assess`), for example whether a
 /// result that changed nothing meets the task; whether and when to ask is the
 /// document's. Its judgments run as playbook calls, bounded by the budget the
 /// playbook gives and internal work's caps.
 /// Its scope is `project`, the only scope the catalog's contracts have; that
 /// one document serves every project is the namespace's `installation_routing`
-/// (see `routing()`). It is authored against catalog 2.10.0
+/// (see `routing()`). It is authored against catalog 2.14.0
 /// ([`crate::request::pinned_catalog`]). The document is the only thing it
 /// reads besides the task: Settings offers no fact provider to it, and the
 /// numbers it uses (returns allowed, check wait) are the document's own words.
@@ -98,6 +140,8 @@ pub fn delivery(environments: bool) -> SourceRecord {
         "pull_request.close",
         // Catalog 2.10.0 (task e8fd200b).
         "branch.renumber_migrations",
+        // Catalog 2.14.0 (P36).
+        "pull_request.rerun_checks",
     ]);
     #[allow(unused_mut)]
     let mut events = names(&["aq.work.result_ready"]);
@@ -189,6 +233,7 @@ mod tests {
                 "pull_request.close",
                 "pull_request.merge",
                 "pull_request.open",
+                "pull_request.rerun_checks",
                 "supervisor.notify",
                 "work.complete",
                 "work.hold",
@@ -205,11 +250,13 @@ mod tests {
         assert!(!record.capabilities.contains("work.route"));
         assert_eq!(record.judgment_purpose, Purpose::PlaybookCall);
         assert!(record.facts.is_empty());
-        // It is authored against catalog 2.10.0: 2.3.0 with the work.read
-        // whose facts add the acceptance criteria, the result's conclusion and
-        // the head whose checks failed (2.9.0), and the renumbering command.
+        // It is authored against catalog 2.14.0: 2.3.0 with the work.read
+        // whose facts add the acceptance criteria, the result's conclusion,
+        // the head whose checks failed, what the agent said, whether its
+        // task has new input and its check runs, the renumbering command and
+        // the rerun of failed checks.
         let catalog = crate::request::pinned_catalog(&record).unwrap();
-        assert_eq!(catalog.commands["work.read"].version, "2.12.0");
+        assert_eq!(catalog.commands["work.read"].version, "2.14.0");
         assert_eq!(
             catalog.commands["branch.renumber_migrations"].version,
             "1.0.0"
@@ -221,7 +268,7 @@ mod tests {
         let v2_3 = aq_playbook_host::project_facts::extend(v2_3);
         for (name, contract) in &v2_3.commands {
             assert_eq!(
-                name == "work.read",
+                ["work.read", "work.return", "work.hold"].contains(&name.as_str()),
                 &catalog.commands[name] != contract,
                 "{name}"
             );
@@ -255,6 +302,9 @@ mod tests {
             "Optional explanation of this hold",
             "project_facts",
             "required_checks",
+            "project_facts.renumber_migrations",
+            ".aq/prepare-versions.py",
+            "original result's `head`",
         ] {
             assert!(workspace["CATALOG.md"].contains(note), "{note}");
         }
@@ -327,7 +377,7 @@ mod tests {
             .extend(steps.clone());
         let record = delivery(false);
         let catalog = crate::request::pinned_catalog(&record).unwrap();
-        assert_eq!(catalog.commands["work.read"].version, "2.12.0");
+        assert_eq!(catalog.commands["work.read"].version, "2.14.0");
         let markdown = format!("{}\n{rule}\n", read("source.md"));
         let facts: std::collections::BTreeMap<String, Value> =
             serde_json::from_str(&read("facts.json")).unwrap();
@@ -381,7 +431,11 @@ mod tests {
                     "outcome": outcome, "changed": true, "branch": "aq/task-1",
                     "head": head, "base": "a1", "main_head": "a1", "returns": 0,
                     "pull_request": pull_request, "acceptance_criteria": "It runs.",
-                    "conclusion": "Outcome: done", "failed_checks_head": failed}}}])
+                    "conclusion": "Outcome: done", "failed_checks_head": failed,
+                    "milestone_handin_complete": true, "stated_outcome": "done",
+                    "agent_turns": 3, "input_revision": "r1",
+                    "attempt_input_revision": "r1", "pending_question": false,
+                    "check_runs": 0, "checks_log": ""}}}])
         };
         let read_call = json!({"command": "work.read",
             "input": {"subject": {"id": "task-1", "revision": 3}}});
@@ -538,7 +592,11 @@ mod tests {
                 "changed": true, "branch": "aq/task-1", "head": head, "base": "a1",
                 "main_head": "a1", "returns": 0, "pull_request": null,
                 "acceptance_criteria": "It migrates.", "conclusion": "Outcome: done",
-                "failed_checks_head": ""}}}]);
+                "failed_checks_head": "",
+                    "milestone_handin_complete": true, "stated_outcome": "done",
+                    "agent_turns": 3, "input_revision": "r1",
+                    "attempt_input_revision": "r1", "pending_question": false,
+                    "check_runs": 0, "checks_log": ""}}}]);
         let checks = call(
             "pull_request.await_checks",
             json!({"task": "task-1", "deadline_ms": 1_800_000}),
@@ -733,7 +791,11 @@ mod tests {
                     "changed": true, "branch": "aq/task-1", "head": head, "base": "a1",
                     "main_head": "a1", "returns": 0, "pull_request": null,
                     "acceptance_criteria": "It routes.", "conclusion": "Outcome: done",
-                    "failed_checks_head": failed_checks_head}}})
+                    "failed_checks_head": failed_checks_head,
+                    "milestone_handin_complete": true, "stated_outcome": "done",
+                    "agent_turns": 3, "input_revision": "r1",
+                    "attempt_input_revision": "r1", "pending_question": false,
+                    "check_runs": 0, "checks_log": ""}}})
         };
         let call = |command: &str, input: Value| json!({"command": command, "input": input});
         let answer = |outcome: &str| json!({"outcome": outcome, "output": {}});
@@ -874,6 +936,7 @@ mod tests {
                 "pull_request.close",
                 "pull_request.merge",
                 "pull_request.open",
+                "pull_request.rerun_checks",
                 "supervisor.notify",
                 "work.complete",
                 "work.hold",
@@ -891,13 +954,20 @@ mod tests {
         }
         assert!(!record.capabilities.contains("work.route"));
         let catalog = crate::request::pinned_catalog(&record).unwrap();
-        let v2_10 = crate::request::catalog_2_10().unwrap();
+        let v2_14 = crate::request::catalog_2_14().unwrap();
         #[cfg(feature = "scoped_playbooks")]
-        let v2_10 = aq_playbook_host::project_facts::extend(v2_10);
+        let v2_14 = aq_playbook_host::project_facts::extend(v2_14);
         let v2_5: aq_playbooks_model::Registry =
             serde_json::from_str(crate::request::CATALOG_2_5_REGISTRY).unwrap();
         for name in &record.commands {
-            let expected = (v2_10.commands.get(name)).unwrap_or_else(|| &v2_5.commands[name]);
+            let expected = (v2_14.commands.get(name).filter(|c| {
+                matches!(c.version.as_str(), "2.13.0" | "2.14.0")
+                    || matches!(
+                        name.as_str(),
+                        "branch.renumber_migrations" | "pull_request.rerun_checks"
+                    )
+            }))
+            .unwrap_or_else(|| &v2_5.commands[name]);
             assert_eq!(&catalog.commands[name], expected, "{name}");
         }
         let kept = crate::request::catalog_for(&record, &catalog).unwrap();
@@ -1099,7 +1169,7 @@ mod milestone_tests {
     fn delivery_catalog_exposes_handin_fact_without_a_server_gate() {
         let catalog = crate::request::pinned_catalog(&super::delivery(false)).unwrap();
         let read = &catalog.commands["work.read"];
-        assert_eq!(read.version, "2.12.0");
+        assert_eq!(read.version, "2.14.0");
         let schema = serde_json::to_value(&read.outcomes["observed"]).unwrap();
         assert_eq!(
             schema["properties"]["facts"]["properties"]["milestone_handin_complete"]["type"],

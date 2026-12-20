@@ -118,7 +118,12 @@ fn install_child(case: &Case, child: &Child, nested: bool) {
     );
 }
 
-async fn owner(case: &Case, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+pub(super) async fn owner(
+    case: &Case,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
     let app = aq_server::build_admin_router(case.env.env.state.clone());
     if method != "DELETE" {
         return call(&app, path, body, "owner@localhost").await;
@@ -190,7 +195,10 @@ pub(super) fn configure_delivery(case: &mut Case) {
 }
 
 /// Poll with workspace expansion until the task is offered, or `None`.
-async fn poll(case: &Case, attempts: usize) -> Option<aq_admission::startup::NativeOffer> {
+pub(super) async fn poll(
+    case: &Case,
+    attempts: usize,
+) -> Option<aq_admission::startup::NativeOffer> {
     for _ in 0..attempts {
         let response = aq_server::build_worker_router(case.env.env.state.clone())
             .oneshot(
@@ -220,7 +228,7 @@ async fn poll(case: &Case, attempts: usize) -> Option<aq_admission::startup::Nat
     None
 }
 
-async fn refusal(case: &Case) -> Option<(Value, i64)> {
+pub(super) async fn refusal(case: &Case) -> Option<(Value, i64)> {
     sqlx::query_as("SELECT refusal,recorded_at_ms FROM task_offer_refusals WHERE task_id=$1")
         .bind(case.env.lineage.task_id)
         .fetch_optional(&case.env.env.pool)
@@ -252,6 +260,8 @@ async fn offered_parent(n: usize) -> (Prepared, Vec<Child>, Vec<Value>) {
             oid: gitlink(i),
         };
         install_child(&case, &child, false);
+        case.retain_fixture_child(child.project, child.repository, &child.oid)
+            .await;
         children.push(child);
     }
     let head = main_head();
@@ -429,6 +439,12 @@ async fn unregistered_child_waits_and_restoring_the_mapping_rechecks_once() {
         oid: gitlink(0),
     }];
     install_child(&case, &children[0], false);
+    case.retain_fixture_child(
+        children[0].project,
+        children[0].repository,
+        &children[0].oid,
+    )
+    .await;
     let head = main_head();
     install_parent(&case, &head, &children, Some(&modules_text(&children)));
     // A URL or the task itself establishes nothing: without a mapping the
@@ -522,6 +538,12 @@ async fn plain_parent_commit_keeps_the_ordinary_offer_beside_configured_mappings
         oid: gitlink(0),
     }];
     install_child(&case, &children[0], false);
+    case.retain_fixture_child(
+        children[0].project,
+        children[0].repository,
+        &children[0].oid,
+    )
+    .await;
     let head = main_head();
     install_parent(&case, &head, &children, Some(&modules_text(&children)));
     map_all(&case, &head, &children).await;

@@ -56,6 +56,8 @@ struct WireGitObject {
 #[derive(Deserialize)]
 struct WirePull {
     number: u64,
+    #[serde(default)]
+    node_id: Option<String>,
     html_url: String,
     state: String,
     #[serde(default)]
@@ -244,6 +246,44 @@ impl<'a> Session<'a> {
     }
 }
 
+impl GitHubApp {
+    async fn open_pull(
+        &self,
+        repo: &GitHubRepository,
+        (head_branch, base_branch): (&str, &str),
+        (title, body): (&str, &str),
+        retired: &[u64],
+        draft: bool,
+    ) -> GitHubResult<PullRequest> {
+        let head = short_branch(head_branch)?;
+        let base = short_branch(base_branch)?;
+        if title.trim().is_empty() {
+            return Err(GitHubApiError::InvalidInput("pull request title is empty"));
+        }
+        let s = Session::new(self, repo).await?;
+        let head_filter = format!("{}:{head}", repo.owner);
+        if let Some(found) = s.find_pull((&head_filter, head, base), retired).await? {
+            return Ok(found);
+        }
+        let mut body = json!({"title": title, "head": head, "base": base, "body": body});
+        if draft {
+            body["draft"] = json!(true);
+        }
+        match s
+            .call::<WirePull>(ApiRequest::new(Method::POST, "/pulls").json(&body))
+            .await
+        {
+            Ok(created) => created.pull(),
+            // A PR created since the first read can also make GitHub answer 422.
+            Err(error @ GitHubApiError::Invalid { .. }) => s
+                .find_pull((&head_filter, head, base), retired)
+                .await?
+                .ok_or(error),
+            Err(error) => Err(error),
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl GitHubAdapter for GitHubApp {
     async fn repair_finding(
@@ -373,33 +413,77 @@ impl GitHubAdapter for GitHubApp {
     async fn open_or_find_after(
         &self,
         repo: &GitHubRepository,
-        (head_branch, base_branch): (&str, &str),
-        (title, body): (&str, &str),
+        branches: (&str, &str),
+        text: (&str, &str),
         retired: &[u64],
     ) -> GitHubResult<PullRequest> {
-        let head = short_branch(head_branch)?;
-        let base = short_branch(base_branch)?;
-        if title.trim().is_empty() {
-            return Err(GitHubApiError::InvalidInput("pull request title is empty"));
-        }
+        self.open_pull(repo, branches, text, retired, false).await
+    }
+
+    async fn open_draft_or_find(
+        &self,
+        repo: &GitHubRepository,
+        branches: (&str, &str),
+        text: (&str, &str),
+        retired: &[u64],
+    ) -> GitHubResult<PullRequest> {
+        self.open_pull(repo, branches, text, retired, true).await
+    }
+
+    async fn ready_for_review(&self, repo: &GitHubRepository, pr: u64) -> GitHubResult<()> {
         let s = Session::new(self, repo).await?;
-        let head_filter = format!("{}:{head}", repo.owner);
-        if let Some(found) = s.find_pull((&head_filter, head, base), retired).await? {
-            return Ok(found);
+        let pull = s.pull(pr).await?;
+        if pull.draft != Some(true) {
+            return Ok(());
         }
-        let body = json!({"title": title, "head": head, "base": base, "body": body});
-        match s
-            .call::<WirePull>(ApiRequest::new(Method::POST, "/pulls").json(&body))
-            .await
-        {
-            Ok(created) => created.pull(),
-            // A PR created since the first read can also make GitHub answer 422.
-            Err(error @ GitHubApiError::Invalid { .. }) => s
-                .find_pull((&head_filter, head, base), retired)
-                .await?
-                .ok_or(error),
-            Err(error) => Err(error),
+        let id = pull
+            .node_id
+            .ok_or_else(|| GitHubApiError::Protocol("pull request without node id".into()))?;
+        s.graphql::<Value>(
+            "mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id}){pullRequest{isDraft}}}",
+            json!({"id": id}),
+        )
+        .await
+        .map(drop)
+    }
+
+    async fn rerun_failed_jobs(
+        &self,
+        repo: &GitHubRepository,
+        head_sha: &str,
+    ) -> GitHubResult<crate::policy::Rerun> {
+        use crate::policy::Rerun;
+        let head = commit_sha(head_sha)?;
+        let s = Session::new(self, repo).await?;
+        let runs: Value = s
+            .call(ApiRequest::new(Method::GET, "/actions/runs").query(&[
+                ("head_sha", head),
+                ("per_page", &GITHUB_MAX_PER_PAGE.to_string()),
+            ]))
+            .await?;
+        let failed: Vec<u64> = checks::array(runs, Some("workflow_runs"))?
+            .iter()
+            .filter(|run| {
+                run["head_sha"] == head
+                    && run["status"] == "completed"
+                    && matches!(
+                        run["conclusion"].as_str(),
+                        Some("failure" | "timed_out" | "cancelled" | "startup_failure")
+                    )
+            })
+            .filter_map(|run| run["id"].as_u64())
+            .collect();
+        if failed.is_empty() {
+            return Ok(Rerun::NothingToRerun);
         }
+        for run in failed {
+            s.call::<serde::de::IgnoredAny>(ApiRequest::new(
+                Method::POST,
+                &format!("/actions/runs/{run}/rerun-failed-jobs"),
+            ))
+            .await?;
+        }
+        Ok(Rerun::Requested)
     }
 
     async fn pull_request(&self, repo: &GitHubRepository, pr: u64) -> GitHubResult<PullRequest> {
@@ -659,7 +743,10 @@ impl GitHubAdapter for GitHubApp {
             expected_head_sha,
             expected_base,
             queue,
-            &mut MergeObservation::default(),
+            &mut MergeObservation {
+                verify_migrations: true,
+                ..MergeObservation::default()
+            },
         )
         .await
     }
@@ -700,6 +787,16 @@ impl GitHubAdapter for GitHubApp {
     async fn dequeue(&self, repo: &GitHubRepository, pr: u64) -> GitHubResult<bool> {
         let s = Session::new(self, repo).await?;
         queue::dequeue(&s, repo, pr_number(pr)?).await
+    }
+
+    async fn queue_membership(
+        &self,
+        repo: &GitHubRepository,
+        pull: &PullRequest,
+    ) -> GitHubResult<Option<QueueEntry>> {
+        let s = Session::new(self, repo).await?;
+        let queued = s.queue_look(repo, pr_number(pull.number)?).await?;
+        Ok(queued.membership(&pull.head_sha, &pull.base_branch))
     }
 
     async fn enqueue(

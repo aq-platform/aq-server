@@ -6544,6 +6544,103 @@
     {
       "cli": [
         "project",
+        "branch",
+        "change"
+      ],
+      "grant": "project.admin",
+      "kind": "mutation",
+      "name": "project.branch.change",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:400942595109587b5eeecc7a297b3e1a09a65f6bef190884b89da9611808c32d",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "branch": {
+                "description": "The branch name, such as main or release/v1.4.0, without refs/heads/",
+                "maxLength": 255,
+                "minLength": 1,
+                "type": "string"
+              },
+              "expected_revision": {
+                "description": "The project's current revision (project.show)",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "operation_id": {
+                "description": "Your ID for this change; repeat it to retry safely",
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "operation_id",
+              "expected_revision",
+              "branch"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/projects/{id}/branch"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:400942595109587b5eeecc7a297b3e1a09a65f6bef190884b89da9611808c32d",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "branch": {
+                "description": "The branch name, such as main or release/v1.4.0, without refs/heads/",
+                "maxLength": 255,
+                "minLength": 1,
+                "type": "string"
+              },
+              "expected_revision": {
+                "description": "The project's current revision (project.show)",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "operation_id": {
+                "description": "Your ID for this change; repeat it to retry safely",
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "operation_id",
+              "expected_revision",
+              "branch"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/projects/{id}/branch"
+          }
+        }
+      },
+      "summary": "Move a project to another branch of its repository (owner only): new tasks start from and publish to it; the project ID, task history, knowledge, supervisor conversation and results stay. Pause the project first. Refused with typed blockers (project_not_paused, live_attempts, pending_deliveries) until it is paused and quiet, and with branch_not_found when the remote has no such branch. Work from before the change never delivers to the new branch. Retry with the same operation_id",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "project",
         "create"
       ],
       "grant": "project.admin",
@@ -8913,95 +9010,6 @@
     },
     {
       "cli": [
-        "research",
-        "loop",
-        "start"
-      ],
-      "grant": "project.admin",
-      "kind": "mutation",
-      "name": "research.loop.start",
-      "owner_only": true,
-      "principals": {
-        "owner": {
-          "body": "params",
-          "params_digest": "sha256:253b3eeceea50fe2bd16ace323a7fdde43793f53416dc84d4a0b837308600310",
-          "params_schema": {
-            "additionalProperties": false,
-            "properties": {
-              "direction": {
-                "description": "Which way the loop's scores improve",
-                "enum": [
-                  "higher_is_better",
-                  "lower_is_better"
-                ]
-              },
-              "project_id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "source_id": {
-                "description": "The registered playbook source that is the loop's policy",
-                "maxLength": 128,
-                "minLength": 1,
-                "type": "string"
-              }
-            },
-            "required": [
-              "project_id",
-              "source_id",
-              "direction"
-            ],
-            "type": "object"
-          },
-          "route": {
-            "method": "POST",
-            "path": "/api/projects/{project}/research/loops"
-          }
-        },
-        "supervisor": {
-          "body": "params",
-          "params_digest": "sha256:253b3eeceea50fe2bd16ace323a7fdde43793f53416dc84d4a0b837308600310",
-          "params_schema": {
-            "additionalProperties": false,
-            "properties": {
-              "direction": {
-                "description": "Which way the loop's scores improve",
-                "enum": [
-                  "higher_is_better",
-                  "lower_is_better"
-                ]
-              },
-              "project_id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "source_id": {
-                "description": "The registered playbook source that is the loop's policy",
-                "maxLength": 128,
-                "minLength": 1,
-                "type": "string"
-              }
-            },
-            "required": [
-              "project_id",
-              "source_id",
-              "direction"
-            ],
-            "type": "object"
-          },
-          "route": {
-            "method": "POST",
-            "path": "/v1/supervisor/owner/api/projects/{project}/research/loops"
-          }
-        }
-      },
-      "summary": "Start a research loop for a project: its policy source runs one round per aq.research.round_started, and round 1 starts now. Answers {loop}. Available to the owner and the global supervisor, and to a project supervisor for its own project",
-      "target": {
-        "rule": "own"
-      }
-    },
-    {
-      "cli": [
         "result",
         "comment"
       ],
@@ -9645,7 +9653,7 @@
       "principals": {
         "owner": {
           "body": "params",
-          "params_digest": "sha256:4d63949b032c62a1d13d6c5cca542b53c9e5390f8c66c720dc1f1eb003501681",
+          "params_digest": "sha256:7568fed2e0019767b710685061beca1166b573bbaba25f0eed4cd41493693ecf",
           "params_schema": {
             "additionalProperties": false,
             "properties": {
@@ -9725,6 +9733,12 @@
                 "minLength": 1,
                 "type": "string"
               },
+              "repin_reason": {
+                "description": "Required exactly when result.delivery.independent.show reports acceptance_basis (the task's content changed since the attempt was pinned): why the delivered work fulfills the task's current criteria, recorded with the re-pin at the current task version",
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              },
               "report_id": {
                 "format": "uuid",
                 "type": "string"
@@ -9732,6 +9746,16 @@
               "repository_id": {
                 "format": "uuid",
                 "type": "string"
+              },
+              "reviewed_paths": {
+                "additionalProperties": {
+                  "maxLength": 2048,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "description": "Evidence that later text edits preserve the criteria, keyed by each exact overlapping path reported by this command",
+                "maxProperties": 32,
+                "type": "object"
               },
               "revision": {
                 "pattern": "^[0-9a-f]{64}$",
@@ -9768,7 +9792,7 @@
         },
         "supervisor": {
           "body": "params",
-          "params_digest": "sha256:4d63949b032c62a1d13d6c5cca542b53c9e5390f8c66c720dc1f1eb003501681",
+          "params_digest": "sha256:7568fed2e0019767b710685061beca1166b573bbaba25f0eed4cd41493693ecf",
           "params_schema": {
             "additionalProperties": false,
             "properties": {
@@ -9848,6 +9872,12 @@
                 "minLength": 1,
                 "type": "string"
               },
+              "repin_reason": {
+                "description": "Required exactly when result.delivery.independent.show reports acceptance_basis (the task's content changed since the attempt was pinned): why the delivered work fulfills the task's current criteria, recorded with the re-pin at the current task version",
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              },
               "report_id": {
                 "format": "uuid",
                 "type": "string"
@@ -9855,6 +9885,16 @@
               "repository_id": {
                 "format": "uuid",
                 "type": "string"
+              },
+              "reviewed_paths": {
+                "additionalProperties": {
+                  "maxLength": 2048,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "description": "Evidence that later text edits preserve the criteria, keyed by each exact overlapping path reported by this command",
+                "maxProperties": 32,
+                "type": "object"
               },
               "revision": {
                 "pattern": "^[0-9a-f]{64}$",
@@ -9978,7 +10018,7 @@
           }
         }
       },
-      "summary": "Read what an independent delivery decision must name for a stopped attempt that still holds its task (exact attempt and generation, current task version, latest synced main, pinned criteria, whether its effects are reconciled), or the recorded decision and its native settlement",
+      "summary": "Read what an independent delivery decision must name for a stopped attempt that still holds its task (exact attempt and generation, current task version, latest synced main, pinned criteria, whether its effects are reconciled; when the task's content changed since the attempt was pinned, acceptance_basis re-pins it at the current task version with its current criteria), or the recorded decision and its native settlement",
       "target": {
         "rule": "own"
       }
@@ -12050,6 +12090,37 @@
     {
       "cli": [
         "server",
+        "deployment"
+      ],
+      "grant": null,
+      "kind": "read",
+      "name": "server.deployment",
+      "owner_only": false,
+      "principals": {
+        "agent": {
+          "body": "query",
+          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {},
+            "required": [],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/agent/server/deployment"
+          }
+        }
+      },
+      "summary": "The commit the AQ server runs (deployed_commit, source_revision) and whether a server.restart or server.deploy is open (open_operation: its state, the phases the host has started in progress, or null) and how the last one ended (last_operation: state and typed error). Never the reason or detail, which server.status shows the owner",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "server",
         "release-checks"
       ],
       "grant": "dashboard.read",
@@ -12224,7 +12295,7 @@
           }
         }
       },
-      "summary": "The server's version, health and update state, this boot (control.boot_id, control.booted_at_ms), the deployed commit and the state of server.restart and server.deploy (control)",
+      "summary": "The server's version, health and update state, this boot (control.boot_id, control.booted_at_ms), the deployed commit and the state of server.restart and server.deploy (control): the open and last operation with its reason, the phases the host has started (progress) and its detail (a failed step's command, exit and output tail, a failed health check's last probe, and the host's log tail)",
       "target": {
         "rule": "own"
       }
@@ -13850,90 +13921,6 @@
     {
       "cli": [
         "supervisor",
-        "actions"
-      ],
-      "grant": "supervisor.control",
-      "kind": "read",
-      "name": "supervisor.actions",
-      "owner_only": true,
-      "principals": {
-        "owner": {
-          "body": "query",
-          "params_digest": "sha256:55b9183b13eaf17779895f9ce0048dbec3a770e463ab4d8404c65cc7d6a19a21",
-          "params_schema": {
-            "additionalProperties": false,
-            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
-            "properties": {
-              "conversation_id": {
-                "maxLength": 128,
-                "minLength": 1,
-                "type": "string"
-              },
-              "cursor": {
-                "description": "Opaque: the cursor a previous page returned",
-                "minLength": 1,
-                "type": "string"
-              },
-              "limit": {
-                "default": 25,
-                "maximum": 100,
-                "minimum": 1,
-                "type": "integer"
-              }
-            },
-            "required": [
-              "conversation_id"
-            ],
-            "type": "object"
-          },
-          "route": {
-            "method": "GET",
-            "path": "/api/supervisors/{id}/actions"
-          }
-        },
-        "supervisor": {
-          "body": "query",
-          "params_digest": "sha256:55b9183b13eaf17779895f9ce0048dbec3a770e463ab4d8404c65cc7d6a19a21",
-          "params_schema": {
-            "additionalProperties": false,
-            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
-            "properties": {
-              "conversation_id": {
-                "maxLength": 128,
-                "minLength": 1,
-                "type": "string"
-              },
-              "cursor": {
-                "description": "Opaque: the cursor a previous page returned",
-                "minLength": 1,
-                "type": "string"
-              },
-              "limit": {
-                "default": 25,
-                "maximum": 100,
-                "minimum": 1,
-                "type": "integer"
-              }
-            },
-            "required": [
-              "conversation_id"
-            ],
-            "type": "object"
-          },
-          "route": {
-            "method": "GET",
-            "path": "/v1/supervisor/owner/api/supervisors/{id}/actions"
-          }
-        }
-      },
-      "summary": "Page the commands a supervisor issued, newest first: command, target, time and outcome (ok, refused, failed or running) (global supervisor and owner)",
-      "target": {
-        "rule": "own"
-      }
-    },
-    {
-      "cli": [
-        "supervisor",
         "escalate"
       ],
       "grant": "message.send",
@@ -14302,68 +14289,6 @@
         }
       },
       "summary": "Supervisors, with the profiles a supervisor can run on",
-      "target": {
-        "rule": "own"
-      }
-    },
-    {
-      "cli": [
-        "supervisor",
-        "notes"
-      ],
-      "grant": "supervisor.control",
-      "kind": "read",
-      "name": "supervisor.notes",
-      "owner_only": true,
-      "principals": {
-        "owner": {
-          "body": "query",
-          "params_digest": "sha256:c5bb7b0af14f835db7ad319016a1789aec2bc79090ba239b8f9f18b5919ff8c8",
-          "params_schema": {
-            "additionalProperties": false,
-            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
-            "properties": {
-              "conversation_id": {
-                "maxLength": 128,
-                "minLength": 1,
-                "type": "string"
-              }
-            },
-            "required": [
-              "conversation_id"
-            ],
-            "type": "object"
-          },
-          "route": {
-            "method": "GET",
-            "path": "/api/supervisors/{id}/notes"
-          }
-        },
-        "supervisor": {
-          "body": "query",
-          "params_digest": "sha256:c5bb7b0af14f835db7ad319016a1789aec2bc79090ba239b8f9f18b5919ff8c8",
-          "params_schema": {
-            "additionalProperties": false,
-            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
-            "properties": {
-              "conversation_id": {
-                "maxLength": 128,
-                "minLength": 1,
-                "type": "string"
-              }
-            },
-            "required": [
-              "conversation_id"
-            ],
-            "type": "object"
-          },
-          "route": {
-            "method": "GET",
-            "path": "/v1/supervisor/owner/api/supervisors/{id}/notes"
-          }
-        }
-      },
-      "summary": "A supervisor's notes: the latest copy of its notes.md, as one item, or none before it wrote any (global supervisor and owner)",
       "target": {
         "rule": "own"
       }
@@ -16377,6 +16302,126 @@
       "cli": [
         "task",
         "dependency",
+        "cross-project",
+        "add"
+      ],
+      "grant": "task.edit",
+      "kind": "mutation",
+      "name": "task.dependency.cross_project.add",
+      "owner_only": false,
+      "principals": {
+        "owner": {
+          "body": "action_request",
+          "params_digest": "sha256:af9f5e4702fc75da068129ce8d76199bff9d30ae7fb66f9e3e9f429488b4c2dc",
+          "params_schema": {
+            "$ref": "protocol/dashboard-actions/v1/schema.json#kind=task.dependency.cross_project.add"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/v1/actions"
+          },
+          "subject": {
+            "id_param": "task_id",
+            "id_param_schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "revision_param": "expected_version",
+            "type": "task",
+            "version_key": "task"
+          }
+        },
+        "supervisor": {
+          "body": "action_request",
+          "params_digest": "sha256:af9f5e4702fc75da068129ce8d76199bff9d30ae7fb66f9e3e9f429488b4c2dc",
+          "params_schema": {
+            "$ref": "protocol/dashboard-actions/v1/schema.json#kind=task.dependency.cross_project.add"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/v1/actions"
+          },
+          "subject": {
+            "id_param": "task_id",
+            "id_param_schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "revision_param": "expected_version",
+            "type": "task",
+            "version_key": "task"
+          }
+        }
+      },
+      "summary": "Make a task wait for a blocker in another project, optionally resuming a held subject",
+      "target": {
+        "rule": "subject"
+      }
+    },
+    {
+      "cli": [
+        "task",
+        "dependency",
+        "cross-project",
+        "remove"
+      ],
+      "grant": "task.edit",
+      "kind": "mutation",
+      "name": "task.dependency.cross_project.remove",
+      "owner_only": false,
+      "principals": {
+        "owner": {
+          "body": "action_request",
+          "params_digest": "sha256:5e3b07640f20969d2048384a13a5cec769fe745f01639daeaa07061dfb768303",
+          "params_schema": {
+            "$ref": "protocol/dashboard-actions/v1/schema.json#kind=task.dependency.cross_project.remove"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/v1/actions"
+          },
+          "subject": {
+            "id_param": "task_id",
+            "id_param_schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "revision_param": "expected_version",
+            "type": "task",
+            "version_key": "task"
+          }
+        },
+        "supervisor": {
+          "body": "action_request",
+          "params_digest": "sha256:5e3b07640f20969d2048384a13a5cec769fe745f01639daeaa07061dfb768303",
+          "params_schema": {
+            "$ref": "protocol/dashboard-actions/v1/schema.json#kind=task.dependency.cross_project.remove"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/v1/actions"
+          },
+          "subject": {
+            "id_param": "task_id",
+            "id_param_schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "revision_param": "expected_version",
+            "type": "task",
+            "version_key": "task"
+          }
+        }
+      },
+      "summary": "Remove a cross-project blocking dependency from a task",
+      "target": {
+        "rule": "subject"
+      }
+    },
+    {
+      "cli": [
+        "task",
+        "dependency",
         "remove"
       ],
       "grant": "task.edit",
@@ -17324,6 +17369,64 @@
     {
       "cli": [
         "task",
+        "pause"
+      ],
+      "grant": "project.admin",
+      "kind": "mutation",
+      "name": "task.pause",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "action_request",
+          "params_digest": "sha256:55723a165d16dea35f9d25531eee4f0a92a7378923f60428a7ee2d15ca7cadfa",
+          "params_schema": {
+            "$ref": "protocol/dashboard-actions/v1/schema.json#kind=task.pause"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/v1/actions"
+          },
+          "subject": {
+            "id_param": "task_id",
+            "id_param_schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "revision_param": "expected_version",
+            "type": "task",
+            "version_key": "task"
+          }
+        },
+        "supervisor": {
+          "body": "action_request",
+          "params_digest": "sha256:55723a165d16dea35f9d25531eee4f0a92a7378923f60428a7ee2d15ca7cadfa",
+          "params_schema": {
+            "$ref": "protocol/dashboard-actions/v1/schema.json#kind=task.pause"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/v1/actions"
+          },
+          "subject": {
+            "id_param": "task_id",
+            "id_param_schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "revision_param": "expected_version",
+            "type": "task",
+            "version_key": "task"
+          }
+        }
+      },
+      "summary": "Pause a task, with a reason: no attempt of it starts until task.resume; a running attempt continues",
+      "target": {
+        "rule": "subject"
+      }
+    },
+    {
+      "cli": [
+        "task",
         "project-durations"
       ],
       "grant": "dashboard.read",
@@ -17501,6 +17604,64 @@
     {
       "cli": [
         "task",
+        "resume"
+      ],
+      "grant": "project.admin",
+      "kind": "mutation",
+      "name": "task.resume",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "action_request",
+          "params_digest": "sha256:55723a165d16dea35f9d25531eee4f0a92a7378923f60428a7ee2d15ca7cadfa",
+          "params_schema": {
+            "$ref": "protocol/dashboard-actions/v1/schema.json#kind=task.resume"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/v1/actions"
+          },
+          "subject": {
+            "id_param": "task_id",
+            "id_param_schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "revision_param": "expected_version",
+            "type": "task",
+            "version_key": "task"
+          }
+        },
+        "supervisor": {
+          "body": "action_request",
+          "params_digest": "sha256:55723a165d16dea35f9d25531eee4f0a92a7378923f60428a7ee2d15ca7cadfa",
+          "params_schema": {
+            "$ref": "protocol/dashboard-actions/v1/schema.json#kind=task.resume"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/v1/actions"
+          },
+          "subject": {
+            "id_param": "task_id",
+            "id_param_schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "revision_param": "expected_version",
+            "type": "task",
+            "version_key": "task"
+          }
+        }
+      },
+      "summary": "End a task's pause, with a reason, so AQ offers it again",
+      "target": {
+        "rule": "subject"
+      }
+    },
+    {
+      "cli": [
+        "task",
         "retry"
       ],
       "grant": "task.retry",
@@ -17551,7 +17712,7 @@
           }
         }
       },
-      "summary": "Release a settled attempt for replacement; with enqueue=true, explicitly allow delivery after a supervisor dequeue; with fresh, use current source after a changed binding or unpublished delivery, or discard an oversized retained retry patch and resume the published task branch. Local fast-forward recovery supplies the retained patch and original criteria to one integration attempt; result.integration.check records its separate CI receipt",
+      "summary": "Release a settled attempt for replacement, or send a result delivery holds back to delivery, which decides again and starts no agent; with enqueue=true, explicitly allow delivery after a supervisor dequeue; with fresh, use current source after a changed binding or unpublished delivery. Local fast-forward recovery supplies the retained patch and original criteria to one integration attempt; result.integration.check records its separate CI receipt",
       "target": {
         "rule": "subject"
       }
@@ -19571,130 +19732,6 @@
         }
       },
       "summary": "Worker nodes: version, last seen, status and storage",
-      "target": {
-        "rule": "own"
-      }
-    },
-    {
-      "cli": [
-        "worker",
-        "receipt-recovery",
-        "request"
-      ],
-      "grant": "enqueue",
-      "kind": "mutation",
-      "name": "worker.receipt_recovery.request",
-      "owner_only": true,
-      "principals": {
-        "supervisor": {
-          "body": "params",
-          "params_digest": "sha256:938abe9cd1e2ee3d4a2277bc5a321470c6b20d4cf97f5b98f1f34c6a526ab6ff",
-          "params_schema": {
-            "additionalProperties": false,
-            "properties": {
-              "operation_id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "reason": {
-                "maxLength": 512,
-                "minLength": 1,
-                "type": "string"
-              },
-              "target": {
-                "additionalProperties": false,
-                "properties": {
-                  "boot_id": {
-                    "format": "uuid",
-                    "type": "string"
-                  },
-                  "expected_attempt_id": {
-                    "format": "uuid",
-                    "type": "string"
-                  },
-                  "expected_generation": {
-                    "minimum": 1,
-                    "type": "integer"
-                  },
-                  "machine_id": {
-                    "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
-                    "type": "string"
-                  },
-                  "node_id": {
-                    "format": "uuid",
-                    "type": "string"
-                  },
-                  "slot": {
-                    "maximum": 1024,
-                    "minimum": 1,
-                    "type": "integer"
-                  }
-                },
-                "required": [
-                  "machine_id",
-                  "node_id",
-                  "boot_id",
-                  "slot",
-                  "expected_attempt_id",
-                  "expected_generation"
-                ],
-                "type": "object"
-              }
-            },
-            "required": [
-              "operation_id",
-              "reason",
-              "target"
-            ],
-            "type": "object"
-          },
-          "route": {
-            "method": "POST",
-            "path": "/v1/supervisor/receipt-recoveries"
-          }
-        }
-      },
-      "summary": "Request enrolled-worker receipt recovery for one held attempt in the supervisor’s project. Give an audit reason and reuse the operation ID when retrying",
-      "target": {
-        "rule": "own"
-      }
-    },
-    {
-      "cli": [
-        "worker",
-        "receipt-recovery",
-        "show"
-      ],
-      "grant": "graph.read",
-      "kind": "read",
-      "name": "worker.receipt_recovery.show",
-      "owner_only": true,
-      "principals": {
-        "supervisor": {
-          "body": "query",
-          "params_digest": "sha256:c81df1ad002a361f6875dd1242c165266f0094ef4786713e6f5eca6739fd5624",
-          "params_schema": {
-            "additionalProperties": false,
-            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
-            "properties": {
-              "operation_id": {
-                "maxLength": 128,
-                "minLength": 1,
-                "type": "string"
-              }
-            },
-            "required": [
-              "operation_id"
-            ],
-            "type": "object"
-          },
-          "route": {
-            "method": "GET",
-            "path": "/v1/supervisor/receipt-recoveries/{operation_id}"
-          }
-        }
-      },
-      "summary": "Read the verified outcome or blocker for a supervised receipt recovery",
       "target": {
         "rule": "own"
       }

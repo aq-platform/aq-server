@@ -413,9 +413,15 @@ impl Case {
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-        let id = publication::identity(&pool, project, report, &revision, repo)
-            .await
-            .unwrap();
+        let id = publication::identity(
+            &mut pool.acquire().await.unwrap(),
+            project,
+            report,
+            &revision,
+            repo,
+        )
+        .await
+        .unwrap();
         let target = DeliveryTarget {
             git: GitTarget {
                 repository_id: repo,
@@ -825,9 +831,15 @@ async fn wrong_project_repository_result_revision_binding_and_cancelled_claim_ar
         ),
     ] {
         assert!(
-            publication::identity(&c.pool, project, report, &revision, repo)
-                .await
-                .is_err()
+            publication::identity(
+                &mut c.pool.acquire().await.unwrap(),
+                project,
+                report,
+                &revision,
+                repo
+            )
+            .await
+            .is_err()
         );
     }
     let mut wrong = c.target.clone();
@@ -1526,6 +1538,152 @@ async fn abandoned_attempt_leaves_result_ready_dispatch() {
         assert!(plan(&mut db, now).await.is_empty());
         db.commit().await.unwrap();
     }
+}
+
+/// Catalog 2.13.0: a held result is announced again when what it is held
+/// under moves (here an owner comment on its task), once, and not again until
+/// it moves once more. An agent's own comment is not new input; there is no
+/// timer.
+#[tokio::test]
+async fn a_held_result_is_announced_again_when_its_input_changes() {
+    use aq_playbook_domain::{
+        delivery_decisions, delivery_input, delivery_runs::DeliveryOps, delivery_store,
+        host10::DELIVERY_BINDING,
+    };
+    use aq_server::playbooks::host_adapters::ServerDelivery;
+
+    /// The server's operations with a fixed Graph node: the task's input is
+    /// what the server records of it.
+    struct Inputs(ServerDelivery);
+    #[async_trait::async_trait]
+    impl DeliveryOps for Inputs {
+        async fn target(&self, p: Uuid) -> aq_playbook_domain::Result<Option<DeliveryTarget>> {
+            self.0.target(p).await
+        }
+        async fn commands(&self) -> Option<Delivery> {
+            self.0.commands().await
+        }
+        async fn pull_request_text(
+            &self,
+            w: Uuid,
+            t: Uuid,
+        ) -> aq_playbook_domain::Result<(String, String)> {
+            self.0.pull_request_text(w, t).await
+        }
+        async fn task_input(
+            &self,
+            db: &mut sqlx::PgConnection,
+            _: Uuid,
+            task: Uuid,
+        ) -> aq_playbook_domain::Result<Option<String>> {
+            let node = json!({"title": "T", "body": "B"});
+            delivery_input::revision(db, task, &node, &[])
+                .await
+                .map(Some)
+        }
+    }
+
+    let c = Box::pin(Case::new()).await;
+    sqlx::query("INSERT INTO playbook_engine_bindings VALUES($1,1,$2,'fixture',$3)")
+        .bind(c.ns)
+        .bind(DELIVERY_BINDING)
+        .bind(NOW as i64)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    let port = delivery_store::PgDelivery(c.pool.clone());
+    let operations = Inputs(ServerDelivery::new(c.env.f.state.clone()));
+    let limits = aq_role_settings::delivery::DeliveryLimits::default();
+    let repeat = limits.decision_repeat_ms as i64;
+    let plan = async |db: &mut sqlx::PgConnection, now| {
+        let plan = delivery_store::plan(
+            db,
+            (c.ns, 1),
+            (&port, &operations),
+            Some(c.id.project_id),
+            4,
+            now,
+            &limits,
+        )
+        .await
+        .unwrap();
+        assert!(plan.failed.is_empty(), "{plan:?}");
+        plan.due
+    };
+    let mut db = c.pool.acquire().await.unwrap();
+    let first = plan(&mut db, NOW as i64).await.pop().unwrap();
+    assert_eq!(first.hold_digest, None);
+    delivery_store::sent(&mut db, &first, NOW as i64, Uuid::new_v4())
+        .await
+        .unwrap();
+    let (workspace, project, task) = (first.pending.workspace_id, c.id.project_id, c.id.task_id);
+    let facts = delivery_store::hold_digest(&mut db, &operations, (workspace, project, task))
+        .await
+        .unwrap();
+    assert!(!facts.is_empty());
+    delivery_decisions::hold(
+        &mut db,
+        (task, c.id.report_id),
+        (&json!({"reason": "needs_input"}), &facts),
+        Some("blocked"),
+        NOW as i64,
+    )
+    .await
+    .unwrap();
+    // Nothing moved: no announcement, however long it is held.
+    let mut now = NOW as i64;
+    for _ in 0..3 {
+        now += 10 * repeat;
+        assert!(plan(&mut db, now).await.is_empty());
+    }
+    let thread = aq_task_comments::Thread {
+        project_id: project,
+        task_id: task,
+    };
+    let comment = async |author: aq_task_comments::Author| {
+        aq_task_comments::add(
+            &c.pool,
+            Uuid::new_v4(),
+            thread,
+            &author,
+            "Use v2.",
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
+    };
+    comment(aq_task_comments::Author::Agent {
+        session_id: Uuid::new_v4(),
+        attempt_id: c.id.attempt_id,
+    })
+    .await;
+    now += repeat;
+    assert!(
+        plan(&mut db, now).await.is_empty(),
+        "an agent comment is not input"
+    );
+    comment(aq_task_comments::Author::Owner {
+        user_id: c.env.f.actor,
+    })
+    .await;
+    now += repeat;
+    let again = plan(&mut db, now).await.pop().unwrap();
+    assert_eq!(again.pending, first.pending);
+    let moved = again.hold_digest.clone().unwrap();
+    assert_ne!(moved, facts);
+    assert_ne!(again.facts, first.facts, "a fresh event");
+    delivery_store::sent(&mut db, &again, now, Uuid::new_v4())
+        .await
+        .unwrap();
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT facts_digest FROM delivery_decisions WHERE result_id=$1")
+            .bind(c.id.report_id)
+            .fetch_one(&c.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, Some(moved));
+    now += 10 * repeat;
+    assert!(plan(&mut db, now).await.is_empty(), "announced once");
 }
 
 #[tokio::test]

@@ -4,10 +4,7 @@ use crate::{
     AppState,
     agent_access::scheduling::TaskContext,
     error::AppError,
-    profiled_execution::{
-        context_projection::{self, Projection},
-        policy_retry,
-    },
+    profiled_execution::context_projection::{self, Projection},
     project_bindings::domain::{EligibilityRequest, FrozenProjectBinding, ProjectRecord},
 };
 use aq_profiles::{
@@ -45,7 +42,6 @@ pub struct Compiled {
     pub route: Option<aq_routing::RouteLimits>,
     pub workspace_alternative: bool,
     pub integration: Option<aq_delivery::local_integration::Plan>,
-    pub policy_retry: Option<(policy_retry::Input, aq_admission::Digest)>,
 }
 impl Compiled {
     pub fn launch(&self) -> Result<roles::Launch<'_>, AppError> {
@@ -231,7 +227,8 @@ pub async fn compile(
         workspace_alternative,
     )
     .await?;
-    let ineligible = || AppError::Conflict(format!("{INELIGIBLE}{:?}", eligibility.reasons));
+    let ineligible =
+        || AppError::Conflict(format!("{INELIGIBLE}{}", eligibility.reasons.join(",")));
     let frozen = (eligibility.frozen_binding.clone())
         .filter(|_| eligibility.eligible)
         .ok_or_else(ineligible)?;
@@ -252,20 +249,6 @@ pub async fn compile(
     let integration = {
         let mut conn = state.store.pool.acquire().await.map_err(crate::error::db)?;
         super::super::local_integration::active(&mut conn, context.revision.task_id).await?
-    };
-    let policy_retry = {
-        let mut conn = state.store.pool.acquire().await.map_err(crate::error::db)?;
-        // No predecessor means no retry input, even with retained blocker results.
-        let retry = policy_retry::active(&mut conn, context.revision.task_id, predecessor).await?;
-        if let Some(retry) = &retry {
-            retry.check_scope(
-                binding,
-                record.revision,
-                &context.revision,
-                &context.context,
-            )?;
-        }
-        retry.map(|retry| (retry.input, retry.pin))
     };
     if let Some(plan) = &integration {
         let raw = &context.context;
@@ -288,11 +271,12 @@ pub async fn compile(
     }
     let requested = roles::requested_permissions(launch.role, project, repository);
     let effective = requested.effective(&ceilings, &ceilings);
+    let writable = effective.iter().any(|p| p.operation == roles::SOURCE_WRITE);
     let requested = requested.into_permissions();
     if !requirements.is_empty() {
         #[cfg(feature = "project_environments")]
         let tools = RouteTools {
-            writable: effective.iter().any(|p| p.operation == roles::SOURCE_WRITE),
+            writable,
             git: workspace.read_only_git,
             // The admitted hosted template is the one qualified for v17.
             // A generic postgres service alone proves no specific version.
@@ -307,7 +291,7 @@ pub async fn compile(
         };
         #[cfg(not(feature = "project_environments"))]
         let tools = RouteTools {
-            writable: effective.iter().any(|p| p.operation == roles::SOURCE_WRITE),
+            writable,
             git: workspace.read_only_git,
             ..Default::default()
         };
@@ -451,6 +435,11 @@ pub async fn compile(
     // An admitted version's own platform text wins over the shipped one.
     #[cfg(feature = "project_environments")]
     let platform = catalog.platform_text(&environment).unwrap_or(platform);
+    // Node qualification (and so its check list) exists only with project environments.
+    #[cfg(feature = "project_environments")]
+    let sandbox_check = super::qualification::sandbox_check(&state.store.pool, project).await?;
+    #[cfg(not(feature = "project_environments"))]
+    let sandbox_check: Vec<String> = Vec::new();
     let mut prepared = Vec::new();
     for harness in harnesses {
         let reporting = super::result_startup::for_adapter(state, &harness.adapter)?;
@@ -483,28 +472,7 @@ pub async fn compile(
         )
         .await?;
         let admitted_startup_limit = limit.max(startup.rendered.len() as u64);
-        let startup = if let Some((input, _)) = &policy_retry {
-            let text = match input.startup(admitted_startup_limit, startup.rendered.len()) {
-                Ok(text) => text,
-                Err(error) => {
-                    let refusal =
-                        aq_role_settings::refusals::OfferRefusal::RetryPatchExceedsBudget {
-                            predecessor: predecessor.ok_or(AppError::Internal)?,
-                            bytes: input.startup_bytes(startup.rendered.len())?,
-                            limit: admitted_startup_limit,
-                        };
-                    crate::role_settings::offer_refused(
-                        state,
-                        context.revision.task_id,
-                        project,
-                        &refusal,
-                    )
-                    .await;
-                    return Err(error);
-                }
-            };
-            startup.with_retry_evidence(|_| Some(text))
-        } else if let Some(plan) = &integration {
+        let mut startup = if let Some(plan) = &integration {
             let text = plan
                 .startup(limit, startup.rendered.len())
                 .ok_or_else(|| refused("retained integration input exceeds startup budget"))?;
@@ -512,6 +480,15 @@ pub async fn compile(
         } else {
             startup.with_retry_evidence(|used| retry_check.as_ref()?.startup(limit, used))
         };
+        if writable {
+            advise_handoff(
+                &mut startup,
+                admitted_startup_limit,
+                binding.publication.as_ref().map(|p| p.target.as_str()),
+                workspace.read_only_git,
+                &sandbox_check,
+            );
+        }
         let policy = GraphAccessPolicy {
             schema_version: 1,
             kind: GraphAccessPolicyKind::PreselectionGraphAccessPolicyV1,
@@ -563,9 +540,93 @@ pub async fn compile(
         workspace_alternative,
         snapshot: active,
         integration,
-        policy_retry,
     })
 }
+/// Apply to every writable launch, including custom roles and environments.
+/// Required context and retained evidence have first claim on the byte budget.
+fn advise_handoff(
+    startup: &mut StartupText,
+    limit: u64,
+    target: Option<&str>,
+    history: bool,
+    sandbox_check: &[String],
+) {
+    let Some((roles::StartupPart::Platform, platform)) = startup.instructions.first_mut() else {
+        return;
+    };
+    let mut note = String::from(
+        "\n\nBefore handoff, follow the repository's AGENTS.md and .aq/PRIME.md when present. Finish the change, then integrate the latest target branch if authorized. In a managed checkout use AQ's supplied base and leave publication to AQ. Resolve in-scope conflicts before calculating versions or migration numbers with repository tools. Review the diff and rerun affected checks. Report unresolved paths and any sync still needed. Numbers are provisional until delivery.",
+    );
+    if let Some(target) = target {
+        note.push_str(&format!(" Configured publication ref {target:?}."));
+    }
+    if history {
+        note.push_str(
+            " Mounted history is a frozen snapshot. Inspect AQ's checkout notes before using it.",
+        );
+    }
+    // The project's `sandbox_check`, the commands every node qualified with.
+    if !sandbox_check.is_empty() {
+        let commands: Vec<String> = sandbox_check.iter().map(|c| format!("`{c}`")).collect();
+        note.push_str(&format!(
+            " Before handing back, run: {}.",
+            commands.join("; ")
+        ));
+    }
+    if (startup.rendered.len() + note.len()) as u64 <= limit {
+        startup.rendered.insert_str(platform.len(), &note);
+        platform.push_str(&note);
+    }
+}
+
+#[test]
+fn handoff_guidance_preserves_custom_context_and_its_limit() {
+    use roles::StartupPart;
+    let mut startup = StartupText {
+        instructions: vec![
+            (StartupPart::Platform, "Custom environment".into()),
+            (StartupPart::Role, "Custom role".into()),
+        ],
+        rendered: "Custom environment\n\nCustom role".into(),
+    }
+    .with_retry_evidence(|_| Some("Retained patch".into()));
+    let original = startup.clone();
+    let target = Some("refs/heads/release/2");
+    advise_handoff(&mut startup, u64::MAX, target, true, &[]);
+    assert!(!startup.rendered.contains("Before handing back"));
+    let mut checked = original.clone();
+    let checks = ["cargo test -p aq-git".to_string(), "pg_isready".to_string()];
+    advise_handoff(&mut checked, u64::MAX, target, true, &checks);
+    assert!(
+        checked
+            .rendered
+            .contains("Before handing back, run: `cargo test -p aq-git`; `pg_isready`."),
+        "{}",
+        checked.rendered
+    );
+    assert!(startup.rendered.contains("refs/heads/release/2"));
+    assert!(startup.rendered.contains("frozen snapshot"));
+    assert!(startup.rendered.ends_with("Custom role\n\nRetained patch"));
+    assert_eq!(
+        startup.rendered,
+        startup
+            .instructions
+            .iter()
+            .map(|(_, s)| s.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    );
+    let mut tight = original.clone();
+    advise_handoff(
+        &mut tight,
+        startup.rendered.len() as u64 - 1,
+        target,
+        true,
+        &[],
+    );
+    assert_eq!(tight, original);
+}
+
 /// A poll declined a task's hosted Git and PostgreSQL workspace. The poll
 /// decision names the exact cause with the evidence names
 /// `task.admission.inspect` reports for each node component.
@@ -580,12 +641,10 @@ pub(super) enum HostedShortfall {
 
 /// The poll decisions of [`HostedShortfall`]. A shortfall returned from
 /// composition carries one of these after [`HOSTED_SHORTFALL`].
-pub(super) const HOSTED_CODES: [&str; 11] = [
+pub(super) const HOSTED_CODES: [&str; 9] = [
     "hosted_workspace_git_home_unavailable",
     "hosted_workspace_execution_not_container",
     "hosted_workspace_environment_not_allowed",
-    "hosted_workspace_node_not_qualified",
-    "hosted_workspace_qualified_boot_differs",
     "hosted_workspace_backend_not_docker_local",
     "hosted_workspace_container_confinement_unavailable",
     "hosted_workspace_bind_paths_unadvertised",

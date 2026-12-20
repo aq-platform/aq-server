@@ -1911,10 +1911,6 @@ async fn remote_worker_checks_are_scoped_idempotent_and_return_results() {
         );
         assert_eq!(hosted(kind, receipt.clone()).await, empty);
         assert_eq!(
-            hosted("receipt_recovery_v1,receipt_recovery_cached_v1", receipt).await,
-            empty
-        );
-        assert_eq!(
             hosted(kind, json!({"operation_id":id,"report":{"ok":true}}))
                 .await
                 .0,

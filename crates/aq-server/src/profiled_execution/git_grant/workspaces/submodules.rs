@@ -39,6 +39,15 @@ pub(crate) enum Cause {
     /// The declaration differs from the reviewed identity, or asks for an
     /// update command or mode AQ does not run.
     MetadataChanged,
+    /// A pin update waits for its child task: the blocks dependency is
+    /// missing or the child is not complete (M9).
+    PinPending,
+    /// The child is complete but no verified protected delivery receipt
+    /// proves a commit in the approved child repository (M9).
+    DeliveryUnverified,
+    /// The parent no longer records the expected old pin (a stale request or
+    /// conflicting main movement) (M9).
+    PinConflict,
 }
 impl Cause {
     pub(crate) fn code(self) -> &'static str {
@@ -48,6 +57,9 @@ impl Cause {
             Self::RevisionUnavailable => "submodule_revision_unavailable",
             Self::LayoutUnsupported => "submodule_layout_unsupported",
             Self::MetadataChanged => "submodule_metadata_changed",
+            Self::PinPending => "submodule_pin_pending",
+            Self::DeliveryUnverified => "submodule_delivery_unverified",
+            Self::PinConflict => "submodule_pin_conflict",
         }
     }
 }
@@ -67,7 +79,7 @@ pub(crate) struct Blocked {
     pub action: String,
 }
 impl Blocked {
-    fn new(
+    pub(crate) fn new(
         cause: Cause,
         path: &str,
         oid: Option<&str>,
@@ -75,10 +87,14 @@ impl Blocked {
         action: String,
     ) -> Box<Self> {
         let service = match cause {
-            Cause::Unregistered | Cause::MetadataChanged => "parent project owner",
+            Cause::Unregistered | Cause::MetadataChanged | Cause::PinConflict => {
+                "parent project owner"
+            }
             Cause::Unauthorized => "child project owner",
             Cause::RevisionUnavailable => "aq-git child repository",
             Cause::LayoutUnsupported => "parent repository",
+            Cause::PinPending => "child task",
+            Cause::DeliveryUnverified => "child delivery",
         };
         Box::new(Self {
             cause,
@@ -457,6 +473,38 @@ pub(crate) struct Child {
     pub binding_generation: i64,
     pub declaration_sha256: String,
     pub link: Submodule,
+    /// The authorized delivered commit C mounted while the parent still
+    /// records the old pin (M9 pin update); otherwise the gitlink is mounted.
+    pub delivered: Option<String>,
+}
+
+impl Child {
+    /// The child commit this task source is checked out at.
+    pub(crate) fn mount(&self) -> &str {
+        self.delivered.as_deref().unwrap_or(&self.link.gitlink_oid)
+    }
+
+    pub(crate) fn repository(&self) -> Repository {
+        Repository {
+            id: self.repository_id,
+            generation: self.binding_generation as u64,
+        }
+    }
+
+    /// Keep an exact source refusal (for example a Git LFS cause) and
+    /// report any other custody failure as unavailable child custody.
+    pub(crate) fn custody_refused(&self, error: AppError) -> AppError {
+        match error {
+            AppError::WorkspaceSource(_) => error,
+            _ => self.retention_unavailable(),
+        }
+    }
+    pub(crate) fn retention_unavailable(&self) -> AppError {
+        AppError::WorkspaceSource(format!(
+            "Repository {} revision {}, path {:?}: aq-git could not verify exact child source custody. Restore the retained child revision and its assets in the registered child repository and recheck.",
+            self.repository_id, self.link.gitlink_oid, self.link.path
+        ))
+    }
 }
 
 /// Resolve one declared path to its registered child. `claimed` is the
@@ -591,6 +639,7 @@ async fn resolve_one(
             path: path.to_owned(),
             gitlink_oid: gitlink.to_owned(),
         },
+        delivered: None,
     })
 }
 
@@ -648,14 +697,15 @@ pub(crate) async fn resolve(
 }
 
 /// Derived (standing) child sources of one task: target -> mapping.
-async fn derived(
-    db: &mut PgConnection,
-    home: Uuid,
-    task: Uuid,
-) -> sqlx::Result<BTreeMap<Uuid, (Uuid, String, String)>> {
-    let rows: Vec<(Uuid, Uuid, String, String)> = sqlx::query_as(
-        "SELECT target_project_id,mapping_id,parent_commit,gitlink_oid
-         FROM task_workspace_submodule_sources WHERE home_project_id=$1 AND task_id=$2",
+/// The mapping and, during an authorized pin update, the delivered commit.
+type Derived = BTreeMap<Uuid, (Uuid, Option<String>)>;
+
+async fn derived(db: &mut PgConnection, home: Uuid, task: Uuid) -> sqlx::Result<Derived> {
+    // `delivered_oid` (M9) is read through the row's JSON so historical
+    // fixture schemas without the column keep working.
+    let rows: Vec<(Uuid, Uuid, Option<String>)> = sqlx::query_as(
+        "SELECT s.target_project_id,s.mapping_id,to_jsonb(s)->>'delivered_oid'
+         FROM task_workspace_submodule_sources s WHERE s.home_project_id=$1 AND s.task_id=$2",
     )
     .bind(home)
     .bind(task)
@@ -663,7 +713,7 @@ async fn derived(
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(target, mapping, parent, link)| (target, (mapping, parent, link)))
+        .map(|(target, mapping, delivered)| (target, (mapping, delivered)))
         .collect())
 }
 
@@ -714,6 +764,7 @@ pub(crate) async fn prepare(
                     && row.2 == child.repository_id
                     && row.3 == child.binding_generation
                     && row.4 == child.link.gitlink_oid
+                    && child.delivered.is_none()
                     && row.6 == "approved";
                 if !exact {
                     return Err(Ok(Blocked::new(
@@ -744,11 +795,11 @@ pub(crate) async fn prepare(
                 && s.project_revision == child.project_revision
                 && s.repository_id == child.repository_id
                 && s.binding_generation == child.binding_generation
-                && s.commit_oid == child.link.gitlink_oid
+                && s.commit_oid == child.mount()
                 && s.access == "read"
         }) && standing
             .get(&child.target_project_id)
-            .is_some_and(|d| d.0 == child.mapping_id);
+            .is_some_and(|d| d.0 == child.mapping_id && d.1 == child.delivered);
         if current {
             // Only the parent commit moved; the pinned source is unchanged.
             sqlx::query("UPDATE task_workspace_submodule_sources SET parent_commit=$4 WHERE home_project_id=$1 AND task_id=$2 AND target_project_id=$3")
@@ -771,25 +822,35 @@ pub(crate) async fn prepare(
         .bind(child.project_revision)
         .bind(child.repository_id)
         .bind(child.binding_generation)
-        .bind(&child.link.gitlink_oid)
+        .bind(child.mount())
         .execute(&mut *tx)
         .await
         .map_err(db_error)?;
-        sqlx::query(
-            "INSERT INTO task_workspace_submodule_sources(home_project_id,task_id,target_project_id,mapping_id,parent_commit,gitlink_oid)
-             VALUES($1,$2,$3,$4,$5,$6)
+        let pins = pin_update::tables(state);
+        let (columns, update) = if pins {
+            (
+                ",delivered_oid) VALUES($1,$2,$3,$4,$5,$6,$7)",
+                ",delivered_oid=EXCLUDED.delivered_oid",
+            )
+        } else {
+            (") VALUES($1,$2,$3,$4,$5,$6)", "")
+        };
+        let statement = format!(
+            "INSERT INTO task_workspace_submodule_sources(home_project_id,task_id,target_project_id,mapping_id,parent_commit,gitlink_oid{columns}
              ON CONFLICT(home_project_id,task_id,target_project_id) DO UPDATE SET
-               mapping_id=EXCLUDED.mapping_id,parent_commit=EXCLUDED.parent_commit,gitlink_oid=EXCLUDED.gitlink_oid",
-        )
-        .bind(home)
-        .bind(task)
-        .bind(child.target_project_id)
-        .bind(child.mapping_id)
-        .bind(&child.link.parent_commit)
-        .bind(&child.link.gitlink_oid)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_error)?;
+               mapping_id=EXCLUDED.mapping_id,parent_commit=EXCLUDED.parent_commit,gitlink_oid=EXCLUDED.gitlink_oid{update}"
+        );
+        let mut insert = sqlx::query(&statement)
+            .bind(home)
+            .bind(task)
+            .bind(child.target_project_id)
+            .bind(child.mapping_id)
+            .bind(&child.link.parent_commit)
+            .bind(&child.link.gitlink_oid);
+        if pins {
+            insert = insert.bind(child.delivered.as_deref());
+        }
+        insert.execute(&mut *tx).await.map_err(db_error)?;
     }
     for target in standing.keys() {
         if !children.iter().any(|c| c.target_project_id == *target) {
@@ -849,6 +910,9 @@ pub(crate) async fn prune(db: &mut PgConnection, home: Uuid, task: Uuid) -> sqlx
     if !exists {
         return Ok(0);
     }
+    let pins: bool = sqlx::query_scalar("SELECT to_regclass('submodule_pin_updates') IS NOT NULL")
+        .fetch_one(&mut *db)
+        .await?;
     let removed = sqlx::query(&format!(
         "DELETE FROM task_workspace_sources s
          WHERE s.home_project_id=$1 AND s.task_id=$2
@@ -860,12 +924,23 @@ pub(crate) async fn prune(db: &mut PgConnection, home: Uuid, task: Uuid) -> sqlx
                WHERE (d.home_project_id,d.task_id,d.target_project_id)=(s.home_project_id,s.task_id,s.target_project_id)
                  AND m.parent_project_id=s.home_project_id AND m.child_project_id=s.target_project_id
                  AND m.child_repository_id=s.repository_id AND m.child_binding_generation=s.binding_generation
-                 AND s.commit_oid=d.gitlink_oid AND s.access='read' AND s.state='approved'
+                 AND s.commit_oid=COALESCE(to_jsonb(d)->>'delivered_oid',d.gitlink_oid)
+                 AND s.access='read' AND s.state='approved'
                  AND b.revision=s.project_revision AND b.binding->>'enabled'='true'
                  AND b.binding->>'repository_id'=s.repository_id::text
                  AND b.binding->>'repository_binding_generation'=s.binding_generation::text
-                 AND {})",
-        SHARED.replace("PARENT", "s.home_project_id")
+                 AND {} AND {})",
+        SHARED.replace("PARENT", "s.home_project_id"),
+        if pins {
+            // A delivered mount stays only while its pin update authorizes it.
+            "(to_jsonb(d)->>'delivered_oid' IS NULL OR EXISTS(SELECT 1 FROM submodule_pin_updates u
+               WHERE u.parent_task_id=d.task_id AND u.parent_project_id=d.home_project_id
+                 AND u.path=m.path AND u.mapping_id=m.mapping_id AND u.old_oid=d.gitlink_oid
+                 AND u.delivered_oid=to_jsonb(d)->>'delivered_oid'
+                 AND u.child_repository_id=s.repository_id AND u.child_binding_generation=s.binding_generation))"
+        } else {
+            "to_jsonb(d)->>'delivered_oid' IS NULL"
+        }
     ))
     .bind(home)
     .bind(task)
@@ -892,40 +967,6 @@ pub(crate) async fn revoke(db: &mut PgConnection, mapping: Uuid) -> sqlx::Result
     .await
 }
 
-/// Whether a granted child still matches its standing mapping: path, child
-/// identity and gitlink. Children explicitly requested by the task have no
-/// standing row and keep their reviewed request.
-pub(crate) async fn standing_current(
-    db: &mut PgConnection,
-    home: Uuid,
-    task: Uuid,
-    source: &Source,
-    link: &Submodule,
-) -> sqlx::Result<bool> {
-    type StandingRow = (Option<String>, Option<Uuid>, Option<i64>, String);
-    let row: Option<StandingRow> = sqlx::query_as(
-        "SELECT m.path,m.child_repository_id,m.child_binding_generation,d.gitlink_oid
-         FROM task_workspace_submodule_sources d
-         LEFT JOIN project_submodule_mappings m ON m.mapping_id=d.mapping_id AND m.parent_project_id=d.home_project_id
-              AND m.child_project_id=d.target_project_id
-         WHERE d.home_project_id=$1 AND d.task_id=$2 AND d.target_project_id=$3",
-    )
-    .bind(home)
-    .bind(task)
-    .bind(source.target_project_id)
-    .fetch_optional(db)
-    .await?;
-    Ok(match row {
-        None => true,
-        Some((path, repo, generation, gitlink)) => {
-            path.as_deref() == Some(link.path.as_str())
-                && repo == Some(source.repository_id)
-                && generation == Some(source.binding_generation)
-                && gitlink == link.gitlink_oid
-        }
-    })
-}
-
 /// The peer's per-path statement of the child repository, if any.
 pub(crate) fn claims(value: &Value) -> BTreeMap<String, (Option<Uuid>, Option<u64>)> {
     value["submodules"]
@@ -941,6 +982,37 @@ pub(crate) fn claims(value: &Value) -> BTreeMap<String, (Option<Uuid>, Option<u6
         })
         .collect()
 }
+
+/// Read current mapping and standing share even for an explicit workspace request.
+pub(crate) async fn authorized_declaration(
+    db: &mut PgConnection,
+    parent: Uuid,
+    source: &Source,
+    link: &Submodule,
+) -> sqlx::Result<Option<String>> {
+    let statement = format!(
+        "SELECT m.declaration_sha256 FROM project_submodule_mappings m
+         JOIN project_execution_bindings b ON b.project_id=m.child_project_id
+         WHERE m.parent_project_id=$1 AND m.child_project_id=$2 AND m.path=$3
+           AND m.child_repository_id=$4 AND m.child_binding_generation=$5
+           AND b.revision=$6 AND b.binding->>'enabled'='true'
+           AND b.binding->>'repository_id'=$4::text
+           AND b.binding->>'repository_binding_generation'=$5::text
+           AND {} FOR SHARE OF m,b",
+        SHARED.replace("PARENT", "$1")
+    );
+    sqlx::query_scalar(&statement)
+        .bind(parent)
+        .bind(source.target_project_id)
+        .bind(&link.path)
+        .bind(source.repository_id)
+        .bind(source.binding_generation)
+        .bind(source.project_revision)
+        .fetch_optional(db)
+        .await
+}
+
+pub(crate) mod pin_update;
 
 #[cfg(test)]
 mod tests;

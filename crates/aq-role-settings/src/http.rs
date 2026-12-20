@@ -12,7 +12,7 @@
 //! | `/observation-limits` | the node observation limits: `{limits, revision}` | replace | |
 //! | `/node-limits` | the node limits (headroom, build-cache keys, deferral attention): `{limits, revision}` | replace | |
 //! | `/authoring-limits` | the playbook authoring limits (deadlines, turns, sizes, cases, runs kept): `{limits, revision}` | replace | |
-//! | `/source-retention-limits` | the source-retention byte limits (`max_staging_bytes`, `max_bundle_bytes`): `{limits, revision}` | replace | |
+//! | `/source-retention-limits` | the source-retention limits (`max_staging_bytes`, `max_bundle_bytes`, `gc_socket_deadline_ms`): `{limits, revision}` | replace | |
 //! | `/supervisor-document` | the project supervisor's role text: `{markdown, revision}`; empty means the compiled text | replace | |
 //! | `/delivery-document` | the delivery document: `{markdown, revision}` | replace | |
 //! | `/delivery-limits` | the delivery limits: `{limits, revision}` | replace | |
@@ -185,12 +185,16 @@ pub async fn read(pool: &PgPool, path: &str) -> Result<Value> {
             let settings = store::settings(pool).await?;
             let mut defaults =
                 serde_json::to_value(&settings.selection_defaults).map_err(|_| Error::Internal)?;
-            // A default-valued backoff or launch deadline can be absent in the stored document.
+            // A default-valued key can be absent in the stored document.
             defaults["launch_retry_backoff"] =
                 json!(settings.selection_defaults.launch_retry_backoff);
             defaults["launch_deadline_ms"] = json!(settings.selection_defaults.launch_deadline_ms);
             defaults["source_export_orphan_age_ms"] =
                 json!(settings.selection_defaults.source_export_orphan_age_ms);
+            let d = &settings.selection_defaults;
+            defaults["launch_failure_streak_limit"] = json!(d.launch_failure_streak_limit);
+            defaults["offer_window_ms"] = json!(d.offer_window_ms);
+            defaults["preparation_window_ms"] = json!(d.preparation_window_ms);
             Ok(json!({
                 "revision": settings.selection_defaults_revision.to_string(),
                 "selection_defaults": defaults,

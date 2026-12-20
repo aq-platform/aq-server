@@ -815,14 +815,14 @@ mod adapters {
 
     /// Provider fake: one scripted answer; `held` makes it wait for `release`.
     #[derive(Default)]
-    struct FakeAssessor {
+    pub(super) struct FakeAssessor {
         answer: Mutex<Option<std::result::Result<Value, &'static str>>>,
-        requests: Mutex<Vec<AssessRequest>>,
+        pub(super) requests: Mutex<Vec<AssessRequest>>,
         held: std::sync::atomic::AtomicBool,
         release: tokio::sync::Notify,
     }
     impl FakeAssessor {
-        fn answering(answer: std::result::Result<Value, &'static str>) -> Arc<Self> {
+        pub(super) fn answering(answer: std::result::Result<Value, &'static str>) -> Arc<Self> {
             let fake = Self::default();
             *fake.answer.lock().unwrap() = Some(answer);
             Arc::new(fake)
@@ -858,7 +858,7 @@ mod adapters {
         }
     }
 
-    fn assess_input(task: Uuid) -> Value {
+    pub(super) fn assess_input(task: Uuid) -> Value {
         json!({"subject": {"id": task.to_string(), "revision": 3},
             "question": "Classify this task for routing.",
             "context": {"items": [{"label": "Title", "text": "Fix billing rounding"}]},
@@ -870,26 +870,30 @@ mod adapters {
             "rationale_max_bytes": 200,
             "budget": {"deadline_ms": 120000, "max_output_tokens": 2048}})
     }
-    impl Host {
-        /// (status, output) of the operation behind a handle.
-        async fn operation(&self, handle: &str) -> (String, Option<Value>) {
-            sqlx::query_as(
-                "SELECT status,output FROM playbook_host_operations WHERE operation_id=$1",
-            )
+    /// (status, output) of the operation behind a handle.
+    async fn operation(pool: &sqlx::PgPool, handle: &str) -> (String, Option<Value>) {
+        sqlx::query_as("SELECT status,output FROM playbook_host_operations WHERE operation_id=$1")
             .bind(Uuid::parse_str(handle).unwrap())
-            .fetch_one(&self.f.db.pool().await)
+            .fetch_one(pool)
             .await
             .unwrap()
+    }
+    pub(super) async fn completed(pool: &sqlx::PgPool, handle: &str) -> (String, Value) {
+        for _ in 0..400 {
+            let (status, output) = operation(pool, handle).await;
+            if status != "running" {
+                return (status, output.unwrap());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("judgment {handle} did not complete");
+    }
+    impl Host {
+        async fn operation(&self, handle: &str) -> (String, Option<Value>) {
+            operation(&self.f.db.pool().await, handle).await
         }
         async fn completed(&self, handle: &str) -> (String, Value) {
-            for _ in 0..400 {
-                let (status, output) = self.operation(handle).await;
-                if status != "running" {
-                    return (status, output.unwrap());
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
-            panic!("judgment {handle} did not complete");
+            completed(&self.f.db.pool().await, handle).await
         }
         /// The sealed `aq.judgment.assessed` events queued for the engine.
         async fn events(&self) -> i64 {
@@ -1938,6 +1942,8 @@ mod delivery {
             CatalogProfile::Host9.commands().iter().copied().collect();
         expected.extend(HOST10_DELIVERY_COMMANDS);
         expected.extend(DELIVERY_COMMANDS);
+        // Catalog 2.14.0's synchronous rerun of failed checks.
+        expected.insert(aq_playbook_host::RERUN_CHECKS);
         assert_eq!(served, expected);
         for name in HOST10_DELIVERY_COMMANDS {
             let contract = &registry.commands[name];
@@ -2076,15 +2082,19 @@ mod delivery {
         assert_eq!(v2_10.commands.len(), v2_9.commands.len() + 1);
         assert_eq!(v2_9.events, v2_10.events);
         // Without environments (spec 0017, see playbook_environments) the
-        // record keeps 2.10.0 with only the milestone work.read extended.
+        // record keeps 2.10.0 with work.read (2.14.0), work.return and
+        // work.hold (2.13.0) and catalog 2.14.0's pull_request.rerun_checks.
         let milestone_catalog = {
             let record = aq_playbook_authoring::builtin::delivery(false);
             let pinned = aq_playbook_authoring::request::pinned_catalog(&record).unwrap();
-            assert_eq!(pinned.commands["work.read"].version, "2.12.0");
+            assert_eq!(pinned.commands["work.read"].version, "2.14.0");
             let mut historical = pinned.clone();
-            historical
-                .commands
-                .insert("work.read".into(), v2_10.commands["work.read"].clone());
+            for name in ["work.read", "work.return", "work.hold"] {
+                historical
+                    .commands
+                    .insert(name.into(), v2_10.commands[name].clone());
+            }
+            historical.commands.remove("pull_request.rerun_checks");
             assert_eq!(historical, v2_10);
             let kept = aq_playbook_authoring::request::catalog_for(&record, &pinned).unwrap();
             assert!(kept.commands.contains_key("judgment.assess"));
@@ -2157,18 +2167,12 @@ mod delivery {
         pub answer: Mutex<Settled>,
         /// (`complete` or the return reason, result) per call.
         pub calls: Mutex<Vec<(String, Uuid)>>,
-        /// Whether the task's pull request was merged outside delivery.
-        pub merged: Mutex<bool>,
-        /// The cutoff of each `release_stopped` call (stopped-attempt hold expiry).
-        pub released: Mutex<Vec<i64>>,
     }
     impl Default for Settle {
         fn default() -> Self {
             Self {
                 answer: Mutex::new(Settled::Completed),
                 calls: Mutex::default(),
-                merged: Mutex::default(),
-                released: Mutex::default(),
             }
         }
     }
@@ -2181,13 +2185,6 @@ mod delivery {
         async fn send_back(&self, result: Uuid, reason: &str) -> Result<Settled> {
             self.calls.lock().unwrap().push((reason.into(), result));
             Ok(*self.answer.lock().unwrap())
-        }
-        async fn merged_elsewhere(&self, _: Uuid, _: Uuid) -> Result<bool> {
-            Ok(*self.merged.lock().unwrap())
-        }
-        async fn release_stopped(&self, _: Uuid, cutoff_ms: i64) -> Result<Vec<Uuid>> {
-            self.released.lock().unwrap().push(cutoff_ms);
-            Ok(Vec::new())
         }
     }
 
@@ -2204,6 +2201,12 @@ mod delivery {
         other_project: Uuid,
     }
     async fn delivery(installation_routing: bool) -> D {
+        delivery_with_judge(installation_routing, None).await
+    }
+    async fn delivery_with_judge(
+        installation_routing: bool,
+        judge: Option<Arc<dyn aq_server::playbooks::host_adapters::JudgmentProvider>>,
+    ) -> D {
         let f = common::profiled::fixture().await;
         common::profiled::insert(&f).await;
         let l = f.selection.lineage.clone();
@@ -2254,7 +2257,7 @@ mod delivery {
             CatalogProfile::Host10,
             graph.clone(),
             None,
-            None,
+            judge,
             None,
         )
         .await
@@ -2715,6 +2718,7 @@ mod delivery {
     }
 
     mod decisions;
+    mod judgment;
     mod publication_fixture;
 
     #[tokio::test]
@@ -2751,11 +2755,10 @@ mod delivery {
     }
 
     #[tokio::test]
-    async fn definitive_publication_rejection_uses_the_slow_followup_cadence() {
+    async fn definitive_publication_rejection_waits_one_decision_repeat() {
         let h = delivery(false).await;
         h.limits(DeliveryLimits {
-            decision_repeat_ms: 120_000,
-            hold_followup_interval_ms: 600_000,
+            decision_repeat_ms: 600_000,
             ..Default::default()
         })
         .await;
@@ -2830,7 +2833,7 @@ mod delivery {
             .execute(&h.pool().await)
             .await
             .unwrap();
-        h.later(119_999);
+        h.later(599_999);
         assert_eq!(
             h.asked().await,
             1,
@@ -3076,6 +3079,8 @@ mod delivery {
                 result.output["project_facts"]["renumber_migrations"],
                 json!(false)
             );
+            assert_eq!(result.output["project_facts"]["max_returns"], json!(3));
+            assert_eq!(result.output["project_facts"]["max_check_runs"], json!(5));
             // The same namespace/grant serves both projects; a historical
             // read still returns exactly its original output shape.
             assert!(h.read(task).await.output.get("project_facts").is_none());
@@ -4219,6 +4224,7 @@ mod delivery {
                 revision: oid('f'),
                 head: oid('a'),
                 checkpoint: None,
+                pin_candidate: None,
             };
             let merged = merge::Merged {
                 pull_request: 7,
@@ -5404,6 +5410,36 @@ mod delivery {
             }
         }
 
+        #[tokio::test]
+        async fn version_hook_requires_project_opt_in_even_for_a_direct_command() {
+            let (h, fake) = harness().await;
+            let steps = Steps::new(&h, &fake).await;
+            let forge = MigrationForge::new();
+            *fake.remote.lock().unwrap() = Some(forge.remote());
+            forge.write(
+                ".aq/prepare-versions.py",
+                r#"import sys
+from pathlib import Path
+if '--check' in sys.argv:
+    sys.exit(int(not Path('prepared').exists()))
+Path('prepared').write_text('ready')
+"#,
+            );
+            forge.commit_to("add version tool", "main");
+            let task = Uuid::new_v4();
+            let head = forge.result(task, "feature.txt", "work");
+            const COMMAND: &str = "branch.renumber_migrations";
+            let no_opt_in = steps.run_at(task, &head, COMMAND, 0).await.unwrap();
+            assert_eq!(no_opt_in.outcome, "passed");
+            assert_eq!(forge.head(task), head);
+            sqlx::query("INSERT INTO scoped_playbook_settings(key,value,revision) VALUES ($1,'true'::jsonb,1) ON CONFLICT (key) DO UPDATE SET value=excluded.value")
+                .bind(format!("project.{}.delivery.renumber_migrations",h.scope.project_id))
+                .execute(&steps.pool).await.unwrap();
+            let opted_in = steps.run_at(task, &head, COMMAND, 0).await.unwrap();
+            assert_eq!(opted_in.outcome, "published");
+            assert_eq!(opted_in.output["head"], forge.head(task));
+        }
+
         /// Task e8fd200b: two results add migration 3. After the first merges,
         /// the second is renumbered on its forge branch by
         /// `branch.renumber_migrations`, its checks pass on the renumbered head
@@ -5474,11 +5510,42 @@ mod delivery {
             );
             assert_eq!(String::from_utf8_lossy(&catalog.stdout).trim(), "4");
 
-            // The forge runs the checks on the renumbered head; they pass and
-            // the merge is pinned to it under the result head b.
+            // The first renumbered head passes its checks.
             *fake.pr_head.lock().unwrap() = head.clone();
             *fake.mergeability.lock().unwrap() = Mergeability::Clean;
             *fake.checks.lock().unwrap() = (ChecksState::Passed, vec![]);
+            let wait = steps
+                .run_at(
+                    second,
+                    &b,
+                    "pull_request.await_checks",
+                    h.clock() + 1_800_000,
+                )
+                .await
+                .unwrap();
+            assert_eq!(wait.outcome, "passed");
+            // #941: main took this number during checks. Delivery asks to
+            // renumber again under the *original* result, then checks and
+            // merges the new head without another publication or task.
+            forge.write(
+                "crates/aq-server/migrations/0004_parallel.sql",
+                &MigrationForge::migration(4),
+            );
+            forge.commit_to("another migration lands", "main");
+            let repaired = steps.run_at(second, &b, RENUMBER, 0).await.unwrap();
+            assert_eq!(repaired.outcome, "published");
+            let updated = forge.head(second);
+            assert_ne!(updated, head);
+            assert_eq!(repaired.output["head"], updated);
+            forge.git(&["fetch", "--quiet", "../forge.git", &updated]);
+            assert_eq!(
+                forge.git(&[
+                    "show",
+                    &format!("{updated}:crates/aq-server/migrations/0005_second.sql")
+                ]),
+                MigrationForge::migration(5).trim()
+            );
+            *fake.pr_head.lock().unwrap() = updated.clone();
             let wait = steps
                 .run_at(
                     second,
@@ -5495,7 +5562,7 @@ mod delivery {
                 .unwrap();
             assert_eq!(merge.outcome, "merged");
             let log = fake.log.lock().unwrap().clone();
-            assert!(log.contains(&format!("merge merge {head}")), "{log:?}");
+            assert!(log.contains(&format!("merge merge {updated}")), "{log:?}");
             assert!(!log.iter().any(|l| l.starts_with("publish")), "{log:?}");
             let returns: i64 =
                 sqlx::query_scalar("SELECT count(*) FROM delivery_tasks WHERE returns>0")
@@ -5507,15 +5574,15 @@ mod delivery {
             // A real content conflict with main is not renumbered.
             forge.git(&["checkout", "--quiet", "--detach", "main"]);
             forge.write(
-                "crates/aq-server/migrations/0004_third.sql",
-                &MigrationForge::migration(4),
+                "crates/aq-server/migrations/0005_third.sql",
+                &MigrationForge::migration(5),
             );
             forge.write("src/lib.rs", "// the result's line\n");
             let c = forge.commit_to("third", &aq_delivery::commands::task_branch(third));
             forge.git(&["checkout", "--quiet", "main"]);
             forge.write(
-                "crates/aq-server/migrations/0004_main.sql",
-                &MigrationForge::migration(4),
+                "crates/aq-server/migrations/0005_main.sql",
+                &MigrationForge::migration(5),
             );
             forge.write("src/lib.rs", "// main's line\n");
             forge.commit_to("main moves", "main");

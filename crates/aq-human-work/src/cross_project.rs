@@ -1,4 +1,4 @@
-//! Owner-only, binding-aware dependency requests. Graph owns edges and readiness.
+//! Binding-aware dependency requests for authorized callers. Graph owns edges and readiness.
 //! Untrusted Graph output never supplies names, enabled state or project grants.
 use crate::task_list::Owner;
 use serde::Deserialize;
@@ -89,7 +89,8 @@ pub async fn authorize(
         .ok_or(Error::Missing)
 }
 
-async fn bindings(conn: &mut PgConnection, ids: &[Uuid]) -> Result<HashMap<Uuid, Binding>> {
+/// Look up bound projects after the caller has authorized the subject project.
+pub async fn bindings(conn: &mut PgConnection, ids: &[Uuid]) -> Result<HashMap<Uuid, Binding>> {
     let rows = sqlx::query(
         "SELECT project_id,(binding->>'graph_workspace_id')::uuid AS workspace,
         binding->>'name' AS name, (binding->>'enabled')::boolean AS enabled
@@ -141,6 +142,20 @@ impl Edit {
         project: Uuid,
         task: Uuid,
     ) -> Result<Value> {
+        self.body_for_resume(conn, scope, project, task, false)
+            .await
+    }
+
+    /// Supervisor hold conversion checks resumability before posting the edge.
+    /// It may retain the stopped attempt's task claim until replacement.
+    pub async fn body_for_resume(
+        &self,
+        conn: &mut PgConnection,
+        scope: &Binding,
+        project: Uuid,
+        task: Uuid,
+        resume_held: bool,
+    ) -> Result<Value> {
         let (id, v, change) = match self {
             Self::Add {
                 operation_id,
@@ -180,7 +195,7 @@ impl Edit {
         if id.is_nil() || task.is_nil() {
             return Err(Error::Invalid);
         }
-        if !lock_task(conn, task).await? || busy(conn, task).await? {
+        if !lock_task(conn, task).await? || (!resume_held && busy(conn, task).await?) {
             return Err(Error::Conflict);
         }
         Ok(

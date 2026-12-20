@@ -101,6 +101,10 @@ pub(crate) trait GraphPayload:
     fn resume_held(&self) -> Option<Uuid> {
         None
     }
+    /// Explicit cross-project edits use their own atomic Graph endpoint.
+    fn cross_dependency(&self) -> Option<aq_human_work::cross_project::Edit> {
+        None
+    }
     /// `task.parent.set`, whose refusals need fresh reads of the new parent.
     fn parent_set(&self) -> Option<&TaskParentSet> {
         None
@@ -159,6 +163,7 @@ macro_rules! common {
 }
 
 mod adapter;
+pub(super) mod cross_project;
 mod knowledge;
 mod parent;
 mod retirement;
@@ -342,6 +347,7 @@ pub(crate) fn register(state: &AppState, r: &mut Registry) {
         .expect("task route set adapter");
     r.register(GraphAction::<TaskRouteClear>::new(state))
         .expect("task route clear adapter");
+    cross_project::register(state, r);
     r.register(GraphAction::<DependencyAdd>::new(state))
         .expect("dependency add adapter");
     r.register(GraphAction::<DependencyRemove>::new(state))
@@ -388,6 +394,7 @@ pub(crate) fn schemas(r: &mut Registry) {
         .expect("task route set schema");
     r.register_schema::<GraphAction<TaskRouteClear>>()
         .expect("task route clear schema");
+    cross_project::schemas(r);
     r.register_schema::<GraphAction<DependencyAdd>>()
         .expect("dependency add schema");
     r.register_schema::<GraphAction<DependencyRemove>>()

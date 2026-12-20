@@ -4,7 +4,6 @@
 //! read lists it as a readiness reason, the way a missing level is listed.
 //! One row per task, removed when a later offer of the task composes; the
 //! table is a rolling set of the newest `refusals_kept` tasks.
-pub mod policy_retry;
 use crate::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -14,20 +13,8 @@ use uuid::Uuid;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "code", rename_all = "snake_case", deny_unknown_fields)]
 pub enum OfferRefusal {
-    /// A failed result held by delivery policy needs its retained retry evidence.
-    PolicyRetryInputMissing {
-        input_key: String,
-        policy_id: String,
-        policy_digest: String,
-    },
     /// A bounded Graph Context omitted relationships; no offer can be composed.
     ContextTruncated,
-    /// Retained retry evidence does not fit the configured startup budget.
-    RetryPatchExceedsBudget {
-        predecessor: Uuid,
-        bytes: u64,
-        limit: u64,
-    },
     /// A schema-3 node cannot serve the selected CLI from a verified bundle.
     NodeHarnessBundleUnavailable {
         machine: String,
@@ -116,11 +103,38 @@ pub enum OfferRefusal {
         service: String,
         action: String,
     },
+    /// The successor of handed-off attempt `predecessor` waits for the
+    /// candidate built from its saved work, so nothing starts from the
+    /// original base. Names why the candidate is not ready (`reason`), the
+    /// responsible service and the next action. `recorded_at_ms` is the last
+    /// change: an unchanged hold is not recorded again.
+    HandoffCandidateNotReady {
+        predecessor: Uuid,
+        reason: String,
+        service: String,
+        action: String,
+    },
+    /// Node `node_id` has not passed the project's `sandbox_check` for
+    /// `harness` at its current boot and worker build: its qualification job
+    /// is queued or running (`output_tail` absent), or the commands failed
+    /// there with this output.
+    NodeNotQualified {
+        node_id: Uuid,
+        harness: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_tail: Option<String>,
+    },
     /// The offer needs more than one slot of node `node_id` provides.
     SlotResourcesShort {
         node_id: Uuid,
         required: SlotResources,
         available: SlotResources,
+    },
+    /// Node `node_id`'s worker does not register `capability`, which the offer needs
+    /// (`leased_branch_v1` for a repair task starting on another task's branch).
+    NodeLacksCapability {
+        node_id: Uuid,
+        capability: String,
     },
 }
 
@@ -353,9 +367,7 @@ impl SourceFailure {
 impl OfferRefusal {
     pub fn code(&self) -> &'static str {
         match self {
-            Self::PolicyRetryInputMissing { .. } => "policy_retry_input_missing",
             Self::ContextTruncated => "context_truncated",
-            Self::RetryPatchExceedsBudget { .. } => "retry_patch_exceeds_budget",
             Self::NodeHarnessBundleUnavailable { .. } => "node_harness_bundle_unavailable",
             Self::NodeOpenCodeRouteUnavailable { .. } => "node_opencode_route_unavailable",
             Self::StartupOverLimit { .. } => "startup_over_limit",
@@ -374,7 +386,10 @@ impl OfferRefusal {
             #[cfg(feature = "project_environments")]
             Self::NoNodeHasEnvironment { .. } => "no_node_has_environment",
             Self::SlotResourcesShort { .. } => "slot_resources_short",
+            Self::NodeNotQualified { .. } => "node_not_qualified",
+            Self::NodeLacksCapability { .. } => "node_lacks_capability",
             Self::SubmoduleSource { .. } => "submodule_source",
+            Self::HandoffCandidateNotReady { .. } => "handoff_candidate_not_ready",
         }
     }
     /// Which of the two limits is the one exceeded.
@@ -390,13 +405,6 @@ impl OfferRefusal {
     }
     pub fn message(&self) -> String {
         match self {
-            Self::PolicyRetryInputMissing {
-                input_key,
-                policy_id,
-                policy_digest,
-            } => format!(
-                "Missing retry input `{input_key}` required by check `{policy_id}` (digest {policy_digest}). Use task.retry to prepare retained failed-result evidence."
-            ),
             Self::NodeHarnessBundleUnavailable {
                 machine,
                 cli,
@@ -411,9 +419,6 @@ impl OfferRefusal {
                 format!("AQ skipped node {node_id} because the node does not advertise OpenCode on {source} for model `{model}`.")
             }
             Self::ContextTruncated => "Graph Context is truncated; readiness is unknown.".into(),
-            Self::RetryPatchExceedsBudget { bytes, limit, .. } => format!(
-                "Retained retry startup needs {bytes} bytes, over the configured limit of {limit}. Retry with fresh=true to start from the published task branch without the retained patch, or raise the startup budget Setting."
-            ),
             Self::StartupOverLimit {
                 bytes,
                 limit,
@@ -448,7 +453,7 @@ impl OfferRefusal {
                 "This route requires {tool}. Check the task's workspace, execution environment and role permissions."
             ),
             Self::HostedEnvironmentIdentityConflict { environment } => format!("AQ has already used {environment} for a different environment definition. An owner must approve a new, unused version of the admitted PostgreSQL 17 image in the project settings."),
-            Self::HostedWorkspaceCapacityUnavailable => "AQ is waiting for a Git Home worktree and a qualified multi-UID rootless DockerLocal worker with workspace bind paths and the admitted PostgreSQL 17 template ready on its current boot.".into(),
+            Self::HostedWorkspaceCapacityUnavailable => "AQ is waiting for a Git Home worktree and a multi-UID rootless DockerLocal worker with workspace bind paths and the admitted PostgreSQL 17 template ready on its current boot.".into(),
             #[cfg(feature = "project_environments")]
             Self::EnvironmentMissingCapability {
                 environment,
@@ -474,6 +479,29 @@ impl OfferRefusal {
                     .as_deref()
                     .map(|oid| format!(" at {oid}"))
                     .unwrap_or_default()
+            ),
+            Self::HandoffCandidateNotReady {
+                predecessor,
+                reason,
+                service,
+                action,
+            } => format!(
+                "AQ holds this task: the saved work of handed-off attempt {predecessor} is not ready ({reason}), and its successor does not start from the original base. Responsible: {service}. Next: {action} AQ rechecks on each scheduling pass and starts the successor once from the saved work."
+            ),
+            Self::NodeNotQualified {
+                node_id,
+                harness,
+                output_tail: None,
+            } => format!(
+                "AQ does not offer this task on node {node_id} yet: the node is running the project's sandbox_check for {harness} first. It is offered there once the check passes."
+            ),
+            Self::NodeNotQualified {
+                node_id, harness, ..
+            } => format!(
+                "AQ does not offer this task on node {node_id}: the project's sandbox_check failed there for {harness} (output_tail). It runs again when main moves, the node reboots or updates, or the Setting changes; an empty sandbox_check qualifies every node."
+            ),
+            Self::NodeLacksCapability { node_id, capability } => format!(
+                "AQ does not offer this task on node {node_id}: its worker does not register {capability}, which this task's start needs. Another node whose worker registers it gets the task; AQ rechecks when the worker registers again."
             ),
             Self::SlotResourcesShort {
                 node_id,
@@ -540,6 +568,11 @@ const REFUSED: &str = "offer_refused";
 /// the task and goes on with the next.
 pub fn is_refusal(reason: &str) -> bool {
     reason.starts_with(REFUSED)
+}
+/// The code of an [`OfferRefusal::refusal`] text.
+pub fn refusal_code(reason: &str) -> Option<&str> {
+    let rest = reason.strip_prefix(REFUSED)?.strip_prefix(' ')?;
+    rest.split_once(':').map(|(code, _)| code)
 }
 impl OfferRefusal {
     /// The refusal text of the offer path.
@@ -626,13 +659,14 @@ pub async fn clear(pool: &PgPool, task: Uuid) {
 
 /// Composition resolves startup refusals. Keep an ancestry wait until the
 /// current Graph prerequisites and the exact export pass the publication fence,
-/// and keep source, slot and hosted workspace refusals until publication.
+/// and keep source, slot, hosted workspace and handoff candidate refusals until
+/// publication (the handoff hold also clears once its candidate is ready).
 pub async fn clear_after_compose(pool: &PgPool, task: Uuid) {
     clear_matching(pool, task, false).await;
 }
 
 async fn clear_matching(pool: &PgPool, task: Uuid, include_ancestry: bool) {
-    let cleared = sqlx::query("DELETE FROM task_offer_refusals WHERE task_id=$1 AND ($2 OR refusal->>'code' NOT IN ('delivery_ancestry_wait','slot_resources_short','source_observation','hosted_workspace_capacity_unavailable','workspace_source_unavailable','submodule_source'))")
+    let cleared = sqlx::query("DELETE FROM task_offer_refusals WHERE task_id=$1 AND ($2 OR refusal->>'code' NOT IN ('delivery_ancestry_wait','slot_resources_short','node_not_qualified','source_observation','hosted_workspace_capacity_unavailable','workspace_source_unavailable','submodule_source','handoff_candidate_not_ready'))")
         .bind(task)
         .bind(include_ancestry)
         .execute(pool)
@@ -716,23 +750,31 @@ pub async fn shown(pool: &PgPool, task: Uuid) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn retry_patch_refusal_exposes_budget_and_recovery() {
+    fn handoff_candidate_hold_names_reason_service_action_and_last_change() {
         let predecessor = uuid::Uuid::new_v4();
-        let reason = super::OfferRefusal::RetryPatchExceedsBudget {
+        let hold = super::OfferRefusal::HandoffCandidateNotReady {
             predecessor,
-            bytes: 2048,
-            limit: 1024,
+            reason: "saved_source_unconfirmed".into(),
+            service: "aq-server source retention".into(),
+            action: "Confirm the saved checkpoint's central retention.".into(),
         };
-        let shown = reason.shown(1000);
-        assert_eq!(shown["code"], "retry_patch_exceeds_budget");
+        let shown = hold.shown(42);
+        assert_eq!(shown["code"], "handoff_candidate_not_ready");
         assert_eq!(shown["predecessor"], serde_json::json!(predecessor));
-        assert_eq!(shown["bytes"], 2048);
-        assert_eq!(shown["limit"], 1024);
-        assert!(shown["message"].as_str().unwrap().contains("fresh=true"));
+        assert_eq!(shown["reason"], "saved_source_unconfirmed");
+        assert_eq!(shown["service"], "aq-server source retention");
+        assert_eq!(shown["recorded_at_ms"], 42);
+        let message = shown["message"].as_str().unwrap();
+        assert!(
+            message.contains("not start from the original base"),
+            "{message}"
+        );
+        assert!(message.contains("Next: Confirm"), "{message}");
+        assert!(super::is_refusal(&hold.refusal()));
         assert_eq!(
-            serde_json::from_value::<super::OfferRefusal>(serde_json::to_value(&reason).unwrap())
+            serde_json::from_value::<super::OfferRefusal>(serde_json::to_value(&hold).unwrap())
                 .unwrap(),
-            reason
+            hold
         );
     }
 
@@ -812,6 +854,29 @@ mod tests {
             SourceFailure::ExportCapacityBusy.code(),
             "source_export_capacity_busy"
         );
+    }
+
+    #[test]
+    fn an_unqualified_node_shows_its_output_tail_beside_a_bounded_message() {
+        let node = uuid::Uuid::new_v4();
+        let pending = OfferRefusal::NodeNotQualified {
+            node_id: node,
+            harness: "claude".into(),
+            output_tail: None,
+        };
+        let shown = pending.shown(3);
+        assert_eq!(shown["code"], "node_not_qualified");
+        assert!(shown.get("output_tail").is_none(), "{shown}");
+        let failed = OfferRefusal::NodeNotQualified {
+            node_id: node,
+            harness: "claude".into(),
+            output_tail: Some("x".repeat(4096)),
+        };
+        let shown = failed.shown(4);
+        assert_eq!(shown["output_tail"].as_str().unwrap().len(), 4096);
+        for refusal in [pending, failed] {
+            assert!(refusal.message().len() <= 512, "{}", refusal.message());
+        }
     }
 
     #[test]

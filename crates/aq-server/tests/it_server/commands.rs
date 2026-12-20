@@ -365,7 +365,8 @@ mod tests {
 /// Node routes reviewed here rather than in the published `routes.json`,
 /// which documents the default build: spec 0017's builder and environment
 /// routes under the node credential (`worker_api::authenticate_context`;
-/// claim and complete only for the `template-build` worker group), mounted
+/// claim and complete only for the `template-build` worker group; qualify
+/// and its completion for the node's own sandbox_check jobs), mounted
 /// only with `project_environments`. They join `routes.json` when the
 /// feature is removed.
 fn reviewed_node_route(path: &str) -> bool {
@@ -376,6 +377,8 @@ fn reviewed_node_route(path: &str) -> bool {
                 | "/v1/worker/environments/ready"
                 | "/v1/worker/environments/claim"
                 | "/v1/worker/environments/complete"
+                | "/v1/worker/environments/qualify"
+                | "/v1/worker/environments/qualify/complete"
         )
 }
 

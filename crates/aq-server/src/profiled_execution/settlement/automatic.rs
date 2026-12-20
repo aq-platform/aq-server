@@ -6,14 +6,18 @@ use super::{super::has_delivery_grant, facts};
 use super::{completion, owner::*};
 use crate::execution::{
     authority::{self, Policy, hot::HotState},
-    profiled::{Effects, Retention},
+    profiled::{Effects, Retention, Stop},
 };
 use crate::profiled_execution::managed_review;
 use crate::{AppState, error::AppError, profiled_execution::results};
 use aq_admission::transport::ProcessOutcome;
-use aq_delivery::git_grant::{cancelled_retry_report, held_report, is_retry_report};
+use aq_delivery::commands::{GitTarget, SocketGit};
+use aq_delivery::git_grant::{
+    cancelled_retry_report, changed_nothing, held_report, is_retry_report,
+};
 use aq_machine_control::failed_checkpoint::Gap;
-use aq_playbook_domain::delivery_decisions::{Settled, record_platform_return};
+use aq_machine_control::holds;
+use aq_playbook_domain::delivery_decisions::Settled;
 use aq_profiled_state::default_policy::{self as policy, Acceptance, Delivery, Verdict};
 use aq_profiled_state::graph_completion::{
     self, GRAPH_PERMISSION, RECEIPT_CONFLICT, VERSION_CONFLICT, terminal_conflict,
@@ -27,7 +31,6 @@ use serde_json::{Value, json};
 use sqlx::{PgConnection, Postgres, Row, Transaction};
 use uuid::Uuid;
 
-pub(super) mod blocked_unchanged;
 pub(super) mod cancelled_retry;
 pub(super) mod checkpoint;
 pub(super) mod deliverable;
@@ -329,7 +332,7 @@ async fn locked_identity(
 }
 
 /// Prove retained source and quiescent effects before replacement can release
-/// the claim, including after a verified platform interruption or a delivery hold.
+/// the claim, including after a launch failure or a delivery hold.
 pub async fn record_replacement_facts(
     state: &AppState,
     report_id: Uuid,
@@ -351,17 +354,11 @@ pub(crate) async fn record_delivered_facts(
     let r = results::load_locked(state, &mut tx, report_id).await?;
     lock_settlement(&mut tx, report_id).await.map_err(db)?;
     locked_identity(state, &mut tx, &r).await?;
-    let confirmed: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM profiled_auto_settlements WHERE report_id=$1 AND disposition='confirmed')",
-    )
-    .bind(report_id)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(db)?;
+    let confirmed = delivered(&mut tx, report_id).await?;
     let attempt = r.report.binding.attempt_id;
     let hot = lock_hot_state(&mut tx, attempt).await.map_err(db)?;
     let facts = if confirmed && r.is_current_report_head && hot.stop.known_stopped() {
-        let mut facts = refresh_stopped_facts_locked(&mut tx, &r).await?;
+        let mut facts = refresh_stopped_facts_locked(state, &mut tx, &r).await?;
         if !facts.source_retained
             && let Some(merge) = deliverable::merged_locked(&mut tx, &r).await?
         {
@@ -401,13 +398,21 @@ pub(crate) async fn delivered_without_facts(
     .map_err(db)
 }
 
+/// aq-git, when this server has source retention configured.
+fn git(state: &AppState) -> Option<SocketGit> {
+    let retention = state.source_retention.as_ref()?;
+    Some(SocketGit::new(&retention.config.git_socket))
+}
+
 pub(crate) async fn refresh_stopped_facts_locked(
+    state: &AppState,
     tx: &mut Transaction<'_, Postgres>,
     r: &results::RecordedResult,
 ) -> Result<ReplacementFacts> {
     let attempt = r.report.binding.attempt_id;
     let mut hot = lock_hot_state(tx, attempt).await.map_err(db)?;
-    let mut changed = retain_replacement_source_locked(tx, r, &mut hot).await?;
+    let mut changed =
+        retain_replacement_source_locked(tx, git(state).as_ref(), r, &mut hot, false).await?;
     // An unreadable effect ledger leaves the effects unknown without undoing
     // the retained source: its reads run under their own savepoint.
     if !matches!(hot.effects, Effects::Quiescent { .. }) {
@@ -530,7 +535,7 @@ async fn replacement_facts(
         .as_ref()
         .map(status)
         .transpose()?;
-    let platform_retry = r.report.platform_interrupted()
+    let launch_failed = r.launch_failed
         && !view.revoked
         && view.cancellation_id.is_none()
         && settlement
@@ -551,8 +556,7 @@ async fn replacement_facts(
         None => false,
     };
     // Only a retry without an existing settlement can introduce new rework evidence.
-    let operation =
-        owner_operation.filter(|_| !reworked && !platform_retry && settlement.is_none());
+    let operation = owner_operation.filter(|_| !reworked && !launch_failed && settlement.is_none());
     let publication_retry = match operation {
         Some(op) => publication_retry::evidence(&mut tx, &r, op).await?,
         None => None,
@@ -573,7 +577,7 @@ async fn replacement_facts(
     };
     let cancelled_report = view.cancellation_id.is_some() && view.stopped;
     if !(reworked
-        || platform_retry
+        || launch_failed
         || cancelled_report
         || publication_retry.is_some()
         || checkpoint_retry.is_some())
@@ -588,23 +592,10 @@ async fn replacement_facts(
         tx.commit().await.map_err(db)?;
         return Ok((facts, gap));
     }
-    let mut changed = retain_replacement_source_locked(&mut tx, &r, &mut hot).await?;
+    let mut changed =
+        retain_replacement_source_locked(&mut tx, git(state).as_ref(), &r, &mut hot, owner_retry)
+            .await?;
     changed |= settle_replacement_effects_locked(&mut tx, &r, &mut hot).await?;
-    // A periodic evidence check can repair custody alone. Never turn this
-    // proof into an owner override, rework decision or delivery publication.
-    if !owner_retry
-        && reworked
-        && settlement.is_none()
-        && !platform_retry
-        && !view.revoked
-        && view.cancellation_id.is_none()
-        && matches!(hot.retention, Retention::Pending)
-        && matches!(hot.effects, Effects::Quiescent { .. })
-        && let Some(receipt) = blocked_unchanged::receipt(state, &mut tx, &r, &view).await?
-    {
-        hot.retention = Retention::Retained { receipt };
-        changed = true;
-    }
     let facts = save_facts(&mut tx, &r, &hot, changed).await?;
     // Only a checkpoint retry reports which replacement proof is still missing.
     let gap = match checkpoint_retry {
@@ -613,11 +604,11 @@ async fn replacement_facts(
         _ => gap,
     };
     if facts.source_retained && facts.effects_quiescent {
-        // These proofs are mutually exclusive. Only platform retries also return
-        // the report to delivery, including when the rework was already recorded.
-        let retry = if platform_retry {
-            let evidence = json!({"policy_actor":ACTOR,"decided_by":"platform_retry","report":r.receipt_artifact});
-            Some((aq_machine_control::platform_retry::REASON, evidence))
+        // These proofs are mutually exclusive. A launch failure never reaches
+        // delivery: this settlement alone lets its task be offered again.
+        let retry = if launch_failed {
+            let evidence = json!({"policy_actor":ACTOR,"decided_by":"launch_failed","report":r.receipt_artifact});
+            Some((aq_machine_control::launch_failure::REASON, evidence))
         } else if let Some(evidence) = publication_retry {
             Some((publication_retry::REASON, evidence))
         } else {
@@ -631,12 +622,8 @@ async fn replacement_facts(
             )
             .await
             .map_err(db)?;
-            if !platform_retry {
+            if !launch_failed {
                 recorded.ok_or(AppError::Internal)?;
-            } else if has_delivery_grant(&mut *tx, attempt).await? {
-                record_platform_return(&mut tx, task, report_id, time)
-                    .await
-                    .map_err(|_| AppError::Internal)?;
             }
         }
     }
@@ -646,8 +633,10 @@ async fn replacement_facts(
 
 async fn retain_replacement_source_locked(
     tx: &mut Transaction<'_, Postgres>,
+    git: Option<&SocketGit>,
     r: &results::RecordedResult,
     hot: &mut HotState,
+    retry: bool,
 ) -> Result<bool> {
     let attempt = r.report.binding.attempt_id;
     let report_id = r.report.report_id;
@@ -691,7 +680,124 @@ async fn retain_replacement_source_locked(
         };
         return Ok(true);
     }
-    Ok(false)
+    // A launch failure changed nothing: its own input export is its source, as
+    // for a launch that never started.
+    if r.launch_failed {
+        use crate::profiled_execution::closure::settlement::source_receipt_locked;
+        if let Ok(receipt) = source_receipt_locked(tx, attempt).await {
+            hot.retention = Retention::Retained { receipt };
+            return Ok(true);
+        }
+    }
+    match git {
+        Some(git) if enrolled && matches!(hot.stop, Stop::Stopped { .. }) => {
+            branch_custody(tx, git, r, hot, retry).await
+        }
+        _ => Ok(false),
+    }
+}
+
+/// P54: a stopped Git-granted attempt's source custody is its task branch in
+/// aq-git. Moved from the grant's lease: retained at that head. A result that
+/// changed nothing ([`changed_nothing`]): nothing to keep, recorded as the
+/// branch where the lease left it. Otherwise the push is owed: the task is
+/// held [`holds::SOURCE_PUSH_OWED`] until a later read sees the branch move.
+/// An aq-git read error changes nothing; the next pass reads again.
+async fn branch_custody(
+    tx: &mut Transaction<'_, Postgres>,
+    git: &SocketGit,
+    r: &results::RecordedResult,
+    hot: &mut HotState,
+    retry: bool,
+) -> Result<bool> {
+    let (attempt, report_id) = (r.report.binding.attempt_id, r.report.report_id);
+    let Some(row) = sqlx::query(
+        "SELECT g.repository_id,g.task_ref,g.lease,
+                (l.execution_spec#>>'{source,repository_binding_generation}')::bigint AS generation
+         FROM delivery_git_grants g JOIN profiled_launches l USING(attempt_id) WHERE g.attempt_id=$1",
+    )
+    .bind(attempt)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db)?
+    else {
+        return Ok(false);
+    };
+    let (task_ref, lease): (String, Option<String>) = (row.get("task_ref"), row.get("lease"));
+    let Some(generation) = row
+        .get::<Option<i64>, _>("generation")
+        .and_then(|g| u64::try_from(g).ok())
+    else {
+        return Ok(false);
+    };
+    let target = GitTarget {
+        repository_id: row.get("repository_id"),
+        binding_generation: generation,
+    };
+    let head = match git.show_ref(&target, &task_ref).await {
+        Ok(head) => head,
+        Err(error) => {
+            tracing::debug!(%report_id, %attempt, ?error, "task branch unread; custody read again next pass");
+            return Ok(false);
+        }
+    };
+    let (project, task, now) = (
+        r.spec.lifecycle.project_id,
+        r.spec.task.task_id,
+        chrono::Utc::now(),
+    );
+    let fact = if head != lease {
+        holds::push_arrived(tx, (project, task), now)
+            .await
+            .map_err(hold_error)?;
+        json!({"ref": task_ref, "head": head})
+    } else if changed_nothing(&r.report) {
+        json!({"ref": task_ref, "head": head, "changed": false})
+    } else if hot.cancellation_id.is_some()
+        || crate::profiled_execution::disposition::source_unavailable::node_interrupted(&r.report)
+    {
+        // An interrupted run's uncommitted work is lost: the source-unavailable
+        // deadline ends it, so no push is owed.
+        return Ok(false);
+    } else if delivered(tx, report_id).await? {
+        // A delivered result's custody comes from its merge, not a later push.
+        return Ok(false);
+    } else if retry {
+        // A retry gives up the owed push and re-runs from the last pushed head.
+        holds::push_given_up(tx, (project, task), now)
+            .await
+            .map_err(hold_error)?;
+        json!({"ref": task_ref, "head": head, "owed_push_given_up": true})
+    } else {
+        if holds::push_owed(tx, (project, task, attempt), now)
+            .await
+            .map_err(hold_error)?
+        {
+            tracing::info!(%report_id, %attempt, %task, "result reported changes its task branch does not show; push owed");
+        }
+        return Ok(false);
+    };
+    hot.retention = Retention::Retained {
+        receipt: reference(format!("aq.git-task-ref/{report_id}"), &fact)?,
+    };
+    Ok(true)
+}
+
+async fn delivered(tx: &mut Transaction<'_, Postgres>, report_id: Uuid) -> Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM profiled_auto_settlements WHERE report_id=$1 AND disposition='confirmed')",
+    )
+    .bind(report_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(db)
+}
+
+fn hold_error(error: aq_machine_control::Error) -> AppError {
+    match error {
+        aq_machine_control::Error::Db(e) => db(e),
+        _ => AppError::Internal,
+    }
 }
 async fn settle_replacement_effects_locked(
     tx: &mut Transaction<'_, Postgres>,
@@ -771,7 +877,10 @@ async fn evaluate_locked(
     if let Some(landing) = g.landing {
         evidence["delivery"]["landing"] = landing;
     }
-    if verdict == Verdict::Complete && !refresh_stopped_facts_locked(tx, r).await?.effects_quiescent
+    if verdict == Verdict::Complete
+        && !refresh_stopped_facts_locked(state, tx, r)
+            .await?
+            .effects_quiescent
     {
         verdict = Verdict::Hold("effects_unknown");
     }
@@ -983,7 +1092,7 @@ async fn dispatch(
                 {
                     return status(&current);
                 }
-                deliverable::refusal(&mut tx, &r, false)
+                deliverable::refusal(state, &mut tx, &r, false)
                     .await?
                     .map(|why| why.as_str())
             } else if decided_by == independent::DECIDED_BY {
@@ -994,7 +1103,7 @@ async fn dispatch(
                 .is_none()
             {
                 Some("source_not_retained")
-            } else if !refresh_stopped_facts_locked(&mut tx, &r)
+            } else if !refresh_stopped_facts_locked(state, &mut tx, &r)
                 .await?
                 .effects_quiescent
             {
@@ -1162,7 +1271,7 @@ async fn playbook_locked<'a>(
         .await
         .map_err(db)?;
     let fenced = r.is_current_report_head
-        && !r.report.platform_interrupted()
+        && !r.launch_failed
         && v.holds_task
         && v.stopped
         && hot.stop.known_stopped()
@@ -1198,7 +1307,7 @@ pub(crate) async fn require_squash_eligible(
     let refused = |reason| {
         crate::error::AppError::Conflict(format!("verified squash settlement refused: {reason}"))
     };
-    if !outcome_acceptable(r.report.outcome) || r.report.platform_interrupted() {
+    if !outcome_acceptable(r.report.outcome) || r.launch_failed {
         return Err(refused(
             aq_playbook_domain::delivery_decisions::NOT_DELIVERABLE,
         ));
@@ -1467,7 +1576,7 @@ pub(super) async fn complete_at(
     }
     if !workspace_receipt_pending
         && deliverable::guards(prior.as_ref(), fenced)
-        && let Some(cause) = deliverable::refusal(&mut tx, &r, correction.is_some()).await?
+        && let Some(cause) = deliverable::refusal(state, &mut tx, &r, correction.is_some()).await?
     {
         return deliverable::hold(state, tx, &r, prior.as_ref(), cause).await;
     }
@@ -1617,24 +1726,6 @@ async fn return_once(state: &AppState, report_id: Uuid, reason: &str) -> Result<
     {
         return Ok(Settled::Stale);
     }
-    let expired = reason == aq_playbook_domain::delivery_decisions::HOLD_EXPIRED;
-    // A supervisor may have extended this result after the sweep selected it.
-    // playbook_locked holds the attempt lock shared with task.hold.extend.
-    if expired && sqlx::query_scalar::<_,bool>(
-        "SELECT EXISTS(SELECT FROM task_hold_extensions WHERE result_id=$1 AND expires_at_ms>$2)"
-    ).bind(report_id).bind(now(state)?).fetch_one(&mut *tx).await.map_err(db)? {
-        return Ok(Settled::Stale);
-    }
-    if expired
-        && aq_machine_control::holds::owner_gate(&mut tx, r.spec.task.task_id)
-            .await
-            .map_err(crate::machine_api::mapped)?
-            .is_some()
-    {
-        // The owner may have held it after the expiry sweep selected this result.
-        return Ok(Settled::Stale);
-    }
-    let mut held_as: Option<String> = None;
     if !reworked && (!held || !fenced) {
         tx.commit().await.map_err(db)?;
         return Ok(Settled::Stale);
@@ -1669,7 +1760,7 @@ async fn return_once(state: &AppState, report_id: Uuid, reason: &str) -> Result<
         }
     }
     if !reworked {
-        held_as = sqlx::query_scalar(
+        let held_as: Option<String> = sqlx::query_scalar(
             "SELECT reason FROM delivery_decisions WHERE result_id=$1 AND decision='held'",
         )
         .bind(report_id)
@@ -1677,24 +1768,10 @@ async fn return_once(state: &AppState, report_id: Uuid, reason: &str) -> Result<
         .await
         .map_err(db)?
         .flatten();
-        // A permanent publication refusal needs an operator redispatch. A moved
-        // PR head can still be returned when its hold expires.
+        // A permanent publication refusal needs an operator redispatch, and a
+        // moved PR head waits for its head.
         if held_as.as_deref() == Some(aq_delivery::retained_publication::HOST_REFUSAL_HOLD)
-            || (!expired && held_as.as_deref() == Some(aq_delivery::commands::PR_HEAD_HOLD))
-        {
-            return Ok(Settled::Stale);
-        }
-        // Recheck the expiry sweep's exclusions under the result and attempt locks.
-        if expired
-            && (aq_playbook_domain::delivery_decisions::owner_gated(held_as.as_deref())
-                || held_as.as_deref() == Some("not_mergeable")
-                || sqlx::query_scalar(
-                    "SELECT EXISTS(SELECT 1 FROM retained_publication_redispatch_requests WHERE report_id=$1)",
-                )
-                .bind(report_id)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(db)?)
+            || held_as.as_deref() == Some(aq_delivery::commands::PR_HEAD_HOLD)
         {
             return Ok(Settled::Stale);
         }
@@ -1707,7 +1784,7 @@ async fn return_once(state: &AppState, report_id: Uuid, reason: &str) -> Result<
             .as_ref()
             .and_then(|m| aq_admission::long_return_refusal(&m.0));
         let settlement_reason = refusal.as_ref().map_or(reason, |r| r.code);
-        let mut evidence = json!({"policy_actor": ACTOR, "decided_by": "playbook", "decision": "work.return", "reason": settlement_reason, "report": r.receipt_artifact, "expired_hold_reason": if expired { held_as.as_deref() } else { None }});
+        let mut evidence = json!({"policy_actor": ACTOR, "decided_by": "playbook", "decision": "work.return", "reason": settlement_reason, "report": r.receipt_artifact});
         if let Some(refusal) = refusal {
             evidence["requested_reason"] = json!(reason);
             evidence["return_fallback"] = json!(refusal);
@@ -1718,38 +1795,11 @@ async fn return_once(state: &AppState, report_id: Uuid, reason: &str) -> Result<
             .execute(&mut *tx).await.map_err(db)?;
     }
     tx.commit().await.map_err(db)?;
-    // Before the replacement facts, so that the next attempt's startup reads it.
+    // Before the replacement facts, so that the next attempt's startup reads them.
     let thread = aq_task_comments::Thread {
         project_id: r.spec.lifecycle.project_id,
         task_id: r.spec.task.task_id,
     };
-    if expired {
-        // The next attempt reads this at startup.
-        let body = format!(
-            "Delivery held this result ({}) and the hold expired. Your branch now has current main merged in. Resolve any conflict, run the tests again and check the result still does what the task asks before you hand it back.",
-            held_as.as_deref().unwrap_or("no reason recorded")
-        );
-        let author = aq_task_comments::Author::System {
-            component: "aq.swarm".into(),
-        };
-        let id = Uuid::new_v5(
-            &thread.task_id,
-            format!("aq.hold-expired/{report_id}").as_bytes(),
-        );
-        match aq_task_comments::add(
-            &state.store.pool,
-            id,
-            thread,
-            &author,
-            &body,
-            (state.clock)(),
-        )
-        .await
-        {
-            Ok(_) | Err(aq_task_comments::Error::IdConflict) => {}
-            Err(error) => tracing::warn!(%report_id, ?error, "hold expiry comment not posted"),
-        }
-    }
     post_failed_checks(state, report_id, thread).await;
     Box::pin(replacement_facts_after_rework(state, report_id)).await;
     Ok(Settled::Returned)

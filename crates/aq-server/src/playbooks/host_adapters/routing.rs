@@ -389,12 +389,13 @@ impl Service {
         };
         let (charged, ended) = ports.routing.attempts(task).await?;
         let facts = (self.namespace_work(tx, task).await?, charged, ended);
-        let output = store::observed(tx, task, at, latest.as_ref(), &node, facts).await?;
+        let input = self.task_input(tx, (at.0, task), &node).await?;
+        let output = store::observed(tx, task, at, latest.as_ref(), &node, (facts, &input)).await?;
         let output = host10::for_catalog(output, version);
         let output = match version {
-            "2.6.0" | "2.7.0" | "2.8.0" | "2.9.0" | "2.12.0" => {
+            "2.6.0" | "2.7.0" | "2.8.0" | "2.9.0" | "2.12.0" | "2.13.0" | "2.14.0" => {
                 let conclusion = match &latest {
-                    Some(l) => self.final_message(task, l).await?,
+                    Some(l) => self.final_message(&l.ready(task, asked)).await?,
                     None => None,
                 };
                 let conclusion = conclusion
@@ -423,17 +424,29 @@ impl Service {
         Ok(host_result("observed", output))
     }
 
-    /// The whole final message the worker posted as a task comment for the
-    /// attempt of `latest` (the report's conclusion is bounded to 512 bytes).
-    async fn final_message(
+    /// Catalog 2.13.0 `input_revision` of `task` in `workspace`, whose Graph
+    /// node is `node` ([`aq_playbook_domain::delivery_input`]).
+    pub(super) async fn task_input(
         &self,
-        task: Uuid,
-        latest: &aq_playbook_domain::delivery_store::Latest,
+        db: &mut PgConnection,
+        (workspace, task): (Uuid, Uuid),
+        node: &Value,
+    ) -> Result<String> {
+        use aq_playbook_domain::delivery_input;
+        let context = self.ports()?.graph.dependencies(workspace, task).await?;
+        let blockers = delivery_input::blockers(&context, task);
+        delivery_input::revision(db, task, node, &blockers).await
+    }
+
+    /// The whole final message posted by this result's worker attempt.
+    pub(super) async fn final_message(
+        &self,
+        result: &aq_playbook_domain::host10::ResultReady,
     ) -> Result<Option<String>> {
         use aq_task_comments::{Author, MAX_LIMIT, Thread};
         let thread = Thread {
-            project_id: latest.project_id,
-            task_id: task,
+            project_id: result.project_id,
+            task_id: result.task_id,
         };
         // shortcut: only the newest page of comments is searched; the worker posts the final message right after the result, so it is there when delivery reads it. Page with `before` if tasks gather 100+ comments after a result.
         let (comments, _) = aq_task_comments::list(&self.pool, thread, None, MAX_LIMIT)
@@ -441,7 +454,7 @@ impl Service {
             .map_err(|_| Error::Unknown)?;
         // Only the attempt itself can author a comment as it.
         Ok(comments.iter().find_map(|c| match c.author {
-            Author::Agent { attempt_id, .. } if attempt_id == latest.attempt_id => {
+            Author::Agent { attempt_id, .. } if attempt_id == result.attempt_id => {
                 aq_playbook_domain::host10::final_message(c.body.as_deref()?, attempt_id)
                     .map(str::to_owned)
             }

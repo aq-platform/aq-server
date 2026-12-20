@@ -74,6 +74,12 @@ fn task_and_worker_summary(kind: &str) -> Option<&'static str> {
         "task.dependency.add" => {
             "Make one task block another; with resume_held, a task held at a limit waits on it instead"
         }
+        "task.dependency.cross_project.add" => {
+            "Make a task wait for a blocker in another project, optionally resuming a held subject"
+        }
+        "task.dependency.cross_project.remove" => {
+            "Remove a cross-project blocking dependency from a task"
+        }
         "task.dependency.remove" => "Remove a blocking dependency between two tasks",
         "task.parent.set" => {
             "Set, replace or clear an existing task's parent (a live, open task of the same project), with a reason"
@@ -83,8 +89,12 @@ fn task_and_worker_summary(kind: &str) -> Option<&'static str> {
             "Reopen an unattempted task, or recover a completed task by naming its unretained result and giving a reason"
         }
         "task.reprioritize" => "Set a task's priority (higher runs first)",
+        "task.pause" => {
+            "Pause a task, with a reason: no attempt of it starts until task.resume; a running attempt continues"
+        }
+        "task.resume" => "End a task's pause, with a reason, so AQ offers it again",
         "task.retry" => {
-            "Release a settled attempt for replacement; with enqueue=true, explicitly allow delivery after a supervisor dequeue; with fresh, use current source after a changed binding or unpublished delivery, or discard an oversized retained retry patch and resume the published task branch. Local fast-forward recovery supplies the retained patch and original criteria to one integration attempt; result.integration.check records its separate CI receipt"
+            "Release a settled attempt for replacement, or send a result delivery holds back to delivery, which decides again and starts no agent; with enqueue=true, explicitly allow delivery after a supervisor dequeue; with fresh, use current source after a changed binding or unpublished delivery. Local fast-forward recovery supplies the retained patch and original criteria to one integration attempt; result.integration.check records its separate CI receipt"
         }
         "task.needs.set" => {
             "Set or clear a task’s environment capabilities before admission or after stopped work is reconciled"

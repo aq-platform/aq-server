@@ -76,7 +76,6 @@ pub async fn ready(
     catalog: &Catalog<'_>,
     environment: &str,
     needs: &[String],
-    hosted_git: bool,
     now: i64,
 ) -> sqlx::Result<bool> {
     if !scope
@@ -89,11 +88,6 @@ pub async fn ready(
     }
     let container = aq_selection::ConfinementMode::Container.capability();
     for entry in entries(pool, scope, now).await? {
-        if hosted_git
-            && scope.projects.hosted_git_postgres_nodes.get(&entry.node) != Some(&entry.boot)
-        {
-            continue;
-        }
         let Ok(harness) = serde_json::from_value::<aq_selection::InstalledHarness>(entry.harness)
         else {
             continue;

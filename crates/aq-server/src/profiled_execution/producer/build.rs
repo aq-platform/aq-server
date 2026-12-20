@@ -43,7 +43,6 @@ pub struct Built {
     pub workspace: crate::task_workspace_resume::Scope,
     /// Spec 0016 §5.2: recorded with the attempt and served by `/v1/git/grants`.
     pub git: Option<aq_delivery::git_grant::GitGrant>,
-    pub policy_retry_pin: Option<Digest>,
 }
 fn scope(p: &aq_session_api::Permission) -> Result<wire::Scope, AppError> {
     Ok(wire::Scope {
@@ -75,18 +74,23 @@ fn criteria(context: &Value, task: Uuid) -> Result<Vec<Criterion>, AppError> {
         .as_array()
         .and_then(|a| a.iter().find(|n| n["id"] == task.to_string()))
         .ok_or_else(|| refused("root task missing from context"))?;
+    task_criteria(root).map_err(refused)
+}
+/// The pinned acceptance criteria of a Graph task node: its acceptance
+/// criteria text (or its body when that is blank) in chunks of at most
+/// 8192 bytes. A later revision of the task yields the criteria an explicit
+/// re-pin judges, with the same identities the attempt was pinned with.
+pub(crate) fn task_criteria(root: &Value) -> Result<Vec<Criterion>, &'static str> {
     let acceptance = root["acceptance_criteria"]
         .as_str()
-        .ok_or_else(|| refused("task acceptance criteria missing"))?;
+        .ok_or("task acceptance criteria missing")?;
     let body = if acceptance.trim().is_empty() {
-        root["body"]
-            .as_str()
-            .ok_or_else(|| refused("task body missing"))?
+        root["body"].as_str().ok_or("task body missing")?
     } else {
         acceptance
     };
     if body.trim().is_empty() || body.len() > 16384 {
-        return Err(refused("task criterion blank or oversized"));
+        return Err("task criterion blank or oversized");
     }
     let mut result = Vec::new();
     let mut rest = body;
@@ -97,7 +101,7 @@ fn criteria(context: &Value, task: Uuid) -> Result<Vec<Criterion>, AppError> {
         }
         result.push(Criterion {
             id: aq_admission::Label::new(format!("authorized-task-text-{}", result.len() + 1))
-                .map_err(|_| refused("criterion label"))?,
+                .map_err(|_| "criterion label")?,
             text: rest[..end].into(),
         });
         rest = &rest[end..];
@@ -204,11 +208,13 @@ fn confinement_mode(
     aq_selection::admit_confinement(decision.inputs.placement.as_ref(), &confinement, harness)
         .map_err(|_| refused("selected confinement admission"))
 }
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn checkout(
     state: &AppState,
     compiled: &Compiled,
     source: &Observation,
     task: &TaskRevision,
+    context: &serde_json::Value,
     workspace: &crate::task_workspace_resume::Scope,
     generation: u64,
     enrolled: bool,
@@ -251,11 +257,7 @@ pub(super) async fn checkout(
             .as_ref()
             .map_or("refs/heads/main", |p| p.target.as_str());
         super::super::git_grant::workspaces::extensions::prepare_return(
-            state,
-            source,
-            task.task_id,
-            main_ref,
-            grant,
+            state, source, main_ref, grant,
         )
         .await?
     } else {
@@ -271,6 +273,7 @@ pub(super) async fn checkout(
         &sources,
         generation as i64,
         task.task_id,
+        context,
     )
     .await?;
     workspace.extensions.returned = returned;
@@ -330,6 +333,9 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         .iter()
         .position(|p| p.launch.digest == selected.choice.launch_digest)
         .ok_or_else(|| refused("selected launch missing from prepared set"))?;
+    // 0 in the profile is omitted from the manifest: until the grant deadline.
+    let worker_absence_ms =
+        Some(compiled.launch()?.execution.limits.worker_absence_ms).filter(|ms| *ms != 0);
     let prepared = compiled.prepared.swap_remove(index);
     let policy = prepared.policy.clone();
     #[cfg_attr(feature = "project_environments", allow(unused_variables))]
@@ -427,19 +433,6 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         }
     };
     workspace.history.optional_history = optional_history;
-    let policy_retry_pin = if let Some((input, pin)) = &compiled.policy_retry {
-        if git
-            .as_ref()
-            .is_some_and(|grant| !input.accepts_checkout(grant.lease.as_deref(), &grant.base))
-        {
-            return Err(AppError::Conflict(
-                super::super::policy_retry::MISMATCH.into(),
-            ));
-        }
-        Some(pin.clone())
-    } else {
-        None
-    };
     #[cfg(feature = "project_environments")]
     let catalog = super::super::definitions::catalog(state, &state.store.pool).await?;
     #[cfg(feature = "project_environments")]
@@ -516,11 +509,6 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         role: &compiled.role,
         task: compiled.projection.artifact.id.as_str(),
         thread: compiled.thread_identity.as_deref(),
-        retry_evidence: if policy_retry_pin.is_some() {
-            super::super::policy_retry::PROVENANCE
-        } else {
-            "aq.previous-delivery-check"
-        },
     };
     let startup = on_heap(|| {
         startup::retain(
@@ -865,6 +853,7 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
             process_limit: selected.choice.resources.process_limit,
             wall_time_ms: selected.choice.resources.wall_time_ms,
             stop_grace_ms: 5000.min(selected.choice.resources.wall_time_ms),
+            worker_absence_ms,
         },
         terminal: wire::TerminalPolicy {
             host: wire::TerminalHost::Tmux,
@@ -899,8 +888,11 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
             aq_role_settings::refusals::SourceFailure::BindingExpired,
         ));
     }
+    let windows = compiled.snapshot.selection_defaults();
+    let (offer_window_ms, preparation_window_ms) =
+        (windows.offer_window_ms, windows.preparation_window_ms);
     let deadline = [
-        time.checked_add(30000)
+        time.checked_add(offer_window_ms)
             .ok_or_else(|| refused("offer deadline overflow"))?,
         source.admission.expires_at_ms,
         decision.project.binding_observation.expires_at_ms,
@@ -918,7 +910,7 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
             offer: offer.clone(),
             clock: DeliveryClock::new(time, deadline)
                 .map_err(|_| refused("offer delivery clock"))?,
-            reservation_ttl_ms: 120000,
+            reservation_ttl_ms: preparation_window_ms,
             required_features: vec![
                 Feature::ArtifactTransferV1,
                 Feature::ServerMaterialV1,
@@ -995,7 +987,6 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         supports_git_author,
         workspace,
         git,
-        policy_retry_pin,
     })
 }
 

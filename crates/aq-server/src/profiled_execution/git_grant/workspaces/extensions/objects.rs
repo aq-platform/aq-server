@@ -31,29 +31,8 @@ impl Plan {
     pub(crate) async fn verify_objects(&self, state: &AppState) -> Result<SourceBytes, AppError> {
         let mut bytes = SourceBytes::default();
         for descriptor in self.manifests() {
-            let (_, m) = manifest(state, descriptor).await?;
-            let request = serde_json::to_value(descriptor).map_err(|_| AppError::Internal)?;
-            let failure = lfs::check(command_socket(state)?, identity(descriptor), request)
-                .await
-                .map_err(|_| {
-                    AppError::WorkspaceSource(problem(
-                        descriptor,
-                        &m.entries[0],
-                        "central LFS verification unavailable",
-                    ))
-                })?;
-            if let Some(failure) = failure {
-                let entry = m
-                    .entries
-                    .iter()
-                    .find(|e| e.sha256 == failure.sha256 && e.size == failure.size)
-                    .ok_or_else(stale)?;
-                return Err(AppError::WorkspaceSource(problem(
-                    descriptor,
-                    entry,
-                    failure.cause.message(),
-                )));
-            }
+            let (_, m) = self.manifest(state, descriptor).await?;
+            self.verify_inventory_objects(state, descriptor, &m).await?;
             // Each source has its own cache authority. Multiple copies of an
             // object in one checkout share cached bytes but each uses disk.
             let mut seen = BTreeSet::new();
@@ -67,6 +46,63 @@ impl Plan {
         Ok(bytes)
     }
 
+<<<<<<< HEAD
+=======
+    async fn verify_inventory_objects(
+        &self,
+        state: &AppState,
+        descriptor: &Lfs,
+        manifest: &Manifest,
+    ) -> Result<(), AppError> {
+        if let Some(scope) = self.asset_scopes.get(&descriptor.repository_id) {
+            let mut objects = BTreeSet::new();
+            for entry in &manifest.entries {
+                if objects.insert(&entry.sha256) {
+                    // aq-git verifies the durable file before emitting a raw stream header.
+                    registered::open_object(state, descriptor, scope, None, entry)
+                        .await
+                        .map_err(|_| {
+                            AppError::WorkspaceSource(problem(
+                                descriptor,
+                                entry,
+                                "aq-git could not verify the retained object",
+                            ))
+                        })?;
+                }
+            }
+        } else {
+            // A registered aq-git always yields an asset scope; its absence
+            // there is a stale plan, never a reason to ask a legacy command.
+            if registered::available(state).await {
+                return Err(stale());
+            }
+            let request = serde_json::to_value(descriptor).map_err(|_| AppError::Internal)?;
+            let failure = lfs::check(command_socket(state)?, identity(descriptor), request)
+                .await
+                .map_err(|_| {
+                    AppError::WorkspaceSource(problem(
+                        descriptor,
+                        &manifest.entries[0],
+                        "central LFS verification unavailable",
+                    ))
+                })?;
+            if let Some(failure) = failure {
+                let entry = manifest
+                    .entries
+                    .iter()
+                    .find(|e| e.sha256 == failure.sha256 && e.size == failure.size)
+                    .ok_or_else(stale)?;
+                return Err(AppError::WorkspaceSource(problem(
+                    descriptor,
+                    entry,
+                    failure.cause.message(),
+                )));
+            }
+        }
+        Ok(())
+    }
+
+>>>>>>> refs/remotes/central/main
     /// Before a parent is acknowledged, confirm that central storage holds
     /// every object of each admitted inventory (base, read-only siblings and
     /// pinned children) and record one custody receipt per exact manifest.
@@ -79,6 +115,7 @@ impl Plan {
         use crate::source_retention::lfs as custody;
         for descriptor in self.manifests() {
             let fence = custody::fence(&state.store.pool).await?;
+<<<<<<< HEAD
             let (_, m) = manifest(state, descriptor).await?;
             let request = serde_json::to_value(descriptor).map_err(|_| AppError::Internal)?;
             let failure = lfs::check(command_socket(state)?, identity(descriptor), request)
@@ -102,6 +139,10 @@ impl Plan {
                     failure.cause.message(),
                 )));
             }
+=======
+            let (_, m) = self.manifest(state, descriptor).await?;
+            self.verify_inventory_objects(state, descriptor, &m).await?;
+>>>>>>> refs/remotes/central/main
             let objects: Vec<lfs::ObjectId> = m
                 .entries
                 .iter()
@@ -120,6 +161,10 @@ impl Plan {
                 head: &descriptor.checkout_head,
                 source: custody::Source::Inventory {
                     manifest_sha256: &descriptor.manifest_sha256,
+<<<<<<< HEAD
+=======
+                    manifest_size: descriptor.manifest_size,
+>>>>>>> refs/remotes/central/main
                 },
                 objects: &objects,
             }
@@ -212,37 +257,81 @@ pub(in super::super) async fn transfer(
     if !digest(&sha256) {
         return Err(unauthorized());
     }
-    let (_, m) = manifest(&state, descriptor).await?;
+    let (_, m) = plan.manifest(&state, descriptor).await?;
     let entry = m
         .entries
         .iter()
-        .find(|e| e.sha256 == sha256 && e.size == request.size)
-        .ok_or_else(unauthorized)?;
+        .find(|e| e.sha256 == sha256 && e.size == request.size);
+    // An object outside the checkout's manifest is served only when a
+    // retained checkpoint receipt of this task names it for a range ending
+    // at (or before) this checkout: a reverted intermediate revision of the
+    // retained history, read from central custody alone. That range read is
+    // a legacy peer exchange; a registered aq-git serves only the exact
+    // revision its handle retains.
+    let scope = plan.asset_scopes.get(&repository);
+    let retained = match (entry, scope) {
+        (Some(_), _) => None,
+        (None, Some(_)) => return Err(unauthorized()),
+        (None, None) => Some(
+            retained_range(&state, attempt, descriptor, &sha256, request.size)
+                .await?
+                .ok_or_else(unauthorized)?,
+        ),
+    };
+    let problem = |cause: &str| match (entry, &retained) {
+        (Some(entry), _) => problem(descriptor, entry, cause),
+        (None, Some(range)) => retained_problem(descriptor, range, &sha256, cause),
+        (None, None) => cause.to_owned(),
+    };
     if current(&state, &node, attempt).await? != plan {
         return Err(stale());
     }
-    let peer = lfs::open(
-        command_socket(&state)?,
-        identity(descriptor),
-        serde_json::to_value(descriptor).map_err(|_| AppError::Internal)?,
-        &sha256,
-        request.size,
-    )
-    .await
-    .map_err(|_| {
-        AppError::WorkspaceSource(problem(descriptor, entry, "central LFS stream unavailable"))
-    })?;
-    if current(&state, &node, attempt).await? != plan {
-        return Err(stale());
-    }
-    let reader = match peer {
-        lfs::Object::Bytes(reader) => reader,
-        lfs::Object::Refused(cause) => {
-            return Err(AppError::WorkspaceSource(problem(
-                descriptor,
-                entry,
-                cause.message(),
-            )));
+    let registered = match (entry, scope) {
+        (Some(entry), Some(scope)) => Some(
+            registered::open_object(&state, descriptor, scope, Some(attempt), entry)
+                .await
+                .map_err(|_| {
+                    AppError::WorkspaceSource(problem(
+                        "aq-git could not verify the retained object",
+                    ))
+                })?,
+        ),
+        _ => None,
+    };
+    let reader = if let Some(reader) = registered {
+        reader
+    } else {
+        let peer = match &retained {
+            None => {
+                lfs::open(
+                    command_socket(&state)?,
+                    identity(descriptor),
+                    serde_json::to_value(descriptor).map_err(|_| AppError::Internal)?,
+                    &sha256,
+                    request.size,
+                )
+                .await
+            }
+            Some(range) => {
+                lfs::open_retained(
+                    command_socket(&state)?,
+                    identity(descriptor),
+                    range,
+                    &sha256,
+                    request.size,
+                )
+                .await
+            }
+        }
+        .map_err(|_| AppError::WorkspaceSource(problem("central LFS stream unavailable")))?;
+        if current(&state, &node, attempt).await? != plan {
+            return Err(stale());
+        }
+        match peer {
+            lfs::Object::Bytes(reader) => reader,
+            lfs::Object::Refused(cause) => {
+                return Err(AppError::WorkspaceSource(problem(cause.message())));
+            }
         }
     };
     let stream = VerifiedStream {
@@ -250,8 +339,8 @@ pub(in super::super) async fn transfer(
         remaining: request.size,
         hasher: Sha256::new(),
         sha256: sha256.clone(),
-        incomplete: problem(descriptor, entry, "LFS stream interrupted or incomplete"),
-        corrupt: problem(descriptor, entry, lfs::Cause::Corrupt.message()),
+        incomplete: problem("LFS stream interrupted or incomplete"),
+        corrupt: problem(lfs::Cause::Corrupt.message()),
     };
     let body = Body::from_stream(futures_util::stream::try_unfold(
         Some(stream),
@@ -287,6 +376,75 @@ pub(in super::super) async fn transfer(
         body,
     )
         .into_response())
+}
+
+fn retained_problem(
+    descriptor: &Lfs,
+    range: &lfs::Checkpoint,
+    sha256: &str,
+    cause: &str,
+) -> String {
+    format!(
+        "Repository {} binding generation {} retained checkpoint {}..{} (operation {}), LFS SHA-256 {sha256}: {cause}. Restore verified central content for this exact range and recheck.",
+        descriptor.repository_id,
+        descriptor.binding_generation,
+        range.base,
+        range.head,
+        range.operation_id
+    )
+}
+
+/// The retained checkpoint range of this attempt's task that names the
+/// object, for the same repository and binding generation, ending at this
+/// checkout or at one of its ancestors. Only an unreleased receipt counts.
+async fn retained_range(
+    state: &AppState,
+    attempt: Uuid,
+    descriptor: &Lfs,
+    sha256: &str,
+    size: u64,
+) -> Result<Option<lfs::Checkpoint>, AppError> {
+    let rows: Vec<(Uuid, Uuid, String, String, String)> = sqlx::query_as(
+        "SELECT r.attempt_id,r.operation_id,r.task_ref,r.base,r.head
+         FROM lfs_source_receipts r JOIN lfs_source_objects o USING(receipt_id)
+         WHERE r.kind='checkpoint' AND r.released_at_ms IS NULL
+           AND r.task_id=(SELECT task_id FROM execution_attempts WHERE attempt_id=$1)
+           AND r.repository_id=$2 AND r.binding_generation=$3 AND o.sha256=$4 AND o.size=$5
+         ORDER BY r.recorded_at_ms,r.receipt_id LIMIT 8",
+    )
+    .bind(attempt)
+    .bind(descriptor.repository_id)
+    .bind(i64::try_from(descriptor.binding_generation).map_err(|_| stale())?)
+    .bind(sha256)
+    .bind(i64::try_from(size).map_err(|_| unauthorized())?)
+    .fetch_all(&state.store.pool)
+    .await
+    .map_err(crate::error::db)?;
+    let target = aq_delivery::commands::GitTarget {
+        repository_id: descriptor.repository_id,
+        binding_generation: descriptor.binding_generation,
+    };
+    for (attempt_id, operation_id, task_ref, base, head) in rows {
+        let reaches = head == descriptor.checkout_head
+            || aq_delivery::main_sync::commit_contains(
+                command_socket(state)?,
+                &target,
+                &head,
+                &descriptor.checkout_head,
+            )
+            .await
+            .map_err(|_| unavailable())?;
+        if reaches {
+            return Ok(Some(lfs::Checkpoint {
+                attempt_id,
+                operation_id,
+                task_ref,
+                base,
+                head,
+            }));
+        }
+    }
+    Ok(None)
 }
 
 struct VerifiedStream {

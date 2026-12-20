@@ -127,7 +127,11 @@ async fn setup_feature_offer_with(
 ) -> (Prepared, Value) {
     setup_sources(children, primary_lfs, enrolled, false).await
 }
+<<<<<<< HEAD
 /// A writable LFS child beside a read-only source that also tracks LFS.
+=======
+/// A read-only LFS child beside a writable source that also tracks LFS.
+>>>>>>> refs/remotes/central/main
 async fn setup_read_only_lfs_offer() -> (Prepared, Value) {
     setup_sources(true, true, true, true).await
 }
@@ -135,9 +139,31 @@ async fn setup_sources(
     children: bool,
     primary_lfs: bool,
     enrolled: bool,
+<<<<<<< HEAD
     read_only_lfs: bool,
 ) -> (Prepared, Value) {
     let mut case = native_offer::setup_source_features().await;
+=======
+    writable_lfs_sibling: bool,
+) -> (Prepared, Value) {
+    let (mut case, descriptor) =
+        source_case(children, true, primary_lfs, writable_lfs_sibling).await;
+    enroll(&mut case, enrolled);
+    let offer = feature_offer(&case, true).await;
+    let c = setup_from(case, offer).await;
+    (c, descriptor)
+}
+/// The source fixture before any poll: with `children`, a mapped direct
+/// child (tracking LFS when `child_lfs`) beside an ordinary read-only
+/// sibling; a primary LFS inventory with `primary_lfs`.
+async fn source_case(
+    children: bool,
+    child_lfs: bool,
+    primary_lfs: bool,
+    writable_lfs_sibling: bool,
+) -> (Case, Value) {
+    let case = native_offer::setup_source_features().await;
+>>>>>>> refs/remotes/central/main
     let primary = case.env.frozen.project.binding.repository_id;
     let primary_head = "a".repeat(40);
     let mut links = Vec::new();
@@ -146,8 +172,7 @@ async fn setup_sources(
         // Distinct disposable projects/repositories; ordinary read-only source
         // remains a sibling view beside the direct registered child.
         for child in [true, false] {
-            // The direct child is a registered project whose binding shares
-            // read access with the parent; its path is mapped below.
+            // The direct child is a registered project whose path is mapped below.
             let (project, repository) = if child {
                 super::submodule_mappings::register_child(&case, true).await
             } else {
@@ -156,16 +181,31 @@ async fn setup_sources(
                     .bind(project).bind(repository.to_string()).execute(&case.env.env.pool).await.unwrap();
                 (project, repository)
             };
+            let access = if !child && writable_lfs_sibling {
+                "write"
+            } else {
+                "read"
+            };
             sqlx::query("INSERT INTO task_workspace_sources(home_project_id,task_id,target_project_id,project_revision,repository_id,binding_generation,commit_oid,access,state) VALUES($1,$2,$3,1,$4,1,$5,$6,'approved')")
+<<<<<<< HEAD
                 .bind(case.env.lineage.project_id).bind(case.env.lineage.task_id).bind(project).bind(repository).bind(&primary_head).bind(if child { "write" } else { "read" }).execute(&case.env.env.pool).await.unwrap();
+=======
+                .bind(case.env.lineage.project_id).bind(case.env.lineage.task_id).bind(project).bind(repository).bind(&primary_head).bind(access).execute(&case.env.env.pool).await.unwrap();
+>>>>>>> refs/remotes/central/main
             install_inventory(
                 &case,
                 repository,
                 &primary_head,
                 vec![],
+<<<<<<< HEAD
                 child || read_only_lfs,
+=======
+                (child && child_lfs) || writable_lfs_sibling,
+>>>>>>> refs/remotes/central/main
             );
             if child {
+                case.retain_fixture_child(project, repository, &primary_head)
+                    .await;
                 links.push(json!({"repository_id":repository,"binding_generation":1,"submodule_v1":{"parent_repository_id":primary,"parent_commit":primary_head,"modules_blob_oid":"d".repeat(40),"path":"deps/shared","gitlink_oid":primary_head}}));
                 mapped.push(super::submodule_mappings::Child {
                     project,
@@ -194,10 +234,7 @@ async fn setup_sources(
         }
         super::submodule_mappings::map_all(&case, &primary_head, &mapped).await;
     }
-    enroll(&mut case, enrolled);
-    let offer = feature_offer(&case, true).await;
-    let c = setup_from(case, offer).await;
-    (c, descriptor)
+    (case, descriptor)
 }
 
 fn enroll(case: &mut Case, enrolled: bool) {
@@ -389,10 +426,16 @@ async fn incompatible_runtime_receives_no_partial_primary_or_workspace_grant() {
         .await;
         assert_eq!(status, 409, "{}", String::from_utf8_lossy(&bytes));
         let body: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(
-            body,
-            json!({"error":"workspace_source_unavailable","message":"Workspace preparation requires lfs_v1 version 1 on the current qualified runtime and environment."})
-        );
+        assert_eq!(body["error"], "workspace_source_unavailable");
+        let message = body["message"].as_str().unwrap();
+        for expected in [
+            "Workspace preparation requires lfs_v1 version 1 on the current qualified runtime and environment.",
+            "Responsible: worker runtime and environment qualification.",
+            "Next: register a worker",
+            "AQ rechecks this task when worker capabilities change",
+        ] {
+            assert!(message.contains(expected), "{message}");
+        }
     }
     assert!(grant(&c).await.is_err());
     ungranted(&c).await;
@@ -413,7 +456,7 @@ async fn child_lfs_and_ordinary_read_only_source_preserve_source_permissions() {
         .find(|s| s.get("submodule_v1").is_some())
         .unwrap();
     assert!(child.get("lfs_v1").is_some());
-    assert_eq!(child["access"], "write");
+    assert_eq!(child["access"], "read");
     assert_eq!(child["checkout_head"], child["submodule_v1"]["gitlink_oid"]);
     assert!(
         sources
@@ -423,7 +466,7 @@ async fn child_lfs_and_ordinary_read_only_source_preserve_source_permissions() {
     // Altering the source permission invalidates the entire grant, not just
     // that source's extension.
     let id: Uuid = serde_json::from_value(child["project_id"].clone()).unwrap();
-    sqlx::query("UPDATE task_workspace_sources SET access='read' WHERE target_project_id=$1")
+    sqlx::query("UPDATE task_workspace_sources SET access='write' WHERE target_project_id=$1")
         .bind(id)
         .execute(&c.case.env.env.pool)
         .await
@@ -642,8 +685,23 @@ async fn capacity_wait_counts_cached_objects_once_and_each_checkout_path() {
     );
 }
 
+<<<<<<< HEAD
 #[path = "source_inventories/lfs_checkpoints.rs"]
 mod lfs_checkpoints;
+=======
+#[path = "source_inventories/disk_accounting.rs"]
+mod disk_accounting;
+#[path = "source_inventories/lfs_checkpoints.rs"]
+mod lfs_checkpoints;
+#[path = "source_inventories/lfs_exchange.rs"]
+mod lfs_exchange;
+#[path = "source_inventories/lfs_recovery.rs"]
+mod lfs_recovery;
+#[path = "source_inventories/returned_checkouts.rs"]
+mod returned_checkouts;
+#[path = "source_inventories/scheduler_matrix.rs"]
+mod scheduler_matrix;
+>>>>>>> refs/remotes/central/main
 
 fn repository_path(case: &Case) -> std::path::PathBuf {
     case.env
@@ -656,6 +714,104 @@ fn repository_path(case: &Case) -> std::path::PathBuf {
         .git_root
         .join("git-http-repositories")
         .join(case.env.frozen.project.binding.repository_id.to_string())
+}
+
+/// Serve the test's central repository over the fake Git HTTP socket and
+/// configure the server's trusted receive-pack to use it.
+async fn serve_git_http(
+    case: &mut Case,
+    repository: Uuid,
+    base: &str,
+) -> aq_delivery::git_grant::fake::FakeGitHttp {
+    let root = repository_path(case);
+    let dir = root.parent().unwrap().parent().unwrap().to_owned();
+    let http =
+        aq_delivery::git_grant::fake::FakeGitHttp::serve(&dir, repository, base.into()).await;
+    let config = Arc::make_mut(&mut case.env.env.state.config);
+    config.delivery.as_mut().unwrap().git_http_socket = Some(http.socket.clone());
+    http
+}
+
+/// Every ref of the central repository and its commit.
+fn refs(bare: &std::path::Path) -> std::collections::BTreeMap<String, String> {
+    git(bare, &["for-each-ref", "--format=%(refname) %(objectname)"])
+        .lines()
+        .map(|line| {
+            let (name, oid) = line.split_once(' ').unwrap();
+            (name.to_owned(), oid.to_owned())
+        })
+        .collect()
+}
+
+/// The returned checkout used only registered aq-git operations, with the
+/// exact lease and main head, and one scoped receive-pack of the task ref.
+fn assert_returned_operations(
+    case: &Case,
+    http: &aq_delivery::git_grant::fake::FakeGitHttp,
+    (task_ref, lease, main, merged): (&str, &str, &str, &str),
+) {
+    let sent = case.lfs_peer.return_operations.lock().unwrap().clone();
+    let names: Vec<_> = sent
+        .iter()
+        .map(|r| r["operation"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "candidate.create",
+            "candidate.create",
+            "artifact.import",
+            "retention.release",
+            "retention.release",
+            "retention.release"
+        ]
+    );
+    let registered: Value =
+        serde_json::from_str(include_str!("../../../../../../vendor/git-candidate.json")).unwrap();
+    let registered = registered["contract"]["operations"].as_array().unwrap();
+    assert!(names.iter().all(|name| registered.contains(&json!(name))));
+    let ids = aq_delivery::commands::ReturnOperations::new(
+        &aq_delivery::commands::GitTarget {
+            repository_id: case.env.frozen.project.binding.repository_id,
+            binding_generation: 1,
+        },
+        task_ref,
+        lease,
+        main,
+    );
+    let oid = |hex: &str| json!({"algorithm":"sha1","hex":hex});
+    assert_eq!(sent[0]["operation_id"], json!(ids.retain));
+    assert_eq!(sent[0]["params"]["base"], oid(lease));
+    assert_eq!(sent[1]["operation_id"], json!(ids.merge));
+    assert_eq!(sent[1]["params"]["base"], oid(main));
+    assert_eq!(
+        sent[1]["params"]["sources"],
+        json!([{"oid":oid(lease),"retention_handle":ids.retain}])
+    );
+    assert_eq!(sent[2]["operation_id"], json!(ids.import));
+    assert_eq!(
+        sent[2]["params"],
+        json!({"artifact_handle":ids.incoming,"attempt_id":ids.scope,"base":oid(main),
+            "source":oid(merged),"task_ref":task_ref})
+    );
+    let pushes: Vec<_> = http
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|h| {
+            h.get("content-type")
+                .is_some_and(|v| v == "application/x-git-receive-pack-request")
+        })
+        .cloned()
+        .collect();
+    assert_eq!(pushes.len(), 1);
+    let header = |name: &str| pushes[0][name].to_str().unwrap().to_owned();
+    assert_eq!(header("aq-operation"), ids.import.to_string());
+    assert_eq!(header("aq-attempt"), ids.scope.to_string());
+    assert_eq!(header("aq-base"), main);
+    assert_eq!(header("aq-task-ref"), task_ref);
+    assert_eq!(header("aq-binding-generation"), "1");
 }
 
 #[tokio::test]
@@ -718,20 +874,27 @@ async fn returned_grant_replans_after_main_introduces_lfs_and_keeps_returned_wor
     case.pin_source(base.clone()).await;
     enroll(&mut case, true);
     let repository = case.env.frozen.project.binding.repository_id;
+    // The trusted receive-pack reaches the same central repository.
+    let http = serve_git_http(&mut case, repository, &base).await;
     for head in [&base, &retained] {
         install_inventory(&case, repository, head, vec![], false);
     }
     install_inventory(&case, repository, &upstream, vec![], true);
     let descriptor = install_inventory(&case, repository, &merged, vec![], true).unwrap();
-    case.lfs_peer.return_heads.lock().unwrap().extend([
-        ((retained.clone(), base), retained.clone()),
-        ((retained.clone(), upstream.clone()), merged.clone()),
-        ((merged.clone(), upstream.clone()), merged.clone()),
-    ]);
+    // Only the lease that lacks main merges; a lease containing main is its
+    // own checkout, so the peer is never asked to merge it again.
+    case.lfs_peer
+        .return_heads
+        .lock()
+        .unwrap()
+        .insert((retained.clone(), upstream.clone()), merged.clone());
     sqlx::query("INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms,update_from_main)
                  VALUES ($1,$2,'returned','merge_conflict',1,true)")
         .bind(Uuid::new_v4()).bind(task).execute(&case.env.env.pool).await.unwrap();
     let stale = feature_offer(&case, false).await;
+    // The lease already contains that main: a no-op return merges nothing
+    // and moves no ref.
+    assert!(case.lfs_peer.return_operations.lock().unwrap().is_empty());
     let original = stale.offered.offer.binding.attempt_id;
     let orig_clock = case.env.env.state.clock.clone();
     let c = setup_from(case, stale).await;
@@ -740,6 +903,7 @@ async fn returned_grant_replans_after_main_introduces_lfs_and_keeps_returned_wor
     assert_eq!(err.error, "workspace_source_unavailable");
     ungranted(&c).await;
     assert_eq!(git(&bare, &["rev-parse", &task_ref]), retained);
+    let refs_before = refs(&bare);
 
     // Exercise the existing expiry and release path for the stale preparation.
     let now = c
@@ -782,6 +946,11 @@ async fn returned_grant_replans_after_main_introduces_lfs_and_keeps_returned_wor
         git(&bare, &["show", &format!("{merged}:returned.txt")]),
         "work from review"
     );
+    // Only the granted task ref moved, from the exact lease to the merge.
+    let mut expected = refs_before;
+    expected.insert(task_ref.clone(), merged.clone());
+    assert_eq!(refs(&bare), expected);
+    assert_returned_operations(&c.case, &http, (&task_ref, &retained, &upstream, &merged));
     let prepared = grant(&c).await.unwrap();
     assert_eq!(
         grant(&c).await.unwrap().original.grant.grant_id,

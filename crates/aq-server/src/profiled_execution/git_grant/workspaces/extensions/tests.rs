@@ -66,6 +66,7 @@ fn mapped(primary: &Option<Inventory>, sources: &[Source]) -> Vec<super::super::
                 binding_generation: c.binding_generation.unwrap() as i64,
                 declaration_sha256: "0".repeat(64),
                 link: c.link.clone(),
+                delivered: None,
             }
         })
         .collect()
@@ -104,6 +105,7 @@ fn wire(plan: &Plan, sources: &[Source], resumed: bool) -> Value {
         services: vec![Service {
             service: "postgres".into(),
         }],
+        submodule_pin_update_v1: None,
     })
     .unwrap()
 }
@@ -123,7 +125,7 @@ fn four_wire_cases_pin_omission_types_and_existing_identities_on_issue_and_resum
     ] {
         let mut sources = sources.clone();
         if child_lfs {
-            sources[0].access = "write".into();
+            sources[1].access = "write".into();
         }
         let i = inspection(
             repo(10),
@@ -170,7 +172,8 @@ fn legacy_inventory_omission_is_ordinary_and_null_is_rejected() {
             workspaces: vec![],
             primary_lfs_v1: None,
             read_only_git: false,
-            services: vec![]
+            services: vec![],
+            submodule_pin_update_v1: None,
         })
         .unwrap(),
         json!({"workspaces":[],"services":[]})
@@ -616,6 +619,17 @@ fn registration_recognizes_only_source_advertisements_without_requiring_them_for
 }
 
 #[test]
+fn registration_accepts_the_leased_branch_advertisement() {
+    let caps = [LFS, SUBMODULE, LEASED_BRANCH].map(|id| aq_session_protocol::Capability {
+        id: aq_session_protocol::Text::new(id).unwrap(),
+        version: 1,
+    });
+    validate_advertised(&caps).unwrap();
+    require_runtime(&[], &caps).unwrap();
+    assert!(core_capabilities(&caps).is_empty());
+}
+
+#[test]
 fn another_harness_in_the_same_environment_cannot_substitute_source_support() {
     let fixture: Value = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -651,21 +665,19 @@ fn another_harness_in_the_same_environment_cannot_substitute_source_support() {
 }
 
 #[test]
-fn writable_child_resume_matches_the_verified_checkout_head_and_keeps_approval() {
-    let original = "b".repeat(40);
+fn child_resume_requires_read_access_and_the_exact_gitlink() {
     let resumed = "e".repeat(40);
-    let mut s = source(20, repo(11), &original);
-    s.access = "write".into();
+    let mut s = source(20, repo(11), &resumed);
     let reply = inspection(
         repo(10),
         &"a".repeat(40),
         None,
         vec![child(repo(11), &resumed)],
     );
-    let primary = inventory(&reply, repo(10), &"a".repeat(40)).unwrap();
+    let primary = || inventory(&reply, repo(10), &"a".repeat(40)).unwrap();
     let heads = BTreeMap::from([(s.target_project_id, resumed.clone())]);
-    let children = mapped(&primary, std::slice::from_ref(&s));
-    let plan = super::primary_plan(primary, &children, std::slice::from_ref(&s), &heads).unwrap();
+    let children = mapped(&primary(), std::slice::from_ref(&s));
+    let plan = super::primary_plan(primary(), &children, std::slice::from_ref(&s), &heads).unwrap();
     assert_eq!(
         plan.siblings[&s.target_project_id]
             .submodule_v1
@@ -674,8 +686,12 @@ fn writable_child_resume_matches_the_verified_checkout_head_and_keeps_approval()
             .gitlink_oid,
         resumed
     );
-    assert_eq!(s.access, "write");
-    assert!(initial_plan(inventory(&reply, repo(10), &"a".repeat(40)).unwrap(), &[s]).is_err());
+    let other_heads = BTreeMap::from([(s.target_project_id, "b".repeat(40))]);
+    assert!(
+        super::primary_plan(primary(), &children, std::slice::from_ref(&s), &other_heads).is_err()
+    );
+    s.access = "write".into();
+    assert!(super::primary_plan(primary(), &children, &[s], &heads).is_err());
 }
 
 /// A returned branch merges main. Main adding a gitlink, changing the
@@ -776,4 +792,98 @@ fn merge_from_main_guard_detects_new_gitlinks_declarations_and_lfs_rules() {
     assert!(wire(&plan, &[], false).get("merge_v1").is_none());
     let old: Plan = serde_json::from_value(json!({})).unwrap();
     assert_eq!(old.merge_v1, None);
+}
+
+/// The committed worker contract (`tests/contracts/lfs-workspace-read.json`)
+/// is what this server produces: the scoped manifest bytes, the descriptor
+/// that names them and the fixture object. The real aq-git qualification
+/// (`it_native` `actual_git::lfs_assets`) compares the live routes with it.
+#[test]
+fn lfs_workspace_read_examples_are_the_server_bytes() {
+    use sha1::Digest as _;
+    let doc: Value = serde_json::from_str(include_str!(
+        "../../../../../tests/contracts/lfs-workspace-read.json"
+    ))
+    .unwrap();
+    let id = &doc["identities"];
+    let fixture = &doc["fixture"];
+    let asset: Vec<u8> = (0..=255u8).cycle().take(256 * 4096).collect();
+    let sha256 = aq_admission::Digest::of(&asset).as_str().to_owned();
+    let pointer = format!(
+        "version https://git-lfs.github.com/spec/v1\noid sha256:{sha256}\nsize {}\n",
+        asset.len()
+    );
+    let mut blob = sha1::Sha1::new();
+    blob.update(format!("blob {}\0", pointer.len()));
+    blob.update(&pointer);
+    let blob_oid = hex::encode(blob.finalize());
+    assert_eq!(fixture["pointer"], pointer);
+    assert_eq!(fixture["blob_oid"], blob_oid);
+    assert_eq!(fixture["sha256"], sha256);
+    assert_eq!(fixture["size"], asset.len());
+    let manifest = Manifest {
+        repository_id: serde_json::from_value(id["repository_id"].clone()).unwrap(),
+        binding_generation: id["binding_generation"].as_u64().unwrap(),
+        checkout_head: id["checkout_head"].as_str().unwrap().into(),
+        entries: vec![Entry {
+            path: fixture["path"].as_str().unwrap().into(),
+            mode: "100644".into(),
+            blob_oid,
+            sha256: sha256.clone(),
+            size: asset.len() as u64,
+        }],
+    };
+    let bytes = serde_json::to_vec(&manifest).unwrap();
+    let exchange = |name: &str| {
+        doc["exchanges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == name)
+            .unwrap()
+            .clone()
+    };
+    let shown = exchange("manifest");
+    assert_eq!(
+        shown["response"]["body"].as_str().unwrap().as_bytes(),
+        bytes
+    );
+    let descriptor: Lfs = serde_json::from_value(doc["primary_lfs_v1"].clone()).unwrap();
+    assert_eq!(
+        descriptor.manifest_sha256,
+        aq_admission::Digest::of(&bytes).as_str()
+    );
+    assert_eq!(descriptor.manifest_size, bytes.len() as u64);
+    assert_eq!(shown["response"]["body_sha256"], descriptor.manifest_sha256);
+    verify_manifest(&descriptor, &bytes).unwrap();
+    assert!(
+        shown["request"]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!(
+                "/workspaces/lfs/{}/{}",
+                descriptor.repository_id, descriptor.manifest_sha256
+            ))
+    );
+    let object = exchange("object");
+    assert_eq!(object["response"]["headers"]["aq-source-sha256"], sha256);
+    assert_eq!(
+        object["response"]["headers"]["aq-source-size"],
+        asset.len().to_string()
+    );
+    let query = object["request"]["path"]
+        .as_str()
+        .unwrap()
+        .split_once('?')
+        .unwrap()
+        .1;
+    assert_eq!(
+        query,
+        format!(
+            "binding_generation={}&checkout_head={}&size={}",
+            descriptor.binding_generation,
+            descriptor.checkout_head,
+            asset.len()
+        )
+    );
 }

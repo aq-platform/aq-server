@@ -432,7 +432,10 @@ fn replies_trimmed_from_the_terminal_input_bypass_the_event_backlog() {
 fn held_task_wake_carries_current_facts_and_respects_the_context_setting() {
     let task = Uuid::from_u128(1);
     let work = json!({"task_id":task,"task_state":"active","version":"9",
-        "readiness":{"state":"held","reasons":[{"code":"task_held",
+        "readiness":{"state":"held","complete":true,
+            "blockers":[{"id":Uuid::from_u128(5),"satisfied":true},
+                        {"id":Uuid::from_u128(6),"satisfied":false,"title":"untrusted"}],
+            "reasons":[{"code":"task_held",
             "hold_reason":"harness_silence","wake_condition":"owner_retry_authorized"}]}});
     let latest = json!({"attempt_id":Uuid::from_u128(2),"attempt_state":"finished",
         "result_id":Uuid::from_u128(3),"result_state":"held","delivery_state":"held"});
@@ -446,6 +449,13 @@ fn held_task_wake_carries_current_facts_and_respects_the_context_setting() {
     let shown = &out["messages"][0]["task_context"][0];
     assert_eq!(shown["task_state"], "active");
     assert_eq!(shown["version"], "9");
+    assert_eq!(
+        shown["prerequisites"],
+        json!({
+            "coverage_complete":true,"total":"2","unsatisfied":"1",
+            "first_visible_pending_id":Uuid::from_u128(6),"hierarchy_pending":false
+        })
+    );
     assert_eq!(shown["holds"][0]["hold_reason"], "harness_silence");
     assert_eq!(
         shown["holds"][0]["wake_condition"],
@@ -465,6 +475,29 @@ fn held_task_wake_carries_current_facts_and_respects_the_context_setting() {
     let mut remaining = configured.wake_task_context_max_bytes as usize;
     task_context::add_context(&mut small, 0, context, &mut remaining);
     assert!(small.messages[0].get("task_context").is_none());
+}
+
+#[test]
+fn held_task_context_tracks_verification_without_inferring_delivery() {
+    let mut work = json!({"readiness":{"state":"held","complete":true,
+        "blockers":[{"id":Uuid::from_u128(5), "satisfied":true}]}});
+    let project = Uuid::from_u128(4);
+    let context = |work: &Value| task_context::project_work(project, work, Value::Null);
+    let done = context(&work);
+    assert_eq!(done["readiness"], "held");
+    assert_eq!(done["prerequisites"]["unsatisfied"], "0");
+    assert!(done["prerequisites"]["first_visible_pending_id"].is_null());
+
+    // A restricted caller can see the aggregate without the other project's IDs.
+    work["readiness"]["blocker_counts"] = json!({"total":"2","unsatisfied":"1"});
+    let scoped = context(&work);
+    assert_eq!(scoped["prerequisites"]["unsatisfied"], "1");
+    assert!(scoped["prerequisites"]["first_visible_pending_id"].is_null());
+    work["readiness"] = json!({"state":"held","blockers":[],"complete":false,
+        "hierarchy":[{"code":"parent_pending"}]});
+    let partial = context(&work);
+    assert_eq!(partial["prerequisites"]["coverage_complete"], false);
+    assert_eq!(partial["prerequisites"]["hierarchy_pending"], true);
 }
 
 #[test]

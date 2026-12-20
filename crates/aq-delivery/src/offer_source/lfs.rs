@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 pub const OBJECT_IDLE: Duration = Duration::from_secs(5);
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Cause {
     Missing,
@@ -40,7 +40,7 @@ struct Availability {
     failure: Option<Failure>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Failure {
     pub sha256: String,
@@ -175,16 +175,6 @@ pub enum Object {
     Refused(Cause),
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ObjectHeader {
-    descriptor: Value,
-    sha256: String,
-    size: u64,
-    #[serde(default)]
-    failure: Option<Cause>,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct Checkpoint {
     pub attempt_id: Uuid,
@@ -207,15 +197,58 @@ struct Missing {
     checkpoint: Value,
     missing: Vec<ObjectId>,
     objects: Vec<ObjectId>,
+<<<<<<< HEAD
+=======
+    #[serde(default)]
+    failures: Vec<Failure>,
+>>>>>>> refs/remotes/central/main
 }
 
 /// What one exact candidate range needs centrally. `objects` is every LFS
 /// object named by any commit of `base..head` (intermediate revisions
 /// included); `missing` is the subset central storage does not hold verified.
+<<<<<<< HEAD
+=======
+/// `failures` names the cause for a missing object whose central copy failed
+/// verification (`corrupt`) or that the repository's central credential
+/// profile may not read (`denied`); any other missing object is `missing`.
+>>>>>>> refs/remotes/central/main
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Coverage {
     pub missing: Vec<ObjectId>,
     pub objects: Vec<ObjectId>,
+<<<<<<< HEAD
+=======
+    pub failures: Vec<Failure>,
+}
+
+impl Coverage {
+    /// Why `object` is missing: the peer's stated cause, else `missing`.
+    pub fn cause(&self, object: &ObjectId) -> Cause {
+        self.failures
+            .iter()
+            .find(|f| f.sha256 == object.sha256 && f.size == object.size)
+            .map_or(Cause::Missing, |f| f.cause)
+    }
+}
+
+/// A coverage exchange that did not produce a usable answer.
+#[derive(Debug)]
+pub enum CoverageError {
+    /// Unreachable, busy, malformed or inconsistent.
+    Read(ReadError),
+    /// The central binding of the repository is no longer the expected
+    /// generation (`binding_generation_mismatch`).
+    GenerationChanged,
+    /// Another non-retryable refusal, by aq-git error code.
+    Refused(String),
+}
+
+impl From<ReadError> for CoverageError {
+    fn from(error: ReadError) -> Self {
+        Self::Read(error)
+    }
+>>>>>>> refs/remotes/central/main
 }
 
 fn unique(objects: &[ObjectId]) -> Option<std::collections::BTreeMap<&str, u64>> {
@@ -234,6 +267,7 @@ fn unique(objects: &[ObjectId]) -> Option<std::collections::BTreeMap<&str, u64>>
 /// The peer walks the whole candidate range and verifies any cached content.
 /// Its missing list is scoped to the existing checkpoint operation.
 pub async fn coverage(
+<<<<<<< HEAD
     socket: &Path,
     repo: Repository,
     checkpoint: &Checkpoint,
@@ -320,6 +354,122 @@ pub async fn release(
     {
         return Err(ReadError::Failed);
     }
+=======
+    socket: &Path,
+    repo: Repository,
+    checkpoint: &Checkpoint,
+) -> Result<Coverage, CoverageError> {
+    let expected = serde_json::to_value(checkpoint).map_err(|_| ReadError::Failed)?;
+    let reply = match super::query(
+        socket,
+        repo,
+        "source.lfs_checkpoint",
+        json!({"checkpoint":expected}),
+        super::MAX_FRAME,
+    )
+    .await?
+    {
+        Ok(reply) => reply,
+        Err(error) if error.code == "binding_generation_mismatch" => {
+            return Err(CoverageError::GenerationChanged);
+        }
+        Err(error) => return Err(CoverageError::Refused(error.code)),
+    };
+    let reply: Missing = serde_json::from_value(reply).map_err(|_| ReadError::Failed)?;
+    if reply.checkpoint != expected {
+        return Err(ReadError::Failed.into());
+    }
+    let (Some(missing), Some(objects)) = (unique(&reply.missing), unique(&reply.objects)) else {
+        return Err(ReadError::Failed.into());
+    };
+    let causes: Vec<ObjectId> = reply
+        .failures
+        .iter()
+        .map(|f| ObjectId {
+            sha256: f.sha256.clone(),
+            size: f.size,
+        })
+        .collect();
+    let Some(causes) = unique(&causes) else {
+        return Err(ReadError::Failed.into());
+    };
+    if missing
+        .iter()
+        .any(|(sha256, size)| objects.get(sha256) != Some(size))
+        || causes
+            .iter()
+            .any(|(sha256, size)| missing.get(sha256) != Some(size))
+    {
+        return Err(ReadError::Failed.into());
+    }
+    let mut coverage = Coverage {
+        missing: reply.missing,
+        objects: reply.objects,
+        failures: reply.failures,
+    };
+    coverage.missing.sort();
+    coverage.objects.sort();
+    coverage.failures.sort_by(|a, b| a.sha256.cmp(&b.sha256));
+    Ok(coverage)
+}
+
+/// The missing part of [`coverage`].
+pub async fn missing(
+    socket: &Path,
+    repo: Repository,
+    checkpoint: &Checkpoint,
+) -> Result<Vec<ObjectId>, ReadError> {
+    match coverage(socket, repo, checkpoint).await {
+        Ok(coverage) => Ok(coverage.missing),
+        Err(CoverageError::Read(error)) => Err(error),
+        Err(_) => Err(ReadError::Failed),
+    }
+}
+
+/// Release central copies that no retained AQ consumer references. The
+/// operation ID makes a replay after a lost reply the same release.
+pub async fn release(
+    socket: &Path,
+    repo: Repository,
+    operation_id: Uuid,
+    objects: &[ObjectId],
+) -> Result<(), ReadError> {
+    let request_id = json!(format!("profiled-lfs-release-{operation_id}"));
+    let request = json!({
+        "protocol_version":1,"request_id":request_id,"operation":"source.lfs_release",
+        "repository_id":repo.id,"expected_binding_generation":repo.generation,
+        "operation_id":operation_id,"params":{"objects":objects},"deadline_ms":5000
+    });
+    let reply = tokio::time::timeout(OBJECT_IDLE, async {
+        let mut stream = UnixStream::connect(socket)
+            .await
+            .map_err(|_| ReadError::Unreachable)?;
+        let mut frame = serde_json::to_vec(&request).map_err(|_| ReadError::Failed)?;
+        frame.push(b'\n');
+        stream
+            .write_all(&frame)
+            .await
+            .map_err(|_| ReadError::Failed)?;
+        frame.clear();
+        BufReader::new(stream)
+            .take(1024 * 1024 + 1)
+            .read_until(b'\n', &mut frame)
+            .await
+            .map_err(|_| ReadError::Failed)?;
+        if frame.len() > 1024 * 1024 || frame.last() != Some(&b'\n') {
+            return Err(ReadError::Failed);
+        }
+        serde_json::from_slice::<Value>(&frame).map_err(|_| ReadError::Failed)
+    })
+    .await
+    .map_err(|_| ReadError::Failed)??;
+    if !crate::source_transport::successful_reply(&reply, &request_id)
+        || reply["operation_id"] != json!(operation_id)
+        || reply["result"]["released"] != json!(objects)
+    {
+        return Err(ReadError::Failed);
+    }
+>>>>>>> refs/remotes/central/main
     Ok(())
 }
 
@@ -419,12 +569,40 @@ pub async fn open(
     sha256: &str,
     size: u64,
 ) -> Result<Object, ReadError> {
+    open_scoped(socket, repo, "descriptor", descriptor, sha256, size).await
+}
+
+/// Open a read-only stream of an object a retained checkpoint receipt names:
+/// any commit of the receipt's exact range, a reverted intermediate revision
+/// included. The peer verifies the range and object membership itself, so a
+/// successor can check out a retained revision from central custody alone.
+pub async fn open_retained(
+    socket: &Path,
+    repo: Repository,
+    checkpoint: &Checkpoint,
+    sha256: &str,
+    size: u64,
+) -> Result<Object, ReadError> {
+    let scope = serde_json::to_value(checkpoint).map_err(|_| ReadError::Failed)?;
+    open_scoped(socket, repo, "checkpoint", scope, sha256, size).await
+}
+
+async fn open_scoped(
+    socket: &Path,
+    repo: Repository,
+    key: &'static str,
+    scope: Value,
+    sha256: &str,
+    size: u64,
+) -> Result<Object, ReadError> {
     tokio::time::timeout(OBJECT_IDLE, async {
         let id = json!(format!("profiled-lfs-{}", Uuid::new_v4()));
+        let mut params = json!({"sha256":sha256,"size":size});
+        params[key] = scope.clone();
         let request = json!({
             "protocol_version":1,"request_id":id,"operation":"source.lfs_object",
             "repository_id":repo.id,"expected_binding_generation":repo.generation,
-            "params":{"descriptor":descriptor,"sha256":sha256,"size":size},"deadline_ms":5000
+            "params":params,"deadline_ms":5000
         });
         let mut stream = UnixStream::connect(socket)
             .await
@@ -449,12 +627,22 @@ pub async fn open(
         if !crate::source_transport::successful_reply(&reply, &id) {
             return Err(ReadError::Failed);
         }
-        let header: ObjectHeader =
-            serde_json::from_value(reply["result"].clone()).map_err(|_| ReadError::Failed)?;
-        if header.descriptor != descriptor || header.sha256 != sha256 || header.size != size {
+        // The header echoes exactly the scope, SHA-256 and size, and carries
+        // an optional failure cause instead of a body.
+        let header = reply["result"].as_object().ok_or(ReadError::Failed)?;
+        if header
+            .keys()
+            .any(|k| ![key, "sha256", "size", "failure"].contains(&k.as_str()))
+            || header.get(key) != Some(&scope)
+            || header.get("sha256") != Some(&json!(sha256))
+            || header.get("size") != Some(&json!(size))
+        {
             return Err(ReadError::Failed);
         }
-        Ok(match header.failure {
+        let failure: Option<Cause> =
+            serde_json::from_value(header.get("failure").cloned().unwrap_or(Value::Null))
+                .map_err(|_| ReadError::Failed)?;
+        Ok(match failure {
             Some(cause) => Object::Refused(cause),
             None => Object::Bytes(stream),
         })
@@ -560,6 +748,91 @@ mod tests {
         }
     }
 
+<<<<<<< HEAD
+=======
+    #[tokio::test]
+    async fn coverage_causes_and_generation_refusal_examples_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let (request, reply) = example("checkpoint coverage with causes");
+        let (repo, checkpoint) = scope(&request);
+        let socket = dir.path().join("causes.sock");
+        let (seen, task) = peer(&socket, reply.clone(), 0);
+        let covered = coverage(&socket, repo, &checkpoint).await.unwrap();
+        task.await.unwrap();
+        assert_eq!(seen.lock().unwrap().take().unwrap().0, request);
+        let failures: Vec<Failure> =
+            serde_json::from_value(reply["result"]["failures"].clone()).unwrap();
+        for failure in &failures {
+            let object = ObjectId {
+                sha256: failure.sha256.clone(),
+                size: failure.size,
+            };
+            assert!(covered.missing.contains(&object));
+            assert_eq!(covered.cause(&object), failure.cause);
+        }
+        assert_eq!(
+            [Cause::Corrupt, Cause::Denied],
+            [failures[0].cause, failures[1].cause]
+        );
+        // A cause for an object that is not missing, or a duplicate cause,
+        // is not a usable answer.
+        let mut covered = reply.clone();
+        covered["result"]["missing"] = json!([reply["result"]["missing"][0]]);
+        let mut duplicate = reply.clone();
+        duplicate["result"]["failures"] = json!([failures[0], failures[0]]);
+        for (i, bad) in [covered, duplicate].into_iter().enumerate() {
+            let socket = dir.path().join(format!("cause{i}.sock"));
+            let (_, task) = peer(&socket, bad, 0);
+            assert!(coverage_err(&socket, repo, &checkpoint).await);
+            task.await.unwrap();
+        }
+
+        let (request, reply) = example("binding generation changed");
+        let socket = dir.path().join("generation.sock");
+        let (seen, task) = peer(&socket, reply, 0);
+        assert!(matches!(
+            coverage(&socket, repo, &checkpoint).await,
+            Err(CoverageError::GenerationChanged)
+        ));
+        task.await.unwrap();
+        assert_eq!(seen.lock().unwrap().take().unwrap().0, request);
+    }
+
+    #[tokio::test]
+    async fn retained_revision_object_example_is_the_exact_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let (request, reply) = example("retained revision object");
+        let (repo, checkpoint) = scope(&request);
+        let sha256 = request["params"]["sha256"].as_str().unwrap();
+        let size = request["params"]["size"].as_u64().unwrap();
+        let socket = dir.path().join("retained.sock");
+        let (seen, task) = peer(&socket, reply.clone(), 0);
+        let Object::Bytes(_) = open_retained(&socket, repo, &checkpoint, sha256, size)
+            .await
+            .unwrap()
+        else {
+            panic!("retained object refused")
+        };
+        task.await.unwrap();
+        assert_eq!(seen.lock().unwrap().take().unwrap().0, request);
+        // A header for another range, or with an unknown field, is refused.
+        let mut other = reply.clone();
+        other["result"]["checkpoint"]["head"] = json!("c".repeat(40));
+        let mut unknown = reply;
+        unknown["result"]["descriptor"] = json!({});
+        for (i, bad) in [other, unknown].into_iter().enumerate() {
+            let socket = dir.path().join(format!("retained{i}.sock"));
+            let (_, task) = peer(&socket, bad, 0);
+            assert!(
+                open_retained(&socket, repo, &checkpoint, sha256, size)
+                    .await
+                    .is_err()
+            );
+            task.await.unwrap();
+        }
+    }
+
+>>>>>>> refs/remotes/central/main
     async fn coverage_err(socket: &Path, repo: Repository, checkpoint: &Checkpoint) -> bool {
         coverage(socket, repo, checkpoint).await.is_err()
     }

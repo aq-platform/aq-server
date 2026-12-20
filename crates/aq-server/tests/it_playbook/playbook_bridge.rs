@@ -2874,6 +2874,189 @@ async fn rows_in_progress_or_held_survive_deletion() {
     assert_eq!(effects, ["d", "j", "p"]);
 }
 
+/// Rows each relation's scans produced or filtered out in an `EXPLAIN
+/// (ANALYZE, FORMAT JSON)` plan, summed over loops.
+fn rows_read(plan: &serde_json::Value, read: &mut std::collections::BTreeMap<String, f64>) {
+    if let Some(relation) = plan["Relation Name"].as_str() {
+        let n = |key: &str| plan[key].as_f64().unwrap_or(0.0);
+        *read.entry(relation.into()).or_default() +=
+            (n("Actual Rows") + n("Rows Removed by Filter")) * n("Actual Loops");
+    }
+    for child in plan["Plans"].as_array().into_iter().flatten() {
+        rows_read(child, read);
+    }
+}
+
+/// Task 90800000: the host operation pass of the drive quantum checked every
+/// finished operation, and asked `playbook_run_finished` about every effect of
+/// the generation, before it skipped the newest keep_finished. At 60,000
+/// operations that took 3.7 s, past the bridge's 2 s statement timeout. The
+/// timeout reads as overloaded, so the driver stayed `active` with no reason
+/// while the pass held the namespace row lock, deleted nothing and got slower
+/// as the backlog grew. A pass now reads about keep_finished index entries and
+/// checks at most delete_batch operations, keeps what it kept before, and
+/// leaves no transaction or lock behind, also when it fails.
+#[tokio::test]
+async fn a_host_operation_backlog_is_deleted_in_bounded_passes() {
+    const N: i64 = 60_000;
+    let e = setup().await;
+    let pool = e.f.db.pool().await;
+    let (ns, g) = (
+        e.service.namespace.namespace_id,
+        e.service.namespace.generation,
+    );
+    let retention = aq_playbook_host::retention::Retention::default();
+    let (keep, batch) = retention.bounds().unwrap();
+    let table = TABLES
+        .iter()
+        .position(|t| *t == "playbook_host_operations")
+        .unwrap();
+    // The engine's history, with its run index (engine migration 0006).
+    finish_run(&e, "run-0").await;
+    sqlx::raw_sql("CREATE INDEX IF NOT EXISTS run_history_by_run ON aq_playbooks.run_history(namespace,kind,run_id,item_key)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO aq_playbooks.run_history SELECT $1,'runs','run-'||i,'run-'||i,'run-'||i,i,i,'{}' FROM generate_series(1,$2) i")
+        .bind(e.service.namespace.engine_namespace())
+        .bind(N)
+        .execute(&pool)
+        .await
+        .unwrap();
+    // One finished operation per finished run, completed at i. The three
+    // newest past keep_finished belong to a run that has not finished, so
+    // they stay; one operation still runs.
+    let live = N - keep - 3;
+    sqlx::query("INSERT INTO playbook_effects(namespace_id,generation,intent_id,run_id,command_name,request_digest,command_fingerprint,input_digest,grant_id,grant_revision,operation_id,status,receipt,created_at_ms) SELECT $1,$2,'op-'||i,CASE WHEN i>$5 AND i<=$5+3 THEN 'live' ELSE 'run-'||i END,'main.sync',$4,$4,$4,$3,1,gen_random_uuid(),'accepted','{\"handle\":\"h\"}',i FROM generate_series(1,$6) i")
+        .bind(ns).bind(g).bind(e.grant).bind("a".repeat(64)).bind(live).bind(N)
+        .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO playbook_host_operations(operation_id,namespace_id,generation,intent_id,command_name,subject_id,subject_revision,request,status,output,created_at_ms,completed_at_ms) SELECT gen_random_uuid(),$1,$2,'op-'||i,'main.sync','work-'||i,1,'{}','synced','{}',i,i FROM generate_series(1,$3) i")
+        .bind(ns).bind(g).bind(N)
+        .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO playbook_host_operations(operation_id,namespace_id,generation,intent_id,command_name,subject_id,subject_revision,request,status,created_at_ms) VALUES(gen_random_uuid(),$1,$2,'running','main.sync','work-running',1,'{}','running',0)")
+        .bind(ns).bind(g)
+        .execute(&pool).await.unwrap();
+    sqlx::raw_sql("ANALYZE playbook_host_operations; ANALYZE playbook_effects; ANALYZE aq_playbooks.run_history")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // What one pass reads, whatever the backlog: the newest keep_finished
+    // through the index, then one batch. The old statement read all 60,000
+    // operations and every effect.
+    let (_, sql) = aq_playbook_host::retention::TABLES[table];
+    let mut tx = pool.begin().await.unwrap();
+    let plan: serde_json::Value =
+        sqlx::query_scalar(&format!("EXPLAIN (ANALYZE, FORMAT JSON) {sql}"))
+            .bind(ns)
+            .bind(g)
+            .bind(keep)
+            .bind(batch)
+            .bind(NOW as i64)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+    tx.rollback().await.unwrap();
+    let mut read = Default::default();
+    rows_read(&plan[0]["Plan"], &mut read);
+    let operations = read["playbook_host_operations"];
+    let effects = read.get("playbook_effects").copied().unwrap_or_default();
+    assert!(
+        operations <= (keep + 3 * batch) as f64,
+        "{operations} operations read: {read:?}"
+    );
+    assert!(
+        effects <= (2 * batch) as f64,
+        "{effects} effects read: {read:?}"
+    );
+
+    let finished = |since: i64| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM playbook_host_operations WHERE namespace_id=$1 AND status<>'running' AND completed_at_ms>$2")
+                .bind(ns).bind(since).fetch_one(&pool).await.unwrap()
+        }
+    };
+    let unlocked = || {
+        let pool = pool.clone();
+        async move {
+            // The bridge's rollback of a failed pass may still be on its way.
+            let mut tx = pool.begin().await.unwrap();
+            sqlx::query("SET LOCAL lock_timeout='2s'")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query("SELECT 1 FROM playbook_namespaces WHERE namespace_id=$1 FOR UPDATE")
+                .bind(ns)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            tx.rollback().await.unwrap();
+            let idle: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND application_name='aq-playbook-bridge' AND state LIKE 'idle in transaction%'")
+                .fetch_one(&pool).await.unwrap();
+            assert_eq!(idle, 0, "a bridge session was left in its transaction");
+        }
+    };
+
+    // A pass that cannot finish (a row of its batch is locked past the
+    // bridge's lock timeout) fails, rolls back and leaves the namespace free.
+    let mut holder = pool.begin().await.unwrap();
+    sqlx::query(
+        "SELECT 1 FROM playbook_host_operations WHERE namespace_id=$1 AND intent_id=$2 FOR UPDATE",
+    )
+    .bind(ns)
+    .bind(format!("op-{}", N - keep - 10))
+    .execute(&mut *holder)
+    .await
+    .unwrap();
+    let failure = e
+        .service
+        .prune(&e.runtime, &retention, table)
+        .await
+        .unwrap_err();
+    assert_eq!(failure.error, Error::Overloaded, "{failure}");
+    holder.rollback().await.unwrap();
+    unlocked().await;
+    assert_eq!(finished(0).await, N);
+
+    // At the defaults, inside the bridge's own timeouts: the batch below the
+    // newest keep_finished, except the live run's three operations.
+    let deleted = e
+        .service
+        .prune(&e.runtime, &retention, table)
+        .await
+        .unwrap();
+    assert_eq!(deleted, (batch - 3) as u64);
+    unlocked().await;
+    assert_eq!(finished(N - keep).await, keep);
+    assert_eq!(finished(0).await, N - batch + 3);
+    let kept: Vec<String> = sqlx::query_scalar("SELECT intent_id FROM playbook_host_operations WHERE namespace_id=$1 AND completed_at_ms<=$2 AND completed_at_ms>$2-$3 ORDER BY completed_at_ms")
+        .bind(ns).bind(N - keep).bind(batch)
+        .fetch_all(&pool).await.unwrap();
+    assert_eq!(
+        kept,
+        (live + 1..=live + 3)
+            .map(|i| format!("op-{i}"))
+            .collect::<Vec<_>>()
+    );
+    // The next pass takes the next batch; the running operation stays.
+    let deleted = e
+        .service
+        .prune(&e.runtime, &retention, table)
+        .await
+        .unwrap();
+    assert_eq!(deleted, (batch - 3) as u64);
+    assert_eq!(finished(0).await, N - 2 * batch + 6);
+    let running: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM playbook_host_operations WHERE namespace_id=$1 AND status='running'",
+    )
+    .bind(ns)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(running, 1);
+}
+
 #[tokio::test]
 async fn a_repeat_of_a_deleted_operation_is_not_executed_twice() {
     let e = setup().await;

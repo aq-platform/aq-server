@@ -12,6 +12,7 @@ use aq_playbook_domain::delivery_decisions::{
 
 /// Why `r` may not complete its task, if it may not.
 pub(super) async fn refusal(
+    state: &AppState,
     tx: &mut Transaction<'_, Postgres>,
     r: &results::RecordedResult,
     correction: bool,
@@ -25,14 +26,15 @@ pub(super) async fn refusal(
     let expects_source = r.outcome.kind == OutcomeKind::SourceChangeReviewed;
     let evidence = ResultEvidence {
         success,
-        source_retained: correction || source.is_some(),
+        // A result that changed nothing has no source to receipt (P54).
+        source_retained: correction || source.is_some() || changed_nothing(&r.report),
         claims_source: !r.report.source_receipt_ids.is_empty(),
         expects_source,
     };
     if let Err(cause) = decisions::deliverable(evidence) {
         return Ok(Some(cause));
     }
-    let facts = refresh_stopped_facts_locked(tx, r).await?;
+    let facts = refresh_stopped_facts_locked(state, tx, r).await?;
     if !facts.effects_quiescent {
         return Ok(Some(Undeliverable::EffectsUnknown));
     }

@@ -114,6 +114,18 @@ impl<P: GraphPayload> Dispatch<'_, P> {
         if let Some(change) = self.payload.route_change() {
             return subject.route(self.state, change).await;
         }
+        if let Some(edit) = self.payload.cross_dependency() {
+            return cross_project::execute(
+                self.state,
+                self.user,
+                self.request,
+                &record,
+                subject.id,
+                edit,
+                self.payload.resume_held(),
+            )
+            .await;
+        }
         let mutations = match self.mutations(graph, &subject).await? {
             Ok(mutations) => mutations,
             Err(outcome) => return Ok(outcome),

@@ -149,6 +149,9 @@ pub struct Case {
     pub graph_url: String,
     /// Each `add_edge` the synthetic Graph peer committed.
     pub edges: Arc<std::sync::Mutex<Vec<Value>>>,
+    /// Direct `blocks` prerequisites of the task, `(task_id, task_state)`,
+    /// returned in its Graph Context (for example a cross-project child task).
+    pub blockers: Arc<std::sync::Mutex<Vec<(Uuid, &'static str)>>>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -156,7 +159,16 @@ pub struct Case {
 pub struct LfsPeer {
     pub fault: Mutex<Option<&'static str>>,
     pub reads: AtomicU8,
+    /// (lease, main) -> the merged commit (present in the served bare
+    /// repository), or `conflict`.
     pub return_heads: Mutex<BTreeMap<(String, String), String>>,
+    /// Every returned-checkout operation the peer answered, in order.
+    pub return_operations: Mutex<Vec<Value>>,
+    /// Answer a returned-checkout merge as an aq-git without it does.
+    pub refuse_returns: std::sync::atomic::AtomicBool,
+    /// A concurrent push moves this ref to this commit while the lease is
+    /// being retained.
+    pub push_during_return: Mutex<Option<(String, String)>>,
     pub checkpoint_uploads: Mutex<Vec<Uuid>>,
     /// Central verified LFS objects by (repository, SHA-256).
     pub store: Mutex<BTreeMap<(String, String), Vec<u8>>>,
@@ -167,6 +179,27 @@ pub struct LfsPeer {
     pub lose_upload_reply: std::sync::atomic::AtomicBool,
     /// Fail the next release after central deletion, before its reply.
     pub lose_release_reply: std::sync::atomic::AtomicBool,
+<<<<<<< HEAD
+=======
+    /// Objects the repository's central credential profile may not read.
+    pub denied: Mutex<std::collections::BTreeSet<String>>,
+    /// The central binding moved on: every LFS read or upload refuses with
+    /// `binding_generation_mismatch`.
+    pub wrong_generation: std::sync::atomic::AtomicBool,
+    /// The upstream is unreachable: only verified central copies serve.
+    pub upstream_offline: std::sync::atomic::AtomicBool,
+    /// Upstream objects by SHA-256 besides the fixture asset.
+    pub upstream: Mutex<BTreeMap<String, Vec<u8>>>,
+    /// Advertise aq-git's verified candidate exchange (Git LFS L9b); its Git
+    /// HTTP routes are then served by the test's own scripted socket.
+    pub source_exchange: std::sync::atomic::AtomicBool,
+}
+
+/// The refusal aq-git 0.2.0 gives an operation it does not register.
+fn return_unsupported() -> Value {
+    json!({"refused":{"code":"unsupported_feature","message":"operation is not implemented or enabled",
+        "details":null,"retry":"manual"}})
+>>>>>>> refs/remotes/central/main
 }
 
 pub fn lfs_fixture_bytes() -> Vec<u8> {
@@ -219,38 +252,135 @@ pub fn lfs_range(bare: &Path, base: &str, head: &str) -> Option<BTreeMap<String,
 }
 
 impl LfsPeer {
-    fn answer(&self, request: &Value) -> (Value, Option<Vec<u8>>) {
+    /// Verified central bytes of `sha` in `repo`, else (upstream online) the
+    /// upstream copy; the cause when neither serves.
+    fn central(&self, repo: &str, sha: &str, upstream: bool) -> Result<Vec<u8>, &'static str> {
+        if self.denied.lock().unwrap().contains(sha) {
+            return Err("denied");
+        }
+        if let Some(bytes) = self.store.lock().unwrap().get(&(repo.into(), sha.into())) {
+            return if Digest::of(bytes).as_str() == sha {
+                Ok(bytes.clone())
+            } else {
+                Err("corrupt")
+            };
+        }
+        if !upstream || self.upstream_offline.load(Ordering::SeqCst) {
+            return Err("missing");
+        }
+        let fixture = lfs_fixture_bytes();
+        if Digest::of(&fixture).as_str() == sha {
+            return Ok(fixture);
+        }
+        self.upstream
+            .lock()
+            .unwrap()
+            .get(sha)
+            .cloned()
+            .ok_or("missing")
+    }
+
+    /// Why a range object is not verified centrally, if it is not.
+    pub fn coverage_cause(&self, repo: &str, sha: &str) -> Option<&'static str> {
+        self.central(repo, sha, false).err()
+    }
+
+    fn generation_refused(&self) -> Option<Value> {
+        self.wrong_generation.load(Ordering::SeqCst).then(|| {
+            json!({"refused":{"code":"binding_generation_mismatch","message":"the repository binding changed","details":{},"retry":"refresh_inputs"}})
+        })
+    }
+
+    fn answer(
+        &self,
+        request: &Value,
+        root: &Path,
+        manifests: &BTreeMap<String, Vec<u8>>,
+    ) -> (Value, Option<Vec<u8>>) {
+        if let Some(refused) = self.generation_refused() {
+            return (refused, None);
+        }
         let params = &request["params"];
+        let repo = request["repository_id"].as_str().unwrap().to_owned();
+        let fault = *self.fault.lock().unwrap();
+        let upstream = fault.filter(|f| matches!(*f, "missing" | "denied" | "corrupt"));
+        let fixture = lfs_fixture_bytes();
+        let fixture_digest = aq_admission::Digest::of(&fixture);
+        if let Some(checkpoint) = params.get("checkpoint") {
+            // A retained range read: only an object of that exact range, and
+            // only from verified central custody.
+            assert_eq!(request["operation"], "source.lfs_object");
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            let bare = root.join("git-http-repositories").join(&repo);
+            let sha = params["sha256"].as_str().unwrap();
+            let range = lfs_range(
+                &bare,
+                checkpoint["base"].as_str().unwrap(),
+                checkpoint["head"].as_str().unwrap(),
+            );
+            if range.as_ref().and_then(|r| r.get(sha)) != params["size"].as_u64().as_ref() {
+                return (
+                    json!({"refused":{"code":"not_found","message":"object outside the range","details":{},"retry":"manual"}}),
+                    None,
+                );
+            }
+            let header = json!({"checkpoint":checkpoint,"sha256":sha,"size":params["size"]});
+            return match self.central(&repo, sha, false) {
+                Ok(bytes) => (header, Some(bytes)),
+                Err(cause) => {
+                    let mut header = header;
+                    header["failure"] = json!(cause);
+                    (header, None)
+                }
+            };
+        }
         let descriptor = &params["descriptor"];
         assert_eq!(descriptor["repository_id"], request["repository_id"]);
         assert_eq!(
             descriptor["binding_generation"],
             request["expected_binding_generation"]
         );
-        let fault = *self.fault.lock().unwrap();
-        let upstream = fault.filter(|f| matches!(*f, "missing" | "denied" | "corrupt"));
-        let mut data = lfs_fixture_bytes();
-        let digest = aq_admission::Digest::of(&data);
-        let size = data.len();
         if request["operation"] == "source.lfs_check" {
-            let failure = upstream.map(|cause| json!({"sha256":digest,"size":size,"cause":cause}));
+            let failure = upstream
+                .map(|cause| json!({"sha256":fixture_digest,"size":fixture.len(),"cause":cause}))
+                .or_else(|| {
+                    let bytes = manifests.get(descriptor["manifest_sha256"].as_str()?)?;
+                    let manifest: Value = serde_json::from_slice(bytes).ok()?;
+                    let mut seen = std::collections::BTreeSet::new();
+                    manifest["entries"].as_array()?.iter().find_map(|e| {
+                        let sha = e["sha256"].as_str()?;
+                        // Each distinct object is verified once.
+                        if !seen.insert(sha.to_owned()) {
+                            return None;
+                        }
+                        let cause = self.central(&repo, sha, true).err()?;
+                        Some(json!({"sha256":sha,"size":e["size"],"cause":cause}))
+                    })
+                });
             return (
                 json!({"descriptor":descriptor,"available":failure.is_none(),"failure":failure}),
                 None,
             );
         }
         self.reads.fetch_add(1, Ordering::SeqCst);
-        assert_eq!(params["sha256"], json!(digest));
-        assert_eq!(params["size"], size);
-        let response =
-            json!({"descriptor":descriptor,"sha256":digest,"size":size,"failure":upstream});
+        let sha = params["sha256"].as_str().unwrap();
+        let size = params["size"].as_u64().unwrap();
+        let (mut data, failure) = match upstream {
+            Some(cause) => (fixture, Some(cause)),
+            None => match self.central(&repo, sha, true) {
+                Ok(bytes) => (bytes, None),
+                Err(cause) => (Vec::new(), Some(cause)),
+            },
+        };
+        let response = json!({"descriptor":descriptor,"sha256":sha,"size":size,"failure":failure});
+        let len = data.len();
         match fault {
-            Some("interrupted") => data.truncate(size / 2),
-            Some("changed") => data[size - 1] ^= 1,
+            Some("interrupted") => data.truncate(len / 2),
+            Some("changed") => data[len - 1] ^= 1,
             Some("overlong") => data.push(0),
             _ => {}
         }
-        (response, upstream.is_none().then_some(data))
+        (response, failure.is_none().then_some(data))
     }
 }
 impl Drop for Case {
@@ -261,6 +391,26 @@ impl Drop for Case {
     }
 }
 impl Case {
+    pub async fn retain_fixture_child(&self, project: Uuid, repo: Uuid, commit: &str) {
+        let handle = Uuid::new_v4();
+        self.source_pins
+            .lock()
+            .unwrap()
+            .insert(handle, commit.to_owned());
+        sqlx::query(
+            "INSERT INTO profiled_main_syncs (project_id,repository_id,binding_generation,
+            reference,retention_handle,head,synced_at_ms,recorded_at_ms)
+            VALUES ($1,$2,1,'refs/heads/main',$3,$4,1,1)",
+        )
+        .bind(project)
+        .bind(repo)
+        .bind(handle)
+        .bind(commit)
+        .execute(&self.env.env.pool)
+        .await
+        .unwrap();
+    }
+
     pub async fn pin_source(&mut self, commit: String) -> Uuid {
         let handle = Uuid::new_v4();
         self.source_pins
@@ -392,6 +542,8 @@ async fn setup_with(
     let updated = node.clone();
     let edges = Arc::new(std::sync::Mutex::new(Vec::new()));
     let added = edges.clone();
+    let blockers = Arc::new(std::sync::Mutex::new(Vec::<(Uuid, &'static str)>::new()));
+    let peer_blockers = blockers.clone();
     let mutations = axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
         let mut node = updated.clone();
         let op = &body["operations"][0];
@@ -411,6 +563,7 @@ async fn setup_with(
         std::future::ready(([("X-AQ-Graph-API-Version", "1")], axum::Json(result)))
     });
     let app = axum::Router::new().fallback(axum::routing::get(move |uri: axum::http::Uri| {
+        let listed_blockers = peer_blockers.lock().unwrap().clone();
         let mut node = node.clone();
         let other = other.clone();
         node["metadata"] = peer_metadata.lock().unwrap().clone();
@@ -535,14 +688,43 @@ async fn setup_with(
                     _ => json!({}),
                 };
                 let truncated = !omitted.as_object().unwrap().is_empty();
-                json!({"node":node,"nodes":[],"edges":[],"pinned_revisions":[],"truncated":truncated,"omitted_relationships":omitted})
+                let mut nodes = Vec::new();
+                let mut edges = Vec::new();
+                for (id, state) in &listed_blockers {
+                    let mut blocker = node.clone();
+                    blocker["id"] = json!(id);
+                    blocker["title"] = json!("Blocking child task");
+                    blocker["task_state"] = json!(state);
+                    blocker["metadata"] = json!({});
+                    nodes.push(blocker);
+                    edges.push(json!({"id":Uuid::new_v5(id, b"aq.test.blocks"),"workspace_id":workspace,
+                        "source":id,"target":task,"edge_type":"blocks","source_revision":null,
+                        "target_revision":null,"version":1,"deleted":false,
+                        "created_at":"2026-01-01T00:00:00Z","description":null}));
+                }
+                json!({"node":node,"nodes":nodes,"edges":edges,"pinned_revisions":[],"truncated":truncated,"omitted_relationships":omitted})
             } else {
                 json!({"items":[],"next_cursor":null})
             };
             ([("X-AQ-Graph-API-Version", "1")], axum::Json(value))
         }
     }));
-    let app = app.route("/v1/workspaces/{workspace}/mutations", mutations);
+    let cross_edges = edges.clone();
+    let cross = axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+        let edge = json!({"id":body["operation_id"],"source":body["change"]["blocker_id"],
+            "target":body["task_id"],"edge_type":"blocks"});
+        cross_edges.lock().unwrap().push(edge);
+        std::future::ready((
+            [("X-AQ-Graph-API-Version", "1")],
+            axum::Json(json!({"edge_id":body["operation_id"],"version":"2"})),
+        ))
+    });
+    let app = app
+        .route("/v1/workspaces/{workspace}/mutations", mutations)
+        .route(
+            "/v1/workspaces/{workspace}/cross-project-dependencies",
+            cross,
+        );
     tasks.push(tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     }));
@@ -604,6 +786,11 @@ async fn setup_with(
             capabilities.push(capability.clone());
             env.input.node.harnesses[0].capabilities.push(capability);
         }
+        // A worker with node Git also starts repair tasks on a leased branch (P9).
+        capabilities.push(aq_session_protocol::Capability {
+            id: aq_admission::Text::new("leased_branch_v1").unwrap(),
+            version: 1,
+        });
         sqlx::query("UPDATE intelligence_node_snapshots SET snapshot=$2 WHERE node_id=$1")
             .bind(env.env.node)
             .bind(serde_json::to_value(&env.input.node).unwrap())
@@ -842,8 +1029,14 @@ async fn setup_with(
                 .await.expect("resume final publication inspection").unwrap().forget();
         }
         let mut raw = None;
+        let requested_repo = r["repository_id"].as_str().and_then(|v| Uuid::parse_str(v).ok());
+        let child_repo = requested_repo.filter(|repo| *repo != repository
+            && inventories.lock().unwrap().keys().any(|(id,_)| id == repo));
         let result=match r["operation"].as_str().unwrap(){
-            "repo.show"=>json!({"repository_id":repository,"binding_generation":1,"identity":"synthetic-native-repository","mode":"central","object_format":"sha1"}),
+            "capabilities" if lfs.source_exchange.load(Ordering::SeqCst) =>
+                json!({"git":{"lfs":{"source_exchange":"verified_range_v1"}}}),
+            "capabilities" => json!({}),
+            "repo.show"=>json!({"repository_id":child_repo.unwrap_or(repository),"binding_generation":1,"identity":"synthetic-native-repository","mode":"central","object_format":"sha1"}),
             "repo.retain_ref"=>json!({"ref":r["params"]["ref"],"head":{"algorithm":"sha1","hex":"a".repeat(40)},"retention_handle":handle,"synced_at_ms":export_clock.load(Ordering::SeqCst)}),
             "repo.observation"=>{let at=export_clock.load(Ordering::SeqCst);json!({"observation_id":Uuid::new_v4(),"started_at_ms":at-1,"completed_at_ms":at,"binding_generation":1,"covered_refs":["refs/heads/main"],"last_refresh_error":null,"refs":{"refs/heads/main":"a".repeat(40)}})},
             "inspect" if export_mode.load(Ordering::SeqCst) == GIT_BUSY_AFTER_EXPORT
@@ -859,7 +1052,8 @@ async fn setup_with(
                 json!({"descriptor":descriptor,"offset":offset,"bytes":bytes.get(offset..(offset+count).min(bytes.len())).unwrap_or_default()})
             },
             "source.lfs_check" | "source.lfs_object" => {
-                let (reply, object) = lfs.answer(&r);
+                let manifests = manifests.lock().unwrap().clone();
+                let (reply, object) = lfs.answer(&r, &root, &manifests);
                 raw = object;
                 reply
             }
@@ -887,10 +1081,20 @@ async fn setup_with(
                 }
                 reply
             },
+            "repo.retain_commit" if child_repo.is_some() => {
+                let id: Uuid = serde_json::from_value(r["operation_id"].clone()).unwrap();
+                let commit = r["params"]["commit"].clone();
+                let historical: Uuid = serde_json::from_value(r["params"]["retention_handle"].clone()).unwrap();
+                let mut pins = pins.lock().unwrap();
+                assert_eq!(pins.get(&historical).map(String::as_str),commit["hex"].as_str());
+                pins.insert(id,commit["hex"].as_str().unwrap().into());
+                json!({"repository_id":child_repo,"repository_identity":"synthetic-native-repository",
+                    "binding_generation":1,"retention_handle":id,"commit":commit})
+            },
             "retention.inspect" if fail_inspection => json!({"refused":{"code":"overloaded",
                 "message":"private peer reply detail","details":{},"retry":"safe_same_operation"}}),
             "retention.inspect" if refused_handle => json!({"refused":{"code":"unavailable","message":"private peer reply detail","retry":"same_operation"}}),
-            "retention.inspect"=>{let id=r["params"]["handle_id"].as_str().unwrap();if let Some(oid)=id.parse::<Uuid>().ok().and_then(|id| pins.lock().unwrap().get(&id).cloned()){json!({"version":1,"id":id,"repository_id":repository,"binding_generation":1,"generation":1,"state":"active","refs":[{"name":"refs/aq-git/checkpoints/synthetic","oid":oid}],"release_operation":null,"release_reason":null})}else if let Some((true,oid))=retained.lock().unwrap().get(id).cloned(){json!({"version":1,"id":id,"repository_id":repository,"binding_generation":1,"generation":1,"state":"active","refs":[{"name":format!("refs/aq-git/candidates/{id}/prefix/0"),"oid":oid}],"release_operation":null,"release_reason":null})}else{let oid=retained.lock().unwrap().get(id).map_or_else(||"a".repeat(40),|(_,oid)|oid.clone());json!({"version":1,"id":id,"repository_id":repository,"binding_generation":1,"generation":1,"resource":"transfer","refs":[{"name":format!("refs/aq-git/transfers/{id}"),"oid":oid}],"state":"active","dependencies":[],"release_operation":null,"release_reason":null})}},
+            "retention.inspect"=>{let id=r["params"]["handle_id"].as_str().unwrap();if let Some(oid)=id.parse::<Uuid>().ok().and_then(|id| pins.lock().unwrap().get(&id).cloned()){json!({"version":1,"id":id,"repository_id":child_repo.unwrap_or(repository),"binding_generation":1,"generation":1,"state":"active","refs":[{"name":"refs/aq-git/checkpoints/synthetic","oid":oid}],"release_operation":null,"release_reason":null})}else if let Some((true,oid))=retained.lock().unwrap().get(id).cloned(){json!({"version":1,"id":id,"repository_id":child_repo.unwrap_or(repository),"binding_generation":1,"generation":1,"state":"active","refs":[{"name":format!("refs/aq-git/candidates/{id}/prefix/0"),"oid":oid}],"release_operation":null,"release_reason":null})}else{let oid=retained.lock().unwrap().get(id).map_or_else(||"a".repeat(40),|(_,oid)|oid.clone());json!({"version":1,"id":id,"repository_id":child_repo.unwrap_or(repository),"binding_generation":1,"generation":1,"resource":"transfer","refs":[{"name":format!("refs/aq-git/transfers/{id}"),"oid":oid}],"state":"active","dependencies":[],"release_operation":null,"release_reason":null})}},
             "artifact.export" => {
                 let id = serde_json::from_value(r["operation_id"].clone()).unwrap();
                 if let Some(replay) = journal.begin(id, &r) {
@@ -913,27 +1117,75 @@ async fn setup_with(
             },
             "operation.show" => journal.show(serde_json::from_value(
                 r["params"]["target_operation_id"].clone()).unwrap()),
-            // Spec 0007 S7: the predecessor's saved checkpoint becomes a ready candidate.
-            "candidate.create"=>{let op=r["operation_id"].clone();retained.lock().unwrap().insert(op.as_str().unwrap().to_owned(),(true,HANDOFF_CANDIDATE.to_owned()));json!({"candidate_id":op,"state":"ready","candidate":{"algorithm":"sha1","hex":HANDOFF_CANDIDATE},"clean_prefix":{"algorithm":"sha1","hex":HANDOFF_CANDIDATE},"retention_handle":op,"conflict_step":null,"conflicting_paths":[],"conflict_path_count":0,"conflict_paths_truncated":false})},
             // Spec 0016 §5.1: a branch of the fake git-HTTP repository
             // (`aq_delivery::git_grant::fake`) under this root, if it serves one.
             "ref.show"=>{let bare=root.join("git-http-repositories").join(r["repository_id"].as_str().unwrap());let out=std::process::Command::new("git").arg("-C").arg(&bare).args(["rev-parse","--verify","-q"]).arg(format!("{}^{{commit}}",r["params"]["ref"].as_str().unwrap())).output().unwrap();let hex=String::from_utf8(out.stdout).unwrap();let oid=out.status.success().then(||json!({"algorithm":"sha1","hex":hex.trim()}));json!({"ref":r["params"]["ref"],"oid":oid})},
-            "source.prepare_return" => {
+            // A returned checkout through the operations aq-git 0.2.0
+            // registers: retain the lease, merge it into main (git-ort-v1),
+            // export and scoped import. The Git HTTP fake moves the ref.
+            "candidate.create" if r["params"]["commit"]["message"] == "Retain returned task" => {
+                lfs.return_operations.lock().unwrap().push(r.clone());
+                if let Some((name, oid)) = lfs.push_during_return.lock().unwrap().take() {
+                    let bare = root.join("git-http-repositories").join(r["repository_id"].as_str().unwrap());
+                    assert!(std::process::Command::new("git").arg("-C").arg(&bare)
+                        .args(["update-ref", &name, &oid]).status().unwrap().success());
+                }
+                let base = r["params"]["base"].clone();
+                assert_eq!(r["params"]["sources"], json!([]));
+                json!({"candidate_id":r["operation_id"],"state":"ready","candidate":base,"clean_prefix":base,
+                    "retention_handle":r["operation_id"],"conflict_step":null,"conflicting_paths":[],
+                    "conflict_path_count":0,"conflict_paths_truncated":false,"merge_profile":"git-ort-v1"})
+            }
+            "candidate.create" if r["params"]["merge_profile"] == "git-ort-v1"
+                && r["params"]["commit"]["message"].as_str().is_some_and(|m| m.starts_with("Merge main into aq/")) => {
+                lfs.return_operations.lock().unwrap().push(r.clone());
+                if lfs.refuse_returns.load(Ordering::SeqCst) {
+                    return_unsupported()
+                } else {
                 let p = &r["params"];
-                let lease = p["lease"]["hex"].as_str().unwrap();
-                let main = p["main"]["hex"].as_str().unwrap();
+                let main = p["base"]["hex"].as_str().unwrap();
+                let lease = p["sources"][0]["oid"]["hex"].as_str().unwrap();
                 let known = lfs.return_heads.lock().unwrap().get(&(lease.into(), main.into())).cloned();
                 let Some(head) = known else { panic!("unexpected return checkout {p}") };
-                let bare = root.join("git-http-repositories").join(r["repository_id"].as_str().unwrap());
-                let out = std::process::Command::new("git").arg("-C").arg(&bare)
-                    .args(["rev-parse", p["main_ref"].as_str().unwrap()]).output().unwrap();
-                assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), main);
-                let updated = std::process::Command::new("git").arg("-C").arg(&bare)
-                    .args(["update-ref", p["task_ref"].as_str().unwrap(), &head, lease]).status().unwrap();
-                assert!(updated.success());
-                json!({"repository_id":r["repository_id"],"binding_generation":r["expected_binding_generation"],
-                    "inputs":p,"checkout":{"algorithm":"sha1","hex":head}})
+                let common = json!({"candidate_id":r["operation_id"],"retention_handle":r["operation_id"],
+                    "base":p["base"],"sources":p["sources"],"commit":p["commit"],"merge_profile":"git-ort-v1"});
+                let mut reply = common;
+                if head == "conflict" {
+                    reply["state"] = json!("conflicted");
+                    reply["candidate"] = Value::Null;
+                    reply["clean_prefix"] = p["base"].clone();
+                    reply["conflict_step"] = json!(0);
+                    reply["conflicting_paths"] = json!([{"encoding":"hex","value":hex::encode("returned.txt")}]);
+                    reply["conflict_path_count"] = json!(1);
+                    reply["conflict_paths_truncated"] = json!(false);
+                } else {
+                    let oid = json!({"algorithm":"sha1","hex":head});
+                    reply["state"] = json!("ready");
+                    reply["candidate"] = oid.clone();
+                    reply["clean_prefix"] = oid;
+                    reply["conflict_step"] = Value::Null;
+                    reply["conflicting_paths"] = json!([]);
+                    reply["conflict_path_count"] = json!(0);
+                    reply["conflict_paths_truncated"] = json!(false);
+                }
+                reply
+                }
             }
+            "artifact.import" if r["params"]["task_ref"].is_string() => {
+                lfs.return_operations.lock().unwrap().push(r.clone());
+                let p = &r["params"];
+                let staged = root.join("artifacts/incoming").join(p["artifact_handle"].as_str().unwrap());
+                assert!(staged.join("manifest.json").exists() && staged.join("objects.bundle").exists());
+                json!({"operation_id":r["operation_id"],"attempt_id":p["attempt_id"],"base":p["base"],
+                    "source":p["source"],"binding_generation":r["expected_binding_generation"],
+                    "repository_id":r["repository_id"],"retention_state":"active","historical":false})
+            }
+            "retention.release" => {
+                lfs.return_operations.lock().unwrap().push(r.clone());
+                json!({"id":r["params"]["handle_id"],"state":"released"})
+            }
+            // Spec 0007 S7: the predecessor's saved checkpoint becomes a ready candidate.
+            "candidate.create"=>{let op=r["operation_id"].clone();retained.lock().unwrap().insert(op.as_str().unwrap().to_owned(),(true,HANDOFF_CANDIDATE.to_owned()));json!({"candidate_id":op,"state":"ready","candidate":{"algorithm":"sha1","hex":HANDOFF_CANDIDATE},"clean_prefix":{"algorithm":"sha1","hex":HANDOFF_CANDIDATE},"retention_handle":op,"conflict_step":null,"conflicting_paths":[],"conflict_path_count":0,"conflict_paths_truncated":false})},
             "contains" => {
                 let bare = root.join("git-http-repositories").join(r["repository_id"].as_str().unwrap());
                 let status = std::process::Command::new("git").arg("-C").arg(&bare)
@@ -942,6 +1194,10 @@ async fn setup_with(
                     .status().unwrap();
                 assert!(matches!(status.code(), Some(0 | 1)));
                 json!({"contains":status.success(),"semantics":"strict_commit_ancestry_v1"})
+            }
+            "source.lfs_checkpoint" | "source.lfs_checkpoint_put" if lfs.wrong_generation.load(Ordering::SeqCst) => {
+                lfs.requests.lock().unwrap().push(r.clone());
+                lfs.generation_refused().unwrap()
             }
             "source.lfs_checkpoint" | "source.lfs_checkpoint_put" => {
                 use tokio::io::AsyncReadExt as _;
@@ -975,12 +1231,29 @@ async fn setup_with(
                         json!({"checkpoint":checkpoint,"object":p["object"]})
                     }
                     Some(range) => {
+<<<<<<< HEAD
                         let store = lfs.store.lock().unwrap();
                         let objects: Vec<Value> = range.iter().map(|(sha, size)| json!({"sha256":sha,"size":size})).collect();
                         let missing: Vec<Value> = range.iter()
                             .filter(|(sha, _)| !store.contains_key(&(repo.clone(), (*sha).clone())))
                             .map(|(sha, size)| json!({"sha256":sha,"size":size})).collect();
                         json!({"checkpoint":checkpoint,"missing":missing,"objects":objects})
+=======
+                        let objects: Vec<Value> = range.iter().map(|(sha, size)| json!({"sha256":sha,"size":size})).collect();
+                        // The peer verifies every central copy: an absent one is
+                        // missing, a mismatching one corrupt, an unreadable one denied.
+                        let causes: Vec<(&String, &u64, &str)> = range.iter()
+                            .filter_map(|(sha, size)| lfs.coverage_cause(&repo, sha).map(|cause| (sha, size, cause)))
+                            .collect();
+                        let missing: Vec<Value> = causes.iter().map(|(sha, size, _)| json!({"sha256":sha,"size":size})).collect();
+                        let failures: Vec<Value> = causes.iter().filter(|(_, _, cause)| *cause != "missing")
+                            .map(|(sha, size, cause)| json!({"sha256":sha,"size":size,"cause":cause})).collect();
+                        let mut reply = json!({"checkpoint":checkpoint,"missing":missing,"objects":objects});
+                        if !failures.is_empty() {
+                            reply["failures"] = json!(failures);
+                        }
+                        reply
+>>>>>>> refs/remotes/central/main
                     }
                 }
             }
@@ -1064,6 +1337,7 @@ async fn setup_with(
         export_journal,
         source_pins,
         source_inventories,
+        blockers,
         lfs_manifests,
         lfs_peer,
         second_task,
