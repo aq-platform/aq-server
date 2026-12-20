@@ -617,6 +617,10 @@ async fn documented_request_shapes_pass_the_command_dispatcher() {
         ),
         (json!({"service":"mysql"}), "unknown variant `mysql`"),
         (
+            json!({"service":"postgres","padding":"x".repeat(5000)}),
+            "length limit",
+        ),
+        (
             json!({"workspace":[]}),
             "workspace must name distinct projects",
         ),
