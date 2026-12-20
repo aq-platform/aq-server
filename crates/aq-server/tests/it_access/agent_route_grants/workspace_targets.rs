@@ -672,6 +672,38 @@ async fn documented_request_shapes_pass_the_command_dispatcher() {
         );
     }
 
+    // Malformed envelopes also retain an operation ID supplied only in params.
+    let operation_id = Uuid::new_v4();
+    let params = json!({"operation_id":operation_id,"service":"postgres"});
+    let malformed = json!({"params":params,"unexpected":true});
+    let (status, refusal) = structured(&e, route, &malformed).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refusal}");
+    assert_eq!(refusal["code"], "invalid_request");
+    assert!(
+        refusal["message"]
+            .as_str()
+            .unwrap()
+            .contains("unknown field `unexpected`"),
+        "{refusal}"
+    );
+    let (_, receipt) = structured(
+        &e,
+        "/api/v1/commands/operation.show",
+        &json!({"params":{"operation_id":operation_id}}),
+    )
+    .await;
+    assert_eq!(receipt["refusal"], refusal);
+    assert_eq!(structured(&e, route, &malformed).await, (status, refusal));
+    let (status, conflict) = structured(&e, route, &json!({"params":params})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+    assert!(
+        conflict["message"]
+            .as_str()
+            .unwrap()
+            .contains("operation ID already used"),
+        "{conflict}"
+    );
+
     // Before this fix, outer + params operation IDs could retain a refusal.
     // Keep the original params digest so those receipts still replay exactly.
     let operation_id = Uuid::new_v4();

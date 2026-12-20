@@ -70,7 +70,12 @@ impl Operation {
     }
 
     pub(crate) fn malformed(attempt: Uuid, payload: Value) -> Option<Self> {
-        let id = payload.get("operation_id")?.as_str()?.parse().ok()?;
+        let id = payload
+            .get("operation_id")
+            .or_else(|| payload.get("params")?.get("operation_id"))?
+            .as_str()?
+            .parse()
+            .ok()?;
         Some(Self::from_payload(attempt, id, payload, "malformed:"))
     }
 
