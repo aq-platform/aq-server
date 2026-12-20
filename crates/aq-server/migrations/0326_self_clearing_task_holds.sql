@@ -95,4 +95,4 @@ BEGIN
  END IF;
  RETURN NULL;
 END $$;
-UPDATE meta SET value='321' WHERE key='state_format_version';
+UPDATE meta SET value='326' WHERE key='state_format_version';

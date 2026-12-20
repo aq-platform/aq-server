@@ -17,7 +17,7 @@ use uuid::Uuid;
 /// First format with owner gates independent of the attempt's claim.
 pub const OWNER_HOLDS_FORMAT: u32 = 268;
 /// First format whose holds record what ends them (`task_holds.ends_on`).
-pub const SELF_CLEARING_FORMAT: u32 = 321;
+pub const SELF_CLEARING_FORMAT: u32 = 326;
 
 async fn format(conn: &mut PgConnection) -> Result<u32, Error> {
     let v: String = sqlx::query_scalar("SELECT value FROM meta WHERE key='state_format_version'")
