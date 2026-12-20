@@ -92,13 +92,23 @@ An accepted request answers 202 with the operation. Its `state` becomes:
 | --- | --- | --- |
 | `succeeded` | | done; for a deploy the new commit answers its health check |
 | `failed` | `build_failed`, `migration_failed` | nothing changed: the old build still runs |
-| `failed` | `activation_failed` | a restart step failed, or the receipt named another commit |
-| `failed` | `rollback_failed` | the rollback did not restore a healthy server: **the host needs the owner** |
+| `failed` | `activation_failed`, `health_check_failed` | a step failed; after a deploy rollback the target may still be healthy (see detail); also used for restart failures or a receipt naming another commit |
+| `failed` | `rollback_failed` | neither the previous nor target release passed readiness after rollback: **the host needs the owner** |
 | `rolled_back` | `health_check_failed` or `activation_failed` | the new build was not healthy in time; the previous build runs again |
 | `timed_out` | `host_timeout` | no receipt before the deadline (the host is down or stuck); an unclaimed request is withdrawn |
 
 On every outcome the server sends the global supervisor a notice to relay in
 the owner chat.
+
+If the activation adapter exits unsuccessfully after switching the server,
+host control probes readiness for the exact target revision. A healthy target
+makes activation succeed, including re-entry that hits the adapter's old-image
+guard. A recorded supervisor rollout failure still fails activation even when
+the server is healthy. After rollback, readiness is checked even if the
+rollback command exits unsuccessfully; command exit status alone does not
+establish which release is healthy. The server settles from this host receipt,
+so install the updated `aq-host-control` binary and restart its host service
+to use these checks. The host-local `release.py` adapter is maintained separately.
 
 ## Host setup
 

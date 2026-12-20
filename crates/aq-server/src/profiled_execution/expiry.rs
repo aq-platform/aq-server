@@ -246,6 +246,7 @@ async fn run_housekeeping(state: AppState, mut stop: watch::Receiver<bool>) {
     let mut sweep = Sweep::default();
     let mut rework = ReworkSweep::default();
     let mut closures = ClosureSweep::default();
+    let mut stopped = super::stopped_settlement::Sweep::default();
     let mut graph_completion = None;
     let mut completed_facts = None;
     let mut terminations = crate::agent_access::human::task_termination::Sweep::default();
@@ -343,6 +344,19 @@ async fn run_housekeeping(state: AppState, mut stop: watch::Receiver<bool>) {
                         settled = progress.closed,
                         refused = progress.refused,
                         "launch closure settlement sweep"
+                    );
+                }
+                SweepOutcome::Incomplete => {}
+            }
+            // A stopped attempt whose worker freed its slot without a result.
+            match run_sweep(&mut stop, stopped.tick(&state)).await {
+                SweepOutcome::Stopped => return,
+                SweepOutcome::Complete(progress) => {
+                    tracing::debug!(
+                        inspected = progress.inspected,
+                        settled = progress.closed,
+                        refused = progress.refused,
+                        "stopped attempt settlement sweep"
                     );
                 }
                 SweepOutcome::Incomplete => {}
