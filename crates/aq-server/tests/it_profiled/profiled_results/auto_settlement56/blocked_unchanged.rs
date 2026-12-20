@@ -207,12 +207,30 @@ async fn a_result_with_no_agent_turn_needs_no_source() {
     }
 }
 
+/// Whether the attempt's git grant still accepts a push.
+async fn grant_live(f: &Fixture, report: &ResultReport) -> bool {
+    let pool = f.db.pool().await;
+    let attempt = report.binding.attempt_id;
+    let node: Uuid =
+        sqlx::query_scalar("SELECT node_id FROM execution_attempts WHERE attempt_id=$1")
+            .bind(attempt)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    aq_delivery::git_grant::live(&pool, attempt, node)
+        .await
+        .unwrap()
+        .is_some()
+}
+
 #[tokio::test]
 async fn a_reported_change_missing_from_the_branch_holds_until_the_push_arrives() {
     for (outcome, word, _) in outcomes() {
         let (f, report, served) =
             Box::pin(with_context(outcome, &CHANGED.replace("{}", word), None)).await;
         let task_ref = served.task_ref.clone();
+        // A recorded result closes the grant, until a push is found owed.
+        assert!(!grant_live(&f, &report).await);
         for _ in 0..2 {
             let facts = pass(&f, &report).await;
             assert!(!facts.source_retained && facts.effects_quiescent);
@@ -228,16 +246,33 @@ async fn a_reported_change_missing_from_the_branch_holds_until_the_push_arrives(
         assert_eq!(holds(&f).await, std::slice::from_ref(&owed));
         let words = aq_machine_control::holds::ends_on_words(&owed.1);
         assert!(words.contains("moves from absent"), "{words}");
-        assert_ne!(
+        // The code a retry recovers through custody (task_execution).
+        assert_eq!(
             admission::assess_task(&f.state, f.selection.lineage.task_id, NOW)
                 .await
                 .unwrap(),
-            admission::Assessment::Fresh
+            admission::Assessment::Blocked("replacement_source_retention_unknown")
         );
+        // Supervisors act on it: nothing reaches the owner's needs-you list.
+        let questions: (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM human_decision_requests WHERE state='pending'),
+                    (SELECT count(*) FROM question_decisions WHERE task_id=$1)",
+        )
+        .bind(f.selection.lineage.task_id)
+        .fetch_one(&f.db.pool().await)
+        .await
+        .unwrap();
+        assert_eq!(questions, (0, 0));
+        // The owed push may still land after the report.
+        assert!(grant_live(&f, &report).await);
         // The push arrives: the next pass retains the source and ends the hold.
         *served.at.lock().unwrap() = Some("4".repeat(40));
         let facts = pass(&f, &report).await;
         assert!(facts.source_retained && facts.changed);
+        assert!(
+            !grant_live(&f, &report).await,
+            "custody settled, grant closed"
+        );
         let ended = holds(&f).await;
         assert_eq!(ended.len(), 1);
         assert_eq!(ended[0].2.as_deref(), Some("ended"));
@@ -267,4 +302,26 @@ async fn an_unreadable_branch_changes_nothing_and_is_read_again() {
     assert!(holds(&f).await.is_empty());
     f.state.source_retention = Some(working);
     retained_in_one_pass(&f, &report, &served).await;
+}
+
+#[tokio::test]
+async fn a_retry_gives_up_the_owed_push_and_reruns_from_the_last_pushed_head() {
+    let (f, report, served) = Box::pin(with_context(
+        ProcessOutcome::Failed,
+        &CHANGED.replace("{}", "blocked"),
+        None,
+    ))
+    .await;
+    assert!(!pass(&f, &report).await.source_retained);
+    assert_eq!(holds(&f).await[0].0, "source_push_owed");
+    let task = f.selection.lineage.task_id;
+    settlement::recover_held_for_retry(&f.state, task)
+        .await
+        .unwrap();
+    let kept = retention(&f, &report).await;
+    assert_eq!(kept["kind"], "retained");
+    let ended = holds(&f).await;
+    assert_eq!(ended[0].2.as_deref(), Some("ended"));
+    assert!(!grant_live(&f, &report).await);
+    assert_eq!(*served.calls.lock().unwrap(), 2);
 }

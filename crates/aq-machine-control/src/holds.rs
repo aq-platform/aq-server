@@ -395,7 +395,7 @@ fn stuck(code: &str) -> bool {
 pub fn comment_body(code: &str) -> String {
     let next = match (stuck(code), setting_of(code)) {
         _ if INPUT_HOLDS.contains(&code) => format!("It is offered again when {}. {}", INPUT_WORDS, "An owner retry with an explicit reason also releases the quarantine once safe replacement is possible."),
-        _ if code == SOURCE_PUSH_OWED => "It is offered again when its task branch moves (the owed push arrives), or after an owner retry.".into(),
+        _ if code == SOURCE_PUSH_OWED => "It is offered again when its task branch moves (the owed push arrives). A supervisor's remedy: retry the task to re-run it from its last pushed head.".into(),
         _ if code == NEVER_GRANTED => format!("It is offered again when a node's boot or worker build changes, or when {}. An owner retry also releases it.", INPUT_WORDS),
         (true, _) => "AQ keeps offering it; an owner can retire the task.".into(),
         (_, Some(setting)) => format!("It is offered again when Setting {setting} changes, or after an owner retry, which starts its budget again."),
@@ -679,8 +679,27 @@ pub async fn push_owed(
 /// Ends `task`'s [`SOURCE_PUSH_OWED`] hold, in the caller's transaction: its branch moved.
 pub async fn push_arrived(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    at: (Uuid, Uuid),
+    now: DateTime<Utc>,
+) -> Result<bool, Error> {
+    end_push_owed(tx, at, now, "its task branch moved").await
+}
+
+/// Ends `task`'s [`SOURCE_PUSH_OWED`] hold, in the caller's transaction: a retry gave up the
+/// owed push and re-runs the task from its last pushed head.
+pub async fn push_given_up(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    at: (Uuid, Uuid),
+    now: DateTime<Utc>,
+) -> Result<bool, Error> {
+    end_push_owed(tx, at, now, "a retry re-runs it from its last pushed head").await
+}
+
+async fn end_push_owed(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     (project, task): (Uuid, Uuid),
     now: DateTime<Utc>,
+    because: &str,
 ) -> Result<bool, Error> {
     let ended: Option<Uuid> = sqlx::query_scalar(
         "UPDATE task_holds SET cleared_at=$3,cleared_by='ended' \
@@ -695,7 +714,7 @@ pub async fn push_arrived(
         return Ok(false);
     };
     let body = format!(
-        "AQ: this task's hold ended: {} (hold reason: {SOURCE_PUSH_OWED}), because its task branch moved.",
+        "AQ: this task's hold ended: {} (hold reason: {SOURCE_PUSH_OWED}), because {because}.",
         phrase(SOURCE_PUSH_OWED)
     );
     let id = Uuid::new_v5(&task, format!("aq.hold-ended/{comment}").as_bytes());

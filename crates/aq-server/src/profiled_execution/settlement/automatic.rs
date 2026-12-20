@@ -412,7 +412,7 @@ pub(crate) async fn refresh_stopped_facts_locked(
     let attempt = r.report.binding.attempt_id;
     let mut hot = lock_hot_state(tx, attempt).await.map_err(db)?;
     let mut changed =
-        retain_replacement_source_locked(tx, git(state).as_ref(), r, &mut hot).await?;
+        retain_replacement_source_locked(tx, git(state).as_ref(), r, &mut hot, false).await?;
     // An unreadable effect ledger leaves the effects unknown without undoing
     // the retained source: its reads run under their own savepoint.
     if !matches!(hot.effects, Effects::Quiescent { .. }) {
@@ -593,7 +593,8 @@ async fn replacement_facts(
         return Ok((facts, gap));
     }
     let mut changed =
-        retain_replacement_source_locked(&mut tx, git(state).as_ref(), &r, &mut hot).await?;
+        retain_replacement_source_locked(&mut tx, git(state).as_ref(), &r, &mut hot, owner_retry)
+            .await?;
     changed |= settle_replacement_effects_locked(&mut tx, &r, &mut hot).await?;
     let facts = save_facts(&mut tx, &r, &hot, changed).await?;
     // Only a checkpoint retry reports which replacement proof is still missing.
@@ -635,6 +636,7 @@ async fn retain_replacement_source_locked(
     git: Option<&SocketGit>,
     r: &results::RecordedResult,
     hot: &mut HotState,
+    retry: bool,
 ) -> Result<bool> {
     let attempt = r.report.binding.attempt_id;
     let report_id = r.report.report_id;
@@ -689,7 +691,7 @@ async fn retain_replacement_source_locked(
     }
     match git {
         Some(git) if enrolled && matches!(hot.stop, Stop::Stopped { .. }) => {
-            branch_custody(tx, git, r, hot).await
+            branch_custody(tx, git, r, hot, retry).await
         }
         _ => Ok(false),
     }
@@ -706,6 +708,7 @@ async fn branch_custody(
     git: &SocketGit,
     r: &results::RecordedResult,
     hot: &mut HotState,
+    retry: bool,
 ) -> Result<bool> {
     let (attempt, report_id) = (r.report.binding.attempt_id, r.report.report_id);
     let Some(row) = sqlx::query(
@@ -759,6 +762,12 @@ async fn branch_custody(
     } else if delivered(tx, report_id).await? {
         // A delivered result's custody comes from its merge, not a later push.
         return Ok(false);
+    } else if retry {
+        // A retry gives up the owed push and re-runs from the last pushed head.
+        holds::push_given_up(tx, (project, task), now)
+            .await
+            .map_err(hold_error)?;
+        json!({"ref": task_ref, "head": head, "owed_push_given_up": true})
     } else {
         if holds::push_owed(tx, (project, task, attempt), now)
             .await

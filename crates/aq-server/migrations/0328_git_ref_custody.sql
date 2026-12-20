@@ -12,4 +12,4 @@ ALTER TABLE task_holds DROP CONSTRAINT task_holds_ends_on_check;
 ALTER TABLE task_holds ADD CONSTRAINT task_holds_ends_on_check
   CHECK (ends_on->>'on' IN ('new_attempt','setting','input','fleet_or_input','command','ref_moved'));
 SET LOCAL lock_timeout TO DEFAULT;
-UPDATE meta SET value='355' WHERE key='state_format_version';
+UPDATE meta SET value='328' WHERE key='state_format_version';

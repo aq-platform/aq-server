@@ -70,6 +70,9 @@ fn action(reason: &str) -> &'static str {
         "stall_quarantined" => {
             "Check the stopped attempt, terminal disposition, retained Git head and protected delivery evidence. Reconcile independently delivered work against the task criteria. Keep missing receipts explicit. A new attempt requires an owner decision."
         }
+        "source_push_owed" => {
+            "The attempt reported changes its task branch does not show; the hold ends when the owed push lands. If it will not, retry the task to re-run it from its last pushed head."
+        }
         "stopped_claim" => {
             "Recover stop, source and effect receipts from the original attempt. Verify delivery or the existing disposition before replacing it."
         }
