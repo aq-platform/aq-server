@@ -89,6 +89,10 @@ fn task_and_worker_summary(kind: &str) -> Option<&'static str> {
             "Reopen an unattempted task, or recover a completed task by naming its unretained result and giving a reason"
         }
         "task.reprioritize" => "Set a task's priority (higher runs first)",
+        "task.pause" => {
+            "Pause a task, with a reason: no attempt of it starts until task.resume; a running attempt continues"
+        }
+        "task.resume" => "End a task's pause, with a reason, so AQ offers it again",
         "task.retry" => {
             "Release a settled attempt for replacement; with enqueue=true, explicitly allow delivery after a supervisor dequeue; with fresh, use current source after a changed binding or unpublished delivery, or discard an oversized retained retry patch and resume the published task branch. Local fast-forward recovery supplies the retained patch and original criteria to one integration attempt; result.integration.check records its separate CI receipt"
         }

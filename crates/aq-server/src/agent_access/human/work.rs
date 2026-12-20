@@ -100,12 +100,13 @@ impl TaskWork<'_> {
         h: &mut aq_machine_control::holds::Current,
     ) -> Result<()> {
         let current = self.record.revision;
-        let pinned = aq_profiled_state::replacement_sql::predecessor_project_revision(
-            self.pool,
-            h.attempt_id,
-        )
-        .await
-        .map_err(|_| unavailable())?;
+        let Some(attempt) = h.attempt_id else {
+            return Ok(());
+        };
+        let pinned =
+            aq_profiled_state::replacement_sql::predecessor_project_revision(self.pool, attempt)
+                .await
+                .map_err(|_| unavailable())?;
         if pinned == Some(current) {
             return Ok(());
         }

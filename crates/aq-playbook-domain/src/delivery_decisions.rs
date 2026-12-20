@@ -204,6 +204,10 @@ pub async fn settle(
             };
         }
         "work.complete" => port.complete(result).await?,
+        // A paused task gets no result back until task.resume.
+        "work.return" if aq_machine_control::holds::paused(pool, task).await => {
+            return Ok(refused("task_paused"));
+        }
         "work.return" => {
             port.send_back(result, reason.ok_or(Error::Invalid)?)
                 .await?
@@ -352,10 +356,10 @@ pub async fn expire_hold(
         // A result whose attempt no longer holds the task has nothing to send back.
         "SELECT d.task_id,d.result_id FROM delivery_decisions d \
          WHERE d.decision='held' AND d.decided_at_ms<=$1 AND (d.reason=ANY($2)) IS NOT TRUE
-           AND d.result_id<>ALL($4)
-           AND NOT EXISTS(SELECT FROM task_hold_extensions x WHERE x.result_id=d.result_id AND x.expires_at_ms>$5)
+           AND d.result_id<>ALL($3)
+           AND NOT EXISTS(SELECT FROM task_hold_extensions x WHERE x.result_id=d.result_id AND x.expires_at_ms>$4)
            AND d.reason IS DISTINCT FROM 'not_mergeable'
-           AND NOT EXISTS(SELECT 1 FROM task_holds_current h WHERE h.task_id=d.task_id AND h.reason=ANY($3)) \
+           AND NOT EXISTS(SELECT 1 FROM task_holds_current h WHERE h.task_id=d.task_id AND h.ends_on->>'on'<>'new_attempt') \
            AND NOT EXISTS(SELECT 1 FROM retained_publication_redispatch_requests q WHERE q.report_id=d.result_id) \
            AND NOT EXISTS(\
              SELECT 1 FROM profiled_result_reports r JOIN execution_attempts a ON a.attempt_id=r.attempt_id \
@@ -364,7 +368,6 @@ pub async fn expire_hold(
     )
     .bind(cutoff)
     .bind(&OWNER_GATED_HOLDS[..])
-    .bind(&aq_machine_control::holds::OWNER_GATED_TASK_HOLDS[..])
     .bind(repairing)
     .bind(now_ms)
     .fetch_optional(pool)
@@ -397,12 +400,11 @@ pub async fn expire_hold(
          AND (reason=ANY($3)) IS NOT TRUE AND d.reason IS DISTINCT FROM 'not_mergeable'
          AND NOT EXISTS(SELECT FROM task_hold_extensions x WHERE x.result_id=d.result_id AND x.expires_at_ms>$2)
          AND NOT EXISTS(SELECT 1 FROM retained_publication_redispatch_requests q WHERE q.report_id=d.result_id)
-         AND NOT EXISTS(SELECT 1 FROM task_holds_current h WHERE h.task_id=d.task_id AND h.reason=ANY($4))",
+         AND NOT EXISTS(SELECT 1 FROM task_holds_current h WHERE h.task_id=d.task_id AND h.ends_on->>'on'<>'new_attempt')",
     )
     .bind(result)
     .bind(now_ms)
     .bind(&OWNER_GATED_HOLDS[..])
-    .bind(&aq_machine_control::holds::OWNER_GATED_TASK_HOLDS[..])
     .execute(pool)
     .await?;
     ended.map(|_| None)

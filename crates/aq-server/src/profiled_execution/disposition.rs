@@ -100,9 +100,6 @@ pub mod source_handoff;
 // Facts only: the portable playbook condition owns the ordinary expiry policy.
 pub(crate) const EXPIRY_FACTS: &str = include_str!("disposition_expiry_facts.sql");
 
-/// Task hold codes whose release requires an explicit owner command.
-pub use aq_machine_control::holds::OWNER_GATED_TASK_HOLDS;
-
 /// Expire stopped holds allowed by the playbook condition over current facts.
 /// Returns the tasks released; the same facts are rechecked under disposition locks.
 pub async fn expire(state: &AppState, owner: Uuid, cutoff_ms: i64) -> Result<Vec<Uuid>, AppError> {

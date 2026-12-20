@@ -70,7 +70,7 @@ pub(crate) async fn assess_checkpoint_continuation(
     // Fence scheduling admission while internal fresh/release assessments establish
     // the explicit owner command that ends a gate.
     if !matches!(assessment, Assessment::Blocked(_))
-        && let Some(code) = aq_machine_control::holds::owner_gate(conn, task)
+        && let Some(code) = aq_machine_control::holds::gate(conn, task)
             .await
             .map_err(internal)?
     {
@@ -487,7 +487,7 @@ async fn release_in(
         return Err(AppError::Conflict("replacement predecessor changed".into()));
     }
     if fresh.is_none() && owner_operation.is_none() {
-        if let Some(code) = aq_machine_control::holds::owner_gate(&mut tx, task)
+        if let Some(code) = aq_machine_control::holds::gate(&mut tx, task)
             .await
             .map_err(internal)?
         {

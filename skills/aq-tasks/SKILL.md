@@ -76,6 +76,15 @@ Use the worker result claim for assigned execution work as described in
 retry after a settled attempt, and reopening a task that never had an attempt
 have different preconditions. Inspect each command's live help before use.
 
+## Holds and pauses
+
+Every task hold names what ends it; `task.work` shows it in words. A limit hold
+ends when its Setting changes, a quarantine or the never-granted hold when the
+task gets new input (an edit, a comment by a person or supervisor, an answer) or
+a node's build changes. An owner retry with a reason still ends any of them.
+`task.pause` (with a reason and the task version) holds a task until
+`task.resume`; a running attempt continues, but nothing new starts.
+
 ## Recover an oversized retained retry patch
 
 For a ready task that is routed but receives no attempt, read `task.work` and

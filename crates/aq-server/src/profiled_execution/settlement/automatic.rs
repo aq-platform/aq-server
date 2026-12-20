@@ -1658,7 +1658,7 @@ async fn return_once(state: &AppState, report_id: Uuid, reason: &str) -> Result<
         return Ok(Settled::Stale);
     }
     if expired
-        && aq_machine_control::holds::owner_gate(&mut tx, r.spec.task.task_id)
+        && aq_machine_control::holds::gate(&mut tx, r.spec.task.task_id)
             .await
             .map_err(crate::machine_api::mapped)?
             .is_some()

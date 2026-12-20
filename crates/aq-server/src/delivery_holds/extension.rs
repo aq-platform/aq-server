@@ -64,13 +64,12 @@ pub(super) async fn extend(
         "SELECT d.result_id,d.decided_at_ms,d.reason FROM delivery_decisions d
          JOIN profiled_result_heads r ON r.report_id=d.result_id
          WHERE r.attempt_id=$1 AND d.task_id=$2 AND d.decision='held'
-           AND NOT EXISTS(SELECT FROM task_holds_current h WHERE h.task_id=d.task_id AND h.reason=ANY($3))
+           AND NOT EXISTS(SELECT FROM task_holds_current h WHERE h.task_id=d.task_id AND h.ends_on->>'on'<>'new_attempt')
            AND NOT EXISTS(SELECT FROM retained_publication_redispatch_requests q WHERE q.report_id=d.result_id)
          FOR UPDATE OF d",
     )
     .bind(input.attempt_id)
     .bind(task.task)
-    .bind(&aq_machine_control::holds::OWNER_GATED_TASK_HOLDS[..])
     .fetch_optional(&mut *tx)
     .await
     .map_err(db)?;

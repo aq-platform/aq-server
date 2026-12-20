@@ -27,6 +27,7 @@ mod hibernation;
 mod history_caps;
 #[path = "native_offers/holds.rs"]
 mod holds;
+// Self-repair WS3: holds that end by themselves, and task.pause.
 #[path = "native_offers/launches.rs"]
 mod launches;
 #[path = "native_offers/lost.rs"]
@@ -38,6 +39,8 @@ mod placement;
 mod project_execution;
 #[path = "native_offers/routed.rs"]
 mod routed;
+#[path = "native_offers/self_clearing.rs"]
+mod self_clearing;
 #[path = "native_offers/source_export_pressure.rs"]
 mod source_export_pressure;
 #[path = "native_offers/truncated_context.rs"]

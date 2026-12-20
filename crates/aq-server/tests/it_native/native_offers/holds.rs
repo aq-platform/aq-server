@@ -87,7 +87,7 @@ pub(super) async fn hold_rows(c: &Case, task: Uuid) -> Vec<(String, Uuid, bool, 
     .await
     .unwrap()
 }
-fn offered_tasks(body: &Value) -> Vec<Uuid> {
+pub(super) fn offered_tasks(body: &Value) -> Vec<Uuid> {
     let ControlReply::Poll(page) = decode_reply(&serde_json::to_vec(body).unwrap()).unwrap() else {
         panic!("{body}")
     };
@@ -97,7 +97,7 @@ fn offered_tasks(body: &Value) -> Vec<Uuid> {
 }
 /// A case whose task's only attempt failed (attempt count 1) and was released, unless a budget
 /// holds the task.
-async fn failed_once(max_attempts: Option<u32>) -> (Case, Uuid) {
+pub(super) async fn failed_once(max_attempts: Option<u32>) -> (Case, Uuid) {
     let mut c = setup().await;
     if let Some(n) = max_attempts {
         pin_policy(&mut c, |p| p.max_attempts = n).await;
@@ -485,7 +485,11 @@ pub(super) async fn full_work(c: &Case, task: Uuid) -> Value {
 }
 
 /// The owner's `task.retry` dashboard action on the case's task, with the action's `reason`.
-async fn retry(c: &Case, operation: Uuid, reason: Option<&str>) -> (axum::http::StatusCode, Value) {
+pub(super) async fn retry(
+    c: &Case,
+    operation: Uuid,
+    reason: Option<&str>,
+) -> (axum::http::StatusCode, Value) {
     retry_with(c, operation, reason, false).await
 }
 /// [`retry`], with the payload's `fresh` option when asked for.
@@ -535,7 +539,7 @@ pub(super) async fn owner_actions(c: &mut Case) {
 }
 /// A case whose task's only attempt failed and is held by the budget `code`. Each limit is the
 /// Settings value the attempt's launch pinned.
-async fn budget_held(code: &str) -> (Case, Uuid) {
+pub(super) async fn budget_held(code: &str) -> (Case, Uuid) {
     let mut c = setup().await;
     pin_policy(&mut c, |p| p.max_attempts = 1).await;
     let (status, body) = poll_offered(&c).await;
@@ -1413,7 +1417,7 @@ async fn a_settings_change_preserves_the_concrete_budget_hold_and_owner_override
 }
 
 /// An owner action on the case's task, as the dashboard posts it.
-async fn owner_action(c: &Case, action: Value) -> (axum::http::StatusCode, Value) {
+pub(super) async fn owner_action(c: &Case, action: Value) -> (axum::http::StatusCode, Value) {
     let res = aq_server::build_admin_router(c.env.env.state.clone())
         .oneshot(
             axum::http::Request::post("/api/v1/actions")
@@ -1441,14 +1445,14 @@ async fn wait_on(c: &Case, operation: Uuid) -> (axum::http::StatusCode, Value) {
     )
     .await
 }
-async fn attempts(c: &Case) -> i64 {
+pub(super) async fn attempts(c: &Case) -> i64 {
     sqlx::query_scalar("SELECT count(*) FROM execution_attempts WHERE task_id=$1")
         .bind(c.env.lineage.task_id)
         .fetch_one(&c.env.env.pool)
         .await
         .unwrap()
 }
-async fn holds_claim(c: &Case, attempt: Uuid) -> bool {
+pub(super) async fn holds_claim(c: &Case, attempt: Uuid) -> bool {
     sqlx::query_scalar("SELECT holds_task FROM execution_attempts WHERE attempt_id=$1")
         .bind(attempt)
         .fetch_one(&c.env.env.pool)
@@ -1456,11 +1460,11 @@ async fn holds_claim(c: &Case, attempt: Uuid) -> bool {
         .unwrap()
 }
 /// The node gets a second slot, which polls while the held attempt keeps the first.
-async fn second_slot(c: &Case) {
+pub(super) async fn second_slot(c: &Case) {
     super::node_slots::register(c, 2, None).await;
 }
 /// The second slot's poll is offered nothing.
-async fn nothing_offered(c: &Case) {
+pub(super) async fn nothing_offered(c: &Case) {
     assert!(super::node_slots::poll_slot(c, 2).await.is_empty());
     native_offer::assembled(c).await;
     assert!(super::node_slots::poll_slot(c, 2).await.is_empty());
@@ -1779,7 +1783,11 @@ async fn delivery_retry_case(
     (c, git, attempt, report)
 }
 
-async fn record_delivery_return_settlement(pool: &sqlx::PgPool, predecessor: Uuid, report: Uuid) {
+pub(super) async fn record_delivery_return_settlement(
+    pool: &sqlx::PgPool,
+    predecessor: Uuid,
+    report: Uuid,
+) {
     let mut tx = pool.begin().await.unwrap();
     sqlx::query("SELECT set_config('aq.settlement_owner','aq.settlement-owner.auto.1',true)")
         .execute(&mut *tx)
@@ -2022,9 +2030,15 @@ async fn owner_gates_survive_server_restart_and_worker_reconnect_after_claim_rel
             assert_eq!(status, 200, "{body}");
             assert!(offered_tasks(&body).is_empty(), "{reason}: {body}");
             native_offer::assembled(&c).await;
+            // The poll's first re-check records the Graph version the hold saw.
+            let now = holds::current(&pool, project, task).await.unwrap().unwrap();
             assert_eq!(
-                holds::current(&pool, project, task).await.unwrap().unwrap(),
-                original
+                (now.reason, now.attempt_id, now.held_at),
+                (
+                    original.reason.clone(),
+                    original.attempt_id,
+                    original.held_at
+                )
             );
             let attempts: i64 =
                 sqlx::query_scalar("SELECT count(*) FROM execution_attempts WHERE task_id=$1")
@@ -2052,7 +2066,7 @@ async fn owner_gates_survive_server_restart_and_worker_reconnect_after_claim_rel
             )
             .await
             .unwrap();
-            assert_eq!(holds::owner_gate(&mut conn, task).await.unwrap(), None);
+            assert_eq!(holds::gate(&mut conn, task).await.unwrap(), None);
         }
     }
 }

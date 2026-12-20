@@ -2968,12 +2968,21 @@
             "const": "owner_retry_authorized"
           },
           "attempt_id": {
-            "type": "string",
-            "format": "uuid"
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Null only for a task_held pause recorded before the task's first attempt."
           },
           "status": {
             "type": "string",
             "maxLength": 64
+          },
+          "ends_on": {
+            "type": "string",
+            "maxLength": 1024,
+            "description": "For task_held: what ends the hold, in words (task_holds.ends_on)."
           },
           "message": {
             "type": "string",

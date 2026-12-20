@@ -34,14 +34,18 @@ pub struct Limits {
     pub launch_retry_backoff: LaunchRetryBackoff,
 }
 impl Limits {
-    /// The retry budgets come from the latest attempt's pinned policy when available.
+    /// The retry budgets come from the latest attempt's pinned policy when available, and
+    /// never below the current Setting.
     /// The launch backoff and any absent budget values come from current Settings.
     pub fn of(
         pinned: Option<&aq_profiles::SelectionPolicy>,
         settings: &aq_profiles::roles::SelectionDefaults,
     ) -> Self {
         Self {
-            max_attempts: pinned.map_or(settings.max_attempts, |p| p.max_attempts),
+            // A raised Setting applies to a held lineage at once (its hold ends on the change).
+            max_attempts: pinned.map_or(settings.max_attempts, |p| {
+                p.max_attempts.max(settings.max_attempts)
+            }),
             max_uncharged_continuations: pinned
                 .and_then(|p| p.max_uncharged_continuations)
                 .unwrap_or(settings.max_uncharged_continuations),
@@ -1118,7 +1122,7 @@ mod tests {
         ));
     }
     #[test]
-    fn limits_are_the_pinned_policy_and_else_the_current_settings() {
+    fn limits_are_the_pinned_policy_never_below_the_attempt_setting_and_else_the_settings() {
         let settings = aq_profiles::roles::SelectionDefaults {
             max_attempts: 4,
             max_uncharged_continuations: 9,
@@ -1136,12 +1140,22 @@ mod tests {
             ..Default::default()
         }
         .policy(1, Vec::new());
-        assert_eq!(Limits::of(Some(&pinned), &settings), all(1));
+        // Attempts are never below the current Setting: raising it ends a retry budget hold.
+        let pinned_limits = Limits {
+            max_attempts: 4,
+            ..all(1)
+        };
+        assert_eq!(Limits::of(Some(&pinned), &settings), pinned_limits);
+        let lower = aq_profiles::roles::SelectionDefaults {
+            max_attempts: 1,
+            ..settings.clone()
+        };
+        assert_eq!(Limits::of(Some(&pinned), &lower).max_attempts, 1);
         // A policy pinned before the continuation limit was a Setting.
         pinned.max_uncharged_continuations = None;
         let mixed = Limits {
             max_uncharged_continuations: 9,
-            ..all(1)
+            ..pinned_limits
         };
         assert_eq!(Limits::of(Some(&pinned), &settings), mixed);
     }
