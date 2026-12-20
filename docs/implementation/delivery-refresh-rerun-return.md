@@ -5,9 +5,8 @@ become a hold for a person (a head whose checks already failed) or a return
 the agent could do nothing with. With host catalog 2.14.0 delivery first
 refreshes the branch from main, reruns the failed jobs of an unchanged head
 once, and sends the task back only when landing fails again. Every return
-refreshes the agent's source from main. The full document is
-`~/.local/share/aq-ms1/self-repair/delivery-playbook-S7c.md`; the shipped
-default is `crates/aq-playbook-authoring/defaults/delivery/`.
+refreshes the agent's source from main. The full document is the shipped
+default in `crates/aq-playbook-authoring/defaults/delivery/`.
 
 What the host provides:
 
