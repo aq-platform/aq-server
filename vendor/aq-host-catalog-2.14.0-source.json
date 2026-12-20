@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "source_repository": "aq-playbooks",
-  "source_revision": "358327efcc511a40ae33dcf1d50a9defc7b0e97c",
+  "source_revision": "477d2dc8c428e040b917376040e146242c767643",
   "publication_profile": "Exact AQ host catalog 2.14.0 data bundle (contracts/aq-host-2.14.0 of aq-playbooks branch sr/p35-checks; pin to its main commit after merge). Catalog 2.13.0 with the synchronous pull_request.rerun_checks 1.0.0 and work.read 2.14.0, whose facts add check_runs and checks_log.",
   "catalog_version": "2.14.0",
   "catalog_fingerprint": "sha256:9691b148dbfa2b15d0432869a0b6eefe60e233de5406c1308ae80f59074d2953",
