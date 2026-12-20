@@ -194,15 +194,17 @@ pub async fn install(pool: &PgPool) -> Result<bool> {
         for document in shipped() {
             document.save(&mut tx).await?;
         }
-    } else if !sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT FROM playbook_sources WHERE id=$1)",
+    } else if sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT FROM playbook_sources)
+            AND NOT EXISTS(SELECT FROM playbook_sources WHERE id=$1)",
     )
     .bind(builtin::CHECKS)
     .fetch_one(&mut *tx)
     .await?
     {
-        // `checks` came after the other defaults: an installation that never
-        // had a source of that id gets it once. A deleted one stays deleted.
+        // `checks` came after the other defaults: an installation with
+        // playbooks that never had a source of that id gets it once. A
+        // deleted one stays deleted; one without playbooks stays without.
         checks().save(&mut tx).await?;
     }
     tx.commit().await?;
