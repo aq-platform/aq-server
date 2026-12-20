@@ -159,7 +159,11 @@ pub(crate) async fn observe_reviewed_overlap_task(
     tx.rollback().await.map_err(db)?;
     original
         .and_then(|original| aq_profiled_state::task_content::rebased(pinned, &original, &current))
-        .ok_or_else(|| AppError::Conflict("the task's pinned acceptance basis changed".into()))
+        .ok_or_else(|| {
+            AppError::Conflict(
+                "the task's pinned acceptance basis changed; decide from acceptance evidence at the current task version with result.delivery.independent.show (it re-pins with a recorded repin_reason)".into(),
+            )
+        })
 }
 
 pub(crate) async fn reviewed_overlap_owner_gates(
@@ -220,9 +224,9 @@ pub(crate) async fn reviewed_revision_owner_gates(
             "an explicit owner decision is required".into(),
         ));
     }
-    if r.report.platform_interrupted() {
+    if r.launch_failed {
         return Err(AppError::Conflict(
-            "the original attempt was interrupted by the platform".into(),
+            "the original attempt stopped before its agent's first turn".into(),
         ));
     }
     Ok(())

@@ -126,7 +126,8 @@ impl Check<'_> {
         let mut conn = pool.acquire().await?;
         let mut workspace = scope(&mut conn, project, task).await?;
         drop(conn);
-        workspace.apply_project_defaults(self.projects, project, metadata);
+        // Optional home history is negotiated with each worker at poll time.
+        workspace.apply_project_defaults(self.projects, project, metadata, false);
         if workspace.blocker(true).is_some() {
             return Ok(None);
         }
@@ -174,10 +175,10 @@ impl Check<'_> {
             offline_after_secs: self.offline_after_secs,
             harnesses: Some(&harnesses),
         };
-        let postgres = hosted_environment(&binding.allowed_environments);
-        let hosted = workspace.read_only_git || postgres17;
+        let postgres = hosted_environment(&binding.allowed_environments, metadata);
+        let hosted = workspace.hosted_postgres || postgres17;
         let pin = workspace
-            .read_only_git
+            .hosted_postgres
             .then_some(postgres)
             .or(execution.environment.as_deref());
         let routed = route.as_ref().and_then(|r| r.e.as_deref());
@@ -219,7 +220,7 @@ impl Check<'_> {
                         .await;
                     }
                     if environment != postgres
-                        || (workspace.read_only_git && !self.hosted_git_enabled)
+                        || (workspace.hosted_postgres && !self.hosted_git_enabled)
                         || !execution
                             .confinement
                             .execution_confinement()
@@ -227,16 +228,8 @@ impl Check<'_> {
                     {
                         return Ok(false);
                     }
-                    aq_environments::hosted::ready(
-                        pool,
-                        scope,
-                        catalog,
-                        postgres,
-                        &needs,
-                        workspace.read_only_git,
-                        self.now,
-                    )
-                    .await
+                    aq_environments::hosted::ready(pool, scope, catalog, postgres, &needs, self.now)
+                        .await
                 };
                 if served(workers).await? {
                     None

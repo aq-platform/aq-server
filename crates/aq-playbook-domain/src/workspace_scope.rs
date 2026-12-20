@@ -6,12 +6,19 @@ use uuid::Uuid;
 
 pub const UNSUPPORTED: &str = "workspace_expansion_worker_unsupported";
 #[cfg(feature = "project_environments")]
-pub fn hosted_environment(allowed: &[String]) -> &'static str {
+pub fn hosted_environment(allowed: &[String], metadata: &Value) -> &'static str {
     // Existing bindings keep their pinned version. The owner explicitly
     // replaces @2 with @3 to use the repaired identity.
     const ORIGINAL: &str = "postgres17-canary@2";
     const REPAIRED: &str = "postgres17-canary@3";
-    if allowed.iter().any(|e| e == REPAIRED) && !allowed.iter().any(|e| e == ORIGINAL) {
+    let desktop_pg = aq_environments::hosted::DESKTOP_PG_ENVIRONMENT;
+    if allowed.iter().any(|e| e == desktop_pg)
+        && aq_project_policy::environments::needs(metadata)
+            .iter()
+            .any(|need| need == "desktop-pg")
+    {
+        desktop_pg
+    } else if allowed.iter().any(|e| e == REPAIRED) && !allowed.iter().any(|e| e == ORIGINAL) {
         REPAIRED
     } else {
         ORIGINAL
@@ -31,6 +38,8 @@ pub struct Scope {
     pub requires_workspace: bool,
     pub supported: bool,
     pub read_only_git: bool,
+    /// Only the hosted project default requires a boot-pinned PostgreSQL node.
+    pub hosted_postgres: bool,
     /// Services the offer is sealed with (with project environments, every
     /// requested one); frozen until the attempt ends.
     pub services: Vec<String>,
@@ -42,15 +51,16 @@ impl Scope {
         config: &aq_project_policy::ProjectConfig,
         project: Uuid,
         metadata: &Value,
+        history_available: bool,
     ) {
-        if config.hosted_git_postgres_projects.contains(&project)
-            && metadata[aq_project_policy::USE_WORKSPACE_DEFAULTS].as_bool() != Some(false)
-        {
-            self.read_only_git = true;
-            self.requires_workspace = true;
-            if !self.services.iter().any(|service| service == "postgres") {
-                self.services.push("postgres".into());
-            }
+        if metadata[aq_project_policy::USE_WORKSPACE_DEFAULTS].as_bool() == Some(false) {
+            return;
+        }
+        self.hosted_postgres = config.hosted_git_postgres_projects.contains(&project);
+        self.read_only_git = self.hosted_postgres || (self.supported && history_available);
+        self.requires_workspace |= self.read_only_git;
+        if self.hosted_postgres && !self.services.iter().any(|service| service == "postgres") {
+            self.services.push("postgres".into());
         }
     }
     pub fn blocker(&self, capable: bool) -> Option<&'static str> {
@@ -91,6 +101,7 @@ pub async fn scope(
             requires_workspace: false,
             supported: false,
             read_only_git: false,
+            hosted_postgres: false,
             services: vec![],
         });
     }
@@ -152,5 +163,6 @@ pub async fn scope(
         requires_workspace: row.get("required"),
         supported: true,
         read_only_git: false,
+        hosted_postgres: false,
     })
 }

@@ -10,14 +10,6 @@ impl ProjectConfig {
             require(!nodes.is_empty(), "empty worker group")?;
         }
         ids(&self.hosted_git_postgres_projects, 256)?;
-        require(
-            self.hosted_git_postgres_nodes.len() <= 256
-                && self
-                    .hosted_git_postgres_nodes
-                    .iter()
-                    .all(|(node, boot)| !node.is_nil() && !boot.is_nil()),
-            "invalid hosted workspace node or boot",
-        )?;
         Ok(())
     }
 }

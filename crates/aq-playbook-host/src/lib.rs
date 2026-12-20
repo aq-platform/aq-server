@@ -1031,6 +1031,8 @@ pub const ASYNC_DELIVERY_COMMANDS: [&str; 7] = [
 ];
 /// Catalog 2.10.0's renumbering of a result's migrations after main's newest.
 pub const RENUMBER_MIGRATIONS: &str = "branch.renumber_migrations";
+/// Catalog 2.14.0's synchronous rerun of a pull request head's failed jobs.
+pub const RERUN_CHECKS: &str = "pull_request.rerun_checks";
 
 /// Catalog 2.11.0 (epic research-loops): starts a batch of tasks; long-running.
 #[cfg(feature = "research_loops")]
@@ -1408,13 +1410,19 @@ pub fn accepts_event(registry: &Registry, contract: &model::EventContract) -> bo
 /// The contract a namespace on `registry` serves under the command `name`:
 /// its catalog's, or on a delivery namespace (2.3.0, or 2.5.0 with
 /// environments) catalog 2.10.0's `branch.renumber_migrations`, which its
-/// catalog does not have. Dispatch and completion look commands up here, not
-/// in `registry` alone, or that command is never routed to the host.
+/// catalog does not have, and (with the feature `research_loops`) catalog
+/// 2.11.0's research commands ([`research_command`]). Dispatch and completion
+/// look commands up here, not in `registry` alone, or that command is never
+/// routed to the host.
 pub fn served_command<'a>(registry: &'a Registry, name: &str) -> Option<&'a CommandContract> {
     if let Some(contract) = registry.commands.get(name) {
         return Some(contract);
     }
-    if name != RENUMBER_MIGRATIONS {
+    #[cfg(feature = "research_loops")]
+    if let Some(contract) = research_command(registry, name) {
+        return Some(contract);
+    }
+    if name != RENUMBER_MIGRATIONS && name != RERUN_CHECKS {
         return None;
     }
     let delivery =
@@ -1429,12 +1437,44 @@ pub fn served_command<'a>(registry: &'a Registry, name: &str) -> Option<&'a Comm
     if !delivery {
         return None;
     }
+    if name == RERUN_CHECKS {
+        return catalog_2_14().commands.get(name);
+    }
     static DELIVERY_2_10: OnceLock<Registry> = OnceLock::new();
     let v2_10 = include_str!("../../../vendor/aq-host-catalog-2.10.0/registry.json");
     DELIVERY_2_10
         .get_or_init(|| serde_json::from_str(v2_10).expect("vendored AQ host catalog parses"))
         .commands
         .get(name)
+}
+
+/// The event contract a namespace on `registry` serves under `name`: its
+/// catalog's, or (with the feature `research_loops`) catalog 2.11.0's
+/// research events ([`research_event`]). The host seals and queues events
+/// against this, as the engine accepts them ([`accepts_event`]).
+pub fn served_event<'a>(registry: &'a Registry, name: &str) -> Option<&'a model::EventContract> {
+    if let Some(contract) = registry.events.get(name) {
+        return Some(contract);
+    }
+    #[cfg(feature = "research_loops")]
+    if let Some(contract) = research_event(registry, name) {
+        return Some(contract);
+    }
+    None
+}
+
+/// [`model::validate_event`] against the contract [`served_event`] finds.
+pub fn validate_served_event(
+    event: &EventEnvelope,
+    registry: &Registry,
+) -> Result<(), model::ModelError> {
+    #[cfg(feature = "research_loops")]
+    if !registry.events.contains_key(&event.contract.name)
+        && research_event(registry, &event.contract.name).is_some()
+    {
+        return model::validate_event(event, catalog_2_11());
+    }
+    model::validate_event(event, registry)
 }
 
 #[cfg(feature = "scoped_playbooks")]
@@ -1462,7 +1502,7 @@ pub fn accepts_command(registry: &Registry, contract: &CommandContract) -> bool 
         return accepts_command(&registry, &legacy);
     }
     let current = registry.commands.get(&contract.name);
-    if current == Some(contract) {
+    if current == Some(contract) || (delivery_host(registry) && delivery_2_13(contract)) {
         return true;
     }
     #[cfg(feature = "scoped_playbooks")]
@@ -1488,8 +1528,8 @@ pub fn accepts_command(registry: &Registry, contract: &CommandContract) -> bool 
     if contract.name == "work.route" {
         return qualified_route::accepts(registry, contract);
     }
-    if contract.name == RENUMBER_MIGRATIONS {
-        return served_command(registry, RENUMBER_MIGRATIONS) == Some(contract);
+    if contract.name == RENUMBER_MIGRATIONS || contract.name == RERUN_CHECKS {
+        return served_command(registry, &contract.name) == Some(contract);
     }
     #[cfg(feature = "research_loops")]
     if RESEARCH_COMMANDS.contains(&contract.name.as_str()) {
@@ -1530,6 +1570,60 @@ pub fn accepts_command(registry: &Registry, contract: &CommandContract) -> bool 
         };
     }
     false
+}
+
+/// Catalog 2.13.0 (blocked is an answer), the delivery source's: its
+/// `work.read`, `work.return` and `work.hold`. A delivery host's namespace
+/// takes them; the host serves each under its name. With `scoped_playbooks` the read may ask
+/// the project facts and the hold may carry its `detail`.
+pub fn catalog_2_13() -> &'static Registry {
+    static CATALOG: OnceLock<Registry> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        serde_json::from_str(include_str!(
+            "../../../vendor/aq-host-catalog-2.13.0/registry.json"
+        ))
+        .expect("vendored AQ host catalog parses")
+    })
+}
+
+/// Catalog 2.14.0 (agent-run checks): 2.13.0 with `pull_request.rerun_checks`
+/// and the `work.read` whose facts add `check_runs` and `checks_log`.
+pub fn catalog_2_14() -> &'static Registry {
+    static CATALOG: OnceLock<Registry> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        serde_json::from_str(include_str!(
+            "../../../vendor/aq-host-catalog-2.14.0/registry.json"
+        ))
+        .expect("vendored AQ host catalog parses")
+    })
+}
+
+/// A namespace that serves the delivery source: the same hosts that take the
+/// historical delivery reads below.
+fn delivery_host(registry: &Registry) -> bool {
+    let served = registry
+        .commands
+        .get("work.read")
+        .map(|c| c.version.as_str());
+    served == Some("2.3.0") || (served == Some("2.5.0") && cfg!(feature = "project_environments"))
+}
+
+fn delivery_2_13(contract: &CommandContract) -> bool {
+    let catalog = match contract.version.as_str() {
+        "2.13.0" => catalog_2_13(),
+        "2.14.0" => catalog_2_14(),
+        _ => return false,
+    };
+    #[allow(unused_mut)]
+    let mut contract = contract.clone();
+    #[cfg(feature = "scoped_playbooks")]
+    {
+        if let Some(clean) = project_facts::without_facts(&contract) {
+            contract = clean;
+        }
+        contract = project_facts::without_detail(contract);
+    }
+    catalog.commands.get(&contract.name) == Some(&contract)
 }
 
 /// The installation's milestone read extends only the delivery facts. Match

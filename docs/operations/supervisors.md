@@ -85,6 +85,21 @@ AQ captures runtime metadata and numeric usage from the supervisor controller an
 native transcripts. Coverage starts with the retained observations available to
 the updated controller and can vary by harness.
 
+## Investigating a delivery hold
+
+Read `task.work` and `task.history` and match the held result. Resolve the
+cause directly when possible. A delivery hold has no timer. Delivery announces
+the result again, and its document decides again, when the pull request or its
+checks change, when the task's text, dependencies, workspace grants, owner or
+supervisor comments or answered questions change, or when an owner question
+is asked or answered. `task.retry` on a held result runs delivery again
+without starting an agent.
+
+For longer repairs, link a real prerequisite with `task.dependency.add`. Use
+`resume_held` only for an eligible override you can authorize. For a held
+result, verify the dependency: delivery decides again when it clears. Verify
+pickup after the prerequisite clears.
+
 ## Asking the owner
 
 Every owner decision a supervisor needs is an AQ question with choices
@@ -372,7 +387,7 @@ Each attempt carries:
 - `replacement`: for an attempt that no longer holds its task, the attempt
   that holds it or started after it, with its `started_at_ms`.
 - `session_id`, `assignment_generation` and `mailbox`, which `session.nudge`
-  needs. For a worker diagnosis or receipt recovery, use the attempt's
+  needs. For a worker diagnosis, use the attempt's
   `worker.node_id`, `worker.machine_key`, assigned `worker.slot` and
   original launch `worker.boot_id`. A missing slot assignment is null.
   The worker's last contact is reported separately.

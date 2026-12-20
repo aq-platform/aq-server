@@ -1,4 +1,4 @@
-//! Compare the complete set of paths touched by a bounded original patch.
+//! Compare the complete set of paths changed between two commits.
 //! The selected patch uses the original patch's own path inventory. Complete
 //! directory reads establish absence as well as exact object identity and
 //! executable mode for the unchanged-path proof.
@@ -182,23 +182,25 @@ impl Trees<'_> {
     }
 }
 
-/// Only called after the entire original patch passed its normal size and
-/// digest checks. Incomplete observations and later changes cannot prove delivery.
+/// A complete, nonempty name-status diff identifies every path to compare.
+/// An incomplete listing or a later edit cannot establish preservation.
 pub async fn unchanged_paths(
     socket: &Path,
     repo: Repository,
-    original: &Patch,
+    original: CommitRange<'_>,
     published: &str,
 ) -> Result<Option<Value>, PatchError> {
-    if !hex40(&original.base)
-        || !hex40(&original.target)
-        || !hex40(published)
-        || original.bytes.is_empty()
-    {
+    if !original.is_valid() || !hex40(published) {
         return Err(PatchError::Protocol);
     }
     let verify = async {
-        let reply = call(socket, Some(repo), "diff", json!({"base":typed(&original.base),"target":typed(&original.target),"limit":MAX_PATHS})).await?;
+        let reply = call(
+            socket,
+            Some(repo),
+            "diff",
+            json!({"base":typed(original.base),"target":typed(original.target),"limit":MAX_PATHS}),
+        )
+        .await?;
         let mut trees = Trees {
             socket,
             repo,
@@ -212,7 +214,7 @@ pub async fn unchanged_paths(
                 Some("A" | "M" | "T") => false,
                 _ => return Err(PatchError::Protocol),
             };
-            let original_entry = trees.lookup(&original.target, &path).await?;
+            let original_entry = trees.lookup(original.target, &path).await?;
             // A file-to-directory transition is represented as a deleted file
             // plus added descendants. Exact equality of the whole directory is
             // sufficient for that deleted file path.

@@ -131,6 +131,31 @@ above with the returned `staged_run`. Verify each binding after activation.
 Rollback once to return to the original six-child family. Settings keeps
 the updated document and the saved version remains available for restore.
 
+## Automatic repair of held pull requests
+
+AQ creates one repair task for a held PR head when required PR checks or
+merge-group checks show a code or test failure. The task carries the failing
+head, check names and redacted log excerpt, along with the original requirements
+and acceptance criteria. Its dependency keeps the original task in delivery
+with its result, source custody and receipts.
+
+The repair receives a lease on the existing PR branch. AQ checks the submitted
+commit's ancestry and publishes it to the same branch, which triggers the
+PR's checks. AQ posts a finding on the PR and both tasks when the repair diff
+shows possible test removal, weakened assertions, skipped tests or disabled
+CI. This check needs central Git's `diff.patch` capability and the GitHub
+App's permission to comment on the PR. Changes whose coverage is unclear
+still need review.
+
+Project pauses, task holds, draft PRs and explicit queue removals prevent repair
+dispatch. Delivery verifies green checks before resuming and requires a fresh
+queue approval for the final head when the PR has an approval hold.
+`delivery-limits.repair_attempt_limit` defaults to two attempts per PR. If
+the final attempt still leaves a confirmed failure, AQ opens an owner decision
+and keeps the original task held. A failed check without enough evidence to
+distinguish a code failure from a runner or setup failure stays in normal
+delivery follow-up.
+
 ## Enable a development environment separately
 
 Opt in each project's named deployment target and its approval policy. Use the recorded merge SHA to select a build, retain its immutable digest, dispatch the existing release mechanism and verify the running environment reports that revision or digest and passes readiness. Reconcile a delayed or repeated dispatch against the latest desired generation. Keep merge completion visible while a deployment waits or fails. Production promotion follows its own approval rule.

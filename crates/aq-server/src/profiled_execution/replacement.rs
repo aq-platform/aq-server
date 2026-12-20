@@ -10,7 +10,7 @@ pub use sql::{OWNER_QUESTION_PENDING, load_complete as load, predecessor_project
 use uuid::Uuid;
 
 mod admission;
-pub(super) use admission::{RETRY_REQUIRED, result_retry_hold};
+pub(super) use admission::result_hold;
 
 fn internal<E>(_: E) -> AppError {
     AppError::Internal
@@ -69,7 +69,7 @@ pub(crate) async fn assess_checkpoint_continuation(
     // Fence scheduling admission while internal fresh/release assessments establish
     // the explicit owner command that ends a gate.
     if !matches!(assessment, Assessment::Blocked(_))
-        && let Some(code) = aq_machine_control::holds::owner_gate(conn, task)
+        && let Some(code) = aq_machine_control::holds::gate(conn, task)
             .await
             .map_err(internal)?
     {
@@ -211,21 +211,10 @@ pub async fn retry_hold(
 /// budget starts again; what happened to the task refuses as before.
 pub async fn override_budget(
     state: &AppState,
-    at: (Uuid, Uuid),
-    code: &'static str,
-    o: aq_machine_control::holds::Override,
-    project_revision: u64,
-) -> Result<Assessment, AppError> {
-    override_with_retry(state, at, code, o, project_revision, None).await
-}
-
-pub(crate) async fn override_with_retry(
-    state: &AppState,
     (project, task): (Uuid, Uuid),
     code: &'static str,
     mut o: aq_machine_control::holds::Override,
     project_revision: u64,
-    export: Option<&super::policy_retry::Input>,
 ) -> Result<Assessment, AppError> {
     use aq_machine_control::holds;
     let at = (state.clock)();
@@ -255,13 +244,6 @@ pub(crate) async fn override_with_retry(
     if anchored && o.attempt_id != attempt {
         return Err(AppError::Conflict("retry predecessor changed".into()));
     }
-    if export.is_some()
-        && (!anchored
-            || code != "delivery_policy_held"
-            || assess_task_in(&mut tx, task, now).await?.blocked() != Some(code))
-    {
-        return Err(AppError::Conflict(super::policy_retry::MISMATCH.into()));
-    }
     (o.attempt_id, o.hold_code) = (attempt, code.into());
     (holds::record_override(&mut tx, task, &o, at).await).map_err(internal)?;
     let again = assess_task_in(&mut tx, task, now).await?;
@@ -273,26 +255,7 @@ pub(crate) async fn override_with_retry(
         return Err(AppError::Conflict("retry predecessor changed".into()));
     }
     if !matches!(again, Assessment::Blocked(_)) {
-        // An input export only proves an unchanged checkout while Git still
-        // confirms it. Roll back this override if the locked recheck fails.
-        if let Some(input) = export {
-            let replacement = again
-                .replacement()
-                .filter(|r| r.needs_release)
-                .ok_or_else(|| AppError::Conflict(super::policy_retry::MISMATCH.into()))?;
-            Box::pin(release_in(
-                state,
-                tx,
-                (task, replacement),
-                None,
-                Some(o.operation_id),
-                Some(input),
-                None,
-            ))
-            .await?;
-        } else {
-            tx.commit().await.map_err(internal)?;
-        }
+        tx.commit().await.map_err(internal)?;
         tracing::info!(%task, hold = code, actor = o.actor, "owner overrode a retry hold; the task's budgets start again");
         holds::post_override(
             &state.store.pool,
@@ -356,18 +319,18 @@ pub async fn release_as(
     fresh: Option<&aq_machine_control::fresh::FreshStart>,
     owner_operation: Option<Uuid>,
 ) -> Result<(), AppError> {
-    release_with_policy_input(state, task, replacement, fresh, owner_operation, None)
+    release_counted(state, task, replacement, fresh, owner_operation)
         .await
         .map(|_| ())
 }
 
-pub(crate) async fn release_with_policy_input(
+/// [`release_as`], saying whether this call released the predecessor.
+pub(crate) async fn release_counted(
     state: &AppState,
     task: Uuid,
     replacement: &Replacement,
     fresh: Option<&aq_machine_control::fresh::FreshStart>,
     owner_operation: Option<Uuid>,
-    policy_input: Option<&super::policy_retry::Input>,
 ) -> Result<bool, AppError> {
     let integration =
         match fresh.filter(|f| f.hold_code == aq_machine_control::fresh::UNPUBLISHED_HOLD) {
@@ -385,7 +348,6 @@ pub(crate) async fn release_with_policy_input(
         (task, replacement),
         fresh,
         owner_operation,
-        policy_input,
         integration,
     )
     .await
@@ -397,7 +359,6 @@ async fn release_in(
     (task, replacement): (Uuid, &Replacement),
     fresh: Option<&aq_machine_control::fresh::FreshStart>,
     owner_operation: Option<Uuid>,
-    policy_input: Option<&super::policy_retry::Input>,
     integration: Option<super::local_integration::Preparation>,
 ) -> Result<bool, AppError> {
     let db = |_: sqlx::Error| AppError::Internal;
@@ -477,13 +438,13 @@ async fn release_in(
         return Err(AppError::Conflict("replacement predecessor changed".into()));
     }
     if fresh.is_none() && owner_operation.is_none() {
-        if let Some(code) = aq_machine_control::holds::owner_gate(&mut tx, task)
+        if let Some(code) = aq_machine_control::holds::gate(&mut tx, task)
             .await
             .map_err(internal)?
         {
             return Err(AppError::Conflict(code.into()));
         }
-        if let Some(code) = result_retry_hold(&mut tx, task, Some(locked.predecessor)).await? {
+        if let Some(code) = result_hold(&mut tx, task, Some(locked.predecessor)).await? {
             return Err(AppError::Conflict(code.into()));
         }
         if !locked.needs_release {
@@ -501,16 +462,6 @@ async fn release_in(
     }
     if let Some(plan) = &integration {
         super::local_integration::record(&mut tx, plan).await?;
-    }
-    if fresh.is_none() {
-        super::policy_retry::record(
-            state,
-            &mut tx,
-            (task, locked.predecessor),
-            owner_operation,
-            policy_input,
-        )
-        .await?;
     }
     if locked.needs_release {
         sql::record_release(&mut tx, task, &locked, now)
@@ -544,9 +495,6 @@ async fn release_in(
         locked.needs_release
     };
     tx.commit().await.map_err(db)?;
-    if policy_input.is_some() {
-        aq_machine_control::skip_memo::forget(task);
-    }
     Ok(created)
 }
 

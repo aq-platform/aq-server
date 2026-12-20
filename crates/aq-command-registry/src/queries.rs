@@ -106,6 +106,8 @@ const LABEL_PROGRESS: &[QueryParam] = &[
         r#"{"type":"integer","minimum":1,"maximum":100,"default":50,"description":"Groups per read"}"#,
     ),
 ];
+/// aq-human-work label_durations.rs `Query`: one project and one exact label.
+const LABEL_DURATIONS: &[QueryParam] = &[req("project_id", UUID), req("label", LABEL)];
 const PLAYBOOK_LIMIT: QueryParam = opt(
     "limit",
     r#"{"type":"integer","minimum":1,"maximum":25,"default":25}"#,
@@ -401,6 +403,10 @@ pub fn declared(path: &str) -> Option<&'static [QueryParam]> {
         "/api/human/projects/{project}/knowledge" => HUMAN_PAGE,
         // agent_access/human.rs::label_progress (aq-human-work `label_progress::Query`)
         "/api/human/work/label-progress" => LABEL_PROGRESS,
+        // agent_access/human.rs::label_durations (aq-human-work `label_durations::Query`)
+        "/api/human/work/label-durations" => LABEL_DURATIONS,
+        // agent_access/human.rs::project_durations (aq-human-work `label_durations::ProjectQuery`)
+        "/api/human/work/project-durations" => const { &[req("project_id", UUID)] },
         // agent_access/human.rs::task; human/work.rs::summary, ::work
         "/api/human/projects/{project}/tasks/{node}"
         | "/api/human/projects/{project}/tasks/{node}/summary"
@@ -444,8 +450,7 @@ pub fn declared(path: &str) -> Option<&'static [QueryParam]> {
         // aq-environments agent.rs::job
         "/v1/agent/environments/try/{job_id}" => NONE,
         // aq-supervisor-control diagnostics.rs::show (operation ID in the path)
-        "/v1/supervisor/held-slot-diagnostics/{operation_id}"
-        | "/v1/supervisor/receipt-recoveries/{operation_id}" => NONE,
+        "/v1/supervisor/held-slot-diagnostics/{operation_id}" => NONE,
         // aq-supervisor-control read.rs (headers only)
         "/v1/supervisor/projects" => NONE,
         // results_feedback/api.rs::draft_status, ::detail
@@ -560,6 +565,8 @@ fn operational_query(path: &str) -> Option<&'static [QueryParam]> {
         "/api/workers" | "/api/status" | "/api/execution/attempts/{id}" => NONE,
         // server_control/release_checks.rs::read
         "/api/server/release-checks/{commit}" => NONE,
+        // aq-server agent_access.rs::server_deployment
+        "/v1/agent/server/deployment" => NONE,
         // aq-supervisor-control api.rs::list
         "/api/supervisors" => NONE,
         // aq-server platform_diagnostics.rs::read
@@ -596,6 +603,8 @@ fn operational_query(path: &str) -> Option<&'static [QueryParam]> {
         // ::operation, ::run; routing/http.rs::policy, ::routes
         "/api/playbooks/sources"
         | "/api/playbooks/sources/{id}"
+        | "/api/playbooks/sources/{id}/tests"
+        | "/api/playbooks/sources/{id}/tests/{test_id}"
         | "/api/settings/internal-work"
         | "/api/settings/internal-work/operations/{id}"
         | "/api/internal-work/runs/{id}"

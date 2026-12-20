@@ -34,6 +34,7 @@ pub enum AppError {
     ExternalSettlementRefused(&'static str, String),
     PullRequestInterventionRefused(&'static str, String),
     SourceObservation(aq_role_settings::refusals::SourceFailure),
+    WorkspaceSource(String),
     DefinitionIdentityConflict,
     WorkspaceServiceUnavailable,
     WorkspaceServicesUnsupported,
@@ -79,6 +80,7 @@ impl AppError {
             | AppError::ExternalSettlementRefused(..)
             | AppError::PullRequestInterventionRefused(..)
             | AppError::SourceObservation(_)
+            | AppError::WorkspaceSource(_)
             | AppError::ExecutionCancelled
             | AppError::WorkspaceServiceUnavailable
             | AppError::DefinitionIdentityConflict => StatusCode::CONFLICT,
@@ -119,6 +121,7 @@ impl AppError {
             AppError::ExternalSettlementRefused(code, detail)
             | AppError::PullRequestInterventionRefused(code, detail) => (*code, detail.clone()),
             AppError::SourceObservation(reason) => (reason.code(), reason.message().into()),
+            AppError::WorkspaceSource(detail) => ("workspace_source_unavailable", detail.clone()),
             AppError::DefinitionIdentityConflict => (
                 "admission_definition_identity_conflict",
                 "Definition identity/version already retains different bytes; publish a new definition version".into(),

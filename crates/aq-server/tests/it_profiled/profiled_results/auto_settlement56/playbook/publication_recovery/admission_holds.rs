@@ -799,9 +799,6 @@ async fn a_different_merged_head_ends_only_the_wait_and_preserves_owner_review()
             .await
             .unwrap();
     assert_eq!(decision, ("held".into(), "policy".into(), detail));
-    assert!(aq_playbook_domain::delivery_decisions::owner_gated(Some(
-        &decision.1
-    )));
     let mut conn = c.pool.acquire().await.unwrap();
     assert!(
         !publication::in_flight(&mut conn, c.id.report_id, None)

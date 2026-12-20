@@ -53,7 +53,8 @@ def classify(paths):
 
 # Only a run that selected every suite runs these, so their success shows it skipped none.
 FULL_ONLY = {"smoke (built images)", "real daemon and standalone synthetic worker",
-             "distributed recovery failure matrix", "update lifecycle suite"}
+             "distributed recovery failure matrix", "update lifecycle suite",
+             "native checkpoint test runtime"}
 
 
 def queue_left(sha, run, jobs):

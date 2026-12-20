@@ -47,6 +47,8 @@ pub use aq_human_http::read_gate;
 pub mod milestones;
 pub mod readiness;
 pub mod repository_onboarding;
+#[cfg(feature = "research_loops")]
+pub mod research;
 pub mod result_media;
 pub mod results_feedback;
 pub mod reviews;
@@ -501,6 +503,7 @@ fn build_worker_router_inner(
         ))
         .merge(profiled_execution::started::routes(state.clone()))
         .merge(profiled_execution::stopped::routes(state.clone()))
+        .merge(profiled_execution::no_grant::routes(state.clone()))
         .merge(profiled_execution::terminal_retention::routes(
             state.clone(),
         ))

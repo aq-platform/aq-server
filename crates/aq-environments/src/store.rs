@@ -2,6 +2,7 @@
 use crate::Admitted;
 use aq_admission::Digest;
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 /// One admitted environment version and the definition body it reads as.
 pub(crate) struct Version {
@@ -14,6 +15,8 @@ pub(crate) struct Version {
     pub warm: Value,
     pub body: String,
     pub body_digest: Digest,
+    pub node: Option<Uuid>,
+    pub project: Option<Uuid>,
 }
 type Row = (
     String,
@@ -25,19 +28,28 @@ type Row = (
     Value,
     Value,
     Value,
+    Option<Uuid>,
+    Option<Uuid>,
 );
+
+// Historical stores have no repair column.
+macro_rules! columns {
+    () => { "environment_id,version,template_digest,image,provides,platform_text,toolchain,harnesses,warm,
+             (to_jsonb(v)#>>'{desktop_pg_repair,node_id}')::uuid,project_id" };
+}
 
 /// Newest first: by admission, then by a numeric version.
 macro_rules! newest {
-    ($sql:literal) => {
-        concat!($sql, " ORDER BY admitted_at DESC,(CASE WHEN version ~ '^[0-9]{1,18}$' THEN version::bigint END) DESC NULLS LAST,version DESC")
+    ($($sql:expr),+) => {
+        concat!($($sql,)+ " ORDER BY admitted_at DESC,(CASE WHEN version ~ '^[0-9]{1,18}$' THEN version::bigint END) DESC NULLS LAST,version DESC")
     };
 }
 /// Every admitted version, newest first. Rolling records bound the rows.
 pub(crate) async fn versions<'e>(db: impl sqlx::PgExecutor<'e>) -> sqlx::Result<Vec<Version>> {
     let rows: Vec<Row> = sqlx::query_as(newest!(
-        "SELECT environment_id,version,template_digest,image,provides,platform_text,toolchain,harnesses,warm \
-         FROM environment_versions"
+        "SELECT ",
+        columns!(),
+        " FROM environment_versions v"
     ))
     .fetch_all(db)
     .await?;
@@ -50,10 +62,11 @@ pub async fn admitted_definition(
     id: &str,
     revision: &str,
 ) -> sqlx::Result<Option<(Digest, String)>> {
-    let row: Option<Row> = sqlx::query_as(
-        "SELECT environment_id,version,template_digest,image,provides,platform_text,toolchain,harnesses,warm
-         FROM environment_versions WHERE environment_id=$1 AND version=$2",
-    )
+    let row: Option<Row> = sqlx::query_as(concat!(
+        "SELECT ",
+        columns!(),
+        " FROM environment_versions v WHERE environment_id=$1 AND version=$2",
+    ))
     .bind(id)
     .bind(revision)
     .fetch_optional(db)
@@ -74,7 +87,19 @@ pub(crate) async fn base<'e>(db: impl sqlx::PgExecutor<'e>) -> sqlx::Result<Opti
     .await
 }
 pub(crate) fn version(row: Row) -> sqlx::Result<Version> {
-    let (id, version, template, image, provides, platform_text, toolchain, harnesses, warm) = row;
+    let (
+        id,
+        version,
+        template,
+        image,
+        provides,
+        platform_text,
+        toolchain,
+        harnesses,
+        warm,
+        node,
+        project,
+    ) = row;
     let hex = template.strip_prefix("sha256:").unwrap_or_default();
     let digest: Digest = serde_json::from_value(json!(hex))
         .map_err(|e| sqlx::Error::Decode(format!("template digest: {e}").into()))?;
@@ -101,5 +126,7 @@ pub(crate) fn version(row: Row) -> sqlx::Result<Version> {
         harnesses,
         warm,
         body,
+        node,
+        project,
     })
 }

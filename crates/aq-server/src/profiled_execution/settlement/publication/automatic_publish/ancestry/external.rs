@@ -270,7 +270,7 @@ async fn admit(
                 ));
             }
             let identity = aq_delivery::retained_publication::identity(
-                &mut **tx,
+                tx,
                 project,
                 report,
                 r.receipt.report_digest.as_str(),
@@ -444,8 +444,8 @@ async fn settle_verified_merge(
         }
         return Ok(Some(receipt));
     }
-    let merged: Option<(Uuid, Uuid, String)> = sqlx::query_as(
-        "SELECT m.task_id,m.result_id,m.merge_sha FROM delivery_merge_evidence m
+    let merged: Option<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT m.task_id,m.result_id FROM delivery_merge_evidence m
          JOIN profiled_result_heads h ON h.report_id=m.result_id AND h.attempt_id=m.attempt_id
          WHERE m.attempt_id=$1 ORDER BY m.observed_at_ms LIMIT 1",
     )
@@ -453,17 +453,24 @@ async fn settle_verified_merge(
     .fetch_optional(&mut *tx)
     .await
     .map_err(db)?;
-    let Some((task, report, merge_sha)) = merged else {
+    let Some((task, report)) = merged else {
         return Ok(None);
     };
-    if aq_playbook_domain::delivery_decisions::verified_merge(&mut tx, task, report)
-        .await
-        .map_err(|_| unavailable())?
-        .is_none()
-    {
+    let Some(verified) =
+        aq_playbook_domain::delivery_decisions::verified_merge(&mut tx, task, report)
+            .await
+            .map_err(|_| unavailable())?
+    else {
         return Ok(None);
-    }
-    if merge_sha != q.published_head {
+    };
+    // The verified evidence binds the exact published head the pull request
+    // merged at and the merge commit it produced (task a931e165, PR #839:
+    // the owner settled with the merged head and was refused). Any other head
+    // must be the current synced main.
+    let exact = ["expected_head_sha", "merge_sha"]
+        .iter()
+        .any(|key| verified[*key] == q.published_head);
+    if !exact {
         let current_main: bool = sqlx::query_scalar(
             "SELECT COALESCE($2=(SELECT s.head FROM profiled_main_syncs s
              JOIN delivery_merge_evidence m ON m.project_id=s.project_id AND m.target_ref=s.reference

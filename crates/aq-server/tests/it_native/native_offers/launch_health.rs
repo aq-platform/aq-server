@@ -1,0 +1,191 @@
+//! P5: launch health belongs to the node and harness. Launch failures in a row on one
+//! pair stop back-to-back offers to it; the task itself is never held for them.
+use super::*;
+use crate::common::native_offer::{Case, post};
+
+async fn decline(c: &Case, attempt: Uuid) {
+    let body = serde_json::json!({"attempt_id": attempt, "stage": "preparation",
+        "error": "docker image pull failed"});
+    let r = post(
+        &c.env.env.state,
+        &c.env.env.credential,
+        "/v2/worker/launch-failure",
+        serde_json::to_vec(&body).unwrap(),
+    )
+    .await;
+    assert_eq!(r.status(), 200);
+}
+
+async fn attempts(c: &Case) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM execution_attempts")
+        .fetch_one(&c.env.env.pool)
+        .await
+        .unwrap()
+}
+
+/// A poll, after its assembly ended, published no attempt.
+async fn not_offered(c: &Case) {
+    let before = attempts(c).await;
+    let (status, body) = poll(c).await;
+    assert_eq!(status, 200, "{body}");
+    assembled(c).await;
+    assert!(poll_offers(&body).is_empty(), "{body}");
+    assert_eq!(attempts(c).await, before, "no attempt published");
+}
+
+async fn health(c: &Case) -> (i32, bool, String, String) {
+    sqlx::query_as(
+        "SELECT streak,notified,harness,last_error FROM node_harness_launch_health
+          WHERE node_id=$1 AND harness<>'other'",
+    )
+    .bind(c.env.env.node)
+    .fetch_one(&c.env.env.pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn launch_failures_in_a_row_stop_offers_to_their_node_and_harness_until_it_changes() {
+    let mut c = setup().await;
+    let pool = c.env.env.pool.clone();
+    // Each failed launch frees its task at once: no per-task wait between them.
+    let mut harness = String::new();
+    for streak in 1..=3 {
+        let (status, body) = poll_offered(&c).await;
+        assert_eq!(status, 200, "{body}");
+        let offer = poll_offers(&body).remove(0);
+        harness = offer.offered.offer.manifest.harness.harness.as_str().into();
+        decline(&c, offer.offered.offer.binding.attempt_id).await;
+        let (counted, notified, _, error) = health(&c).await;
+        assert_eq!(counted, streak);
+        assert_eq!(notified, streak == 3, "told once the limit is reached");
+        assert_eq!(error, "preparation: docker image pull failed");
+    }
+    // The pair is inside its backoff: no offer to it, though the task is ready.
+    not_offered(&c).await;
+    // Another harness's streak does not hold this one; the pair's own does.
+    sqlx::query("UPDATE node_harness_launch_health SET harness='other' WHERE node_id=$1")
+        .bind(c.env.env.node)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, body) = poll_offered(&c).await;
+    assert_eq!(status, 200, "{body}");
+    let offer = poll_offers(&body).remove(0);
+    decline(&c, offer.offered.offer.binding.attempt_id).await;
+    sqlx::query("UPDATE node_harness_launch_health SET streak=3 WHERE node_id=$1 AND harness=$2")
+        .bind(c.env.env.node)
+        .bind(&harness)
+        .execute(&pool)
+        .await
+        .unwrap();
+    not_offered(&c).await;
+    // A new worker build ends the streak.
+    sqlx::query("DELETE FROM node_harness_launch_health WHERE harness='other'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE node_harness_launch_health SET worker_build='older' WHERE node_id=$1")
+        .bind(c.env.env.node)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, body) = poll_offered(&c).await;
+    assert_eq!(status, 200, "{body}");
+    decline(&c, poll_offers(&body)[0].offered.offer.binding.attempt_id).await;
+    // A failure under the new build starts the streak again at one.
+    assert_eq!(health(&c).await.0, 1);
+    // A new boot ends it too.
+    let build: String = sqlx::query_scalar("SELECT worker_version FROM nodes WHERE id=$1")
+        .bind(c.env.env.node)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE node_harness_launch_health SET streak=3,boot_id=$2,worker_build=$3 WHERE node_id=$1")
+        .bind(c.env.env.node)
+        .bind(Uuid::new_v4())
+        .bind(&build)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, body) = poll_offered(&c).await;
+    assert_eq!(status, 200, "{body}");
+    let attempt = poll_offers(&body)[0].offered.offer.binding.attempt_id;
+    // A launch that reaches the agent's first turn makes the pair healthy again.
+    let mut conn = pool.acquire().await.unwrap();
+    aq_machine_control::launch_health::succeeded(&mut conn, attempt)
+        .await
+        .unwrap();
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM node_harness_launch_health")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
+    decline(&c, attempt).await;
+    drop(conn);
+    // With the limit Setting at 0 a streak never stops offers.
+    sqlx::query("UPDATE node_harness_launch_health SET streak=5,boot_id=$2 WHERE node_id=$1")
+        .bind(c.env.env.node)
+        .bind(c.request.identity.boot_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    not_offered(&c).await;
+    common::native_offer::pin_policy(&mut c, |d| d.launch_failure_streak_limit = 0).await;
+    let (status, body) = poll_offered(&c).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(poll_offers(&body).len(), 1);
+}
+
+async fn repair(c: &Case) {
+    for (n, task) in [c.env.lineage.task_id, c.second_task]
+        .into_iter()
+        .enumerate()
+    {
+        sqlx::query(
+            "INSERT INTO delivery_repairs(repair_task,original_task,original_result,project_id,
+               repository_id,repository_generation,pull_request,failing_head,failure,graph_request,
+               created_at_ms,linked)
+             VALUES($1,$2,$3,$4,$5,1,$6,$7,'{}','{}',1,TRUE)",
+        )
+        .bind(task)
+        .bind(Uuid::new_v4())
+        .bind(Uuid::new_v4())
+        .bind(c.env.lineage.project_id)
+        .bind(Uuid::new_v4())
+        .bind(n as i64 + 1)
+        .bind("a".repeat(40))
+        .execute(&c.env.env.pool)
+        .await
+        .unwrap();
+    }
+}
+
+/// P9: a repair task starts on another task's branch, so only a node whose worker registers
+/// `leased_branch_v1` is offered it; the refusal names the capability.
+#[tokio::test]
+async fn a_repair_task_is_not_offered_to_a_worker_without_leased_branches() {
+    let c = setup().await;
+    repair(&c).await;
+    not_offered(&c).await;
+    let refusal: Value = sqlx::query_scalar(
+        "SELECT refusal FROM task_offer_refusals WHERE task_id=$1 OR task_id=$2 LIMIT 1",
+    )
+    .bind(c.env.lineage.task_id)
+    .bind(c.second_task)
+    .fetch_one(&c.env.env.pool)
+    .await
+    .unwrap();
+    assert_eq!(refusal["code"], "node_lacks_capability", "{refusal}");
+    assert_eq!(refusal["capability"], "leased_branch_v1");
+    assert_eq!(refusal["node_id"], serde_json::json!(c.env.env.node));
+}
+
+#[tokio::test]
+async fn a_repair_task_is_offered_to_a_worker_that_registers_leased_branches() {
+    let c = common::native_offer::setup_source_features().await;
+    repair(&c).await;
+    let (status, body) = poll_offered(&c).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(poll_offers(&body).len(), 1, "{body}");
+}

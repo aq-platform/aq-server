@@ -44,7 +44,8 @@ pub async fn schedule(db: &mut PgConnection, operation: Uuid, now: i64) -> sqlx:
                  OR d.decision<>'held' THEN 'inactive'
               WHEN q.event_id IS NOT NULL THEN 'announced'
               WHEN ", admission_blocked!(), "
-               OR (d.decision='held' AND (d.reason=ANY($2)) IS NOT TRUE)
+               OR (d.decision='held' AND (d.reason=ANY($2) OR ",
+                    include_str!("stale_checks_hold.sql"), ") IS NOT TRUE)
                OR EXISTS (SELECT 1 FROM review_subjects s JOIN human_decision_requests r USING(subject_digest)
                           WHERE s.report_id=x.report_id AND r.state='pending') THEN 'held'
               WHEN q.operation_id IS NOT NULL THEN 'queued'
@@ -96,7 +97,8 @@ pub(super) async fn plan(
            AND convert_from(r.report_bytes,'UTF8')::jsonb->>'outcome'='success'
            AND a.holds_task AND n.revoked_at IS NULL AND ah.state->'revoked'='false'::jsonb
            AND ah.state->>'cancellation_id' IS NULL AND ah.state#>>'{stop,kind}'='stopped'
-           AND (d.result_id IS NULL OR (d.decision='held' AND d.reason=ANY($3)))
+           AND (d.result_id IS NULL OR (d.decision='held' AND d.reason=ANY($3))
+                OR ", include_str!("stale_checks_hold.sql"), ")
            AND NOT EXISTS (SELECT 1 FROM review_subjects s JOIN human_decision_requests review USING(subject_digest)
                            WHERE s.report_id=x.report_id AND review.state='pending')
            AND NOT ", admission_blocked!(), "
@@ -135,6 +137,7 @@ pub(super) async fn plan(
                     },
                     redispatch: None,
                     external_merge: Some(operation),
+                    hold_digest: None,
                     repair_of,
                 });
                 continue;
@@ -156,6 +159,29 @@ pub(super) async fn plan(
         checked(db, task_id, timing.0).await?;
     }
     Ok(())
+}
+
+/// An announced replay of a historical checks conflict uses the audited
+/// verified-merge settlement when the playbook reaches work.complete.
+pub(crate) async fn announced_checks_recovery(
+    pool: &PgPool,
+    task: Uuid,
+    result: Uuid,
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar(concat!(
+        "SELECT EXISTS(SELECT 1 FROM delivery_external_merge_replays q
+         JOIN delivery_external_merges x USING(operation_id)
+         JOIN delivery_merge_evidence m USING(operation_id)
+         JOIN delivery_decisions d ON d.result_id=m.result_id AND d.task_id=m.task_id
+         WHERE x.report_id=$1 AND m.result_id=$1 AND m.task_id=$2
+           AND q.event_id IS NOT NULL AND ",
+        include_str!("stale_checks_hold.sql"),
+        ")",
+    ))
+    .bind(result)
+    .bind(task)
+    .fetch_one(pool)
+    .await
 }
 
 async fn existing_emission(

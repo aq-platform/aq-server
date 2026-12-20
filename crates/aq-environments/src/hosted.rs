@@ -1,6 +1,11 @@
 //! Hosted PostgreSQL identity and boot evidence shared by placement and dispatch.
 use super::{Catalog, PgPool, Uuid, WorkerScope, entries};
 
+mod inspection;
+pub use inspection::{Component, ComponentState, NodeEvidence, inspect};
+
+pub const DESKTOP_PG_ENVIRONMENT: &str = "postgres17-canary@4";
+
 /// This conflict applies to every worker. Check before a node-specific refusal
 /// can mask it, and before asking Git for a source export. The immutable
 /// retention check under the quota lock remains authoritative.
@@ -43,7 +48,9 @@ pub async fn hosted_template_ready<'e>(
                     SELECT FROM environment_versions original
                     WHERE original.environment_id=v.environment_id AND original.version='2'
                       AND to_jsonb(original)-'version'=to_jsonb(v)-'version'
-                )))
+                )) OR (v.environment_id='postgres17-canary' AND v.version='4'
+                    AND to_jsonb(v)#>>'{desktop_pg_repair,node_id}'=$1::text
+                    AND v.provides ? 'desktop-pg'))
                 AND NOT EXISTS (
                     SELECT FROM admission_artifacts a
                     WHERE a.body IS NOT NULL AND a.descriptor->>'kind'='definition'
@@ -69,7 +76,6 @@ pub async fn ready(
     catalog: &Catalog<'_>,
     environment: &str,
     needs: &[String],
-    hosted_git: bool,
     now: i64,
 ) -> sqlx::Result<bool> {
     if !scope
@@ -82,11 +88,6 @@ pub async fn ready(
     }
     let container = aq_selection::ConfinementMode::Container.capability();
     for entry in entries(pool, scope, now).await? {
-        if hosted_git
-            && scope.projects.hosted_git_postgres_nodes.get(&entry.node) != Some(&entry.boot)
-        {
-            continue;
-        }
         let Ok(harness) = serde_json::from_value::<aq_selection::InstalledHarness>(entry.harness)
         else {
             continue;

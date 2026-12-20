@@ -12,7 +12,7 @@
     {
       "path": "artifacts/control.compatibility-sha256.json",
       "bytes": 6252,
-      "sha256": "23d083519430c8e4156f73b0b7c41723fd43abe2ddf2a91bbc0ad5db3507304d",
+      "sha256": "d68f3978aa6ae111440f730930070896fdf546912a0db02a8f4ee01afa716c06",
       "prefix": false
     },
     {
@@ -54,7 +54,7 @@
     {
       "path": "artifacts/granted-closure.compatibility-sha256.json",
       "bytes": 12171,
-      "sha256": "fef5a0589c60c0d7156c25e2481190ffaf9c832c0415d76f3630c2e257ef61d4",
+      "sha256": "b5017534a085e8d66b91f98fdb123f6d01327e228df52a0cc15350720d8dd64c",
       "prefix": false
     },
     {
@@ -305,14 +305,14 @@
     },
     {
       "path": "src/stopped.rs",
-      "bytes": 8803,
-      "sha256": "df1b771e981632f475a4d0dfd85db1dad0d9c974cc42d4f41906ad26d0a07395",
+      "bytes": 9141,
+      "sha256": "0a6a2075755a094887038bf0da49313d219816d9ca951d99cdbea977c9368a65",
       "prefix": false
     },
     {
       "path": "src/transport.rs",
-      "bytes": 35252,
-      "sha256": "4f19c6c0bb728e781fb6349c4a994e28c31b0ff665fe11628c70169df9ceea50",
+      "bytes": 35590,
+      "sha256": "f75d5efedd44067ce7e6240f9ad21e9eafd595d46e536efe07a82d197c4259c9",
       "prefix": false
     },
     {

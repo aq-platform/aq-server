@@ -4,6 +4,7 @@ mod commands;
 pub(crate) mod comments;
 mod cross_project;
 pub(crate) mod milestones;
+pub(crate) mod pause;
 use aq_human_work::graph_page::{self as cursor, Page};
 pub(crate) use commands::action::TaskCreate;
 pub(crate) mod enqueue;
@@ -100,6 +101,8 @@ pub fn routes(state: &AppState) -> Router<AppState> {
         .route("/api/human/overview/tasks", get(overview::read))
         .route("/api/human/work/tasks", get(all_tasks))
         .route("/api/human/work/label-progress", get(label_progress))
+        .route("/api/human/work/label-durations", get(label_durations))
+        .route("/api/human/work/project-durations", get(project_durations))
         .route(
             "/api/human/projects/{project}/tasks",
             get(tasks).post(commands::create),
@@ -510,6 +513,63 @@ async fn label_progress(
     .await
     .map(Json)
     .map_err(AppError::from)
+}
+/// Completed-task durations and remaining story points of one label in one
+/// of the owner's Graph-bound projects (`human-work-label-durations-1`).
+async fn label_durations(
+    State(s): State<AppState>,
+    Extension(r): Extension<Arc<ReadRuntime>>,
+    RequireOwner(u): RequireOwner,
+    q: std::result::Result<
+        Query<aq_human_work::label_durations::Query>,
+        axum::extract::rejection::QueryRejection,
+    >,
+) -> Result<Json<aq_human_work::label_durations::Reply>> {
+    let Query(q) = q.map_err(|_| invalid())?;
+    q.check()?;
+    let graph = runtime(&s)?;
+    // A Graph without label-filtered node lists could ignore the label.
+    graph.require_capability("nodes.label").await?;
+    aq_human_work::label_durations::read(&r.pool, work_owner(&u), q, &DurationsGraph(graph))
+        .await
+        .map(Json)
+        .map_err(AppError::from)
+}
+/// Completed-task durations and remaining story points of one project.
+async fn project_durations(
+    State(s): State<AppState>,
+    Extension(r): Extension<Arc<ReadRuntime>>,
+    RequireOwner(u): RequireOwner,
+    q: std::result::Result<
+        Query<aq_human_work::label_durations::ProjectQuery>,
+        axum::extract::rejection::QueryRejection,
+    >,
+) -> Result<Json<aq_human_work::label_durations::ProjectReply>> {
+    let Query(q) = q.map_err(|_| invalid())?;
+    q.check()?;
+    let graph = runtime(&s)?;
+    aq_human_work::label_durations::read_project(&r.pool, work_owner(&u), q, &DurationsGraph(graph))
+        .await
+        .map(Json)
+        .map_err(AppError::from)
+}
+/// The duration reads' Graph GETs, checked against Graph's schemas.
+struct DurationsGraph<'a>(&'a Runtime);
+impl aq_human_work::label_durations::Graph for DurationsGraph<'_> {
+    fn get(
+        &self,
+        path: String,
+        query: Vec<(String, String)>,
+        schema: &'static str,
+    ) -> aq_human_work::label_durations::GraphFuture<'_> {
+        Box::pin(async move {
+            let raw = (self.0.human_get(&path, &query, 1_000_000).await)
+                .map_err(|_| task_list::Error::Unavailable)?;
+            contract::upstream_valid(schema, &raw)
+                .then_some(raw)
+                .ok_or(task_list::Error::Unavailable)
+        })
+    }
 }
 fn runtime(state: &AppState) -> Result<&Runtime> {
     state.agent_access.as_deref().ok_or_else(unavailable)

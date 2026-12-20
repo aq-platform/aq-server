@@ -247,7 +247,10 @@ async fn record_push(
     results::record_pushed(&f.state, auth, report, &headers)
         .await
         .unwrap();
-    assert_eq!(settlement_rows(f, report.report_id).await, 0);
+    // A launch failure (no agent turn) is settled on receipt.
+    if report.agent_turns != Some(0) {
+        assert_eq!(settlement_rows(f, report.report_id).await, 0);
+    }
     let facts = result_facts(f, report.report_id)
         .await
         .expect("facts recorded");

@@ -45,6 +45,7 @@ pub async fn fence(
 mod activity;
 mod attempts;
 mod questions;
+mod results;
 mod sessions;
 
 pub const PREFIX: &str = "/v1/supervisor/owner";
@@ -98,7 +99,9 @@ async fn project_body(
     if method == Method::GET
         && matches!(
             uri.path(),
-            "/api/playbooks/inspection/admissions" | "/api/playbooks/inspection/runs"
+            "/api/playbooks/inspection/admissions"
+                | "/api/playbooks/inspection/runs"
+                | "/api/human/work/project-durations"
         )
     {
         *uri = crate::read::narrow_uri(uri, project, false).ok_or_else(refusal)?;
@@ -119,6 +122,9 @@ async fn project_body(
         return Ok(body);
     }
     if questions::authorize(pool, project, method, uri, json.as_ref()).await? {
+        return Ok(body);
+    }
+    if results::authorize(pool, project, method, uri.path(), json.as_ref()).await? {
         return Ok(body);
     }
     if attempts::authorize(pool, project, method, uri.path()).await?
@@ -404,6 +410,38 @@ mod tests {
                     result.unwrap_err().status(),
                     axum::http::StatusCode::FORBIDDEN
                 ),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn project_duration_reads_refuse_queries_outside_the_supervisors_project() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgresql://localhost/unused")
+            .unwrap();
+        for query in [
+            format!("project_id={P}"),
+            format!("project_id={Q}"),
+            format!("project_id={P}&project_id={Q}"),
+            format!("project%5Fid={Q}"),
+        ] {
+            let mut uri = format!("/api/human/work/project-durations?{query}")
+                .parse()
+                .unwrap();
+            let result = super::project_body(
+                &pool,
+                P,
+                (&Method::GET, &mut uri),
+                axum::body::Body::empty(),
+            )
+            .await;
+            if query == format!("project_id={P}") {
+                assert!(result.is_ok());
+            } else {
+                assert_eq!(
+                    result.unwrap_err().status(),
+                    axum::http::StatusCode::FORBIDDEN
+                );
             }
         }
     }

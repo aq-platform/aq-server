@@ -147,7 +147,7 @@ pub(crate) async fn verify_workspace_resend(
 ) -> Result<(Identity, Basis)> {
     let mut tx = state.store.pool.begin().await.map_err(db)?;
     let id = aq_delivery::retained_publication::identity(
-        &mut *tx,
+        &mut tx,
         result.spec.lifecycle.project_id,
         result.report.report_id,
         result.receipt.report_digest.as_str(),

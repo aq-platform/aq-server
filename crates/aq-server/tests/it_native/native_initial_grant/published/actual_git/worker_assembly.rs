@@ -8,6 +8,7 @@ const WORKER_BINARY_ENV: &str = "AQ_TEST_NATIVE_WORKER";
 const WORKER_DIGEST_ENV: &str = "AQ_TEST_NATIVE_WORKER_SHA256";
 #[path = "worker_assembly/phase.rs"]
 mod phase;
+pub(super) use phase::record_operator_availability;
 #[path = "worker_assembly/phase_assessment.rs"]
 mod phase_assessment;
 #[path = "worker_assembly/phase_history.rs"]

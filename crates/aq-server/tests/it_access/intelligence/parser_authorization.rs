@@ -59,7 +59,10 @@ async fn authorize_rollback_and_runtime_catalog_are_durable_and_audited() {
         drift["workers"][0]["harnesses"]["claude"]["status"],
         "no_source"
     );
-    let transcript = [json!({"type":"session_meta","payload":{"cli_version":"selected-codex"}}),json!({"type":"turn_context","payload":{"model":"model-a"}}),json!({"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1}}}})].iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+    // One complete native call: valid for both the cumulative and the per-call
+    // Codex counter basis, whichever the pinned worker release declares.
+    let usage = json!({"input_tokens":10,"output_tokens":3,"cached_input_tokens":2,"cache_write_input_tokens":0,"reasoning_output_tokens":1,"total_tokens":13});
+    let transcript = [json!({"type":"session_meta","payload":{"id":"fixture","cli_version":"selected-codex"}}),json!({"type":"turn_context","payload":{"model":"model-a"}}),json!({"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":usage,"last_token_usage":usage,"last_usage_includes_reasoning":true}}})].iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
     let cap = &release.parsers["codex"];
     let record = json!({"schema_version":1,"harness":"codex","parser":cap.parser,"worker_source_revision":release.source_revision,"cli":{"name":"codex","version":"selected-codex"},"transcript":{"sha256":rules::sha256(transcript.as_bytes())},"model_attribution":{"models":["model-a"],"verified":true},"counter_semantics":{"counter_basis":cap.counter_basis,"verified":true},"missing_values":{"absent_fields":cap.absent_fields,"verified":true},"qualified_by":"fixture","qualified_at":"2026-12-12"});
     let change = Uuid::new_v4();

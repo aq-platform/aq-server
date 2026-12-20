@@ -12,6 +12,7 @@ pub(super) struct Intent {
     pub body: Vec<u8>,
     pub operations: Vec<Value>,
     pub guards: usize,
+    pub cross_dependency: bool,
 }
 
 impl Intent {
@@ -178,11 +179,28 @@ pub(super) async fn load(
     let raw = super::super::super::scheduling::parse::parse(&body).map_err(|_| unavailable())?;
     let key: String = row.get("idempotency_key");
     let key_matches = key == format!("aq-dashboard-action:{id}") && raw["idempotency_key"] == key;
-    if !key_matches || !contract::upstream_valid("MutationRequest", &raw) {
+    let cross = matches!(
+        kind,
+        "task.dependency.cross_project.add" | "task.dependency.cross_project.remove"
+    );
+    if !key_matches
+        || if cross {
+            !cross_project::valid_intent(&raw, id)
+        } else {
+            !contract::upstream_valid("MutationRequest", &raw)
+        }
+    {
         return Err(unavailable());
     }
-    let operations = raw["operations"].as_array().ok_or_else(unavailable)?;
-    let guards = aq_human_work::task_graph::leading_guards(operations);
+    let operations = if cross {
+        vec![]
+    } else {
+        raw["operations"]
+            .as_array()
+            .ok_or_else(unavailable)?
+            .clone()
+    };
+    let guards = aq_human_work::task_graph::leading_guards(&operations);
     Ok(Some(Intent {
         project: row.get("project_id"),
         revision: row.get::<i64, _>("project_revision") as u64,
@@ -190,7 +208,8 @@ pub(super) async fn load(
         workspace: row.get("workspace_id"),
         service: row.get("service_identity"),
         body,
-        operations: operations.clone(),
+        operations,
         guards,
+        cross_dependency: cross,
     }))
 }

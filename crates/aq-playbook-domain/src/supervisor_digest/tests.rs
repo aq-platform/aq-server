@@ -107,6 +107,87 @@ fn a_task_without_progress_is_found_at_the_setting() {
 }
 
 #[test]
+fn global_identifies_a_stale_attempt_even_if_the_project_read_mail_and_did_other_work() {
+    let stale = limits().digest_stale_finding_ms as i64;
+    let mut s = sources();
+    s.supervisors[1].last_command_ms = Some(NOW - 1);
+    s.active.push(ActiveAttempt {
+        node: id(3),
+        project: P,
+        task: id(1),
+        attempt: id(2),
+        active_at_ms: NOW - stale + 1,
+        stall_rung: Some("observing".into()),
+        observation_enrolled: true,
+        worker_heartbeating: true,
+        observation_refusal: None,
+    });
+    let before = global(&s);
+    assert_eq!(of(&before, Signal::Project).len(), 1);
+    assert!(of(&before, Signal::NoProgress).is_empty());
+    s.active[0].active_at_ms -= 1;
+    let stale_findings = global(&s);
+    let alert = of(&stale_findings, Signal::NoProgress);
+    assert_eq!(alert.len(), 1);
+    assert_eq!(alert[0].subject, id(2).to_string());
+    assert_eq!(
+        of(&project(&s), Signal::NoProgress)[0].subject,
+        id(1).to_string()
+    );
+    let text = render(Scope::Global, NOW, &stale_findings);
+    assert!(text.contains(&id(1).to_string()) && text.contains(&id(2).to_string()));
+    let digest = finding_set(&stale_findings).unwrap();
+    assert_ne!(digest, finding_set(&before).unwrap());
+    s.active[0].active_at_ms -= MINUTE_MS;
+    assert_eq!(digest, finding_set(&global(&s)).unwrap());
+    s.active[0].attempt = id(4);
+    assert_ne!(digest, finding_set(&global(&s)).unwrap());
+    let mut crowded = global(&s);
+    crowded.extend((0..200).map(|n| {
+        finding(
+            Signal::Hold,
+            "policy",
+            Some(R),
+            id(n).to_string(),
+            (1, NOW),
+            "x".repeat(160),
+        )
+    }));
+    let body = render(Scope::Global, NOW, &crowded);
+    assert!(body.len() <= SUPERVISOR_MESSAGE_BYTES);
+    assert!(body.contains("more findings did not fit"));
+    assert!(body.contains(&id(4).to_string()));
+
+    s.active[0].active_at_ms = NOW;
+    assert!(global(&s).is_empty());
+}
+
+#[test]
+fn stale_attempts_respect_telemetry_and_supervisor_scope() {
+    let mut s = sources();
+    s.active.push(ActiveAttempt {
+        node: id(3),
+        project: P,
+        task: id(1),
+        attempt: id(2),
+        active_at_ms: NOW - limits().digest_stale_finding_ms as i64,
+        stall_rung: None,
+        observation_enrolled: false,
+        worker_heartbeating: false,
+        observation_refusal: None,
+    });
+    s.context_truncated.push((P, id(1), NOW - 2 * HOUR_MS));
+    assert!(of(&global(&s), Signal::NoProgress).is_empty());
+    s.active[0].worker_heartbeating = true;
+    assert_eq!(of(&global(&s), Signal::NoProgress).len(), 1);
+    s.telemetry_degraded = true;
+    assert!(of(&global(&s), Signal::NoProgress).is_empty());
+    s.telemetry_degraded = false;
+    s.active[0].project = R;
+    assert_eq!(of(&global(&s), Signal::NoProgress).len(), 1);
+}
+
+#[test]
 fn a_step_failing_repeatedly_is_found_at_the_setting() {
     let build = |count| Sources {
         failures: vec![StepFailures {
@@ -303,7 +384,7 @@ fn idle_slots_while_work_is_ready_are_found_after_the_setting() {
     assert_eq!(found(idle_minutes(NOW - threshold + MINUTE_MS)), None);
     assert_eq!(
         found(idle_minutes(NOW - threshold)).unwrap(),
-        "platform-wide: 4 free slots on 2 machines while 6 tasks are ready, for 30m; scheduling observations in the latest recorded minute (repeated polls, not ready-task counts; independent of the capacity sample): no_admissible_worker (5 poll decisions)"
+        "The latest fleet sample counted 4 free slots on 2 machines and 6 Graph-ready candidates. Both counts were nonzero in consecutive samples spanning 30m. The Graph count precedes full AQ admission. Check task.work and task.admission.inspect for current holds and admission decisions. Poll decisions from the latest recorded minute are sampled separately from fleet capacity. no_admissible_worker (5 poll decisions)"
     );
     assert!(found(idle_minutes(NOW - threshold - MINUTE_MS)).is_some());
     // A minute with nothing ready ends the run; a stopped sampler reports nothing.
@@ -343,8 +424,13 @@ fn a_project_digest_excludes_other_projects_and_fleet_capacity() {
     let global = global(&s);
     assert!(
         of(&global, Signal::IdleSlots)[0].detail.contains(
-            "while 6 tasks are ready, for 1h 0m; scheduling observations in the latest recorded minute (repeated polls, not ready-task counts; independent of the capacity sample): delivery_policy_held (4 poll decisions)"
+            "6 Graph-ready candidates. Both counts were nonzero in consecutive samples spanning 1h 0m. The Graph count precedes full AQ admission."
         )
+    );
+    assert!(
+        of(&global, Signal::IdleSlots)[0]
+            .detail
+            .contains("delivery_policy_held (4 poll decisions)")
     );
     // Nothing of P's ready: no idle-slots finding for P, whatever Q has.
     for minute in &mut capacity {
@@ -713,7 +799,10 @@ fn incident_4_lock_contention_shows_idle_slots_unstarted_attempts_and_a_drop() {
         ..sources()
     };
     let body = render(Scope::Project(P), NOW, &project(&s));
-    assert!(!body.contains("Idle slots while work is ready"), "{body}");
+    assert!(
+        !body.contains("Idle fleet slots and Graph-ready candidates"),
+        "{body}"
+    );
     assert!(
         body.contains("\n\nAttempts that never started:\noffer not accepted (2):"),
         "{body}"
@@ -727,7 +816,7 @@ fn incident_4_lock_contention_shows_idle_slots_unstarted_attempts_and_a_drop() {
     }
     let global = render(Scope::Global, NOW, &global(&s));
     assert!(
-        global.contains("free slots while tasks are ready (1)"),
+        global.contains("fleet capacity and Graph-ready candidates (1)"),
         "{global}"
     );
     assert!(global.contains("- the fleet: 1 completions in the last hour against 10.0 per hour over the 6h 0m before it, a drop of at least 50%."), "{global}");
@@ -862,10 +951,16 @@ fn fleet_observations_do_not_become_project_ready_holds_or_throughput() {
     let findings = global(&s);
     let idle = of(&findings, Signal::IdleSlots);
     assert_eq!(idle.len(), 1);
+    assert_eq!(idle[0].cause, "free slots while tasks are ready");
     let detail = &idle[0].detail;
-    assert!(detail.starts_with("platform-wide: 4 free slots"));
-    assert!(detail.contains("6 tasks are ready"));
-    assert!(detail.contains("repeated polls, not ready-task counts"));
+    assert!(detail.starts_with("The latest fleet sample counted 4 free slots"));
+    assert!(detail.contains("6 Graph-ready candidates"));
+    assert!(detail.contains(
+        "Poll decisions from the latest recorded minute are sampled separately from fleet capacity"
+    ));
+    let body = render(Scope::Global, NOW, &findings);
+    assert!(body.contains("\n\nIdle fleet slots and Graph-ready candidates:\nfleet capacity and Graph-ready candidates (1):"));
+    assert!(!body.contains("free slots while tasks are ready"));
     assert!(detail.contains("zero_available_slots (37 poll decisions; constraint: the polling node advertised zero available slots"));
     assert!(detail.contains("project_node_ineligible (12 poll decisions; constraint: the polling node is excluded by the project node/group eligibility policy"));
     for task in [id(42), id(43)] {
@@ -1199,4 +1294,60 @@ fn global_holds_reach_the_supervisor_before_long_failure_history() {
     assert!(body.contains("Verify pickup or delivery"));
     assert!(!body.contains("Send shared infrastructure failures to the global supervisor"));
     assert!(body.len() <= SUPERVISOR_MESSAGE_BYTES);
+}
+
+#[test]
+fn global_digest_puts_a_complete_pinned_read_in_the_inline_prefix() {
+    let report = PolicyReport::new(R, id(91), &"b".repeat(64), None);
+    let read = report.read.clone();
+    let mut holds: Vec<_> = (1..=40)
+        .map(|n| Hold {
+            project: R,
+            task: id(n),
+            attempt: id(100 + n),
+            reason: if n <= 20 {
+                "lineage_retry_budget_exhausted".into()
+            } else {
+                "policy".into()
+            },
+            cause: None,
+            report: None,
+            since_ms: NOW - MINUTE_MS,
+        })
+        .collect();
+    holds.push(Hold {
+        project: R,
+        task: id(41),
+        attempt: id(141),
+        reason: "policy".into(),
+        cause: None,
+        report: Some(report),
+        since_ms: NOW,
+    });
+    let sources = Sources { holds, ..sources() };
+    let body = render(Scope::Global, NOW, &global(&sources));
+    let read_start = body.find(&read).unwrap();
+    let prefix = serde_json::to_string(&body[..read_start + read.len()]).unwrap();
+    // The controller counts JSON escapes against the available inline body bytes.
+    assert!(prefix.len() <= 1400, "read ends at byte {}", prefix.len());
+    assert_eq!(body.matches(&read).count(), 1);
+    assert!(read_start < body.find("lineage_retry_budget_exhausted").unwrap());
+    assert_eq!(body.matches("\n\nHolds:").count(), 1);
+    assert_eq!(body.matches("\npolicy (21):").count(), 1);
+    assert_eq!(
+        body.matches("\nlineage_retry_budget_exhausted (20):")
+            .count(),
+        1
+    );
+    for n in 1..=41 {
+        assert_eq!(
+            body.matches(&format!("\n- task {}, attempt ", id(n)))
+                .count(),
+            1
+        );
+    }
+
+    let scope = Scope::Project(R);
+    let project = render(scope, NOW, &compose(scope, NOW, &settings(), &sources));
+    assert!(project.find("lineage_retry_budget_exhausted").unwrap() < project.find(&read).unwrap());
 }

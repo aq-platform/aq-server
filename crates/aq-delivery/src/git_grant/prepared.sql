@@ -11,7 +11,10 @@ JOIN execution_attempts prev ON prev.attempt_id=p.attempt_id AND prev.task_id=a.
 JOIN delivery_git_grants pg ON pg.attempt_id=prev.attempt_id AND pg.repository_id=g.repository_id
 JOIN profiled_launches pl ON pl.attempt_id=prev.attempt_id
 WHERE a.attempt_id=$1 AND a.task_id=$2 AND a.holds_task AND r.report_id=$3
-  AND g.repository_id=$4 AND g.task_ref=$5 AND g.update_from_main AND g.lease<>g.base
+  AND g.repository_id=$4 AND g.task_ref=$5
+  -- A successful no-edit report can inherit the exact base itself.
+  AND CASE WHEN $8 THEN g.lease=g.base AND NOT g.update_from_main
+           ELSE g.update_from_main AND g.lease<>g.base END
   AND g.base=l.execution_spec#>>'{source,resolved_object,hex}'
   AND l.execution_spec#>>'{source,project_id}'=$6
   AND l.execution_spec#>>'{source,repository_binding_generation}'=$7

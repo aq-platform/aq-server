@@ -25,14 +25,6 @@ pub(super) struct Target {
     pub(super) expected_generation: u64,
 }
 
-/// Why the hold is checked: receipt recovery also accepts an assignment the
-/// server already recorded as stopped and released, whose slot may be reused.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Purpose {
-    Diagnosis,
-    ReceiptRecovery(Uuid),
-}
-
 impl Target {
     pub(super) fn valid(&self) -> bool {
         aq_machine_control::valid_machine_key(&self.machine_id)
@@ -70,7 +62,6 @@ impl Target {
         expected_boot: Option<Uuid>,
         received_available: bool,
         at: i64,
-        purpose: Purpose,
     ) -> Result<Hold> {
         if let Err(error) = crate::logins::live(conn, self.node_id).await {
             return if error.0 == StatusCode::FORBIDDEN {
@@ -98,45 +89,7 @@ impl Target {
         let Some(report) = observation.report.filter(|r| r.boot_id == boot) else {
             return Ok(Hold::Missing("fresh_slot_report_missing"));
         };
-        // A stopped assignment can still own its task after its physical slot
-        // has been reused. The worker verifies the original sealed journal.
-        if matches!(purpose, Purpose::ReceiptRecovery(_)) {
-            let archived: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM execution_attempts a
-                 JOIN profiled_stopped_receipts s USING(attempt_id,node_id)
-                 JOIN execution_attempt_compute c USING(attempt_id)
-                 WHERE a.attempt_id=$1 AND a.node_id=$2 AND a.holds_task AND c.released)",
-            )
-            .bind(self.expected_attempt_id)
-            .bind(self.node_id)
-            .fetch_one(&mut *conn)
-            .await?;
-            if archived {
-                return Ok(Hold::Present { boot, since: None });
-            }
-        }
         let Some(slot) = report.unavailable.into_iter().find(|s| s.slot == self.slot) else {
-            // The assignment boot scopes the sealed journal. The receiver boot
-            // above fences dispatch and acknowledgment. Require the current
-            // boot's proof unless replay already committed the exact phase stop.
-            if let Purpose::ReceiptRecovery(operation) = purpose
-                && self.boot_id != boot
-                && !recovery::restart::verified(conn, self, boot).await?
-            {
-                // A durable phase stop and prior verified diagnosis can outlive
-                // the receiver boot. Only finish the interrupted recovery.
-                let resume =
-                    recovery::restart::continuation(conn, self.node_id, boot, operation).await?;
-                if resume.as_deref() != Some(self) {
-                    return Ok(Hold::Missing("stale_boot"));
-                }
-                if let Some(why) =
-                    receiver_unavailable(conn, self.node_id, boot, at, recovery::ACK).await?
-                {
-                    return Ok(Hold::Missing(why));
-                }
-                return Ok(Hold::Present { boot, since: None });
-            }
             if received_available {
                 return Ok(Hold::Present { boot, since: None });
             }
@@ -280,7 +233,6 @@ impl Job {
                     self.receiver_boot,
                     self.result.is_some() && self.hold_since.is_none(),
                     at,
-                    Purpose::Diagnosis,
                 )
                 .await?
             {
@@ -382,7 +334,7 @@ pub async fn request(
     }
     let legacy: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM worker_diagnostic_jobs WHERE id=$1
-             UNION ALL SELECT 1 FROM worker_receipt_recoveries WHERE operation_id=$1)",
+)",
     )
     .bind(req.operation_id)
     .fetch_one(&mut *conn)
@@ -404,9 +356,7 @@ pub async fn request(
     let hold = if project.is_none() {
         Hold::Missing("assignment_mismatch")
     } else {
-        req.target
-            .current_hold(conn, None, false, at, Purpose::Diagnosis)
-            .await?
+        req.target.current_hold(conn, None, false, at).await?
     };
     let (receiver_boot, hold_since, reason) = match hold {
         Hold::Present { boot, since } => (
@@ -597,7 +547,7 @@ pub(super) async fn save(
         ));
     }
     if let Some(previous) = job.result {
-        return if details == previous {
+        return if details.replays(previous) {
             Ok(())
         } else {
             Err(conflict("Held-slot diagnostic receipt changed"))

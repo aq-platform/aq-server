@@ -216,6 +216,7 @@ struct Git {
     contains: Arc<AtomicBool>,
     ancestry: Arc<Mutex<HashMap<(String, String), bool>>>,
     patches: Arc<Mutex<Patches>>,
+    patch_refusals: Arc<Mutex<HashMap<(String, String), &'static str>>>,
     path_reads: Arc<Mutex<HashMap<(String, String), Value>>>,
     retained_heads: Arc<Mutex<HashMap<Uuid, String>>>,
     requests: Arc<Mutex<Vec<Value>>>,
@@ -243,6 +244,7 @@ impl Git {
             contains: Arc::new(AtomicBool::new(true)),
             ancestry: Arc::default(),
             patches: Arc::default(),
+            patch_refusals: Arc::default(),
             path_reads: Arc::default(),
             retained_heads: Arc::default(),
             requests: Arc::default(),
@@ -254,6 +256,7 @@ impl Git {
             git.requests.clone(),
         );
         let path_reads = git.path_reads.clone();
+        let patch_refusals = git.patch_refusals.clone();
         let retained_heads = git.retained_heads.clone();
         let repo = git.repo.clone();
         let followed = git.followed.clone();
@@ -323,7 +326,7 @@ impl Git {
                             "retention_handle":handle,"synced_at_ms":time.load(Ordering::SeqCst)})
                     }
                     "capabilities" => {
-                        json!({"operations":["contains","diff.patch"],"limits":{"diff_patch_bytes":4194304}})
+                        json!({"operations":["contains","diff.patch","diff","tree"],"limits":{"diff_patch_bytes":4194304}})
                     }
                     "contains" => {
                         let pause = pause_contains.lock().unwrap().take();
@@ -378,14 +381,27 @@ impl Git {
                         json!({"oid":p["oid"],"tree":typed(repo.oid(&format!("{head}^{{tree}}"))),
                             "parents":[typed(repo.oid(&format!("{head}^")))]})
                     }
-                    op @ ("diff" | "tree") => {
-                        path_reads.lock().unwrap()[&(op.to_string(), p.to_string())].clone()
-                    }
+                    op @ ("diff" | "tree") => path_reads
+                        .lock()
+                        .unwrap()
+                        .get(&(op.to_string(), p.to_string()))
+                        .cloned()
+                        .unwrap_or_else(|| json!({"truncated":true})),
                     "diff.patch" => {
                         let key = (
                             p["base"]["hex"].as_str().unwrap().to_owned(),
                             p["target"]["hex"].as_str().unwrap().to_owned(),
                         );
+                        let refusal = patch_refusals.lock().unwrap().get(&key).copied();
+                        if let Some(code) = refusal {
+                            let reply = missing(code);
+                            reader
+                                .get_mut()
+                                .write_all(format!("{reply}\n").as_bytes())
+                                .await
+                                .unwrap();
+                            continue;
+                        }
                         let bytes = patches.lock().unwrap().get(&key).cloned().or_else(|| {
                             repo.lock().unwrap().as_ref().map(|repo| {
                                 repo.git(&["diff", "--binary", "--full-index", &key.0, &key.1])
@@ -1138,7 +1154,7 @@ async fn queue_first(
             .await
             .unwrap();
     let id = publication::identity(
-        &pool,
+        &mut pool.acquire().await.unwrap(),
         source.project_id,
         report,
         &revision,

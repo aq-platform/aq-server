@@ -18,6 +18,7 @@ pub mod hosted;
 pub use harnesses::{Running, boot_adapter, listed};
 pub mod commands;
 pub mod git;
+pub mod qualify;
 mod store;
 pub use store::admitted_definition;
 pub mod worker;
@@ -125,9 +126,9 @@ impl<'a> Catalog<'a> {
             })
     }
     fn admitted(&self, environment: &str) -> Option<&store::Version> {
-        self.versions
-            .iter()
-            .find(|v| matches(&v.admitted, environment))
+        self.versions.iter().find(|v| {
+            (v.node.is_none() || environment.contains('@')) && matches(&v.admitted, environment)
+        })
     }
     /// The template `environment` (`name` or `name@version`) runs: its
     /// admitted version (the newest for a bare name), else the one digest the
@@ -172,14 +173,40 @@ impl<'a> Catalog<'a> {
             .as_ref()
             == Some(listed)
     }
+    /// Scoped versions require the exact project pin and the approved node.
+    pub fn allows(
+        &self,
+        node: Uuid,
+        binding: &ProjectBinding,
+        environment: &str,
+        listed: &ArtifactRef,
+    ) -> bool {
+        let (id, version) = hosted::DESKTOP_PG_ENVIRONMENT
+            .split_once('@')
+            .expect("versioned environment");
+        if listed.id.as_str() != id || listed.version.as_str() != version {
+            return true;
+        }
+        let exact = hosted::DESKTOP_PG_ENVIRONMENT;
+        self.admitted(exact).is_none_or(|v| {
+            v.node.is_none_or(|approved| {
+                node == approved
+                    && v.project == Some(binding.project_id)
+                    && environment == exact
+                    && binding.allowed_environments.iter().any(|e| e == exact)
+                    && v.body_digest == listed.digest
+            })
+        })
+    }
     /// The platform text the admitted version of `environment` carries; none
     /// for a boot environment, whose text the server ships.
     pub fn platform_text(&self, environment: &str) -> Option<&str> {
         self.admitted(environment)?.platform_text.as_deref()
     }
     /// Every admitted version, newest first, for nodes to pull and report.
-    pub fn admitted_for_nodes(&self) -> Vec<AdmittedEnvironment> {
+    pub fn admitted_for_node(&self, node: Uuid) -> Vec<AdmittedEnvironment> {
         (self.versions.iter())
+            .filter(|v| v.node.is_none_or(|approved| node == approved))
             .map(|v| AdmittedEnvironment {
                 id: v.admitted.environment.clone(),
                 version: v.admitted.version.clone(),
@@ -216,11 +243,18 @@ struct Entry {
     harness: Value,
 }
 
-async fn inventory(pool: &PgPool, scope: WorkerScope<'_>, now_ms: i64) -> sqlx::Result<Vec<Value>> {
+async fn inventory(
+    pool: &PgPool,
+    scope: WorkerScope<'_>,
+    now_ms: i64,
+) -> sqlx::Result<Vec<(Uuid, ArtifactRef)>> {
     Ok(entries(pool, scope, now_ms)
         .await?
         .into_iter()
-        .map(|entry| entry.harness["environment"].clone())
+        .filter_map(|entry| {
+            let reference = serde_json::from_value(entry.harness["environment"].clone()).ok()?;
+            Some((entry.node, reference))
+        })
         .collect())
 }
 
@@ -285,16 +319,16 @@ pub async fn live_services(
     let environments = inventory(pool, scope, now_ms).await?;
     Ok(environments
         .into_iter()
-        .filter_map(|value| serde_json::from_value::<ArtifactRef>(value).ok())
-        .filter(|listed| catalog.definition(listed).is_some())
-        .filter_map(|listed| {
+        .filter(|(_, listed)| catalog.definition(listed).is_some())
+        .filter_map(|(node, listed)| {
             let id = listed.id.as_str();
             let exact = format!("{id}@{}", listed.version.as_str());
-            binding
-                .allowed_environments
-                .iter()
-                .any(|allowed| allowed == id || allowed == &exact)
-                .then_some(exact)
+            (catalog.allows(node, binding, &exact, &listed)
+                && binding
+                    .allowed_environments
+                    .iter()
+                    .any(|allowed| allowed == id || allowed == &exact))
+            .then_some(exact)
         })
         .flat_map(|environment| catalog.provides(&environment))
         .collect())
@@ -313,13 +347,12 @@ pub async fn served(
     Ok(inventory(pool, scope, now_ms)
         .await?
         .into_iter()
-        .any(|value| {
-            serde_json::from_value::<ArtifactRef>(value).is_ok_and(|reference| {
-                (reference.id.as_str() == environment
-                    || format!("{}@{}", reference.id.as_str(), reference.version.as_str())
-                        == environment)
-                    && (services.is_empty() || catalog.serves(&reference, services))
-            })
+        .any(|(node, reference)| {
+            (reference.id.as_str() == environment
+                || format!("{}@{}", reference.id.as_str(), reference.version.as_str())
+                    == environment)
+                && catalog.allows(node, scope.binding, environment, &reference)
+                && (services.is_empty() || catalog.serves(&reference, services))
         }))
 }
 
@@ -331,13 +364,14 @@ async fn live_fits(
     now_ms: i64,
 ) -> sqlx::Result<std::collections::BTreeSet<String>> {
     let mut fits = std::collections::BTreeSet::new();
-    for definition in inventory(pool, scope, now_ms).await? {
-        if let Ok(listed) = serde_json::from_value::<ArtifactRef>(definition)
-            && catalog.serves(&listed, required)
-        {
+    for (node, listed) in inventory(pool, scope, now_ms).await? {
+        if catalog.serves(&listed, required) {
             let id = listed.id.as_str();
-            fits.insert(id.to_owned());
-            fits.insert(format!("{id}@{}", listed.version.as_str()));
+            for environment in [id.to_owned(), format!("{id}@{}", listed.version.as_str())] {
+                if catalog.allows(node, scope.binding, &environment, &listed) {
+                    fits.insert(environment);
+                }
+            }
         }
     }
     Ok(fits)
@@ -435,6 +469,8 @@ mod tests {
             json!([]),
             json!([]),
             json!([]),
+            None,
+            None,
         ))
         .unwrap()
     }

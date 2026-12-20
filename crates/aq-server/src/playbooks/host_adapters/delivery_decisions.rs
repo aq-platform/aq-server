@@ -27,14 +27,20 @@ impl DeliverySettlement for ServerSettlement {
         settled.map_err(|e| pending("work.complete", result, e))
     }
     async fn send_back(&self, result: Uuid, reason: &str) -> Result<Settled> {
+        if repair_return(reason)
+            && super::delivery_repairs::supported(&self.0)
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM delivery_repairs WHERE original_result=$1)",
+            )
+            .bind(result)
+            .fetch_one(&self.0.store.pool)
+            .await?
+        {
+            return Ok(Settled::Stale);
+        }
         use crate::profiled_execution::settlement::return_by_playbook as send_back;
         let settled = send_back(&self.0, result, reason).await;
         settled.map_err(|e| pending("work.return", result, e))
-    }
-    async fn merged_elsewhere(&self, result: Uuid, owner: Uuid) -> Result<bool> {
-        crate::profiled_execution::human_results::record_task_branch_merge(&self.0, result, owner)
-            .await
-            .map_err(|e| pending("hold expiry", result, e))
     }
     async fn unsettled_merge(&self, task: Uuid, result: Uuid, now_ms: i64) -> Result<()> {
         let mut tx = self.0.store.pool.begin().await?;
@@ -67,15 +73,31 @@ impl DeliverySettlement for ServerSettlement {
             .await
             .map_err(|error| pending("source custody reconciliation", owner, error))
     }
-    async fn release_stopped(&self, owner: Uuid, cutoff_ms: i64) -> Result<Vec<Uuid>> {
-        crate::profiled_execution::disposition::expire(&self.0, owner, cutoff_ms)
-            .await
-            .map_err(|error| {
-                tracing::warn!(?error, "expired stopped attempts not released");
-                Error::Unknown
-            })
+    async fn repair_holds(&self) -> Result<Vec<Uuid>> {
+        if !super::delivery_repairs::supported(&self.0) {
+            return Ok(Vec::new());
+        }
+        Ok(sqlx::query_scalar(
+            "SELECT DISTINCT r.original_result FROM delivery_repairs r
+             JOIN delivery_decisions d ON d.result_id=r.original_result AND d.decision='held'",
+        )
+        .fetch_all(&self.0.store.pool)
+        .await?)
     }
 }
+fn repair_return(reason: &str) -> bool {
+    matches!(reason, "checks_failed" | "merge_conflict")
+}
+
+/// Holds a refused return does not replace: each waits for its own server
+/// condition or command.
+const KEPT_HOLDS: [&str; 5] = [
+    "supervisor_dequeued",
+    decisions::NOT_DELIVERABLE,
+    decisions::OWNER_DRAFT,
+    decisions::ACTORLESS_LINEAGE,
+    aq_delivery::retained_publication::HOST_REFUSAL_HOLD,
+];
 fn pending(command: &str, result: Uuid, error: crate::error::AppError) -> Error {
     tracing::warn!(command, %result, ?error, "playbook decision remains pending");
     Error::Unknown
@@ -159,10 +181,9 @@ impl Service {
         self.finish(intent, &identity, answer).await
     }
 
-    /// A refused settlement cannot release the attempt. Stop automatic reannouncement
-    /// and expiry, preserving final decisions and gates with their own owner action.
-    /// Only returned decisions can carry detail, so record the owner and wake
-    /// condition in the same transaction on the refusing effect.
+    /// Preserve an active repair's recheck. Another refused return holds the
+    /// result for policy under its current facts: delivery decides again when
+    /// they move, or on `task.retry`. Record the wake on the refusing effect.
     pub(super) async fn hold_refused_return(
         &self,
         db: &mut PgConnection,
@@ -170,18 +191,41 @@ impl Service {
         receipt: &mut Value,
     ) -> Result<()> {
         let (task, result) = decision_subject(input)?;
+        if input["reason"].as_str().is_some_and(repair_return)
+            && self.host.as_ref().is_some_and(|host| super::delivery_repairs::supported(&host.state))
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM delivery_repairs WHERE original_result=$1 AND original_task=$2)",
+            ).bind(result).bind(task).fetch_one(&mut *db).await?
+        {
+            receipt["return_hold"] = json!({
+                "task_id": task,
+                "result_id": result,
+                "wake_condition": "checks recover or an owner resolves the delivery hold",
+            });
+            return Ok(());
+        }
+        let latest = self.delivery.latest_in(db, task).await?;
+        let facts = match latest.filter(|l| l.result_id == result) {
+            Some(l) => {
+                let at = (l.workspace_id, l.project_id, task);
+                let ops = self.ports()?.delivery_ops.as_ref();
+                aq_playbook_domain::delivery_store::hold_digest(db, ops, at).await?
+            }
+            None => String::new(),
+        };
         let held = sqlx::query(
-            "INSERT INTO delivery_decisions AS d (result_id,task_id,decision,reason,decided_at_ms)
-             VALUES ($1,$2,'held','policy',$3)
-             ON CONFLICT (result_id) DO UPDATE SET reason='policy',
+            "INSERT INTO delivery_decisions AS d (result_id,task_id,decision,reason,decided_at_ms,facts_digest)
+             VALUES ($1,$2,'held','policy',$3,$5)
+             ON CONFLICT (result_id) DO UPDATE SET reason='policy',facts_digest=EXCLUDED.facts_digest,
                decided_at_ms=CASE WHEN d.reason='policy' THEN d.decided_at_ms ELSE EXCLUDED.decided_at_ms END
              WHERE d.task_id=EXCLUDED.task_id AND d.decision='held'
-               AND ((d.reason=ANY($4)) IS NOT TRUE OR d.reason IN ('returns_exhausted','policy'))",
+               AND (d.reason=ANY($4)) IS NOT TRUE",
         )
         .bind(result)
         .bind(task)
         .bind(self.now()?)
-        .bind(&decisions::OWNER_GATED_HOLDS[..])
+        .bind(&KEPT_HOLDS[..])
+        .bind(facts)
         .execute(db)
         .await?;
         if held.rows_affected() == 1 {
@@ -189,7 +233,7 @@ impl Service {
                 "task_id": task,
                 "result_id": result,
                 "owner_user_id": self.namespace.owner_user_id,
-                "wake_condition": "owner task.retry authorized",
+                "wake_condition": "its facts change or task.retry",
             });
         }
         Ok(())
@@ -252,10 +296,13 @@ impl Service {
         }
         #[cfg(feature = "scoped_playbooks")]
         let detail = detail.or_else(|| intent.input["detail"].as_str());
+        let at = (latest.workspace_id, latest.project_id, task);
+        let ops = self.ports()?.delivery_ops.as_ref();
+        let facts = aq_playbook_domain::delivery_store::hold_digest(&mut tx, ops, at).await?;
         decisions::hold(
             &mut tx,
             (task, latest.result_id),
-            &intent.input,
+            (&intent.input, &facts),
             detail,
             self.now()?,
         )
@@ -323,7 +370,7 @@ impl Service {
 
     /// A single-phase command's retained answer, or `None` for a fresh one.
     /// It never leaves a pending row.
-    fn single_phase(stage: Option<Stage>) -> Result<Option<HostResult>> {
+    pub(super) fn single_phase(stage: Option<Stage>) -> Result<Option<HostResult>> {
         match stage.ok_or(Error::Unknown)? {
             Stage::Retained(result) => Ok(Some(result)),
             Stage::Pending(_) => Err(Error::Unknown),

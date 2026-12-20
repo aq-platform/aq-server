@@ -530,6 +530,11 @@ that reaches a bound with work left is followed after 10 ms, not after
 | `tick_budget_ms` | 15 000 | 1 000–120 000 | The tick starts no new transition after this long. |
 | `route_error_retries` | 3 | 0–20 | Routing runs retired and the task asked about again, per task version. |
 
+With the `research_loops` build feature, the driver limits also contain
+`research_chunk_operations` (1–100, default 100) for the Graph mutations in one
+batch chunk and `research_output_max_bytes` (1–1 048 576, default 1 048 576) for
+a task's structured output file.
+
 A command a transition creates is handed to the host in the same tick, before
 the next transition, so its `deadline_ms` is spent in the host call and not
 waiting for the next quantum. A routing run blocked because a `work.route` or

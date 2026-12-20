@@ -88,13 +88,27 @@ pub const TABLES: [(&str, &str); 9] = [
         // is kept for good: deleting it violated their foreign keys, so every
         // pass of this table failed with playbook_storage_unknown and nothing
         // was deleted (task 5d1e2f30).
-        "DELETE FROM playbook_host_operations WHERE operation_id IN (SELECT o.operation_id FROM playbook_host_operations o WHERE o.namespace_id=$1 AND o.generation=$2 AND o.status<>'running' AND NOT EXISTS(SELECT 1 FROM playbook_effects e WHERE e.namespace_id=o.namespace_id AND e.generation=o.generation AND e.intent_id=o.intent_id AND NOT playbook_run_finished($1,$2,e.run_id)) \
+        //
+        // A pass skips the newest keep_finished finished operations in the
+        // index (migration 0314), takes the next delete_batch, newest first,
+        // and deletes those of them that nothing above keeps. It reads about
+        // keep_finished index entries and checks at most delete_batch
+        // operations, however many are kept or wait to be deleted. It used to
+        // check every operation and effect of the generation first: 3.7 s at
+        // 60,000 operations, past the bridge's 2 s statement timeout, so a
+        // pass deleted nothing and the next one was slower (task 90800000).
+        // A kept operation among the newest keep_finished counts towards them.
+        "DELETE FROM playbook_host_operations WHERE operation_id IN (SELECT o.operation_id FROM (\
+         SELECT f.operation_id,f.namespace_id,f.generation,f.intent_id FROM playbook_host_operations f WHERE f.namespace_id=$1 AND f.generation=$2 AND f.status<>'running' \
+         AND (COALESCE(f.completed_at_ms,-1),f.operation_id)<=(SELECT COALESCE(c.completed_at_ms,-1),c.operation_id FROM playbook_host_operations c WHERE c.namespace_id=$1 AND c.generation=$2 AND c.status<>'running' ORDER BY COALESCE(c.completed_at_ms,-1) DESC,c.operation_id DESC OFFSET $3 LIMIT 1) \
+         ORDER BY COALESCE(f.completed_at_ms,-1) DESC,f.operation_id DESC LIMIT $4) o \
+         WHERE NOT EXISTS(SELECT 1 FROM playbook_effects e WHERE e.namespace_id=o.namespace_id AND e.generation=o.generation AND e.intent_id=o.intent_id AND NOT playbook_run_finished($1,$2,e.run_id)) \
          AND NOT EXISTS(SELECT 1 FROM retained_publication_dispatches r WHERE r.operation_id=o.operation_id) \
          AND NOT EXISTS(SELECT 1 FROM retained_publication_recovery_requests r WHERE r.publication_operation_id=o.operation_id) \
          AND NOT EXISTS(SELECT 1 FROM retained_publication_recoveries r WHERE r.publication_operation_id=o.operation_id) \
          AND NOT EXISTS(SELECT 1 FROM retained_publication_redispatch_requests r WHERE r.publication_operation_id=o.operation_id) \
-         AND NOT EXISTS(SELECT 1 FROM retained_publication_redispatches r WHERE r.operation_id=o.operation_id OR r.previous_operation_id=o.operation_id) \
-         ORDER BY o.completed_at_ms DESC NULLS LAST,o.operation_id DESC OFFSET $3 LIMIT $4) AND $5::bigint>0",
+         AND NOT EXISTS(SELECT 1 FROM retained_publication_redispatches r WHERE r.operation_id=o.operation_id OR r.previous_operation_id=o.operation_id)) \
+         AND $5::bigint>0",
     ),
     // Health scans once reconciled or expired (an expired scan cannot be).
     (

@@ -8,7 +8,7 @@ use super::*;
 use crate::policy::{QueueRemoval, RemovalProvenance};
 use chrono::{DateTime, Utc};
 
-const LOOK: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){id state isDraft headRefOid baseRefName baseRefOid isMergeQueueEnabled mergeQueueEntry{state position headCommit{oid}} timelineItems(last:3,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename ... on AddedToMergeQueueEvent{id createdAt} ... on RemovedFromMergeQueueEvent{id reason createdAt actor{login ... on Bot{databaseId} ... on User{databaseId}} beforeCommit{oid}}}}}}}";
+const LOOK: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){id state isDraft headRefOid baseRefName baseRefOid baseRef{name prefix repository{nameWithOwner} target{oid}} isMergeQueueEnabled mergeQueueEntry{state position headCommit{oid}} timelineItems(last:3,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename ... on AddedToMergeQueueEvent{id createdAt} ... on RemovedFromMergeQueueEvent{id reason createdAt actor{login ... on Bot{databaseId} ... on User{databaseId}} beforeCommit{oid}}}}}}}";
 const ENQUEUE: &str = "mutation($id:ID!,$head:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$id,expectedHeadOid:$head}){mergeQueueEntry{state position enqueuedAt headCommit{oid}}}}";
 const ENTRY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){id merged mergeQueueEntry{state}}}}";
 const DEQUEUE: &str =
@@ -77,6 +77,19 @@ pub(super) struct QueuedPull {
     state: Option<String>,
     base_ref_name: Option<String>,
     base_ref_oid: Option<String>,
+    base_ref: Option<BaseRef>,
+}
+#[derive(Deserialize)]
+struct BaseRef {
+    name: String,
+    prefix: String,
+    repository: BaseRepository,
+    target: Option<Commit>,
+}
+#[derive(Deserialize)]
+struct BaseRepository {
+    #[serde(rename = "nameWithOwner")]
+    name_with_owner: String,
 }
 #[derive(Deserialize)]
 struct Timeline {
@@ -121,16 +134,24 @@ struct QueueEntrySnapshot {
     position: Option<i64>,
 }
 impl QueueEntrySnapshot {
+    /// The merge group commit the queue is testing for this entry: its head
+    /// commit once that is no longer the pull request head itself.
+    fn group(&self, head: &str) -> Option<&str> {
+        let commit = self.head_commit.as_ref()?.oid.as_str();
+        (commit != head).then_some(commit)
+    }
+
     fn at_head(&self, head: &str) -> Option<QueueEntry> {
         self.head_commit
             .as_ref()
             .filter(|commit| commit.oid == head)?;
-        Some(QueueEntry {
-            position: self
-                .position
-                .filter(|position| *position > 0)
-                .map(|p| p as u64),
-        })
+        Some(self.entry())
+    }
+
+    fn entry(&self) -> QueueEntry {
+        QueueEntry {
+            position: self.position.filter(|p| *p > 0).map(|p| p as u64),
+        }
     }
 }
 #[derive(Deserialize)]
@@ -145,6 +166,52 @@ enum Since<'a> {
     Removed(&'a QueueEvent),
 }
 impl QueuedPull {
+    // baseRefOid describes the PR and can lag a newer commit on the branch.
+    // Resolve the live tip from the same repository and exact branch instead.
+    async fn migration_order(
+        &self,
+        s: &Session<'_>,
+        repo: &GitHubRepository,
+        head: &str,
+    ) -> GitHubResult<Option<MergeOutcome>> {
+        let unavailable = || GitHubApiError::Protocol("unconfirmed target branch tip".into());
+        let branch = self.base_ref.as_ref().ok_or_else(unavailable)?;
+        if branch.prefix != "refs/heads/"
+            || branch.name.is_empty()
+            || self.base_ref_name.as_deref() != Some(branch.name.as_str())
+            || !branch
+                .repository
+                .name_with_owner
+                .eq_ignore_ascii_case(&format!("{}/{}", repo.owner, repo.name))
+        {
+            return Err(unavailable());
+        }
+        let tip = &branch.target.as_ref().ok_or_else(unavailable)?.oid;
+        if commit_sha(tip).is_err() || tip.bytes().all(|b| b == b'0') {
+            return Err(unavailable());
+        }
+        let queue = self.is_merge_queue_enabled.then_some(branch.name.as_str());
+        // The PR exists. A missing catalog is already handled by checking
+        // the commit's root. A remaining 404 leaves migration order unknown.
+        match s.migration_order(head, tip, queue, repo).await {
+            Err(GitHubApiError::NotFound) => Err(GitHubApiError::Protocol(
+                "GitHub could not confirm migration inputs at these revisions".into(),
+            )),
+            result => result,
+        }
+    }
+
+    // Match the independent REST observation to the live GraphQL PR. As
+    // with confirm_enqueue, headCommit can be null or the group commit.
+    pub(super) fn membership(&self, head: &str, base: &str) -> Option<QueueEntry> {
+        if self.is_draft || !self.is_merge_queue_enabled || !self.at(head, base) {
+            return None;
+        }
+        self.merge_queue_entry
+            .as_ref()
+            .map(QueueEntrySnapshot::entry)
+    }
+
     fn validate_enqueue(&self, head: &str) -> GitHubResult<()> {
         if self.is_draft {
             return Err(GitHubApiError::PullRequestDraft);
@@ -280,6 +347,22 @@ impl Session<'_> {
                 .map_err(enqueue_error)?;
             return Ok(false);
         }
+        // Replays above only observe an existing entry. Apply the same live
+        // catalog check as delivery immediately before a new operator enqueue.
+        if let Some(outcome) = pull
+            .migration_order(self, repo, head)
+            .await
+            .map_err(enqueue_error)?
+        {
+            let message = match outcome {
+                MergeOutcome::MigrationOrderConflict { message } => message,
+                MergeOutcome::EnqueueDeferred => {
+                    "Wait for the earlier migration in the merge queue, then retry.".into()
+                }
+                _ => "Could not confirm migration order for this head.".into(),
+            };
+            return Err(GitHubApiError::Invalid { message });
+        }
         let answer = self
             .enqueue_at_head(&pull.id, head)
             .await
@@ -361,7 +444,11 @@ impl Session<'_> {
             .ok_or(GitHubApiError::NotFound)
     }
 
-    async fn graphql<T: DeserializeOwned>(&self, query: &str, variables: Value) -> GitHubResult<T> {
+    pub(super) async fn graphql<T: DeserializeOwned>(
+        &self,
+        query: &str,
+        variables: Value,
+    ) -> GitHubResult<T> {
         self.app
             .client()
             .graphql(query, variables, Auth::Installation(&self.token))
@@ -392,32 +479,29 @@ impl MergeTarget<'_> {
     pub(super) async fn through_queue(
         &self,
         s: &Session<'_>,
-        pull: &WirePull,
+        queued: &QueuedPull,
         observation: &mut MergeObservation,
     ) -> GitHubResult<Option<MergeOutcome>> {
-        let queued = s.queue_look(self.repo, pull.number).await?;
         if !queued.is_merge_queue_enabled {
             return Ok(None);
         }
         let outcome = match self.queue.action {
             QueueAction::Observe(anchor) | QueueAction::Enqueue(anchor) => {
-                self.recovery_queue(s, &queued, &pull.base.sha, anchor, observation)
-                    .await?
+                self.recovery_queue(s, queued, anchor, observation).await?
             }
             QueueAction::Normal => match (
                 queued.merge_queue_entry.is_some(),
                 queued.since(&self.queue),
             ) {
-                // A live entry stays in the queue past the deadline.
-                (true, _) | (false, Since::Added) => MergeOutcome::Queued,
+                // A live entry stays in the queue past the deadline, unless its
+                // merge group's required checks already failed (P37).
+                (true, _) => self.failed_group(s, queued).await?,
+                (false, Since::Added) => MergeOutcome::Queued,
                 (false, Since::Removed(event)) => self.removed(s, event).await?,
                 (false, Since::Nothing) if self.queue.give_up => MergeOutcome::NotMergeable {
                     message: "the merge queue wait ended before it was enqueued".into(),
                 },
-                (false, Since::Nothing) => {
-                    self.enqueue(s, &queued, &pull.base.sha, observation)
-                        .await?
-                }
+                (false, Since::Nothing) => self.enqueue(s, queued, observation).await?,
             },
         };
         if outcome == MergeOutcome::Queued
@@ -425,8 +509,29 @@ impl MergeTarget<'_> {
             && let Some(entry) = queued.merge_queue_entry.as_ref()
         {
             observation.queue_entry = entry.at_head(self.head);
+            observation.queue_membership = queued.membership(self.head, self.base);
         }
         Ok(Some(outcome))
+    }
+    /// A live entry whose merge group has a failed required check: the
+    /// queue cannot merge it, so take it out now instead of waiting for
+    /// GitHub to, and answer as a `failed_checks` removal does.
+    async fn failed_group(
+        &self,
+        s: &Session<'_>,
+        queued: &QueuedPull,
+    ) -> GitHubResult<MergeOutcome> {
+        let group = queued
+            .merge_queue_entry
+            .as_ref()
+            .and_then(|entry| entry.group(self.head));
+        let (names, merge_group) = s.merge_group_failures(self.base, group).await?;
+        if names.is_empty() {
+            return Ok(MergeOutcome::Queued);
+        }
+        s.graphql::<Value>(DEQUEUE, json!({"id": queued.id}))
+            .await?;
+        Ok(MergeOutcome::ChecksFailed { names, merge_group })
     }
     /// GitHub's enqueue time for the entry it made at exactly the expected
     /// head; without one the entry is waited on but nothing is recorded.
@@ -449,7 +554,6 @@ impl MergeTarget<'_> {
         &self,
         s: &Session<'_>,
         queued: &QueuedPull,
-        base: &str,
         anchor: &InvalidQueueRemoval,
         observation: &mut MergeObservation,
     ) -> GitHubResult<MergeOutcome> {
@@ -469,7 +573,7 @@ impl MergeTarget<'_> {
         if event.is(anchor) {
             return match self.queue.action {
                 QueueAction::Enqueue(_) if !self.queue.give_up => {
-                    self.enqueue(s, queued, base, observation).await
+                    self.enqueue(s, queued, observation).await
                 }
                 _ => Ok(MergeOutcome::QueueReady),
             };
@@ -480,35 +584,39 @@ impl MergeTarget<'_> {
         Ok(waiting)
     }
 
-    async fn enqueue(
+    pub(super) async fn check_order(
         &self,
         s: &Session<'_>,
         queued: &QueuedPull,
-        base: &str,
-        observation: &mut MergeObservation,
-    ) -> GitHubResult<MergeOutcome> {
+        observation: &MergeObservation,
+    ) -> GitHubResult<Option<MergeOutcome>> {
         if let Some(head) = queued.head_ref_oid.as_deref()
             && head != self.head
         {
-            return Ok(self.moved(head));
+            return Ok(Some(self.moved(head)));
         }
         if queued
             .base_ref_name
             .as_deref()
             .is_some_and(|base| base != self.base)
         {
-            return Ok(MergeOutcome::NotMergeable {
-                message: "the pull request changed base before enqueue".into(),
-            });
+            return Ok(Some(MergeOutcome::NotMergeable {
+                message: "the pull request changed base before merge".into(),
+            }));
         }
-        if let Some(outcome) = self
-            .migration_order(
-                s,
-                observation,
-                queued.base_ref_oid.as_deref().unwrap_or(base),
-            )
-            .await?
-        {
+        if !observation.verify_migrations {
+            return Ok(None);
+        }
+        queued.migration_order(s, self.repo, self.head).await
+    }
+
+    async fn enqueue(
+        &self,
+        s: &Session<'_>,
+        queued: &QueuedPull,
+        observation: &mut MergeObservation,
+    ) -> GitHubResult<MergeOutcome> {
+        if let Some(outcome) = self.check_order(s, queued, observation).await? {
             return Ok(outcome);
         }
         if !observation.reserve_dispatch().await? {

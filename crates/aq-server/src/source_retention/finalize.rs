@@ -107,7 +107,7 @@ async fn owner_pass(
         tx.commit().await.map_err(internal)?;
         (a, t)
     };
-    Ok(Json(json!({
+    let mut body = json!({
         "attempt_id": a.attempt.attempt_id,
         "task_id": a.task_id,
         "holds_task": a.holds_task,
@@ -119,7 +119,38 @@ async fn owner_pass(
         "binding_generation": t.manifest.source.binding_generation,
         "source": t.manifest.checkpoint,
         "transfer": response(id, &t),
-    })))
+    });
+    if t.receipt.is_some() {
+        let children = checkpoint_children(state, &a, &t.manifest, false).await?;
+        if !children.is_empty() {
+            body["child_source_receipts"] = json!(children);
+        }
+    }
+    Ok(Json(body))
+}
+
+async fn checkpoint_children(
+    state: &AppState,
+    authority: &AuthorityView,
+    manifest: &TransferManifest,
+    retain: bool,
+) -> Result<Vec<Value>> {
+    use super::profiled_base::workspace::children::Parent;
+    use crate::profiled_execution::git_grant::workspaces::extensions::checkpoint_children;
+    checkpoint_children(
+        state,
+        Parent {
+            project: authority.project_id,
+            task: authority.task_id,
+            commit: &manifest.checkpoint.hex,
+            repository: aq_delivery::source_checks::Repository {
+                id: manifest.source.repository_id,
+                generation: manifest.source.binding_generation,
+            },
+        },
+        retain,
+    )
+    .await
 }
 
 impl Transfer {
@@ -267,6 +298,7 @@ impl Import<'_> {
         let (a, t) = self.load(&mut tx).await?;
         if t.receipt.is_some() {
             tx.commit().await.map_err(internal)?;
+            checkpoint_children(self.state, &a, &t.manifest, false).await?;
             return Ok(response(self.id, &t));
         }
         if t.state == "rejected" {
@@ -370,30 +402,25 @@ impl Import<'_> {
         evidence: Result<(CentralRetentionReceipt, Value)>,
         observed: Option<std::time::Instant>,
     ) -> Result<(AuthorityView, Transfer)> {
-        // Re-read authority and custody after Git I/O. A competing confirmation
-        // can remove staging and still supply the exact immutable result.
         let mut tx = self.transaction().await?;
-        let (current, mut latest) = self.load(&mut tx).await?;
-        latest.require_same_dispatch(t)?;
-        if current.session != previous.session || current.grant_id != previous.grant_id {
-            return Err(conflict("source import authority changed"));
+        let (current, latest) = self.confirm_scope(&mut tx, previous, t, observed).await?;
+        tx.commit().await.map_err(internal)?;
+        if latest.receipt.is_some() {
+            checkpoint_children(self.state, &current, &latest.manifest, false).await?;
+            return Ok((current, latest));
         }
+        let (receipt, raw) = evidence?;
+        reconciliation::verify_receipt(&raw, &receipt)?;
+        checkpoint_children(self.state, &current, &latest.manifest, true).await?;
+
+        // Child retention uses its own service operations. Refresh authority
+        // after that I/O before acknowledging the parent checkpoint.
+        let mut tx = self.transaction().await?;
+        let (current, mut latest) = self.confirm_scope(&mut tx, previous, t, observed).await?;
         if latest.receipt.is_some() {
             tx.commit().await.map_err(internal)?;
             return Ok((current, latest));
         }
-        latest.require_dispatch()?;
-        if let Some(start) = observed {
-            self.check_recovery_authority(&mut tx, &current, &latest)
-                .await?;
-            if start.elapsed() >= Duration::from_secs(30) {
-                return Err(AppError::UpdatesUnavailable(
-                    "source import observation expired".into(),
-                ));
-            }
-        }
-        let (receipt, raw) = evidence?;
-        reconciliation::verify_receipt(&raw, &receipt)?;
         let updated = sqlx::query("UPDATE source_transfers SET state='retained',receipt=$2,central_receipt=$3,updated_at=now() WHERE transfer_id=$1 AND receipt IS NULL AND central_receipt IS NULL")
             .bind(self.id)
             .bind(serde_json::to_value(&receipt).map_err(internal)?)
@@ -409,6 +436,32 @@ impl Import<'_> {
         latest.receipt = Some(receipt);
         latest.state = "retained".into();
         self.release_staging(t.manifest.artifact_id).await?;
+        Ok((current, latest))
+    }
+
+    async fn confirm_scope(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        previous: &AuthorityView,
+        t: &Transfer,
+        observed: Option<std::time::Instant>,
+    ) -> Result<(AuthorityView, Transfer)> {
+        let (current, latest) = self.load(tx).await?;
+        latest.require_same_dispatch(t)?;
+        if current.session != previous.session || current.grant_id != previous.grant_id {
+            return Err(conflict("source import authority changed"));
+        }
+        if latest.receipt.is_none() {
+            latest.require_dispatch()?;
+            if let Some(start) = observed {
+                self.check_recovery_authority(tx, &current, &latest).await?;
+                if start.elapsed() >= Duration::from_secs(30) {
+                    return Err(AppError::UpdatesUnavailable(
+                        "source import observation expired".into(),
+                    ));
+                }
+            }
+        }
         Ok((current, latest))
     }
     async fn release_staging(&self, artifact: Uuid) -> Result<()> {

@@ -8,8 +8,13 @@
 //! `rolled_back` with the typed error. A step before activation that fails
 //! changes nothing, so it needs no rollback. A restart is a restart step and a
 //! wait for health; there is no earlier build to go back to.
+//!
+//! Each phase is reported as it starts ([`Steps::progress`]), so the server
+//! shows where a long operation is before the receipt. A failed health check
+//! leaves its last probe and the host's log tail in the receipt.
+use crate::output;
 use crate::protocol::{
-    ErrorCode, Kind, Outcome, RECEIPT_SCHEMA, Receipt, Request, bounded, valid_commit,
+    ErrorCode, Kind, Mark, Outcome, Phase, RECEIPT_SCHEMA, Receipt, Request, bounded, valid_commit,
 };
 use async_trait::async_trait;
 use std::time::Duration;
@@ -30,8 +35,14 @@ pub trait Steps: Send + Sync {
     /// Makes the previous build the one the service runs and restarts it.
     async fn rollback(&self, request: &Request) -> Result<(), String>;
     /// Waits up to `timeout` for the server to answer its readiness check, as
-    /// `expect` when one is named. False on timeout.
-    async fn healthy(&self, expect: Option<&str>, timeout: Duration) -> bool;
+    /// `expect` when one is named. On timeout, what the last probe saw.
+    async fn healthy(&self, expect: Option<&str>, timeout: Duration) -> Result<(), String>;
+    /// Records the phases started so far, newest last. Best effort.
+    fn progress(&self, _request: &Request, _phases: &[Mark]) {}
+    /// The host's redacted log tail after `step` failed; empty when it keeps none.
+    async fn logs(&self, _request: &Request, _step: &str) -> String {
+        String::new()
+    }
 }
 
 fn finish(
@@ -53,6 +64,12 @@ fn finish(
     }
 }
 
+/// A failed health check's detail: what was expected, the last probe and the host's logs.
+async fn unhealthy(steps: &dyn Steps, request: &Request, what: String, probe: &str) -> String {
+    let logs = steps.logs(request, "health").await;
+    output::with_logs(&format!("{what}; last probe: {probe}"), &logs)
+}
+
 /// Carries out `request` and returns the receipt to write.
 pub async fn execute(
     steps: &dyn Steps,
@@ -61,6 +78,14 @@ pub async fn execute(
 ) -> Receipt {
     let fail = |code: ErrorCode, detail: &str| {
         finish(request, Outcome::Failed, Some(code), detail, None, now_ms())
+    };
+    let mut phases = Vec::new();
+    let mut start = |phase: Phase| {
+        phases.push(Mark {
+            phase,
+            at_ms: now_ms(),
+        });
+        steps.progress(request, &phases);
     };
     let timeout = Duration::from_secs(request.health_timeout_secs);
     if now_ms() > request.expires_at_ms {
@@ -71,14 +96,15 @@ pub async fn execute(
     }
     match request.kind {
         Kind::Restart => {
+            start(Phase::Restart);
             if let Err(e) = steps.restart(request).await {
                 return fail(ErrorCode::ActivationFailed, &e);
             }
-            if !steps.healthy(None, timeout).await {
-                return fail(
-                    ErrorCode::HealthCheckFailed,
-                    "the server was not healthy after the restart",
-                );
+            start(Phase::Health);
+            if let Err(probe) = steps.healthy(None, timeout).await {
+                let what = "the server was not healthy after the restart".to_string();
+                let detail = unhealthy(steps, request, what, &probe).await;
+                return fail(ErrorCode::HealthCheckFailed, &detail);
             }
             finish(
                 request,
@@ -96,36 +122,49 @@ pub async fn execute(
                     "the request names no valid commit",
                 );
             };
+            start(Phase::Build);
             if let Err(e) = steps.build(request, commit).await {
                 return fail(ErrorCode::BuildFailed, &e);
             }
+            start(Phase::Migrate);
             if let Err(e) = steps.migrate(request, commit).await {
                 return fail(ErrorCode::MigrationFailed, &e);
             }
+            start(Phase::Activate);
             let (cause, detail) = match steps.activate(request, commit).await {
                 Err(e) => (ErrorCode::ActivationFailed, e),
-                Ok(()) if steps.healthy(Some(commit), timeout).await => {
-                    let commit = Some(commit.to_string());
-                    return finish(
-                        request,
-                        Outcome::Succeeded,
-                        None,
-                        "deployed",
-                        commit,
-                        now_ms(),
-                    );
+                Ok(()) => {
+                    start(Phase::Health);
+                    match steps.healthy(Some(commit), timeout).await {
+                        Ok(()) => {
+                            let commit = Some(commit.to_string());
+                            return finish(
+                                request,
+                                Outcome::Succeeded,
+                                None,
+                                "deployed",
+                                commit,
+                                now_ms(),
+                            );
+                        }
+                        Err(probe) => {
+                            let what = format!(
+                                "the server was not healthy as {commit} within {} s",
+                                timeout.as_secs()
+                            );
+                            let detail = unhealthy(steps, request, what, &probe).await;
+                            (ErrorCode::HealthCheckFailed, detail)
+                        }
+                    }
                 }
-                Ok(()) => (
-                    ErrorCode::HealthCheckFailed,
-                    format!(
-                        "the server was not healthy as {commit} within {} s",
-                        timeout.as_secs()
-                    ),
-                ),
             };
             let previous = request.previous_commit.clone().filter(|c| valid_commit(c));
+            start(Phase::Rollback);
             let restored = match steps.rollback(request).await {
-                Ok(()) => steps.healthy(previous.as_deref(), timeout).await,
+                Ok(()) => {
+                    start(Phase::Health);
+                    steps.healthy(previous.as_deref(), timeout).await.is_ok()
+                }
                 Err(_) => false,
             };
             if restored {
@@ -138,7 +177,8 @@ pub async fn execute(
                     now_ms(),
                 )
             } else {
-                let detail = format!("{detail}; the rollback did not restore a healthy server");
+                // Said first: the cause's detail may already fill the bound.
+                let detail = format!("the rollback did not restore a healthy server; {detail}");
                 fail(ErrorCode::RollbackFailed, &detail)
             }
         }
@@ -162,6 +202,8 @@ mod tests {
         fail: Vec<&'static str>,
         /// The commit the "server" answers as after each activation.
         unhealthy: Vec<Option<String>>,
+        /// The phases as last reported.
+        phases: Mutex<Vec<String>>,
     }
     impl Fake {
         fn step(&self, name: &str) -> Result<(), String> {
@@ -193,12 +235,22 @@ mod tests {
         async fn rollback(&self, _: &Request) -> Result<(), String> {
             self.step("rollback")
         }
-        async fn healthy(&self, expect: Option<&str>, _: Duration) -> bool {
+        async fn healthy(&self, expect: Option<&str>, _: Duration) -> Result<(), String> {
             self.calls
                 .lock()
                 .unwrap()
                 .push(format!("healthy:{}", expect.unwrap_or("any")));
-            !self.unhealthy.contains(&expect.map(str::to_string))
+            match self.unhealthy.contains(&expect.map(str::to_string)) {
+                true => Err("HTTP 503 Service Unavailable, database \"down\"".into()),
+                false => Ok(()),
+            }
+        }
+        fn progress(&self, _: &Request, phases: &[Mark]) {
+            let names = phases.iter().map(|m| format!("{:?}", m.phase)).collect();
+            *self.phases.lock().unwrap() = names;
+        }
+        async fn logs(&self, _: &Request, step: &str) -> String {
+            format!("{step} log: listener bound, then panicked")
         }
     }
 
@@ -231,6 +283,10 @@ mod tests {
         assert_eq!(receipt.error, None);
         assert_eq!(receipt.commit.as_deref(), Some(NEW));
         assert!(receipt.well_formed());
+        assert_eq!(
+            *fake.phases.lock().unwrap(),
+            ["Build", "Migrate", "Activate", "Health"]
+        );
     }
 
     #[tokio::test]
@@ -259,6 +315,18 @@ mod tests {
             "the previous build runs again"
         );
         assert!(receipt.well_formed());
+        assert_eq!(
+            receipt.detail,
+            format!(
+                "the server was not healthy as {NEW} within 30 s; last probe: HTTP 503 Service Unavailable, database \"down\"\n--- host logs (last lines) ---\nhealth log: listener bound, then panicked"
+            )
+        );
+        assert_eq!(
+            *fake.phases.lock().unwrap(),
+            [
+                "Build", "Migrate", "Activate", "Health", "Rollback", "Health"
+            ]
+        );
     }
 
     #[tokio::test]
@@ -327,7 +395,16 @@ mod tests {
         };
         let receipt = run(&sick, Kind::Restart).await;
         assert_eq!(receipt.error, Some(ErrorCode::HealthCheckFailed));
+        assert!(
+            receipt.detail.contains("last probe: HTTP 503")
+                && receipt
+                    .detail
+                    .ends_with("health log: listener bound, then panicked"),
+            "{}",
+            receipt.detail
+        );
         assert!(!sick.calls().contains(&"rollback".to_string()));
+        assert_eq!(*sick.phases.lock().unwrap(), ["Restart", "Health"]);
         let broken = Fake {
             fail: vec!["restart"],
             ..Fake::default()

@@ -132,7 +132,9 @@ async fn supervisor_task_create_keeps_postgres_required_through_graph_replay() {
     let catalog = aq_server::profiled_execution::definitions::catalog(&x.f.state, &pool)
         .await
         .unwrap();
-    let environment = catalog.admitted_for_nodes()[0].definition.clone();
+    let environment = catalog.admitted_for_node(x.f.node.node_id)[0]
+        .definition
+        .clone();
     sqlx::query(
         "INSERT INTO intelligence_node_snapshots(node_id,boot_id,sequence,revision,snapshot)
          VALUES($1,$2,1,1,$3)",
@@ -498,3 +500,5 @@ async fn dependency_add_checks_project_scope_for_owner_and_supervisor() {
         assert_eq!(x.posts()[0]["operations"][0]["target"], json!(task));
     }
 }
+
+mod cross_project;
