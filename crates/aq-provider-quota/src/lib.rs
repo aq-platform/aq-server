@@ -1,7 +1,7 @@
 //! Router-owned quota collection. Credentials and upstream errors never leave this module.
 mod antigravity;
 mod auth;
-pub use antigravity::antigravity_usage;
+pub use antigravity::{antigravity_usage, pool_usage as antigravity_pool_usage};
 pub mod inventory;
 mod ollama;
 mod snapshot;
