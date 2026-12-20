@@ -267,7 +267,11 @@ check or during restart. No frequency or duration of this race is measured.
 Both policy proposals remain unimplemented and unbenchmarked. The offline
 finding is complete despite those historical evidence gaps.
 
-## Verification of this review
+## Historical verification (2026-12-13)
+
+The following records the original review attempt, not checks rerun during the
+December 20 handoff. Its source identities, evidence window and retrieval
+counts above remain historical; the current assignment is content revision 44.
 
 Only this Markdown document was edited. Checks use `/tmp/aq-target` and
 `/tmp/aq-cargo` for Rust artifacts/downloads; helper scripts and evidence read
@@ -290,3 +294,36 @@ performed: Git metadata and `/aq/main` are absent, and publication belongs to
 the runner. No runtime tests or feature-specific Clippy variants are needed for
 this document-only change. No live sessions, benchmark requests, worker
 telemetry or production Settings were accessed for validation.
+
+## Retained review handoff (2026-12-20)
+
+Preserved PR #737 head `c88304dcde0f4a2d3188c28687ff8647ae6f09be`,
+including the neutral deployment-checklist wording. AQ supplied prepared merge
+`6845f9e202d0acfec642b247963bf001ea4f947a` with main
+`cc67ab3ba2d63b7e7c215b3a03ed3bf89d4d21d2`. The read-only Git source
+confirms both `head` and `main` are ancestors of `prepared`; its diff against
+main adds only this document. The checkout note reports a clean merge, with no
+listed conflict paths. The frozen source cannot establish a newer live tip;
+any later synchronization and publication remain with AQ on the same PR.
+
+This handoff clarifies the historical verification above without changing the
+findings or collecting further evidence. All nine local evidence links still
+resolve, and source review confirms the cited idle-renewal ordering and limits.
+
+| Exact command | Current outcome |
+| --- | --- |
+| `python3 scripts/check-deployment-names.py` | Passed: 174 inventory files. |
+| `python3 scripts/test-release-pair.py` | Passed: 12 tests. |
+| `python3 scripts/test-release-images.py` | Passed: 15 tests. |
+| `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/tmp/aq-pytest python3 -m pytest -q -p no:cacheprovider scripts/test-deploy.py scripts/test-deployment-names.py` | Passed: 70 tests. Pytest was installed under `/tmp` after the initial invocation found it unavailable. |
+| `CARGO_TARGET_DIR=/tmp/aq-target CARGO_HOME=/tmp/aq-cargo cargo fmt --all --check` | Passed, exit 0. The initial invocation lacked `HOME`; setting the task's Cargo cache directory resolved it. |
+| `python3 scripts/migration_catalog.py` | Passed: 333 migrations. No migration was added or renumbered. |
+| `GIT_DIR=/tmp/aq-review.git GIT_WORK_TREE=/aq/work PYTHONDONTWRITEBYTECODE=1 python3 scripts/renumber-migrations.py --base main --check` | Passed: zero new migrations, no renumbering needed. Uses a disposable bare clone of the frozen source with `HEAD` set to `prepared`; does not update the task branch. |
+| `python3 /tmp/check-supervisor-review.py` | Passed: 8,584 supplied files checked; only this document edited, nine links resolve, merge ancestry and scope verified, no whitespace errors or conflict markers. |
+
+Reviewed the complete document diff against supplied main and checked for
+conflict markers. Rust runtime tests, Clippy and the previously failing hosted
+shards were not rerun for this Markdown-only change. Their historical results
+above are not current-head verification. Hosted delivery checks remain pending.
+No new requests, worker telemetry, live profile reads, Settings changes or
+production behavior changes were made.
