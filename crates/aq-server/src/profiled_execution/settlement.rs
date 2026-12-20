@@ -7,7 +7,6 @@ pub mod effects;
 pub mod eligibility;
 
 mod automatic;
-pub(crate) use automatic::blocked_unchanged::retry_export;
 pub(crate) use automatic::rebase::retained_context;
 mod completion;
 use aq_profiled_state::default_policy;
@@ -50,7 +49,6 @@ pub(crate) fn review_requirement(policy_body: &str) -> aq_admission::outcome::Re
 }
 pub use completion::{CompletionReceipt, CompletionStatus};
 /// A retained-evidence reference over canonical JSON, as settlement records them.
-pub(crate) use owner::reference as evidence_reference;
 pub use owner::{EvaluateRequest, EvaluationDisposition, EvaluationReceipt, Service};
 
 #[cfg(test)]

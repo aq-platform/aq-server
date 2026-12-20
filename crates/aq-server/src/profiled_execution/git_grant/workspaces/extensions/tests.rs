@@ -619,6 +619,17 @@ fn registration_recognizes_only_source_advertisements_without_requiring_them_for
 }
 
 #[test]
+fn registration_accepts_the_leased_branch_advertisement() {
+    let caps = [LFS, SUBMODULE, LEASED_BRANCH].map(|id| aq_session_protocol::Capability {
+        id: aq_session_protocol::Text::new(id).unwrap(),
+        version: 1,
+    });
+    validate_advertised(&caps).unwrap();
+    require_runtime(&[], &caps).unwrap();
+    assert!(core_capabilities(&caps).is_empty());
+}
+
+#[test]
 fn another_harness_in_the_same_environment_cannot_substitute_source_support() {
     let fixture: Value = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),

@@ -110,6 +110,7 @@ mod tests {
             ("aq-admission-0.3.4", true),
             ("aq-admission-0.3.6", false),
             ("aq-admission-0.3.7", false),
+            ("aq-admission-0.3.8", false),
             ("aq-harness-catalog-0.1.0", false),
             ("aq-harness-catalog-0.1.2", true),
             ("aq-harness-catalog-0.1.3", true),

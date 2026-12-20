@@ -80,6 +80,7 @@ async fn a_new_result_on_a_branch_whose_pull_request_merged_publishes_and_opens_
                     body: "Report",
                     known_pr: Some(442),
                     retired: &[442],
+                    draft: false,
                 },
             )
             .await,
@@ -148,6 +149,7 @@ async fn an_open_or_unreadable_pull_request_is_not_retired() {
                     body: "Report",
                     known_pr: None,
                     retired: &[],
+                    draft: false,
                 },
             )
             .await,

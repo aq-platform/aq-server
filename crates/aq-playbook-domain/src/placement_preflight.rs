@@ -228,16 +228,8 @@ impl Check<'_> {
                     {
                         return Ok(false);
                     }
-                    aq_environments::hosted::ready(
-                        pool,
-                        scope,
-                        catalog,
-                        postgres,
-                        &needs,
-                        workspace.hosted_postgres,
-                        self.now,
-                    )
-                    .await
+                    aq_environments::hosted::ready(pool, scope, catalog, postgres, &needs, self.now)
+                        .await
                 };
                 if served(workers).await? {
                     None

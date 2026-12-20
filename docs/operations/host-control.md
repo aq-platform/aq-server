@@ -33,8 +33,22 @@ startup, such as provider credentials.
 `server.status` (`GET /api/status`) reports, under `control`: `boot_id` and
 `booted_at_ms` (new after a restart), `deployed_commit`, `source_revision` (the
 running build's own revision), whether `[host_control]` is configured, the two
-Settings, and the open and last operation. `GET /api/server/operations` lists
-the audit log.
+Settings, and the open and last operation. For the owner each operation is the
+whole row, with its `reason` and `detail`; a viewer sees it without the
+reason, requester or detail. `GET /api/server/operations` lists the audit log.
+
+Each operation has `progress`: the phases the host has started, oldest first,
+as `[{"phase": "build", "at_ms": ...}, ...]`. A deploy goes `build`,
+`migrate`, `activate`, `health`, and after a failure `rollback`, `health`; a
+restart goes `restart`, `health`. The host writes them to
+`<spool>/progress/<operation_id>.json` as each starts, and the server copies
+them to the open operation every few seconds, so an operation that stays
+`requested` for a long time shows the step it is in.
+
+`server.deployment` (`/v1/agent/server/deployment`) is the same block as a
+viewer sees it, for any task agent and with no grant: the deployed commit,
+`source_revision`, and the open and last operation's state, typed error and
+progress. It never shows a reason or detail.
 
 ## Settings (owner)
 
@@ -104,8 +118,9 @@ the owner chat.
 
 2. **Host file** for `aq-host-control` (see `deploy/host-control.example.toml`).
    Each command is an argument vector, run without a shell, with
-   `AQ_HOST_OPERATION_ID`, `AQ_HOST_KIND`, `AQ_HOST_COMMIT` and
-   `AQ_HOST_PREVIOUS_COMMIT` (empty when unknown) in its environment:
+   `AQ_HOST_OPERATION_ID`, `AQ_HOST_KIND`, `AQ_HOST_COMMIT`,
+   `AQ_HOST_PREVIOUS_COMMIT` (empty when unknown) and `AQ_HOST_STEP` (the
+   step, or for `logs` the step that failed) in its environment:
 
    | Command | Must |
    | --- | --- |
@@ -114,6 +129,7 @@ the owner chat.
    | `activate` | make `AQ_HOST_COMMIT` the build the service runs and restart the service; return only after the old process stopped |
    | `restart` | restart the service on the build it runs; return only after the old process stopped |
    | `rollback` | make `AQ_HOST_PREVIOUS_COMMIT` (or the build before the last activation) the running build and restart |
+   | `logs` | optional; print what the host knows about the failed `AQ_HOST_STEP`: for `activate`, the result of any probe the step ran and the tail of the log it keeps; for `health`, the tail of the server's own log. It runs after a step fails and after a failed health check, before the rollback |
 
    When a command fails or runs past `command_timeout_secs`, the receipt's
    `detail` (and so the operation, the owner notice and the server log) says
@@ -130,6 +146,7 @@ the owner chat.
    `stage: pull release`, `stage: docker build`, `stage: migration check`,
    `stage: image tag`), and print why it exits non-zero.
 
+<<<<<<< HEAD
    **Supervisor rollout failures.** When `activate` also rolls the
    supervisor fleet, set `supervisor_rollout_log` in the host file to the log
    that rollout writes (for example the roll-supervisors log). When a step
@@ -174,6 +191,21 @@ the owner chat.
    file, and install and restart `aq-host-control` from this release. Deploy
    the server release first: an older server cannot read a receipt with a
    `rollout` member and settles that operation as `host_timeout`.
+=======
+   **A rollout script must put its failing probe and log tail in the
+   receipt.** A step that sends a sub-command's output to a file (a supervisor
+   rollout writing `fleet-activation.log`) leaves only its own exit in the
+   tails above. Either print the probe result and the last lines of that log
+   to stderr before exiting non-zero, or configure `logs` to print them. The
+   `logs` output is redacted the same way, kept after the stderr and stdout
+   tails under `--- host logs (last lines) ---`, and given up to half of the
+   2048 bytes.
+
+   A failed health check's detail names what was expected, the last probe
+   (`GET <health_url>:` and the connection error, or the HTTP status and the
+   `database` and `source_revision` it answered), then the `logs` output for
+   `health`.
+>>>>>>> refs/remotes/central/main
 
    `health_url` is the server's loopback `/readyz` as the host reaches it. The
    host waits for `database: ok` and, for a deploy, `source_revision` equal to

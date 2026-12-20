@@ -226,6 +226,7 @@ fn fixture_selection(input: &mut aq_selection::SelectionInputs) -> aq_selection:
             process_limit: 8,
             startup_context_bytes: 8192,
             max_output_tokens: 128,
+            worker_absence_ms: 0,
         },
     };
     let defaults = aq_profiles::roles::SelectionDefaults {

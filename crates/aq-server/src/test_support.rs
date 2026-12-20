@@ -482,6 +482,17 @@ impl Drop for TestDb {
     }
 }
 
+/// The number of the migration named `name` (its file name without the number
+/// and `.sql`). Tests use it instead of a literal, so renumbering a branch's
+/// migration at merge time does not break them.
+pub fn migration(name: &str) -> u32 {
+    crate::migration_catalog::MIGRATION_NAMES
+        .iter()
+        .find(|(_, known)| *known == name)
+        .unwrap_or_else(|| panic!("no migration named {name}"))
+        .0
+}
+
 /// Execute an actual frozen SQL prefix through the production migration/guard
 /// implementation. This fixture does not activate a runtime or bypass checks.
 pub async fn migrate_profile(
@@ -591,6 +602,28 @@ pub fn scheduling_decisions(
         }
         decisions
     }
+}
+
+/// Write one poll's decision per entry (task, reason, cause) at `at_ms`, as
+/// the diagnostics flush writes a batch.
+pub async fn write_scheduling_decisions(
+    pool: &PgPool,
+    decisions: &[(Option<Uuid>, &'static str, Option<&str>)],
+    at_ms: i64,
+) -> anyhow::Result<()> {
+    use crate::scheduling_diagnostics::{Observation, write};
+    let batch: Vec<_> = decisions
+        .iter()
+        .map(|(task_id, reason, cause)| Observation::Decision {
+            operation_id: Uuid::new_v4(),
+            task_id: *task_id,
+            reason,
+            cause: cause.map(str::to_owned),
+            observed_at_ms: at_ms,
+            assembly: None,
+        })
+        .collect();
+    write(pool, &batch, 0, at_ms).await
 }
 
 #[cfg(feature = "test-support")]
