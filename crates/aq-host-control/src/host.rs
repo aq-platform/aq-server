@@ -159,22 +159,9 @@ impl CommandHost {
             .kill_on_drop(true);
         #[cfg(unix)]
         child.process_group(0);
-<<<<<<< HEAD
-        let mut child = child.spawn().map_err(|e| {
-            output::failure(
-                name,
-                argv,
-                &format!("cannot start command (exit code unavailable): {e}"),
-                &Tail::default(),
-                &Tail::default(),
-                &self.secrets,
-            )
-        })?;
-=======
         let mut child = child
             .spawn()
             .map_err(|e| format!("cannot start `{}`: {e}", argv[0]))?;
->>>>>>> refs/remotes/central/main
         #[cfg(unix)]
         let group = child.id().map(|id| nix::unistd::Pid::from_raw(id as i32));
         let stdout = child.stdout.take().expect("piped stdout");
@@ -213,10 +200,15 @@ impl CommandHost {
         let Some(argv) = command else {
             return Err(format!("the host file configures no {name} command"));
         };
-        let (ending, err, out) = self
-            .capture(argv, request, commit, name)
-            .await
-            .map_err(|e| format!("{name}: {e}"))?;
+        let (ending, err, out) = match self.capture(argv, request, commit, name).await {
+            Ok(captured) => captured,
+            // Not started: no exit code and no output, so say so with the argv.
+            Err(e) => (
+                Some(format!("{e} (exit code unavailable)")),
+                Tail::default(),
+                Tail::default(),
+            ),
+        };
         let Some(ending) = ending else { return Ok(()) };
         let logs = self.logs(request, name).await;
         let detail = output::failure(name, argv, &ending, &err, &out, &logs, &self.secrets);
@@ -474,9 +466,10 @@ mod tests {
         assert!(receipt.well_formed());
         assert!(receipt.detail.contains("--password=[redacted] prepare"));
         assert!(
-            receipt
-                .detail
-                .contains("cannot start command (exit code unavailable)")
+            receipt.detail.contains("failed: cannot start `")
+                && receipt.detail.contains("(exit code unavailable)"),
+            "{}",
+            receipt.detail
         );
         assert!(!receipt.detail.contains(&secret));
     }
