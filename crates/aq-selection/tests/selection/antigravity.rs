@@ -368,3 +368,46 @@ fn pool_reports_cannot_supply_an_availability_attestation() {
     let distinct = select(&fx, &input).unwrap();
     assert!(distinct.resolved.is_none(), "{distinct:?}");
 }
+
+#[test]
+fn claude_on_antigravity_balances_and_limits_on_its_own_pool() {
+    let (mut fx, mut input) = antigravity_fixture();
+    input.credentials[0].kind = CredentialKind::SubscriptionLogin;
+    fx.intelligence.candidates[0].model = "claude-opus-5-5-medium".into();
+    input.observations[0].scope.model = Some("claude-opus-5-5-medium".into());
+    let account = input.credentials[0].account_reference.clone();
+    let measured = |provider: &str, used: f64, cell_limit| ProviderMeasurement {
+        provider: provider.into(),
+        account_reference: account.clone(),
+        cell_limit,
+        usage: Some(UsageMeasurement {
+            window_id: provider.into(),
+            used_percent: used,
+            observed_at_ms: input.now_ms,
+            resets_at_ms: input.now_ms + 3_600_000,
+        }),
+        ..Default::default()
+    };
+    // The Gemini pool is paused and nearly spent; the Claude-and-GPT pool is not.
+    input.balancing = Some(BalancingSnapshot {
+        policy: BalancingPolicy::default(),
+        providers: vec![
+            measured("google", 99.0, Some(0)),
+            measured("google-claude", 10.0, None),
+        ],
+    });
+    let outcome = select(&fx, &input).unwrap();
+    assert_eq!(outcome.resolved.unwrap().choice.provider, "google");
+    let trace = outcome.traces[0].balancing.as_ref().unwrap();
+    assert_eq!(trace.measurement.provider, "google-claude");
+    assert_eq!(trace.measurement.usage.as_ref().unwrap().used_percent, 10.0);
+
+    // Its own limit pauses it.
+    input.balancing.as_mut().unwrap().providers[1].cell_limit = Some(0);
+    let paused = select(&fx, &input).unwrap();
+    assert!(paused.resolved.is_none(), "{paused:?}");
+    assert_eq!(
+        paused.traces[0].reason_codes,
+        ["swarm_concurrency_limit_reached"]
+    );
+}
