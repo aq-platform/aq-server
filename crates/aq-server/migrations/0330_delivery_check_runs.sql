@@ -9,4 +9,4 @@ SET LOCAL lock_timeout = '5s';
 ALTER TABLE delivery_pull_requests
     ADD COLUMN check_runs INTEGER NOT NULL DEFAULT 0 CHECK (check_runs >= 0),
     ADD COLUMN checks_draft BOOLEAN NOT NULL DEFAULT FALSE;
-UPDATE meta SET value='328' WHERE key='state_format_version';
+UPDATE meta SET value='330' WHERE key='state_format_version';
