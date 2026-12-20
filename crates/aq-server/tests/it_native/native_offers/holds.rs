@@ -1373,7 +1373,7 @@ async fn a_fresh_owner_retry_is_refused_for_any_other_hold() {
     let message = body["message"].as_str().unwrap();
     assert!(message.starts_with("Fresh retry needs"), "{message}");
     assert!(message.contains("changed binding"), "{message}");
-    assert!(message.contains("oversized retry patch"), "{message}");
+    assert!(message.contains("unpublished delivery"), "{message}");
     // A quarantine is refused the same way.
     sqlx::query("INSERT INTO stall_quarantines(attempt_id,lineage_id,reason,escalation,held,action_id,created_at_ms) VALUES($1,$2,'test quarantine','owner','{}',$3,1)")
         .bind(predecessor)

@@ -2371,9 +2371,6 @@
                       "$ref": "#/components/schemas/HumanOwnerRetryWait"
                     },
                     {
-                      "$ref": "#/components/schemas/HumanRetryCustodyMismatch"
-                    },
-                    {
                       "$ref": "#/components/schemas/HumanOwnerQuestionWait"
                     },
                     {
@@ -3494,49 +3491,6 @@
         },
         "additionalProperties": false
       },
-      "HumanRetryCustodyMismatch": {
-        "type": "object",
-        "description": "A released policy retry whose retained work requires approval against the current task.",
-        "properties": {
-          "code": {
-            "const": "retry_custody_mismatch"
-          },
-          "attempt_id": {
-            "type": "string",
-            "format": "uuid"
-          },
-          "bound_version": {
-            "type": "integer",
-            "minimum": 1
-          },
-          "bound_content_revision": {
-            "type": "integer",
-            "minimum": 1
-          },
-          "current_version": {
-            "type": "integer",
-            "minimum": 1
-          },
-          "current_content_revision": {
-            "type": "integer",
-            "minimum": 1
-          },
-          "message": {
-            "type": "string",
-            "maxLength": 512
-          }
-        },
-        "required": [
-          "code",
-          "attempt_id",
-          "bound_version",
-          "bound_content_revision",
-          "current_version",
-          "current_content_revision",
-          "message"
-        ],
-        "additionalProperties": false
-      },
       "HumanAttemptRecoveryWait": {
         "type": "object",
         "description": "The recovery a stopped or closed holding attempt waits for, the backoff before AQ reoffers a task after repeated verified launch failures, or a granted attempt whose agent did not start within its launch deadline (launch_overdue: AQ ends it as not started and reoffers the task; node_id is the node it was granted to).",
@@ -3977,34 +3931,8 @@
         ]
       },
       "HumanOfferRefusalReason": {
-        "description": "Why the last offer of an active task was refused (spec 0014 §6.1). `policy_retry_input_missing`: a prior failed attempt held by delivery policy needs `input_key`; `policy_id` names the built-in retry check and `policy_digest` pins its version. This check does not apply to first attempts. `startup_over_limit`: the assembled startup text is `bytes` long, over `limit`, the smaller of the execution profile's `startup_context_bytes` (`profile_limit`) and the startup ceiling Setting (`project_ceiling`, `startup.ceiling_bytes` of the profiles limits); `limiting` says which of the two it is; `sources` (absent in refusals recorded before 2026-11-29) is the bytes each source of the text contributes, in delivery order. `platform_text_missing`: the server has no platform text for the environment. With spec 0017's project_environments feature: `environment_missing_capability`, no allowed environment provides every label of the task's `aq:needs` (`missing` names those `environment` lacks); `no_node_has_environment`, no node's inventory lists the environment the task was placed in. `slot_resources_short`: the offer needs more cpu, memory or disk (`required`) than one slot of node `node_id` provides (`available`); kept until an offer of the task is published. Recorded by the offer path and removed when a later offer of the task composes.",
+        "description": "Why the last offer of an active task was refused (spec 0014 §6.1). `startup_over_limit`: the assembled startup text is `bytes` long, over `limit`, the smaller of the execution profile's `startup_context_bytes` (`profile_limit`) and the startup ceiling Setting (`project_ceiling`, `startup.ceiling_bytes` of the profiles limits); `limiting` says which of the two it is; `sources` (absent in refusals recorded before 2026-11-29) is the bytes each source of the text contributes, in delivery order. `platform_text_missing`: the server has no platform text for the environment. With spec 0017's project_environments feature: `environment_missing_capability`, no allowed environment provides every label of the task's `aq:needs` (`missing` names those `environment` lacks); `no_node_has_environment`, no node's inventory lists the environment the task was placed in. `slot_resources_short`: the offer needs more cpu, memory or disk (`required`) than one slot of node `node_id` provides (`available`); kept until an offer of the task is published. Recorded by the offer path and removed when a later offer of the task composes.",
         "oneOf": [
-          {
-            "type": "object",
-            "properties": {
-              "code": { "const": "retry_patch_exceeds_budget" },
-              "predecessor": { "type": "string", "format": "uuid" },
-              "bytes": { "type": "integer", "minimum": 0 },
-              "limit": { "type": "integer", "minimum": 0 },
-              "message": { "type": "string", "maxLength": 4096 },
-              "recorded_at_ms": { "type": "integer" }
-            },
-            "required": ["code", "predecessor", "bytes", "limit", "message", "recorded_at_ms"],
-            "additionalProperties": false
-          },
-          {
-            "type": "object",
-            "properties": {
-              "code": { "const": "policy_retry_input_missing" },
-              "input_key": { "type": "string", "minLength": 1, "maxLength": 128 },
-              "policy_id": { "type": "string", "minLength": 1, "maxLength": 128 },
-              "policy_digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
-              "message": { "type": "string", "maxLength": 512 },
-              "recorded_at_ms": { "type": "integer" }
-            },
-            "required": ["code", "input_key", "policy_id", "policy_digest", "message", "recorded_at_ms"],
-            "additionalProperties": false
-          },
           {
             "type": "object",
             "properties": {

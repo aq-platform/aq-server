@@ -162,16 +162,13 @@ async fn a_completed_no_change_recovery_settles_source_custody_without_abandonme
         done["disposition"]["recovery_operation_id"],
         serde_json::json!(s.recovery)
     );
-    // Custody is reconciled; the result-bearing predecessor still needs retry
-    // authority from the ordinary replacement owner.
+    // Custody is reconciled; the result-bearing predecessor still waits on
+    // delivery or an owner retry.
     assert_eq!(done["release"]["state"], "held", "{done}");
-    assert_eq!(
-        done["release"]["blocker"],
-        "replacement_result_retry_required"
-    );
+    assert_eq!(done["release"]["blocker"], "delivery_result_held");
     assert_eq!(holds_and_retention(&s).await, (true, "retained".into()));
     sqlx::query("INSERT INTO task_limit_overrides(operation_id,task_id,attempt_id,hold_code,reason,actor,recorded_at_ms)
-        VALUES($1,$2,$3,'replacement_result_retry_required','retry after source disposition','owner',$4)")
+        VALUES($1,$2,$3,'delivery_result_held','retry after source disposition','owner',$4)")
         .bind(Uuid::new_v4()).bind(s.f.selection.lineage.task_id).bind(s.attempt).bind(NOW as i64)
         .execute(&s.pool).await.unwrap();
     let done = dispose(&s.f.state, &s.actor, s.project, s.attempt, &request)

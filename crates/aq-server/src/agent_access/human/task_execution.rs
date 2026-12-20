@@ -7,7 +7,7 @@ use crate::dashboard_api::{
     contract::Scope,
     errors::ApiError,
 };
-use crate::profiled_execution::{policy_retry, replacement};
+use crate::profiled_execution::replacement;
 use aq_human_work::TaskRetry as Retry;
 use aq_machine_control::{holds, owner_retry};
 use aq_profiled_state::replacement_sql as sql;
@@ -66,16 +66,6 @@ async fn authorize(
         let assessment =
             replacement::assess_task_for_revision(state, task, now(state)?, revision.revision)
                 .await?;
-        let assessment = if crate::role_settings::tables(state) {
-            policy_retry::retry_assessment(
-                &mut *state.store.pool.acquire().await.map_err(crate::error::db)?,
-                task,
-                assessment,
-            )
-            .await?
-        } else {
-            assessment
-        };
         if assessment.blocked() == Some(replacement::OWNER_QUESTION_PENDING) {
             return Err(ApiError::new(
                 axum::http::StatusCode::UNPROCESSABLE_ENTITY,
@@ -266,9 +256,7 @@ async fn fresh_start(
         recorded_at_ms: i64::try_from(now).map_err(|_| AppError::Internal)?,
         project_revision: revision,
     };
-    let created =
-        replacement::release_with_policy_input(state, task, &r, Some(&f), owner_operation, None)
-            .await?;
+    let created = replacement::release_counted(state, task, &r, Some(&f), owner_operation).await?;
     fresh::post(
         &state.store.pool,
         aq_task_comments::Thread {
@@ -566,7 +554,7 @@ pub(super) async fn resume_held(
     let why = why.unwrap_or_else(|| format!("waits on task {blocker}"));
     let o = (request.operation_id, Uuid::nil(), why.as_str(), now(state)?);
     let at = (project, workspace, task, record.revision);
-    let again = override_limit(state, user, o, at, code, None).await?;
+    let again = override_limit(state, user, o, at, code).await?;
     Ok(again.blocked().map_or(outcome, Outcome::refused))
 }
 /// Records the override of the limit hold `code` ([`replacement::override_budget`]) and assesses
@@ -577,7 +565,6 @@ pub(super) async fn override_limit(
     (operation, attempt, reason, now): (Uuid, Uuid, &str, u64),
     (project, workspace, task, revision): (Uuid, Uuid, Uuid, u64),
     code: &'static str,
-    export: Option<&policy_retry::Input>,
 ) -> Result<replacement::Assessment> {
     let lineage = aq_admission::transport::task_lineage_id(project, workspace, task);
     let spent = match lineage {
@@ -597,7 +584,7 @@ pub(super) async fn override_limit(
         recorded_at_ms: i64::try_from(now).map_err(|_| AppError::Internal)?,
         spent_microunits: spent.and_then(|s| i64::try_from(s).ok()),
     };
-    replacement::override_with_retry(state, (project, task), code, o, revision, export).await
+    replacement::override_budget(state, (project, task), code, o, revision).await
 }
 
 /// Records the owner's override of a `startup_over_limit` refusal of `task`.
@@ -686,14 +673,6 @@ async fn execute(
         let now = now(state)?;
         let mut assessment =
             replacement::assess_task_for_revision(state, task, now, revision).await?;
-        if crate::role_settings::tables(state) {
-            assessment = policy_retry::retry_assessment(
-                &mut *state.store.pool.acquire().await.map_err(crate::error::db)?,
-                task,
-                assessment,
-            )
-            .await?;
-        }
         let held = assessment.blocked();
         if held == Some(replacement::OWNER_QUESTION_PENDING) {
             return Ok(Outcome::refused(replacement::OWNER_QUESTION_PENDING));
@@ -757,29 +736,13 @@ async fn execute(
         } else {
             limit
         };
-        let policy_input = match (owner_operation, anchor.as_ref().and_then(|a| a.predecessor)) {
-            (Some(operation), Some(predecessor))
-                if limit.is_some() || assessment.replacement().is_some() =>
-            {
-                Box::pin(policy_retry::prepare(state, task, predecessor, operation)).await?
-            }
-            _ => None,
-        };
         if let Some(code) = limit {
             let reason = request.reason.as_deref().map(str::trim);
             let reason = reason.filter(|r| !r.is_empty()).unwrap_or(NO_REASON);
             let predecessor = anchor.as_ref().and_then(|a| a.predecessor);
             let o = (p.operation_id, predecessor.unwrap_or_default(), reason, now);
             let at = (p.project_id, workspace, task, revision);
-            let export = policy_input
-                .as_ref()
-                .filter(|input| input.needs_checkout_recheck());
-            assessment = Box::pin(override_limit(state, user, o, at, code, export)).await?;
-            if export.is_some()
-                && let Some(r) = assessment.replacement()
-            {
-                return Ok(released(r.predecessor, true));
-            }
+            assessment = Box::pin(override_limit(state, user, o, at, code)).await?;
         }
         // Startup text can exceed its limit before the first attempt or after
         // a delivery return adds comments. Override it whenever retry is allowed.
@@ -844,25 +807,14 @@ async fn execute(
         {
             return Ok(stale_or_overridden(task, prior_override));
         }
-        let created = replacement::release_with_policy_input(
-            state,
-            task,
-            r,
-            None,
-            owner_operation,
-            policy_input.as_ref(),
-        )
-        .await?;
+        let created = replacement::release_counted(state, task, r, None, owner_operation).await?;
         Ok::<_, AppError>(released(r.predecessor, created))
     };
     run.await.unwrap_or_else(|error| {
-        if let AppError::Conflict(reason) = &error {
-            if reason == replacement::OWNER_QUESTION_PENDING {
-                return Outcome::refused(replacement::OWNER_QUESTION_PENDING);
-            }
-            if let Some(code) = policy_retry::refusal_code(reason) {
-                return Outcome::refused(code);
-            }
+        if let AppError::Conflict(reason) = &error
+            && reason == replacement::OWNER_QUESTION_PENDING
+        {
+            return Outcome::refused(replacement::OWNER_QUESTION_PENDING);
         }
         existing::failure(error)
     })

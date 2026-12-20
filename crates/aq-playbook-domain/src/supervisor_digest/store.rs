@@ -102,12 +102,6 @@ LEFT JOIN profiled_result_reports r ON r.attempt_id=w.attempt_id AND r.report_id
 LEFT JOIN result_revision_pins p ON w.reason='policy' AND p.report_id=r.report_id
  AND p.task_id=w.task_id AND p.project_id=w.project_id AND p.report_revision=r.report_digest
 WHERE w.project_id IS NOT NULL
-UNION ALL
-SELECT f.project_id,f.task_id,(f.refusal->>'predecessor')::uuid,
-       f.refusal->>'code',f.recorded_at_ms,NULL,NULL,NULL,NULL,NULL
-FROM task_offer_refusals f
-WHERE f.refusal->>'code'='retry_patch_exceeds_budget'
- AND NOT EXISTS(SELECT 1 FROM execution_attempts a WHERE a.task_id=f.task_id AND a.holds_task)
 ORDER BY since_ms,task_id LIMIT $1";
 
 /// Attempts whose offer expired by `$1` without a start or a launch closure.
@@ -386,25 +380,6 @@ pub async fn gather(
     .bind(ROWS)
     .fetch_all(&mut *db)
     .await?;
-    let retry_inputs = sqlx::query_as::<
-        _,
-        (
-            Uuid,
-            Uuid,
-            i64,
-            sqlx::types::Json<aq_role_settings::refusals::OfferRefusal>,
-        ),
-    >(
-        "SELECT project_id,task_id,recorded_at_ms,refusal FROM task_offer_refusals
-         WHERE refusal->>'code'='policy_retry_input_missing'
-         ORDER BY recorded_at_ms,task_id LIMIT $1",
-    )
-    .bind(ROWS)
-    .fetch_all(&mut *db)
-    .await?
-    .into_iter()
-    .map(|(project, task, since, refusal)| (project, task, since, refusal.0))
-    .collect();
     #[cfg(feature = "project_environments")]
     let environments = environment_observations(db, worker_scope, now).await?;
     #[cfg(not(feature = "project_environments"))]
@@ -542,7 +517,6 @@ pub async fn gather(
         environments,
         waiting,
         context_truncated,
-        retry_inputs,
         completions,
         supervisors,
         retries,

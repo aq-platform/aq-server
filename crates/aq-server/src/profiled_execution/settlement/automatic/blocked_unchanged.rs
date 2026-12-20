@@ -59,50 +59,7 @@ pub(super) async fn receipt(
     if view.retention_released {
         return Ok(None);
     }
-    Ok(verify(state, tx, r, view, None)
-        .await?
-        .map(|(receipt, _)| receipt))
-}
-
-/// Recheck the exact unchanged checkout under the release locks. An inherited
-/// checkout must carry its head into the retry plan to preserve prior work.
-pub(crate) async fn retry_export(
-    state: &AppState,
-    tx: &mut Transaction<'_, Postgres>,
-    r: &results::RecordedResult,
-    operation: Uuid,
-) -> Result<Option<(ArtifactRef, Option<String>)>> {
-    let attempt = r.report.binding.attempt_id;
-    let task = r.spec.task.task_id;
-    if !r.is_current_report_head
-        || !aq_machine_control::owner_retry::authorized(tx, operation, task, attempt)
-            .await
-            .map_err(db)?
-    {
-        return Ok(None);
-    }
-    lock_settlement(tx, r.report.report_id).await.map_err(db)?;
-    let view = locked_identity(state, tx, r).await?;
-    let Some(Retention::Retained { receipt }) = &view.retention else {
-        return Ok(None);
-    };
-    if !view.holds_task
-        || !view.release_ready
-        || !view.stopped
-        || view.revoked
-        || view.cancellation_id.is_some()
-        || !matches!(view.effects, Some(Effects::Quiescent { .. }))
-        || owner_settled(tx, attempt).await.map_err(db)?
-        || graph_completion::lock_row(tx, r.report.report_id)
-            .await
-            .map_err(db)?
-            .is_some()
-    {
-        return Ok(None);
-    }
-    Ok(verify(state, tx, r, &view, Some(operation))
-        .await?
-        .filter(|(verified, _)| verified == receipt))
+    verify(state, tx, r, view).await
 }
 
 async fn verify(
@@ -110,8 +67,7 @@ async fn verify(
     tx: &mut Transaction<'_, Postgres>,
     r: &results::RecordedResult,
     view: &authority::AuthorityView,
-    retry: Option<Uuid>,
-) -> Result<Option<(ArtifactRef, Option<String>)>> {
+) -> Result<Option<ArtifactRef>> {
     let report = &r.report;
     let attempt = view.attempt.attempt_id;
     let task = view.task_id;
@@ -130,16 +86,14 @@ async fn verify(
     {
         return Ok(None);
     }
-    // Release sees its own uncommitted override. No other operation
-    // may have removed the policy hold.
-    let overridden = match aq_delivery::git_grant::held_gate(tx, task)
+    // No other operation may have removed the policy hold.
+    if aq_delivery::git_grant::held_gate(tx, task)
         .await
         .map_err(db)?
+        != Some("delivery_policy_held")
     {
-        Some("delivery_policy_held") => false,
-        None if retry.is_some() => true,
-        _ => return Ok(None),
-    };
+        return Ok(None);
+    }
     if conclusion == GIT_COPY_BOUND
         && !failed_git_staging(tx, attempt, view.identity.node_id).await?
     {
@@ -180,7 +134,7 @@ async fn verify(
               AND a.task_id=$3 AND NOT a.holds_task AND a.attempt_id<>g.attempt_id
               AND prior.repository_id=g.repository_id AND prior.task_ref=g.task_ref
               AND l.execution_spec#>>'{source,project_id}'=e.project_id::text
-              AND l.execution_spec#>>'{source,repository_binding_generation}'=$13
+              AND l.execution_spec#>>'{source,repository_binding_generation}'=$10
             ORDER BY p.report_id FOR SHARE OF p,prior)
           FROM delivery_git_grants g
           JOIN source_bases b USING(attempt_id)
@@ -199,27 +153,9 @@ async fn verify(
             AND NOT EXISTS(SELECT FROM task_workspace_git_grants WHERE attempt_id=$1
                     AND (g.lease IS NULL OR access<>'read'))
             AND NOT EXISTS(SELECT FROM environment_try_refs WHERE attempt_id=$1)
-            AND (NOT $11 OR EXISTS(SELECT FROM task_limit_overrides WHERE task_id=$3
-                 AND attempt_id=$1 AND operation_id=$10))
-            -- Periodic settlement still rejects every unreleased intent.
-            -- A new approval can follow an inert terminal refusal for this
-            -- exact predecessor. It never reopens that operation.
-            AND NOT EXISTS(
-              SELECT FROM owner_task_retry_intents i LEFT JOIN dashboard_operations o USING(operation_id)
-              WHERE i.task_id=$3 AND CASE
-                WHEN $10::uuid IS NULL THEN i.released_at IS NULL
-                WHEN i.released_at IS NOT NULL OR i.predecessor IS DISTINCT FROM $1
-                  OR i.project_id<>e.project_id OR i.project_revision<$12
-                  OR o.kind IS DISTINCT FROM 'task.retry'
-                  OR coalesce(i.request#>'{payload,fresh}', 'false')<>'false'
-                  OR coalesce(i.request#>'{payload,enqueue}', 'false')<>'false' THEN true
-                WHEN i.operation_id=$10 THEN false
-                ELSE o.disposition IS DISTINCT FROM 'rejected'
-                  OR o.response->>'reason' IS DISTINCT FROM 'policy_retry_custody_missing'
-                  OR EXISTS(SELECT FROM task_limit_overrides WHERE operation_id=i.operation_id)
-                  OR EXISTS(SELECT FROM task_startup_overrides WHERE operation_id=i.operation_id)
-                  OR EXISTS(SELECT FROM retained_local_integrations WHERE operation_id=i.operation_id)
-              END)
+            -- Settlement rejects every unreleased owner retry intent.
+            AND NOT EXISTS(SELECT FROM owner_task_retry_intents
+                    WHERE task_id=$3 AND released_at IS NULL)
             AND NOT EXISTS(SELECT FROM delivery_pull_requests WHERE task_id=$3)
             AND NOT EXISTS(SELECT FROM playbook_host_operations WHERE subject_id=$3::uuid::text
                   AND (command_name='branch.publish' OR command_name LIKE 'pull_request.%'))
@@ -234,9 +170,6 @@ async fn verify(
     .bind(req.operation_id)
     .bind(req.source_retention_handle)
     .bind(view.identity.node_id)
-    .bind(retry)
-    .bind(overridden)
-    .bind(i64::try_from(req.project_revision).map_err(|_| AppError::Internal)?)
     .bind(req.binding_generation.to_string())
     .fetch_optional(&mut **tx)
     .await
@@ -282,5 +215,5 @@ async fn verify(
         )?,
         None => base,
     };
-    Ok(Some((receipt, lease)))
+    Ok(Some(receipt))
 }

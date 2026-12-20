@@ -7,7 +7,6 @@ pub mod effects;
 pub mod eligibility;
 
 mod automatic;
-pub(crate) use automatic::blocked_unchanged::retry_export;
 pub(crate) use automatic::rebase::retained_context;
 mod completion;
 use aq_profiled_state::default_policy;

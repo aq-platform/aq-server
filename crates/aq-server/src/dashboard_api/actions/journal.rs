@@ -118,27 +118,7 @@ impl<'a> NewEntry<'a> {
             serde_json::to_value(&self.operation).map_err(|_| ApiError::unavailable())?;
         let retry_intent = match (&self.operation.scope, self.kind) {
             (Scope::Project { project_id }, "task.retry") => {
-                use crate::profiled_execution::policy_retry;
-                let mut intent =
-                    serde_json::to_value(self.request).map_err(|_| ApiError::invalid())?;
-                let task = self
-                    .request
-                    .subject
-                    .id
-                    .parse()
-                    .map_err(|_| ApiError::invalid())?;
-                let expected = self.request.payload["expected_version"]
-                    .as_str()
-                    .ok_or_else(ApiError::invalid)?;
-                if !admitted(&state.store.pool, self.operation.operation_id).await?
-                    && let Some(approval) =
-                        policy_retry::observe_approval(state, *project_id, task, expected)
-                            .await
-                            .map_err(|_| ApiError::unavailable())?
-                {
-                    intent[aq_machine_control::owner_retry::POLICY_APPROVAL_KEY] =
-                        serde_json::to_value(approval).map_err(|_| ApiError::unavailable())?;
-                }
+                let intent = serde_json::to_value(self.request).map_err(|_| ApiError::invalid())?;
                 Some((*project_id, intent))
             }
             _ => None,

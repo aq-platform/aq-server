@@ -42,7 +42,6 @@ struct Fixture {
     requests: Arc<Mutex<Vec<Value>>>,
     // Reveal the blockers after the first context read to exercise the final fence.
     late_blockers: Arc<AtomicBool>,
-    single_blocker: Arc<AtomicBool>,
     context_reads: Arc<AtomicUsize>,
     unavailable_on_old_base: Arc<AtomicBool>,
     blockers: [Uuid; 6],
@@ -136,8 +135,6 @@ impl Fixture {
         let context_reads = Arc::new(AtomicUsize::new(0));
         let late_blockers = Arc::new(AtomicBool::new(false));
         let (peer_reads, peer_late) = (context_reads.clone(), late_blockers.clone());
-        let single_blocker = Arc::new(AtomicBool::new(false));
-        let peer_single = single_blocker.clone();
         let root = Arc::new(Mutex::new(root));
         let edit_root = root.clone();
         let mutations = axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
@@ -176,14 +173,7 @@ impl Fixture {
                 } else if uri.path().ends_with(&format!("/nodes/{task}/context")) {
                     let mut context = match peer_reads.fetch_add(1, Ordering::SeqCst) {
                         0 if peer_late.load(Ordering::SeqCst) => initial_context.clone(),
-                        _ => {
-                            let mut context = full_context.clone();
-                            if peer_single.load(Ordering::SeqCst) {
-                                context["nodes"] = json!([context["nodes"][0]]);
-                                context["edges"] = json!([context["edges"][0]]);
-                            }
-                            context
-                        },
+                        _ => full_context.clone(),
                     };
                     context["node"] = root;
                     context
@@ -454,7 +444,6 @@ impl Fixture {
             remote,
             requests,
             late_blockers,
-            single_blocker,
             context_reads,
             unavailable_on_old_base,
             blockers,
@@ -1864,33 +1853,6 @@ async fn a_fresh_retry_is_accepted_when_the_last_base_lacks_a_blocker_merge() {
     assert_eq!(f.granted_base(&second).await.as_deref(), Some(NEW));
 }
 
-/// The e2f7ae48 shape: ready, no own attempts, completed blockers with retained results.
-/// The built-in retry custody check is enabled; blockers must never become predecessors.
-#[tokio::test]
-async fn policy_retry_input_does_not_apply_to_a_never_attempted_ready_task() {
-    let mut f = Fixture::new(true, false).await;
-    f.single_blocker.store(true, Ordering::SeqCst);
-    let mut decisions = aq_server::test_support::scheduling_decisions(&mut f.case.env.env.state);
-    f.insert_pushed_result(f.blockers[0], MERGE).await;
-    f.insert_merges(true).await;
-    *f.remote.lock().unwrap() = NEW;
-    assert_eq!(f.affected_attempts().await, 0);
-    let offer = f.offer().await;
-    let binding = &offer.offered.lifecycle_binding;
-    assert_eq!(binding.task_id, f.case.env.lineage.task_id);
-    assert!(
-        !decisions()
-            .iter()
-            .any(|(_, reason)| reason == "policy_retry_input_missing")
-    );
-    assert!(f.refusal().await.is_none());
-    assert!(
-        !super::launches::startup_text(&f.case, &offer)
-            .await
-            .contains("Retained retry input (JSON):")
-    );
-}
-
 async fn pushed_result_fixture() -> (Fixture, NativeOffer) {
     let mut f = Fixture::new(true, false).await;
     super::holds::owner_actions(&mut f.case).await;
@@ -2408,34 +2370,4 @@ async fn source_hold_recheck_names_a_bad_commit_then_recovers_the_followed_ref()
     let offer = f.offer().await;
     assert_eq!(offer.offered.lifecycle_binding.task_id, task);
     assert_eq!(f.granted_base(&offer).await.as_deref(), Some(OLD));
-}
-
-#[test]
-fn retry_patch_refusal_matches_the_work_contract() {
-    let reason = aq_role_settings::refusals::OfferRefusal::RetryPatchExceedsBudget {
-        predecessor: Uuid::new_v4(),
-        bytes: 2048,
-        limit: 1024,
-    }
-    .shown(1000);
-    let schema: Value = serde_json::from_str(include_str!(
-        "../../../../../protocol/human-graph/v1/schema.json"
-    ))
-    .unwrap();
-    assert!(
-        aq_agent_api::check(
-            &schema,
-            &schema["components"]["schemas"]["HumanOfferRefusalReason"],
-            &reason,
-        ),
-        "{reason}"
-    );
-    let ready = aq_human_work::readiness(
-        Some("active"),
-        None,
-        [reason],
-        aq_human_work::TaskDependencies::new(vec![], true),
-    );
-    assert_eq!(ready["state"], "held");
-    assert_eq!(ready["reasons"][0]["code"], "retry_patch_exceeds_budget");
 }

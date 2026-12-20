@@ -601,13 +601,10 @@ async fn a_digest_mismatch_refusal_is_inspected_then_dispositioned_without_aband
         .unwrap();
     assert_eq!(done["disposition"]["disposition"], "no_changes", "{done}");
     assert_eq!(done["disposition"]["actor_id"], serde_json::json!(f.actor));
-    // Custody is reconciled; a result-bearing predecessor still needs retry
-    // authority, which the disposition reports and never grants.
+    // Custody is reconciled; a result-bearing predecessor still waits on
+    // delivery or an owner retry, which the disposition reports and never grants.
     assert_eq!(done["release"]["state"], "held", "{done}");
-    assert_eq!(
-        done["release"]["blocker"],
-        "replacement_result_retry_required"
-    );
+    assert_eq!(done["release"]["blocker"], "delivery_result_held");
     let (holds, retention): (bool, String) = sqlx::query_as(
         "SELECT a.holds_task,h.state#>>'{retention,kind}'
          FROM execution_attempts a JOIN profiled_authority_hot h USING(attempt_id) WHERE attempt_id=$1",
@@ -621,7 +618,7 @@ async fn a_digest_mismatch_refusal_is_inspected_then_dispositioned_without_aband
     // An owner retry decision for this predecessor; repeating the same
     // operation replays the receipt and the ordinary owner releases the claim.
     sqlx::query("INSERT INTO task_limit_overrides(operation_id,task_id,attempt_id,hold_code,reason,actor,recorded_at_ms)
-        VALUES($1,$2,$3,'replacement_result_retry_required','retry after source disposition','owner',$4)")
+        VALUES($1,$2,$3,'delivery_result_held','retry after source disposition','owner',$4)")
         .bind(Uuid::new_v4()).bind(f.selection.lineage.task_id).bind(attempt).bind(NOW as i64)
         .execute(&pool).await.unwrap();
     let done = dispose(&f.state, &actor, project, attempt, &request)

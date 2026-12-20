@@ -5,13 +5,12 @@ use super::*;
 
 const REVIEW: &str = "hold_review";
 
-pub const RETRY_REVIEW: &str = "replacement_result_retry_required";
 pub const DRAFT_REVIEW: &str = "reconciled_receipts_draft_dependency";
 
 /// Distribute historical failures over five scans. Never sample an active
 /// finding: missing an observation would look like a cleared dependency.
 pub fn inspect_candidate(ledger: &Ledger, task: Uuid, reason: &str, now: u64) -> bool {
-    !matches!(reason, DRAFT_REVIEW | RETRY_REVIEW)
+    reason != DRAFT_REVIEW
         || task.as_u128() % 5 == u128::from(now / MINUTE % 5)
         || ledger.findings.values().any(|f| {
             f.cause.task == task
@@ -81,9 +80,6 @@ fn action(reason: &str) -> &'static str {
         }
         "owner_draft" | "supervisor_dequeued" | "owner_question_pending" => {
             "Review the current report and any existing decision. Apply a matching answer, or surface the exact outstanding review or missing evidence once."
-        }
-        RETRY_REVIEW => {
-            "Inspect the retained result and existing PR. Verify protected delivery or resolve its checks first. A previous single-start approval cannot authorize another run."
         }
         DRAFT_REVIEW => {
             "Check worker.receipt_recovery.show for the exact assignment. The original receiver failure is historical. Check whether the draft still protects a separate owner decision or pending delivery. Preserve the gate until authorized, verify the current result and avoid a duplicate attempt or unnecessary worker restart."
