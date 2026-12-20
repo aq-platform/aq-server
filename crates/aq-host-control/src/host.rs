@@ -457,6 +457,8 @@ mod tests {
 
     #[tokio::test]
     async fn activation_errors_require_a_healthy_target_and_no_rollout_failure() {
+        use crate::executor::execute;
+        use crate::protocol::{ErrorCode, Outcome};
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("rollout.log");
         let (h, server) = ready_host(
@@ -480,18 +482,19 @@ mod tests {
         let (rollout_host, rollout_server) = ready_host(
             dir.path(),
             &format!(
-                "activate=['sh','-c','echo prove_delivery fresh_command: FAIL > {log}; exit 1']\nsupervisor_rollout_log={log:?}",
+                "build=['true']\nactivate=['sh','-c','echo prove_delivery fresh_command: FAIL > {log}; exit 1']\nrollback=['false']\nsupervisor_rollout_log={log:?}",
                 log = log.display().to_string(),
             ),
         )
         .await;
-        assert!(
-            rollout_host
-                .activate(&request(), &"a".repeat(40))
-                .await
-                .is_err()
-        );
-        assert!(rollout_host.take_rollout_failure().is_some());
+        let mut req = request();
+        req.health_timeout_secs = 0;
+        let receipt = execute(&rollout_host, &req, &|| 0).await;
+        assert_eq!(receipt.outcome, Outcome::Failed);
+        assert_eq!(receipt.error, Some(ErrorCode::ActivationFailed));
+        assert!(receipt.detail.contains("target release remains healthy"));
+        assert!(receipt.rollout.is_some());
+        assert!(receipt.well_formed());
         server.abort();
         rollout_server.abort();
     }
