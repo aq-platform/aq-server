@@ -27,7 +27,7 @@ pub(super) async fn collect(
     let providers = evidence
         .credentials
         .iter()
-        .map(|credential| {
+        .flat_map(|credential| {
             let account = usage.iter().find(|u| {
                 u.provider_id == credential.provider
                     && u.account_ref == credential.account_reference
@@ -61,13 +61,25 @@ pub(super) async fn collect(
                         .ok()?,
                     })
                 });
-            ProviderMeasurement {
-                provider: credential.provider.clone(),
-                account_reference: credential.account_reference.clone(),
-                usage,
-                prepaid_credits,
-                ..Default::default()
-            }
+            // Antigravity accounts measure each quota pool under its limit provider.
+            let pools = account
+                .map(aq_provider_quota::antigravity_pool_usage)
+                .unwrap_or_default();
+            let measured = if pools.is_empty() {
+                vec![(credential.provider.as_str(), usage)]
+            } else {
+                pools
+            };
+            measured
+                .into_iter()
+                .map(|(provider, usage)| ProviderMeasurement {
+                    provider: provider.into(),
+                    account_reference: credential.account_reference.clone(),
+                    usage,
+                    prepaid_credits: prepaid_credits.clone(),
+                    ..Default::default()
+                })
+                .collect::<Vec<_>>()
         })
         .collect();
     let input = SelectionInputs {
