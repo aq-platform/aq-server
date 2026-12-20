@@ -453,7 +453,11 @@ pub async fn compile(
     // An admitted version's own platform text wins over the shipped one.
     #[cfg(feature = "project_environments")]
     let platform = catalog.platform_text(&environment).unwrap_or(platform);
+    // Node qualification (and so its check list) exists only with project environments.
+    #[cfg(feature = "project_environments")]
     let sandbox_check = super::qualification::sandbox_check(&state.store.pool, project).await?;
+    #[cfg(not(feature = "project_environments"))]
+    let sandbox_check: Vec<String> = Vec::new();
     let mut prepared = Vec::new();
     for harness in harnesses {
         let reporting = super::result_startup::for_adapter(state, &harness.adapter)?;

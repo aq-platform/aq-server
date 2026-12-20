@@ -24,7 +24,6 @@ pub(super) async fn sandbox_check(
 /// not passed the project's `sandbox_check` for the harness at its current
 /// boot and build. Queues its qualification job when it has none, and tells
 /// the project's supervisor once when a failure leaves no node qualified.
-#[cfg(feature = "project_environments")]
 pub(super) async fn refusal(
     state: &crate::AppState,
     (node, boot): (Uuid, Uuid),
