@@ -110,6 +110,19 @@ establish which release is healthy. The server settles from this host receipt,
 so install the updated `aq-host-control` binary and restart its host service
 to use these checks. The host-local `release.py` adapter is maintained separately.
 
+The receipt says what host-control's own steps did. If the requested commit
+still boots live after a `failed`, `rolled_back` or `timed_out` outcome, the
+server corrects the record. This happens when the server booted after the
+request and runs that commit. Another path on the host can start the commit,
+for example the `aq-deploy.timer` that follows `:main`
+([automated-deploy.md](automated-deploy.md)). The booted server records the
+newest deploy as `succeeded` with its own boot as `settled_boot_id`. The
+detail keeps what the host reported, and the owner is told again. Operation
+`8a30c0f0` showed this: `release.py` exited 1 and the host reported
+`build_failed`. Then dbe3bb98 booted about 22 s later while the old boot
+`e311c8dc` stayed the `settled_boot_id`. Such a correction means two deployers
+are active on the host. Disable the timer where host-control deploys.
+
 ## Host setup
 
 1. **Server file.** Add the section and restart the server once by hand:
