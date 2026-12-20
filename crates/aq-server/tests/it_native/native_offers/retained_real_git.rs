@@ -17,6 +17,8 @@ use uuid::Uuid;
 #[path = "../../support/actual_git_owner.rs"]
 mod actual_git_owner;
 use actual_git_owner::{Owner, git};
+#[path = "retained_real_git/graph.rs"]
+mod graph;
 
 async fn availability(c: &Case, sequence: u64) {
     let revision: i64 =
@@ -88,6 +90,10 @@ async fn pin(owner: &Owner, repo: Uuid, head: &str) -> Uuid {
     serde_json::from_value(checkpoint["retention_handle"].clone()).unwrap()
 }
 async fn qualify(conflict: bool) {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("aq_refusal=debug")
+        .with_test_writer()
+        .try_init();
     actual_git_owner::verify_pins();
     let mut c = native_offer::setup_with_policy(
         r#"{"schema_version":1,"kind":"aq.default-completion.v1","delivery":"required"}"#,
@@ -121,15 +127,32 @@ async fn qualify(conflict: bool) {
     )
     .await;
     git(&worker, &["push", "origin", "HEAD:saved"]).await;
+    git(
+        &worker,
+        &["push", "origin", &format!("{source}:refs/heads/integrated")],
+    )
+    .await;
     println!("REAL_RECOVERY_ENTRY conflict={conflict} source={source} retained={retained}");
     let repo = c.env.frozen.project.binding.repository_id;
     let project = c.env.lineage.project_id;
     let task = c.env.lineage.task_id;
     let pool = c.env.env.pool.clone();
     let mut owner = Owner::start(&root, "real-recovery").await;
+    // As in the retained entry reproduction, socket creation alone does not
+    // prove that the foreground service is accepting connections yet.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if tokio::net::UnixStream::connect(&owner.socket).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("foreground Git owner must accept connections");
     owner.call(repo, "repo.register", json!({"identity":"synthetic-native-repository",
         "mode":"central","remote_url":root.join("remote.git"),"allow_file_transport":true,
-        "allowed_refs":["refs/heads/main","refs/heads/saved"],"allowed_targets":["refs/heads/main"]})).await;
+        "allowed_refs":["refs/heads/main","refs/heads/saved","refs/heads/integrated"],"allowed_targets":["refs/heads/main"]})).await;
     owner.call(repo, "repo.sync", json!({})).await;
     let mut config = (*c.env.env.state.config).clone();
     // This qualifies local fast-forward delivery, whose owner runs without a
@@ -173,14 +196,23 @@ async fn qualify(conflict: bool) {
         .unwrap();
     availability(&c, 2).await;
     let (status, body) = native_offer::poll_offered(&c).await;
+    println!(
+        "REAL_RECOVERY admission_status={status} refusal={:?}",
+        aq_role_settings::refusals::shown(&pool, task).await
+    );
     assert_eq!(status, 200, "{body}");
     let first = handoff::sole_offer(&body);
     let predecessor = first.offered.lifecycle_binding.attempt_id;
     let admitted: Value = sqlx::query_scalar("SELECT observation FROM admission_source_observations s JOIN profiled_launches l ON l.source_observation_id=s.observation_id WHERE l.attempt_id=$1")
         .bind(predecessor).fetch_one(&pool).await.unwrap();
     assert_eq!(admitted["resolved_object"]["hex"], source, "{admitted}");
+    // Keep the existing synthetic worker's acceptance/start/stop clock at
+    // the offered instant. Source admission above and every recovery source
+    // refresh below use wall time; no freshness window is enlarged.
+    let offered_at = first.offered.clock.server_time_ms as i64 + 1;
+    c.env.env.state.clock =
+        Arc::new(move || chrono::DateTime::from_timestamp_millis(offered_at).unwrap());
     let grant = handoff::granted(&mut c, &first).await;
-    c.env.env.state.clock = Arc::new(chrono::Utc::now);
     let external = root.join("external");
     let target = if conflict {
         commit(
@@ -224,6 +256,7 @@ async fn qualify(conflict: bool) {
         },
     )
     .await;
+    c.env.env.state.clock = Arc::new(chrono::Utc::now);
     let stopped = publication(&c, original).await;
     assert_eq!(
         stopped.reason.as_deref(),
@@ -233,6 +266,7 @@ async fn qualify(conflict: bool) {
     if !conflict {
         std::fs::remove_file(&hook).unwrap();
     }
+    println!("REAL_RECOVERY original_report={original} unpublished={stopped:?}");
     let original_bytes: Vec<u8> =
         sqlx::query_scalar("SELECT report_bytes FROM profiled_result_reports WHERE report_id=$1")
             .bind(original)
@@ -241,6 +275,7 @@ async fn qualify(conflict: bool) {
             .unwrap();
     let original_source: Value = sqlx::query_scalar("SELECT jsonb_build_object('manifest',manifest,'receipt',receipt,'central_receipt',central_receipt) FROM source_transfers WHERE attempt_id=$1")
         .bind(predecessor).fetch_one(&pool).await.unwrap();
+    holds::owner_actions(&mut c).await;
     let token = common::supervisor::supervisor_token(&c.env.env.state, &pool, Some(project)).await;
     let operation = Uuid::new_v4();
     let request = json!({"operation_id":operation,"reason":"qualify retained integration",
@@ -264,9 +299,16 @@ async fn qualify(conflict: bool) {
     assert_eq!(plan.source_head, retained);
     availability(&c, 3).await;
     let (status, body) = native_offer::poll_offered(&c).await;
+    println!(
+        "REAL_RECOVERY admission_status={status} refusal={:?}",
+        aq_role_settings::refusals::shown(&pool, task).await
+    );
     assert_eq!(status, 200, "{body}");
     let next = handoff::sole_offer(&body);
     let attempt = next.offered.lifecycle_binding.attempt_id;
+    let admitted: Value = sqlx::query_scalar("SELECT observation FROM admission_source_observations s JOIN profiled_launches l ON l.source_observation_id=s.observation_id WHERE l.attempt_id=$1")
+        .bind(attempt).fetch_one(&pool).await.unwrap();
+    assert_eq!(admitted["resolved_object"]["hex"], target, "{admitted}");
     let payload = launches::startup_text(&c, &next).await;
     assert!(payload.contains(&serde_json::to_string(&plan).unwrap()));
     let attempts: Vec<Uuid> = sqlx::query_scalar(
@@ -303,8 +345,10 @@ async fn qualify(conflict: bool) {
         "{}",
         String::from_utf8_lossy(&applied.stderr)
     );
+    let offered_at = next.offered.clock.server_time_ms as i64 + 1;
+    c.env.env.state.clock =
+        Arc::new(move || chrono::DateTime::from_timestamp_millis(offered_at).unwrap());
     let next_grant = handoff::granted(&mut c, &next).await;
-    c.env.env.state.clock = Arc::new(chrono::Utc::now);
     let integrated = if conflict {
         let paths = git(&worker, &["diff", "--name-only", "--diff-filter=U"]).await;
         assert_eq!(paths, "source");
@@ -312,6 +356,7 @@ async fn qualify(conflict: bool) {
     } else {
         git(&worker, &["commit", "-m", "integrate exact retained patch"]).await;
         let head = git(&worker, &["rev-parse", "HEAD"]).await;
+        git(&worker, &["merge-base", "--is-ancestor", &target, &head]).await;
         assert_eq!(
             git(&worker, &["show", "HEAD:source"]).await,
             "retained implementation"
@@ -320,7 +365,7 @@ async fn qualify(conflict: bool) {
             git(&worker, &["show", "HEAD:unrelated"]).await,
             "concurrent edit"
         );
-        git(&worker, &["push", "origin", "HEAD:saved"]).await;
+        git(&worker, &["push", "origin", "HEAD:integrated"]).await;
         owner.call(repo, "repo.sync", json!({})).await;
         head
     };
@@ -332,6 +377,8 @@ async fn qualify(conflict: bool) {
         handoff::Completion::Retained { handle, conflict },
     )
     .await;
+    c.env.env.state.clock = Arc::new(chrono::Utc::now);
+    let mut graph = None;
     if conflict {
         let settled = settlement::settle_after_record(&c.env.env.state, report)
             .await
@@ -395,6 +442,7 @@ async fn qualify(conflict: bool) {
         .fetch_one(&pool)
         .await
         .unwrap();
+        graph = Some(graph::CompletionPeer::install(&mut c).await);
         let check_operation = Uuid::new_v4();
         let check = json!({"operation_id":check_operation,
             "params":{"project_id":project,"report_id":report,"revision":revision,"operation_id":check_operation,
@@ -422,6 +470,15 @@ async fn qualify(conflict: bool) {
         let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM profiled_auto_settlements WHERE report_id=$1 AND disposition='confirmed'")
             .bind(report).fetch_one(&pool).await.unwrap();
         assert_eq!(rows, 1);
+        assert_eq!(settled.dispatch_count, 1);
+        assert_eq!(
+            graph
+                .as_ref()
+                .unwrap()
+                .writes
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
         println!("REAL_RECOVERY report={report} integrated={integrated} settlement={settled:?}");
     }
     assert_eq!(
@@ -445,6 +502,13 @@ async fn qualify(conflict: bool) {
     let unchanged_source: Value = sqlx::query_scalar("SELECT jsonb_build_object('manifest',manifest,'receipt',receipt,'central_receipt',central_receipt) FROM source_transfers WHERE attempt_id=$1")
         .bind(predecessor).fetch_one(&pool).await.unwrap();
     assert_eq!(unchanged_source, original_source);
+    assert_eq!(
+        git(&external, &["ls-remote", "origin", "refs/heads/saved"])
+            .await
+            .split_whitespace()
+            .next(),
+        Some(retained.as_str())
+    );
     let still_retained = owner
         .call(
             repo,
@@ -470,5 +534,8 @@ async fn qualify(conflict: bool) {
     .await
     .unwrap();
     assert_eq!(attempts, vec![attempt]);
+    if let Some(graph) = graph {
+        assert_eq!(graph.writes.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
     owner.stop().await;
 }

@@ -19,8 +19,10 @@ publication. No local merge or push was performed.
 
 AQ recorded the qualification candidate as
 `bda188a1b6145c48d5ac02ea4dc46643b7b2312f` through the authorized workspace
-commit endpoint. Further candidate changes and final check outcomes are recorded
-below. There are no production Rust or migration changes in this qualification.
+commit endpoint. The final formatting-only fixture refinement and resource retry record are
+committed as `cf91cf035f2d29e8379fdebd25357174e7b2c97e`; that is the Rust
+candidate for the checks below. Subsequent report/evidence additions do not change
+the tested Rust source. There are no production Rust or migration changes in this qualification.
 
 ## Executable provenance
 
@@ -97,6 +99,16 @@ synthetic-worker fixture. Its worker preparation, host stop, provider availabili
 and checkpoint-transfer SQL receipts are simulated. Their handles point to real
 Git workspace checkpoints. There is no physical worker/model launch claim.
 
+The first composed execution failed before recovery (0 passed, 2 failed): one
+synthetic start reported expired execution authority and one acceptance was
+refused. The [initial trace](evidence/retained-recovery-pg17-composed/initial-worker-clock.txt)
+is retained. The fixture now keeps acceptance/start/stop at the native offer's
+clock, as its existing `prepare_request` helper does, and restores wall time
+before source admission/recovery and explicit publication/CI calls. This simulates
+worker claims, not a worker permit-renewal qualification; it changes no production
+freshness limit. The new fixture also waits for an actual socket connection before
+its first Git RPC, preserving the retained reproduction's readiness check.
+
 The source admission owner, producer, supervisor authentication and `task.retry`,
 retained-input preparation (`local_integration::prepare`, including real
 `diff.patch` reads), attempt binding, CI receipt owner and fast-forward publication
@@ -113,5 +125,20 @@ fixture's directly inserted unpublished settlement.
 
 ## Results and acceptance mapping
 
-Check results, observed identities, limitations and the final acceptance mapping
-are completed after the foreground checks finish.
+The lower-memory server build completed. These completed runtime checks are
+on the current production tree plus this qualification module:
+
+| Command (using the environment above) | Outcome |
+| --- | --- |
+| `cargo test -p aq-server --test it_profiled --locked --features recovery-test-support auto_settlement56::local_integration:: -- --nocapture` | Exit 0; 5 passed, 0 failed, 0 ignored, 548 filtered out. |
+| `cargo test -p aq-server --test it_profiled --locked --features recovery-test-support profiled_source::real_git:: -- --ignored --nocapture` | Exit 0; 2 passed, 0 failed, 0 ignored, 551 filtered out. |
+
+The [SQL test output](evidence/retained-recovery-pg17-composed/component-sql.txt)
+and [real-source output](evidence/retained-recovery-pg17-composed/real-entry.txt)
+retain every selected test name and its outcome. Both real-source tests advertise
+`repo.retain_ref`, use central bindings with allowed main, and drain their owners.
+The unchanged-main case now reports `unchanged_main_admission_error=None`.
+This is source-entry evidence; it does not itself prove supervisor recovery.
+
+The normal-offer and composed recovery results, complete identity table and final
+acceptance mapping are added after the remaining foreground checks finish.

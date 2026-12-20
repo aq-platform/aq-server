@@ -32,5 +32,11 @@
     "exit": 0,
     "stdout": "17.12 (Debian 17.12-1.pgdg12+1)",
     "stderr": ""
+  },
+  "qualification_code_commit": "cf91cf035f2d29e8379fdebd25357174e7b2c97e",
+  "qualified_rust_files": {
+    "crates/aq-server/tests/it_native/native_offers.rs": "017d5c5630eb5868f852e5d5d53e5a7b25671a9c84f0f8ac049d15ce01f0bbe3",
+    "crates/aq-server/tests/it_native/native_offers/handoff.rs": "956b3aed7ba81f84b982cd5a7ba06eb0c5a4448524266b72193462a6843c9699",
+    "crates/aq-server/tests/it_native/native_offers/retained_real_git.rs": "63561902f8f9d621ce68f73f3a8991fe73d7be31def5d47c5dede6265c9a1c7d"
   }
 }
