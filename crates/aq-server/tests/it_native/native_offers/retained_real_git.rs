@@ -53,10 +53,9 @@ async fn publication(c: &Case, report: Uuid) -> settlement::AutoSettlement {
         ))
         .await
         .unwrap()
+            && s.reason.as_deref() != Some("delivery_evidence_missing")
         {
-            if s.reason.as_deref() != Some("delivery_evidence_missing") {
-                return s;
-            }
+            return s;
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
