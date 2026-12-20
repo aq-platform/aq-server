@@ -7,4 +7,4 @@ SET LOCAL lock_timeout = '5s';
 ALTER TABLE server_operations
     ADD COLUMN progress JSONB NOT NULL DEFAULT '[]'::jsonb
         CHECK (jsonb_typeof(progress) = 'array');
-UPDATE meta SET value='321' WHERE key='state_format_version';
+UPDATE meta SET value='325' WHERE key='state_format_version';
