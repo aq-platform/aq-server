@@ -46,8 +46,6 @@ impl Plan {
         Ok(bytes)
     }
 
-<<<<<<< HEAD
-=======
     async fn verify_inventory_objects(
         &self,
         state: &AppState,
@@ -102,7 +100,6 @@ impl Plan {
         Ok(())
     }
 
->>>>>>> refs/remotes/central/main
     /// Before a parent is acknowledged, confirm that central storage holds
     /// every object of each admitted inventory (base, read-only siblings and
     /// pinned children) and record one custody receipt per exact manifest.
@@ -115,34 +112,8 @@ impl Plan {
         use crate::source_retention::lfs as custody;
         for descriptor in self.manifests() {
             let fence = custody::fence(&state.store.pool).await?;
-<<<<<<< HEAD
-            let (_, m) = manifest(state, descriptor).await?;
-            let request = serde_json::to_value(descriptor).map_err(|_| AppError::Internal)?;
-            let failure = lfs::check(command_socket(state)?, identity(descriptor), request)
-                .await
-                .map_err(|_| {
-                    AppError::WorkspaceSource(problem(
-                        descriptor,
-                        &m.entries[0],
-                        "central LFS verification unavailable",
-                    ))
-                })?;
-            if let Some(failure) = failure {
-                let entry = m
-                    .entries
-                    .iter()
-                    .find(|e| e.sha256 == failure.sha256 && e.size == failure.size)
-                    .ok_or_else(stale)?;
-                return Err(AppError::WorkspaceSource(problem(
-                    descriptor,
-                    entry,
-                    failure.cause.message(),
-                )));
-            }
-=======
             let (_, m) = self.manifest(state, descriptor).await?;
             self.verify_inventory_objects(state, descriptor, &m).await?;
->>>>>>> refs/remotes/central/main
             let objects: Vec<lfs::ObjectId> = m
                 .entries
                 .iter()
@@ -161,10 +132,7 @@ impl Plan {
                 head: &descriptor.checkout_head,
                 source: custody::Source::Inventory {
                     manifest_sha256: &descriptor.manifest_sha256,
-<<<<<<< HEAD
-=======
                     manifest_size: descriptor.manifest_size,
->>>>>>> refs/remotes/central/main
                 },
                 objects: &objects,
             }

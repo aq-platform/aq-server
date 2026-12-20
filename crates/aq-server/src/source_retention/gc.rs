@@ -237,10 +237,7 @@ impl Sweep {
             Ok(count) => released += count,
             Err(error) => tracing::warn!(%sweep, ?error, "central LFS release deferred"),
         }
-<<<<<<< HEAD
-=======
         children::reconcile(state).await?;
->>>>>>> refs/remotes/central/main
         Ok(released)
     }
 }

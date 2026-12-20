@@ -9,11 +9,6 @@
 //! consumers of shared bytes: an object is released only when no unreleased
 //! receipt in its repository names it, and a release is recorded before the
 //! peer call and replayed with the same operation until confirmed.
-<<<<<<< HEAD
-use super::*;
-use aq_delivery::offer_source::lfs::ObjectId;
-
-=======
 //!
 //! The registered aq-git service keeps LFS bytes while a live retention
 //! handle covers a revision that names them; it has no per-object release.
@@ -33,7 +28,6 @@ const HELD: &str =
       AND (kr.released_at_ms IS NULL OR EXISTS(SELECT 1 FROM lfs_backup_references b
            WHERE b.receipt_id=kr.receipt_id AND b.released_at_ms IS NULL)))";
 
->>>>>>> refs/remotes/central/main
 /// Serializes receipts and releases of one repository's objects.
 async fn lock_repository(tx: &mut Transaction<'_, Postgres>, repository: Uuid) -> Result<()> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('lfs-objects:' || $1::text, 0))")
@@ -69,10 +63,7 @@ pub(crate) enum Source<'a> {
     },
     Inventory {
         manifest_sha256: &'a str,
-<<<<<<< HEAD
-=======
         manifest_size: u64,
->>>>>>> refs/remotes/central/main
     },
 }
 
@@ -123,11 +114,7 @@ impl Receipt<'_> {
         now: u64,
     ) -> Result<Recorded> {
         lock_repository(tx, self.repository_id).await?;
-<<<<<<< HEAD
-        let (operation, task_ref, base, candidate, manifest) = match &self.source {
-=======
         let (operation, task_ref, base, candidate, manifest, manifest_size) = match &self.source {
->>>>>>> refs/remotes/central/main
             Source::Checkpoint {
                 operation_id,
                 task_ref,
@@ -139,12 +126,6 @@ impl Receipt<'_> {
                 Some(*base),
                 *candidate,
                 None,
-<<<<<<< HEAD
-            ),
-            Source::Inventory { manifest_sha256 } => {
-                (None, None, None, None, Some(*manifest_sha256))
-            }
-=======
                 None,
             ),
             Source::Inventory {
@@ -158,7 +139,6 @@ impl Receipt<'_> {
                 Some(*manifest_sha256),
                 Some(i64::try_from(*manifest_size).map_err(internal)?),
             ),
->>>>>>> refs/remotes/central/main
         };
         let existing = sqlx::query(
             "SELECT receipt_id,binding_generation,task_ref,base,head,operation_id FROM lfs_source_receipts
@@ -236,13 +216,8 @@ impl Receipt<'_> {
             .fold(0u64, |sum, o| sum.saturating_add(o.size));
         sqlx::query(
             "INSERT INTO lfs_source_receipts(receipt_id,kind,attempt_id,task_id,repository_id,binding_generation,
-<<<<<<< HEAD
-               operation_id,task_ref,base,head,candidate_receipt_id,manifest_sha256,object_count,object_bytes,recorded_at_ms)
-             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)",
-=======
                operation_id,task_ref,base,head,candidate_receipt_id,manifest_sha256,object_count,object_bytes,recorded_at_ms,manifest_size)
              VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)",
->>>>>>> refs/remotes/central/main
         )
         .bind(receipt)
         .bind(if operation.is_some() { "checkpoint" } else { "inventory" })
@@ -259,10 +234,7 @@ impl Receipt<'_> {
         .bind(i32::try_from(self.objects.len()).map_err(internal)?)
         .bind(i64::try_from(bytes).map_err(internal)?)
         .bind(i64::try_from(now).map_err(internal)?)
-<<<<<<< HEAD
-=======
         .bind(manifest_size)
->>>>>>> refs/remotes/central/main
         .execute(&mut **tx)
         .await
         .map_err(internal)?;
@@ -344,17 +316,6 @@ pub(crate) async fn collect(state: &AppState) -> Result<usize> {
     let rt = runtime(state)?;
     let pool = &state.store.pool;
     let now = u64::try_from((state.clock)().timestamp_millis()).unwrap_or(0) as i64;
-<<<<<<< HEAD
-    let candidates: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT DISTINCT o.repository_id FROM lfs_source_objects o JOIN lfs_source_receipts r USING(receipt_id)
-         WHERE r.released_at_ms IS NOT NULL
-           AND NOT EXISTS(SELECT 1 FROM lfs_source_objects k JOIN lfs_source_receipts kr USING(receipt_id)
-              WHERE k.repository_id=o.repository_id AND k.sha256=o.sha256 AND kr.released_at_ms IS NULL)
-           AND NOT EXISTS(SELECT 1 FROM lfs_object_releases x WHERE x.repository_id=o.repository_id AND x.sha256=o.sha256)
-         UNION SELECT repository_id FROM lfs_object_releases WHERE state='releasing'
-         ORDER BY 1 LIMIT 16",
-    )
-=======
     // A backup past its expiry no longer holds the bytes it referenced.
     backup::expire(pool, now).await?;
     // Only a registered aq-git creates a reference's own handle.
@@ -376,7 +337,6 @@ pub(crate) async fn collect(state: &AppState) -> Result<usize> {
          UNION SELECT repository_id FROM lfs_object_releases WHERE state='releasing'
          ORDER BY 1 LIMIT 16"
     ))
->>>>>>> refs/remotes/central/main
     .fetch_all(pool)
     .await
     .map_err(internal)?;
@@ -384,18 +344,6 @@ pub(crate) async fn collect(state: &AppState) -> Result<usize> {
     for repository in candidates {
         let mut tx = pool.begin().await.map_err(internal)?;
         lock_repository(&mut tx, repository).await?;
-<<<<<<< HEAD
-        sqlx::query(
-            "INSERT INTO lfs_object_releases(repository_id,sha256,size,binding_generation,operation_id,state,seq,updated_at_ms)
-             SELECT o.repository_id,o.sha256,max(o.size),max(r.binding_generation),$2,'releasing',nextval('lfs_object_release_seq'),$3
-             FROM lfs_source_objects o JOIN lfs_source_receipts r USING(receipt_id)
-             WHERE o.repository_id=$1 AND r.released_at_ms IS NOT NULL
-               AND NOT EXISTS(SELECT 1 FROM lfs_source_objects k JOIN lfs_source_receipts kr USING(receipt_id)
-                  WHERE k.repository_id=o.repository_id AND k.sha256=o.sha256 AND kr.released_at_ms IS NULL)
-               AND NOT EXISTS(SELECT 1 FROM lfs_object_releases x WHERE x.repository_id=o.repository_id AND x.sha256=o.sha256)
-             GROUP BY o.repository_id,o.sha256",
-        )
-=======
         sqlx::query(&format!(
             "INSERT INTO lfs_object_releases(repository_id,sha256,size,binding_generation,operation_id,state,seq,updated_at_ms)
              SELECT o.repository_id,o.sha256,max(o.size),max(r.binding_generation),$2,'releasing',nextval('lfs_object_release_seq'),$3
@@ -404,7 +352,6 @@ pub(crate) async fn collect(state: &AppState) -> Result<usize> {
                AND NOT EXISTS(SELECT 1 FROM lfs_object_releases x WHERE x.repository_id=o.repository_id AND x.sha256=o.sha256)
              GROUP BY o.repository_id,o.sha256"
         ))
->>>>>>> refs/remotes/central/main
         .bind(repository)
         .bind(Uuid::new_v4())
         .bind(now)
@@ -438,17 +385,6 @@ pub(crate) async fn collect(state: &AppState) -> Result<usize> {
                 id: repository,
                 generation: generation as u64,
             };
-<<<<<<< HEAD
-            if aq_delivery::offer_source::lfs::release(
-                &rt.config.git_socket,
-                repo,
-                operation,
-                &objects,
-            )
-            .await
-            .is_err()
-            {
-=======
             let is_registered = match registered {
                 Some(known) => known,
                 None => *registered.insert(
@@ -473,7 +409,6 @@ pub(crate) async fn collect(state: &AppState) -> Result<usize> {
                 .is_ok()
             };
             if !confirmed {
->>>>>>> refs/remotes/central/main
                 tracing::warn!(%repository, %operation, "central LFS release deferred");
                 continue;
             }

@@ -127,11 +127,7 @@ async fn setup_feature_offer_with(
 ) -> (Prepared, Value) {
     setup_sources(children, primary_lfs, enrolled, false).await
 }
-<<<<<<< HEAD
-/// A writable LFS child beside a read-only source that also tracks LFS.
-=======
 /// A read-only LFS child beside a writable source that also tracks LFS.
->>>>>>> refs/remotes/central/main
 async fn setup_read_only_lfs_offer() -> (Prepared, Value) {
     setup_sources(true, true, true, true).await
 }
@@ -139,11 +135,6 @@ async fn setup_sources(
     children: bool,
     primary_lfs: bool,
     enrolled: bool,
-<<<<<<< HEAD
-    read_only_lfs: bool,
-) -> (Prepared, Value) {
-    let mut case = native_offer::setup_source_features().await;
-=======
     writable_lfs_sibling: bool,
 ) -> (Prepared, Value) {
     let (mut case, descriptor) =
@@ -163,7 +154,6 @@ async fn source_case(
     writable_lfs_sibling: bool,
 ) -> (Case, Value) {
     let case = native_offer::setup_source_features().await;
->>>>>>> refs/remotes/central/main
     let primary = case.env.frozen.project.binding.repository_id;
     let primary_head = "a".repeat(40);
     let mut links = Vec::new();
@@ -187,21 +177,13 @@ async fn source_case(
                 "read"
             };
             sqlx::query("INSERT INTO task_workspace_sources(home_project_id,task_id,target_project_id,project_revision,repository_id,binding_generation,commit_oid,access,state) VALUES($1,$2,$3,1,$4,1,$5,$6,'approved')")
-<<<<<<< HEAD
-                .bind(case.env.lineage.project_id).bind(case.env.lineage.task_id).bind(project).bind(repository).bind(&primary_head).bind(if child { "write" } else { "read" }).execute(&case.env.env.pool).await.unwrap();
-=======
                 .bind(case.env.lineage.project_id).bind(case.env.lineage.task_id).bind(project).bind(repository).bind(&primary_head).bind(access).execute(&case.env.env.pool).await.unwrap();
->>>>>>> refs/remotes/central/main
             install_inventory(
                 &case,
                 repository,
                 &primary_head,
                 vec![],
-<<<<<<< HEAD
-                child || read_only_lfs,
-=======
                 (child && child_lfs) || writable_lfs_sibling,
->>>>>>> refs/remotes/central/main
             );
             if child {
                 case.retain_fixture_child(project, repository, &primary_head)
@@ -685,10 +667,6 @@ async fn capacity_wait_counts_cached_objects_once_and_each_checkout_path() {
     );
 }
 
-<<<<<<< HEAD
-#[path = "source_inventories/lfs_checkpoints.rs"]
-mod lfs_checkpoints;
-=======
 #[path = "source_inventories/disk_accounting.rs"]
 mod disk_accounting;
 #[path = "source_inventories/lfs_checkpoints.rs"]
@@ -701,7 +679,6 @@ mod lfs_recovery;
 mod returned_checkouts;
 #[path = "source_inventories/scheduler_matrix.rs"]
 mod scheduler_matrix;
->>>>>>> refs/remotes/central/main
 
 fn repository_path(case: &Case) -> std::path::PathBuf {
     case.env

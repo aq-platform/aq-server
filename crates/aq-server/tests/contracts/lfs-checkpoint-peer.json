@@ -61,8 +61,6 @@
       }
     },
     {
-<<<<<<< HEAD
-=======
       "name": "checkpoint coverage with causes",
       "request": {
         "protocol_version": 1,
@@ -158,7 +156,6 @@
       "note": "The central binding moved past the expected generation. The server refuses acknowledgement naming the repository, generation, range and checkpoint operation, and keeps the receipt and the pushed work."
     },
     {
->>>>>>> refs/remotes/central/main
       "name": "checkpoint upload",
       "request": {
         "protocol_version": 1,
@@ -232,8 +229,6 @@
           ]
         }
       }
-<<<<<<< HEAD
-=======
     },
     {
       "name": "retained revision object",
@@ -272,7 +267,6 @@
         }
       },
       "note": "A successor or backup restore reads an object of a retained checkpoint receipt's exact range (a reverted intermediate revision included) from central custody. The peer verifies the range and object membership itself and never contacts the upstream for it."
->>>>>>> refs/remotes/central/main
     }
   ],
   "http": [

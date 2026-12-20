@@ -200,8 +200,6 @@ impl RetentionPeer {
                 continue;
             }
             self.requests.lock().unwrap().push(req.clone());
-<<<<<<< HEAD
-=======
             let held = *self.hold.lock().unwrap();
             if held.is_none() {
                 self.parked.clear();
@@ -210,7 +208,6 @@ impl RetentionPeer {
                 self.parked.push(stream);
                 continue;
             }
->>>>>>> refs/remotes/central/main
             if req["operation"] == "source.lfs_release" {
                 let reply = json!({"protocol_version":1,"request_id":req["request_id"],"ok":true,
                     "operation_id":req["operation_id"],"result":{"released":req["params"]["objects"]}});

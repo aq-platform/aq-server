@@ -37,8 +37,6 @@ pub async fn lfs_require_pushed(
     .await
 }
 
-<<<<<<< HEAD
-=======
 /// The LFS gate a writable sibling's pushed workspace result passes before
 /// its head is recorded: the sibling of `repository`, the report's
 /// `checkpoint_operation_id` and its pushed head.
@@ -173,7 +171,6 @@ pub async fn lfs_fetch_inventory(
     .await
 }
 
->>>>>>> refs/remotes/central/main
 /// One central LFS release pass of the source-retention sweep.
 #[cfg(feature = "test-support")]
 pub async fn lfs_collect(state: &crate::AppState) -> Result<usize, crate::error::AppError> {

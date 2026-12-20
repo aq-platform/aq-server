@@ -4,15 +4,6 @@
 //! included); receipts and releases are real private PostgreSQL state.
 use super::*;
 use crate::common::native_offer::{lfs_fixture_bytes, lfs_pointer, lfs_range};
-<<<<<<< HEAD
-use aq_server::test_support::{lfs_collect, lfs_require_pushed};
-use std::path::{Path, PathBuf};
-
-const ATTRIBUTES: &str = "*.bin filter=lfs diff=lfs merge=lfs -text\n";
-const ASSET: &str = "design/brand logo.bin";
-
-fn revision_two() -> Vec<u8> {
-=======
 use aq_admission::{
     Label,
     transport::{Feature, ProcessOutcome, ResultReport, StopReason},
@@ -25,49 +16,27 @@ pub(super) const ATTRIBUTES: &str = "*.bin filter=lfs diff=lfs merge=lfs -text\n
 pub(super) const ASSET: &str = "design/brand logo.bin";
 
 pub(super) fn revision_two() -> Vec<u8> {
->>>>>>> refs/remotes/central/main
     let mut bytes = lfs_fixture_bytes();
     bytes.extend_from_slice(b"revision 2");
     bytes
 }
 
-<<<<<<< HEAD
-fn object(bytes: &[u8]) -> Value {
-    json!({"sha256":Digest::of(bytes),"size":bytes.len()})
-}
-
-fn track(work: &Path, bytes: &[u8]) {
-=======
 pub(super) fn object(bytes: &[u8]) -> Value {
     json!({"sha256":Digest::of(bytes),"size":bytes.len()})
 }
 
 pub(super) fn track(work: &Path, bytes: &[u8]) {
->>>>>>> refs/remotes/central/main
     std::fs::create_dir_all(work.join("design")).unwrap();
     std::fs::write(work.join("design/.gitattributes"), ATTRIBUTES).unwrap();
     std::fs::write(work.join(ASSET), lfs_pointer(bytes)).unwrap();
 }
 
-<<<<<<< HEAD
-fn commit_all(work: &Path, message: &str) -> String {
-=======
 pub(super) fn commit_all(work: &Path, message: &str) -> String {
->>>>>>> refs/remotes/central/main
     git(work, &["add", "-A"]);
     git(work, &["commit", "-m", message]);
     git(work, &["rev-parse", "HEAD"])
 }
 
-<<<<<<< HEAD
-struct Fixture {
-    c: Prepared,
-    work: tempfile::TempDir,
-    bare: PathBuf,
-    repository: Uuid,
-    base: String,
-    task_ref: String,
-=======
 pub(super) struct Fixture {
     pub(super) c: Prepared,
     pub(super) granted: aq_admission::control::InitialGrantDelivery,
@@ -130,15 +99,12 @@ async fn add_secondary(case: &Case, bytes: Vec<u8>, access: &str) -> Secondary {
             bytes,
         }
     }
->>>>>>> refs/remotes/central/main
 }
 
 /// A granted attempt on a disposable repository. With `lfs` the base tracks
 /// `design/brand logo.bin` (bytes(range(256)) * 4096) and central storage
 /// already holds it; otherwise the base is an ordinary plain branch.
 async fn fixture(lfs: bool) -> Fixture {
-<<<<<<< HEAD
-=======
     fixture_with(lfs, false).await
 }
 
@@ -155,7 +121,6 @@ pub(super) async fn fixture_with(lfs: bool, secondary: bool) -> Fixture {
 
 /// [`fixture_with`] beside one sibling per `(access, asset bytes)`.
 pub(super) async fn fixture_sources(lfs: bool, sources: &[(&str, Vec<u8>)]) -> Fixture {
->>>>>>> refs/remotes/central/main
     let mut case = native_offer::setup_source_features().await;
     let work = tempfile::tempdir().unwrap();
     git(work.path(), &["init", "-b", "main"]);
@@ -170,10 +135,7 @@ pub(super) async fn fixture_sources(lfs: bool, sources: &[(&str, Vec<u8>)]) -> F
         work.path(),
         &["clone", "--bare", ".", bare.to_str().unwrap()],
     );
-<<<<<<< HEAD
-=======
     git(&bare, &["config", "core.logAllRefUpdates", "always"]);
->>>>>>> refs/remotes/central/main
     let base = git(&bare, &["rev-parse", "HEAD"]);
     case.pin_source(base.clone()).await;
     let repository = case.env.frozen.project.binding.repository_id;
@@ -185,15 +147,6 @@ pub(super) async fn fixture_sources(lfs: bool, sources: &[(&str, Vec<u8>)]) -> F
             bytes,
         );
     }
-<<<<<<< HEAD
-    enroll(&mut case, true);
-    let offer = feature_offer(&case, lfs).await;
-    let c = setup_from(case, offer).await;
-    grant(&c).await.unwrap();
-    let task_ref = aq_delivery::commands::task_branch(c.case.env.lineage.task_id);
-    Fixture {
-        c,
-=======
     let mut siblings = Vec::new();
     for (access, bytes) in sources {
         siblings.push(add_secondary(&case, bytes.clone(), access).await);
@@ -209,45 +162,29 @@ pub(super) async fn fixture_sources(lfs: bool, sources: &[(&str, Vec<u8>)]) -> F
     Fixture {
         c,
         granted,
->>>>>>> refs/remotes/central/main
         work,
         bare,
         repository,
         base,
         task_ref,
-<<<<<<< HEAD
-=======
         secondary,
         siblings,
->>>>>>> refs/remotes/central/main
     }
 }
 
 impl Fixture {
-<<<<<<< HEAD
-    fn attempt(&self) -> Uuid {
-        self.c.request.binding.attempt_id
-    }
-
-    fn route(&self, repository: Uuid) -> String {
-=======
     pub(super) fn attempt(&self) -> Uuid {
         self.c.request.binding.attempt_id
     }
 
     pub(super) fn route(&self, repository: Uuid) -> String {
->>>>>>> refs/remotes/central/main
         format!(
             "/v1/git/grants/{}/workspaces/lfs/{repository}/checkpoint",
             self.attempt()
         )
     }
 
-<<<<<<< HEAD
-    async fn send(&self, method: &str, path: &str, body: Vec<u8>) -> (u16, Value) {
-=======
     pub(super) async fn send(&self, method: &str, path: &str, body: Vec<u8>) -> (u16, Value) {
->>>>>>> refs/remotes/central/main
         let response = aq_server::build_worker_router(self.c.case.env.env.state.clone())
             .oneshot(
                 Request::builder()
@@ -272,11 +209,7 @@ impl Fixture {
         )
     }
 
-<<<<<<< HEAD
-    async fn negotiate(&self, operation: Uuid, base: &str, head: &str) -> (u16, Value) {
-=======
     pub(super) async fn negotiate(&self, operation: Uuid, base: &str, head: &str) -> (u16, Value) {
->>>>>>> refs/remotes/central/main
         let range =
             json!({"operation_id":operation,"binding_generation":1,"base":base,"head":head});
         self.send(
@@ -287,9 +220,6 @@ impl Fixture {
         .await
     }
 
-<<<<<<< HEAD
-    async fn put(&self, operation: Uuid, base: &str, head: &str, bytes: &[u8]) -> (u16, Value) {
-=======
     pub(super) async fn put(
         &self,
         operation: Uuid,
@@ -297,16 +227,11 @@ impl Fixture {
         head: &str,
         bytes: &[u8],
     ) -> (u16, Value) {
->>>>>>> refs/remotes/central/main
         self.put_body(operation, base, head, bytes, bytes.to_vec())
             .await
     }
 
-<<<<<<< HEAD
-    async fn put_body(
-=======
     pub(super) async fn put_body(
->>>>>>> refs/remotes/central/main
         &self,
         operation: Uuid,
         base: &str,
@@ -323,11 +248,7 @@ impl Fixture {
         self.send("PUT", &path, body).await
     }
 
-<<<<<<< HEAD
-    fn push(&self, head: &str, reference: &str) {
-=======
     pub(super) fn push(&self, head: &str, reference: &str) {
->>>>>>> refs/remotes/central/main
         git(
             self.work.path(),
             &[
@@ -341,11 +262,7 @@ impl Fixture {
 
     /// Stage the candidate as a retained source transfer whose verified Git
     /// import is `head`, without advancing the task ref.
-<<<<<<< HEAD
-    async fn stage(&self, head: &str) -> Uuid {
-=======
     pub(super) async fn stage(&self, head: &str) -> Uuid {
->>>>>>> refs/remotes/central/main
         let (transfer, artifact, import) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
         self.push(head, &format!("refs/aq-git/transfers/{artifact}"));
         let node = auth(&self.c).await.id();
@@ -359,20 +276,12 @@ impl Fixture {
         import
     }
 
-<<<<<<< HEAD
-    fn pool(&self) -> &sqlx::PgPool {
-=======
     pub(super) fn pool(&self) -> &sqlx::PgPool {
->>>>>>> refs/remotes/central/main
         &self.c.case.env.env.pool
     }
 
     /// Checkpoint receipts: operation, base, head, staged candidate, objects.
-<<<<<<< HEAD
-    async fn receipts(&self) -> Vec<(Option<Uuid>, String, String, Option<Uuid>, i32)> {
-=======
     pub(super) async fn receipts(&self) -> Vec<(Option<Uuid>, String, String, Option<Uuid>, i32)> {
->>>>>>> refs/remotes/central/main
         sqlx::query_as("SELECT operation_id,base,head,candidate_receipt_id,object_count FROM lfs_source_receipts WHERE attempt_id=$1 AND kind='checkpoint' ORDER BY recorded_at_ms,receipt_id")
             .bind(self.attempt())
             .fetch_all(self.pool())
@@ -380,11 +289,7 @@ impl Fixture {
             .unwrap()
     }
 
-<<<<<<< HEAD
-    async fn covered(&self, operation: Uuid) -> Vec<String> {
-=======
     pub(super) async fn covered(&self, operation: Uuid) -> Vec<String> {
->>>>>>> refs/remotes/central/main
         sqlx::query_scalar("SELECT o.sha256 FROM lfs_source_objects o JOIN lfs_source_receipts r USING(receipt_id) WHERE r.attempt_id=$1 AND r.operation_id=$2 ORDER BY o.sha256")
             .bind(self.attempt())
             .bind(operation)
@@ -393,11 +298,7 @@ impl Fixture {
             .unwrap()
     }
 
-<<<<<<< HEAD
-    async fn acknowledge(&self, head: &str) -> Result<(), aq_server::error::AppError> {
-=======
     pub(super) async fn acknowledge(&self, head: &str) -> Result<(), aq_server::error::AppError> {
->>>>>>> refs/remotes/central/main
         let mut headers = axum::http::HeaderMap::new();
         headers.insert("aq-pushed-ref", self.task_ref.parse().unwrap());
         headers.insert("aq-pushed-head", head.parse().unwrap());
@@ -412,11 +313,7 @@ impl Fixture {
     }
 
     /// The consumer behind `operation` finishes (its task settled).
-<<<<<<< HEAD
-    async fn finish(&self, operation: Uuid) {
-=======
     pub(super) async fn finish(&self, operation: Uuid) {
->>>>>>> refs/remotes/central/main
         sqlx::query("UPDATE lfs_source_receipts SET released_at_ms=1 WHERE operation_id=$1")
             .bind(operation)
             .execute(self.pool())
@@ -424,22 +321,14 @@ impl Fixture {
             .unwrap();
     }
 
-<<<<<<< HEAD
-    fn stored(&self, bytes: &[u8]) -> bool {
-=======
     pub(super) fn stored(&self, bytes: &[u8]) -> bool {
->>>>>>> refs/remotes/central/main
         self.c.case.lfs_peer.store.lock().unwrap().contains_key(&(
             self.repository.to_string(),
             Digest::of(bytes).as_str().into(),
         ))
     }
 
-<<<<<<< HEAD
-    fn requests(&self, operation: &str) -> Vec<Value> {
-=======
     pub(super) fn requests(&self, operation: &str) -> Vec<Value> {
->>>>>>> refs/remotes/central/main
         self.c
             .case
             .lfs_peer
@@ -451,8 +340,6 @@ impl Fixture {
             .cloned()
             .collect()
     }
-<<<<<<< HEAD
-=======
 
     /// The task ref's update count in central Git (its reflog).
     pub(super) fn ref_advances(&self) -> usize {
@@ -572,7 +459,6 @@ impl Fixture {
 pub(super) struct Stopped {
     pub(super) start: aq_admission::started::Request,
     pub(super) stop: aq_admission::stopped::Request,
->>>>>>> refs/remotes/central/main
 }
 
 #[tokio::test]
@@ -829,20 +715,6 @@ async fn cancelled_attempts_cannot_checkpoint_or_acknowledge() {
 
 #[tokio::test]
 async fn read_only_sources_never_name_a_checkpoint_range() {
-<<<<<<< HEAD
-    // A read-only LFS source (here beside a writable child) never names a
-    // checkpoint range of its own.
-    let (c, _) = setup_read_only_lfs_offer().await;
-    grant(&c).await.unwrap();
-    let attempt = c.request.binding.attempt_id;
-    let read_only: Uuid = sqlx::query_scalar(
-        "SELECT repository_id FROM task_workspace_sources WHERE task_id=$1 AND access='read'",
-    )
-    .bind(c.case.env.lineage.task_id)
-    .fetch_one(&c.case.env.env.pool)
-    .await
-    .unwrap();
-=======
     // A pinned LFS child beside a writable sibling cannot name a checkpoint range.
     let (c, _) = setup_read_only_lfs_offer().await;
     let attempt = c.request.binding.attempt_id;
@@ -863,7 +735,6 @@ async fn read_only_sources_never_name_a_checkpoint_range() {
     assert!(child["lfs_v1"].is_object());
     let read_only = child["repository_id"].as_str().unwrap();
     grant(&c).await.unwrap();
->>>>>>> refs/remotes/central/main
     let range = json!({"operation_id":Uuid::new_v4(),"binding_generation":1,"base":"a".repeat(40),"head":"c".repeat(40)});
     let response = aq_server::build_worker_router(c.case.env.env.state.clone())
         .oneshot(

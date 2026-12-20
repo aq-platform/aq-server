@@ -197,28 +197,20 @@ struct Missing {
     checkpoint: Value,
     missing: Vec<ObjectId>,
     objects: Vec<ObjectId>,
-<<<<<<< HEAD
-=======
     #[serde(default)]
     failures: Vec<Failure>,
->>>>>>> refs/remotes/central/main
 }
 
 /// What one exact candidate range needs centrally. `objects` is every LFS
 /// object named by any commit of `base..head` (intermediate revisions
 /// included); `missing` is the subset central storage does not hold verified.
-<<<<<<< HEAD
-=======
 /// `failures` names the cause for a missing object whose central copy failed
 /// verification (`corrupt`) or that the repository's central credential
 /// profile may not read (`denied`); any other missing object is `missing`.
->>>>>>> refs/remotes/central/main
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Coverage {
     pub missing: Vec<ObjectId>,
     pub objects: Vec<ObjectId>,
-<<<<<<< HEAD
-=======
     pub failures: Vec<Failure>,
 }
 
@@ -248,7 +240,6 @@ impl From<ReadError> for CoverageError {
     fn from(error: ReadError) -> Self {
         Self::Read(error)
     }
->>>>>>> refs/remotes/central/main
 }
 
 fn unique(objects: &[ObjectId]) -> Option<std::collections::BTreeMap<&str, u64>> {
@@ -267,94 +258,6 @@ fn unique(objects: &[ObjectId]) -> Option<std::collections::BTreeMap<&str, u64>>
 /// The peer walks the whole candidate range and verifies any cached content.
 /// Its missing list is scoped to the existing checkpoint operation.
 pub async fn coverage(
-<<<<<<< HEAD
-    socket: &Path,
-    repo: Repository,
-    checkpoint: &Checkpoint,
-) -> Result<Coverage, ReadError> {
-    let expected = serde_json::to_value(checkpoint).map_err(|_| ReadError::Failed)?;
-    let reply = read(
-        socket,
-        repo,
-        "source.lfs_checkpoint",
-        json!({"checkpoint":expected}),
-    )
-    .await?;
-    let reply: Missing = serde_json::from_value(reply).map_err(|_| ReadError::Failed)?;
-    if reply.checkpoint != expected {
-        return Err(ReadError::Failed);
-    }
-    let (Some(missing), Some(objects)) = (unique(&reply.missing), unique(&reply.objects)) else {
-        return Err(ReadError::Failed);
-    };
-    if missing
-        .iter()
-        .any(|(sha256, size)| objects.get(sha256) != Some(size))
-    {
-        return Err(ReadError::Failed);
-    }
-    let mut coverage = Coverage {
-        missing: reply.missing,
-        objects: reply.objects,
-    };
-    coverage.missing.sort();
-    coverage.objects.sort();
-    Ok(coverage)
-}
-
-/// The missing part of [`coverage`].
-pub async fn missing(
-    socket: &Path,
-    repo: Repository,
-    checkpoint: &Checkpoint,
-) -> Result<Vec<ObjectId>, ReadError> {
-    Ok(coverage(socket, repo, checkpoint).await?.missing)
-}
-
-/// Release central copies that no retained AQ consumer references. The
-/// operation ID makes a replay after a lost reply the same release.
-pub async fn release(
-    socket: &Path,
-    repo: Repository,
-    operation_id: Uuid,
-    objects: &[ObjectId],
-) -> Result<(), ReadError> {
-    let request_id = json!(format!("profiled-lfs-release-{operation_id}"));
-    let request = json!({
-        "protocol_version":1,"request_id":request_id,"operation":"source.lfs_release",
-        "repository_id":repo.id,"expected_binding_generation":repo.generation,
-        "operation_id":operation_id,"params":{"objects":objects},"deadline_ms":5000
-    });
-    let reply = tokio::time::timeout(OBJECT_IDLE, async {
-        let mut stream = UnixStream::connect(socket)
-            .await
-            .map_err(|_| ReadError::Unreachable)?;
-        let mut frame = serde_json::to_vec(&request).map_err(|_| ReadError::Failed)?;
-        frame.push(b'\n');
-        stream
-            .write_all(&frame)
-            .await
-            .map_err(|_| ReadError::Failed)?;
-        frame.clear();
-        BufReader::new(stream)
-            .take(1024 * 1024 + 1)
-            .read_until(b'\n', &mut frame)
-            .await
-            .map_err(|_| ReadError::Failed)?;
-        if frame.len() > 1024 * 1024 || frame.last() != Some(&b'\n') {
-            return Err(ReadError::Failed);
-        }
-        serde_json::from_slice::<Value>(&frame).map_err(|_| ReadError::Failed)
-    })
-    .await
-    .map_err(|_| ReadError::Failed)??;
-    if !crate::source_transport::successful_reply(&reply, &request_id)
-        || reply["operation_id"] != json!(operation_id)
-        || reply["result"]["released"] != json!(objects)
-    {
-        return Err(ReadError::Failed);
-    }
-=======
     socket: &Path,
     repo: Repository,
     checkpoint: &Checkpoint,
@@ -469,7 +372,6 @@ pub async fn release(
     {
         return Err(ReadError::Failed);
     }
->>>>>>> refs/remotes/central/main
     Ok(())
 }
 
@@ -748,8 +650,6 @@ mod tests {
         }
     }
 
-<<<<<<< HEAD
-=======
     #[tokio::test]
     async fn coverage_causes_and_generation_refusal_examples_round_trip() {
         let dir = tempfile::tempdir().unwrap();
@@ -832,7 +732,6 @@ mod tests {
         }
     }
 
->>>>>>> refs/remotes/central/main
     async fn coverage_err(socket: &Path, repo: Repository, checkpoint: &Checkpoint) -> bool {
         coverage(socket, repo, checkpoint).await.is_err()
     }

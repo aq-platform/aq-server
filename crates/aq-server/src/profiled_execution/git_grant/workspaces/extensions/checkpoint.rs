@@ -7,13 +7,10 @@
 //! pending in the trusted peer until the full range, size and SHA-256 verify;
 //! the custody receipt is recorded only once nothing in the range is missing.
 //! One checkpoint operation has one receipt, whatever the terminal report ID.
-<<<<<<< HEAD
-=======
 //!
 //! With the registered aq-git (`git.lfs.source_exchange: "verified_range_v1"`)
 //! the range is staged as a Git bundle first and verified by aq-git's
 //! candidate exchange instead; see [`exchange`].
->>>>>>> refs/remotes/central/main
 use super::*;
 use crate::{
     execution::profiled::Status, source_retention::lfs as custody, worker_api::AuthenticatedNode,
@@ -112,47 +109,6 @@ fn primary_start<'a>(plan: &'a Plan, grant: &'a GitGrant) -> &'a str {
         .unwrap_or(&grant.base)
 }
 
-/// The primary's frozen repository and binding generation.
-async fn primary_source(db: &mut PgConnection, attempt: Uuid) -> Result<(Uuid, u64), AppError> {
-    let source: Option<Value> = sqlx::query_scalar(
-        "SELECT execution_spec->'source' FROM profiled_launches WHERE attempt_id=$1",
-    )
-    .bind(attempt)
-    .fetch_optional(db)
-    .await
-    .map_err(crate::error::db)?;
-    let source = source.ok_or_else(unauthorized)?;
-    let repository =
-        serde_json::from_value(source["repository_id"].clone()).map_err(|_| stale())?;
-    let generation = source["repository_binding_generation"]
-        .as_u64()
-        .ok_or_else(stale)?;
-    Ok((repository, generation))
-}
-
-async fn primary_grant(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    attempt: Uuid,
-    node: &AuthenticatedNode,
-    repository: Uuid,
-) -> Result<GitGrant, AppError> {
-    aq_delivery::git_grant::live(&mut **tx, attempt, node.id())
-        .await
-        .map_err(crate::error::db)?
-        .filter(|g| g.repository_id == repository)
-        .ok_or_else(unauthorized)
-}
-
-/// The checkout a primary attempt started from: the prepared return, the
-/// existing task branch, or the frozen base.
-fn primary_start<'a>(plan: &'a Plan, grant: &'a GitGrant) -> &'a str {
-    plan.returned
-        .as_ref()
-        .map(|r| r.checkout_head.as_str())
-        .or(grant.lease.as_deref())
-        .unwrap_or(&grant.base)
-}
-
 impl Authority {
     async fn locked(
         state: &AppState,
@@ -192,29 +148,6 @@ impl Authority {
                 && l.binding_generation == request.binding_generation
                 && l.checkout_head == request.base
         });
-<<<<<<< HEAD
-        let reference = match descriptor {
-            Some(d) if plan.primary_lfs_v1.as_ref() == Some(d) => {
-                primary_grant(tx, attempt, node, repository).await?.task_ref
-            }
-            Some(descriptor) => {
-                let (&project, _) = plan
-                    .siblings
-                    .iter()
-                    .find(|(_, e)| e.lfs_v1.as_ref() == Some(descriptor))
-                    .ok_or_else(stale)?;
-                // A read-only source, including a pinned child, is never a
-                // parent edit: only its own writable grant names a range.
-                let grant = live_grant_locked(tx, attempt, node.id(), project)
-                    .await
-                    .map_err(crate::error::db)?
-                    .ok_or_else(unauthorized)?;
-                if grant.access != "write" || grant.checkout_head != descriptor.checkout_head {
-                    return Err(unauthorized());
-                }
-                grant.grant.task_ref
-            }
-=======
         let (reference, primary) = match descriptor {
             Some(d) if plan.primary_lfs_v1.as_ref() == Some(d) => (
                 primary_grant(tx, attempt, node, repository).await?.task_ref,
@@ -237,7 +170,6 @@ impl Authority {
                 }
                 (grant.grant.task_ref, false)
             }
->>>>>>> refs/remotes/central/main
             // A first LFS addition on a plain primary branch: the frozen
             // primary source and its live Git grant are the authority.
             None if plan.primary_lfs_v1.is_none() => {
@@ -248,11 +180,7 @@ impl Authority {
                 {
                     return Err(unauthorized());
                 }
-<<<<<<< HEAD
-                grant.task_ref
-=======
                 (grant.task_ref, true)
->>>>>>> refs/remotes/central/main
             }
             None => return Err(unauthorized()),
         };
@@ -315,37 +243,11 @@ impl Authority {
     }
 
     async fn coverage(&self, state: &AppState) -> Result<lfs::Coverage, AppError> {
-<<<<<<< HEAD
-        lfs::coverage(command_socket(state)?, self.repo, &self.checkpoint)
-            .await
-            .map_err(|_| unavailable())
-=======
         match lfs::coverage(command_socket(state)?, self.repo, &self.checkpoint).await {
             Ok(coverage) => Ok(coverage),
             Err(lfs::CoverageError::GenerationChanged) => Err(generation_problem(self)),
             Err(_) => Err(unavailable()),
         }
-    }
-
-    fn receipt<'a>(
-        &'a self,
-        candidate: Option<Uuid>,
-        objects: &'a [lfs::ObjectId],
-    ) -> custody::Receipt<'a> {
-        custody::Receipt {
-            attempt_id: self.checkpoint.attempt_id,
-            repository_id: self.repo.id,
-            binding_generation: self.repo.generation,
-            head: &self.checkpoint.head,
-            source: custody::Source::Checkpoint {
-                operation_id: self.checkpoint.operation_id,
-                task_ref: &self.checkpoint.task_ref,
-                base: &self.checkpoint.base,
-                candidate,
-            },
-            objects,
-        }
->>>>>>> refs/remotes/central/main
     }
 
     fn receipt<'a>(
@@ -397,11 +299,6 @@ fn now(state: &AppState) -> Result<u64, AppError> {
     u64::try_from((state.clock)().timestamp_millis()).map_err(|_| stale())
 }
 
-<<<<<<< HEAD
-fn missing_problem(authority: &Authority, object: &lfs::ObjectId) -> AppError {
-    AppError::WorkspaceSource(format!(
-        "Repository {} binding generation {} checkpoint {}..{} is missing LFS SHA-256 {} ({} bytes). Complete the authenticated transfer for operation {} and retry.",
-=======
 /// A range object central storage does not hold verified, with the peer's
 /// cause, the exact source identity and the next action. The receipt and
 /// the pushed work are kept.
@@ -422,7 +319,6 @@ fn missing_problem(authority: &Authority, object: &lfs::ObjectId, cause: lfs::Ca
     };
     AppError::WorkspaceSource(format!(
         "Repository {} binding generation {} checkpoint {}..{}: LFS SHA-256 {} ({} bytes) {what}. Checkpoint operation {} keeps its receipt and the pushed work. {next}.",
->>>>>>> refs/remotes/central/main
         authority.repo.id,
         authority.repo.generation,
         authority.checkpoint.base,
@@ -433,8 +329,6 @@ fn missing_problem(authority: &Authority, object: &lfs::ObjectId, cause: lfs::Ca
     ))
 }
 
-<<<<<<< HEAD
-=======
 /// The repository's central binding moved past the generation this range
 /// was recorded under; no object of it is accepted or acknowledged.
 fn generation_problem(authority: &Authority) -> AppError {
@@ -448,7 +342,6 @@ fn generation_problem(authority: &Authority) -> AppError {
     ))
 }
 
->>>>>>> refs/remotes/central/main
 /// Read the range coverage after `fence` and, when nothing is missing,
 /// record the receipt. A missing object refuses with the exact identity.
 async fn require_covered(
@@ -456,19 +349,6 @@ async fn require_covered(
     authority: &Authority,
     candidate: Option<Uuid>,
     tx: Option<&mut sqlx::Transaction<'_, sqlx::Postgres>>,
-<<<<<<< HEAD
-) -> Result<custody::Recorded, AppError> {
-    let fence = custody::fence(&state.store.pool).await?;
-    let coverage = authority.coverage(state).await?;
-    if let Some(object) = coverage.missing.first() {
-        return Err(missing_problem(authority, object));
-    }
-    let receipt = authority.receipt(candidate, &coverage.objects);
-    match tx {
-        Some(tx) => receipt.record_in(tx, fence, now(state)?).await,
-        None => receipt.record(&state.store.pool, fence, now(state)?).await,
-    }
-=======
 ) -> Result<(), AppError> {
     if registered::source_exchange(state).await {
         return exchange::covered(state, authority, tx).await;
@@ -488,7 +368,6 @@ async fn require_covered(
         }
     };
     Ok(())
->>>>>>> refs/remotes/central/main
 }
 
 /// A sibling result head is also a resume receipt. Gate it on the same
@@ -539,12 +418,9 @@ async fn negotiate(
     Json(range): Json<Range>,
 ) -> Result<Json<Value>, AppError> {
     let node = crate::worker_api::authenticate_context(&state, &headers).await?;
-<<<<<<< HEAD
-=======
     if registered::source_exchange(&state).await {
         return exchange::negotiate(&state, &node, (attempt, repository), &range).await;
     }
->>>>>>> refs/remotes/central/main
     let (authority, candidate) =
         Authority::observe(&state, &node, attempt, repository, &range).await?;
     let fence = custody::fence(&state.store.pool).await?;
@@ -581,13 +457,10 @@ async fn upload(
         base: request.base,
         head: request.head,
     };
-<<<<<<< HEAD
-=======
     if registered::source_exchange(&state).await {
         let object = (sha256, request.size);
         return exchange::upload(&state, &node, (attempt, repository), range, object, body).await;
     }
->>>>>>> refs/remotes/central/main
     let (authority, candidate) =
         Authority::observe(&state, &node, attempt, repository, range).await?;
     let wanted = lfs::ObjectId {
@@ -685,13 +558,6 @@ pub(crate) async fn require_complete(
     .await
 }
 
-<<<<<<< HEAD
-/// [`require_complete`] for the attempt, report and operation IDs of a
-/// result report.
-pub(crate) async fn require_pushed(
-    state: &AppState,
-    node: &AuthenticatedNode,
-=======
 /// Judge the pushed head's gitlinks and `.gitmodules` against the start of
 /// the attempt. Any pin edit, including the authorized one (which only
 /// aq-git's pin candidate applies), refuses the result with precise
@@ -785,7 +651,6 @@ async fn cancelled(
 async fn require_pushed_once(
     state: &AppState,
     node: &AuthenticatedNode,
->>>>>>> refs/remotes/central/main
     (attempt, report_id, report_operation): (Uuid, Uuid, Uuid),
     headers: &HeaderMap,
 ) -> Result<(), AppError> {
@@ -832,8 +697,6 @@ async fn require_pushed_once(
         ),
         (None, _) => return Ok(()),
     };
-<<<<<<< HEAD
-=======
     // Git submodules M9: a parent with children changes a gitlink only by
     // its authorized pin transition (or by adopting main's own value).
     if plan.pin_update.is_some() || plan.siblings.values().any(|s| s.submodule_v1.is_some()) {
@@ -844,7 +707,6 @@ async fn require_pushed_once(
         };
         require_pins(state, attempt, repo, (&grant.base, &start), &pushed.head).await?;
     }
->>>>>>> refs/remotes/central/main
     let covered =
         custody::covering(pool, attempt, repository, generation, &base, &pushed.head).await?;
     // An ordinary primary without an LFS checkpoint keeps its legacy path.

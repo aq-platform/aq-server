@@ -179,8 +179,6 @@ pub struct LfsPeer {
     pub lose_upload_reply: std::sync::atomic::AtomicBool,
     /// Fail the next release after central deletion, before its reply.
     pub lose_release_reply: std::sync::atomic::AtomicBool,
-<<<<<<< HEAD
-=======
     /// Objects the repository's central credential profile may not read.
     pub denied: Mutex<std::collections::BTreeSet<String>>,
     /// The central binding moved on: every LFS read or upload refuses with
@@ -199,7 +197,6 @@ pub struct LfsPeer {
 fn return_unsupported() -> Value {
     json!({"refused":{"code":"unsupported_feature","message":"operation is not implemented or enabled",
         "details":null,"retry":"manual"}})
->>>>>>> refs/remotes/central/main
 }
 
 pub fn lfs_fixture_bytes() -> Vec<u8> {
@@ -1231,14 +1228,6 @@ async fn setup_with(
                         json!({"checkpoint":checkpoint,"object":p["object"]})
                     }
                     Some(range) => {
-<<<<<<< HEAD
-                        let store = lfs.store.lock().unwrap();
-                        let objects: Vec<Value> = range.iter().map(|(sha, size)| json!({"sha256":sha,"size":size})).collect();
-                        let missing: Vec<Value> = range.iter()
-                            .filter(|(sha, _)| !store.contains_key(&(repo.clone(), (*sha).clone())))
-                            .map(|(sha, size)| json!({"sha256":sha,"size":size})).collect();
-                        json!({"checkpoint":checkpoint,"missing":missing,"objects":objects})
-=======
                         let objects: Vec<Value> = range.iter().map(|(sha, size)| json!({"sha256":sha,"size":size})).collect();
                         // The peer verifies every central copy: an absent one is
                         // missing, a mismatching one corrupt, an unreadable one denied.
@@ -1253,7 +1242,6 @@ async fn setup_with(
                             reply["failures"] = json!(failures);
                         }
                         reply
->>>>>>> refs/remotes/central/main
                     }
                 }
             }

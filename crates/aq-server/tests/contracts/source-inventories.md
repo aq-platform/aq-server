@@ -142,8 +142,6 @@ grant refuses every exchange.
   checkpoint operation, and keeps the receipt and pushed work. An ordinary
   primary result without an LFS receipt keeps its legacy path and makes no
   LFS exchange.
-<<<<<<< HEAD
-=======
 * `source.lfs_checkpoint` may add `failures`: `sha256`, `size` and `cause`
   (`corrupt` when the central copy failed size or SHA-256 verification,
   `denied` when the repository's central credential profile may not read
@@ -163,7 +161,6 @@ grant refuses every exchange.
   A successor therefore checks out any retained revision, a reverted
   intermediate one included, from central custody without the first worker
   or the upstream.
->>>>>>> refs/remotes/central/main
 * Before acknowledging the parent, every inventory its plan admitted (base,
   read-only siblings and pinned children) is reauthorized, checked with
   `source.lfs_check` and recorded as an inventory receipt per exact manifest.
@@ -176,8 +173,6 @@ grant refuses every exchange.
   a release began or finished is refused, so the worker repeats the
   missing-object request and uploads again.
 
-<<<<<<< HEAD
-=======
 ## Backup custody (Git LFS L9)
 
 A backup that references a source keeps the central LFS bytes it needs.
@@ -208,7 +203,6 @@ release and every other consumer's. References expire at `expires_at_ms`
 next sweep releases the bytes once. Inventory receipts now record
 `manifest_size` so a restore names the exact manifest again.
 
->>>>>>> refs/remotes/central/main
 Executable peer and worker examples are in `lfs-checkpoint-peer.json`.
 `aq-delivery` `offer_source::lfs::tests` sends the socket requests through the
 client and replays the replies. `it_native`
@@ -218,8 +212,6 @@ exchange against a disposable Git repository with
 `design/brand logo.bin`, a revision 2 that is reverted, crash injection
 before and after central acceptance and persistence, staged candidates, a
 first LFS addition on a plain branch, shared-object release and cancellation.
-<<<<<<< HEAD
-=======
 `lfs_recovery` drives the actual terminal result owner
 (`results::record_pushed`) after the worker's own order (retain, push, stop,
 report): missing, corrupt, denied and wrong-generation refusals of the
@@ -228,7 +220,6 @@ persistence with lost responses, cancelled, ordinary and read-only results,
 a read-only secondary asset refused as a parent edit, retained-revision
 reads by a successor with the upstream offline, and backup capture, restore
 and final expiry.
->>>>>>> refs/remotes/central/main
 
 `workspaces::extensions::tests` pins issue/resume JSON, independent capabilities,
 substitution rejection, large inventories, chunked transfer, and disposable Git
