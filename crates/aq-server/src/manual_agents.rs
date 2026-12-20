@@ -50,26 +50,20 @@ pub(super) fn service(state: &AppState) -> Service {
         config.server.public_origin.clone(),
         matches!(config.auth, crate::config::AuthConfig::Dev { .. }),
     );
-    #[cfg(feature = "research_loops")]
-    let service = {
+    let state = state.clone();
+    service.load_project_sources(Arc::new(move || {
         let state = state.clone();
-        service.load_project_sources(Arc::new(move || {
-            let state = state.clone();
-            Box::pin(async move {
-                let projects = crate::profiled_execution::config::effective::projects(
-                    &state,
-                    &state.store.pool,
-                )
-                .await?;
-                Ok(projects
-                    .into_iter()
-                    .filter(|project| project.enabled)
-                    .map(|project| (project.project_id, serde_json::json!(project.source)))
-                    .collect())
-            })
-        }))
-    };
-    service
+        Box::pin(async move {
+            let projects =
+                crate::profiled_execution::config::effective::projects(&state, &state.store.pool)
+                    .await?;
+            Ok(projects
+                .into_iter()
+                .filter(|project| project.enabled)
+                .map(|project| (project.project_id, serde_json::json!(project.source)))
+                .collect())
+        })
+    }))
 }
 
 pub(super) fn supervisor_controls(state: &AppState) -> axum::Router<AppState> {

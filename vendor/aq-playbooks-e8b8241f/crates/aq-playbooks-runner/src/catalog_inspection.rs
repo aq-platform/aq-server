@@ -230,7 +230,10 @@ impl DefinitionMetadata {
             &self.executable_fingerprint,
             &self.source_digest,
         ];
-        let named = valid_name(&self.name) && valid_name(&self.scope);
+        let named = valid_name(&self.name)
+            && (valid_name(&self.scope)
+                || (cfg!(feature = "scoped_playbooks")
+                    && aq_playbooks_model::validate_scope(&self.scope).is_ok()));
         let compiler = (1..=256).contains(&self.compiler.len());
         let fields = named && compiler && self.purpose.len() <= 4096;
         fields

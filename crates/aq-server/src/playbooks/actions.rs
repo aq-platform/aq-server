@@ -140,7 +140,8 @@ fn outcome(error: Error) -> Outcome {
         | Error::DeadlineExpired
         | Error::DeadlineElapsed
         | Error::PublicationHeld
-        | Error::RollbackUnavailable(_) => Disposition::Rejected,
+        | Error::RollbackUnavailable(_)
+        | Error::Refused(_) => Disposition::Rejected,
         Error::Conflict | Error::Fenced => Disposition::Conflict,
         Error::Overloaded | Error::Unknown => Disposition::Unknown,
     })
@@ -324,13 +325,6 @@ impl ActionKind for StartRun {
         let Some(expected) = version(&p.expected_version) else {
             return rejected();
         };
-        let live = match current(&self.0, &p.binding, expected, Some(&p.artifact)).await {
-            Ok(live) => live,
-            Err(outcome) => return outcome,
-        };
-        let Ok((grant_id, grant_revision)) = grant_actor(&live.authority) else {
-            return rejected();
-        };
         // No typed inputs is no input, not an empty object.
         let input = if p.inputs.is_empty() {
             serde_json::Value::Null
@@ -339,6 +333,49 @@ impl ActionKind for StartRun {
                 Ok(v) => v,
                 Err(_) => return rejected(),
             }
+        };
+        #[cfg(feature = "scoped_playbooks")]
+        match self.0.manual_source(p.project_id, &p.binding).await {
+            Ok(Some(source)) => {
+                // The library supplies its source ID, description revision and
+                // active authored digest, even when no project assigns the book.
+                if expected != source.revision || p.artifact != source.artifact.digest {
+                    return Outcome::conflict(
+                        [(BINDING.to_string(), source.revision.to_string())].into(),
+                    );
+                }
+                let input = if input.is_null()
+                    && source
+                        .artifact
+                        .content
+                        .playbook
+                        .entries
+                        .get(&p.entry)
+                        .is_some_and(|entry| entry.input.validate(&input).is_err())
+                {
+                    serde_json::json!({})
+                } else {
+                    input
+                };
+                return match self
+                    .0
+                    .admit_manual(p.project_id, source, p.operation_id, p.entry, input, None)
+                    .await
+                {
+                    Ok(status) => admitted(&status).unwrap_or_else(Outcome::unknown),
+                    Err(error) => outcome(error),
+                };
+            }
+            Err(error) => return outcome(error),
+            // Keep the existing owner interface for explicitly installed runtime bindings.
+            Ok(None) => {}
+        }
+        let live = match current(&self.0, &p.binding, expected, Some(&p.artifact)).await {
+            Ok(live) => live,
+            Err(outcome) => return outcome,
+        };
+        let Ok((grant_id, grant_revision)) = grant_actor(&live.authority) else {
+            return rejected();
         };
         // The engine refuses the admission if the activation moved since.
         let prepared = self

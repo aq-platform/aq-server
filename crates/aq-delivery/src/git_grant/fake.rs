@@ -59,15 +59,24 @@ impl FakeGitHttp {
     /// Serves `repository` on `dir/git-http.sock`; its `main_ref` points at one
     /// commit of the empty tree.
     pub async fn start(dir: &Path, repository: Uuid, main_ref: &str) -> Self {
-        let root = dir.join("git-http-repositories");
-        let bare = root.join(repository.to_string());
+        let bare = dir
+            .join("git-http-repositories")
+            .join(repository.to_string());
         std::fs::create_dir_all(&bare).unwrap();
         git(&bare, &["init", "--bare", "-q"]);
-        git(&bare, &["config", "http.receivepack", "true"]);
         let tree = git(&bare, &["mktree"]);
         let base = git(&bare, &["commit-tree", &tree, "-m", "base"]);
         git(&bare, &["update-ref", main_ref, &base]);
         git(&bare, &["symbolic-ref", "HEAD", main_ref]);
+        Self::serve(dir, repository, base).await
+    }
+
+    /// Serves the existing bare repository `dir/git-http-repositories/<repository>`
+    /// on `dir/git-http.sock`; `base` is recorded as given.
+    pub async fn serve(dir: &Path, repository: Uuid, base: String) -> Self {
+        let root = dir.join("git-http-repositories");
+        let bare = root.join(repository.to_string());
+        git(&bare, &["config", "http.receivepack", "true"]);
         let socket = dir.join("git-http.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let seen = Arc::new(Mutex::new(vec![]));

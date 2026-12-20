@@ -38,6 +38,9 @@ mod context;
 mod delivery_commands;
 mod delivery_decisions;
 mod delivery_port;
+#[cfg(feature = "scoped_playbooks")]
+mod delivery_receipts;
+pub(crate) mod delivery_repairs;
 mod effects;
 mod events;
 use events::HostEvent;
@@ -47,6 +50,8 @@ mod environment_commands;
 mod integration;
 mod messages;
 mod requests;
+#[cfg(feature = "research_loops")]
+mod research;
 pub(in crate::playbooks) mod routing;
 mod work;
 pub use delivery_commands::{DeliveryOps, ServerDelivery};
@@ -87,6 +92,16 @@ pub trait WorkGraph: Send + Sync {
     async fn activation_tree(&self, _workspace: Uuid, _id: Uuid) -> Result<Value> {
         Err(Error::Unknown)
     }
+    /// The task's incoming relationships with their nodes (a Graph context,
+    /// one level deep): what [`aq_playbook_domain::delivery_input::blockers`]
+    /// reads. `Null`, no dependencies, where a port has no Graph.
+    async fn dependencies(&self, _workspace: Uuid, _id: Uuid) -> Result<Value> {
+        Ok(Value::Null)
+    }
+    /// Check the exact prior request without sending a new mutation.
+    async fn mutation_recorded(&self, _workspace: Uuid, _body: &Value) -> Result<bool> {
+        Err(Error::Unknown)
+    }
     /// Returns the HTTP status and the decoded body.
     async fn mutate(&self, workspace: Uuid, body: Value) -> Result<(u16, Value)>;
 }
@@ -114,19 +129,41 @@ impl WorkGraph for GatewayGraph {
         .map_err(|_| Error::Unknown)?
         .map_err(|_| Error::Unknown)
     }
+    async fn dependencies(&self, workspace: Uuid, task: Uuid) -> Result<Value> {
+        tokio::time::timeout(
+            GRAPH_CALL,
+            crate::agent_access::dependency_context(&self.0, workspace, task),
+        )
+        .await
+        .map_err(|_| Error::Unknown)?
+        .map_err(|_| Error::Unknown)
+    }
+    async fn mutation_recorded(&self, workspace: Uuid, body: &Value) -> Result<bool> {
+        let (status, result) = self.request(workspace, body, true).await?;
+        Ok((200..300).contains(&status) && !result.is_null())
+    }
     async fn mutate(&self, workspace: Uuid, body: Value) -> Result<(u16, Value)> {
-        if !crate::agent_access::settlement_request_valid(&body) {
+        self.request(workspace, &body, false).await
+    }
+}
+
+impl GatewayGraph {
+    async fn request(&self, workspace: Uuid, body: &Value, lookup: bool) -> Result<(u16, Value)> {
+        if !crate::agent_access::settlement_request_valid(body) {
             return Err(Error::Invalid);
         }
-        let bytes = serde_json::to_vec(&body)?;
+        let bytes = serde_json::to_vec(body)?;
         let (status, raw) = tokio::time::timeout(
             GRAPH_CALL,
-            crate::agent_access::settlement_post(&self.0, workspace, bytes),
+            crate::agent_access::settlement_graph_request(&self.0, workspace, bytes, lookup),
         )
         .await
         .map_err(|_| Error::Unknown)?
         .map_err(|_| Error::Unknown)?;
-        if status.is_success() && !crate::agent_access::settlement_response_valid(&raw) {
+        if status.is_success()
+            && !(lookup && raw.is_null())
+            && !crate::agent_access::settlement_response_valid(&raw)
+        {
             return Err(Error::Unknown);
         }
         Ok((status.as_u16(), raw))
@@ -222,6 +259,16 @@ impl Service {
         self.host.as_deref().ok_or(Error::Forbidden)
     }
 
+    // Installation routing can locate work in any bound project. An
+    // explicit project grant still limits the target of this command.
+    fn check_target(&self, intent: &Intent, target: (Uuid, Uuid)) -> Result<()> {
+        if intent.authority.scope != "project" && target != (self.workspace_id(), self.project_id())
+        {
+            return Err(Error::Forbidden);
+        }
+        Ok(())
+    }
+
     /// Dispatch one profile-3 command. `Error::Unknown` means the effect may
     /// be pending; re-dispatch of the same intent resumes it idempotently.
     pub async fn host_dispatch(
@@ -286,6 +333,9 @@ impl Service {
             "candidate.publish" => self.candidate_publish(owner, command).await,
             "message.send" => self.host_message_send(owner, command).await,
             "decision.request" => self.host_decision_request(owner, command).await,
+            aq_playbook_host::RERUN_CHECKS if self.profile.is_delivery() => {
+                self.rerun_checks(owner, command).await
+            }
             "branch.publish" if self.profile.is_delivery() => {
                 self.publish_branch(owner, command).await
             }
@@ -299,6 +349,12 @@ impl Service {
                 && aq_playbook_domain::review_domain::DELIVERY_COMMANDS.contains(&name) =>
             {
                 self.delivery_command(owner, command).await
+            }
+            #[cfg(feature = "research_loops")]
+            name if aq_playbook_domain::review_domain::RESEARCH_COMMANDS.contains(&name)
+                && aq_playbook_host::research_command(self.registry(), name).is_some() =>
+            {
+                self.research_command(owner, command).await
             }
             _ => Err(Error::Invalid),
         }
@@ -366,7 +422,12 @@ impl Service {
             Some(task) => routing::task_location(&mut **tx, task).await?,
             None => None,
         };
-        let project = located.map_or(self.project_id(), |(_, project)| project);
+        // A foreign subject cannot redirect even the refusal notice.
+        let (task, project) = match located {
+            Some(at) if self.check_target(intent, at).is_err() => (None, self.project_id()),
+            Some((_, project)) => (task, project),
+            None => (task, self.project_id()),
+        };
         aq_playbook_domain::host_rejection::notify_supervisor(
             tx,
             self.current_time(),

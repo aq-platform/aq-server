@@ -183,6 +183,12 @@ async fn only_qualified_docker_runtime_offers_docker_only_credentials() {
     registry.revision += 1;
     registry.credentials[0].allowed_backends = vec![aq_selection::BackendKind::DockerLocal];
     config.intelligence = Some(std::sync::Arc::new(registry.load().unwrap()));
+    // Simulate a restarted daemon with this startup registry. Cloning Config
+    // alone keeps the previous daemon's live provider snapshot.
+    #[cfg(feature = "provider_records")]
+    {
+        config.provider_records = Default::default();
+    }
     c.c.env.env.state.config = std::sync::Arc::new(config);
     let app = aq_server::build_admin_router(c.c.env.env.state.clone());
     assert_eq!(
@@ -592,10 +598,13 @@ async fn swarm_reads_never_block_inventory_v2_on_the_node_row() {
 
     // A reader that locks through the authority loader (the old read).
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let started = std::sync::Arc::new(tokio::sync::Notify::new());
     let locking = tokio::spawn({
-        let (state, pool, stop) = (state.clone(), pool.clone(), stop.clone());
+        let (state, pool, stop, started) =
+            (state.clone(), pool.clone(), stop.clone(), started.clone());
         async move {
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                started.notify_one();
                 let mut tx = pool.begin().await.unwrap();
                 sqlx::query("SET LOCAL lock_timeout='250ms'")
                     .execute(&mut *tx)
@@ -612,7 +621,7 @@ async fn swarm_reads_never_block_inventory_v2_on_the_node_row() {
             }
         }
     });
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    started.notified().await;
     let mut request = next_inventory(&c.request);
     let (status, _, body) = post_inventory(&c, &request).await;
     assert_eq!(status, 200, "{body}");
@@ -621,6 +630,7 @@ async fn swarm_reads_never_block_inventory_v2_on_the_node_row() {
 
     // Success case: the Swarm read loops on the same node and attempt.
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (read, mut done) = tokio::sync::mpsc::unbounded_channel();
     let reader = tokio::spawn({
         let (app, stop) = (app.clone(), stop.clone());
         async move {
@@ -632,16 +642,20 @@ async fn swarm_reads_never_block_inventory_v2_on_the_node_row() {
                     status.as_u16(),
                     body["data"]["server"]["running_agents"].clone(),
                 ));
+                let _ = read.send(());
             }
             statuses
         }
     });
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    done.recv().await.unwrap();
     for _ in 0..5 {
         request = next_inventory(&request);
         let (status, _, body) = post_inventory(&c, &request).await;
         assert_eq!(status, 200, "{body}");
     }
+    // One more read after the writes: the reads loop alongside them.
+    while done.try_recv().is_ok() {}
+    done.recv().await.unwrap();
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let reads = reader.await.unwrap();
     drop(held);
@@ -780,4 +794,79 @@ async fn inventory_rejects_unknown_template_qualification_reference() {
         result,
         Err(aq_server::error::AppError::Conflict(_))
     ));
+}
+
+#[tokio::test]
+async fn magnitude_suggestions_require_a_current_worker_with_both_route_qualifications() {
+    use aq_selection::harness_catalog::*;
+    use common::selection::{call, replace_startup_registry};
+    const MODEL: &str = "magnitude/hf:magnitudedev/Qwen4-35B-A3B-GGUF/NVFP4/Qwen4-35B-A3B-NVFP4-00001-of-00002.gguf";
+    let mut c = setup().await;
+    let state = &mut c.c.env.env.state;
+    let mut config = (*state.config).clone();
+    let mut registry = config.intelligence.as_ref().unwrap().config.clone();
+    registry.revision += 1;
+    let h = &mut registry.qualified_harnesses[0];
+    h.harness = "opencode".into();
+    h.cli_version = OPENCODE_VERSION.into();
+    h.adapter.id = aq_admission::Text::new(OPENCODE_ADAPTER).unwrap();
+    h.capabilities.push(aq_session_protocol::Capability {
+        id: aq_admission::Text::new("aq.harness.container-confinement").unwrap(),
+        version: 1,
+    });
+    replace_startup_registry(&mut config, registry.load().unwrap());
+    state.config = std::sync::Arc::new(config);
+    let app = aq_server::build_admin_router(state.clone());
+    assert_eq!(
+        call(
+            &app,
+            "/api/intelligence/register",
+            Some(json!({})),
+            "owner@localhost"
+        )
+        .await
+        .0,
+        200
+    );
+    let mut request = c.request.clone();
+    request.ollama_models = vec!["qwen3.5:9b".into(), MODEL.into()];
+    request
+        .template_harness_qualifications
+        .insert(OPENCODE_OLLAMA.into(), opencode_ollama_qualification());
+    for qualified in [false, true, false] {
+        if qualified {
+            request.template_harness_qualifications.insert(
+                OPENCODE_MAGNITUDE.into(),
+                opencode_magnitude_qualification(),
+            );
+        } else {
+            request
+                .template_harness_qualifications
+                .remove(OPENCODE_MAGNITUDE);
+        }
+        record(&c, &request).await;
+        let (status, body) = call(
+            &app,
+            "/api/settings/model-suggestions",
+            None,
+            "owner@localhost",
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let harnesses = body["harnesses"].as_array().unwrap();
+        assert_eq!(harnesses.len(), 1, "{body}");
+        assert_eq!(harnesses[0]["harness"], "opencode");
+        let models = harnesses[0]["models"].as_array().unwrap();
+        assert_eq!(models.len(), 1 + usize::from(qualified), "{body}");
+        assert!(models.iter().all(|m| m["provider"] == "ollama"));
+        assert!(models.iter().any(|m| m["model"] == "qwen3.5:9b"));
+        assert_eq!(
+            models
+                .iter()
+                .any(|m| m["model"] == MODEL && m["source"] == "Node Magnitude inventory"),
+            qualified
+        );
+        request.sequence += 1;
+        request.operation_id = Uuid::new_v4();
+    }
 }

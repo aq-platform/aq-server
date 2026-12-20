@@ -108,7 +108,7 @@ pub async fn ensure_builtin(pool: &PgPool, record: &SourceRecord) -> Result<()> 
     {
         return initialize_description(pool, &record.id).await;
     }
-    write(pool, record, None).await?;
+    write(pool, record, None, None).await?;
     #[cfg(feature = "scoped_playbooks")]
     initialize_description(pool, &record.id).await?;
     Ok(())
@@ -126,16 +126,30 @@ async fn initialize_description(pool: &PgPool, id: &str) -> Result<()> {
 /// changed. A binding another source uses, or the id of a built-in source, is
 /// a conflict.
 pub async fn register(pool: &PgPool, record: &SourceRecord, markdown: &str) -> Result<()> {
+    register_by(pool, record, markdown, None).await
+}
+
+pub(crate) async fn register_by(
+    pool: &PgPool,
+    record: &SourceRecord,
+    markdown: &str,
+    by: Option<&Value>,
+) -> Result<()> {
     if record.kind != SourceKind::Registered {
         return Err(Error::Invalid(format!(
             "{} is not a registered source",
             record.id
         )));
     }
-    write(pool, record, Some(markdown)).await
+    write(pool, record, Some(markdown), by).await
 }
 
-async fn write(pool: &PgPool, record: &SourceRecord, markdown: Option<&str>) -> Result<()> {
+async fn write(
+    pool: &PgPool,
+    record: &SourceRecord,
+    markdown: Option<&str>,
+    _by: Option<&Value>,
+) -> Result<()> {
     let mut tx = pool.begin().await?;
     let row = sqlx::query(&format!(
         "SELECT {COLUMNS},markdown,deleted_at_ms,parent_source_id FROM playbook_sources WHERE id=$1 FOR UPDATE"
@@ -172,6 +186,15 @@ async fn write(pool: &PgPool, record: &SourceRecord, markdown: Option<&str>) -> 
         return Err(binding_used(&record.binding, &other));
     }
     upsert(&mut tx, &record, markdown, revision, None).await?;
+    #[cfg(feature = "scoped_playbooks")]
+    if let Some(by) = _by {
+        sqlx::query("UPDATE playbook_sources SET description_markdown=$2 WHERE id=$1")
+            .bind(&record.id)
+            .bind(markdown)
+            .execute(&mut *tx)
+            .await?;
+        crate::library::supervision::edited(&mut tx, &record.id, by, now_ms()).await?;
+    }
     tx.commit().await?;
     Ok(())
 }
@@ -230,7 +253,7 @@ fn next_revision(
     Ok(Some(stored.revision + 1))
 }
 
-async fn upsert(
+pub(crate) async fn upsert(
     tx: &mut Transaction<'_, Postgres>,
     record: &SourceRecord,
     markdown: Option<&str>,
@@ -417,6 +440,18 @@ pub async fn set_markdown(
     operation: Option<Uuid>,
     callees: Option<&[String]>,
 ) -> Result<u64> {
+    set_markdown_by(pool, id, markdown, expected, operation, callees, None).await
+}
+
+pub(crate) async fn set_markdown_by(
+    pool: &PgPool,
+    id: &str,
+    markdown: &str,
+    expected: u64,
+    operation: Option<Uuid>,
+    callees: Option<&[String]>,
+    _by: Option<&Value>,
+) -> Result<u64> {
     require_parent(pool, id).await?;
     let record = (get(pool, id).await?)
         .ok_or_else(|| Error::NotFound(format!("There is no playbook source {id}")))?;
@@ -461,6 +496,15 @@ pub async fn set_markdown(
                 "{id} was changed by someone else; read it again before saving"
             ))
         })?;
+    #[cfg(feature = "scoped_playbooks")]
+    if let Some(by) = _by {
+        sqlx::query("UPDATE playbook_sources SET description_markdown=$2 WHERE id=$1")
+            .bind(id)
+            .bind(markdown)
+            .execute(&mut *tx)
+            .await?;
+        crate::library::supervision::edited(&mut tx, id, by, now_ms()).await?;
+    }
     if let Some(callees) = callees {
         sqlx::query("UPDATE playbook_sources SET callees=$2 WHERE id=$1")
             .bind(id)

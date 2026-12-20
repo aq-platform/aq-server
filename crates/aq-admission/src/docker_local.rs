@@ -18,6 +18,8 @@ pub struct DockerLocalProfile {
     pub recipe_digest: Option<&'static str>,
     /// Exact bundle recipe (id, version, digest).
     pub bundle_recipe: (&'static str, &'static str, &'static str),
+    /// Additional native TUI recipe. Requires the same installed bundle and exact opt-in.
+    pub native_terminal_recipe: Option<(&'static str, &'static str, &'static str)>,
 }
 
 include!(concat!(env!("OUT_DIR"), "/docker_local_profiles.rs"));
@@ -45,6 +47,14 @@ mod tests {
             );
             assert_eq!(pin.recipe_id, h.recipe.id);
             assert_eq!(
+                pin.native_terminal_recipe,
+                h.native_terminal_recipe.as_ref().map(|r| (
+                    r.id.as_str(),
+                    r.version.as_str(),
+                    r.digest.as_str()
+                ))
+            );
+            assert_eq!(
                 pin.recipe_digest,
                 Some(h.recipe.digest.as_str()),
                 "{}",
@@ -69,16 +79,16 @@ mod tests {
     fn vendored_catalog_matches_its_source_pin() {
         let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendor/");
         let pin: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(format!("{root}aq-harness-catalog-0.1.2-source.json")).unwrap(),
+            &std::fs::read(format!("{root}aq-harness-catalog-0.1.3-source.json")).unwrap(),
         )
         .unwrap();
         let vendored = pin["vendor_root"].as_str().unwrap();
-        assert_eq!(vendored, "vendor/aq-harness-catalog-0.1.2");
+        assert_eq!(vendored, "vendor/aq-harness-catalog-0.1.3");
         let files = pin["files"].as_array().unwrap();
         assert!(files.iter().any(|f| f["path"] == "harness-catalog.json"));
         for file in files {
             let path = file["path"].as_str().unwrap();
-            let bytes = std::fs::read(format!("{root}aq-harness-catalog-0.1.2/{path}")).unwrap();
+            let bytes = std::fs::read(format!("{root}aq-harness-catalog-0.1.3/{path}")).unwrap();
             assert_eq!(
                 bytes.len() as u64,
                 file["bytes"].as_u64().unwrap(),
@@ -88,7 +98,7 @@ mod tests {
             assert_eq!(digest.as_str(), file["sha256"].as_str().unwrap(), "{path}");
         }
         let catalog_json = std::fs::read_to_string(format!(
-            "{root}aq-harness-catalog-0.1.2/harness-catalog.json"
+            "{root}aq-harness-catalog-0.1.3/harness-catalog.json"
         ))
         .unwrap();
         assert_eq!(catalog_json, aq_harness_catalog::CATALOG_JSON);
@@ -99,8 +109,11 @@ mod tests {
         for (package, retained_source) in [
             ("aq-admission-0.3.4", true),
             ("aq-admission-0.3.6", false),
+            ("aq-admission-0.3.7", false),
+            ("aq-admission-0.3.8", false),
             ("aq-harness-catalog-0.1.0", false),
             ("aq-harness-catalog-0.1.2", true),
+            ("aq-harness-catalog-0.1.3", true),
         ] {
             let manifest: serde_json::Value = serde_json::from_slice(
                 &std::fs::read(root.join(format!("{package}.json"))).unwrap(),

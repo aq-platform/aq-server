@@ -3,6 +3,7 @@
 production example catalog: the real Codex and Claude mismatches,
 the happy path after a qualified change, and incompatible inputs."""
 import contextlib
+import copy
 import hashlib
 import importlib.util
 import io
@@ -21,13 +22,15 @@ SPEC.loader.exec_module(CHECK)
 # The example catalog retains legacy pins; the selected bundle worker computes new digests.
 LEGACY_CODEX = "feadbbde6a051b5f839c6592b92f3fdf04b42a609a2beb14aef2e832f5373b22"
 LAPTOP_CODEX = "a6855e88540d36fff894720f6ee66abd805689fdd7b4823f5ae4d272e343e901"
-RELEASE_CODEX = "5d59c8ee1e7674a548971fc859d215f41ffd26ff39b0cf33dbe7b5e5e6b31a0c"
+RELEASE_CODEX = "09923750e9bc84e1e636a12fbfb55909041f420c9951ae12aa510d5646931240"
 LEGACY_CLAUDE = "9288a6738990e4f9c64681c523adb32dc0fb8178509be0506cfb78ce9a201c11"
-CLAUDE = "b166876daf59f1971bb92f98a06e5da4cd69d34dc152c7e9a36314ea9d95614d"
-WORKER_REVISION = "21109e21f176d9572238534a095aedee7a842375"
+CLAUDE = "0d82a03be66e84635f85957aef008892a95f04fa897962c3c778fb1c917b2638"
+WORKER_REVISION = "d7e5762bd4e207964b7685e40546a7b34f86d441"
 CODEX_ID, VERSION = "codex-rollout-67f0994", "0.0.1-engine"
 SELECTED_CLI = "0.177.3"
 UNRELATED = hashlib.sha256(b"an unrelated parser build").hexdigest()
+CALL = dict(input_tokens=10, output_tokens=3, cached_input_tokens=2, cache_write_input_tokens=0,
+            reasoning_output_tokens=1, total_tokens=13)
 
 
 def example_catalog():
@@ -74,6 +77,31 @@ class ParserDriftTests(unittest.TestCase):
 
     # ------------------------------------------------------------ check
 
+    def test_runtime_catalog_checks_all_four_engine_versions_without_granting_authority(self):
+        release = CHECK.release(CHECK.DEFAULT_MANIFEST)
+        sources = []
+        for harness, provider in CHECK.CHECK_PROVIDERS.items():
+            parser = CHECK.as_ref(release["parsers"][harness]["parser"])
+            if harness in ("antigravity", "opencode"):
+                parser["version"] = "0.1.0"
+            sources.append(dict(harness=harness, provider=provider,
+                                parsers=[dict(parser=parser, category_claim=parser)]))
+        path = self.dir / "observation_catalog.json"
+        path.write_text(json.dumps(dict(sources=sources, warnings=[])))
+        code, data, err = self.run_check("check", "--catalog", str(path))
+        self.assertEqual(code, 1, err)
+        for h in ("antigravity", "opencode"):
+            row = data["harnesses"][h]
+            self.assertEqual(row["status"], "parser_drift")
+            self.assertIn("worker version 0.0.1-engine, catalog versions 0.1.0", row["drift"])
+            with self.assertRaises(CHECK.Refused):
+                CHECK.qualify(dict(harness=h), release, {}, self.dir)
+        self.assertEqual(data["harnesses"]["opencode"]["provider"], "ollama")
+        self.assertEqual(data["harnesses"]["antigravity"]["provider"], "google")
+        self.assertEqual(self.run_check("check", "--catalog", str(path), "--harness", "codex")[0], 0)
+        path.write_text(json.dumps(dict(observation_catalog=dict(sources=sources))))
+        self.assertEqual(self.run_check("check", "--catalog", str(path))[0], 2)
+
     def test_laptop_worker_parser_must_be_in_the_catalog(self):
         # Use the exact reference from the historical worker without fetching its archive.
         release = CHECK.release(CHECK.DEFAULT_MANIFEST)
@@ -106,7 +134,7 @@ class ParserDriftTests(unittest.TestCase):
         release = CHECK.release(CHECK.DEFAULT_MANIFEST)
         self.assertEqual(release["parsers"]["codex"]["parser"], (CODEX_ID, VERSION, RELEASE_CODEX))
         self.assertEqual(release["parsers"]["claude"]["parser"][2], CLAUDE)
-        self.assertEqual(release["parsers"]["codex"]["counter_basis"], "native_cumulative")
+        self.assertEqual(release["parsers"]["codex"]["counter_basis"], "native_message_call")
 
     def test_a_catalog_listing_the_release_parser_beside_the_legacy_one_passes(self):
         config = self.config(self.codex_catalog(LEGACY_CODEX, RELEASE_CODEX))
@@ -188,10 +216,10 @@ class ParserDriftTests(unittest.TestCase):
         rows = [
             {"type": "session_meta", "payload": {"id": "session", "cli_version": cli}},
             {"type": "turn_context", "payload": {"model": model}},
+            # One complete native call, as the pinned release's per-call Codex parser requires.
             {"type": "event_msg", "payload": {"type": "token_count", "info": {
-                "total_token_usage": {"input_tokens": 10, "cached_input_tokens": 2, "output_tokens": 3,
-                                      "reasoning_output_tokens": 1, "total_tokens": 13},
-                "last_token_usage": None}}},
+                "total_token_usage": dict(CALL), "last_token_usage": dict(CALL),
+                "last_usage_includes_reasoning": True}}},
         ]
         path = self.dir / "rollout.jsonl"
         path.write_text("".join(json.dumps(r) + "\n" for r in rows))
@@ -207,7 +235,7 @@ class ParserDriftTests(unittest.TestCase):
             "cli": {"name": "codex", "version": SELECTED_CLI},
             "transcript": {"path": path.name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()},
             "model_attribution": {"models": list(models), "verified": True},
-            "counter_semantics": {"counter_basis": "native_cumulative", "verified": True},
+            "counter_semantics": {"counter_basis": "native_message_call", "verified": True},
             "missing_values": {"absent_fields": "unknown_never_zero", "verified": True},
             "qualified_by": "operator",
             "qualified_at": "2026-12-06",
@@ -215,6 +243,60 @@ class ParserDriftTests(unittest.TestCase):
         out = self.dir / "qualification.json"
         out.write_text(json.dumps(record))
         return out
+
+    def test_codex_per_call_checks_every_distinct_total_against_the_native_last_call(self):
+        release = CHECK.release(CHECK.DEFAULT_MANIFEST)
+        release["parsers"]["codex"]["counter_basis"] = "native_message_call"
+        record = json.loads(self.record().read_text())
+        record["counter_semantics"]["counter_basis"] = "native_message_call"
+        path = self.dir / record["transcript"]["path"]
+        meta, model, _ = map(json.loads, path.read_text().splitlines())
+
+        def verify(rows):
+            data = "".join(json.dumps(row) + "\n" for row in rows).encode()
+            path.write_bytes(data)
+            record["transcript"]["sha256"] = CHECK.sha256(data)
+            return CHECK.qualify(record, release, {"codex": {SELECTED_CLI}}, self.dir)
+
+        def sample(n):
+            return dict(input_tokens=10*n, output_tokens=3*n, cached_input_tokens=2*n,
+                        cache_write_input_tokens=0, reasoning_output_tokens=n, total_tokens=13*n)
+
+        def usage(n):
+            info = dict(total_token_usage=sample(n), last_token_usage=sample(1), last_usage_includes_reasoning=True)
+            return {"type": "event_msg", "payload": {"type": "token_count", "info": info}}
+
+        duplicate = usage(1)
+        duplicate["payload"]["info"]["last_token_usage"] = None
+        rows = [meta, model, {"type": "event_msg", "payload": {"type": "token_count", "info": None}},
+                usage(1), duplicate, usage(2)]
+        self.assertEqual(verify(rows), "codex")
+        self.assertEqual(CHECK.transcript_facts("codex", path.read_bytes(), "native_message_call")["message_usage"], 2)
+        for case in [rows[:3], [meta, model, usage(2)], rows + [usage(1)], [meta, *rows],
+                     [meta, usage(1), model], rows + [{"type": "turn_context", "payload": {"model": "other"}}]]:
+            with self.assertRaises(CHECK.Refused):
+                verify(case)
+        for index, field, value in [
+                (0, "forked_from_id", "another"),
+                (3, "info.total_token_usage", None),
+                (3, "info.last_token_usage", None),
+                (5, "info.last_token_usage", None),
+                (5, "info.last_usage_includes_reasoning", False),
+                (5, "info.last_token_usage.cache_write_input_tokens", None),
+                (5, "info.last_token_usage.reasoning_output_tokens", 0),
+                (5, "info.total_token_usage.cached_input_tokens", 5),
+                (5, "info.total_token_usage.input_tokens", 2**64),
+                (5, "info.total_token_usage.total_tokens", 25),
+                (5, "info.total_token_usage.cache_write_input_tokens", False)]:
+            with self.subTest(index=index, field=field):
+                invalid = copy.deepcopy(rows)
+                obj = invalid[index]["payload"]
+                *keys, name = field.split(".")
+                for key in keys:
+                    obj = obj[key]
+                obj[name] = value
+                with self.assertRaises(CHECK.Refused):
+                    verify(invalid)
 
     def test_a_qualified_release_parser_is_added_beside_the_legacy_entry_with_a_rollback(self):
         code, change, err = self.run_check("--config", str(self.config()), "authorize",
@@ -287,7 +369,7 @@ class ParserDriftTests(unittest.TestCase):
         return path
 
     @staticmethod
-    def event(digest=RELEASE_CODEX, at=2_000, basis="cumulative", mark="contribution_recorded", model="gpt-5.1-codex"):
+    def event(digest=RELEASE_CODEX, at=2_000, basis="per_call", mark="contribution_recorded", model="gpt-5.1-codex"):
         unknown = {"kind": "unknown", "reason": "not_reported"}
         usage = {"call": {"provider": "openai", "account_reference": "acct", "model": model, "native_call_id": "c"},
                  "basis": {"kind": basis, "counter_id": "total", "counter_generation": 1},
@@ -311,11 +393,20 @@ class ParserDriftTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertEqual((report["fresh_events"], report["usage_events"], report["models"]), (1, 1, ["gpt-5.1-codex"]))
 
+    def test_accepted_usage_does_not_hide_fresh_gaps(self):
+        gap = self.event()
+        gap["record"]["body"]["kind"] = {"kind": "gap", "reason": "replay_unavailable"}
+        code, report, _ = self.verify(self.page(self.event()), self.page(gap))
+        self.assertEqual(code, 1)
+        self.assertEqual(report["problems"], ["fresh observations include a source gap"])
+        gap["recorded_at_ms"] = 999
+        self.assertEqual(self.verify(self.page(self.event(), gap))[0], 0)
+
     def test_stale_legacy_or_misattributed_observations_do_not_verify(self):
         cases = {
             "before the change": self.event(at=999),
             "legacy parser": self.event(digest=LEGACY_CODEX),
-            "per-call basis": self.event(basis="per_call"),
+            "cumulative basis": self.event(basis="cumulative"),
             "unresolved accounting": self.event(mark="unresolved"),
             "no model": self.event(model=""),
         }

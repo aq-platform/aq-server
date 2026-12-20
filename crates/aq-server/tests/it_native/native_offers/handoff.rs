@@ -249,6 +249,7 @@ pub(super) async fn record_result_after_start(
             .bind(binding.attempt_id).bind(node_id).execute(pool).await.unwrap();
     }
     let report = ResultReport {
+        agent_turns: None,
         schema_version: 1,
         operation_id: Uuid::new_v4(),
         report_id,
@@ -424,12 +425,26 @@ async fn handoff_successor_is_offered_and_granted_from_the_handoff_commit() {
         .unwrap();
     assert_eq!(base["source"]["base"]["hex"], HANDOFF_CANDIDATE, "{base}");
 
-    // The successor is accepted and granted from that commit.
+    // The next offer reuses the exact handoff export if this offer never grants.
+    aq_server::profiled_execution::cancellation::cancel(
+        &c.env.env.state,
+        attempt,
+        Uuid::new_v4(),
+        "Close the ungranted handoff offer",
+    )
+    .await
+    .unwrap();
+    let (status, body) = native_offer::poll_offered(&c).await;
+    assert_eq!(status, 200, "{body}");
+    let successor = sole_offer(&body);
+    let retry = successor.offered.offer.binding.attempt_id;
+    assert_ne!(retry, attempt);
+    assert_eq!(export_of(&c, retry).await.0, new_op);
     let delivery = granted(&mut c, &successor).await;
-    assert_eq!(delivery.original.grant.binding.attempt_id, attempt);
+    assert_eq!(delivery.original.grant.binding.attempt_id, retry);
     let hot: Value =
         sqlx::query_scalar("SELECT state FROM profiled_authority_hot WHERE attempt_id=$1")
-            .bind(attempt)
+            .bind(retry)
             .fetch_one(pool)
             .await
             .unwrap();
@@ -566,17 +581,130 @@ async fn a_handoff_successor_refused_on_every_poll_is_held_once_stuck_not_before
     assert_eq!(rows[0].3.as_deref(), Some("task_closed"), "{rows:?}");
 }
 
+/// X7b: the successor of a handoff whose saved checkpoint is not yet confirmed is held with its
+/// reason, responsible service, next action and last change in the work view. No attempt
+/// starts and nothing is exported from the original base. Once the saved source is confirmed
+/// the next poll starts the successor from the handoff candidate, exactly once: later polls
+/// add no attempt and no second candidate operation.
+#[tokio::test]
+async fn a_handoff_successor_is_held_until_its_candidate_is_ready_then_starts_once() {
+    let (c, predecessor) = handed_off().await;
+    let pool = &c.env.env.pool;
+    let task = c.env.lineage.task_id;
+    let count = |sql: &'static str| async move {
+        sqlx::query_scalar::<_, i64>(sql)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    };
+    let transfer = |state: &'static str| async move {
+        let moved = sqlx::query("UPDATE source_transfers SET state=$2 WHERE attempt_id=$1")
+            .bind(predecessor)
+            .bind(state)
+            .execute(pool)
+            .await
+            .unwrap();
+        assert_eq!(moved.rows_affected(), 1);
+    };
+    const ATTEMPTS: &str = "SELECT count(*) FROM execution_attempts";
+    const EXPORTS: &str = "SELECT count(*) FROM profiled_source_exports";
+    const CANDIDATES: &str =
+        "SELECT count(*) FROM delivery_intents WHERE operation='candidate.create'";
+    // The worker's checkpoint upload is not centrally confirmed yet.
+    transfer("import_pending").await;
+    let exports = count(EXPORTS).await;
+    refused_poll(&c).await;
+    assert_eq!(count(ATTEMPTS).await, 1, "no attempt is spent");
+    assert_eq!(
+        count(EXPORTS).await,
+        exports,
+        "nothing from the original base"
+    );
+    assert_eq!(count(CANDIDATES).await, 0);
+    let hold = |readiness: &Value| {
+        assert_eq!(readiness["state"], "held", "{readiness}");
+        (readiness["reasons"].as_array().unwrap().iter())
+            .find(|r| r["code"] == "handoff_candidate_not_ready")
+            .cloned()
+            .unwrap_or_else(|| panic!("{readiness}"))
+    };
+    let held = hold(&super::holds::work(&c, task).await);
+    assert_eq!(held["predecessor"], json!(predecessor), "{held}");
+    assert_eq!(held["reason"], "saved_source_unconfirmed", "{held}");
+    assert!(
+        held["service"]
+            .as_str()
+            .unwrap()
+            .contains("source retention"),
+        "{held}"
+    );
+    assert!(!held["action"].as_str().unwrap().is_empty(), "{held}");
+    let changed = held["recorded_at_ms"].as_i64().expect("the last change");
+    assert!(changed > 0, "{held}");
+    // Repeated reconciliation of the unchanged hold keeps it, and its last change, as it was.
+    refused_poll(&c).await;
+    let again = hold(&super::holds::work(&c, task).await);
+    assert_eq!(again, held);
+    assert_eq!(count(ATTEMPTS).await, 1);
+    assert_eq!(count(EXPORTS).await, exports);
+
+    // The saved source is confirmed: the successor starts from the candidate.
+    transfer("retained").await;
+    let (status, body) = native_offer::poll_offered(&c).await;
+    assert_eq!(status, 200, "{body}");
+    let successor = sole_offer(&body);
+    let attempt = successor.offered.offer.binding.attempt_id;
+    assert_ne!(attempt, predecessor);
+    let (_, request) = export_of(&c, attempt).await;
+    assert_eq!(request["base"]["hex"], HANDOFF_CANDIDATE, "{request}");
+    assert_eq!(
+        request["source_retention_handle"],
+        json!(handoff::candidate_operation(predecessor))
+    );
+    let holds: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM task_offer_refusals WHERE task_id=$1")
+            .bind(task)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(holds, 0, "the hold is released");
+    // Later polls start nothing more for the task: at most they redeliver the
+    // successor's own published offer.
+    for _ in 0..2 {
+        let (status, body) = native_offer::poll(&c).await;
+        assert_eq!(status, 200, "{body}");
+        let ControlReply::Poll(page) = decode_reply(&serde_json::to_vec(&body).unwrap()).unwrap()
+        else {
+            panic!("{body}")
+        };
+        for offer in &page.offers {
+            assert_eq!(offer.offered.offer.binding.attempt_id, attempt);
+        }
+        native_offer::assembled(&c).await;
+    }
+    assert_eq!(count(ATTEMPTS).await, 2, "exactly one successor");
+    assert_eq!(count(CANDIDATES).await, 1, "one candidate operation");
+}
+
 async fn workspace_poll(c: &Case) -> Value {
+    workspace_poll_with_history(c, false).await
+}
+
+pub(super) async fn workspace_poll_with_history(c: &Case, history: bool) -> Value {
     use axum::body::Body;
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
+    let mut request = axum::http::Request::post("/v1/worker/profiled/poll")
+        .header("authorization", format!("Bearer {}", c.env.env.credential))
+        .header("content-type", "application/json")
+        .header("AQ-Workspace-Expansion", "1");
+    if history {
+        request = request.header("AQ-Git-History", "1");
+    }
     let response = aq_server::build_worker_router(c.env.env.state.clone())
         .oneshot(
-            axum::http::Request::post("/v1/worker/profiled/poll")
-                .header("authorization", format!("Bearer {}", c.env.env.credential))
-                .header("content-type", "application/json")
-                .header("AQ-Workspace-Expansion", "1")
+            request
                 .body(Body::from(serde_json::to_vec(&c.request).unwrap()))
                 .unwrap(),
         )
@@ -591,10 +719,18 @@ async fn workspace_poll(c: &Case) -> Value {
 pub(super) async fn workspace_successor(
     c: &mut Case,
 ) -> aq_profiled_state::git_author::OfferDelivery {
+    workspace_successor_with_history(c, false).await
+}
+
+#[cfg(feature = "project_environments")]
+pub(super) async fn workspace_successor_with_history(
+    c: &mut Case,
+    history: bool,
+) -> aq_profiled_state::git_author::OfferDelivery {
     c.request.operation_id = Uuid::new_v4();
     let mut reasons = aq_server::test_support::scheduling_reasons(&mut c.env.env.state);
     for _ in 0..5 {
-        let body = workspace_poll(c).await;
+        let body = workspace_poll_with_history(c, history).await;
         let decoded = aq_profiled_state::git_author::decode_poll_reply(
             &serde_json::to_vec(&body).unwrap(),
             &c.request,
@@ -783,6 +919,50 @@ async fn a_postgres_task_waits_for_a_node_listing_the_providing_environment_dige
     const PROVIDER: &str =
         "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 
+    async fn check_wait(c: &Case, held: bool) {
+        use aq_playbook_domain::supervisor_digest::{WorkerScope, store};
+        let env = &c.env.env;
+        let task = c.env.lineage.task_id;
+        let work = super::holds::full_work(c, task).await;
+        assert_eq!(
+            work["readiness"]["state"],
+            if held { "held" } else { "ready" },
+            "{work}"
+        );
+        let service = if held { "unavailable" } else { "available" };
+        assert_eq!(
+            work["workspace_services"][service],
+            json!(["postgres"]),
+            "{work}"
+        );
+        let scope = WorkerScope {
+            boot: None,
+            projects: &env.state.config.projects,
+            offline_after_secs: env.state.config.workers.offline_after_secs,
+        };
+        let (limits, _) = aq_role_settings::supervisor_limits(&env.pool)
+            .await
+            .unwrap();
+        let facts = store::gather(
+            &env.pool,
+            (env.state.clock)().timestamp_millis(),
+            &limits,
+            scope,
+        )
+        .await
+        .unwrap();
+        let wait = facts
+            .environments
+            .iter()
+            .find(|obs| obs.task == task)
+            .unwrap();
+        assert_eq!(
+            wait.capacity.reporting_nodes,
+            usize::from(!held),
+            "{wait:?}"
+        );
+    }
+
     let mut c = native_offer::setup().await;
     let harness = on_web(&mut c).await;
     // The node lists example.web@1, which provides nothing.
@@ -821,13 +1001,33 @@ async fn a_postgres_task_waits_for_a_node_listing_the_providing_environment_dige
         .await
         .unwrap();
     assert_eq!(launches, 0, "no offer is sealed without the service");
+    check_wait(&c, true).await;
 
     // The node reports the providing template ready and lists @2.
     ready(&c, json!([PROVIDER])).await;
-    republish(&c).await;
+    let mut listed = republish(&c).await;
     let provider = definition_of(&c).await;
     assert_eq!(provider.version.as_str(), "2");
     assert_ne!(provider.digest, old.digest);
+
+    // The version string alone cannot make a worker eligible.
+    let mut changed = false;
+    for harness in &mut listed {
+        if harness.environment == provider {
+            harness.environment.digest = old.digest.clone();
+            changed = true;
+        }
+    }
+    assert!(changed);
+    sqlx::query("UPDATE intelligence_node_snapshots SET snapshot=jsonb_set(snapshot,'{harnesses}',$1) WHERE node_id=$2")
+        .bind(json!(listed))
+        .bind(c.env.env.node)
+        .execute(&c.env.env.pool)
+        .await
+        .unwrap();
+    check_wait(&c, true).await;
+    republish(&c).await;
+    check_wait(&c, false).await;
     let offer = workspace_successor(&mut c).await;
     assert!(offer.workspace_required);
     let attempt = offer.native.offered.offer.binding.attempt_id;

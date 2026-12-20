@@ -176,16 +176,17 @@ impl Service {
     /// the namespace's project.
     pub(super) async fn routed_task(
         &self,
-        subject: &Value,
+        intent: &Intent,
     ) -> Result<std::result::Result<(Uuid, (Uuid, Uuid), Value), &'static str>> {
+        let subject = &intent.input["subject"];
         let ports = self.ports()?;
         let Ok(task) = Uuid::parse_str(text(subject, "id")?) else {
             return Ok(Err("unknown_task"));
         };
         let own = (self.workspace_id(), self.project_id());
         let (workspace, project) = ports.routing.located(task).await?.unwrap_or(own);
-        let outside =
-            project != own.1 && !(self.installation_routing || cfg!(feature = "scoped_playbooks"));
+        self.check_target(intent, (workspace, project))?;
+        let outside = project != own.1 && !self.installation_routing;
         if outside || !ports.routing.on_router(project).await? {
             return Ok(Err("not_on_router"));
         }
@@ -208,7 +209,7 @@ impl Service {
         let asked = input["subject"]["revision"]
             .as_i64()
             .ok_or(Error::Invalid)?;
-        let (task, (workspace, project), node) = match self.routed_task(&input["subject"]).await? {
+        let (task, (workspace, project), node) = match self.routed_task(intent).await? {
             Ok(found) => found,
             Err(reason) => return Ok(host_result("refused", host9::refusal(id, asked, reason))),
         };
@@ -222,10 +223,13 @@ impl Service {
             #[cfg(feature = "scoped_playbooks")]
             let output = if aq_playbook_host::project_facts::requested(&intent.command) {
                 let mut output = output;
-                output["project_facts"] =
-                    aq_playbook_authoring::scoped_settings::project_facts(tx, project)
-                        .await
-                        .map_err(|_| Error::Unknown)?;
+                output["project_facts"] = aq_playbook_authoring::scoped_settings::read_facts(
+                    tx,
+                    project,
+                    &intent.command,
+                )
+                .await
+                .map_err(|_| Error::Unknown)?;
                 output
             } else {
                 output
@@ -305,10 +309,19 @@ impl Service {
         // Spec 0017 §5.4: a routed environment is one the project allows
         // that provides every need; a refusal says which and why.
         #[cfg(feature = "project_environments")]
-        if let Some(environment) = route.environment.as_deref() {
+        let needs = host10::route_needs(
+            metadata,
+            route
+                .balancing
+                .as_ref()
+                .and_then(|policy| policy.qualification.as_ref())
+                .map_or(&[], |q| q.capabilities.as_slice()),
+        );
+        #[cfg(feature = "project_environments")]
+        if route.environment.is_some() || !needs.is_empty() {
             let environments = routing.environments(target.project).await?;
-            let needs = host10::needs(metadata);
-            if let Some(refusal) = environments.refusal(environment, &needs) {
+            if let Some(refusal) = environments.route_refusal(route.environment.as_deref(), &needs)
+            {
                 let mut input = target.input.clone();
                 input["environment_refusal"] = refusal;
                 let offers = environments.offers_digest(&options);
@@ -356,7 +369,7 @@ impl Service {
         // Catalog 2.5.0 is routing's: only a task on the automatic router.
         #[cfg(feature = "project_environments")]
         if version == "2.5.0"
-            && let Err(reason) = self.routed_task(&input["subject"]).await?
+            && let Err(reason) = self.routed_task(intent).await?
         {
             return refused(reason);
         }
@@ -366,6 +379,7 @@ impl Service {
         let own = (self.workspace_id(), self.project_id());
         let fallback = ports.routing.located(task).await?.unwrap_or(own);
         let (latest, at, bound) = store::locate(&*self.delivery, task, fallback).await?;
+        self.check_target(intent, at)?;
         let Some(node) = ports.graph.node(at.0, task).await?.filter(|_| bound) else {
             return refused(if bound {
                 "unknown_task"
@@ -375,12 +389,13 @@ impl Service {
         };
         let (charged, ended) = ports.routing.attempts(task).await?;
         let facts = (self.namespace_work(tx, task).await?, charged, ended);
-        let output = store::observed(tx, task, at, latest.as_ref(), &node, facts).await?;
+        let input = self.task_input(tx, (at.0, task), &node).await?;
+        let output = store::observed(tx, task, at, latest.as_ref(), &node, (facts, &input)).await?;
         let output = host10::for_catalog(output, version);
         let output = match version {
-            "2.6.0" | "2.7.0" | "2.8.0" | "2.9.0" | "2.12.0" => {
+            "2.6.0" | "2.7.0" | "2.8.0" | "2.9.0" | "2.12.0" | "2.13.0" | "2.14.0" => {
                 let conclusion = match &latest {
-                    Some(l) => self.final_message(task, l).await?,
+                    Some(l) => self.final_message(&l.ready(task, asked)).await?,
                     None => None,
                 };
                 let conclusion = conclusion
@@ -399,7 +414,7 @@ impl Service {
         let output = if aq_playbook_host::project_facts::requested(&intent.command) {
             let mut output = output;
             output["project_facts"] =
-                aq_playbook_authoring::scoped_settings::project_facts(tx, at.1)
+                aq_playbook_authoring::scoped_settings::read_facts(tx, at.1, &intent.command)
                     .await
                     .map_err(|_| Error::Unknown)?;
             output
@@ -409,17 +424,29 @@ impl Service {
         Ok(host_result("observed", output))
     }
 
-    /// The whole final message the worker posted as a task comment for the
-    /// attempt of `latest` (the report's conclusion is bounded to 512 bytes).
-    async fn final_message(
+    /// Catalog 2.13.0 `input_revision` of `task` in `workspace`, whose Graph
+    /// node is `node` ([`aq_playbook_domain::delivery_input`]).
+    pub(super) async fn task_input(
         &self,
-        task: Uuid,
-        latest: &aq_playbook_domain::delivery_store::Latest,
+        db: &mut PgConnection,
+        (workspace, task): (Uuid, Uuid),
+        node: &Value,
+    ) -> Result<String> {
+        use aq_playbook_domain::delivery_input;
+        let context = self.ports()?.graph.dependencies(workspace, task).await?;
+        let blockers = delivery_input::blockers(&context, task);
+        delivery_input::revision(db, task, node, &blockers).await
+    }
+
+    /// The whole final message posted by this result's worker attempt.
+    pub(super) async fn final_message(
+        &self,
+        result: &aq_playbook_domain::host10::ResultReady,
     ) -> Result<Option<String>> {
         use aq_task_comments::{Author, MAX_LIMIT, Thread};
         let thread = Thread {
-            project_id: latest.project_id,
-            task_id: task,
+            project_id: result.project_id,
+            task_id: result.task_id,
         };
         // shortcut: only the newest page of comments is searched; the worker posts the final message right after the result, so it is there when delivery reads it. Page with `before` if tasks gather 100+ comments after a result.
         let (comments, _) = aq_task_comments::list(&self.pool, thread, None, MAX_LIMIT)
@@ -427,7 +454,7 @@ impl Service {
             .map_err(|_| Error::Unknown)?;
         // Only the attempt itself can author a comment as it.
         Ok(comments.iter().find_map(|c| match c.author {
-            Author::Agent { attempt_id, .. } if attempt_id == latest.attempt_id => {
+            Author::Agent { attempt_id, .. } if attempt_id == result.attempt_id => {
                 aq_playbook_domain::host10::final_message(c.body.as_deref()?, attempt_id)
                     .map(str::to_owned)
             }
@@ -442,10 +469,29 @@ impl Service {
         &self,
         db: &mut PgConnection,
     ) -> Result<(Option<String>, Option<u64>)> {
+        self.routing_artifact_for(db, self.project_id()).await
+    }
+
+    pub(crate) async fn routing_artifact_for(
+        &self,
+        db: &mut PgConnection,
+        project: Uuid,
+    ) -> Result<(Option<String>, Option<u64>)> {
+        let binding = host9::ROUTING_BINDING.to_string();
+        #[cfg(feature = "scoped_playbooks")]
+        let binding = {
+            let assignment: Option<String> = sqlx::query_scalar("SELECT s.binding FROM playbook_sources s WHERE s.id=COALESCE(NULLIF((SELECT value#>>'{}' FROM scoped_playbook_settings WHERE key=$1),''),(SELECT value#>>'{}' FROM scoped_playbook_settings WHERE key='global.playbooks.routing'),'routing')")
+                .bind(format!("project.{project}.playbooks.routing")).fetch_optional(&mut *db).await?;
+            aq_playbook_authoring::scoped_activations::binding(
+                project,
+                assignment.as_deref().unwrap_or(&binding),
+            )
+        };
+        let _ = project;
         let active: Option<String> = sqlx::query_scalar("SELECT artifact FROM playbook_engine_bindings WHERE namespace_id=$1 AND generation=$2 AND binding=$3")
             .bind(self.namespace.namespace_id)
             .bind(self.namespace.generation)
-            .bind(host9::ROUTING_BINDING)
+            .bind(binding)
             .fetch_optional(&mut *db)
             .await?;
         self.authored(db, active).await
@@ -457,7 +503,11 @@ impl Service {
         db: &mut PgConnection,
         artifact: Option<String>,
     ) -> Result<(Option<String>, Option<u64>)> {
-        let revision: Option<i64> = sqlx::query_scalar("SELECT source_revision FROM playbook_authoring_runs WHERE artifact_digest=$1 AND status='saved' ORDER BY id DESC LIMIT 1")
+        #[cfg(not(feature = "scoped_playbooks"))]
+        let query = "SELECT source_revision FROM playbook_authoring_runs WHERE artifact_digest=$1 AND status='saved' ORDER BY id DESC LIMIT 1";
+        #[cfg(feature = "scoped_playbooks")]
+        let query = "SELECT source_revision FROM playbook_authoring_runs WHERE artifact_digest=COALESCE((SELECT original_digest FROM playbook_scoped_artifacts WHERE digest=$1),$1) AND status='saved' ORDER BY id DESC LIMIT 1";
+        let revision: Option<i64> = sqlx::query_scalar(query)
             .bind(&artifact)
             .fetch_optional(&mut *db)
             .await?;
@@ -479,7 +529,20 @@ impl Service {
             .await?;
         match asked.flatten() {
             Some(asked) => self.authored(db, Some(asked)).await,
-            None => self.routing_artifact(db).await,
+            None => {
+                #[cfg(not(feature = "scoped_playbooks"))]
+                {
+                    self.routing_artifact(db).await
+                }
+                #[cfg(feature = "scoped_playbooks")]
+                {
+                    let project = task_location(&mut *db, task)
+                        .await?
+                        .map(|(_, p)| p)
+                        .unwrap_or(self.project_id());
+                    self.routing_artifact_for(db, project).await
+                }
+            }
         }
     }
 

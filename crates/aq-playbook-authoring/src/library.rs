@@ -2,6 +2,10 @@
 //! compilation; the existing authoring engine owns compilation and publication.
 pub(crate) mod differences;
 mod history;
+pub(crate) mod supervision;
+use supervision::Access;
+mod reads;
+pub use reads::GraphCache;
 pub mod settings;
 
 use crate::{Error, Result, Server, store};
@@ -30,36 +34,50 @@ where
     O: FromRequestParts<S> + Into<Uuid> + Send + 'static,
     E: From<Error> + IntoResponse + 'static,
 {
-    Router::new()
+    routes_with_graph_cache::<S, O, E>(GraphCache::default())
+}
+
+/// Mount the library with a shared artifact graph cache. Reuse it when rebuilding
+/// a router for the same database; a fresh cache also supports persisted reads.
+pub fn routes_with_graph_cache<S, O, E>(cache: GraphCache) -> Router<S>
+where
+    S: Clone + Server,
+    O: FromRequestParts<S> + Into<Uuid> + Send + 'static,
+    E: From<Error> + IntoResponse + 'static,
+{
+    let collection = get(list::<S, O, E>).post(create::<S, O, E>);
+    let library = Router::new()
+        .route("/", collection.clone())
+        .route("/{id}", get(read::<S, O, E>).delete(remove::<S, O, E>))
         .route(
-            "/api/playbooks",
-            get(list::<S, O, E>).post(create::<S, O, E>),
-        )
-        .route(
-            "/api/playbooks/{id}",
-            get(read::<S, O, E>).delete(remove::<S, O, E>),
-        )
-        .route(
-            "/api/playbooks/{id}/description",
+            "/{id}/description",
             get(description::<S, O, E>).put(edit::<S, O, E>),
         )
         .route(
-            "/api/playbooks/{id}/compiles",
+            "/{id}/compiles",
             get(history::list::<S, O, E>).post(compile::<S, O, E>),
         )
         .route(
-            "/api/playbooks/{id}/compiles/{cid}/description",
+            "/{id}/compiles/{cid}/description",
             get(history::description::<S, O, E>),
         )
         .route(
-            "/api/playbooks/{id}/compiles/{cid}/answer",
+            "/{id}/compiles/{cid}/answer",
             post(history::answer::<S, O, E>),
         )
         .route(
-            "/api/playbooks/{id}/compiles/{cid}/restore",
+            "/{id}/compiles/{cid}/restore",
             post(history::restore::<S, O, E>),
         )
-        .route("/api/playbooks/{id}/graph", get(history::graph::<S, O, E>))
+        .route("/{id}/graph", get(history::graph::<S, O, E>));
+    // The first scoped clients used the shorter prefix. Keep both paths on
+    // identical handlers and guards, including their trailing-slash list URLs.
+    Router::new()
+        .nest("/api/playbooks/library", library.clone())
+        .route("/api/playbooks/library/", collection.clone())
+        .nest("/api/playbooks", library)
+        .route("/api/playbooks/", collection)
+        .layer(axum::Extension(cache))
         .layer(DefaultBodyLimit::max(6 * 1024 * 1024))
 }
 
@@ -71,14 +89,18 @@ struct Filter {
 async fn list<S: Server, O, E: From<Error>>(
     State(s): State<S>,
     _: O,
+    access: Access,
     Query(filter): Query<Filter>,
 ) -> std::result::Result<Json<Value>, E> {
     let ids: Vec<String> = sqlx::query_scalar(
         "SELECT id FROM playbook_sources WHERE deleted_at_ms IS NULL
          AND ($1::uuid IS NULL OR project_id IS NULL OR project_id=$1)
+         AND (NOT $2 OR project_id IS NOT DISTINCT FROM $3::uuid)
          ORDER BY COALESCE(name,id),id",
     )
     .bind(filter.project_id)
+    .bind(access.0.is_some())
+    .bind(access.project())
     .fetch_all(s.as_ref())
     .await
     .map_err(Error::from)?;
@@ -97,11 +119,12 @@ struct Create {
     purpose: String,
 }
 
-async fn create<S: Server, O, E: From<Error>>(
+async fn create<S: Server, O: Into<Uuid>, E: From<Error>>(
     State(s): State<S>,
-    _: O,
+    owner: O,
+    access: Access,
     Json(body): Json<Create>,
-) -> std::result::Result<Json<Value>, E> {
+) -> std::result::Result<Response, E> {
     crate::http::source_name("name", &body.name)?;
     if body.purpose.trim().is_empty() || body.purpose.len() > 1024 {
         return Err(Error::Invalid("purpose must be 1 to 1024 bytes".into()).into());
@@ -111,6 +134,11 @@ async fn create<S: Server, O, E: From<Error>>(
         Scope::Server => None,
         Scope::Project { project_id } => Some(project_id),
     };
+    if access.0.is_some() && project != access.project() {
+        return Ok(StatusCode::FORBIDDEN.into_response());
+    }
+    let by = access.by(s.as_ref(), owner.into()).await?;
+    let mut tx = s.as_ref().begin().await.map_err(Error::from)?;
     let written = sqlx::query(
         "INSERT INTO playbook_sources(id,name,project_id,kind,binding,scope,purpose,
           judgment_purpose,commands,events,capabilities,facts,markdown,revision,updated_at_ms)
@@ -121,7 +149,7 @@ async fn create<S: Server, O, E: From<Error>>(
     .bind(project)
     .bind(body.purpose)
     .bind(s.now_ms())
-    .execute(s.as_ref())
+    .execute(&mut *tx)
     .await;
     match written {
         Err(sqlx::Error::Database(e)) if e.constraint() == Some("playbook_sources_scope_name") => {
@@ -134,7 +162,9 @@ async fn create<S: Server, O, E: From<Error>>(
             other.map_err(Error::from)?;
         }
     }
-    Ok(Json(node(s.as_ref(), &id).await?))
+    supervision::edited(&mut tx, &id, &by, s.now_ms()).await?;
+    tx.commit().await.map_err(Error::from)?;
+    Ok(Json(node(s.as_ref(), &id).await?).into_response())
 }
 
 pub async fn node(pool: &PgPool, id: &str) -> Result<Value> {
@@ -142,9 +172,10 @@ pub async fn node(pool: &PgPool, id: &str) -> Result<Value> {
         "SELECT s.id,COALESCE(s.name,s.id) AS name,s.project_id,s.purpose,
          s.parent_source_id,s.revision,COALESCE(s.description_markdown,s.markdown) AS markdown,
          (SELECT artifact_digest FROM playbook_authoring_runs WHERE source_id=s.id AND active) AS active_artifact,
-         (SELECT source_digest FROM playbook_authoring_runs WHERE source_id=s.id AND status='saved' ORDER BY id DESC LIMIT 1) AS compiled_digest,
+         (SELECT source_digest FROM playbook_authoring_runs WHERE source_id=s.id AND active) AS compiled_digest,
          (SELECT status FROM playbook_authoring_runs WHERE source_id=s.id ORDER BY id DESC LIMIT 1) AS latest_status,
          (SELECT source_digest FROM playbook_authoring_runs WHERE source_id=s.id ORDER BY id DESC LIMIT 1) AS latest_digest,
+         (SELECT source_revision FROM playbook_authoring_runs WHERE source_id=s.id ORDER BY id DESC LIMIT 1) AS latest_revision,
          (SELECT differences FROM playbook_authoring_runs WHERE source_id=s.id ORDER BY id DESC LIMIT 1) AS differences
          FROM playbook_sources s WHERE s.id=$1 AND s.deleted_at_ms IS NULL",
     ).bind(id).fetch_optional(pool).await?
@@ -156,11 +187,15 @@ pub async fn node(pool: &PgPool, id: &str) -> Result<Value> {
     let latest_digest: Option<String> = row.try_get("latest_digest")?;
     let digest = markdown.as_deref().map(crate::source_digest);
     let revision: i64 = row.try_get("revision")?;
+    let latest_revision: Option<i64> = row.try_get("latest_revision")?;
+    let current_compile = latest_revision == Some(revision);
     let status = match latest.as_deref() {
-        Some("running") if latest_digest == digest => "compiling",
+        Some("running") if current_compile && latest_digest == digest => "compiling",
         Some("running") => "edited",
-        Some("question") if latest_digest == digest => "needs_answer",
-        Some("failed" | "refused" | "unable") if latest_digest == digest => "failed",
+        Some("question") if current_compile && latest_digest == digest => "needs_answer",
+        Some("failed" | "refused" | "unable") if current_compile && latest_digest == digest => {
+            "failed"
+        }
         _ if parent.is_none() && compiled.is_some() && digest != compiled => "edited",
         _ if parent.is_none() && compiled.is_none() && revision > 1 && digest != latest_digest => {
             "edited"
@@ -177,7 +212,7 @@ pub async fn node(pool: &PgPool, id: &str) -> Result<Value> {
         json!({"id": id, "name": row.try_get::<String,_>("name")?, "scope": scope,
         "purpose": row.try_get::<String,_>("purpose")?, "parent_id": parent,
         "revision": row.try_get::<i64,_>("revision")?, "status": status,
-        "differing_cases": differences.as_array().map_or(0, |d| d.iter().filter_map(|v| v["case"].as_str()).collect::<std::collections::BTreeSet<_>>().len()),
+        "differing_cases": if !current_compile { 0 } else { differences.as_array().map_or(0, |d| d.iter().filter_map(|v| v["case"].as_str()).collect::<std::collections::BTreeSet<_>>().len()) },
         "active_artifact": row.try_get::<Option<String>,_>("active_artifact")?}),
     )
 }
@@ -185,50 +220,20 @@ pub async fn node(pool: &PgPool, id: &str) -> Result<Value> {
 async fn read<S: Server, O, E: From<Error>>(
     State(s): State<S>,
     _: O,
+    access: Access,
     Path(id): Path<String>,
 ) -> std::result::Result<Json<Value>, E> {
     let mut value = node(s.as_ref(), &id).await?;
     let artifact = history::artifact(s.as_ref(), &id, None).await?;
-    value["calls"] = artifact.as_ref().map_or(json!([]), |a| {
-        json!(
-            a.content
-                .playbook
-                .steps
-                .values()
-                .filter_map(|step| match &step.op {
-                    crate::model::Operation::Invoke { command, .. } => Some(command.name.clone()),
-                    _ => None,
-                })
-                .collect::<std::collections::BTreeSet<_>>()
-        )
-    });
-    value["reacts_to"] = artifact.as_ref().map_or(json!([]), |a| {
-        json!(
-            a.content
-                .playbook
-                .triggers
-                .iter()
-                .map(|trigger| &trigger.event.name)
-                .collect::<std::collections::BTreeSet<_>>()
-        )
-    });
-    let mut entries = serde_json::Map::new();
-    if let Some(a) = &artifact {
-        for (name, entry) in &a.content.playbook.entries {
-            entries.insert(
-                name.clone(),
-                json!({"manual": true, "takes": entry.input, "ends_with": entry.outcomes}),
-            );
-        }
-    }
-    value["entries"] = Value::Object(entries);
-    value["called_by"] = history::called_by(s.as_ref(), &id).await?;
+    reads::contract(&mut value, artifact.as_ref());
+    value["called_by"] = history::called_by(s.as_ref(), &id, access).await?;
     Ok(Json(value))
 }
 
 async fn description<S: Server, O, E: From<Error>>(
     State(s): State<S>,
     _: O,
+    _: Access,
     Path(id): Path<String>,
 ) -> std::result::Result<Json<Value>, E> {
     parent(s.as_ref(), &id).await?;
@@ -250,25 +255,50 @@ struct Revision {
     expected_revision: u64,
 }
 
-async fn edit<S: Server, O, E: From<Error>>(
+async fn edit<S: Server, O: Into<Uuid>, E: From<Error>>(
     State(s): State<S>,
-    _: O,
+    owner: O,
+    access: Access,
     Path(id): Path<String>,
     Json(body): Json<Edit>,
 ) -> std::result::Result<Json<Value>, E> {
     parent(s.as_ref(), &id).await?;
+    let by = access.by(s.as_ref(), owner.into()).await?;
     let mut tx = s.as_ref().begin().await.map_err(Error::from)?;
+    let revision = save_description(
+        &mut tx,
+        &id,
+        &body.markdown,
+        body.expected_revision,
+        &by,
+        s.now_ms(),
+    )
+    .await?;
+    tx.commit().await.map_err(Error::from)?;
+    Ok(Json(json!({"revision": revision})))
+}
+
+/// All owner and delegated edits use the same revision fence and audit record.
+/// A successful save never starts a compile by itself.
+pub(crate) async fn save_description(
+    conn: &mut sqlx::PgConnection,
+    id: &str,
+    markdown: &str,
+    expected: u64,
+    by: &Value,
+    now: i64,
+) -> Result<i64> {
     let revision: Option<i64> = sqlx::query_scalar(
         "UPDATE playbook_sources SET description_markdown=$2,revision=revision+1,updated_at_ms=$4
          WHERE id=$1 AND revision=$3 AND deleted_at_ms IS NULL AND parent_source_id IS NULL RETURNING revision",
-    ).bind(&id).bind(body.markdown).bind(i64::try_from(body.expected_revision).map_err(|_| Error::Invalid("expected_revision".into()))?)
-        .bind(s.now_ms()).fetch_optional(&mut *tx).await.map_err(Error::from)?;
+    ).bind(id).bind(markdown).bind(i64::try_from(expected).map_err(|_| Error::Invalid("expected_revision".into()))?)
+        .bind(now).fetch_optional(&mut *conn).await?;
     let revision =
         revision.ok_or_else(|| Error::Conflict("The playbook revision changed".into()))?;
     sqlx::query("UPDATE playbook_authoring_runs SET status='superseded',finished_at_ms=$2 WHERE source_id=$1 AND status='running'")
-        .bind(&id).bind(s.now_ms()).execute(&mut *tx).await.map_err(Error::from)?;
-    tx.commit().await.map_err(Error::from)?;
-    Ok(Json(json!({"revision": revision})))
+        .bind(id).bind(now).execute(&mut *conn).await?;
+    supervision::edited(conn, id, by, now).await?;
+    Ok(revision)
 }
 
 pub(crate) async fn parent(pool: &PgPool, id: &str) -> Result<()> {
@@ -276,9 +306,10 @@ pub(crate) async fn parent(pool: &PgPool, id: &str) -> Result<()> {
     store::require_parent(pool, id).await
 }
 
-async fn compile<S: Server, O, E: From<Error>>(
+async fn compile<S: Server, O: Into<Uuid>, E: From<Error>>(
     State(s): State<S>,
-    _: O,
+    owner: O,
+    access: Access,
     Path(id): Path<String>,
     Json(body): Json<Revision>,
 ) -> std::result::Result<Json<Value>, E> {
@@ -287,9 +318,8 @@ async fn compile<S: Server, O, E: From<Error>>(
     if revision != Some(body.expected_revision) {
         return Err(Error::Conflict("The playbook revision changed".into()).into());
     }
-    let record = store::get(s.as_ref(), &id).await?.ok_or(Error::Corrupt)?;
-    s.ensure_grant(&id, &record.capabilities).await?;
-    let run = crate::runs::requested_at(&s, &id, Some(body.expected_revision)).await?;
+    let by = access.by(s.as_ref(), owner.into()).await?;
+    let run = crate::runs::requested_by(&s, &id, Some(body.expected_revision), Some(&by)).await?;
     if let Some(run) = run {
         crate::submit_run(&s, run).await?;
     }
@@ -309,6 +339,7 @@ async fn compile<S: Server, O, E: From<Error>>(
 async fn remove<S: Server, O, E: From<Error>>(
     State(s): State<S>,
     _: O,
+    _: Access,
     Path(id): Path<String>,
     Query(body): Query<Revision>,
 ) -> std::result::Result<Response, E> {
@@ -344,13 +375,24 @@ pub(crate) async fn engine_record(
     mut record: crate::SourceRecord,
 ) -> Result<crate::SourceRecord> {
     let catalog = crate::request::pinned_catalog(&record)?;
-    record.commands = catalog.commands.keys().cloned().collect();
-    record.events = catalog.events.keys().cloned().collect();
-    record.capabilities =
-        crate::compiler::draft::retain_registry(&catalog, &record.commands, &record.events)
-            .map_err(|e| Error::Invalid(e.to_string()))?
-            .1;
+    apply_catalog(&mut record, &catalog)?;
     record.callees = sqlx::query_scalar("SELECT s.binding FROM playbook_sources s JOIN playbook_authoring_runs r ON r.source_id=s.id AND r.active WHERE s.deleted_at_ms IS NULL ORDER BY s.binding")
         .fetch_all(pool).await?;
     Ok(record)
+}
+
+/// Store reads use the build's catalog. At compile time the running
+/// namespace can have a more specific pin (Host10 on an environments
+/// build). Derive the entire compiler header from that same pin.
+pub(crate) fn apply_catalog(
+    record: &mut crate::SourceRecord,
+    catalog: &crate::model::Registry,
+) -> Result<()> {
+    record.commands = catalog.commands.keys().cloned().collect();
+    record.events = catalog.events.keys().cloned().collect();
+    record.capabilities =
+        crate::compiler::draft::retain_registry(catalog, &record.commands, &record.events)
+            .map_err(|e| Error::Invalid(e.to_string()))?
+            .1;
+    Ok(())
 }

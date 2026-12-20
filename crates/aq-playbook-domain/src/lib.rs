@@ -19,6 +19,7 @@ pub mod context_reads;
 pub mod daily_schedules;
 pub mod decision_effects;
 pub mod delivery_decisions;
+pub mod delivery_input;
 mod delivery_review;
 pub mod delivery_runs;
 pub mod delivery_store;
@@ -129,6 +130,11 @@ pub enum Error {
     /// installed in the engine nor kept by AQ. Nothing was changed.
     #[error("playbook_rollback_target_unavailable")]
     RollbackUnavailable(String),
+    /// A host command refused for a reason its contract has no outcome for
+    /// (catalog 2.11.0's `loop_not_found`). Nothing was done. Its text is the
+    /// reason the engine records, so the policy's error edge sees it.
+    #[error("{0}")]
+    Refused(&'static str),
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -168,7 +174,8 @@ impl Error {
             Error::Invalid
             | Error::Conflict
             | Error::PublicationHeld
-            | Error::RollbackUnavailable(_) => FailureClass::Permanent,
+            | Error::RollbackUnavailable(_)
+            | Error::Refused(_) => FailureClass::Permanent,
         }
     }
 }
@@ -549,7 +556,12 @@ pub fn grant_actor(value: &Authority) -> Result<(Uuid, i64)> {
     if id.is_nil() || revision <= 0 {
         return Err(Error::Forbidden);
     }
-    if value.actor != authority(id, revision).actor || value.scope != "project" {
+    let project = cfg!(feature = "scoped_playbooks")
+        && value.scope.strip_prefix("project:").is_some_and(|raw| {
+            raw.parse::<Uuid>()
+                .is_ok_and(|id| !id.is_nil() && id.to_string() == raw)
+        });
+    if value.actor != authority(id, revision).actor || (value.scope != "project" && !project) {
         return Err(Error::Forbidden);
     }
     Ok((id, revision))
@@ -573,7 +585,9 @@ impl IntoResponse for Error {
             Error::Forbidden | Error::DeadlineExpired | Error::DeadlineElapsed => {
                 StatusCode::NOT_FOUND
             }
-            Error::Conflict | Error::PublicationHeld | Error::Fenced => StatusCode::CONFLICT,
+            Error::Conflict | Error::PublicationHeld | Error::Fenced | Error::Refused(_) => {
+                StatusCode::CONFLICT
+            }
             Error::RollbackUnavailable(ref artifact) => {
                 return (
                     StatusCode::CONFLICT,
@@ -629,3 +643,28 @@ mod failure_class_tests {
         assert_eq!(FailureClass::StaleAuthority.as_str(), "stale_authority");
     }
 }
+
+#[test]
+fn grant_actor_recognizes_only_canonical_enabled_project_scopes() {
+    let id = Uuid::from_u128(23);
+    let mut grant = authority(id, 1);
+    assert_eq!(grant_actor(&grant).unwrap(), (id, 1));
+    grant.scope = format!("project:{id}");
+    assert_eq!(
+        grant_actor(&grant).is_ok(),
+        cfg!(feature = "scoped_playbooks")
+    );
+    for bad in [
+        "project:",
+        "project:untrusted",
+        "project:00000000-0000-0000-0000-000000000000",
+        "project:00000000000000000000000000000001",
+    ] {
+        grant.scope = bad.into();
+        assert!(grant_actor(&grant).is_err());
+    }
+}
+
+#[cfg(feature = "project_environments")]
+pub mod placement_preflight;
+pub mod workspace_scope;

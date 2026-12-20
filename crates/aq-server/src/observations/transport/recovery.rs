@@ -41,12 +41,56 @@ async fn lock_cursor(tx: &mut Transaction<'_, Postgres>, node: Uuid) -> Result<u
     u64::try_from(cursor).map_err(|_| Error::Invalid)
 }
 
+/// If the worker missed a committed AdvanceBoot and has since restarted,
+/// the active transport boot can predate the admitted registration. Require
+/// the exact retained transition, including the end of the worker's spool.
+async fn check_pending_boot(
+    tx: &mut Transaction<'_, Postgres>,
+    gap: &CursorGap,
+    owner: &Owner,
+) -> Result<()> {
+    let row = sqlx::query(
+        "SELECT request,receipt FROM observation_transport_receipts
+         WHERE node_id=$1 AND owner_revision=$2 AND claimed_boot_id=$3",
+    )
+    .bind(gap.node_id)
+    .bind(integer(owner.revision)?)
+    .bind(owner.current_boot_id)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(Error::Conflict)?;
+    let request: Request = parse(row.get("request"))?;
+    let receipt: Receipt = parse(row.get("receipt"))?;
+    let contract::Operation::AdvanceBoot {
+        expected_revision,
+        next_sequence,
+        ..
+    } = &request.operation
+    else {
+        return Err(Error::Conflict);
+    };
+    let last = gap
+        .retained
+        .as_ref()
+        .map_or(gap.worker_acknowledged_through, |r| r.last);
+    if *expected_revision != gap.worker_owner_revision
+        || last.checked_add(1) != Some(*next_sequence)
+        || &receipt.resulting_owner != owner
+        || receipt.validate_against(&request).is_err()
+    {
+        return Err(Error::Conflict);
+    }
+    Ok(())
+}
+
+/// Returns whether recovery also needs a current worker report for an
+/// AdvanceBoot committed before the most recent worker restart.
 async fn check_gap(
     tx: &mut Transaction<'_, Postgres>,
     gap: &CursorGap,
     boot: Uuid,
     cursor: u64,
-) -> Result<()> {
+) -> Result<bool> {
     let owner = load(tx, gap.node_id).await?.ok_or(Error::Conflict)?;
     if cursor != gap.server_through
         || cursor >= gap.worker_acknowledged_through
@@ -55,11 +99,14 @@ async fn check_gap(
         || owner.marker.owner_id != gap.owner_id
         || owner.marker.store_id != gap.store_id
         || owner.revision != gap.server_owner_revision
-        || (owner.revision != gap.worker_owner_revision && owner.current_boot_id != boot)
     {
         return Err(Error::Conflict);
     }
-    Ok(())
+    let restarted = owner.revision != gap.worker_owner_revision && owner.current_boot_id != boot;
+    if restarted {
+        check_pending_boot(tx, gap, &owner).await?;
+    }
+    Ok(restarted)
 }
 
 async fn mark_gap(
@@ -148,18 +195,17 @@ pub(in crate::observations) async fn recover(
         return Ok(RecoveryReceipt::new(request, actor, recorded_at));
     }
 
-    check_gap(&mut tx, gap, boot, cursor).await?;
+    let restarted = check_gap(&mut tx, gap, boot, cursor).await?;
     let baseline = integer(gap.worker_acknowledged_through)?;
-    let newer_report: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM observation_cursor_gaps
-         WHERE node_id=$1 AND boot_id=$2 AND worker_acknowledged_through>$3)",
+    let reported: Option<i64> = sqlx::query_scalar(
+        "SELECT worker_acknowledged_through FROM observation_cursor_gaps
+         WHERE node_id=$1 AND boot_id=$2",
     )
     .bind(node)
     .bind(boot)
-    .bind(baseline)
-    .fetch_one(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await?;
-    if newer_report {
+    if reported.is_some_and(|n| n > baseline) || (restarted && reported != Some(baseline)) {
         return Err(Error::Conflict);
     }
     let now = (state.clock)().timestamp_millis();

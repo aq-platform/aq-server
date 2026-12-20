@@ -1,6 +1,15 @@
 use super::*;
 
 impl Service {
+    pub(in crate::playbooks) fn sealed_outbox(row: &sqlx::postgres::PgRow) -> Sealed {
+        Sealed {
+            version: row.get::<i32, _>("sealed_version") as u32,
+            key_id: row.get("key_id"),
+            nonce: row.get("nonce"),
+            ciphertext: row.get("ciphertext"),
+        }
+    }
+
     pub async fn outbox(
         &self,
         owner: &RuntimeOwner,
@@ -34,13 +43,8 @@ impl Service {
         let (mut result, mut undecryptable) = (Vec::new(), None);
         for row in rows {
             let id: Uuid = row.get("event_id");
+            let sealed = Self::sealed_outbox(&row);
             let digest: String = row.get("event_digest");
-            let sealed = Sealed {
-                version: row.get::<i32, _>("sealed_version") as u32,
-                key_id: row.get("key_id"),
-                nonce: row.get("nonce"),
-                ciphertext: row.get("ciphertext"),
-            };
             let aad = self.aad("aq.playbooks.outbox", id, &digest)?;
             let producer: String = row.get("producer");
             let Ok(bytes) = self.keys.open(&aad, &sealed) else {
@@ -64,7 +68,7 @@ impl Service {
                         extension_capability(&producer)
                             .is_some_and(|name| command_plugin(&event.contract.name) == Some(name))
                     } else {
-                        aq_playbook_host::model::validate_event(event, self.registry()).is_ok()
+                        aq_playbook_host::validate_served_event(event, self.registry()).is_ok()
                     }
             });
             let Some(event) = event else {

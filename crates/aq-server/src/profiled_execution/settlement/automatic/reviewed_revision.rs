@@ -34,13 +34,38 @@ pub(super) async fn check_basis(
         .as_str()
         .ok_or_else(conflict)?;
     let project = r.spec.lifecycle.project_id;
-    let revision: i64 = sqlx::query_scalar(
-        "SELECT revision FROM project_execution_bindings WHERE project_id=$1 FOR SHARE",
+    let current = crate::project_bindings::current_locked(tx, project).await?;
+    let binding = &current.binding;
+    if !binding.enabled
+        || binding.repository_id != r.spec.source.repository_id
+        || binding.repository_binding_generation != r.spec.source.repository_binding_generation
+        || binding.graph_workspace_id != r.spec.task.workspace_id
+    {
+        return Err(AppError::Conflict(
+            "the project's delivery target differs from the retained repository".into(),
+        ));
+    }
+    let target = aq_delivery::commands::onboarded_target(
+        &mut **tx,
+        project,
+        aq_delivery::commands::GitTarget {
+            repository_id: binding.repository_id,
+            binding_generation: binding.repository_binding_generation,
+        },
     )
-    .bind(project)
-    .fetch_one(&mut **tx)
     .await
     .map_err(db)?;
+    if target.is_none_or(|t| t.default_branch != branch)
+        || (overlap
+            && binding.publication.as_ref().is_none_or(|p| {
+                p.mode != aq_delivery::PublicationMode::FastForward
+                    || p.target != format!("refs/heads/{branch}")
+            }))
+    {
+        return Err(AppError::Conflict(
+            "the project's delivery policy or target changed".into(),
+        ));
+    }
     let scope = Scope::new(
         project,
         r.spec.source.repository_id,
@@ -55,12 +80,10 @@ pub(super) async fn check_basis(
     let main = main_sync::latest(&mut **tx, &scope)
         .await
         .map_err(|_| unavailable())?;
-    if basis["project_revision"] != revision
-        || !main.is_some_and(|sync| {
-            basis["integration"]["main_head"] == sync.head
-                && (!overlap || basis["main_retention_handle"] == json!(sync.retention_handle))
-        })
-    {
+    if !main.is_some_and(|sync| {
+        basis["integration"]["main_head"] == sync.head
+            && (!overlap || basis["main_retention_handle"] == json!(sync.retention_handle))
+    }) {
         return Err(AppError::Conflict(
             "the reviewed delivery basis changed before settlement".into(),
         ));
@@ -90,7 +113,7 @@ async fn check_managed_basis(
     .await?
     {
         return Err(managed_review::refused(
-            "workspace delivery requires its own target acceptance",
+            crate::task_workspace_delivery::TARGET_ACCEPTANCE_REQUIRED,
         ));
     }
     let project = crate::project_bindings::current_locked(tx, id.project_id).await?;
@@ -104,8 +127,7 @@ async fn check_managed_basis(
         .ok_or_else(conflict)?;
     let base = aq_machine_control::lineage_base(tx, id.task_id, &r.spec.source.resolved_object.hex)
         .await?;
-    if basis["project_revision"] != project.revision
-        || basis["target"]["default_branch"] != scope.reference["refs/heads/".len()..]
+    if basis["target"]["default_branch"] != scope.reference["refs/heads/".len()..]
         || basis["integration"]["source_base"].as_str() != base.as_deref()
         || basis["integration"]["main_head"] != main.head
         || basis["main_retention_handle"] != json!(main.retention_handle)
@@ -137,7 +159,11 @@ pub(crate) async fn observe_reviewed_overlap_task(
     tx.rollback().await.map_err(db)?;
     original
         .and_then(|original| aq_profiled_state::task_content::rebased(pinned, &original, &current))
-        .ok_or_else(|| AppError::Conflict("the task's pinned acceptance basis changed".into()))
+        .ok_or_else(|| {
+            AppError::Conflict(
+                "the task's pinned acceptance basis changed; decide from acceptance evidence at the current task version with result.delivery.independent.show (it re-pins with a recorded repin_reason)".into(),
+            )
+        })
 }
 
 pub(crate) async fn reviewed_overlap_owner_gates(
@@ -198,9 +224,9 @@ pub(crate) async fn reviewed_revision_owner_gates(
             "an explicit owner decision is required".into(),
         ));
     }
-    if r.report.platform_interrupted() {
+    if r.launch_failed {
         return Err(AppError::Conflict(
-            "the original attempt was interrupted by the platform".into(),
+            "the original attempt stopped before its agent's first turn".into(),
         ));
     }
     Ok(())

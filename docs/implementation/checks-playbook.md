@@ -1,0 +1,102 @@
+# The `checks` playbook: an agent runs its project's checks
+
+Self-repair WS4 (P34, P35, P36). A task's agent can run the project's
+required checks on its branch before it hands in, instead of finding out from
+delivery after a return. The server ships the playbook as the server-scoped
+source `checks` (binding `aq.checks`, `crates/aq-playbook-authoring/defaults/checks/`),
+installed on a new installation with the other defaults and, once, on an
+existing one that never had a source with that id.
+
+## Starting it
+
+From the task sandbox:
+
+```sh
+aq playbook run start --param playbook_id=checks --param 'input={"task":"<task id>"}'
+aq playbook run wait --param run_id=<run_id> --param timeout_ms=600000
+```
+
+Repeat the wait while it answers `"status":"running"`. The run's `outcome` is
+one of:
+
+| Outcome | Meaning |
+| --- | --- |
+| `passed` | Every required check passed on the published head. |
+| `checks_failed` | `output.names`: the failed checks; `output.log`: the excerpt of their logs (each check's name and page, then failing tests, panics, compiler or error lines, else the failed step's last lines). |
+| `conflict` | The branch does not merge with the default branch. Merge `main` and run again. |
+| `closed` | The pull request was closed. |
+| `pending` | The checks did not finish within 30 minutes, or an operation is still pending. Run again. |
+| `refused` | The branch could not be published or the pull request opened. |
+| `limit` | The task started `project.<id>.delivery.max_check_runs` check runs already (0 is no limit). |
+| `unconfigured` | `project.<id>.delivery.required_checks` is unset. |
+| `no_checks` | The project requires no checks. |
+| `failed` | The playbook itself failed. |
+
+## What the host does for it (catalog 2.14.0)
+
+A delivery command from a playbook run started by a task
+(`playbook_admissions.started_by_task`) may name only that task, which needs
+no result:
+
+- `branch.publish` publishes the head the task branch has in central aq-git
+  now over the forge branch as it is (no result head, no refresh, no retained
+  publication).
+- `pull_request.open` opens a **draft** pull request, or finds the task's
+  open one; a pull request a finished result left is never reused. The draft
+  is recorded (`delivery_pull_requests.checks_draft`); delivery marks it ready
+  for review before it publishes a result, so it is never taken for an
+  owner's draft hold.
+- `pull_request.await_checks` waits for the checks of the pull request head
+  as it is; a head behind the base is not a reason to wait or refresh. Each
+  accepted wait counts one check run (`delivery_pull_requests.check_runs`).
+- `pull_request.rerun_checks` (new, synchronous) reruns the failed GitHub
+  Actions workflow runs of the pull request head and records that head's
+  checks as pending again. It answers `requested`, `nothing_to_rerun` or
+  `refused` (`no_pull_request`, `unknown_task`, `unreachable`).
+- `work.read` 2.14.0 facts add `check_runs` and `checks_log` (the excerpt of
+  the failed head's logs, `""` otherwise). `project_facts.max_check_runs` is
+  S7a's Setting.
+
+Any other command from such a run, or one naming another task, is refused
+`unknown_task`. The policy (limit, rerun once, the wait, the answers) is the
+playbook's Markdown below; the server only provides the commands and facts.
+
+## The Markdown
+
+```markdown
+# Run a task's checks
+
+A task's agent starts this playbook with its task id to run the project's
+required checks on the task branch before it hands in. Read the task and its
+project's facts. Stop with limit when max_check_runs is not 0 and check_runs
+has reached it. Stop with unconfigured when required_checks is unset, and
+with no_checks when the list is empty.
+
+Publish the task branch's current head. When that head's checks already
+failed, rerun its failed jobs once; both answers go on. Make sure a draft
+pull request exists, then wait thirty minutes for the required checks.
+
+Answer passed; checks_failed with the failed check names and the log excerpt
+read from the task's facts after the wait; conflict when the branch does not
+merge with the default branch; closed when the pull request was closed;
+pending when the wait or an operation did not finish; refused when the branch
+could not be published or the pull request opened.
+```
+
+## Cases (sealed with the playbook)
+
+| Case | Situation | Ends |
+| --- | --- | --- |
+| `passed` | The head passes. | `passed` |
+| `checks-failed` | A required check fails; the reread facts carry the log. | `checks_failed` |
+| `rerun-failed-head` | Same head as a failed run: rerun once, then pass. | `passed` |
+| `conflict` | The branch does not merge with main. | `conflict` |
+| `pending` | The wait times out. | `pending` |
+| `limit` | `check_runs` 5 of `max_check_runs` 5. | `limit` |
+| `unlimited` | `max_check_runs` 0. | `passed` |
+| `unconfigured` | No required checks configured. | `unconfigured` |
+
+To change the shipped Markdown or cases: `cargo test -p aq-playbook-authoring
+--features scoped_playbooks,project_environments --lib dump_shipped_drafts --
+--ignored`, edit `target/reseal/<id>/`, then run `reseal_shipped_defaults` the
+same way; `shipped_artifacts_match_markdown_and_cases` checks the result.

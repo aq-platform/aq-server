@@ -130,6 +130,12 @@ impl Composition<'_> {
         if let Some(reason) = refusal {
             return Err((CandidateState::PolicyDenied, reason));
         }
+        if let Some(required) = input
+            .balancing_policy()
+            .and_then(|p| p.qualification.as_ref())
+        {
+            candidate.qualify(required)?;
+        }
         if harness.harness == "opencode" {
             crate::harness_catalog::check_opencode_provider(
                 harness,
@@ -141,37 +147,6 @@ impl Composition<'_> {
         crate::harness_catalog::check_model(harness, candidate.model)
             .map_err(|reason| (CandidateState::Unsupported, reason))?;
         self.validate_placement(context)?;
-        if harness.harness == "opencode" && candidate.provider == "ollama" {
-            let native_reasoning = self.reasoning(policy)?;
-            let resources = self.resources(input, policy)?;
-            (input.cost)(harness, None)?;
-            row.state = CandidateState::Eligible;
-            row.reason_codes = vec!["node_local_ollama".into()];
-            row.credential_profile = None;
-            return Ok(Some(ConcreteChoice {
-                candidate_id: row.candidate_id.clone(),
-                profile_candidate_id: candidate.id.clone(),
-                provider: candidate.provider.into(),
-                model: candidate.model.into(),
-                native_reasoning,
-                harness: harness.harness.clone(),
-                cli_version: harness.cli_version.clone(),
-                adapter: harness.adapter.clone(),
-                environment: harness.environment.clone(),
-                qualification: harness.qualification.clone(),
-                failure_classifier: harness.failure_classifier.clone(),
-                // Legacy selection metadata requires an ArtifactRef here.
-                // Pin the route qualification; it is never a secret reference.
-                credential_profile: crate::harness_catalog::opencode_ollama_qualification(),
-                credential_delivery: None,
-                account_reference: String::new(),
-                endpoint_reference: String::new(),
-                launch_digest: launch.digest.clone(),
-                resources,
-                max_output_tokens: policy.max_output_tokens,
-                estimate: None,
-            }));
-        }
         let (credential, delivery) = self.delivery(input)?;
         if harness.harness == "antigravity" {
             use crate::harness_catalog::validate_antigravity_model_on_route;

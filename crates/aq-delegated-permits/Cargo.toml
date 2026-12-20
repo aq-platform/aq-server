@@ -6,7 +6,7 @@ publish = false
 description = "Delegated permit credentials: the server key, permit records and incarnation verifiers"
 
 [dependencies]
-aq-admission-sandbox = { package = "aq-admission", path = "../../vendor/aq-admission-0.3.6", version = "=0.3.6" }
+aq-admission-sandbox = { package = "aq-admission", path = "../../vendor/aq-admission-0.3.8", version = "=0.3.8" }
 base64.workspace = true
 hmac = "=0.12.1"
 serde.workspace = true

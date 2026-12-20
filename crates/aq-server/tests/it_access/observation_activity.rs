@@ -126,6 +126,57 @@ async fn heartbeat(c: &Case, now: u64) {
 }
 
 #[tokio::test]
+async fn stall_sweep_observes_a_setting_changed_without_restart() {
+    use aq_server::stall::{runtime::Sweep, settings};
+    use aq_settings::{Actor, Backends, Caller, Service, Set};
+    let c = case().await;
+    let mut sweep = Sweep::default();
+    let now = NOW + 3 * MIN;
+    heartbeat(&c, now).await;
+    c.terminal(now, NOW).await;
+    sweep.tick_current(&c.f.state, now).await.unwrap();
+    assert_eq!(
+        common::native_started::state(&c.f, &c.start).await["status"],
+        "granted"
+    );
+    let service = Service::new(&c.pool).with(Backends::new(
+        settings::PATTERNS,
+        vec![Box::new(settings::Store(c.pool.clone()))],
+    ));
+    let key = "global.stall_limits.harness_silence_secs";
+    let read = service.get(Caller::Owner, key, None).await.unwrap();
+    service
+        .set(
+            Actor {
+                caller: Caller::Owner,
+                id: Uuid::new_v4(),
+                on_behalf_of: None,
+            },
+            &Set {
+                key: key.into(),
+                value: json!(120),
+                expected_revision: read["revision"].as_str().unwrap().into(),
+                operation_id: Uuid::new_v4(),
+                reason: Some("Runtime sweep test".into()),
+            },
+            now as i64,
+        )
+        .await
+        .unwrap();
+    // Same state, sweep, clock and evidence; only the setting changed.
+    for _ in 0..4 {
+        // The bounded sweep wraps its page cursor on every other call.
+        sweep.tick_current(&c.f.state, now).await.unwrap();
+    }
+    let work = aq_human_work::holding_executions(&c.pool, c.project, &[c.task])
+        .await
+        .unwrap();
+    assert_eq!(work[0]["status"], "cancelling");
+    assert_eq!(work[0]["stall"]["reason"], "harness_silence");
+    assert_eq!(work[0]["stall"]["silence_bound_ms"], 120000);
+}
+
+#[tokio::test]
 async fn harness_silence_holds_a_heartbeating_attempt_without_releasing_its_claim() {
     use aq_server::{
         profiled_execution::replacement::{self, Assessment},
@@ -188,7 +239,7 @@ async fn harness_silence_holds_a_heartbeating_attempt_without_releasing_its_clai
         .unwrap();
     assert_eq!(
         (hold.attempt_id, hold.reason.as_str()),
-        (c.attempt, "stall_quarantined")
+        (Some(c.attempt), "stall_quarantined")
     );
     let reason =
         aq_human_work::recorded_hold(&c.pool, c.project, c.task, Some(&hold), &work_before_stop)
@@ -428,6 +479,8 @@ async fn digest_reports_silence_from_a_live_worker_without_a_transcript_source()
             now as i64,
             &settings.limits,
             WorkerScope {
+                #[cfg(feature = "project_environments")]
+                boot: None,
                 projects: &c.f.state.config.projects,
                 offline_after_secs: c.f.state.config.workers.offline_after_secs,
             },
@@ -501,6 +554,8 @@ async fn parser_refusal_and_quota_exhaustion_keep_live_peers_out_of_quarantine()
                 .execute(&c.pool).await.unwrap();
         }
         let scope = WorkerScope {
+            #[cfg(feature = "project_environments")]
+            boot: None,
             projects: &c.f.state.config.projects,
             offline_after_secs: c.f.state.config.workers.offline_after_secs,
         };

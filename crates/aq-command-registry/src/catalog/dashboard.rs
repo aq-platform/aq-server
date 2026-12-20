@@ -1,6 +1,19 @@
 //! Dashboard and operational reads.
 use super::*;
 
+/// Any task agent: no grant, and nothing a deploy's reason or detail holds.
+const fn deployment() -> CommandSpec {
+    let mut c = read(
+        "server.deployment",
+        "",
+        TargetRule::Own,
+        "The commit the AQ server runs (deployed_commit, source_revision) and whether a server.restart or server.deploy is open (open_operation: its state, the phases the host has started in progress, or null) and how the last one ended (last_operation: state and typed error). Never the reason or detail, which server.status shows the owner",
+    );
+    c.grant = None;
+    c.agent = Some(Route::get("/v1/agent/server/deployment", &[]));
+    c
+}
+
 pub(super) const COMMANDS: &[CommandSpec] = &[
     owner(
         "dashboard.bootstrap",
@@ -277,9 +290,10 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     owner(
         "server.status",
         "dashboard.read",
-        "The server's version, health and update state, this boot (control.boot_id, control.booted_at_ms), the deployed commit and the state of server.restart and server.deploy (control)",
+        "The server's version, health and update state, this boot (control.boot_id, control.booted_at_ms), the deployed commit and the state of server.restart and server.deploy (control): the open and last operation with its reason, the phases the host has started (progress) and its detail (a failed step's command, exit and output tail, a failed health check's last probe, and the host's log tail)",
         "/api/status",
     ),
+    deployment(),
     read(
         "server.release_checks",
         "dashboard.read",
@@ -298,12 +312,6 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "dashboard.read",
         "Sessions the owner started by hand, with the workers, slots and projects to start one on",
         "/api/manual-agents",
-    ),
-    owner(
-        "intelligence.list",
-        "dashboard.read",
-        "The intelligence profiles (levels): each document with its candidates",
-        "/api/settings/intelligence-profiles",
     ),
     owner(
         "intelligence.registry.show",

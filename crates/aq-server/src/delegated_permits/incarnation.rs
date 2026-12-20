@@ -292,6 +292,7 @@ impl Adoption {
                     .record
                     .delivery(key(state)?)
                     .map_err(|_| refused())?,
+                last_output_sequence: None,
             });
         }
         // Preserve the request's order for consumers and exact replay.
@@ -299,7 +300,7 @@ impl Adoption {
             q.sandboxes.iter().position(|s| {
                 s.sandbox_id
                     == match result {
-                        ReadoptionResult::Rebound { permit } => permit.binding.sandbox_id,
+                        ReadoptionResult::Rebound { permit, .. } => permit.binding.sandbox_id,
                         ReadoptionResult::Refused { sandbox_id, .. } => *sandbox_id,
                     }
             })
@@ -341,7 +342,13 @@ async fn readopt(
         .await
         .map_err(crate::machine_api::mapped)?;
     worker_api::lock_current_node(&mut tx, &auth).await?;
-    let registration = registered(&mut tx, auth.id()).await?.ok_or_else(refused)?;
+    let Some(registration) = registered(&mut tx, auth.id()).await? else {
+        // A slot service's node has no delegated registration (WS2).
+        let reply =
+            crate::profiled_execution::readoption::readopt(&state, &mut tx, &auth, &q).await?;
+        commit(tx).await?;
+        return Ok(response(SandboxDocument::ReadoptionResponse(reply)));
+    };
     if registration.registration.identity != q.current {
         return Err(refused());
     }

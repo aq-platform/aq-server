@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 mod defaults;
+pub mod magnitude;
 mod markdown;
 mod permissions;
 mod selection;
@@ -146,6 +147,44 @@ pub struct Candidate {
     pub model: String,
     pub reasoning: String,
     pub harnesses: Vec<String>,
+    /// Optional approval of this exact model, effort and harness for qualified routes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing: Option<RoutingApproval>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoutingApproval {
+    pub max_risk: String,
+    pub capabilities: Vec<String>,
+}
+
+impl RoutingApproval {
+    fn check(&self, harnesses: &[String]) -> Result<(), &'static str> {
+        if harnesses.len() != 1 {
+            return Err("a routing approval requires exactly one harness");
+        }
+        if !matches!(
+            self.max_risk.as_str(),
+            "low" | "medium" | "high" | "very_high"
+        ) {
+            return Err("max_risk must be low, medium, high or very_high");
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        if self.capabilities.len() > 12
+            || self.capabilities.iter().any(|name| {
+                name.len() > 32
+                    || !name.starts_with(|c: char| c.is_ascii_lowercase())
+                    || !name
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                    || !seen.insert(name)
+            })
+        {
+            return Err("expected up to 12 distinct capabilities matching [a-z][a-z0-9_]{0,31}");
+        }
+        Ok(())
+    }
 }
 impl Candidate {
     /// A stable identity derived from the content, for selection records. It
@@ -163,11 +202,25 @@ pub struct Intelligence {
     pub id: String,
     pub name: String,
     pub description: String,
+    /// False reserves this level for explicit assignment. Omit the default
+    /// from serialized snapshots to preserve existing role digests.
+    #[serde(
+        default = "automatic_by_default",
+        skip_serializing_if = "automatic_enabled"
+    )]
+    pub automatic_routing: bool,
     /// In preference order.
     pub candidates: Vec<Candidate>,
     /// The keys stated under `## Selection`; the rest are the defaults.
     #[serde(default, skip_serializing_if = "SelectionOverrides::is_empty")]
     pub selection: SelectionOverrides,
+}
+
+fn automatic_by_default() -> bool {
+    true
+}
+fn automatic_enabled(enabled: &bool) -> bool {
+    *enabled
 }
 
 /// The four consistent settings of [`crate::ExecutionConfinement`].
@@ -224,6 +277,14 @@ pub struct Limits {
     pub process_limit: u64,
     pub startup_context_bytes: u64,
     pub max_output_tokens: u64,
+    /// How long a running agent's session host keeps going while its worker is
+    /// away (restarting or down); 0 means until the grant deadline. Omitted
+    /// when 0, so profiles stored before the limit keep their digests.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub worker_absence_ms: u64,
+}
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 /// Where and how the harness runs (spec 0014 §5.3). It names no project and

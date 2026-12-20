@@ -163,6 +163,30 @@ async fn a_deferring_worker_is_ineligible_then_attention_after_the_setting() {
             .find(|v| v["kind"] == "sandbox_admission_deferred")
             .cloned()
     };
+    // Swarm explains an active hold immediately, even before the reminder.
+    let (status, swarm) = read(&app, "/api/v1/swarm").await;
+    assert_eq!(status, StatusCode::OK, "{swarm}");
+    let worker = swarm["data"]["machines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|machine| machine["nodes"].as_array().unwrap())
+        .find(|n| n["node"]["id"] == json!(node))
+        .unwrap();
+    let hold = worker["holding"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["code"] == "sandbox_admission_deferred")
+        .unwrap();
+    assert_eq!(
+        hold["message"],
+        "Low disk space · 23.1 GiB free · 32 GiB required"
+    );
+    assert_eq!(
+        hold["remedy"],
+        "Free space on the sandbox disk. AQ resumes automatically."
+    );
     // Ten minutes is under the default thirty.
     let (_, overview) = read(&app, "/api/v1/overview").await;
     assert_eq!(attention(&overview), None, "{overview}");
@@ -177,7 +201,7 @@ async fn a_deferring_worker_is_ineligible_then_attention_after_the_setting() {
         item["reason"]
             .as_str()
             .unwrap()
-            .contains("34359738368 required"),
+            .contains("Low disk space · 23.1 GiB free · 32 GiB required. Free space on the sandbox disk. AQ resumes automatically."),
         "{item}"
     );
     sqlx::query(
@@ -191,4 +215,7 @@ async fn a_deferring_worker_is_ineligible_then_attention_after_the_setting() {
     assert_eq!(attention(&overview), None);
     let (_, capacity) = read(&app, "/api/v1/capacity").await;
     assert!(!capacity.to_string().contains("sandbox_admission_deferred"));
+    let (status, swarm) = read(&app, "/api/v1/swarm").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!swarm.to_string().contains("sandbox_admission_deferred"));
 }

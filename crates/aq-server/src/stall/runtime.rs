@@ -32,6 +32,15 @@ fn target(attempt_id: Uuid, b: &Value) -> Option<Target> {
 }
 
 impl Sweep {
+    /// Resolve Settings for every sweep, including changes made while running.
+    pub async fn tick_current(&mut self, state: &AppState, now: u64) -> Result<usize, AppError> {
+        let policy = super::settings::policy(state).await.map_err(|error| {
+            tracing::warn!(?error, "stall settings unavailable; sweep skipped");
+            AppError::Internal
+        })?;
+        self.tick(state, &policy, now).await
+    }
+
     /// Returns the number of sessions stepped. Sessions that hold their task,
     /// plus any episode still mid-ladder after its task was released.
     pub async fn tick(
@@ -89,14 +98,6 @@ pub async fn run(state: AppState, mut stop: watch::Receiver<bool>) {
     if state.config.profiled_execution.is_none() {
         return;
     }
-    let policy = ExecutionPolicy {
-        silence_bound_ms: state
-            .config
-            .workers
-            .harness_silence_secs
-            .saturating_mul(1000),
-        ..ExecutionPolicy::v1()
-    };
     let mut sweep = Sweep::default();
     let mut ticks = tokio::time::interval(Duration::from_secs(15));
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -114,7 +115,7 @@ pub async fn run(state: AppState, mut stop: watch::Receiver<bool>) {
         tokio::select! {
             biased;
             _ = stop.wait_for(|value| *value) => return,
-            outcome = tokio::time::timeout(Duration::from_secs(30), sweep.tick(&state, &policy, now)) => {
+            outcome = tokio::time::timeout(Duration::from_secs(30), sweep.tick_current(&state, now)) => {
                 if !matches!(outcome, Ok(Ok(_))) {
                     tracing::warn!("stall ladder sweep incomplete");
                 }

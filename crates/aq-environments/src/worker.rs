@@ -83,6 +83,7 @@ fn reports<S: Host<E>, E: IntoResponse + Send + 'static>(projects: &ProjectConfi
             post(complete::<S, E>).layer(DefaultBodyLimit::disable()),
         )
         .layer(Extension(builders))
+        .merge(crate::qualify::routes::<S, E>())
 }
 type Builders = Arc<[Uuid]>;
 
@@ -183,7 +184,7 @@ async fn admitted<S: Host<E>, E: IntoResponse>(State(host): State<S>, headers: H
     let catalog = Catalog::load(host.as_ref(), &boot)
         .await
         .map_err(|e| refused(internal("read", node, None, e)))?;
-    Ok(Json(json!({"environments": catalog.admitted_for_nodes()})).into_response())
+    Ok(Json(json!({"environments": catalog.admitted_for_node(node)})).into_response())
 }
 
 #[derive(Deserialize)]

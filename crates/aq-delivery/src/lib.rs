@@ -28,6 +28,7 @@ pub use policy::{
     ComparedCommitMetadata,
 };
 pub mod host_ci;
+pub mod project_execution;
 mod protocol;
 pub mod publication_evidence;
 pub mod pull_request_interventions;
@@ -55,8 +56,8 @@ pub use policy::{
 };
 pub use protocol::{
     CandidateResult, CandidateState, CommitMetadata, ConflictPath, GitError, OperationResult,
-    OperationStatus, PublishResult, Receipt, ReconcileResult, Resolution, RetainedSource,
-    RetryAdvice,
+    OperationStatus, PinUpdate, PublishResult, Receipt, ReconcileResult, Resolution,
+    RetainedSource, RetryAdvice,
 };
 use protocol::{WireResult, decode};
 pub use reconcile::{ReconcileRequest, ResolveDisposition, ResolveRequest};
@@ -85,15 +86,24 @@ pub enum DeliveryError {
     Protocol,
     #[error("aq-git transport unavailable; retry the same non-publication operation")]
     Transport,
+    /// A GitHub App (forge) read failed. Never reported as aq-git transport:
+    /// `class` is [`github::GitHubApiError::code`], `reason` its message with
+    /// credentials redacted and bounded (task 1017809c).
+    #[error("GitHub App read failed ({class}): {reason}")]
+    Forge { class: &'static str, reason: String },
     #[error("aq-git temporarily refused the main read")]
     GitReadBusy {
         code: Option<String>,
         operation_state: Option<OperationStatus>,
+        /// The sanitized class of the underlying remote failure, when aq-git
+        /// described one (see [`main_sync::remote_failure_class`]).
+        failure_class: Option<&'static str>,
     },
     #[error("aq-git refused the main read")]
     GitReadRefused {
         code: Option<String>,
         operation_state: Option<OperationStatus>,
+        failure_class: Option<&'static str>,
     },
     #[error("retained main observation expired before use")]
     ObservationExpired,
@@ -101,6 +111,25 @@ pub enum DeliveryError {
     Database(#[from] sqlx::Error),
     #[error("delivery serialization error")]
     Json(#[from] serde_json::Error),
+}
+/// Most bytes of a forge reason kept in a [`DeliveryError::Forge`].
+const FORGE_REASON_BYTES: usize = 512;
+impl DeliveryError {
+    /// A GitHub App failure, keeping its class and sanitized reason.
+    pub fn forge(error: &github::GitHubApiError) -> Self {
+        let reason = github::redact_credentials(&error.to_string());
+        Self::Forge {
+            class: error.code(),
+            reason: commands::bounded_text(&reason, FORGE_REASON_BYTES).to_owned(),
+        }
+    }
+    /// The forge error class of a [`Self::Forge`] failure.
+    pub fn forge_class(&self) -> Option<&'static str> {
+        match self {
+            Self::Forge { class, .. } => Some(class),
+            _ => None,
+        }
+    }
 }
 impl From<std::io::Error> for DeliveryError {
     fn from(_: std::io::Error) -> Self {
@@ -128,6 +157,10 @@ pub struct CandidateRequest {
     pub base: ObjectId,
     pub source_receipts: Vec<Uuid>,
     pub commit: CommitMetadata,
+    /// Git submodules M9: the one authorized pin transition applied after
+    /// the sources, in a trusted commit. A pin-only candidate has no sources.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin_update: Option<PinUpdate>,
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct PublishRequest {
@@ -196,10 +229,18 @@ impl DeliveryService {
         } else {
             oid(&r.base, false)?;
             r.commit.validate()?;
-            if r.source_receipts.is_empty() || r.source_receipts.len() > 64 {
+            let minimum = usize::from(r.pin_update.is_none());
+            if r.source_receipts.len() < minimum || r.source_receipts.len() > 64 {
                 return Err(DeliveryError::InvalidInput(
                     "between 1 and 64 sources required",
                 ));
+            }
+            if let Some(pin) = &r.pin_update
+                && (!pin.valid()
+                    || pin.parent_commit != r.base
+                    || pin.parent_repository_id != r.context.repository_id)
+            {
+                return Err(DeliveryError::InvalidInput("invalid pin update"));
             }
             let unique: std::collections::HashSet<_> = r.source_receipts.iter().collect();
             if unique.len() != r.source_receipts.len() {
@@ -209,8 +250,11 @@ impl DeliveryService {
             for id in &r.source_receipts {
                 sources.push(retained_source::load(&mut tx, &r.context, *id).await?);
             }
-            op.freeze(&mut tx,
-                json!({"base":r.base,"sources":sources,"commit":r.commit,"merge_profile":"git-ort-v1"})).await?
+            let mut params = json!({"base":r.base,"sources":sources,"commit":r.commit,"merge_profile":"git-ort-v1"});
+            if let Some(pin) = &r.pin_update {
+                params["pin_update"] = serde_json::to_value(pin)?;
+            }
+            op.freeze(&mut tx, params).await?
         };
         tx.commit().await?;
         self.execute(&op, intent).await

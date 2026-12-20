@@ -8,7 +8,35 @@ periodic digests stay separate. The terminal is read-only.
 The controller adopts a live tmux instance after restart, resumes a crashed CLI,
 and renews context at idle points. Settings control digest and delivery limits,
 crash-loop handling, context renewal, credential leases, and rolling retention.
+
+The supervisor limit `event_wake_interval_ms` sets the minimum interval between
+ordinary event inputs (default 600000 ms, maximum one week; 0 disables batching).
+The first event can wake immediately. Later pending events share the next bounded
+inline input, with continuation reads when the terminal or page limit is reached.
+Owner messages, central-supervisor replies and owner answers to supervisor
+questions bypass both this interval and the hourly input throttle at the next idle
+point. They can release pending events along with their input. Owner-only inputs
+do not move the event deadline. Escalation replies bypass even a full event
+page; a separate delivery cursor preserves the queued events. The deadline
+survives controller adoption.
+AQ-managed publication conflicts, launch closure and replacement evidence waits
+do not trigger inputs or hold findings in digests; their notices remain readable
+in the inbox. Holds needing a retry or publication decision still wake normally.
+
 Stop revokes credentials after proving tmux and the native UID's processes gone.
+
+Wake mail includes a bounded `task_context` snapshot for named tasks: current
+state and version, readiness holds and wake conditions, and the latest attempt,
+result and delivery states. The controller reads these through the session's
+`task.work` authority; unavailable or oversized snapshots are omitted. Task IDs
+are deduplicated across the page, with up to 32 UUIDs considered per message.
+`global.supervisor_limits.wake_task_context_max_bytes` bounds the serialized task facts
+across one wake (default 1,536 bytes, range 256–2,048); the terminal's input bound
+still applies. Tasks without an attempt can be resolved in project supervisor
+mail; global mail resolves the project from a recorded attempt.
+
+`global.supervisor_limits.document_max_bytes` bounds the supervisor document (default
+16,384 bytes). The general document size limit also applies.
 
 The global supervisor can also restart the AQ server itself (`server.restart`,
 to reload credentials read at startup) and deploy a merged commit
@@ -56,6 +84,21 @@ the latest 10,000 events per conversation.
 AQ captures runtime metadata and numeric usage from the supervisor controller and
 native transcripts. Coverage starts with the retained observations available to
 the updated controller and can vary by harness.
+
+## Investigating a delivery hold
+
+Read `task.work` and `task.history` and match the held result. Resolve the
+cause directly when possible. A delivery hold has no timer. Delivery announces
+the result again, and its document decides again, when the pull request or its
+checks change, when the task's text, dependencies, workspace grants, owner or
+supervisor comments or answered questions change, or when an owner question
+is asked or answered. `task.retry` on a held result runs delivery again
+without starting an agent.
+
+For longer repairs, link a real prerequisite with `task.dependency.add`. Use
+`resume_held` only for an eligible override you can authorize. For a held
+result, verify the dependency: delivery decides again when it clears. Verify
+pickup after the prerequisite clears.
 
 ## Asking the owner
 
@@ -344,7 +387,7 @@ Each attempt carries:
 - `replacement`: for an attempt that no longer holds its task, the attempt
   that holds it or started after it, with its `started_at_ms`.
 - `session_id`, `assignment_generation` and `mailbox`, which `session.nudge`
-  needs. For a worker diagnosis or receipt recovery, use the attempt's
+  needs. For a worker diagnosis, use the attempt's
   `worker.node_id`, `worker.machine_key`, assigned `worker.slot` and
   original launch `worker.boot_id`. A missing slot assignment is null.
   The worker's last contact is reported separately.
@@ -787,7 +830,17 @@ row.
   decision to answer. When a Git-granted result was merged outside AQ,
   the supervisor can attest the exact synced main and its passing CI. AQ
   verifies the retained head and settles through the delivery playbook once.
-  A running or queued publication returns `publication_in_flight`.
+  A running or queued publication returns `publication_in_flight`. Once the
+  exact result head is published, a queued publication request no dispatch
+  consumed and a duplicate publication of the same head no longer hold this
+  fence: AQ resolves each once and records it in
+  `retained_publication_stale_markers`. Nothing is pushed or launched again.
+  `playbook.driver.recover` lists a published result that is still held as an
+  `unresolved` entry of kind `delivery_publication_fence`, naming the task, the
+  result and the blocking marker. A project supervisor can run
+  `playbook.driver.recover`, `playbook.status` and `playbook.inspection.runs`
+  for its own project. Recovery covers only that project's results. The engine's
+  global recovery and held events stay with the owner and the global supervisor.
   See the [external delivery procedure](retained-local-integration.md#record-external-delivery-of-a-git-granted-result). A project
   supervisor acts only in its own project. The global supervisor can act when
   the project supervisor lacks the grant. Each path runs at

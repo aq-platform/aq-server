@@ -206,11 +206,11 @@ pub async fn starts(
              FROM owner_task_retry_intents i JOIN dashboard_operations d USING(operation_id)
              WHERE i.task_id=e.task_id AND i.predecessor=pr.attempt_id AND i.released_at IS NOT NULL
              UNION ALL
-             SELECT d.principal_id,CASE d.kind WHEN 'task.dependency.add' THEN 'resume_held' ELSE 'owner_retry' END,
+             SELECT d.principal_id,CASE WHEN d.kind IN ('task.dependency.add','task.dependency.cross_project.add') THEN 'resume_held' ELSE 'owner_retry' END,
                     o.recorded_at_ms
              FROM task_limit_overrides o JOIN dashboard_operations d USING(operation_id)
              WHERE o.task_id=e.task_id AND o.attempt_id=pr.attempt_id
-               AND d.kind IN ('task.retry','task.dependency.add')
+               AND d.kind IN ('task.retry','task.dependency.add','task.dependency.cross_project.add')
            ) actions WHERE at<=launch.at ORDER BY at DESC,reason,actor LIMIT 1
          ) retry ON TRUE
          LEFT JOIN LATERAL (SELECT attempt_id,reason,evidence FROM profiled_auto_settlements \

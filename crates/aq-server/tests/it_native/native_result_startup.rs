@@ -68,7 +68,7 @@ async fn enable_as(
     let mut registry = config.intelligence.as_ref().unwrap().config.clone();
     registry.revision += 1;
     registry.qualified_harnesses[0].adapter = adapter.clone();
-    config.intelligence = Some(Arc::new(registry.load().unwrap()));
+    common::selection::replace_startup_registry(&mut config, registry.load().unwrap());
     config.profiled_execution = Some(Arc::new(profiled));
     case.env.env.state.config = Arc::new(config);
     let app = aq_server::build_admin_router(case.env.env.state.clone());

@@ -78,22 +78,7 @@ struct Unpublished {
     seed: std::path::PathBuf,
     base: String,
 }
-async fn setup_actual_unpublished() -> Unpublished {
-    setup_actual_with_prefix(false).await
-}
-
-async fn setup_actual_with_prefix(task_prefix: bool) -> Unpublished {
-    let mut case = native_offer::setup().await;
-    let dir = case.env.env._dir.path();
-    let seed = dir.join("actual-seed");
-    std::fs::create_dir(&seed).unwrap();
-    git(&seed, &["init", "-b", "main"]).await;
-    std::fs::write(seed.join("source"), b"actual source bytes\n").unwrap();
-    git(&seed, &["add", "."]).await;
-    git(&seed, &["commit", "-m", "source"]).await;
-    let base = git(&seed, &["rev-parse", "HEAD"]).await;
-    let socket = dir.join("actual-git.sock");
-    let root = dir.join("actual-git");
+async fn spawn_git(root: &Path, socket: &Path) -> tokio::process::Child {
     let mut process = tokio::process::Command::new(
         std::env::var("AQ_TEST_GIT_CANDIDATE").expect("explicit aq-git candidate required"),
     )
@@ -104,13 +89,60 @@ async fn setup_actual_with_prefix(task_prefix: bool) -> Unpublished {
         &std::env::var("AQ_TEST_GIT_EXECUTABLE").unwrap(),
         "--listen",
         socket.to_str().unwrap(),
+        "--git-http-socket",
+        socket.with_extension("http").to_str().unwrap(),
         "serve",
     ])
     .kill_on_drop(true)
     .stdout(Stdio::null())
     .spawn()
     .unwrap();
-    wait_for_git(&mut process, &socket).await;
+    wait_for_git(&mut process, socket).await;
+    process
+}
+async fn setup_actual_unpublished() -> Unpublished {
+    setup_actual_with_prefix(false).await
+}
+
+async fn setup_actual_with_prefix(task_prefix: bool) -> Unpublished {
+    setup_actual_project(task_prefix, None).await
+}
+
+async fn setup_actual_project(task_prefix: bool, child: Option<&str>) -> Unpublished {
+    let mut case = if child.is_some() {
+        native_offer::setup_source_features().await
+    } else {
+        native_offer::setup().await
+    };
+    let dir = case.env.env._dir.path();
+    let seed = dir.join("actual-seed");
+    std::fs::create_dir(&seed).unwrap();
+    git(&seed, &["init", "-b", "main"]).await;
+    std::fs::write(seed.join("source"), b"actual source bytes\n").unwrap();
+    git(&seed, &["add", "source"]).await;
+    if let Some(child) = child {
+        std::fs::write(
+            seed.join(".gitmodules"),
+            b"[submodule \"shared\"]\n  path = deps/shared\n  url = ../child\n",
+        )
+        .unwrap();
+        git(&seed, &["add", ".gitmodules"]).await;
+        git(
+            &seed,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{child},deps/shared"),
+            ],
+        )
+        .await;
+    }
+    git(&seed, &["commit", "-m", "source"]).await;
+    let base = git(&seed, &["rev-parse", "HEAD"]).await;
+    let socket = dir.join("actual-git.sock");
+    let root = dir.join("actual-git");
+    let process = spawn_git(&root, &socket).await;
     let repo = case.env.frozen.project.binding.repository_id;
     let mut binding = json!({"identity":"native-real-git-fixture","mode":"central","remote_url":seed,"allow_file_transport":true,"allowed_refs":["refs/heads/main"],"allowed_targets":["refs/heads/main"]});
     if task_prefix {
@@ -119,9 +151,19 @@ async fn setup_actual_with_prefix(task_prefix: bool) -> Unpublished {
     }
     rpc(&socket, repo, "repo.register", binding).await;
     rpc(&socket, repo, "repo.sync", json!({})).await;
-    let oid = json!({"algorithm":"sha1","hex":base});
-    let workspace = rpc(&socket, repo, "workspace.create", json!({"base":oid})).await;
-    let checkpoint=rpc(&socket,repo,"workspace.checkpoint",json!({"workspace_id":workspace["workspace_id"],"expected_generation":1,"expected_head":oid,"quiescent":true,"mode":"head"})).await;
+    let checkpoint = if child.is_some() {
+        rpc(
+            &socket,
+            repo,
+            "repo.retain_ref",
+            json!({"ref":"refs/heads/main"}),
+        )
+        .await
+    } else {
+        let oid = json!({"algorithm":"sha1","hex":base});
+        let workspace = rpc(&socket, repo, "workspace.create", json!({"base":oid})).await;
+        rpc(&socket,repo,"workspace.checkpoint",json!({"workspace_id":workspace["workspace_id"],"expected_generation":1,"expected_head":oid,"quiescent":true,"mode":"head"})).await
+    };
     let handle: Uuid = serde_json::from_value(checkpoint["retention_handle"].clone()).unwrap();
     let mut config = (*case.env.env.state.config).clone();
     let mut profiled = (**config.profiled_execution.as_ref().unwrap()).clone();
@@ -209,6 +251,9 @@ async fn unchanged_main_refreshes_at_completion_and_publishes_an_offer() {
         .unwrap();
     assert_eq!(first.head, f.base);
     tokio::time::sleep(std::time::Duration::from_millis(limits.main_freshness_ms)).await;
+    // The initial provider sample predates real Git setup and the switch to
+    // wall time. Refresh only that sample, leaving the old main pin stale.
+    worker_assembly::record_operator_availability(&f.case).await;
     let poll_started_at_ms = now();
     assert!(!first.fresh(poll_started_at_ms, limits.main_freshness_ms));
 
@@ -519,3 +564,15 @@ mod worker_refresh_assembly;
 
 #[path = "actual_git/sibling_bundle.rs"]
 mod sibling_bundle;
+
+#[path = "actual_git/pin_candidate.rs"]
+mod pin_candidate;
+
+#[path = "actual_git/lfs_assets.rs"]
+mod lfs_assets;
+
+#[path = "actual_git/lfs_cold_start.rs"]
+mod lfs_cold_start;
+
+#[path = "actual_git/returned_checkouts.rs"]
+mod returned_checkouts;

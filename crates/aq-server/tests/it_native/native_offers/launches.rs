@@ -134,7 +134,7 @@ async fn an_offer_delivers_the_observation_catalog_entry_as_a_module() {
     }
     registry.config.accounting.validate().unwrap();
     let mut config = (*state.config).clone();
-    config.intelligence = Some(std::sync::Arc::new(registry));
+    crate::common::selection::replace_startup_registry(&mut config, registry);
     state.config = std::sync::Arc::new(config);
     // `offered` validates the offer as the worker does: every module retained.
     let native = offered(&c).await;
@@ -187,11 +187,16 @@ async fn assert_default_offer(c: &Case, native: &NativeOffer) {
     let role = c.env.snapshot.role("developer").unwrap();
     let platform = aq_profiles::roles::platform_text(roles::ENVIRONMENT);
     let head = format!(
-        "{platform}\n\n## Role\n{}\n\n## Rules\n{}\n\n{{",
+        "\n\n## Role\n{}\n\n## Rules\n{}\n\n{{",
         role.role_md.trim(),
         role.rules_md.trim()
     );
-    assert!(text.starts_with(&head), "{text}");
+    assert!(text.starts_with(platform), "{text}");
+    let (guidance, _) = text
+        .split_once(&head)
+        .expect("role and task follow platform");
+    assert!(guidance.contains("integrate the latest target branch if authorized"));
+    assert!(guidance.contains("conflicts before calculating versions or migration numbers"));
     assert!(platform.contains("`AGENTS.md`") && platform.contains("`.aq/PRIME.md`"));
     assert!(
         text.ends_with('}'),
@@ -713,6 +718,7 @@ async fn a_reviewer_task_gets_the_reviewer_prompt_its_operations_and_the_project
     assert!(text.contains(&after_platform), "{text}");
     assert!(text.contains("You are a code reviewer."));
     assert!(!text.contains("You are a software developer."));
+    assert!(!text.contains("integrate the latest target branch"));
     assert!(!text.contains("Not for a reviewer."));
 }
 
@@ -773,4 +779,40 @@ async fn control_pins_no_qualification_and_no_measurement_route_exists() {
     .await;
     assert_eq!(status, 404);
     offered(&c).await;
+}
+
+/// WS2: the execution profile's `worker_absence_ms` reaches the worker in the
+/// offer manifest's resources, beside `memory_bytes`; 0 or absent, the manifest
+/// omits it (until the grant deadline).
+#[tokio::test]
+async fn the_offer_manifest_carries_the_profiles_worker_absence() {
+    let c = setup().await;
+    roles::save(
+        &c.env.env.pool,
+        c.env.actor,
+        Kind::Execution,
+        "sandbox",
+        &format!("{}- worker_absence_ms: 900000\n", roles::execution(8192)),
+    )
+    .await;
+    let native = offered(&c).await;
+    let resources = &native.offered.offer.manifest.resources;
+    assert_eq!(resources.worker_absence_ms, Some(900_000));
+    let wire = serde_json::to_value(&native.offered.offer.manifest).unwrap();
+    assert_eq!(wire["resources"]["worker_absence_ms"], 900_000);
+}
+
+#[tokio::test]
+async fn an_offer_without_a_worker_absence_omits_it() {
+    let c = setup().await;
+    let native = offered(&c).await;
+    assert_eq!(
+        native.offered.offer.manifest.resources.worker_absence_ms,
+        None
+    );
+    let wire = serde_json::to_value(&native.offered.offer.manifest).unwrap();
+    assert!(
+        wire["resources"].get("worker_absence_ms").is_none(),
+        "{wire}"
+    );
 }

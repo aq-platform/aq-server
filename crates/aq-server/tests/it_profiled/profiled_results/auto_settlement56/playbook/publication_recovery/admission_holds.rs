@@ -74,6 +74,7 @@ impl DeliveryOps for TestOps {
 }
 
 struct Host {
+    namespace: Namespace,
     service: Service,
     runtime: RuntimeOwner,
     ops: Arc<TestOps>,
@@ -147,6 +148,7 @@ impl Host {
             .unwrap();
         let runtime = service.adopt_runtime(Uuid::new_v4(), 0).await.unwrap();
         Self {
+            namespace,
             service,
             runtime,
             ops,
@@ -701,3 +703,176 @@ async fn a_project_supervisor_releases_only_its_own_task_with_attributed_evidenc
     assert_eq!(saved["result_id"], json!(c.id.report_id));
     assert!(c.pushes().is_empty());
 }
+
+async fn held_merge() -> (Case, Host) {
+    let c = Box::pin(Case::new()).await;
+    c.journal.push_allowed.store(true, Ordering::SeqCst);
+    c.forge.green_queue.store(true, Ordering::SeqCst);
+    *c.forge.branch.lock().unwrap() = Some(None);
+    let host = Host::new(&c).await;
+    let run = host.announce(c.id.report_id).await;
+    host.publish_and_check(&c, &run, &c.id.head).await;
+    let merge = host.intent(
+        &c,
+        &run,
+        "pull_request.merge",
+        json!({"method":"merge","expected_head_sha":c.id.head}),
+    );
+    host.accept(&merge).await;
+    let queue = hold(
+        c.id.project_id,
+        c.id.task_id,
+        "queue",
+        "review the exact published head",
+    );
+    apply(&c, "task.delivery.hold", queue).await;
+    assert_eq!(host.pass().await, 0);
+    assert_no_enqueue(&c).await;
+    (c, host)
+}
+
+#[tokio::test]
+async fn a_different_merged_head_ends_only_the_wait_and_preserves_owner_review() {
+    let (c, host) = Box::pin(held_merge()).await;
+    // Missing forge evidence is inconclusive. Polling again before the
+    // probe interval must not cause another forge read.
+    poll_again(&c);
+    assert_eq!(host.pass().await, 0);
+    assert_eq!(c.forge.merge_reads.load(Ordering::SeqCst), 1);
+    let new_head = "5".repeat(40);
+    assert_ne!(c.id.head, new_head);
+    let mut pr = Forge::pull_request(1, &new_head);
+    pr.state = aq_delivery::PullRequestState::Merged;
+    *c.forge.merge_observation.lock().unwrap() = Some(aq_delivery::TaskPullRequest {
+        pull_request: pr,
+        head_branch: format!("aq/{}", c.id.task_id),
+        merge_sha: Some("6".repeat(40)),
+    });
+    poll_again(&c);
+    assert_eq!(host.pass().await, 0);
+    assert_eq!(c.forge.merge_reads.load(Ordering::SeqCst), 1);
+    c.env.f.time.fetch_add(300_000, Ordering::SeqCst);
+    // Simulate a crash after the held decision commits but before the
+    // command completion is sealed. The next driver pass seals it once.
+    let (operation, request): (Uuid, Value) = sqlx::query_as(
+        "SELECT operation_id,request FROM playbook_host_operations
+         WHERE command_name='pull_request.merge' AND subject_id=$1",
+    )
+    .bind(c.id.task_id.to_string())
+    .fetch_one(&c.pool)
+    .await
+    .unwrap();
+    let driver = aq_playbook_domain::delivery_runs::DeliveryRuns {
+        pool: &c.pool,
+        namespace: &host.namespace,
+        installation_routing: false,
+        results: &aq_playbook_domain::delivery_store::PgDelivery(c.pool.clone()),
+        operations: host.ops.as_ref(),
+    };
+    let answer = driver
+        .dispatch(operation, "pull_request.merge", &request, || {
+            Ok((c.env.f.state.clock)().timestamp_millis())
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(answer.diagnostic, Some("obsolete_merge_wait"));
+    *c.forge.merge_observation.lock().unwrap() = None;
+    assert_eq!(host.pass().await, 1);
+    assert_eq!(host.pass().await, 0);
+    assert_eq!(c.forge.merge_reads.load(Ordering::SeqCst), 2);
+    let (status, detail): (String, String) = sqlx::query_as(
+        "SELECT status,request->>'obsolete_merge_wait' FROM playbook_host_operations
+         WHERE command_name='pull_request.merge' AND subject_id=$1",
+    )
+    .bind(c.id.task_id.to_string())
+    .fetch_one(&c.pool)
+    .await
+    .unwrap();
+    assert_eq!(status, "not_mergeable");
+    assert!(detail.contains(&new_head) && detail.contains(&c.id.head));
+    assert!(detail.contains("result.delivery.correction.show"));
+    let decision: (String, String, String) =
+        sqlx::query_as("SELECT decision,reason,detail FROM delivery_decisions WHERE result_id=$1")
+            .bind(c.id.report_id)
+            .fetch_one(&c.pool)
+            .await
+            .unwrap();
+    assert_eq!(decision, ("held".into(), "policy".into(), detail));
+    let mut conn = c.pool.acquire().await.unwrap();
+    assert!(
+        !publication::in_flight(&mut conn, c.id.report_id, None)
+            .await
+            .unwrap()
+    );
+    drop(conn);
+    let untouched: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM delivery_admission_holds WHERE task_id=$1 AND mode='queue')
+          AND NOT EXISTS(SELECT 1 FROM delivery_admission_releases WHERE result_id=$2)
+          AND NOT EXISTS(SELECT 1 FROM delivery_approved_merge_dispatches WHERE result_id=$2)
+          AND NOT EXISTS(SELECT 1 FROM delivery_merge_evidence WHERE result_id=$2)
+          AND NOT EXISTS(SELECT 1 FROM profiled_auto_settlements WHERE report_id=$2 AND disposition<>'held')")
+        .bind(c.id.task_id)
+    .bind(c.id.report_id)
+    .fetch_one(&c.pool)
+    .await.unwrap();
+    assert!(untouched && c.env.holds_task().await);
+    assert_no_enqueue(&c).await;
+    assert_eq!(c.pushes().len(), 1);
+    assert_eq!(
+        host.service
+            .collect_result_ready(&host.runtime, 8)
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn a_held_merge_with_prior_dispatch_or_an_existing_decision_is_not_probed() {
+    let (c, host) = Box::pin(held_merge()).await;
+    // Even if a legacy operation still says it waited, it cannot be
+    // retired once there might have been a dispatch.
+    sqlx::query("UPDATE playbook_host_operations SET request=request || jsonb_build_object('delivery_admission_started',1)
+                 WHERE command_name='pull_request.merge' AND subject_id=$1")
+        .bind(c.id.task_id.to_string()).execute(&c.pool).await.unwrap();
+    poll_again(&c);
+    assert_eq!(host.pass().await, 0);
+    assert_eq!(c.forge.merge_reads.load(Ordering::SeqCst), 0);
+    sqlx::query(
+        "UPDATE playbook_host_operations SET request=request - 'delivery_admission_started'
+                 WHERE command_name='pull_request.merge' AND subject_id=$1",
+    )
+    .bind(c.id.task_id.to_string())
+    .execute(&c.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms)
+                 VALUES($1,$2,'held','returns_exhausted',$3)",
+    )
+    .bind(c.id.report_id)
+    .bind(c.id.task_id)
+    .bind(NOW as i64)
+    .execute(&c.pool)
+    .await
+    .unwrap();
+    poll_again(&c);
+    assert_eq!(host.pass().await, 0);
+    assert_eq!(c.forge.merge_reads.load(Ordering::SeqCst), 0);
+    let reason: String =
+        sqlx::query_scalar("SELECT reason FROM delivery_decisions WHERE result_id=$1")
+            .bind(c.id.report_id)
+            .fetch_one(&c.pool)
+            .await
+            .unwrap();
+    assert_eq!(reason, "returns_exhausted");
+    assert_no_enqueue(&c).await;
+    assert!(c.env.holds_task().await);
+}
+
+#[path = "admission_holds/external_wait.rs"]
+mod external_wait;
+
+#[path = "admission_holds/diagnosis_retry.rs"]
+mod diagnosis_retry;

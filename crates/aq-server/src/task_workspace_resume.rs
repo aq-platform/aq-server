@@ -2,101 +2,71 @@
 //! A fresh admission re-evaluates the reviewed scope and worker capability.
 use crate::error::{AppError, db};
 use serde_json::Value;
-use sqlx::{PgConnection, PgPool, Row};
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 pub(crate) const HEADER: &str = "aq-workspace-expansion";
 pub(crate) const VERSION: &str = "1";
 pub(crate) const SERVER_UNSUPPORTED: &str = "workspace_expansion_server_unsupported";
-pub(crate) const UNSUPPORTED: &str = "workspace_expansion_worker_unsupported";
 pub(crate) const CHANGED: &str = "workspace_expansion_offer_scope_changed";
 pub(crate) const REQUESTED: &str = "workspace_expansion_requested";
 pub(crate) const CHECKPOINT: &str = "workspace_expansion_checkpoint_pending";
+pub(crate) use aq_playbook_domain::workspace_scope::UNSUPPORTED;
 #[cfg(feature = "project_environments")]
-pub(crate) const HOSTED_ENVIRONMENT: &str = "postgres17-canary@2";
+pub(crate) use aq_playbook_domain::workspace_scope::hosted_environment;
+#[derive(Clone)]
+pub(crate) struct Scope {
+    base: aq_playbook_domain::workspace_scope::Scope,
+    pub history: aq_delivery::git_grant::history::History,
+    pub extensions: crate::profiled_execution::git_grant::workspaces::extensions::Plan,
+}
+impl std::ops::Deref for Scope {
+    type Target = aq_playbook_domain::workspace_scope::Scope;
+    fn deref(&self) -> &Self::Target {
+        &self.base
+    }
+}
+impl std::ops::DerefMut for Scope {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.base
+    }
+}
+impl Scope {
+    pub(crate) fn blocker(&self, capable: bool) -> Option<&'static str> {
+        self.base
+            .blocker(capable)
+            .or_else(|| (self.extensions.has_resources() && !capable).then_some(UNSUPPORTED))
+    }
+    pub(crate) fn requires_workspace(&self) -> bool {
+        self.extensions.has_resources() || self.base.requires_workspace()
+    }
+}
+#[cfg(feature = "project_environments")]
+pub(crate) async fn hosted_definition_conflict(
+    state: &crate::AppState,
+    environment: &str,
+) -> Result<bool, AppError> {
+    aq_environments::hosted::hosted_definition_conflict(&state.store.pool, environment)
+        .await
+        .map_err(db)
+}
 #[cfg(feature = "project_environments")]
 pub(crate) async fn hosted_template_ready<'e>(
     executor: impl sqlx::PgExecutor<'e>,
     node: Uuid,
     boot: Uuid,
+    project: Uuid,
+    definition: &aq_admission::ArtifactRef,
 ) -> Result<bool, AppError> {
-    sqlx::query_scalar(
-        "SELECT EXISTS(
-            SELECT 1 FROM environment_ready r JOIN environment_versions v
-                ON r.digests ? v.template_digest
-            WHERE r.node_id=$1 AND r.boot_id=$2
-                AND v.environment_id||'@'||v.version=$3 AND v.provides ? 'postgres'
-        )",
-    )
-    .bind(node)
-    .bind(boot)
-    .bind(HOSTED_ENVIRONMENT)
-    .fetch_one(executor)
-    .await
-    .map_err(db)
-}
-
-async fn supported(connection: &mut PgConnection) -> Result<bool, AppError> {
-    sqlx::query_scalar("SELECT to_regclass('task_workspace_offer_fences') IS NOT NULL")
-        .fetch_one(connection)
+    aq_environments::hosted::hosted_template_ready(executor, node, boot, project, definition)
         .await
         .map_err(db)
 }
 
-#[derive(Clone)]
-pub(crate) struct Scope {
-    /// Durable requests, independent of worker availability.
-    pub evidence: Value,
-    blocker: Option<&'static str>,
-    requires_workspace: bool,
-    supported: bool,
-    pub(crate) read_only_git: bool,
-    /// Services the offer is sealed with (with project environments, every
-    /// requested one); frozen until the attempt ends.
-    services: Vec<String>,
-}
-
-impl Scope {
-    pub(crate) fn apply_project_defaults(
-        &mut self,
-        config: &aq_project_policy::ProjectConfig,
-        project: Uuid,
-        metadata: &Value,
-    ) {
-        if config.hosted_git_postgres_projects.contains(&project)
-            && metadata[aq_project_policy::USE_WORKSPACE_DEFAULTS].as_bool() != Some(false)
-        {
-            self.read_only_git = true;
-            self.requires_workspace = true;
-            if !self.services.iter().any(|service| service == "postgres") {
-                self.services.push("postgres".into());
-            }
-        }
-    }
-    pub(crate) fn blocker(&self, capable: bool) -> Option<&'static str> {
-        self.blocker.or_else(|| {
-            if self.requires_workspace() && !capable {
-                Some(UNSUPPORTED)
-            } else {
-                None
-            }
-        })
-    }
-
-    pub(crate) fn requires_workspace(&self) -> bool {
-        self.requires_workspace
-            && (self.blocker.is_some()
-                || self.read_only_git
-                || self.evidence["sources"]
-                    .as_array()
-                    .is_some_and(|s| !s.is_empty())
-                || !self.services.is_empty())
-    }
-
-    #[cfg(feature = "project_environments")]
-    pub(crate) fn service_needs(&self) -> &[String] {
-        &self.services
-    }
+async fn supported(connection: &mut PgConnection) -> Result<bool, AppError> {
+    aq_playbook_domain::workspace_scope::supported(connection)
+        .await
+        .map_err(db)
 }
 
 /// Index-only membership prefilter for one bounded Graph ready page.
@@ -190,13 +160,18 @@ pub(crate) async fn scope_at_poll(
     project: Uuid,
     task: Uuid,
 ) -> Result<Scope, AppError> {
-    #[cfg_attr(feature = "project_environments", allow(unused_mut))]
-    let mut scope = scope(
-        &mut *state.store.pool.acquire().await.map_err(db)?,
+    let mut connection = state.store.pool.acquire().await.map_err(db)?;
+    // Standing child sources never outlive their mapping, binding or share:
+    // revocation and rebinding apply before resume or the next assignment.
+    crate::profiled_execution::git_grant::workspaces::submodules::prune(
+        &mut connection,
         project,
         task,
     )
-    .await?;
+    .await
+    .map_err(db)?;
+    #[cfg_attr(feature = "project_environments", allow(unused_mut))]
+    let mut scope = scope(&mut connection, project, task).await?;
     // Without project environments no node can provide a service.
     #[cfg(not(feature = "project_environments"))]
     scope.services.clear();
@@ -213,7 +188,12 @@ pub(crate) async fn available_services(
     aq_environments::live_services(
         &state.store.pool,
         &catalog,
-        binding,
+        aq_environments::WorkerScope {
+            binding,
+            projects: &state.config.projects,
+            offline_after_secs: state.config.workers.offline_after_secs,
+            harnesses: None,
+        },
         (state.clock)().timestamp_millis(),
     )
     .await
@@ -259,75 +239,13 @@ pub(crate) async fn scope(
     project: Uuid,
     task: Uuid,
 ) -> Result<Scope, AppError> {
-    if !supported(connection).await? {
-        return Ok(Scope {
-            evidence: serde_json::json!({"sources":[],"services":[]}),
-            blocker: None,
-            requires_workspace: false,
-            supported: false,
-            read_only_git: false,
-            services: vec![],
-        });
-    }
-    let row = sqlx::query(
-        "WITH sources AS (
-             SELECT s.*, p.project_id IS NOT NULL
-                 AND p.binding->>'enabled'='true'
-                 AND p.revision=s.project_revision
-                 AND p.binding->>'repository_id'=s.repository_id::text
-                 AND p.binding->>'repository_binding_generation'=s.binding_generation::text
-                 AS current_binding
-             FROM task_workspace_sources s
-             LEFT JOIN project_execution_bindings p ON p.project_id=s.target_project_id
-             WHERE s.home_project_id=$1 AND s.task_id=$2
-         ), services AS (
-             SELECT service FROM task_workspace_services WHERE home_project_id=$1 AND task_id=$2
-         )
-         SELECT
-             jsonb_build_object('sources',COALESCE((
-                 SELECT jsonb_agg(to_jsonb(s)-'current_binding' ORDER BY s.target_project_id)
-                 FROM sources s WHERE s.state='approved'
-             ),'[]'::jsonb),'services',COALESCE((
-                 SELECT jsonb_agg(service ORDER BY service) FROM services
-             ),'[]'::jsonb)) AS evidence,
-             EXISTS(SELECT 1 FROM task_workspace_creations
-                    WHERE home_project_id=$1 AND task_id=$2) AS creation_pending,
-             EXISTS(SELECT 1 FROM sources WHERE state='denied') AS denied,
-             EXISTS(SELECT 1 FROM sources WHERE state='pending') AS pending,
-             EXISTS(SELECT 1 FROM sources WHERE state='approved' AND current_binding IS NOT TRUE) AS stale,
-             EXISTS(SELECT 1 FROM sources) OR EXISTS(SELECT 1 FROM services) AS required",
-    )
-    .bind(project)
-    .bind(task)
-    .fetch_one(connection)
-    .await
-    .map_err(db)?;
-    let evidence: Value = row.get("evidence");
-    let services = evidence["services"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(str::to_owned)
-        .collect();
+    let base = aq_playbook_domain::workspace_scope::scope(connection, project, task)
+        .await
+        .map_err(db)?;
     Ok(Scope {
-        evidence,
-        services,
-        blocker: match (
-            row.get("creation_pending"),
-            row.get("denied"),
-            row.get("pending"),
-            row.get("stale"),
-        ) {
-            (true, _, _, _) => Some("workspace_creation_pending"),
-            (_, true, _, _) => Some("workspace_expansion_approval_denied"),
-            (_, _, true, _) => Some("workspace_expansion_approval_pending"),
-            (_, _, _, true) => Some("workspace_expansion_binding_stale"),
-            _ => None,
-        },
-        requires_workspace: row.get("required"),
-        supported: true,
-        read_only_git: false,
+        base,
+        history: Default::default(),
+        extensions: Default::default(),
     })
 }
 
@@ -336,18 +254,26 @@ pub(crate) async fn freeze(
     attempt: Uuid,
     mut scope: Scope,
 ) -> Result<(), AppError> {
-    if scope.requires_workspace {
+    if scope.requires_workspace || scope.extensions.needs_fence() {
         if scope.read_only_git {
-            use aq_project_policy::workspace::{Requirement, Service};
             scope.evidence["read_only_git"] = Value::Bool(true);
+            scope.evidence["home_history"] =
+                serde_json::to_value(&scope.history).map_err(|_| AppError::Internal)?;
+        }
+        if scope.hosted_postgres {
+            use aq_project_policy::workspace::{Requirement, Service};
             scope.evidence["task_needs"] = serde_json::json!([Requirement::Service {
                 service: Service::Postgres,
             }]);
         }
         scope.evidence["available_services"] = serde_json::json!(scope.services);
+        if scope.extensions.needs_fence() {
+            scope.evidence["source_extensions"] =
+                serde_json::to_value(&scope.extensions).map_err(|_| AppError::Internal)?;
+        }
         sqlx::query("INSERT INTO task_workspace_offer_fences(attempt_id,scope) VALUES($1,$2)")
             .bind(attempt)
-            .bind(scope.evidence)
+            .bind(&scope.evidence)
             .execute(connection)
             .await
             .map_err(db)?;
@@ -361,6 +287,7 @@ pub(crate) async fn still_current(
     task: Uuid,
     attempt: Uuid,
     capable: bool,
+    supports_history: bool,
 ) -> Result<Option<&'static str>, AppError> {
     let mut current = scope(connection, project, task).await?;
     if !current.supported {
@@ -379,7 +306,19 @@ pub(crate) async fn still_current(
         }
         current.read_only_git = frozen.remove("read_only_git") == Some(Value::Bool(true));
         current.requires_workspace |= current.read_only_git;
+        if let Some(history) = frozen.remove("home_history")
+            && !supports_history
+            && (!frozen.contains_key("task_needs")
+                || history["branches"]
+                    .as_object()
+                    .is_some_and(|pins| !pins.is_empty()))
+        {
+            return Ok(Some("git_history_unsupported"));
+        }
         frozen.remove("task_needs");
+        if let Some(plan) = frozen.remove("source_extensions") {
+            current.extensions = serde_json::from_value(plan).map_err(|_| AppError::Internal)?;
+        }
     }
     if let Some(blocker) = current.blocker(capable) {
         return Ok(Some(blocker));
@@ -398,7 +337,7 @@ pub(crate) async fn fence_start(
     task: Uuid,
     attempt: Uuid,
 ) -> Result<(), AppError> {
-    match still_current(connection, project, task, attempt, true).await? {
+    match still_current(connection, project, task, attempt, true, true).await? {
         Some(reason) => Err(AppError::Conflict(reason.into())),
         None => Ok(()),
     }

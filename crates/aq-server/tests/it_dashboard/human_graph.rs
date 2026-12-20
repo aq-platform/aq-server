@@ -1,4 +1,5 @@
 //! Actual independent pinned Graph service + PostgreSQL, never browser mocks.
+mod cross_project;
 use crate::common;
 use aq_server::{
     agent_access::{AgentAccessConfig, Runtime, human},
@@ -24,6 +25,8 @@ use std::{
 };
 use tower::ServiceExt;
 use uuid::Uuid;
+
+mod labels;
 
 const OWNER: &str = "owner@localhost";
 /// The service token of the pinned Graph fixture.
@@ -335,6 +338,8 @@ async fn spawn_graph(
             &workspace.to_string(),
             "--bootstrap-token-file",
             token_path.to_str().unwrap(),
+            "--bootstrap-actor",
+            "aq-server",
             "--pool-size",
             "2",
         ])

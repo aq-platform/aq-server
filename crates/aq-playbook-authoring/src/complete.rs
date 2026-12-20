@@ -5,14 +5,18 @@
 //! restart: [`tick`] finds what is unfinished.
 use crate::{
     Ended, Error, Finished, Result, Run, Server, SourceKind, SourceRecord, facts_digest, finish,
-    in_flight, now_ms, record_digest, request, requested, running, running_for_task, runs,
-    source_digest, store, stranded, task_for,
+    in_flight, now_ms, request, running, running_for_task, runs, source_digest, store, stranded,
+    task_for,
 };
+#[cfg(feature = "scoped_playbooks")]
+pub mod defaults;
 mod family;
 mod saving;
 use aq_internal_work::{Outcome, Reason, store as internal};
 use aq_playbooks_model::Artifact;
 use aq_playbooks_simulation::cases::{Outcome as Authored, quote};
+#[cfg(feature = "delivery_enrollment")]
+pub use saving::enrollment;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use std::time::Duration;
@@ -46,11 +50,21 @@ async fn fail(pool: &PgPool, run: i64, status: Ended, owner: &str) -> Result<boo
 /// is now, and submits its internal task. `None` when nothing the agent would
 /// see changed since the active playbook was authored.
 pub async fn author<S: Server>(s: &S, source: &str) -> Result<Option<i64>> {
+    author_by(s, source, None).await
+}
+
+pub(crate) async fn author_by<S: Server>(
+    s: &S,
+    source: &str,
+    by: Option<&Value>,
+) -> Result<Option<i64>> {
     let pool: &PgPool = s.as_ref();
     store::require_parent(pool, source).await?;
     let record = (store::get(pool, source).await?).ok_or_else(|| not_found(source))?;
-    s.ensure_grant(source, &record.capabilities).await?;
-    let Some(run) = requested(s, source).await? else {
+    if !cfg!(feature = "scoped_playbooks") {
+        s.ensure_grant(source, &record.capabilities).await?;
+    }
+    let Some(run) = runs::requested_by(s, source, None, by).await? else {
         return Ok(None);
     };
     submit_run(s, run).await?;
@@ -62,6 +76,8 @@ struct Now {
     record: SourceRecord,
     markdown: String,
     facts: std::collections::BTreeMap<String, Value>,
+    owner_tests: Vec<crate::owner_tests::OwnerTest>,
+    owner_tests_revision: i64,
 }
 
 impl Now {
@@ -74,12 +90,26 @@ impl Now {
             record,
             markdown,
             facts,
+            owner_tests: crate::owner_tests::list(pool, source).await?,
+            owner_tests_revision: crate::owner_tests::revision(pool, source).await?,
         })
+    }
+
+    // Select the runtime contracts only after the saved source digest
+    // check. The workspace and the server's independent reseal must agree.
+    #[cfg(feature = "scoped_playbooks")]
+    fn for_catalog(mut self, catalog: &crate::model::Registry) -> Result<Self> {
+        crate::library::apply_catalog(&mut self.record, catalog)?;
+        Ok(self)
     }
 
     fn document_is(&self, run: &Run) -> bool {
         source_digest(&self.markdown) == run.source_digest
-            && record_digest(&self.record) == run.record_digest
+            && crate::owner_tests::record_digest(
+                &self.record,
+                &self.owner_tests,
+                self.owner_tests_revision,
+            ) == run.record_digest
     }
 
     fn facts_are(&self, run: &Run) -> bool {
@@ -150,6 +180,8 @@ async fn submit_workspace<S: Server>(s: &S, run: &Run, now: Now) -> Result<()> {
     let pool: &PgPool = s.as_ref();
     let previous = previous(pool, &run.source_id).await?;
     let catalog = s.catalog(&now.record)?;
+    #[cfg(feature = "scoped_playbooks")]
+    let now = now.for_catalog(&catalog)?;
     let callables = crate::calls::callables(s, &now.record).await?;
     let files = request::workspace_files_with_callables(
         &now.record,
@@ -177,6 +209,7 @@ async fn submit_workspace<S: Server>(s: &S, run: &Run, now: Now) -> Result<()> {
             request::write_previous(&mut files, &path, &format!("{path}/artifact.json"), &child)?;
         }
     }
+    crate::owner_tests::write_workspace(&mut files, &now.owner_tests)?;
     let Some(task) = task_for(pool, run.id).await? else {
         return Ok(());
     };
@@ -323,6 +356,9 @@ fn refusal(status: Ended, owner: &str) -> Finished {
 }
 
 async fn prune<S: Server>(s: &S, source: &str) -> Result<()> {
+    if cfg!(feature = "scoped_playbooks") {
+        return Ok(());
+    }
     let keep = s.config().await?.keep_finished_runs;
     runs::prune(s.as_ref(), source, keep).await?;
     Ok(())
@@ -383,6 +419,11 @@ pub(crate) async fn restore(
     .await
 }
 
+/// The machine bridge also holds this credential lock. Retain its share until
+/// the source commit if the HTTP future drops during an authorized restore.
+#[cfg(feature = "scoped_playbooks")]
+pub(crate) type Admission = std::sync::Arc<sqlx::Transaction<'static, sqlx::Postgres>>;
+
 enum Selection<'a> {
     Rollback,
     Latest {
@@ -390,12 +431,17 @@ enum Selection<'a> {
         expected_artifact: &'a str,
     },
     #[cfg(feature = "scoped_playbooks")]
-    Compile(i64),
+    Compile(i64, Value, Option<Admission>),
 }
 
 async fn switch(s: &impl Server, source: &str, selection: Selection<'_>) -> Result<()> {
+    #[cfg(feature = "scoped_playbooks")]
+    let restore_description = match &selection {
+        Selection::Compile(_, by, guard) => Some((by.clone(), guard.clone())),
+        _ => None,
+    };
     let pool: &PgPool = s.as_ref();
-    let (_gate, mut tx) = crate::calls::lock(pool).await?;
+    let (gate, mut tx) = crate::calls::lock(pool).await?;
     store::require_parent(&mut *tx, source).await?;
     sqlx::query("SELECT 1 FROM playbook_sources WHERE id=$1 FOR UPDATE")
         .bind(source)
@@ -416,6 +462,12 @@ async fn switch(s: &impl Server, source: &str, selection: Selection<'_>) -> Resu
                 expected_artifact,
                 &source_digest(&markdown),
                 &facts_digest(&facts),
+                // Owner tests are authoring inputs: restore only onto the same set.
+                &crate::owner_tests::record_digest(
+                    &record,
+                    &crate::owner_tests::list(pool, source).await?,
+                    crate::owner_tests::revision(pool, source).await?,
+                ),
             )
             .await?;
             (run, artifact)
@@ -429,7 +481,7 @@ async fn switch(s: &impl Server, source: &str, selection: Selection<'_>) -> Resu
             (target, artifact)
         }
         #[cfg(feature = "scoped_playbooks")]
-        Selection::Compile(selected) => {
+        Selection::Compile(selected, _, _) => {
             let row: Option<sqlx::types::Json<Value>> = sqlx::query_scalar(
                 "SELECT artifact FROM playbook_authoring_runs WHERE source_id=$1 AND id=$2 AND status='saved' AND parent_run_id IS NULL FOR UPDATE"
             ).bind(source).bind(selected).fetch_optional(&mut *tx).await?;
@@ -444,10 +496,49 @@ async fn switch(s: &impl Server, source: &str, selection: Selection<'_>) -> Resu
         crate::calls::verify_callers(&artifact, &callers)
             .map_err(|refused| Error::Conflict(refused.owner))?;
     }
-    s.ensure_grant(source, &record.capabilities).await?;
+    if !cfg!(feature = "scoped_playbooks") {
+        s.ensure_grant(source, &record.capabilities).await?;
+    }
     let children = family::bindings(&mut *tx, source).await?;
     if children.is_empty() {
         s.install(&artifact).await?;
+    }
+    // Authorization, selection and locking stay cancellable. Once the
+    // owner can commit, retain the same transaction and admission fences
+    // even if HTTP stops waiting. The gate limits continuations to one.
+    let s = s.clone();
+    let finish = async move {
+        let _guard = gate;
+        publish_switch(
+            &s,
+            tx,
+            record,
+            target,
+            artifact,
+            children,
+            #[cfg(feature = "scoped_playbooks")]
+            restore_description,
+        )
+        .await
+    };
+    #[cfg(not(feature = "scoped_playbooks"))]
+    return finish.await;
+    // One default engine deadline (60.5s), plus projection and commit.
+    #[cfg(feature = "scoped_playbooks")]
+    finish_switch(finish, Duration::from_secs(75)).await
+}
+
+async fn publish_switch(
+    s: &impl Server,
+    mut tx: sqlx::Transaction<'static, sqlx::Postgres>,
+    record: SourceRecord,
+    target: i64,
+    artifact: Artifact,
+    children: Vec<String>,
+    #[cfg(feature = "scoped_playbooks")] restore_description: Option<(Value, Option<Admission>)>,
+) -> Result<()> {
+    let source = record.id.as_str();
+    if children.is_empty() {
         s.activate(source, &record.binding, &artifact.digest)
             .await?;
     } else {
@@ -483,8 +574,57 @@ async fn switch(s: &impl Server, source: &str, selection: Selection<'_>) -> Resu
     if !children.is_empty() {
         family::publish(s, &mut *tx, &record, target, artifact, children).await?;
     }
+    #[cfg(feature = "scoped_playbooks")]
+    if let Some((by, _)) = &restore_description {
+        sqlx::query(
+        "UPDATE playbook_sources s SET description_markdown=COALESCE(r.markdown,r.description,''),
+         revision=s.revision+1,updated_at_ms=$3 FROM playbook_authoring_runs r
+         WHERE s.id=$1 AND r.id=$2",
+    )
+    .bind(source)
+    .bind(target)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+        crate::library::supervision::edited(&mut tx, source, by, now).await?;
+    }
     tx.commit().await?;
     Ok(())
+}
+
+#[cfg(feature = "scoped_playbooks")]
+async fn finish_switch(
+    finish: impl Future<Output = Result<()>> + Send + 'static,
+    limit: Duration,
+) -> Result<()> {
+    let unknown =
+        || Error::Host("Playbook switch interrupted. Check the active run before retrying.".into());
+    tokio::spawn(async move {
+        let result = tokio::time::timeout(limit, finish)
+            .await
+            .unwrap_or_else(|_| Err(unknown()));
+        if let Err(ref error) = result {
+            tracing::warn!(%error, "playbook switch did not finish");
+        }
+        result
+    })
+    .await
+    .map_err(|_| unknown())?
+}
+
+#[cfg(all(test, feature = "scoped_playbooks"))]
+#[tokio::test]
+async fn stalled_switch_stops_at_its_own_deadline() {
+    let gate = tokio::sync::Mutex::new(());
+    let gate = std::sync::Arc::new(gate);
+    let guard = gate.clone().lock_owned().await;
+    let stalled = async move {
+        let _guard = guard;
+        std::future::pending().await
+    };
+    let result = finish_switch(stalled, Duration::ZERO).await;
+    assert!(matches!(result, Err(Error::Host(_))));
+    assert!(gate.try_lock().is_ok());
 }
 
 /// Deletes a registered source: its grant is revoked, so its playbook can do
@@ -552,7 +692,9 @@ async fn reinstall_set(
     let record = store::get(s.as_ref(), source)
         .await?
         .ok_or_else(|| not_found(source))?;
-    s.ensure_grant(source, &record.capabilities).await?;
+    if !cfg!(feature = "scoped_playbooks") {
+        s.ensure_grant(source, &record.capabilities).await?;
+    }
     let artifact = serde_json::from_value(artifact.clone()).map_err(|_| Error::Corrupt)?;
     family::publish(s, s.as_ref(), &record, run, artifact, children).await
 }
@@ -561,7 +703,9 @@ async fn reinstall<S: Server>(s: &S, source: &str, binding: &str, artifact: &Val
     let artifact: Artifact =
         serde_json::from_value(artifact.clone()).map_err(|_| Error::Corrupt)?;
     let record = (store::get(s.as_ref(), source).await?).ok_or_else(|| not_found(source))?;
-    s.ensure_grant(source, &record.capabilities).await?;
+    if !cfg!(feature = "scoped_playbooks") {
+        s.ensure_grant(source, &record.capabilities).await?;
+    }
     s.install(&artifact).await?;
     s.activate(source, binding, &artifact.digest).await
 }
@@ -583,6 +727,8 @@ pub async fn tick<S: Server>(s: &S) -> Result<usize> {
             tracing::warn!(source = %run.source_id, run = run.id, error = %e, "authoring run not advanced");
         }
     }
+    #[cfg(feature = "scoped_playbooks")]
+    crate::library::supervision::deliver(s).await?;
     deploy_pending(s).await?;
     Ok(runs.len())
 }
@@ -676,7 +822,12 @@ pub async fn author_missed<S: Server>(s: &S, source: &str) -> Result<Option<i64>
     let same = newest.is_some_and(|(document, facts, record)| {
         document == source_digest(&now.markdown)
             && facts == facts_digest(&now.facts)
-            && record == record_digest(&now.record)
+            && record
+                == crate::owner_tests::record_digest(
+                    &now.record,
+                    &now.owner_tests,
+                    now.owner_tests_revision,
+                )
     });
     match same {
         true => Ok(None),
@@ -724,7 +875,25 @@ pub async fn serve<S: Server>(s: S, mut stop: tokio::sync::watch::Receiver<bool>
 
 #[cfg(feature = "scoped_playbooks")]
 pub async fn restore_compile<S: Server>(s: &S, source: &str, selected: i64) -> Result<()> {
-    switch(s, source, Selection::Compile(selected)).await
+    restore_by(
+        s,
+        source,
+        selected,
+        json!({"kind":"agent","name":"AQ"}),
+        None,
+    )
+    .await
+}
+
+#[cfg(feature = "scoped_playbooks")]
+pub(crate) async fn restore_by<S: Server>(
+    s: &S,
+    source: &str,
+    selected: i64,
+    by: Value,
+    guard: Option<Admission>,
+) -> Result<()> {
+    switch(s, source, Selection::Compile(selected, by, guard)).await
 }
 
 #[cfg(feature = "scoped_playbooks")]

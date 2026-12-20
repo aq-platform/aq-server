@@ -24,8 +24,11 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 mod hold_observation;
+mod label_durations;
+mod labels;
 mod list_states;
 mod offer_waits;
+mod routing_decisions;
 
 #[derive(Clone, Default)]
 struct Graph {
@@ -37,6 +40,8 @@ struct Graph {
     cursors: Arc<Mutex<Vec<Option<String>>>>,
     /// A first history page served instead of the synthetic one.
     history: Arc<Mutex<Option<Value>>>,
+    /// Whole history pages by task, served before `history`.
+    histories: Arc<Mutex<HashMap<Uuid, Value>>>,
     revisions: Arc<Mutex<HashMap<u64, Value>>>,
     /// Graph's blocker aggregate per task; a task without one answers 404.
     readiness: Arc<Mutex<HashMap<Uuid, Value>>>,
@@ -91,10 +96,14 @@ async fn list_nodes(State(g): State<Graph>, Query(q): Query<HashMap<String, Stri
 }
 async fn read_history(
     State(g): State<Graph>,
+    Path((_, id)): Path<(Uuid, Uuid)>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let cursor = q.get("cursor").cloned();
     g.cursors.lock().unwrap().push(cursor.clone());
+    if let Some(page) = g.histories.lock().unwrap().get(&id) {
+        return reply(200, page);
+    }
     if let Some(page) = g.history.lock().unwrap().clone() {
         return reply(200, &page);
     }
@@ -231,6 +240,13 @@ impl Drop for Fixture {
     }
 }
 fn fake_graph(graph: &Graph) -> Router {
+    graph_routes(graph).merge(
+        Router::new()
+            .route("/v1/task-list", axum::routing::post(list_states::task_list))
+            .with_state(graph.clone()),
+    )
+}
+fn graph_routes(graph: &Graph) -> Router {
     Router::new()
         .route("/v1/workspaces/{w}/nodes", get(list_nodes))
         .route("/v1/workspaces/{w}/nodes/{id}", get(read_node))
@@ -240,7 +256,6 @@ fn fake_graph(graph: &Graph) -> Router {
             get(read_readiness),
         )
         .route("/v1/workspaces/{w}/nodes/{id}/tree", get(read_tree))
-        .route("/v1/task-list", axum::routing::post(list_states::task_list))
         .route("/v1/workspaces/{w}/nodes/{id}/history", get(read_history))
         .route(
             "/v1/workspaces/{w}/nodes/{id}/revisions/{n}",
@@ -1188,6 +1203,7 @@ async fn work_read_reports_waiting_then_routed() {
         json!({"state":"routed","since_ms":1790000000000_i64,"route":{"class":"standard-high",
             "harnesses":["codex"],"providers":["openai"],"prefer":[],"lane":"backend",
             "prefer_providers":["openai"],"prefer_harnesses":["codex"],
+            "sequence":1,"required_harnesses":["codex"],"required_providers":["openai"],
             "provider_intent":"any","source":"owner","policy_digest":null}})
     );
     swarm_ceiling_holds_a_routed_task_until_it_expires(&x, id).await;
@@ -1302,6 +1318,8 @@ async fn routes_history_lists_reasons_newest_first() {
     effective["provider_intent"] = json!("any");
     effective["prefer_providers"] = json!([]);
     effective["prefer_harnesses"] = json!(["codex"]);
+    effective["required_harnesses"] = json!([]);
+    effective["required_providers"] = json!([]);
     assert_eq!(
         body,
         json!({"items":[{"sequence":2,"at_ms":2000,"route":null},

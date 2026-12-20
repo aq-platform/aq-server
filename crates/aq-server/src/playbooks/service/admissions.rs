@@ -12,7 +12,7 @@ impl Service {
         request: PrepareRequest,
         project: Uuid,
     ) -> Result<AdmissionStatus> {
-        self.prepare_with_origin(actor, request, project, None)
+        self.prepare_with_origin(actor, request, project, None, None)
             .await
     }
     pub(in crate::playbooks) async fn prepare_with_origin(
@@ -21,6 +21,7 @@ impl Service {
         request: PrepareRequest,
         project: Uuid,
         origin: Option<(Uuid, i64)>,
+        manual_digest: Option<&str>,
     ) -> Result<AdmissionStatus> {
         if cfg!(feature = "scoped_playbooks") {
             self.inspection_namespace(Some(project)).await?;
@@ -36,6 +37,10 @@ impl Service {
             &request.request_id.to_string(),
         )?
         .to_string();
+        let key = match manual_digest {
+            Some(digest) => format!("{key}/manual/{digest}"),
+            None => key,
+        };
         let key = if cfg!(feature = "scoped_playbooks") {
             format!("{key}/project/{project}")
         } else {
@@ -51,13 +56,24 @@ impl Service {
             )
             .await?;
         let binding = request.binding.clone();
+        let mut authority =
+            self.grant_authority(request.grant_id, request.grant_revision, &scope)?;
+        if manual_digest.is_some()
+            || (cfg!(feature = "scoped_playbooks")
+                && binding.starts_with(&format!("project.{project}.")))
+        {
+            if scope.project_id != project {
+                return Err(Error::Forbidden);
+            }
+            authority.scope = format!("project:{project}");
+        }
         let engine_request = aq_playbook_host::runner::KeyedAdmissionRequest {
             key: key.clone(),
             binding: request.binding,
             expected_activation_revision: request.expected_activation_revision,
             entry: request.entry,
             input: request.input,
-            authority: self.grant_authority(request.grant_id, request.grant_revision, &scope)?,
+            authority,
         };
         let EncodedAdmission { bytes, digest } = EncodedAdmission::new(&engine_request)?;
         let retained=sqlx::query("SELECT request_digest,status,receipt,started_by_task,run_depth FROM playbook_admissions WHERE namespace_id=$1 AND generation=$2 AND request_id=$3").bind(self.namespace.namespace_id).bind(self.namespace.generation).bind(request.request_id).fetch_optional(&mut *tx).await?;
@@ -128,7 +144,14 @@ impl Service {
         if !digest_matches || request.key != key {
             return Err(Error::Conflict);
         }
-        if request.authority != self.grant_authority(grant_id, revision, &scope)? {
+        let mut expected = self.grant_authority(grant_id, revision, &scope)?;
+        if key.contains("/manual/") || request.authority.scope.starts_with("project:") {
+            if !key.ends_with(&format!("/project/{}", scope.project_id)) {
+                return Err(Error::Conflict);
+            }
+            expected.scope = format!("project:{}", scope.project_id);
+        }
+        if request.authority != expected {
             return Err(Error::Conflict);
         }
         let receipt: Option<Value> = row.get("receipt");

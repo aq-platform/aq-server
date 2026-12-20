@@ -264,3 +264,69 @@ fn an_overdue_launch_is_a_waiting_reason_naming_its_node() {
     );
     assert!(overdue[0].remedy.is_some());
 }
+
+#[test]
+fn disk_hold_explains_the_worker_threshold_and_clears_with_admission() {
+    let mut n = node(
+        (1, "desktop"),
+        WorkerHealth::Online,
+        (Some(8), 0),
+        vec![IneligibleReason::SandboxAdmissionDeferred],
+    );
+    n.sandbox_admission = Some(SandboxAdmission {
+        code: "sandbox_disk_headroom_unavailable".into(),
+        since: crate::timestamp(NOW).unwrap(),
+        available_bytes: Some(28_117_749_760),
+        required_bytes: Some(32 << 30),
+    });
+    let s = assemble(input(vec![n.clone()])).unwrap();
+    let m = &s.machines[0];
+    assert_eq!(m.state, MachineState::Holding);
+    for reason in [&m.holding[0], &m.nodes[0].holding[0]] {
+        assert_eq!(reason.code, HoldCode::SandboxAdmissionDeferred);
+        assert_eq!(
+            reason.message,
+            "Low disk space · 26.1 GiB free · 32 GiB required"
+        );
+        assert_eq!(
+            reason.remedy.as_deref(),
+            Some("Free space on the sandbox disk. AQ resumes automatically.")
+        );
+    }
+    n.eligibility.reasons.clear();
+    n.eligibility.state = EligibilityState::Eligible;
+    n.sandbox_admission = None;
+    let s = assemble(input(vec![n])).unwrap();
+    assert!(s.machines[0].holding.is_empty());
+    assert_eq!(s.machines[0].state, MachineState::Online);
+}
+
+#[test]
+fn sandbox_reasons_preserve_small_shortfalls_and_distinguish_connectivity() {
+    let disk = sandbox_hold(
+        "native_journal_disk_headroom_unavailable",
+        Some((32 << 30) - 1),
+        Some(32 << 30),
+    );
+    assert_eq!(
+        disk.message,
+        "Low disk space · 31.9 GiB free · 32 GiB required"
+    );
+    assert!(disk.remedy.unwrap().contains("journal"));
+    assert_eq!(
+        sandbox_hold("sandbox_disk_headroom_unavailable", None, None).message,
+        "Low disk space"
+    );
+    assert_eq!(
+        sandbox_hold("sandbox_daemon_unavailable", None, None).message,
+        "Sandbox service unavailable"
+    );
+    assert_eq!(
+        sandbox_hold("server_transport_degraded", None, None).message,
+        "Unstable server connection"
+    );
+    assert_eq!(
+        sandbox_hold("unknown_code", None, None).message,
+        hold(HoldCode::SandboxAdmissionDeferred).message
+    );
+}

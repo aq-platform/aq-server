@@ -147,6 +147,9 @@ impl Gate {
     }
 }
 impl Probe for Gate {
+    fn supports_catalog(&self) -> bool {
+        true
+    }
     fn query(
         &self,
         store: &MemoryStorage,
@@ -243,9 +246,9 @@ async fn dropping_last_handle_never_joins_stalled_owner_on_async_thread() {
         Err(Error::Unknown)
     ));
     assert!(gate.entered.load(Ordering::Acquire));
-    let started = std::time::Instant::now();
+    // The gate opens only after the drop: a drop that joined the stalled
+    // owner would never return.
     drop(owner);
-    assert!(started.elapsed() < Duration::from_millis(100));
     // The held call is still real. Release it explicitly for deterministic cleanup.
     gate.release();
 }
@@ -569,5 +572,59 @@ async fn scoped_run_output_survives_engine_settlement_in_history() {
     assert_eq!(page["items"][0]["status"], "completed");
     assert_eq!(page["items"][0]["outcome"], "ok");
     assert_eq!(page["items"][0]["output"], "finished");
+    owner.call(Request::Stop, DEADLINE).await.unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn bounded_drive_yields_between_transitions_for_queued_inspection() {
+    use aq_playbook_host::runner::{CatalogKind, CatalogQuery};
+    let gate = Gate::default();
+    let backend = Observed {
+        inner: MemoryStorage::default(),
+        probe: gate.clone(),
+    };
+    let owner = Owner::start("yield".into(), HostLimits::default(), move || Ok(backend))
+        .await
+        .unwrap();
+    install(&owner).await;
+    owner
+        .call(
+            Request::Admit {
+                binding: "test".into(),
+                entry: "main".into(),
+                input: serde_json::Value::Null,
+                authority: common::authority(),
+                now_ms: 1,
+            },
+            DEADLINE,
+        )
+        .await
+        .unwrap();
+    let drive = || {
+        owner.call(
+            Request::Drive {
+                now_ms: 2,
+                transitions: 8,
+                budget_ms: 15_000,
+            },
+            DEADLINE,
+        )
+    };
+    let blocked = start_blocked_query(&owner, &gate).await;
+    // Poll in order before releasing storage so the inspection is queued
+    // behind the drive, regardless of thread scheduling.
+    let (first, catalog, ()) = tokio::join!(biased;
+        drive(),
+        owner.inspect_catalog(CatalogQuery::first(CatalogKind::Activations, 25), DEADLINE),
+        async { gate.release() },
+    );
+    blocked.await.unwrap().unwrap();
+    let first = first.unwrap();
+    assert_eq!(first["transitions"], 1);
+    assert_eq!(first["more"], true);
+    assert_eq!(catalog.unwrap().items.len(), 1);
+    let rest = drive().await.unwrap();
+    assert_eq!(rest["transitions"], 1);
+    assert_eq!(rest["more"], false);
     owner.call(Request::Stop, DEADLINE).await.unwrap();
 }

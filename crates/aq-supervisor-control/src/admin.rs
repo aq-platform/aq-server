@@ -22,8 +22,36 @@ fn under(path: &str, document: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
+/// Library handlers validate the authenticated actor against the stored scope.
+/// Only these explicit routes are exposed to a project supervisor.
+pub(crate) fn library(path: &str) -> bool {
+    if !cfg!(feature = "scoped_playbooks") {
+        return false;
+    }
+    let Some(rest) = path.strip_prefix("/api/playbooks/library") else {
+        return false;
+    };
+    if matches!(rest, "" | "/") {
+        return true;
+    }
+    let Some(item) = rest.strip_prefix('/') else {
+        return false;
+    };
+    let mut parts = item.split('/');
+    if parts.next().is_none_or(str::is_empty) {
+        return false;
+    }
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (None | Some("description" | "graph" | "compiles"), None, None, None) => true,
+        (Some("compiles"), Some(run), Some("answer" | "restore" | "description"), None) => {
+            !run.is_empty()
+        }
+        _ => false,
+    }
+}
+
 fn forwarded(path: &str) -> bool {
-    path.starts_with(RUNS) || under(path, SOURCES)
+    path.starts_with(RUNS) || under(path, SOURCES) || library(path)
 }
 
 /// Any other path is 404 before authentication or the inner handler.
@@ -34,7 +62,9 @@ pub async fn gate(State(auth): State<Auth>, mut request: Request, next: Next) ->
     }
     let allowed = match *request.method() {
         Method::GET | Method::HEAD | Method::POST => true,
-        Method::PUT | Method::DELETE => under(request.uri().path(), SOURCES),
+        Method::PUT | Method::DELETE => {
+            under(request.uri().path(), SOURCES) || library(request.uri().path())
+        }
         _ => false,
     };
     if !allowed {
@@ -49,17 +79,26 @@ pub async fn gate(State(auth): State<Auth>, mut request: Request, next: Next) ->
         Err(e) => return e.into_response(),
     };
     let path = request.uri().path();
-    if permit.project.is_some()
+    if (permit.project.is_some() || cfg!(feature = "scoped_playbooks"))
         && under(path, SOURCES)
         && !matches!(*request.method(), Method::GET | Method::HEAD)
     {
-        return Error(StatusCode::FORBIDDEN, "Global supervisor required").into_response();
+        let reason = if cfg!(feature = "scoped_playbooks") {
+            "Use the scoped playbook library"
+        } else {
+            "Global supervisor required"
+        };
+        return Error(StatusCode::FORBIDDEN, reason).into_response();
     }
     request.extensions_mut().insert(permit.owner);
     request.extensions_mut().insert(permit.supervisor);
+    let guard = std::sync::Arc::new(permit.guard);
+    if cfg!(feature = "scoped_playbooks") && library(request.uri().path()) {
+        request.extensions_mut().insert(guard.clone());
+    }
     let response = next.run(request).await;
     // Held through the handler, as for reads: the credential stays live for the write.
-    drop(permit.guard);
+    drop(guard);
     response
 }
 
@@ -74,4 +113,39 @@ pub fn routes<S: Clone + Send + Sync + 'static>(
         "/v1/supervisor/admin",
         routes.layer(axum::middleware::from_fn_with_state(auth, gate)),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn scoped_library_routes_do_not_open_other_admin_paths() {
+        let enabled = cfg!(feature = "scoped_playbooks");
+        for suffix in [
+            "",
+            "/",
+            "/id",
+            "/id/description",
+            "/id/graph",
+            "/id/compiles",
+            "/id/compiles/2/answer",
+            "/id/compiles/2/restore",
+            "/id/compiles/2/description",
+        ] {
+            assert_eq!(
+                super::forwarded(&format!("/api/playbooks/library{suffix}")),
+                enabled,
+                "{suffix}"
+            );
+        }
+        for path in [
+            "/api/playbooks",
+            "/api/playbooks/libraryish",
+            "/api/playbooks/library/id/other",
+            "/api/playbooks/library/id/compiles/2/answer/other",
+            "/api/playbooks/inspection",
+            "/api/settings",
+        ] {
+            assert!(!super::forwarded(path), "{path}");
+        }
+    }
 }

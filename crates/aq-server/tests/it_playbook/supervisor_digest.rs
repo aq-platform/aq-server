@@ -146,6 +146,8 @@ fn worker_scope() -> WorkerScope<'static> {
     static PROJECTS: std::sync::LazyLock<aq_project_policy::ProjectConfig> =
         std::sync::LazyLock::new(Default::default);
     WorkerScope {
+        #[cfg(feature = "project_environments")]
+        boot: None,
         projects: &PROJECTS,
         offline_after_secs: 60,
     }
@@ -286,6 +288,76 @@ async fn digest_wake(
     (digest, body)
 }
 
+async fn acknowledge(pool: &PgPool, conversation: Uuid, sent: i64) {
+    sqlx::query("INSERT INTO supervisor_inbox_receipts(message_id,disposition,acknowledged_at_ms)
+        SELECT message_id,'read',$2+1 FROM supervisor_digests WHERE conversation_id=$1 AND composed_at_ms=$2")
+        .bind(conversation).bind(sent).execute(pool).await.unwrap();
+}
+
+#[tokio::test]
+async fn global_follows_up_only_after_escalation_and_receipt() {
+    use aq_stall_ladder::followthrough::{Ledger, Observation, Outcome, Policy, holds, step};
+    let db = TestDb::create().await;
+    let _store = db.store().await;
+    let pool = db.pool().await;
+    let (project, local) = supervised(&pool).await;
+    let global = enable_supervisor(&pool, None).await;
+    let task = Uuid::new_v4();
+    crate::common::supervisor::pending_chat(&pool, project, task).await;
+    let mut obs = Observation {
+        now_ms: NOW as u64,
+        ..Default::default()
+    };
+    obs.supervised.insert(project);
+    obs.transitions.push(holds::review(
+        project,
+        task,
+        Uuid::new_v4(),
+        "policy".into(),
+        (NOW - 30 * MINUTE) as u64,
+        "retained result".into(),
+    ));
+    let mut ledger = Ledger::default();
+    let (mut cursor, mut local_cursor) = (0, 0);
+    for i in [0, 3, 6, 12, 13, 19, 20] {
+        let now = NOW + i * INTERVAL;
+        obs.now_ms = now as u64;
+        if i == 20 {
+            obs.transitions.clear();
+            obs.terminal.insert(task);
+        }
+        for notice in step(&mut ledger, &obs, &Policy::v1()) {
+            ledger.settle(notice.id(), Outcome::Done, obs.now_ms);
+        }
+        sqlx::query(
+            "INSERT INTO supervisor_followthrough(singleton,ledger) VALUES(true,$1)
+            ON CONFLICT(singleton) DO UPDATE SET ledger=excluded.ledger",
+        )
+        .bind(json!(ledger))
+        .execute(&pool)
+        .await
+        .unwrap();
+        tick(&pool, now).await;
+        let (_, mail) = digest_wake(&pool, global, now, &mut cursor).await;
+        let body = mail.unwrap_or_default();
+        assert_eq!(
+            body.contains("You own escalated holds through pickup"),
+            matches!(i, 6 | 13),
+            "global instruction at interval {i}"
+        );
+        assert_eq!(
+            body.contains(&task.to_string()),
+            matches!(i, 6 | 13),
+            "global interval {i}"
+        );
+        let (_, local_mail) = digest_wake(&pool, local, now, &mut local_cursor).await;
+        assert!(local_mail.is_none());
+        if i == 12 {
+            acknowledge(&pool, global, NOW + 6 * INTERVAL).await;
+        }
+    }
+}
+
 #[tokio::test]
 async fn project_digest_wakes_only_for_changes_across_reminder_and_retention() {
     let db = TestDb::create().await;
@@ -302,6 +374,8 @@ async fn project_digest_wakes_only_for_changes_across_reminder_and_retention() {
     assert!(first.unwrap().contains(&trouble.held.to_string()));
     let (global_digest, first) = digest_wake(&pool, global, NOW, &mut global_cursor).await;
     assert!(first.unwrap().contains(&global_trouble.held.to_string()));
+
+    acknowledge(&pool, global, NOW).await;
 
     // At the real reminder threshold, the global control still gets its
     // reminder. Every due project composition has the same identity.
@@ -596,15 +670,14 @@ async fn scheduling_observations_keep_poll_units_and_distinct_task_ids_in_one_mi
         .await
         .unwrap();
     }
-    for (task, at) in [
-        (tasks[0], NOW),
-        (tasks[0], NOW + 1),
-        (tasks[1], NOW + 2),
-        (Uuid::nil(), NOW + 3),
-        (Uuid::new_v4(), NOW - MINUTE),
+    for (task, count, first, last) in [
+        (tasks[0], 2, NOW - 3 * MINUTE, NOW + 1),
+        (tasks[1], 1, NOW + 2, NOW + 2),
+        (Uuid::nil(), 1, NOW + 3, NOW + 3),
+        (Uuid::new_v4(), 5, NOW - 3 * MINUTE, NOW - MINUTE),
     ] {
-        sqlx::query("INSERT INTO performance_scheduling_decisions(operation_id,task_id,reason,observed_at_ms) VALUES($1,$2,'project_node_ineligible',$3)")
-            .bind(Uuid::new_v4()).bind(task).bind(at).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO performance_scheduling_decisions(task_id,reason,cause,count,first_seen_at_ms,last_seen_at_ms) VALUES($1,'project_node_ineligible','',$2,$3,$4)")
+            .bind(task).bind(count).bind(first).bind(last).execute(&pool).await.unwrap();
     }
     let sources = store::gather(&pool, NOW + 10, &Default::default(), worker_scope())
         .await
@@ -649,6 +722,72 @@ async fn a_project_digest_leaves_out_other_projects_and_fleet_capacity() {
         assert!(
             other_mail[0].1.contains(&task.to_string()),
             "{other_mail:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn actor_activity_and_current_delivery_attempt_drive_the_digest() {
+    let db = TestDb::create().await;
+    let _store = db.store().await;
+    let pool = db.pool().await;
+    let (project, conversation) = supervised(&pool).await;
+    let t = trouble(&pool, project).await;
+    let (actor, session): (Uuid, Uuid) = sqlx::query_as(
+        "SELECT actor_id,session_id FROM supervisor_controls WHERE conversation_id=$1",
+    )
+    .bind(conversation)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_ne!(actor, session);
+    sqlx::query("INSERT INTO command_audit(audit_id,recorded_at_ms,caller_kind,caller_id,command,decision,request_id)
+        VALUES($1,$2,'supervisor',$3,'task.list','allow',$1)")
+        .bind(Uuid::new_v4()).bind(NOW - 1).bind(actor).execute(&pool).await.unwrap();
+    let old = Uuid::new_v4();
+    let current = Uuid::new_v4();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role=replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    for attempt in [old, current] {
+        sqlx::query("INSERT INTO execution_attempts(attempt_id,task_id,node_id,offer_id,session_id,holds_task,state)
+            VALUES($1,$2,$3,$4,$5,$6,'{}')")
+            .bind(attempt).bind(t.refused).bind(Uuid::new_v4()).bind(Uuid::new_v4()).bind(Uuid::new_v4())
+            .bind(attempt == current).execute(&mut *tx).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    // Reclaiming the same task cannot make old failures current. Unknown
+    // or absent provenance must never hide otherwise actionable failures.
+    for (attempt, visible) in [
+        (json!(old), false),
+        (json!(current), true),
+        (json!("unknown"), true),
+        (json!(null), true),
+    ] {
+        sqlx::query("UPDATE playbook_host_operations SET request=$1 WHERE subject_id=$2")
+            .bind(json!({"result_ready":{"attempt_id":attempt}}))
+            .bind(t.refused.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let sources = store::gather(&pool, NOW, &Default::default(), worker_scope())
+            .await
+            .unwrap();
+        let supervisor = sources
+            .supervisors
+            .iter()
+            .find(|s| s.conversation == conversation)
+            .unwrap();
+        assert_eq!(supervisor.last_command_ms, Some(NOW - 1));
+        assert_eq!(
+            sources
+                .failures
+                .iter()
+                .any(|f| f.subject == t.refused.to_string()),
+            visible,
+            "{attempt}"
         );
     }
 }

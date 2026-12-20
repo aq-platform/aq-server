@@ -39,7 +39,7 @@ impl IdentityVerifier for VerifiedFixture {
         })
     }
 }
-fn bundle() -> tempfile::TempDir {
+pub(super) fn bundle() -> tempfile::TempDir {
     let root = tempfile::tempdir().unwrap();
     test_bundle::write_bundle(root.path(), INDEX, JS);
     std::fs::write(
@@ -49,7 +49,7 @@ fn bundle() -> tempfile::TempDir {
     .unwrap();
     root
 }
-async fn state() -> (TestDb, AppState) {
+pub(super) async fn state() -> (TestDb, AppState) {
     let db = TestDb::create().await;
     let store = db.store().await;
     let config = toml::from_str(
@@ -89,7 +89,7 @@ enabled=false
     };
     (db, state)
 }
-async fn request(
+pub(super) async fn request(
     app: &Router,
     mut builder: axum::http::request::Builder,
     email: Option<&str>,

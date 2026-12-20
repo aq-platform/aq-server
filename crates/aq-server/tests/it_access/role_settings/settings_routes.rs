@@ -211,10 +211,9 @@ async fn the_delivery_limits_are_defaulted_validated_and_fenced_over_http() {
         "decision_repeat_ms": 120000, "longest_check_wait_ms": 3600000,
         "git_transfer_timeout_ms": 600000, "max_push_bytes": 268435456,
         "require_landed_results": true, "check_log_bytes": 16384,
-        "hold_followup_interval_ms": 86400000, "hold_watch_restart_gap_ms": 300000,
         "longest_merge_queue_wait_ms": 14400000,
         "github_poll_interval_ms": 30000, "publication_refusal_limit": 5,
-        "pr_head_owner_id": null});
+        "repair_attempt_limit": 2, "pr_head_owner_id": null});
     let (status, body) = f.owner().get(PATH).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body, json!({"limits": defaults, "revision": "0"}));
@@ -224,6 +223,7 @@ async fn the_delivery_limits_are_defaulted_validated_and_fenced_over_http() {
     let mut changed = defaults.clone();
     changed["main_sync_interval_ms"] = json!(15000);
     changed["github_poll_interval_ms"] = json!(120000);
+    changed["repair_attempt_limit"] = json!(3);
     changed["pr_head_owner_id"] = json!(1234);
     let put = json!({"limits": changed, "expected_revision": "0",
         "operation_id": Uuid::new_v4()});
@@ -243,6 +243,7 @@ async fn the_delivery_limits_are_defaulted_validated_and_fenced_over_http() {
     let (limits, revision) = settings::delivery_limits(&f.pool).await.unwrap();
     assert_eq!(limits.main_sync_interval_ms, 15000);
     assert_eq!(limits.github_poll_interval_ms, 120000);
+    assert_eq!(limits.repair_attempt_limit, 3);
     assert_eq!(limits.pr_head_owner_id, Some(1234));
     assert_eq!(revision.to_string(), saved["revision"].as_str().unwrap());
     // The store's own limits keep their revision.
@@ -284,6 +285,10 @@ async fn the_delivery_limits_are_defaulted_validated_and_fenced_over_http() {
         .as_object_mut()
         .unwrap()
         .remove("pr_head_owner_id");
+    old_client
+        .as_object_mut()
+        .unwrap()
+        .remove("repair_attempt_limit");
     old_client["main_sync_interval_ms"] = json!(16000);
     let old_put = json!({"limits": old_client, "expected_revision": expected,
         "operation_id": Uuid::new_v4()});
@@ -292,9 +297,11 @@ async fn the_delivery_limits_are_defaulted_validated_and_fenced_over_http() {
     let (_, old_read) = f.owner().get(PATH).await;
     assert_eq!(old_read["limits"]["main_sync_interval_ms"], 16000);
     assert_eq!(old_read["limits"]["github_poll_interval_ms"], 120000);
+    assert_eq!(old_read["limits"]["repair_attempt_limit"], 3);
     assert_eq!(old_read["limits"]["pr_head_owner_id"], 1234);
 
     changed["github_poll_interval_ms"] = json!(180000);
+    changed["repair_attempt_limit"] = json!(4);
     let new_put = json!({"limits": changed, "expected_revision": old_saved["revision"],
         "operation_id": Uuid::new_v4()});
     let (status, new_saved) = f.owner_write().put(PATH, new_put).await;
@@ -305,6 +312,7 @@ async fn the_delivery_limits_are_defaulted_validated_and_fenced_over_http() {
     );
     let (_, now) = f.owner().get(PATH).await;
     assert_eq!(now["limits"]["github_poll_interval_ms"], 180000);
+    assert_eq!(now["limits"]["repair_attempt_limit"], 4);
 }
 
 fn invalid_delivery_limits(defaults: &Value) -> Vec<Value> {
@@ -323,11 +331,10 @@ fn invalid_delivery_limits(defaults: &Value) -> Vec<Value> {
         if ![
             "require_landed_results",
             "check_log_bytes",
-            "hold_followup_interval_ms",
-            "hold_watch_restart_gap_ms",
             "longest_merge_queue_wait_ms",
             "github_poll_interval_ms",
             "publication_refusal_limit",
+            "repair_attempt_limit",
             "pr_head_owner_id",
         ]
         .contains(&field.as_str())
@@ -348,12 +355,14 @@ async fn the_supervisor_limits_are_defaulted_validated_and_fenced_over_http() {
     const PATH: &str = "/api/settings/supervisor-limits";
     let f = started().await;
     let defaults = json!({
-        "digest_interval_ms": 600000, "digest_no_progress_ms": 1800000,
+        "digest_interval_ms": 600000, "event_wake_interval_ms": 600000,
+        "digest_no_progress_ms": 1800000,
         "digest_repeat_failures": 5, "digest_operation_running_ms": 900000,
         "digest_throughput_window_ms": 21600000, "digest_throughput_drop_pct": 50,
         "digest_stale_finding_ms": 3600000, "digest_repeat_overrides": 3,
         "inputs_per_hour": 30, "redeliver_after_idle_count": 2, "crashloop_restarts": 3,
         "context_renew_tokens": 150000, "credential_ttl_ms": 3600000,
+        "wake_task_context_max_bytes": 1536, "document_max_bytes": 16384,
         "heartbeat_stale_ms": 120000, "notes_max_bytes": 65536, "inspect_actions": 50,
         "inspect_terminal_lines": 100, "inspect_terminal_max_bytes": 16384,
         "diagnostics_log_lines": 200, "diagnostics_query_chars": 200,
@@ -370,6 +379,9 @@ async fn the_supervisor_limits_are_defaulted_validated_and_fenced_over_http() {
     let mut changed = defaults.clone();
     changed["inputs_per_hour"] = json!(0);
     changed["digest_interval_ms"] = json!(60000);
+    changed["event_wake_interval_ms"] = json!(0);
+    changed["wake_task_context_max_bytes"] = json!(1024);
+    changed["document_max_bytes"] = json!(32768);
     let put = json!({"limits": changed, "expected_revision": "0",
         "operation_id": Uuid::new_v4()});
     let (status, body) = f.viewer().put(PATH, put.clone()).await;
@@ -391,7 +403,10 @@ async fn the_supervisor_limits_are_defaulted_validated_and_fenced_over_http() {
         (limits.inputs_per_hour, limits.digest_interval_ms),
         (0, 60000)
     );
+    assert_eq!(limits.event_wake_interval_ms, 0);
     assert_eq!(revision.to_string(), saved["revision"].as_str().unwrap());
+    assert_eq!(limits.wake_task_context_max_bytes, 1024);
+    assert_eq!(limits.document_max_bytes, 32768);
     // The other Settings values keep their revisions.
     let (_, own) = f.owner().get("/api/settings/profiles/limits").await;
     assert_eq!(own["revision"], "0");
@@ -447,6 +462,9 @@ async fn the_supervisor_limits_are_defaulted_validated_and_fenced_over_http() {
     assert_eq!(now["limits"]["inspect_actions"], 7);
     assert_eq!(now["limits"]["digest_interval_ms"], 60000);
     assert_eq!(now["limits"]["inputs_per_hour"], 0);
+    assert_eq!(now["limits"]["event_wake_interval_ms"], 0);
+    assert_eq!(now["limits"]["wake_task_context_max_bytes"], 1024);
+    assert_eq!(now["limits"]["document_max_bytes"], 32768);
 }
 
 #[tokio::test]

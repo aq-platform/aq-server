@@ -324,7 +324,7 @@ async fn freeze_pending(
     let attempt = r.report.binding.attempt_id;
     if crate::task_workspace_delivery::has_scope(state, tx, attempt, s.project, task).await? {
         return Err(refused(
-            "a multi-repository workspace settles through its target acceptance",
+            crate::task_workspace_delivery::TARGET_ACCEPTANCE_REQUIRED,
         ));
     }
     let scope = current_scope(state, r, s.project).await?;
@@ -539,7 +539,12 @@ async fn settle(
 
     let recovery = (recovering() || delivery["ancestry_basis"] == PR_HEAD_HOLD).then_some(actor);
     let squash = delivery["kind"] == squash::KIND;
-    let settled = automatic::complete_at(state, report, None, recovery, None, squash).await?;
+    let basis = if squash {
+        automatic::CompletionBasis::Squash
+    } else {
+        automatic::CompletionBasis::Playbook
+    };
+    let settled = automatic::complete_at(state, report, None, recovery, basis).await?;
     let mut tx = state.store.pool.begin().await.map_err(db)?;
     if settled == Settled::Completed {
         let task: Uuid =

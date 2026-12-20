@@ -116,34 +116,14 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             "/api/projects/{project_id}/tasks/{task_id}/delivery-holds",
             &[("project_id", "project_id"), ("task_id", "task_id")],
         ))),
-    read(
-        "performance.delivery.show",
-        "dashboard.read",
-        P,
-        "Read the project default or work-class delivery reporting preference",
-    )
-    .with_owner(Some(Route::get(
-        "/api/settings/performance/delivery/{id}",
-        &[("id", "project_id")],
-    ))),
-    owner_write(
-        "performance.delivery.set",
-        "project.admin",
-        "Set a delivery reporting preference (single-PR milestone for target merges), or restore inheritance with a null definition",
-        post_route(
-            "/api/settings/performance/delivery/{id}",
-            &[("id", "project_id")],
-            r#"{"type":"object","additionalProperties":false,"required":["project_id","operation_id","expected_revision","definition"],"properties":{"project_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid"},"expected_revision":{"type":"integer","minimum":0},"work_class":{"type":"string","minLength":1,"maxLength":128},"definition":{"oneOf":[{"type":"null"},{"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"enum":["not_tracked","confirmed_completion"]}}},{"type":"object","additionalProperties":false,"required":["kind","repository_id","target_ref"],"properties":{"kind":{"const":"target_branch_merge"},"repository_id":{"type":"string","format":"uuid"},"target_ref":{"type":"string","pattern":"^refs/heads/","maxLength":255}}}]}}}"#,
-        ),
-    ),
     owner_write(
         "project.set",
         "project.admin",
-        "Create a project or replace its binding (repository, profiles, limits, publication)",
+        "Create a project at expected_revision 0; use settings.set project.<id>.binding for edits",
         post_route(
             "/api/projects/{id}",
             &[("id", "project_id")],
-            r#"{"type":"object","additionalProperties":false,"required":["project_id","operation_id","expected_revision","binding"],"properties":{"project_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"expected_revision":{"type":"integer","minimum":0,"description":"The project's current revision; 0 creates it"},"binding":{"type":"object","description":"The whole binding, as project.show returns it; its project_id must be this project"}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["project_id","operation_id","expected_revision","binding"],"properties":{"project_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"expected_revision":{"type":"integer","minimum":0,"description":"Must be 0 to create; use settings.set project.<id>.binding for edits"},"binding":{"type":"object","description":"The whole binding, as project.show returns it; its project_id must be this project"}}}"#,
         ),
     ),
     owner_write(
@@ -174,6 +154,16 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             "/api/projects/{id}/pause",
             &[("id", "project_id")],
             r#"{"type":"object","additionalProperties":false,"required":["project_id","operation_id","reason"],"properties":{"project_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"reason":{"type":"string","minLength":1,"maxLength":4096,"description":"Why the project is paused; the owner and the digest show it"}}}"#,
+        ),
+    ),
+    owner_write(
+        "project.branch.change",
+        "project.admin",
+        "Move a project to another branch of its repository (owner only): new tasks start from and publish to it; the project ID, task history, knowledge, supervisor conversation and results stay. Pause the project first. Refused with typed blockers (project_not_paused, live_attempts, pending_deliveries) until it is paused and quiet, and with branch_not_found when the remote has no such branch. Work from before the change never delivers to the new branch. Retry with the same operation_id",
+        post_route(
+            "/api/projects/{id}/branch",
+            &[("id", "project_id")],
+            r#"{"type":"object","additionalProperties":false,"required":["project_id","operation_id","expected_revision","branch"],"properties":{"project_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"expected_revision":{"type":"integer","minimum":1,"description":"The project's current revision (project.show)"},"branch":{"type":"string","minLength":1,"maxLength":255,"description":"The branch name, such as main or release/v1.4.0, without refs/heads/"}}}"#,
         ),
     ),
     owner_write(
@@ -229,7 +219,7 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
     owner_write(
         "attempt.settle_external",
         "attempt.settle_external",
-        "Release a finished retained attempt whose indeterminate or unpublished result is intact on the exact latest synced main SHA. Records the reason and leaves task completion to task.complete. Human review and owner checkpoints keep their holds",
+        "Settle a finished retained attempt from an exact verified PR merge, completing its task even when published or held by delivery policy. For indeterminate or unpublished results intact on the latest synced main, release the claim for task.complete. Human review and owner checkpoints keep their holds",
         post_route(
             "/api/execution/attempts/{id}/external-settlement",
             &[("id", "attempt_id")],
@@ -244,16 +234,6 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             "/api/execution/projects/{project}/attempts/{id}/closed-launch-settlement",
             &[("project", "project_id"), ("id", "attempt_id")],
             r#"{"type":"object","additionalProperties":false,"required":["project_id","attempt_id","operation_id","reason"],"properties":{"project_id":{"type":"string","format":"uuid","description":"The attempt's project"},"attempt_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"reason":{"type":"string","minLength":1,"maxLength":4096,"description":"Why the launch is over, recorded with your identity"}}}"#,
-        ),
-    ),
-    owner_write(
-        "supervisor.set",
-        "supervisor.control",
-        "Turn a supervisor on or off and choose the profile it runs on",
-        post_route(
-            "/api/supervisors/{id}/control",
-            &[("id", "conversation_id")],
-            r#"{"type":"object","additionalProperties":false,"required":["conversation_id","operation_id","expected_revision","enabled"],"properties":{"conversation_id":{"type":"string","format":"uuid","description":"The supervisor's conversation, as supervisor.list shows it"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"expected_revision":{"type":"integer","minimum":0},"enabled":{"type":"boolean"},"intelligence_profile":{"type":"object","additionalProperties":false,"required":["profile_id","candidate_id"],"description":"A level and one of its candidates","properties":{"profile_id":{"type":"string","description":"The level document's id"},"candidate_id":{"type":"string","description":"provider:model:reasoning, as the list shows it"}}}}}"#,
         ),
     ),
     owner_write(
@@ -304,16 +284,6 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             "/api/manual-agents/{id}/stop",
             &[("id", "session_id")],
             r#"{"type":"object","additionalProperties":false,"required":["session_id","operation_id"],"properties":{"session_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"}}}"#,
-        ),
-    ),
-    owner_write(
-        "session.manual.slots.set",
-        "worker.admin",
-        "Set how many hand-started sessions a worker offers a project",
-        post_route(
-            "/api/manual-agents/workers/{node}/projects/{project}/slots",
-            &[("node", "node_id"), ("project", "project_id")],
-            r#"{"type":"object","additionalProperties":false,"required":["node_id","project_id","operation_id","expected_revision","slots"],"properties":{"node_id":{"type":"string","format":"uuid"},"project_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"expected_revision":{"type":"integer","minimum":0},"slots":{"type":"integer","minimum":0,"maximum":1024}}}"#,
         ),
     ),
     owner_write(
@@ -398,31 +368,6 @@ pub(super) fn held_slot_diagnostics() -> [CommandSpec; 2] {
     );
     show.supervisor = Some(Route::get(
         "/v1/supervisor/held-slot-diagnostics/{operation_id}",
-        &[],
-    ));
-    [request, show]
-}
-
-pub(super) fn receipt_recoveries() -> [CommandSpec; 2] {
-    let mut request = mutation(
-        "worker.receipt_recovery.request",
-        "enqueue",
-        TargetRule::Own,
-        "Request enrolled-worker receipt recovery for one held attempt in the supervisor’s project. Give an audit reason and reuse the operation ID when retrying",
-    );
-    request.supervisor = Some(post_route(
-        "/v1/supervisor/receipt-recoveries",
-        &[],
-        r#"{"type":"object","additionalProperties":false,"required":["operation_id","reason","target"],"properties":{"reason":{"type":"string","minLength":1,"maxLength":512},"operation_id":{"type":"string","format":"uuid"},"target":{"type":"object","additionalProperties":false,"required":["machine_id","node_id","boot_id","slot","expected_attempt_id","expected_generation"],"properties":{"machine_id":{"type":"string","pattern":"^[a-z0-9][a-z0-9-]{0,62}$"},"node_id":{"type":"string","format":"uuid"},"boot_id":{"type":"string","format":"uuid"},"slot":{"type":"integer","minimum":1,"maximum":1024},"expected_attempt_id":{"type":"string","format":"uuid"},"expected_generation":{"type":"integer","minimum":1}}}}}"#,
-    ));
-    let mut show = read(
-        "worker.receipt_recovery.show",
-        "graph.read",
-        TargetRule::Own,
-        "Read the verified outcome or blocker for a supervised receipt recovery",
-    );
-    show.supervisor = Some(Route::get(
-        "/v1/supervisor/receipt-recoveries/{operation_id}",
         &[],
     ));
     [request, show]

@@ -615,6 +615,7 @@ async fn enqueue_pins_the_head_in_the_github_mutation() {
     let look = |queue_enabled, queued| {
         json!({"data": {"repository": {"pullRequest": {"id": "PR_615", "state": "OPEN",
             "isDraft": false, "isMergeQueueEnabled": queue_enabled, "headRefOid": head,
+            "baseRefName":"main", "baseRef":live_base(),
             "mergeQueueEntry": queued, "timelineItems": {"nodes": []}}}}})
     };
     let (app, mock) = ready().await;
@@ -711,6 +712,7 @@ async fn enqueue_types_lookup_and_mutation_permission_refusals() {
                     json!({"data": {"repository": {"pullRequest": {
                         "id": "PR_615", "state": "OPEN", "isDraft": false,
                         "isMergeQueueEnabled": true, "headRefOid": head,
+                        "baseRefName":"main", "baseRef":live_base(),
                         "mergeQueueEntry": null, "timelineItems": {"nodes": []}
                     }}}}),
                 );
@@ -732,3 +734,4 @@ async fn enqueue_types_lookup_and_mutation_permission_refusals() {
         }
     }
 }
+pub(super) mod private;

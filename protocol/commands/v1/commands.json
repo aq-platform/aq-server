@@ -167,7 +167,7 @@
           }
         }
       },
-      "summary": "Fresh activity evidence for this project's own task attempts before you nudge or stop one: last provider progress and observation with their ages, terminal output and peer contact times (never progress), declared waits, nudges, stop and replacement start. The worker slot and boot ID identify the original assignment for diagnosis. Without a filter, the attempts holding a task; with task_id, that task's attempts",
+      "summary": "Fresh activity evidence for this project's own task attempts before you nudge or stop one: last provider progress and observation with their ages, terminal output and peer contact times (never progress; a live peer without telemetry is running_unobserved, not a stall), an ingest refusal of the newest observation source, declared waits, nudges, stop and replacement start. The worker slot and boot ID identify the original assignment for diagnosis. Without a filter, the attempts holding a task; with task_id, that task's attempts",
       "target": {
         "param": "project_id",
         "rule": "project"
@@ -499,7 +499,7 @@
           }
         }
       },
-      "summary": "Release a finished retained attempt whose indeterminate or unpublished result is intact on the exact latest synced main SHA. Records the reason and leaves task completion to task.complete. Human review and owner checkpoints keep their holds",
+      "summary": "Settle a finished retained attempt from an exact verified PR merge, completing its task even when published or held by delivery policy. For indeterminate or unpublished results intact on the latest synced main, release the claim for task.complete. Human review and owner checkpoints keep their holds",
       "target": {
         "rule": "own"
       }
@@ -1874,56 +1874,6 @@
     {
       "cli": [
         "intelligence",
-        "list"
-      ],
-      "grant": "dashboard.read",
-      "kind": "read",
-      "name": "intelligence.list",
-      "owner_only": true,
-      "principals": {
-        "owner": {
-          "body": "query",
-          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
-          "params_schema": {
-            "additionalProperties": false,
-            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
-            "properties": {},
-            "required": [],
-            "type": "object"
-          },
-          "route": {
-            "method": "GET",
-            "path": "/api/settings/intelligence-profiles"
-          }
-        },
-        "supervisor": {
-          "body": "query",
-          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
-          "params_schema": {
-            "additionalProperties": false,
-            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
-            "properties": {},
-            "required": [],
-            "type": "object"
-          },
-          "route": {
-            "method": "GET",
-            "path": "/v1/supervisor/owner/api/settings/intelligence-profiles"
-          }
-        }
-      },
-      "replaced_by": {
-        "command": "settings.list",
-        "key": "global.intelligence.profiles"
-      },
-      "summary": "Deprecated: use settings.list global.intelligence.profiles",
-      "target": {
-        "rule": "own"
-      }
-    },
-    {
-      "cli": [
-        "intelligence",
         "registry",
         "show"
       ],
@@ -2347,254 +2297,6 @@
         }
       },
       "summary": "One internal work run, with what its agents did",
-      "target": {
-        "rule": "own"
-      }
-    },
-    {
-      "cli": [
-        "internal",
-        "settings",
-        "operation",
-        "show"
-      ],
-      "grant": "dashboard.read",
-      "kind": "read",
-      "name": "internal.settings.operation.show",
-      "owner_only": true,
-      "principals": {
-        "owner": {
-          "body": "query",
-          "params_digest": "sha256:c81df1ad002a361f6875dd1242c165266f0094ef4786713e6f5eca6739fd5624",
-          "params_schema": {
-            "additionalProperties": false,
-            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
-            "properties": {
-              "operation_id": {
-                "maxLength": 128,
-                "minLength": 1,
-                "type": "string"
-              }
-            },
-            "required": [
-              "operation_id"
-            ],
-            "type": "object"
-          },
-          "route": {
-            "method": "GET",
-            "path": "/api/settings/internal-work/operations/{id}"
-          }
-        },
-        "supervisor": {
-          "body": "query",
-          "params_digest": "sha256:c81df1ad002a361f6875dd1242c165266f0094ef4786713e6f5eca6739fd5624",
-          "params_schema": {
-            "additionalProperties": false,
-            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
-            "properties": {
-              "operation_id": {
-                "maxLength": 128,
-                "minLength": 1,
-                "type": "string"
-              }
-            },
-            "required": [
-              "operation_id"
-            ],
-            "type": "object"
-          },
-          "route": {
-            "method": "GET",
-            "path": "/v1/supervisor/owner/api/settings/internal-work/operations/{id}"
-          }
-        }
-      },
-      "replaced_by": {
-        "command": "settings.get",
-        "key": "global.internal_work"
-      },
-      "summary": "Deprecated: use settings.get global.internal_work",
-      "target": {
-        "rule": "own"
-      }
-    },
-    {
-      "cli": [
-        "internal",
-        "settings",
-        "set"
-      ],
-      "grant": "intelligence.admin",
-      "kind": "mutation",
-      "name": "internal.settings.set",
-      "owner_only": true,
-      "principals": {
-        "owner": {
-          "body": "params",
-          "params_digest": "sha256:933b1ef15d3d8b2b7109ae2271d2ea40c4977ddb4ab57d9b5c14ddeb1d018bcb",
-          "params_schema": {
-            "additionalProperties": false,
-            "properties": {
-              "default_profile_id": {
-                "maxLength": 128,
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "expected_revision": {
-                "description": "The settings revision as last read",
-                "pattern": "^[0-9]{1,18}$",
-                "type": "string"
-              },
-              "operation_id": {
-                "description": "Your ID for this change; repeat it to retry safely",
-                "format": "uuid",
-                "type": "string"
-              },
-              "overrides": {
-                "additionalProperties": {
-                  "maxLength": 128,
-                  "minLength": 1,
-                  "type": "string"
-                },
-                "description": "Purpose to profile ID",
-                "propertyNames": {
-                  "enum": [
-                    "routing_classification",
-                    "playbook_compilation",
-                    "playbook_call",
-                    "decision_revision",
-                    "result_processing"
-                  ]
-                },
-                "type": "object"
-              }
-            },
-            "required": [
-              "operation_id",
-              "expected_revision",
-              "overrides"
-            ],
-            "type": "object"
-          },
-          "route": {
-            "method": "POST",
-            "path": "/api/settings/internal-work"
-          }
-        },
-        "supervisor": {
-          "body": "params",
-          "params_digest": "sha256:933b1ef15d3d8b2b7109ae2271d2ea40c4977ddb4ab57d9b5c14ddeb1d018bcb",
-          "params_schema": {
-            "additionalProperties": false,
-            "properties": {
-              "default_profile_id": {
-                "maxLength": 128,
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "expected_revision": {
-                "description": "The settings revision as last read",
-                "pattern": "^[0-9]{1,18}$",
-                "type": "string"
-              },
-              "operation_id": {
-                "description": "Your ID for this change; repeat it to retry safely",
-                "format": "uuid",
-                "type": "string"
-              },
-              "overrides": {
-                "additionalProperties": {
-                  "maxLength": 128,
-                  "minLength": 1,
-                  "type": "string"
-                },
-                "description": "Purpose to profile ID",
-                "propertyNames": {
-                  "enum": [
-                    "routing_classification",
-                    "playbook_compilation",
-                    "playbook_call",
-                    "decision_revision",
-                    "result_processing"
-                  ]
-                },
-                "type": "object"
-              }
-            },
-            "required": [
-              "operation_id",
-              "expected_revision",
-              "overrides"
-            ],
-            "type": "object"
-          },
-          "route": {
-            "method": "POST",
-            "path": "/v1/supervisor/owner/api/settings/internal-work"
-          }
-        }
-      },
-      "replaced_by": {
-        "command": "settings.set",
-        "key": "global.internal_work"
-      },
-      "summary": "Deprecated: use settings.set global.internal_work",
-      "target": {
-        "rule": "own"
-      }
-    },
-    {
-      "cli": [
-        "internal",
-        "settings",
-        "show"
-      ],
-      "grant": "dashboard.read",
-      "kind": "read",
-      "name": "internal.settings.show",
-      "owner_only": true,
-      "principals": {
-        "owner": {
-          "body": "query",
-          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
-          "params_schema": {
-            "additionalProperties": false,
-            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
-            "properties": {},
-            "required": [],
-            "type": "object"
-          },
-          "route": {
-            "method": "GET",
-            "path": "/api/settings/internal-work"
-          }
-        },
-        "supervisor": {
-          "body": "query",
-          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
-          "params_schema": {
-            "additionalProperties": false,
-            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
-            "properties": {},
-            "required": [],
-            "type": "object"
-          },
-          "route": {
-            "method": "GET",
-            "path": "/v1/supervisor/owner/api/settings/internal-work"
-          }
-        }
-      },
-      "replaced_by": {
-        "command": "settings.get",
-        "key": "global.internal_work"
-      },
-      "summary": "Deprecated: use settings.get global.internal_work",
       "target": {
         "rule": "own"
       }
@@ -4599,269 +4301,6 @@
     },
     {
       "cli": [
-        "performance",
-        "delivery",
-        "set"
-      ],
-      "grant": "project.admin",
-      "kind": "mutation",
-      "name": "performance.delivery.set",
-      "owner_only": true,
-      "principals": {
-        "owner": {
-          "body": "params",
-          "params_digest": "sha256:72fa186c948bd2d95cb967f8c5633ccfe190fa03b275e9a90436c0e5b0d66431",
-          "params_schema": {
-            "additionalProperties": false,
-            "properties": {
-              "definition": {
-                "oneOf": [
-                  {
-                    "type": "null"
-                  },
-                  {
-                    "additionalProperties": false,
-                    "properties": {
-                      "kind": {
-                        "enum": [
-                          "not_tracked",
-                          "confirmed_completion"
-                        ]
-                      }
-                    },
-                    "required": [
-                      "kind"
-                    ],
-                    "type": "object"
-                  },
-                  {
-                    "additionalProperties": false,
-                    "properties": {
-                      "kind": {
-                        "const": "target_branch_merge"
-                      },
-                      "repository_id": {
-                        "format": "uuid",
-                        "type": "string"
-                      },
-                      "target_ref": {
-                        "maxLength": 255,
-                        "pattern": "^refs/heads/",
-                        "type": "string"
-                      }
-                    },
-                    "required": [
-                      "kind",
-                      "repository_id",
-                      "target_ref"
-                    ],
-                    "type": "object"
-                  }
-                ]
-              },
-              "expected_revision": {
-                "minimum": 0,
-                "type": "integer"
-              },
-              "operation_id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "project_id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "work_class": {
-                "maxLength": 128,
-                "minLength": 1,
-                "type": "string"
-              }
-            },
-            "required": [
-              "project_id",
-              "operation_id",
-              "expected_revision",
-              "definition"
-            ],
-            "type": "object"
-          },
-          "route": {
-            "method": "POST",
-            "path": "/api/settings/performance/delivery/{id}"
-          }
-        },
-        "supervisor": {
-          "body": "params",
-          "params_digest": "sha256:72fa186c948bd2d95cb967f8c5633ccfe190fa03b275e9a90436c0e5b0d66431",
-          "params_schema": {
-            "additionalProperties": false,
-            "properties": {
-              "definition": {
-                "oneOf": [
-                  {
-                    "type": "null"
-                  },
-                  {
-                    "additionalProperties": false,
-                    "properties": {
-                      "kind": {
-                        "enum": [
-                          "not_tracked",
-                          "confirmed_completion"
-                        ]
-                      }
-                    },
-                    "required": [
-                      "kind"
-                    ],
-                    "type": "object"
-                  },
-                  {
-                    "additionalProperties": false,
-                    "properties": {
-                      "kind": {
-                        "const": "target_branch_merge"
-                      },
-                      "repository_id": {
-                        "format": "uuid",
-                        "type": "string"
-                      },
-                      "target_ref": {
-                        "maxLength": 255,
-                        "pattern": "^refs/heads/",
-                        "type": "string"
-                      }
-                    },
-                    "required": [
-                      "kind",
-                      "repository_id",
-                      "target_ref"
-                    ],
-                    "type": "object"
-                  }
-                ]
-              },
-              "expected_revision": {
-                "minimum": 0,
-                "type": "integer"
-              },
-              "operation_id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "project_id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "work_class": {
-                "maxLength": 128,
-                "minLength": 1,
-                "type": "string"
-              }
-            },
-            "required": [
-              "project_id",
-              "operation_id",
-              "expected_revision",
-              "definition"
-            ],
-            "type": "object"
-          },
-          "route": {
-            "method": "POST",
-            "path": "/v1/supervisor/owner/api/settings/performance/delivery/{id}"
-          }
-        }
-      },
-      "replaced_by": {
-        "command": "settings.set",
-        "key": "project.<id>.delivery_reporting"
-      },
-      "summary": "Deprecated: use settings.set project.<id>.delivery_reporting",
-      "target": {
-        "rule": "own"
-      }
-    },
-    {
-      "cli": [
-        "performance",
-        "delivery",
-        "show"
-      ],
-      "grant": "dashboard.read",
-      "kind": "read",
-      "name": "performance.delivery.show",
-      "owner_only": true,
-      "principals": {
-        "owner": {
-          "body": "query",
-          "params_digest": "sha256:7abd34493e4af69f498446c32d11375297bf5864f06599dd23191497c4be6421",
-          "params_schema": {
-            "additionalProperties": false,
-            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
-            "properties": {
-              "project_id": {
-                "maxLength": 128,
-                "minLength": 1,
-                "type": "string"
-              },
-              "work_class": {
-                "maxLength": 128,
-                "minLength": 1,
-                "type": "string"
-              }
-            },
-            "required": [
-              "project_id"
-            ],
-            "type": "object"
-          },
-          "route": {
-            "method": "GET",
-            "path": "/api/settings/performance/delivery/{id}"
-          }
-        },
-        "supervisor": {
-          "body": "query",
-          "params_digest": "sha256:7abd34493e4af69f498446c32d11375297bf5864f06599dd23191497c4be6421",
-          "params_schema": {
-            "additionalProperties": false,
-            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
-            "properties": {
-              "project_id": {
-                "maxLength": 128,
-                "minLength": 1,
-                "type": "string"
-              },
-              "work_class": {
-                "maxLength": 128,
-                "minLength": 1,
-                "type": "string"
-              }
-            },
-            "required": [
-              "project_id"
-            ],
-            "type": "object"
-          },
-          "route": {
-            "method": "GET",
-            "path": "/v1/supervisor/owner/api/settings/performance/delivery/{id}"
-          }
-        }
-      },
-      "replaced_by": {
-        "command": "settings.get",
-        "key": "project.<id>.delivery_reporting"
-      },
-      "summary": "Deprecated: use settings.get project.<id>.delivery_reporting",
-      "target": {
-        "param": "project_id",
-        "rule": "project"
-      }
-    },
-    {
-      "cli": [
         "platform",
         "diagnostics"
       ],
@@ -6687,6 +6126,314 @@
     {
       "cli": [
         "playbook",
+        "source",
+        "test",
+        "add"
+      ],
+      "grant": "playbook.author",
+      "kind": "mutation",
+      "name": "playbook.source.test.add",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:90fce6a5d4bb3d622264c8cbe1fc68eb1753a5550dc5850baa8362b7abb81778",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "case": {
+                "description": "Optional exact aq_playbooks_simulation Case JSON, with the same name and situation",
+                "type": "object"
+              },
+              "name": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "playbook": {
+                "description": "Parent binding or child name/binding; omitted means parent",
+                "minLength": 1,
+                "type": "string"
+              },
+              "situation": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "source_id": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "source_id",
+              "name",
+              "situation"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/playbooks/sources/{id}/tests"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:90fce6a5d4bb3d622264c8cbe1fc68eb1753a5550dc5850baa8362b7abb81778",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "case": {
+                "description": "Optional exact aq_playbooks_simulation Case JSON, with the same name and situation",
+                "type": "object"
+              },
+              "name": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "playbook": {
+                "description": "Parent binding or child name/binding; omitted means parent",
+                "minLength": 1,
+                "type": "string"
+              },
+              "situation": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "source_id": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "source_id",
+              "name",
+              "situation"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/playbooks/sources/{id}/tests"
+          }
+        }
+      },
+      "summary": "Add an owner test and start authoring; duplicate names on the same playbook are refused",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "playbook",
+        "source",
+        "test",
+        "list"
+      ],
+      "grant": "dashboard.read",
+      "kind": "read",
+      "name": "playbook.source.test.list",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:e37d0d358a01726ca3f25be1eca5930aa20259752356c7120771f76e5935e93f",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "source_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "source_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/playbooks/sources/{id}/tests"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:e37d0d358a01726ca3f25be1eca5930aa20259752356c7120771f76e5935e93f",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "source_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "source_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/owner/api/playbooks/sources/{id}/tests"
+          }
+        }
+      },
+      "summary": "List owner tests and their last results",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "playbook",
+        "source",
+        "test",
+        "remove"
+      ],
+      "grant": "playbook.author",
+      "kind": "mutation",
+      "name": "playbook.source.test.remove",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:cd2d56c9e88a18b5c4762e19cd2f86a31f060fe0fb7d3dff3258b3401a6b9098",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "source_id": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "test_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "source_id",
+              "test_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "DELETE",
+            "path": "/api/playbooks/sources/{id}/tests/{test_id}"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:cd2d56c9e88a18b5c4762e19cd2f86a31f060fe0fb7d3dff3258b3401a6b9098",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "source_id": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "test_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "source_id",
+              "test_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "DELETE",
+            "path": "/v1/supervisor/owner/api/playbooks/sources/{id}/tests/{test_id}"
+          }
+        }
+      },
+      "summary": "Remove an owner test and start authoring; a missing test is refused",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "playbook",
+        "source",
+        "test",
+        "show"
+      ],
+      "grant": "dashboard.read",
+      "kind": "read",
+      "name": "playbook.source.test.show",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:6eedca522282ace5fb8901446eb8e857a7744cc082bf1cf690d77ea6b842172d",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "source_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "test_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "source_id",
+              "test_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/playbooks/sources/{id}/tests/{test_id}"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:6eedca522282ace5fb8901446eb8e857a7744cc082bf1cf690d77ea6b842172d",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "source_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "test_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "source_id",
+              "test_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/owner/api/playbooks/sources/{id}/tests/{test_id}"
+          }
+        }
+      },
+      "summary": "Show one owner test and its last result",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "playbook",
         "status"
       ],
       "grant": "dashboard.read",
@@ -6792,6 +6539,103 @@
       "target": {
         "param": "project_id",
         "rule": "project"
+      }
+    },
+    {
+      "cli": [
+        "project",
+        "branch",
+        "change"
+      ],
+      "grant": "project.admin",
+      "kind": "mutation",
+      "name": "project.branch.change",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "params",
+          "params_digest": "sha256:400942595109587b5eeecc7a297b3e1a09a65f6bef190884b89da9611808c32d",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "branch": {
+                "description": "The branch name, such as main or release/v1.4.0, without refs/heads/",
+                "maxLength": 255,
+                "minLength": 1,
+                "type": "string"
+              },
+              "expected_revision": {
+                "description": "The project's current revision (project.show)",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "operation_id": {
+                "description": "Your ID for this change; repeat it to retry safely",
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "operation_id",
+              "expected_revision",
+              "branch"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/projects/{id}/branch"
+          }
+        },
+        "supervisor": {
+          "body": "params",
+          "params_digest": "sha256:400942595109587b5eeecc7a297b3e1a09a65f6bef190884b89da9611808c32d",
+          "params_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "branch": {
+                "description": "The branch name, such as main or release/v1.4.0, without refs/heads/",
+                "maxLength": 255,
+                "minLength": 1,
+                "type": "string"
+              },
+              "expected_revision": {
+                "description": "The project's current revision (project.show)",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "operation_id": {
+                "description": "Your ID for this change; repeat it to retry safely",
+                "format": "uuid",
+                "type": "string"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "operation_id",
+              "expected_revision",
+              "branch"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/projects/{id}/branch"
+          }
+        }
+      },
+      "summary": "Move a project to another branch of its repository (owner only): new tasks start from and publish to it; the project ID, task history, knowledge, supervisor conversation and results stay. Pause the project first. Refused with typed blockers (project_not_paused, live_attempts, pending_deliveries) until it is paused and quiet, and with branch_not_found when the remote has no such branch. Work from before the change never delivers to the new branch. Retry with the same operation_id",
+      "target": {
+        "rule": "own"
       }
     },
     {
@@ -7786,7 +7630,7 @@
       "principals": {
         "owner": {
           "body": "params",
-          "params_digest": "sha256:fd1294fceebdbccdfdc8174a1e57d2a009cc9e0af062f518c39a3b9656df9173",
+          "params_digest": "sha256:4d4c9e24737fc2c2547316c8e709ab655383c0f51660120fb9c1d6c6b10576fd",
           "params_schema": {
             "additionalProperties": false,
             "properties": {
@@ -7795,7 +7639,7 @@
                 "type": "object"
               },
               "expected_revision": {
-                "description": "The project's current revision; 0 creates it",
+                "description": "Must be 0 to create; use settings.set project.<id>.binding for edits",
                 "minimum": 0,
                 "type": "integer"
               },
@@ -7824,7 +7668,7 @@
         },
         "supervisor": {
           "body": "params",
-          "params_digest": "sha256:fd1294fceebdbccdfdc8174a1e57d2a009cc9e0af062f518c39a3b9656df9173",
+          "params_digest": "sha256:4d4c9e24737fc2c2547316c8e709ab655383c0f51660120fb9c1d6c6b10576fd",
           "params_schema": {
             "additionalProperties": false,
             "properties": {
@@ -7833,7 +7677,7 @@
                 "type": "object"
               },
               "expected_revision": {
-                "description": "The project's current revision; 0 creates it",
+                "description": "Must be 0 to create; use settings.set project.<id>.binding for edits",
                 "minimum": 0,
                 "type": "integer"
               },
@@ -7861,11 +7705,7 @@
           }
         }
       },
-      "replaced_by": {
-        "command": "settings.set",
-        "key": "project.<id>.binding"
-      },
-      "summary": "Deprecated: use settings.set project.<id>.binding for edits; project.set still creates at expected_revision 0",
+      "summary": "Create a project at expected_revision 0; use settings.set project.<id>.binding for edits",
       "target": {
         "rule": "own"
       }
@@ -9813,7 +9653,7 @@
       "principals": {
         "owner": {
           "body": "params",
-          "params_digest": "sha256:4d63949b032c62a1d13d6c5cca542b53c9e5390f8c66c720dc1f1eb003501681",
+          "params_digest": "sha256:7568fed2e0019767b710685061beca1166b573bbaba25f0eed4cd41493693ecf",
           "params_schema": {
             "additionalProperties": false,
             "properties": {
@@ -9893,6 +9733,12 @@
                 "minLength": 1,
                 "type": "string"
               },
+              "repin_reason": {
+                "description": "Required exactly when result.delivery.independent.show reports acceptance_basis (the task's content changed since the attempt was pinned): why the delivered work fulfills the task's current criteria, recorded with the re-pin at the current task version",
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              },
               "report_id": {
                 "format": "uuid",
                 "type": "string"
@@ -9900,6 +9746,16 @@
               "repository_id": {
                 "format": "uuid",
                 "type": "string"
+              },
+              "reviewed_paths": {
+                "additionalProperties": {
+                  "maxLength": 2048,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "description": "Evidence that later text edits preserve the criteria, keyed by each exact overlapping path reported by this command",
+                "maxProperties": 32,
+                "type": "object"
               },
               "revision": {
                 "pattern": "^[0-9a-f]{64}$",
@@ -9936,7 +9792,7 @@
         },
         "supervisor": {
           "body": "params",
-          "params_digest": "sha256:4d63949b032c62a1d13d6c5cca542b53c9e5390f8c66c720dc1f1eb003501681",
+          "params_digest": "sha256:7568fed2e0019767b710685061beca1166b573bbaba25f0eed4cd41493693ecf",
           "params_schema": {
             "additionalProperties": false,
             "properties": {
@@ -10016,6 +9872,12 @@
                 "minLength": 1,
                 "type": "string"
               },
+              "repin_reason": {
+                "description": "Required exactly when result.delivery.independent.show reports acceptance_basis (the task's content changed since the attempt was pinned): why the delivered work fulfills the task's current criteria, recorded with the re-pin at the current task version",
+                "maxLength": 2048,
+                "minLength": 1,
+                "type": "string"
+              },
               "report_id": {
                 "format": "uuid",
                 "type": "string"
@@ -10023,6 +9885,16 @@
               "repository_id": {
                 "format": "uuid",
                 "type": "string"
+              },
+              "reviewed_paths": {
+                "additionalProperties": {
+                  "maxLength": 2048,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "description": "Evidence that later text edits preserve the criteria, keyed by each exact overlapping path reported by this command",
+                "maxProperties": 32,
+                "type": "object"
               },
               "revision": {
                 "pattern": "^[0-9a-f]{64}$",
@@ -10146,7 +10018,7 @@
           }
         }
       },
-      "summary": "Read what an independent delivery decision must name for a stopped attempt that still holds its task (exact attempt and generation, current task version, latest synced main, pinned criteria, whether its effects are reconciled), or the recorded decision and its native settlement",
+      "summary": "Read what an independent delivery decision must name for a stopped attempt that still holds its task (exact attempt and generation, current task version, latest synced main, pinned criteria, whether its effects are reconciled; when the task's content changed since the attempt was pinned, acceptance_basis re-pins it at the current task version with its current criteria), or the recorded decision and its native settlement",
       "target": {
         "rule": "own"
       }
@@ -10279,7 +10151,7 @@
           }
         }
       },
-      "summary": "Record a Git-granted retained result's external merge into the protected base. AQ verifies the task branch's merge or a named pull request from another branch that carried the exact retained commit into synced main. The delivery playbook can replay the recorded merge.",
+      "summary": "Record a Git-granted retained result's external merge into the protected base. AQ verifies the task branch's merge or a named pull request from another branch that carried the exact retained commit into synced main. Replay this command to settle a policy-held workspace result through Home target acceptance after passing CI.",
       "target": {
         "rule": "own"
       }
@@ -12073,167 +11945,6 @@
     },
     {
       "cli": [
-        "routing",
-        "document",
-        "show"
-      ],
-      "grant": "dashboard.read",
-      "kind": "read",
-      "name": "routing.document.show",
-      "owner_only": true,
-      "principals": {
-        "owner": {
-          "body": "query",
-          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
-          "params_schema": {
-            "additionalProperties": false,
-            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
-            "properties": {},
-            "required": [],
-            "type": "object"
-          },
-          "route": {
-            "method": "GET",
-            "path": "/api/settings/routing-document"
-          }
-        },
-        "supervisor": {
-          "body": "query",
-          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
-          "params_schema": {
-            "additionalProperties": false,
-            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
-            "properties": {},
-            "required": [],
-            "type": "object"
-          },
-          "route": {
-            "method": "GET",
-            "path": "/v1/supervisor/owner/api/settings/routing-document"
-          }
-        }
-      },
-      "replaced_by": {
-        "command": "settings.get",
-        "key": "global.documents.routing"
-      },
-      "summary": "Deprecated: use settings.get global.documents.routing",
-      "target": {
-        "rule": "own"
-      }
-    },
-    {
-      "cli": [
-        "routing",
-        "set"
-      ],
-      "grant": "intelligence.admin",
-      "kind": "mutation",
-      "name": "routing.set",
-      "owner_only": true,
-      "principals": {
-        "owner": {
-          "body": "params",
-          "params_digest": "sha256:66e46c31ea0483134abe44929c2ba141b0e3fc161330d4733a9551d281d7161a",
-          "params_schema": {
-            "additionalProperties": false,
-            "properties": {
-              "enabled": {
-                "type": "boolean"
-              }
-            },
-            "required": [
-              "enabled"
-            ],
-            "type": "object"
-          },
-          "route": {
-            "method": "POST",
-            "path": "/api/settings/routing"
-          }
-        },
-        "supervisor": {
-          "body": "params",
-          "params_digest": "sha256:66e46c31ea0483134abe44929c2ba141b0e3fc161330d4733a9551d281d7161a",
-          "params_schema": {
-            "additionalProperties": false,
-            "properties": {
-              "enabled": {
-                "type": "boolean"
-              }
-            },
-            "required": [
-              "enabled"
-            ],
-            "type": "object"
-          },
-          "route": {
-            "method": "POST",
-            "path": "/v1/supervisor/owner/api/settings/routing"
-          }
-        }
-      },
-      "replaced_by": {
-        "command": "settings.set",
-        "key": "global.routing.enabled"
-      },
-      "summary": "Deprecated: use settings.set global.routing.enabled",
-      "target": {
-        "rule": "own"
-      }
-    },
-    {
-      "cli": [
-        "routing",
-        "show"
-      ],
-      "grant": "dashboard.read",
-      "kind": "read",
-      "name": "routing.show",
-      "owner_only": true,
-      "principals": {
-        "owner": {
-          "body": "query",
-          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
-          "params_schema": {
-            "additionalProperties": false,
-            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
-            "properties": {},
-            "required": [],
-            "type": "object"
-          },
-          "route": {
-            "method": "GET",
-            "path": "/api/settings/routing"
-          }
-        },
-        "supervisor": {
-          "body": "query",
-          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
-          "params_schema": {
-            "additionalProperties": false,
-            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
-            "properties": {},
-            "required": [],
-            "type": "object"
-          },
-          "route": {
-            "method": "GET",
-            "path": "/v1/supervisor/owner/api/settings/routing"
-          }
-        }
-      },
-      "replaced_by": {
-        "command": "settings.get",
-        "key": "global.routing.enabled"
-      },
-      "summary": "Deprecated: use settings.get global.routing.enabled",
-      "target": {
-        "rule": "own"
-      }
-    },
-    {
-      "cli": [
         "sandbox",
         "release"
       ],
@@ -12372,6 +12083,37 @@
         }
       },
       "summary": "Deploy a commit of main and restart the server through the host (global supervisor and owner). Off until the owner turns it on in Settings (supervisor.server_deploy_enabled). The commit must be an ancestor of origin/main; the host builds it, migrates, restarts and rolls back to the previous build if the server is not healthy in time (typed error health_check_failed). server.status shows the deployed commit",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "server",
+        "deployment"
+      ],
+      "grant": null,
+      "kind": "read",
+      "name": "server.deployment",
+      "owner_only": false,
+      "principals": {
+        "agent": {
+          "body": "query",
+          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {},
+            "required": [],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/agent/server/deployment"
+          }
+        }
+      },
+      "summary": "The commit the AQ server runs (deployed_commit, source_revision) and whether a server.restart or server.deploy is open (open_operation: its state, the phases the host has started in progress, or null) and how the last one ended (last_operation: state and typed error). Never the reason or detail, which server.status shows the owner",
       "target": {
         "rule": "own"
       }
@@ -12553,7 +12295,7 @@
           }
         }
       },
-      "summary": "The server's version, health and update state, this boot (control.boot_id, control.booted_at_ms), the deployed commit and the state of server.restart and server.deploy (control)",
+      "summary": "The server's version, health and update state, this boot (control.boot_id, control.booted_at_ms), the deployed commit and the state of server.restart and server.deploy (control): the open and last operation with its reason, the phases the host has started (progress) and its detail (a failed step's command, exit and output tail, a failed health check's last probe, and the host's log tail)",
       "target": {
         "rule": "own"
       }
@@ -12785,114 +12527,6 @@
         }
       },
       "summary": "Sessions the owner started by hand, with the workers, slots and projects to start one on",
-      "target": {
-        "rule": "own"
-      }
-    },
-    {
-      "cli": [
-        "session",
-        "manual",
-        "slots",
-        "set"
-      ],
-      "grant": "worker.admin",
-      "kind": "mutation",
-      "name": "session.manual.slots.set",
-      "owner_only": true,
-      "principals": {
-        "owner": {
-          "body": "params",
-          "params_digest": "sha256:0ae1b053e0bfa04a5a2f01019858b9fb969e8c8ff6f3bb5d02887e3567f39ff2",
-          "params_schema": {
-            "additionalProperties": false,
-            "properties": {
-              "expected_revision": {
-                "minimum": 0,
-                "type": "integer"
-              },
-              "node_id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "operation_id": {
-                "description": "Your ID for this change; repeat it to retry safely",
-                "format": "uuid",
-                "type": "string"
-              },
-              "project_id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "slots": {
-                "maximum": 1024,
-                "minimum": 0,
-                "type": "integer"
-              }
-            },
-            "required": [
-              "node_id",
-              "project_id",
-              "operation_id",
-              "expected_revision",
-              "slots"
-            ],
-            "type": "object"
-          },
-          "route": {
-            "method": "POST",
-            "path": "/api/manual-agents/workers/{node}/projects/{project}/slots"
-          }
-        },
-        "supervisor": {
-          "body": "params",
-          "params_digest": "sha256:0ae1b053e0bfa04a5a2f01019858b9fb969e8c8ff6f3bb5d02887e3567f39ff2",
-          "params_schema": {
-            "additionalProperties": false,
-            "properties": {
-              "expected_revision": {
-                "minimum": 0,
-                "type": "integer"
-              },
-              "node_id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "operation_id": {
-                "description": "Your ID for this change; repeat it to retry safely",
-                "format": "uuid",
-                "type": "string"
-              },
-              "project_id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "slots": {
-                "maximum": 1024,
-                "minimum": 0,
-                "type": "integer"
-              }
-            },
-            "required": [
-              "node_id",
-              "project_id",
-              "operation_id",
-              "expected_revision",
-              "slots"
-            ],
-            "type": "object"
-          },
-          "route": {
-            "method": "POST",
-            "path": "/v1/supervisor/owner/api/manual-agents/workers/{node}/projects/{project}/slots"
-          }
-        }
-      },
-      "replaced_by": {
-        "command": "settings.set",
-        "key": "project.<id>.manual_slots.<node_id>"
-      },
-      "summary": "Deprecated: use settings.set project.<id>.manual_slots.<node_id>",
       "target": {
         "rule": "own"
       }
@@ -13536,408 +13170,6 @@
     {
       "cli": [
         "settings",
-        "authoring-limits",
-        "set"
-      ],
-      "grant": "intelligence.admin",
-      "kind": "mutation",
-      "name": "settings.authoring_limits.set",
-      "owner_only": true,
-      "principals": {
-        "owner": {
-          "body": "params",
-          "params_digest": "sha256:ce0ae63c535d02abffda9e41a75e6a21031f1521b08f397307edaa9d4813a330",
-          "params_schema": {
-            "additionalProperties": false,
-            "properties": {
-              "expected_revision": {
-                "description": "Revision returned by show",
-                "pattern": "^[0-9]+$",
-                "type": "string"
-              },
-              "limits": {
-                "type": "object"
-              },
-              "operation_id": {
-                "format": "uuid",
-                "type": "string"
-              }
-            },
-            "required": [
-              "limits",
-              "expected_revision",
-              "operation_id"
-            ],
-            "type": "object"
-          },
-          "route": {
-            "method": "PUT",
-            "path": "/api/settings/authoring-limits"
-          }
-        },
-        "supervisor": {
-          "body": "params",
-          "params_digest": "sha256:ce0ae63c535d02abffda9e41a75e6a21031f1521b08f397307edaa9d4813a330",
-          "params_schema": {
-            "additionalProperties": false,
-            "properties": {
-              "expected_revision": {
-                "description": "Revision returned by show",
-                "pattern": "^[0-9]+$",
-                "type": "string"
-              },
-              "limits": {
-                "type": "object"
-              },
-              "operation_id": {
-                "format": "uuid",
-                "type": "string"
-              }
-            },
-            "required": [
-              "limits",
-              "expected_revision",
-              "operation_id"
-            ],
-            "type": "object"
-          },
-          "route": {
-            "method": "PUT",
-            "path": "/v1/supervisor/owner/api/settings/authoring-limits"
-          }
-        }
-      },
-      "replaced_by": {
-        "command": "settings.set",
-        "key": "global.authoring_limits"
-      },
-      "summary": "Deprecated: use settings.set global.authoring_limits",
-      "target": {
-        "rule": "own"
-      }
-    },
-    {
-      "cli": [
-        "settings",
-        "authoring-limits",
-        "show"
-      ],
-      "grant": "dashboard.read",
-      "kind": "read",
-      "name": "settings.authoring_limits.show",
-      "owner_only": true,
-      "principals": {
-        "owner": {
-          "body": "query",
-          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
-          "params_schema": {
-            "additionalProperties": false,
-            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
-            "properties": {},
-            "required": [],
-            "type": "object"
-          },
-          "route": {
-            "method": "GET",
-            "path": "/api/settings/authoring-limits"
-          }
-        },
-        "supervisor": {
-          "body": "query",
-          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
-          "params_schema": {
-            "additionalProperties": false,
-            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
-            "properties": {},
-            "required": [],
-            "type": "object"
-          },
-          "route": {
-            "method": "GET",
-            "path": "/v1/supervisor/owner/api/settings/authoring-limits"
-          }
-        }
-      },
-      "replaced_by": {
-        "command": "settings.get",
-        "key": "global.authoring_limits"
-      },
-      "summary": "Deprecated: use settings.get global.authoring_limits",
-      "target": {
-        "rule": "own"
-      }
-    },
-    {
-      "cli": [
-        "settings",
-        "delivery-document",
-        "set"
-      ],
-      "grant": "intelligence.admin",
-      "kind": "mutation",
-      "name": "settings.delivery_document.set",
-      "owner_only": true,
-      "principals": {
-        "owner": {
-          "body": "params",
-          "params_digest": "sha256:45c2f38317d70317985c418f380f6cd6440fb5d14741bfab5078864fce39cfab",
-          "params_schema": {
-            "additionalProperties": false,
-            "properties": {
-              "expected_revision": {
-                "description": "Revision returned by show",
-                "pattern": "^[0-9]+$",
-                "type": "string"
-              },
-              "markdown": {
-                "type": "string"
-              },
-              "operation_id": {
-                "format": "uuid",
-                "type": "string"
-              }
-            },
-            "required": [
-              "markdown",
-              "expected_revision",
-              "operation_id"
-            ],
-            "type": "object"
-          },
-          "route": {
-            "method": "PUT",
-            "path": "/api/settings/delivery-document"
-          }
-        },
-        "supervisor": {
-          "body": "params",
-          "params_digest": "sha256:45c2f38317d70317985c418f380f6cd6440fb5d14741bfab5078864fce39cfab",
-          "params_schema": {
-            "additionalProperties": false,
-            "properties": {
-              "expected_revision": {
-                "description": "Revision returned by show",
-                "pattern": "^[0-9]+$",
-                "type": "string"
-              },
-              "markdown": {
-                "type": "string"
-              },
-              "operation_id": {
-                "format": "uuid",
-                "type": "string"
-              }
-            },
-            "required": [
-              "markdown",
-              "expected_revision",
-              "operation_id"
-            ],
-            "type": "object"
-          },
-          "route": {
-            "method": "PUT",
-            "path": "/v1/supervisor/owner/api/settings/delivery-document"
-          }
-        }
-      },
-      "replaced_by": {
-        "command": "settings.set",
-        "key": "global.documents.delivery"
-      },
-      "summary": "Deprecated: use settings.set global.documents.delivery",
-      "target": {
-        "rule": "own"
-      }
-    },
-    {
-      "cli": [
-        "settings",
-        "delivery-document",
-        "show"
-      ],
-      "grant": "dashboard.read",
-      "kind": "read",
-      "name": "settings.delivery_document.show",
-      "owner_only": true,
-      "principals": {
-        "owner": {
-          "body": "query",
-          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
-          "params_schema": {
-            "additionalProperties": false,
-            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
-            "properties": {},
-            "required": [],
-            "type": "object"
-          },
-          "route": {
-            "method": "GET",
-            "path": "/api/settings/delivery-document"
-          }
-        },
-        "supervisor": {
-          "body": "query",
-          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
-          "params_schema": {
-            "additionalProperties": false,
-            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
-            "properties": {},
-            "required": [],
-            "type": "object"
-          },
-          "route": {
-            "method": "GET",
-            "path": "/v1/supervisor/owner/api/settings/delivery-document"
-          }
-        }
-      },
-      "replaced_by": {
-        "command": "settings.get",
-        "key": "global.documents.delivery"
-      },
-      "summary": "Deprecated: use settings.get global.documents.delivery",
-      "target": {
-        "rule": "own"
-      }
-    },
-    {
-      "cli": [
-        "settings",
-        "delivery-limits",
-        "set"
-      ],
-      "grant": "intelligence.admin",
-      "kind": "mutation",
-      "name": "settings.delivery_limits.set",
-      "owner_only": true,
-      "principals": {
-        "owner": {
-          "body": "params",
-          "params_digest": "sha256:ce0ae63c535d02abffda9e41a75e6a21031f1521b08f397307edaa9d4813a330",
-          "params_schema": {
-            "additionalProperties": false,
-            "properties": {
-              "expected_revision": {
-                "description": "Revision returned by show",
-                "pattern": "^[0-9]+$",
-                "type": "string"
-              },
-              "limits": {
-                "type": "object"
-              },
-              "operation_id": {
-                "format": "uuid",
-                "type": "string"
-              }
-            },
-            "required": [
-              "limits",
-              "expected_revision",
-              "operation_id"
-            ],
-            "type": "object"
-          },
-          "route": {
-            "method": "PUT",
-            "path": "/api/settings/delivery-limits"
-          }
-        },
-        "supervisor": {
-          "body": "params",
-          "params_digest": "sha256:ce0ae63c535d02abffda9e41a75e6a21031f1521b08f397307edaa9d4813a330",
-          "params_schema": {
-            "additionalProperties": false,
-            "properties": {
-              "expected_revision": {
-                "description": "Revision returned by show",
-                "pattern": "^[0-9]+$",
-                "type": "string"
-              },
-              "limits": {
-                "type": "object"
-              },
-              "operation_id": {
-                "format": "uuid",
-                "type": "string"
-              }
-            },
-            "required": [
-              "limits",
-              "expected_revision",
-              "operation_id"
-            ],
-            "type": "object"
-          },
-          "route": {
-            "method": "PUT",
-            "path": "/v1/supervisor/owner/api/settings/delivery-limits"
-          }
-        }
-      },
-      "replaced_by": {
-        "command": "settings.set",
-        "key": "global.delivery_limits"
-      },
-      "summary": "Deprecated: use settings.set global.delivery_limits",
-      "target": {
-        "rule": "own"
-      }
-    },
-    {
-      "cli": [
-        "settings",
-        "delivery-limits",
-        "show"
-      ],
-      "grant": "dashboard.read",
-      "kind": "read",
-      "name": "settings.delivery_limits.show",
-      "owner_only": true,
-      "principals": {
-        "owner": {
-          "body": "query",
-          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
-          "params_schema": {
-            "additionalProperties": false,
-            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
-            "properties": {},
-            "required": [],
-            "type": "object"
-          },
-          "route": {
-            "method": "GET",
-            "path": "/api/settings/delivery-limits"
-          }
-        },
-        "supervisor": {
-          "body": "query",
-          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
-          "params_schema": {
-            "additionalProperties": false,
-            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
-            "properties": {},
-            "required": [],
-            "type": "object"
-          },
-          "route": {
-            "method": "GET",
-            "path": "/v1/supervisor/owner/api/settings/delivery-limits"
-          }
-        }
-      },
-      "replaced_by": {
-        "command": "settings.get",
-        "key": "global.delivery_limits"
-      },
-      "summary": "Deprecated: use settings.get global.delivery_limits",
-      "target": {
-        "rule": "own"
-      }
-    },
-    {
-      "cli": [
-        "settings",
         "get"
       ],
       "grant": "dashboard.read",
@@ -14001,140 +13233,6 @@
         }
       },
       "summary": "Read the value and revision of one settings key",
-      "target": {
-        "rule": "own"
-      }
-    },
-    {
-      "cli": [
-        "settings",
-        "global-supervisor-document",
-        "set"
-      ],
-      "grant": "intelligence.admin",
-      "kind": "mutation",
-      "name": "settings.global_supervisor_document.set",
-      "owner_only": true,
-      "principals": {
-        "owner": {
-          "body": "params",
-          "params_digest": "sha256:45c2f38317d70317985c418f380f6cd6440fb5d14741bfab5078864fce39cfab",
-          "params_schema": {
-            "additionalProperties": false,
-            "properties": {
-              "expected_revision": {
-                "description": "Revision returned by show",
-                "pattern": "^[0-9]+$",
-                "type": "string"
-              },
-              "markdown": {
-                "type": "string"
-              },
-              "operation_id": {
-                "format": "uuid",
-                "type": "string"
-              }
-            },
-            "required": [
-              "markdown",
-              "expected_revision",
-              "operation_id"
-            ],
-            "type": "object"
-          },
-          "route": {
-            "method": "PUT",
-            "path": "/api/settings/global-supervisor-document"
-          }
-        },
-        "supervisor": {
-          "body": "params",
-          "params_digest": "sha256:45c2f38317d70317985c418f380f6cd6440fb5d14741bfab5078864fce39cfab",
-          "params_schema": {
-            "additionalProperties": false,
-            "properties": {
-              "expected_revision": {
-                "description": "Revision returned by show",
-                "pattern": "^[0-9]+$",
-                "type": "string"
-              },
-              "markdown": {
-                "type": "string"
-              },
-              "operation_id": {
-                "format": "uuid",
-                "type": "string"
-              }
-            },
-            "required": [
-              "markdown",
-              "expected_revision",
-              "operation_id"
-            ],
-            "type": "object"
-          },
-          "route": {
-            "method": "PUT",
-            "path": "/v1/supervisor/owner/api/settings/global-supervisor-document"
-          }
-        }
-      },
-      "replaced_by": {
-        "command": "settings.set",
-        "key": "global.documents.global_supervisor"
-      },
-      "summary": "Deprecated: use settings.set global.documents.global_supervisor",
-      "target": {
-        "rule": "own"
-      }
-    },
-    {
-      "cli": [
-        "settings",
-        "global-supervisor-document",
-        "show"
-      ],
-      "grant": "dashboard.read",
-      "kind": "read",
-      "name": "settings.global_supervisor_document.show",
-      "owner_only": true,
-      "principals": {
-        "owner": {
-          "body": "query",
-          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
-          "params_schema": {
-            "additionalProperties": false,
-            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
-            "properties": {},
-            "required": [],
-            "type": "object"
-          },
-          "route": {
-            "method": "GET",
-            "path": "/api/settings/global-supervisor-document"
-          }
-        },
-        "supervisor": {
-          "body": "query",
-          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
-          "params_schema": {
-            "additionalProperties": false,
-            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
-            "properties": {},
-            "required": [],
-            "type": "object"
-          },
-          "route": {
-            "method": "GET",
-            "path": "/v1/supervisor/owner/api/settings/global-supervisor-document"
-          }
-        }
-      },
-      "replaced_by": {
-        "command": "settings.get",
-        "key": "global.documents.global_supervisor"
-      },
-      "summary": "Deprecated: use settings.get global.documents.global_supervisor",
       "target": {
         "rule": "own"
       }
@@ -14242,678 +13340,6 @@
     {
       "cli": [
         "settings",
-        "node-limits",
-        "set"
-      ],
-      "grant": "intelligence.admin",
-      "kind": "mutation",
-      "name": "settings.node_limits.set",
-      "owner_only": true,
-      "principals": {
-        "owner": {
-          "body": "params",
-          "params_digest": "sha256:ce0ae63c535d02abffda9e41a75e6a21031f1521b08f397307edaa9d4813a330",
-          "params_schema": {
-            "additionalProperties": false,
-            "properties": {
-              "expected_revision": {
-                "description": "Revision returned by show",
-                "pattern": "^[0-9]+$",
-                "type": "string"
-              },
-              "limits": {
-                "type": "object"
-              },
-              "operation_id": {
-                "format": "uuid",
-                "type": "string"
-              }
-            },
-            "required": [
-              "limits",
-              "expected_revision",
-              "operation_id"
-            ],
-            "type": "object"
-          },
-          "route": {
-            "method": "PUT",
-            "path": "/api/settings/node-limits"
-          }
-        },
-        "supervisor": {
-          "body": "params",
-          "params_digest": "sha256:ce0ae63c535d02abffda9e41a75e6a21031f1521b08f397307edaa9d4813a330",
-          "params_schema": {
-            "additionalProperties": false,
-            "properties": {
-              "expected_revision": {
-                "description": "Revision returned by show",
-                "pattern": "^[0-9]+$",
-                "type": "string"
-              },
-              "limits": {
-                "type": "object"
-              },
-              "operation_id": {
-                "format": "uuid",
-                "type": "string"
-              }
-            },
-            "required": [
-              "limits",
-              "expected_revision",
-              "operation_id"
-            ],
-            "type": "object"
-          },
-          "route": {
-            "method": "PUT",
-            "path": "/v1/supervisor/owner/api/settings/node-limits"
-          }
-        }
-      },
-      "replaced_by": {
-        "command": "settings.set",
-        "key": "global.node_limits"
-      },
-      "summary": "Deprecated: use settings.set global.node_limits",
-      "target": {
-        "rule": "own"
-      }
-    },
-    {
-      "cli": [
-        "settings",
-        "node-limits",
-        "show"
-      ],
-      "grant": "dashboard.read",
-      "kind": "read",
-      "name": "settings.node_limits.show",
-      "owner_only": true,
-      "principals": {
-        "owner": {
-          "body": "query",
-          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
-          "params_schema": {
-            "additionalProperties": false,
-            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
-            "properties": {},
-            "required": [],
-            "type": "object"
-          },
-          "route": {
-            "method": "GET",
-            "path": "/api/settings/node-limits"
-          }
-        },
-        "supervisor": {
-          "body": "query",
-          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
-          "params_schema": {
-            "additionalProperties": false,
-            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
-            "properties": {},
-            "required": [],
-            "type": "object"
-          },
-          "route": {
-            "method": "GET",
-            "path": "/v1/supervisor/owner/api/settings/node-limits"
-          }
-        }
-      },
-      "replaced_by": {
-        "command": "settings.get",
-        "key": "global.node_limits"
-      },
-      "summary": "Deprecated: use settings.get global.node_limits",
-      "target": {
-        "rule": "own"
-      }
-    },
-    {
-      "cli": [
-        "settings",
-        "observation-limits",
-        "set"
-      ],
-      "grant": "intelligence.admin",
-      "kind": "mutation",
-      "name": "settings.observation_limits.set",
-      "owner_only": true,
-      "principals": {
-        "owner": {
-          "body": "params",
-          "params_digest": "sha256:ce0ae63c535d02abffda9e41a75e6a21031f1521b08f397307edaa9d4813a330",
-          "params_schema": {
-            "additionalProperties": false,
-            "properties": {
-              "expected_revision": {
-                "description": "Revision returned by show",
-                "pattern": "^[0-9]+$",
-                "type": "string"
-              },
-              "limits": {
-                "type": "object"
-              },
-              "operation_id": {
-                "format": "uuid",
-                "type": "string"
-              }
-            },
-            "required": [
-              "limits",
-              "expected_revision",
-              "operation_id"
-            ],
-            "type": "object"
-          },
-          "route": {
-            "method": "PUT",
-            "path": "/api/settings/observation-limits"
-          }
-        },
-        "supervisor": {
-          "body": "params",
-          "params_digest": "sha256:ce0ae63c535d02abffda9e41a75e6a21031f1521b08f397307edaa9d4813a330",
-          "params_schema": {
-            "additionalProperties": false,
-            "properties": {
-              "expected_revision": {
-                "description": "Revision returned by show",
-                "pattern": "^[0-9]+$",
-                "type": "string"
-              },
-              "limits": {
-                "type": "object"
-              },
-              "operation_id": {
-                "format": "uuid",
-                "type": "string"
-              }
-            },
-            "required": [
-              "limits",
-              "expected_revision",
-              "operation_id"
-            ],
-            "type": "object"
-          },
-          "route": {
-            "method": "PUT",
-            "path": "/v1/supervisor/owner/api/settings/observation-limits"
-          }
-        }
-      },
-      "replaced_by": {
-        "command": "settings.set",
-        "key": "global.observation_limits"
-      },
-      "summary": "Deprecated: use settings.set global.observation_limits",
-      "target": {
-        "rule": "own"
-      }
-    },
-    {
-      "cli": [
-        "settings",
-        "observation-limits",
-        "show"
-      ],
-      "grant": "dashboard.read",
-      "kind": "read",
-      "name": "settings.observation_limits.show",
-      "owner_only": true,
-      "principals": {
-        "owner": {
-          "body": "query",
-          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
-          "params_schema": {
-            "additionalProperties": false,
-            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
-            "properties": {},
-            "required": [],
-            "type": "object"
-          },
-          "route": {
-            "method": "GET",
-            "path": "/api/settings/observation-limits"
-          }
-        },
-        "supervisor": {
-          "body": "query",
-          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
-          "params_schema": {
-            "additionalProperties": false,
-            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
-            "properties": {},
-            "required": [],
-            "type": "object"
-          },
-          "route": {
-            "method": "GET",
-            "path": "/v1/supervisor/owner/api/settings/observation-limits"
-          }
-        }
-      },
-      "replaced_by": {
-        "command": "settings.get",
-        "key": "global.observation_limits"
-      },
-      "summary": "Deprecated: use settings.get global.observation_limits",
-      "target": {
-        "rule": "own"
-      }
-    },
-    {
-      "cli": [
-        "settings",
-        "profiles",
-        "limits",
-        "set"
-      ],
-      "grant": "intelligence.admin",
-      "kind": "mutation",
-      "name": "settings.profiles.limits.set",
-      "owner_only": true,
-      "principals": {
-        "owner": {
-          "body": "params",
-          "params_digest": "sha256:ce0ae63c535d02abffda9e41a75e6a21031f1521b08f397307edaa9d4813a330",
-          "params_schema": {
-            "additionalProperties": false,
-            "properties": {
-              "expected_revision": {
-                "description": "Revision returned by show",
-                "pattern": "^[0-9]+$",
-                "type": "string"
-              },
-              "limits": {
-                "type": "object"
-              },
-              "operation_id": {
-                "format": "uuid",
-                "type": "string"
-              }
-            },
-            "required": [
-              "limits",
-              "expected_revision",
-              "operation_id"
-            ],
-            "type": "object"
-          },
-          "route": {
-            "method": "PUT",
-            "path": "/api/settings/profiles/limits"
-          }
-        },
-        "supervisor": {
-          "body": "params",
-          "params_digest": "sha256:ce0ae63c535d02abffda9e41a75e6a21031f1521b08f397307edaa9d4813a330",
-          "params_schema": {
-            "additionalProperties": false,
-            "properties": {
-              "expected_revision": {
-                "description": "Revision returned by show",
-                "pattern": "^[0-9]+$",
-                "type": "string"
-              },
-              "limits": {
-                "type": "object"
-              },
-              "operation_id": {
-                "format": "uuid",
-                "type": "string"
-              }
-            },
-            "required": [
-              "limits",
-              "expected_revision",
-              "operation_id"
-            ],
-            "type": "object"
-          },
-          "route": {
-            "method": "PUT",
-            "path": "/v1/supervisor/owner/api/settings/profiles/limits"
-          }
-        }
-      },
-      "replaced_by": {
-        "command": "settings.set",
-        "key": "global.store_limits"
-      },
-      "summary": "Deprecated: use settings.set global.store_limits",
-      "target": {
-        "rule": "own"
-      }
-    },
-    {
-      "cli": [
-        "settings",
-        "profiles",
-        "limits",
-        "show"
-      ],
-      "grant": "dashboard.read",
-      "kind": "read",
-      "name": "settings.profiles.limits.show",
-      "owner_only": true,
-      "principals": {
-        "owner": {
-          "body": "query",
-          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
-          "params_schema": {
-            "additionalProperties": false,
-            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
-            "properties": {},
-            "required": [],
-            "type": "object"
-          },
-          "route": {
-            "method": "GET",
-            "path": "/api/settings/profiles/limits"
-          }
-        },
-        "supervisor": {
-          "body": "query",
-          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
-          "params_schema": {
-            "additionalProperties": false,
-            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
-            "properties": {},
-            "required": [],
-            "type": "object"
-          },
-          "route": {
-            "method": "GET",
-            "path": "/v1/supervisor/owner/api/settings/profiles/limits"
-          }
-        }
-      },
-      "replaced_by": {
-        "command": "settings.get",
-        "key": "global.store_limits"
-      },
-      "summary": "Deprecated: use settings.get global.store_limits",
-      "target": {
-        "rule": "own"
-      }
-    },
-    {
-      "cli": [
-        "settings",
-        "routing-document",
-        "set"
-      ],
-      "grant": "intelligence.admin",
-      "kind": "mutation",
-      "name": "settings.routing_document.set",
-      "owner_only": true,
-      "principals": {
-        "owner": {
-          "body": "params",
-          "params_digest": "sha256:45c2f38317d70317985c418f380f6cd6440fb5d14741bfab5078864fce39cfab",
-          "params_schema": {
-            "additionalProperties": false,
-            "properties": {
-              "expected_revision": {
-                "description": "Revision returned by show",
-                "pattern": "^[0-9]+$",
-                "type": "string"
-              },
-              "markdown": {
-                "type": "string"
-              },
-              "operation_id": {
-                "format": "uuid",
-                "type": "string"
-              }
-            },
-            "required": [
-              "markdown",
-              "expected_revision",
-              "operation_id"
-            ],
-            "type": "object"
-          },
-          "route": {
-            "method": "PUT",
-            "path": "/api/settings/routing-document"
-          }
-        },
-        "supervisor": {
-          "body": "params",
-          "params_digest": "sha256:45c2f38317d70317985c418f380f6cd6440fb5d14741bfab5078864fce39cfab",
-          "params_schema": {
-            "additionalProperties": false,
-            "properties": {
-              "expected_revision": {
-                "description": "Revision returned by show",
-                "pattern": "^[0-9]+$",
-                "type": "string"
-              },
-              "markdown": {
-                "type": "string"
-              },
-              "operation_id": {
-                "format": "uuid",
-                "type": "string"
-              }
-            },
-            "required": [
-              "markdown",
-              "expected_revision",
-              "operation_id"
-            ],
-            "type": "object"
-          },
-          "route": {
-            "method": "PUT",
-            "path": "/v1/supervisor/owner/api/settings/routing-document"
-          }
-        }
-      },
-      "replaced_by": {
-        "command": "settings.set",
-        "key": "global.documents.routing"
-      },
-      "summary": "Deprecated: use settings.set global.documents.routing",
-      "target": {
-        "rule": "own"
-      }
-    },
-    {
-      "cli": [
-        "settings",
-        "routing-document",
-        "show"
-      ],
-      "grant": "dashboard.read",
-      "kind": "read",
-      "name": "settings.routing_document.show",
-      "owner_only": true,
-      "principals": {
-        "owner": {
-          "body": "query",
-          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
-          "params_schema": {
-            "additionalProperties": false,
-            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
-            "properties": {},
-            "required": [],
-            "type": "object"
-          },
-          "route": {
-            "method": "GET",
-            "path": "/api/settings/routing-document"
-          }
-        },
-        "supervisor": {
-          "body": "query",
-          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
-          "params_schema": {
-            "additionalProperties": false,
-            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
-            "properties": {},
-            "required": [],
-            "type": "object"
-          },
-          "route": {
-            "method": "GET",
-            "path": "/v1/supervisor/owner/api/settings/routing-document"
-          }
-        }
-      },
-      "replaced_by": {
-        "command": "settings.get",
-        "key": "global.documents.routing"
-      },
-      "summary": "Deprecated: use settings.get global.documents.routing",
-      "target": {
-        "rule": "own"
-      }
-    },
-    {
-      "cli": [
-        "settings",
-        "selection-defaults",
-        "set"
-      ],
-      "grant": "intelligence.admin",
-      "kind": "mutation",
-      "name": "settings.selection_defaults.set",
-      "owner_only": true,
-      "principals": {
-        "owner": {
-          "body": "params",
-          "params_digest": "sha256:898b5d3cf5c05794f660d6a630080130493623b665ef2be447e52805c23dfcac",
-          "params_schema": {
-            "additionalProperties": false,
-            "properties": {
-              "expected_revision": {
-                "description": "Revision returned by show",
-                "pattern": "^[0-9]+$",
-                "type": "string"
-              },
-              "operation_id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "selection_defaults": {
-                "type": "object"
-              }
-            },
-            "required": [
-              "selection_defaults",
-              "expected_revision",
-              "operation_id"
-            ],
-            "type": "object"
-          },
-          "route": {
-            "method": "PUT",
-            "path": "/api/settings/selection-defaults"
-          }
-        },
-        "supervisor": {
-          "body": "params",
-          "params_digest": "sha256:898b5d3cf5c05794f660d6a630080130493623b665ef2be447e52805c23dfcac",
-          "params_schema": {
-            "additionalProperties": false,
-            "properties": {
-              "expected_revision": {
-                "description": "Revision returned by show",
-                "pattern": "^[0-9]+$",
-                "type": "string"
-              },
-              "operation_id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "selection_defaults": {
-                "type": "object"
-              }
-            },
-            "required": [
-              "selection_defaults",
-              "expected_revision",
-              "operation_id"
-            ],
-            "type": "object"
-          },
-          "route": {
-            "method": "PUT",
-            "path": "/v1/supervisor/owner/api/settings/selection-defaults"
-          }
-        }
-      },
-      "replaced_by": {
-        "command": "settings.set",
-        "key": "global.selection_defaults"
-      },
-      "summary": "Deprecated: use settings.set global.selection_defaults",
-      "target": {
-        "rule": "own"
-      }
-    },
-    {
-      "cli": [
-        "settings",
-        "selection-defaults",
-        "show"
-      ],
-      "grant": "dashboard.read",
-      "kind": "read",
-      "name": "settings.selection_defaults.show",
-      "owner_only": true,
-      "principals": {
-        "owner": {
-          "body": "query",
-          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
-          "params_schema": {
-            "additionalProperties": false,
-            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
-            "properties": {},
-            "required": [],
-            "type": "object"
-          },
-          "route": {
-            "method": "GET",
-            "path": "/api/settings/selection-defaults"
-          }
-        },
-        "supervisor": {
-          "body": "query",
-          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
-          "params_schema": {
-            "additionalProperties": false,
-            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
-            "properties": {},
-            "required": [],
-            "type": "object"
-          },
-          "route": {
-            "method": "GET",
-            "path": "/v1/supervisor/owner/api/settings/selection-defaults"
-          }
-        }
-      },
-      "replaced_by": {
-        "command": "settings.get",
-        "key": "global.selection_defaults"
-      },
-      "summary": "Deprecated: use settings.get global.selection_defaults",
-      "target": {
-        "rule": "own"
-      }
-    },
-    {
-      "cli": [
-        "settings",
         "set"
       ],
       "grant": "settings.admin",
@@ -15001,408 +13427,6 @@
         }
       },
       "summary": "Set a key at its expected revision and retain an idempotent receipt",
-      "target": {
-        "rule": "own"
-      }
-    },
-    {
-      "cli": [
-        "settings",
-        "source-retention-limits",
-        "set"
-      ],
-      "grant": "intelligence.admin",
-      "kind": "mutation",
-      "name": "settings.source_retention_limits.set",
-      "owner_only": true,
-      "principals": {
-        "owner": {
-          "body": "params",
-          "params_digest": "sha256:ce0ae63c535d02abffda9e41a75e6a21031f1521b08f397307edaa9d4813a330",
-          "params_schema": {
-            "additionalProperties": false,
-            "properties": {
-              "expected_revision": {
-                "description": "Revision returned by show",
-                "pattern": "^[0-9]+$",
-                "type": "string"
-              },
-              "limits": {
-                "type": "object"
-              },
-              "operation_id": {
-                "format": "uuid",
-                "type": "string"
-              }
-            },
-            "required": [
-              "limits",
-              "expected_revision",
-              "operation_id"
-            ],
-            "type": "object"
-          },
-          "route": {
-            "method": "PUT",
-            "path": "/api/settings/source-retention-limits"
-          }
-        },
-        "supervisor": {
-          "body": "params",
-          "params_digest": "sha256:ce0ae63c535d02abffda9e41a75e6a21031f1521b08f397307edaa9d4813a330",
-          "params_schema": {
-            "additionalProperties": false,
-            "properties": {
-              "expected_revision": {
-                "description": "Revision returned by show",
-                "pattern": "^[0-9]+$",
-                "type": "string"
-              },
-              "limits": {
-                "type": "object"
-              },
-              "operation_id": {
-                "format": "uuid",
-                "type": "string"
-              }
-            },
-            "required": [
-              "limits",
-              "expected_revision",
-              "operation_id"
-            ],
-            "type": "object"
-          },
-          "route": {
-            "method": "PUT",
-            "path": "/v1/supervisor/owner/api/settings/source-retention-limits"
-          }
-        }
-      },
-      "replaced_by": {
-        "command": "settings.set",
-        "key": "global.source_retention_limits"
-      },
-      "summary": "Deprecated: use settings.set global.source_retention_limits",
-      "target": {
-        "rule": "own"
-      }
-    },
-    {
-      "cli": [
-        "settings",
-        "source-retention-limits",
-        "show"
-      ],
-      "grant": "dashboard.read",
-      "kind": "read",
-      "name": "settings.source_retention_limits.show",
-      "owner_only": true,
-      "principals": {
-        "owner": {
-          "body": "query",
-          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
-          "params_schema": {
-            "additionalProperties": false,
-            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
-            "properties": {},
-            "required": [],
-            "type": "object"
-          },
-          "route": {
-            "method": "GET",
-            "path": "/api/settings/source-retention-limits"
-          }
-        },
-        "supervisor": {
-          "body": "query",
-          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
-          "params_schema": {
-            "additionalProperties": false,
-            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
-            "properties": {},
-            "required": [],
-            "type": "object"
-          },
-          "route": {
-            "method": "GET",
-            "path": "/v1/supervisor/owner/api/settings/source-retention-limits"
-          }
-        }
-      },
-      "replaced_by": {
-        "command": "settings.get",
-        "key": "global.source_retention_limits"
-      },
-      "summary": "Deprecated: use settings.get global.source_retention_limits",
-      "target": {
-        "rule": "own"
-      }
-    },
-    {
-      "cli": [
-        "settings",
-        "supervisor-document",
-        "set"
-      ],
-      "grant": "intelligence.admin",
-      "kind": "mutation",
-      "name": "settings.supervisor_document.set",
-      "owner_only": true,
-      "principals": {
-        "owner": {
-          "body": "params",
-          "params_digest": "sha256:45c2f38317d70317985c418f380f6cd6440fb5d14741bfab5078864fce39cfab",
-          "params_schema": {
-            "additionalProperties": false,
-            "properties": {
-              "expected_revision": {
-                "description": "Revision returned by show",
-                "pattern": "^[0-9]+$",
-                "type": "string"
-              },
-              "markdown": {
-                "type": "string"
-              },
-              "operation_id": {
-                "format": "uuid",
-                "type": "string"
-              }
-            },
-            "required": [
-              "markdown",
-              "expected_revision",
-              "operation_id"
-            ],
-            "type": "object"
-          },
-          "route": {
-            "method": "PUT",
-            "path": "/api/settings/supervisor-document"
-          }
-        },
-        "supervisor": {
-          "body": "params",
-          "params_digest": "sha256:45c2f38317d70317985c418f380f6cd6440fb5d14741bfab5078864fce39cfab",
-          "params_schema": {
-            "additionalProperties": false,
-            "properties": {
-              "expected_revision": {
-                "description": "Revision returned by show",
-                "pattern": "^[0-9]+$",
-                "type": "string"
-              },
-              "markdown": {
-                "type": "string"
-              },
-              "operation_id": {
-                "format": "uuid",
-                "type": "string"
-              }
-            },
-            "required": [
-              "markdown",
-              "expected_revision",
-              "operation_id"
-            ],
-            "type": "object"
-          },
-          "route": {
-            "method": "PUT",
-            "path": "/v1/supervisor/owner/api/settings/supervisor-document"
-          }
-        }
-      },
-      "replaced_by": {
-        "command": "settings.set",
-        "key": "global.documents.project_supervisor"
-      },
-      "summary": "Deprecated: use settings.set global.documents.project_supervisor",
-      "target": {
-        "rule": "own"
-      }
-    },
-    {
-      "cli": [
-        "settings",
-        "supervisor-document",
-        "show"
-      ],
-      "grant": "dashboard.read",
-      "kind": "read",
-      "name": "settings.supervisor_document.show",
-      "owner_only": true,
-      "principals": {
-        "owner": {
-          "body": "query",
-          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
-          "params_schema": {
-            "additionalProperties": false,
-            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
-            "properties": {},
-            "required": [],
-            "type": "object"
-          },
-          "route": {
-            "method": "GET",
-            "path": "/api/settings/supervisor-document"
-          }
-        },
-        "supervisor": {
-          "body": "query",
-          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
-          "params_schema": {
-            "additionalProperties": false,
-            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
-            "properties": {},
-            "required": [],
-            "type": "object"
-          },
-          "route": {
-            "method": "GET",
-            "path": "/v1/supervisor/owner/api/settings/supervisor-document"
-          }
-        }
-      },
-      "replaced_by": {
-        "command": "settings.get",
-        "key": "global.documents.project_supervisor"
-      },
-      "summary": "Deprecated: use settings.get global.documents.project_supervisor",
-      "target": {
-        "rule": "own"
-      }
-    },
-    {
-      "cli": [
-        "settings",
-        "supervisor-limits",
-        "set"
-      ],
-      "grant": "intelligence.admin",
-      "kind": "mutation",
-      "name": "settings.supervisor_limits.set",
-      "owner_only": true,
-      "principals": {
-        "owner": {
-          "body": "params",
-          "params_digest": "sha256:ce0ae63c535d02abffda9e41a75e6a21031f1521b08f397307edaa9d4813a330",
-          "params_schema": {
-            "additionalProperties": false,
-            "properties": {
-              "expected_revision": {
-                "description": "Revision returned by show",
-                "pattern": "^[0-9]+$",
-                "type": "string"
-              },
-              "limits": {
-                "type": "object"
-              },
-              "operation_id": {
-                "format": "uuid",
-                "type": "string"
-              }
-            },
-            "required": [
-              "limits",
-              "expected_revision",
-              "operation_id"
-            ],
-            "type": "object"
-          },
-          "route": {
-            "method": "PUT",
-            "path": "/api/settings/supervisor-limits"
-          }
-        },
-        "supervisor": {
-          "body": "params",
-          "params_digest": "sha256:ce0ae63c535d02abffda9e41a75e6a21031f1521b08f397307edaa9d4813a330",
-          "params_schema": {
-            "additionalProperties": false,
-            "properties": {
-              "expected_revision": {
-                "description": "Revision returned by show",
-                "pattern": "^[0-9]+$",
-                "type": "string"
-              },
-              "limits": {
-                "type": "object"
-              },
-              "operation_id": {
-                "format": "uuid",
-                "type": "string"
-              }
-            },
-            "required": [
-              "limits",
-              "expected_revision",
-              "operation_id"
-            ],
-            "type": "object"
-          },
-          "route": {
-            "method": "PUT",
-            "path": "/v1/supervisor/owner/api/settings/supervisor-limits"
-          }
-        }
-      },
-      "replaced_by": {
-        "command": "settings.set",
-        "key": "global.supervisor_limits"
-      },
-      "summary": "Deprecated: use settings.set global.supervisor_limits",
-      "target": {
-        "rule": "own"
-      }
-    },
-    {
-      "cli": [
-        "settings",
-        "supervisor-limits",
-        "show"
-      ],
-      "grant": "dashboard.read",
-      "kind": "read",
-      "name": "settings.supervisor_limits.show",
-      "owner_only": true,
-      "principals": {
-        "owner": {
-          "body": "query",
-          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
-          "params_schema": {
-            "additionalProperties": false,
-            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
-            "properties": {},
-            "required": [],
-            "type": "object"
-          },
-          "route": {
-            "method": "GET",
-            "path": "/api/settings/supervisor-limits"
-          }
-        },
-        "supervisor": {
-          "body": "query",
-          "params_digest": "sha256:97ec454c38d8d3404fdf13f7e1dcf6c98310e57896976eaeb0f9f48dfc660f24",
-          "params_schema": {
-            "additionalProperties": false,
-            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
-            "properties": {},
-            "required": [],
-            "type": "object"
-          },
-          "route": {
-            "method": "GET",
-            "path": "/v1/supervisor/owner/api/settings/supervisor-limits"
-          }
-        }
-      },
-      "replaced_by": {
-        "command": "settings.get",
-        "key": "global.supervisor_limits"
-      },
-      "summary": "Deprecated: use settings.get global.supervisor_limits",
       "target": {
         "rule": "own"
       }
@@ -16961,138 +14985,6 @@
     },
     {
       "cli": [
-        "supervisor",
-        "set"
-      ],
-      "grant": "supervisor.control",
-      "kind": "mutation",
-      "name": "supervisor.set",
-      "owner_only": true,
-      "principals": {
-        "owner": {
-          "body": "params",
-          "params_digest": "sha256:171f13d488d6990896187b64603e9acd2667477398496a2775369c5018b91486",
-          "params_schema": {
-            "additionalProperties": false,
-            "properties": {
-              "conversation_id": {
-                "description": "The supervisor's conversation, as supervisor.list shows it",
-                "format": "uuid",
-                "type": "string"
-              },
-              "enabled": {
-                "type": "boolean"
-              },
-              "expected_revision": {
-                "minimum": 0,
-                "type": "integer"
-              },
-              "intelligence_profile": {
-                "additionalProperties": false,
-                "description": "A level and one of its candidates",
-                "properties": {
-                  "candidate_id": {
-                    "description": "provider:model:reasoning, as the list shows it",
-                    "type": "string"
-                  },
-                  "profile_id": {
-                    "description": "The level document's id",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "profile_id",
-                  "candidate_id"
-                ],
-                "type": "object"
-              },
-              "operation_id": {
-                "description": "Your ID for this change; repeat it to retry safely",
-                "format": "uuid",
-                "type": "string"
-              }
-            },
-            "required": [
-              "conversation_id",
-              "operation_id",
-              "expected_revision",
-              "enabled"
-            ],
-            "type": "object"
-          },
-          "route": {
-            "method": "POST",
-            "path": "/api/supervisors/{id}/control"
-          }
-        },
-        "supervisor": {
-          "body": "params",
-          "params_digest": "sha256:171f13d488d6990896187b64603e9acd2667477398496a2775369c5018b91486",
-          "params_schema": {
-            "additionalProperties": false,
-            "properties": {
-              "conversation_id": {
-                "description": "The supervisor's conversation, as supervisor.list shows it",
-                "format": "uuid",
-                "type": "string"
-              },
-              "enabled": {
-                "type": "boolean"
-              },
-              "expected_revision": {
-                "minimum": 0,
-                "type": "integer"
-              },
-              "intelligence_profile": {
-                "additionalProperties": false,
-                "description": "A level and one of its candidates",
-                "properties": {
-                  "candidate_id": {
-                    "description": "provider:model:reasoning, as the list shows it",
-                    "type": "string"
-                  },
-                  "profile_id": {
-                    "description": "The level document's id",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "profile_id",
-                  "candidate_id"
-                ],
-                "type": "object"
-              },
-              "operation_id": {
-                "description": "Your ID for this change; repeat it to retry safely",
-                "format": "uuid",
-                "type": "string"
-              }
-            },
-            "required": [
-              "conversation_id",
-              "operation_id",
-              "expected_revision",
-              "enabled"
-            ],
-            "type": "object"
-          },
-          "route": {
-            "method": "POST",
-            "path": "/v1/supervisor/owner/api/supervisors/{id}/control"
-          }
-        }
-      },
-      "replaced_by": {
-        "command": "settings.set",
-        "key": "global.supervisors.<id>"
-      },
-      "summary": "Deprecated: use settings.set global.supervisors.<id>",
-      "target": {
-        "rule": "own"
-      }
-    },
-    {
-      "cli": [
         "swarm",
         "availability",
         "set"
@@ -18410,6 +16302,126 @@
       "cli": [
         "task",
         "dependency",
+        "cross-project",
+        "add"
+      ],
+      "grant": "task.edit",
+      "kind": "mutation",
+      "name": "task.dependency.cross_project.add",
+      "owner_only": false,
+      "principals": {
+        "owner": {
+          "body": "action_request",
+          "params_digest": "sha256:af9f5e4702fc75da068129ce8d76199bff9d30ae7fb66f9e3e9f429488b4c2dc",
+          "params_schema": {
+            "$ref": "protocol/dashboard-actions/v1/schema.json#kind=task.dependency.cross_project.add"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/v1/actions"
+          },
+          "subject": {
+            "id_param": "task_id",
+            "id_param_schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "revision_param": "expected_version",
+            "type": "task",
+            "version_key": "task"
+          }
+        },
+        "supervisor": {
+          "body": "action_request",
+          "params_digest": "sha256:af9f5e4702fc75da068129ce8d76199bff9d30ae7fb66f9e3e9f429488b4c2dc",
+          "params_schema": {
+            "$ref": "protocol/dashboard-actions/v1/schema.json#kind=task.dependency.cross_project.add"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/v1/actions"
+          },
+          "subject": {
+            "id_param": "task_id",
+            "id_param_schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "revision_param": "expected_version",
+            "type": "task",
+            "version_key": "task"
+          }
+        }
+      },
+      "summary": "Make a task wait for a blocker in another project, optionally resuming a held subject",
+      "target": {
+        "rule": "subject"
+      }
+    },
+    {
+      "cli": [
+        "task",
+        "dependency",
+        "cross-project",
+        "remove"
+      ],
+      "grant": "task.edit",
+      "kind": "mutation",
+      "name": "task.dependency.cross_project.remove",
+      "owner_only": false,
+      "principals": {
+        "owner": {
+          "body": "action_request",
+          "params_digest": "sha256:5e3b07640f20969d2048384a13a5cec769fe745f01639daeaa07061dfb768303",
+          "params_schema": {
+            "$ref": "protocol/dashboard-actions/v1/schema.json#kind=task.dependency.cross_project.remove"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/v1/actions"
+          },
+          "subject": {
+            "id_param": "task_id",
+            "id_param_schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "revision_param": "expected_version",
+            "type": "task",
+            "version_key": "task"
+          }
+        },
+        "supervisor": {
+          "body": "action_request",
+          "params_digest": "sha256:5e3b07640f20969d2048384a13a5cec769fe745f01639daeaa07061dfb768303",
+          "params_schema": {
+            "$ref": "protocol/dashboard-actions/v1/schema.json#kind=task.dependency.cross_project.remove"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/v1/actions"
+          },
+          "subject": {
+            "id_param": "task_id",
+            "id_param_schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "revision_param": "expected_version",
+            "type": "task",
+            "version_key": "task"
+          }
+        }
+      },
+      "summary": "Remove a cross-project blocking dependency from a task",
+      "target": {
+        "rule": "subject"
+      }
+    },
+    {
+      "cli": [
+        "task",
+        "dependency",
         "remove"
       ],
       "grant": "task.edit",
@@ -18862,6 +16874,184 @@
     {
       "cli": [
         "task",
+        "label-durations"
+      ],
+      "grant": "dashboard.read",
+      "kind": "read",
+      "name": "task.label_durations",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:2cdd1452288269a582335e1c9b15772a7540037a82037c74e47c24faa6997ee1",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "label": {
+                "description": "Opaque, exact (never trimmed): 1-128 UTF-8 bytes, no control characters",
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "label"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/human/work/label-durations"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:2cdd1452288269a582335e1c9b15772a7540037a82037c74e47c24faa6997ee1",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "label": {
+                "description": "Opaque, exact (never trimmed): 1-128 UTF-8 bytes, no control characters",
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "label"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/owner/api/human/work/label-durations"
+          }
+        }
+      },
+      "summary": "Completed-task durations and remaining story points of one label in one project",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "task",
+        "label-progress"
+      ],
+      "grant": "dashboard.read",
+      "kind": "read",
+      "name": "task.label_progress",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:68b46496ed1a29e0293c462e1d49996a97bd3fa84cff8453b4216463749a1078",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "label": {
+                "description": "Opaque, exact (never trimmed): 1-128 UTF-8 bytes, no control characters",
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "label_prefix": {
+                "description": "Opaque, exact (never trimmed): 1-128 UTF-8 bytes, no control characters",
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "limit": {
+                "default": 50,
+                "description": "Groups per read",
+                "maximum": 100,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "open_only": {
+                "default": false,
+                "description": "Only groups with a draft or active task",
+                "type": "boolean"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/human/work/label-progress"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:68b46496ed1a29e0293c462e1d49996a97bd3fa84cff8453b4216463749a1078",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "label": {
+                "description": "Opaque, exact (never trimmed): 1-128 UTF-8 bytes, no control characters",
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "label_prefix": {
+                "description": "Opaque, exact (never trimmed): 1-128 UTF-8 bytes, no control characters",
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "limit": {
+                "default": 50,
+                "description": "Groups per read",
+                "maximum": 100,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "open_only": {
+                "default": false,
+                "description": "Only groups with a draft or active task",
+                "type": "boolean"
+              },
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/owner/api/human/work/label-progress"
+          }
+        }
+      },
+      "summary": "Task counts, story points, percent complete and documents by label across your projects",
+      "target": {
+        "rule": "own"
+      }
+    },
+    {
+      "cli": [
+        "task",
         "list"
       ],
       "grant": "task.read",
@@ -18871,13 +17061,19 @@
       "principals": {
         "owner": {
           "body": "query",
-          "params_digest": "sha256:5e03e475376708a8328a289ba1e68d1c6eeb8b503b61074c79ae749a776524e8",
+          "params_digest": "sha256:19f7922e597ed09300b02138b9cbdb31aba62604533db50bda61c83ce4c72792",
           "params_schema": {
             "additionalProperties": false,
             "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
             "properties": {
               "cursor": {
                 "description": "Opaque: the cursor a previous page returned",
+                "minLength": 1,
+                "type": "string"
+              },
+              "label": {
+                "description": "Opaque, exact (never trimmed): 1-128 UTF-8 bytes, no control characters",
+                "maxLength": 128,
                 "minLength": 1,
                 "type": "string"
               },
@@ -18911,13 +17107,19 @@
         },
         "supervisor": {
           "body": "query",
-          "params_digest": "sha256:5e03e475376708a8328a289ba1e68d1c6eeb8b503b61074c79ae749a776524e8",
+          "params_digest": "sha256:19f7922e597ed09300b02138b9cbdb31aba62604533db50bda61c83ce4c72792",
           "params_schema": {
             "additionalProperties": false,
             "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
             "properties": {
               "cursor": {
                 "description": "Opaque: the cursor a previous page returned",
+                "minLength": 1,
+                "type": "string"
+              },
+              "label": {
+                "description": "Opaque, exact (never trimmed): 1-128 UTF-8 bytes, no control characters",
+                "maxLength": 128,
                 "minLength": 1,
                 "type": "string"
               },
@@ -19167,6 +17369,125 @@
     {
       "cli": [
         "task",
+        "pause"
+      ],
+      "grant": "project.admin",
+      "kind": "mutation",
+      "name": "task.pause",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "action_request",
+          "params_digest": "sha256:55723a165d16dea35f9d25531eee4f0a92a7378923f60428a7ee2d15ca7cadfa",
+          "params_schema": {
+            "$ref": "protocol/dashboard-actions/v1/schema.json#kind=task.pause"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/v1/actions"
+          },
+          "subject": {
+            "id_param": "task_id",
+            "id_param_schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "revision_param": "expected_version",
+            "type": "task",
+            "version_key": "task"
+          }
+        },
+        "supervisor": {
+          "body": "action_request",
+          "params_digest": "sha256:55723a165d16dea35f9d25531eee4f0a92a7378923f60428a7ee2d15ca7cadfa",
+          "params_schema": {
+            "$ref": "protocol/dashboard-actions/v1/schema.json#kind=task.pause"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/v1/actions"
+          },
+          "subject": {
+            "id_param": "task_id",
+            "id_param_schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "revision_param": "expected_version",
+            "type": "task",
+            "version_key": "task"
+          }
+        }
+      },
+      "summary": "Pause a task, with a reason: no attempt of it starts until task.resume; a running attempt continues",
+      "target": {
+        "rule": "subject"
+      }
+    },
+    {
+      "cli": [
+        "task",
+        "project-durations"
+      ],
+      "grant": "dashboard.read",
+      "kind": "read",
+      "name": "task.project_durations",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "query",
+          "params_digest": "sha256:2450b1a802c2a3728505adc8b453c09070887a45805c331c8b5fdad3fa77e832",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/api/human/work/project-durations"
+          }
+        },
+        "supervisor": {
+          "body": "query",
+          "params_digest": "sha256:2450b1a802c2a3728505adc8b453c09070887a45805c331c8b5fdad3fa77e832",
+          "params_schema": {
+            "additionalProperties": false,
+            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
+            "properties": {
+              "project_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id"
+            ],
+            "type": "object"
+          },
+          "route": {
+            "method": "GET",
+            "path": "/v1/supervisor/owner/api/human/work/project-durations"
+          }
+        }
+      },
+      "summary": "Completed-task durations and remaining story points across one project",
+      "target": {
+        "param": "project_id",
+        "rule": "project"
+      }
+    },
+    {
+      "cli": [
+        "task",
         "reopen"
       ],
       "grant": "task.reopen",
@@ -19283,6 +17604,64 @@
     {
       "cli": [
         "task",
+        "resume"
+      ],
+      "grant": "project.admin",
+      "kind": "mutation",
+      "name": "task.resume",
+      "owner_only": true,
+      "principals": {
+        "owner": {
+          "body": "action_request",
+          "params_digest": "sha256:55723a165d16dea35f9d25531eee4f0a92a7378923f60428a7ee2d15ca7cadfa",
+          "params_schema": {
+            "$ref": "protocol/dashboard-actions/v1/schema.json#kind=task.resume"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/api/v1/actions"
+          },
+          "subject": {
+            "id_param": "task_id",
+            "id_param_schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "revision_param": "expected_version",
+            "type": "task",
+            "version_key": "task"
+          }
+        },
+        "supervisor": {
+          "body": "action_request",
+          "params_digest": "sha256:55723a165d16dea35f9d25531eee4f0a92a7378923f60428a7ee2d15ca7cadfa",
+          "params_schema": {
+            "$ref": "protocol/dashboard-actions/v1/schema.json#kind=task.resume"
+          },
+          "route": {
+            "method": "POST",
+            "path": "/v1/supervisor/owner/api/v1/actions"
+          },
+          "subject": {
+            "id_param": "task_id",
+            "id_param_schema": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "revision_param": "expected_version",
+            "type": "task",
+            "version_key": "task"
+          }
+        }
+      },
+      "summary": "End a task's pause, with a reason, so AQ offers it again",
+      "target": {
+        "rule": "subject"
+      }
+    },
+    {
+      "cli": [
+        "task",
         "retry"
       ],
       "grant": "task.retry",
@@ -19333,7 +17712,7 @@
           }
         }
       },
-      "summary": "Release a settled attempt for replacement; with enqueue=true, explicitly allow delivery after a supervisor dequeue; with fresh, use current source after a changed binding or unpublished delivery. Local fast-forward recovery supplies the retained patch and original criteria to one integration attempt; result.integration.check records its separate CI receipt",
+      "summary": "Release a settled attempt for replacement, or send a result delivery holds back to delivery, which decides again and starts no agent; with enqueue=true, explicitly allow delivery after a supervisor dequeue; with fresh, use current source after a changed binding or unpublished delivery. Local fast-forward recovery supplies the retained patch and original criteria to one integration attempt; result.integration.check records its separate CI receipt",
       "target": {
         "rule": "subject"
       }
@@ -21353,130 +19732,6 @@
         }
       },
       "summary": "Worker nodes: version, last seen, status and storage",
-      "target": {
-        "rule": "own"
-      }
-    },
-    {
-      "cli": [
-        "worker",
-        "receipt-recovery",
-        "request"
-      ],
-      "grant": "enqueue",
-      "kind": "mutation",
-      "name": "worker.receipt_recovery.request",
-      "owner_only": true,
-      "principals": {
-        "supervisor": {
-          "body": "params",
-          "params_digest": "sha256:938abe9cd1e2ee3d4a2277bc5a321470c6b20d4cf97f5b98f1f34c6a526ab6ff",
-          "params_schema": {
-            "additionalProperties": false,
-            "properties": {
-              "operation_id": {
-                "format": "uuid",
-                "type": "string"
-              },
-              "reason": {
-                "maxLength": 512,
-                "minLength": 1,
-                "type": "string"
-              },
-              "target": {
-                "additionalProperties": false,
-                "properties": {
-                  "boot_id": {
-                    "format": "uuid",
-                    "type": "string"
-                  },
-                  "expected_attempt_id": {
-                    "format": "uuid",
-                    "type": "string"
-                  },
-                  "expected_generation": {
-                    "minimum": 1,
-                    "type": "integer"
-                  },
-                  "machine_id": {
-                    "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
-                    "type": "string"
-                  },
-                  "node_id": {
-                    "format": "uuid",
-                    "type": "string"
-                  },
-                  "slot": {
-                    "maximum": 1024,
-                    "minimum": 1,
-                    "type": "integer"
-                  }
-                },
-                "required": [
-                  "machine_id",
-                  "node_id",
-                  "boot_id",
-                  "slot",
-                  "expected_attempt_id",
-                  "expected_generation"
-                ],
-                "type": "object"
-              }
-            },
-            "required": [
-              "operation_id",
-              "reason",
-              "target"
-            ],
-            "type": "object"
-          },
-          "route": {
-            "method": "POST",
-            "path": "/v1/supervisor/receipt-recoveries"
-          }
-        }
-      },
-      "summary": "Request enrolled-worker receipt recovery for one held attempt in the supervisor’s project. Give an audit reason and reuse the operation ID when retrying",
-      "target": {
-        "rule": "own"
-      }
-    },
-    {
-      "cli": [
-        "worker",
-        "receipt-recovery",
-        "show"
-      ],
-      "grant": "graph.read",
-      "kind": "read",
-      "name": "worker.receipt_recovery.show",
-      "owner_only": true,
-      "principals": {
-        "supervisor": {
-          "body": "query",
-          "params_digest": "sha256:c81df1ad002a361f6875dd1242c165266f0094ef4786713e6f5eca6739fd5624",
-          "params_schema": {
-            "additionalProperties": false,
-            "description": "Path params as named; the other params are the route's query string. A param not listed is refused.",
-            "properties": {
-              "operation_id": {
-                "maxLength": 128,
-                "minLength": 1,
-                "type": "string"
-              }
-            },
-            "required": [
-              "operation_id"
-            ],
-            "type": "object"
-          },
-          "route": {
-            "method": "GET",
-            "path": "/v1/supervisor/receipt-recoveries/{operation_id}"
-          }
-        }
-      },
-      "summary": "Read the verified outcome or blocker for a supervised receipt recovery",
       "target": {
         "rule": "own"
       }

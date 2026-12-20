@@ -14,6 +14,7 @@ mod dashboard_assets;
 mod dashboard_errors;
 mod dashboard_mounts;
 mod dashboard_notifications;
+mod dashboard_plugins;
 mod dashboard_read;
 mod dashboard_search;
 mod dashboard_swarm;

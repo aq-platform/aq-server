@@ -44,6 +44,14 @@ pub enum Refreshed {
     },
 }
 
+/// Which green PRs can release a particular check barrier.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum HeldHead {
+    CurrentOrDescendant,
+    Descendant,
+    OpenExact,
+}
+
 pub struct CheckRequest<'a> {
     number: u64,
     required: Option<&'a [String]>,
@@ -56,6 +64,10 @@ pub struct CheckRequest<'a> {
     refreshed: Option<Refreshed>,
     owner_id: Option<u64>,
     moved_detail: Option<&'static str>,
+    unavailable: Option<&'static str>,
+    /// A task agent's check run (P34): only the checks decide; a head behind
+    /// the base is no reason to wait or refresh.
+    checks_only: bool,
 }
 impl<'a> CheckRequest<'a> {
     pub fn new(number: u64, required: Option<&'a [String]>, log_bytes: u64) -> Self {
@@ -70,7 +82,13 @@ impl<'a> CheckRequest<'a> {
             refreshed: None,
             owner_id: None,
             moved_detail: None,
+            unavailable: None,
+            checks_only: false,
         }
+    }
+    pub(super) fn checks_only(mut self, checks_only: bool) -> Self {
+        self.checks_only = checks_only;
+        self
     }
     pub(super) fn for_head(mut self, head: Option<&'a str>, frozen_target: bool) -> Self {
         self.expected_head = head;
@@ -106,6 +124,7 @@ impl<'a> CheckRequest<'a> {
                 seen.mergeable = "conflicting";
                 Break(Some(Completion::new("conflict", json!({}))))
             }
+            Mergeability::Behind if self.checks_only => Continue(()),
             Mergeability::Behind if !self.repair_behind => Break(None),
             _ => Continue(()),
         }
@@ -243,7 +262,7 @@ impl Delivery {
         target: &DeliveryTarget,
         request: &Value,
         head: &str,
-        changed_only: bool,
+        eligible: HeldHead,
     ) -> bool {
         let Some(number) = request["pull_request"].as_u64() else {
             return false;
@@ -271,8 +290,11 @@ impl Delivery {
         {
             return false;
         }
+        if eligible == HeldHead::OpenExact {
+            return pr.state == PullRequestState::Open && pr.head_sha == head;
+        }
         if pr.head_sha == head {
-            return !changed_only;
+            return eligible != HeldHead::Descendant;
         }
         let published = request["result_head"].as_str().unwrap_or(head);
         self.descendant_head(
@@ -310,6 +332,21 @@ impl Delivery {
             _ => None,
         };
         let completion = decided.or_else(|| {
+            if now_ms >= deadline_at_ms
+                && let (Some(detail), Some(seen)) = (request.unavailable, seen.as_mut())
+            {
+                // Give Actions the ordinary check window to start. If no
+                // eligible run ever appears, surface a failed verification
+                // instead of an endless sequence of anonymous timeouts.
+                let name: String = detail.chars().take(NAME_BYTES).collect();
+                seen.checks_state = "failed";
+                seen.checks_failed = vec![name.clone()];
+                return Some(Completion {
+                    diagnostic: Some("github_checks_unavailable"),
+                    detail: Some(detail.to_owned()),
+                    ..Completion::new("failed", json!({"names":[name]}))
+                });
+            }
             (now_ms >= deadline_at_ms).then(|| match request.moved_detail {
                 Some(detail) => moved_head("timeout", detail),
                 None => Completion::new("timeout", json!({})),
@@ -473,12 +510,33 @@ impl Delivery {
         if let Break(result) = request.initial(initial, &target.default_branch, seen) {
             return result;
         }
-        let checks = self
+        let checks = match self
             .github
             .checks(&target.github, request.number, request.required)
             .await
-            .inspect_err(|error| unread(request.number, error))
-            .ok()?;
+        {
+            Ok(checks) => checks,
+            Err(error) => {
+                unread(request.number, &error);
+                let detail = match error {
+                    GitHubApiError::ChecksUnavailable(reason) => reason,
+                    GitHubApiError::Status {
+                        status: 401 | 403, ..
+                    } => {
+                        "GitHub denied access. Confirm the App can read branch rules, checks and statuses."
+                    }
+                    _ => return None,
+                };
+                request.unavailable = Some(detail);
+                seen.checks_state = "pending";
+                seen.checks_head = Some(initial.head_sha.clone());
+                seen.checks_log = Some(CheckLog {
+                    head: initial.head_sha.clone(),
+                    tail: detail.to_owned(),
+                });
+                return None;
+            }
+        };
         if let Break(result) = request.checked(&checks, &target.default_branch, (initial, seen)) {
             if checks.pull_request.head_sha != initial.head_sha && request.repair_behind {
                 request.moved_detail =
@@ -492,6 +550,7 @@ impl Delivery {
         if checks.state == ChecksState::Passed
             && pr.state == PullRequestState::Open
             && !checks.merge_queue
+            && !request.checks_only
         {
             match pr.mergeability {
                 // A check may verify an external descendant for reporting.

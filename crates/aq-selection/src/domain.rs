@@ -157,6 +157,22 @@ pub struct AuthorizedCredential {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub material_owner: Option<ArtifactRef>,
 }
+impl AuthorizedCredential {
+    /// The non-secret node endpoint pinned by a credential-free Ollama offer.
+    pub fn is_ollama_record(&self) -> bool {
+        self.provider == "ollama"
+            && self.kind == crate::CredentialKind::ApiKey
+            && self.profile.version.as_str() == "1"
+            && self
+                .profile
+                .id
+                .as_str()
+                .strip_prefix("aq.provider-record/")
+                .and_then(|id| id.parse::<Uuid>().ok())
+                .is_some_and(|id| !id.is_nil())
+    }
+}
+
 #[derive(JsonSchema, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ObservationScope {

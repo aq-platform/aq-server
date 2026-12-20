@@ -50,6 +50,14 @@ where
             "/api/playbooks/sources/{id}/restore",
             post(restore::<S, O, E>),
         )
+        .route(
+            "/api/playbooks/sources/{id}/tests",
+            get(tests_list::<S, O, E>).post(tests_add::<S, O, E>),
+        )
+        .route(
+            "/api/playbooks/sources/{id}/tests/{test_id}",
+            get(tests_show::<S, O, E>).delete(tests_remove::<S, O, E>),
+        )
         .layer(DefaultBodyLimit::max(BODY_BYTES))
         .route(
             "/api/playbooks/sources/routing/recompile",
@@ -62,6 +70,7 @@ where
 
 async fn recompile_routing<S: Server, O: Into<Uuid>, E: From<Error>>(
     State(s): State<S>,
+    #[cfg(feature = "scoped_playbooks")] _: crate::library::supervision::LegacyWrite,
     owner: O,
     Json(request): Json<crate::continuity::Recompile>,
 ) -> Result<Json<Value>, E> {
@@ -120,11 +129,23 @@ pub(crate) fn source_name(what: &str, value: &str) -> Result<(), Error> {
     }
 }
 
+// The compatibility commands combine save and author in one operation.
+// Delegated writers use the scope-checked library through the machine bridge.
+async fn legacy_owner(_pool: &PgPool, _owner: Uuid) -> Result<Option<Value>, Error> {
+    #[cfg(feature = "scoped_playbooks")]
+    return crate::library::supervision::owner_by(_pool, _owner)
+        .await
+        .map(Some);
+    #[cfg(not(feature = "scoped_playbooks"))]
+    Ok(None)
+}
+
 /// Registers a new source and starts authoring it. What its playbook may do follows from the commands
 /// it names: the abilities those commands need, and no more.
-async fn register<S: Server, O, E: From<Error>>(
+async fn register<S: Server, O: Into<Uuid>, E: From<Error>>(
     State(s): State<S>,
-    _: O,
+    #[cfg(feature = "scoped_playbooks")] _: crate::library::supervision::LegacyWrite,
+    owner: O,
     Json(body): Json<Register>,
 ) -> Result<Json<Value>, E> {
     source_name("id", &body.id)?;
@@ -160,8 +181,9 @@ async fn register<S: Server, O, E: From<Error>>(
         ))
         .into());
     }
-    store::register(s.as_ref(), &record, &body.markdown).await?;
-    complete::author(&s, &record.id).await?;
+    let by = legacy_owner(s.as_ref(), owner.into()).await?;
+    store::register_by(s.as_ref(), &record, &body.markdown, by.as_ref()).await?;
+    complete::author_by(&s, &record.id, by.as_ref()).await?;
     Ok(Json(one(&s, &record.id).await?))
 }
 
@@ -177,37 +199,43 @@ struct Markdown {
     operation_id: Option<Uuid>,
 }
 
-async fn markdown<S: Server, O, E: From<Error>>(
+async fn markdown<S: Server, O: Into<Uuid>, E: From<Error>>(
     State(s): State<S>,
-    _: O,
+    #[cfg(feature = "scoped_playbooks")] _: crate::library::supervision::LegacyWrite,
+    owner: O,
     Path(id): Path<String>,
     Json(body): Json<Markdown>,
 ) -> Result<Json<Value>, E> {
     let operation = body.operation_id.filter(|id| !id.is_nil());
-    store::set_markdown(
+    let by = legacy_owner(s.as_ref(), owner.into()).await?;
+    store::set_markdown_by(
         s.as_ref(),
         &id,
         &body.markdown,
         body.expected_revision,
         operation,
         body.callees.as_deref(),
+        by.as_ref(),
     )
     .await?;
-    complete::author(&s, &id).await?;
+    complete::author_by(&s, &id, by.as_ref()).await?;
     Ok(Json(one(&s, &id).await?))
 }
 
-async fn again<S: Server, O, E: From<Error>>(
+async fn again<S: Server, O: Into<Uuid>, E: From<Error>>(
     State(s): State<S>,
-    _: O,
+    #[cfg(feature = "scoped_playbooks")] _: crate::library::supervision::LegacyWrite,
+    owner: O,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, E> {
-    complete::author(&s, &id).await?;
+    let by = legacy_owner(s.as_ref(), owner.into()).await?;
+    complete::author_by(&s, &id, by.as_ref()).await?;
     Ok(Json(one(&s, &id).await?))
 }
 
 async fn rollback<S: Server, O, E: From<Error>>(
     State(s): State<S>,
+    #[cfg(feature = "scoped_playbooks")] _: crate::library::supervision::LegacyWrite,
     _: O,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, E> {
@@ -224,6 +252,7 @@ struct Restore {
 
 async fn restore<S: Server, O, E: From<Error>>(
     State(s): State<S>,
+    #[cfg(feature = "scoped_playbooks")] _: crate::library::supervision::LegacyWrite,
     _: O,
     Path(id): Path<String>,
     Json(body): Json<Restore>,
@@ -234,9 +263,47 @@ async fn restore<S: Server, O, E: From<Error>>(
 
 async fn remove<S: Server, O, E: From<Error>>(
     State(s): State<S>,
+    #[cfg(feature = "scoped_playbooks")] _: crate::library::supervision::LegacyWrite,
     _: O,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, E> {
     complete::remove(&s, &id).await?;
     Ok(Json(json!({"deleted": true})))
+}
+
+async fn tests_list<S: Server, O, E: From<Error>>(
+    State(s): State<S>,
+    _: O,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, E> {
+    one(&s, &id).await?;
+    Ok(Json(
+        json!({"items": crate::owner_tests::list(s.as_ref(), &id).await?}),
+    ))
+}
+async fn tests_show<S: Server, O, E: From<Error>>(
+    State(s): State<S>,
+    _: O,
+    Path((id, test)): Path<(String, Uuid)>,
+) -> Result<Json<Value>, E> {
+    one(&s, &id).await?;
+    Ok(Json(json!(
+        crate::owner_tests::show(s.as_ref(), &id, test).await?
+    )))
+}
+async fn tests_add<S: Server, O, E: From<Error>>(
+    State(s): State<S>,
+    _: O,
+    Path(id): Path<String>,
+    Json(body): Json<crate::owner_tests::Add>,
+) -> Result<Json<Value>, E> {
+    Ok(Json(json!(crate::owner_tests::add(&s, &id, body).await?)))
+}
+async fn tests_remove<S: Server, O, E: From<Error>>(
+    State(s): State<S>,
+    _: O,
+    Path((id, test)): Path<(String, Uuid)>,
+) -> Result<Json<Value>, E> {
+    crate::owner_tests::remove(&s, &id, test).await?;
+    Ok(Json(json!({"deleted":true})))
 }

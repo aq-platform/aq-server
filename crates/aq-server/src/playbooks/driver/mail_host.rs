@@ -26,11 +26,13 @@ impl DomainHost for MailHost {
         });
         match context {
             Ok(namespace) => {
+                self.service.execution_root = Some(root.to_owned());
                 self.service.execution_project = Some(namespace.project_id);
                 self.service.execution_workspace = Some(namespace.workspace_id);
                 true
             }
             Err(_) => {
+                self.service.execution_root = None;
                 self.service.execution_project = None;
                 self.service.execution_workspace = None;
                 false
@@ -61,6 +63,26 @@ impl DomainHost for MailHost {
     }
     fn set_mode(&mut self, mode: HostMode) {
         self.mode = mode
+    }
+    #[cfg(feature = "scoped_playbooks")]
+    fn retained_delivery_completion(
+        &mut self,
+        root: &str,
+        intent: &Intent,
+        completion: &aq_playbook_host::model::EventContract,
+    ) -> Option<(String, serde_json::Value)> {
+        let (id, revision) = grant_actor(&intent.authority).ok()?;
+        let command = super::super::host_adapters::HostIntent::new(id, revision, intent);
+        let answer = self
+            .handle
+            .block_on(self.service.retained_delivery_completion(
+                &self.runtime,
+                root,
+                command,
+                completion,
+            ))
+            .ok()?;
+        Some((answer.outcome, answer.output))
     }
     fn reconcile_delivery(&mut self, intent: &Intent) -> Option<DispatchResult> {
         let command = intent.command.name.as_str();

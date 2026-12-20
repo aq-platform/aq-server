@@ -17,9 +17,12 @@ pub mod document;
 pub mod http;
 #[cfg(feature = "scoped_playbooks")]
 pub mod library;
+pub mod owner_tests;
 pub mod request;
 pub mod runs;
 pub mod save;
+#[cfg(feature = "scoped_playbooks")]
+pub mod scoped_activations;
 #[cfg(feature = "scoped_playbooks")]
 pub mod scoped_settings;
 pub mod settings_backend;

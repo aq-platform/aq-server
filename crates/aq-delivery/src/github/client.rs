@@ -67,6 +67,7 @@ impl<'a> ApiRequest<'a> {
 pub struct GitHubClient {
     http: reqwest::Client,
     base: Url,
+    pub(super) dotcom: bool,
 }
 
 /// An `http(s)` URL without credentials, query or fragment. A path prefix
@@ -86,8 +87,81 @@ fn valid_http_endpoint(url: &Url) -> bool {
 fn no_credentials(url: &Url) -> bool {
     url.username().is_empty() && url.password().is_none()
 }
+/// A transport failure as reqwest's own description (without the URL) and
+/// one cause class from [`cause_class`], e.g.
+/// `error decoding response body (timeout)`. Only the class is derived from
+/// the source chain; no source text is carried, so no URL, path, query,
+/// header or credential can appear.
 fn transport(error: reqwest::Error) -> GitHubApiError {
-    GitHubApiError::Transport(error.without_url().to_string())
+    let class = cause_class(&error);
+    GitHubApiError::Transport(format!("{} ({class})", error.without_url()))
+}
+
+/// Exactly one class from a fixed list: `timeout`, `dns`, `tls`,
+/// `connection_refused`, `network_unreachable`, `connection_reset`,
+/// `connection_closed`, `connect`, `body`, `request` or `other`. The source
+/// chain is walked outermost first; the first specific cause wins, then
+/// reqwest's own kind.
+fn cause_class(error: &reqwest::Error) -> &'static str {
+    use std::error::Error as _;
+    use std::io::ErrorKind;
+    if error.is_timeout() {
+        return "timeout";
+    }
+    let connect = error.is_connect();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        // hyper-util's private `ConnectError` names a resolver failure by
+        // its fixed message; the text itself is never carried.
+        if connect && cause.to_string() == "dns error" {
+            return "dns";
+        }
+        if let Some(hyper) = cause.downcast_ref::<hyper::Error>() {
+            if hyper.is_timeout() {
+                return "timeout";
+            }
+            if hyper.is_incomplete_message() {
+                return "connection_closed";
+            }
+        }
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            let class = match io.kind() {
+                ErrorKind::TimedOut => Some("timeout"),
+                ErrorKind::ConnectionRefused => Some("connection_refused"),
+                ErrorKind::NetworkUnreachable
+                | ErrorKind::HostUnreachable
+                | ErrorKind::NetworkDown => Some("network_unreachable"),
+                ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::BrokenPipe => Some("connection_reset"),
+                // After TCP connected, a connect-phase protocol error or
+                // early EOF is the TLS handshake (tokio-rustls reports
+                // rustls errors as `InvalidData`).
+                ErrorKind::InvalidData | ErrorKind::UnexpectedEof if connect => Some("tls"),
+                ErrorKind::UnexpectedEof | ErrorKind::NotConnected => Some("connection_closed"),
+                _ => None,
+            };
+            if let Some(class) = class {
+                return class;
+            }
+            // `io::Error::source` skips a wrapped error itself (reqwest's
+            // connector wraps the TLS stream's `InvalidData` in `Other`).
+            if let Some(inner) = io.get_ref() {
+                source = Some(inner as &(dyn std::error::Error + 'static));
+                continue;
+            }
+        }
+        source = cause.source();
+    }
+    if connect {
+        "connect"
+    } else if error.is_body() || error.is_decode() {
+        "body"
+    } else if error.is_request() {
+        "request"
+    } else {
+        "other"
+    }
 }
 
 impl GitHubClient {
@@ -107,7 +181,8 @@ impl GitHubClient {
             .timeout(timeout)
             .build()
             .map_err(|_| GitHubApiError::Transport("cannot build the HTTP client".into()))?;
-        Ok(Self { http, base })
+        let dotcom = base.as_str() == "https://api.github.com/";
+        Ok(Self { http, base, dotcom })
     }
     pub fn base(&self) -> &Url {
         &self.base
@@ -219,6 +294,20 @@ impl GitHubClient {
         let error = map_error(status, &headers, &bytes, Utc::now());
         if let (Some(budget), GitHubApiError::Retryable { reset_at }) = (&mut budget, &error) {
             budget.retry_after(*reset_at, Utc::now());
+        }
+        // A denied request or quota hold must never be read as an empty
+        // ruleset. Only the exact subscription response on the first page
+        // of this GitHub.com endpoint is eligible for further verification.
+        if self.dotcom && get && api.path.contains("/rules/branches/")
+            && api.query.contains(&("page","1"))
+            && matches!(error, GitHubApiError::Status { status: 403, .. })
+            && serde_json::from_slice::<serde_json::Value>(&bytes).is_ok_and(|v| v==serde_json::json!({
+                "message":"Upgrade to GitHub Pro or make this repository public to enable this feature.",
+                "documentation_url":"https://docs.github.com/rest/repos/rules#get-rules-for-a-branch",
+                "status":"403"
+            }))
+        {
+            return Err(GitHubApiError::RulesUnavailable);
         }
         Err(error)
     }

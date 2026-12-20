@@ -1,0 +1,43 @@
+{
+  "contract": "human-work-label-progress-1",
+  "groups": [
+    {
+      "label": "group:alpha",
+      "task_counts": {
+        "draft": 2,
+        "active": 1,
+        "completed": 2,
+        "canceled": 1
+      },
+      "story_points": {
+        "draft": 2,
+        "active": 3,
+        "completed": 8,
+        "canceled": 8
+      },
+      "unestimated_tasks": 1,
+      "document_count": 2,
+      "documents": [
+        {
+          "id": "00000000-0000-0000-0000-0000000a0101",
+          "workspace_id": "00000000-0000-0000-0000-000000000002",
+          "title": "Alpha design notes",
+          "content_type": "note"
+        },
+        {
+          "id": "00000000-0000-0000-0000-0000000a0102",
+          "workspace_id": "00000000-0000-0000-0000-000000000002",
+          "title": "Alpha rollout checklist",
+          "content_type": "note"
+        }
+      ],
+      "documents_truncated": false,
+      "percent_complete": {
+        "by_count": 40,
+        "by_points": 61.53846153846154
+      }
+    }
+  ],
+  "has_more": false,
+  "unavailable_projects": 0
+}

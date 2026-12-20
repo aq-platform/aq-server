@@ -55,7 +55,7 @@ pub fn refusal(fresh: bool, held: Option<&'static str>) -> Option<(&'static str,
         (true, held) if !held.is_some_and(supports) => {
             let why = held.map_or_else(|| "it is not held".into(), holds::phrase);
             let message = format!(
-                "Fresh retry refused: it applies only to a task held because its project binding changed, its delivery was not published, or its last base is out of date; {why}."
+                "Fresh retry needs a changed binding, unpublished delivery, or outdated base; {why}."
             );
             Some((held.unwrap_or("fresh_retry_not_applicable"), message))
         }
@@ -136,7 +136,7 @@ pub async fn record(
     .execute(&mut *conn)
     .await?;
     sqlx::query(
-        "UPDATE task_holds SET cleared_at=$2,cleared_by='owner_override' WHERE task_id=$1 AND cleared_at IS NULL",
+        "UPDATE task_holds SET cleared_at=$2,cleared_by='owner_override' WHERE task_id=$1 AND cleared_at IS NULL AND reason<>'paused'",
     )
     .bind(task)
     .bind(now)

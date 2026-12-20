@@ -21,6 +21,7 @@ use uuid::Uuid;
 
 pub mod catalog;
 mod group;
+pub mod holds;
 #[cfg(test)]
 mod tests;
 
@@ -108,7 +109,7 @@ impl TaskState {
             Self::Completed
         } else if f.canceled {
             Self::Canceled
-        } else if f.started || f.held {
+        } else if f.started {
             Self::PickedUp
         } else if f.open && !f.held && !f.gated && f.unblocked {
             Self::Ready
@@ -152,6 +153,9 @@ pub struct Observation {
     pub transitions: Vec<Transition>,
     pub edges: Vec<Edge>,
     pub tasks: Vec<TaskView>,
+    /// Open, ungated tasks with a current claim but neither a start nor stop receipt.
+    #[serde(default)]
+    pub awaiting_start: BTreeSet<Uuid>,
     /// Projects with an enabled supervisor of their own.
     pub supervised: BTreeSet<Uuid>,
     pub grants: Vec<Grant>,
@@ -297,6 +301,9 @@ pub struct Finding {
     pub next_action: String,
     pub next_check_ms: u64,
     pub opened_at_ms: u64,
+    /// Completed review of the current hold. Never a pickup or progress receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reviewed_at_ms: Option<u64>,
     pub failed_mechanisms: BTreeSet<String>,
     pub actions: Vec<ActionRecord>,
     pub escalation: Option<Missing>,
@@ -626,6 +633,7 @@ fn open(t: &Transition, now: u64, owner: Actor) -> Finding {
         next_action: "choose a recovery path".into(),
         next_check_ms: now,
         opened_at_ms: now,
+        last_reviewed_at_ms: None,
         failed_mechanisms: BTreeSet::new(),
         actions: Vec::new(),
         escalation: None,
@@ -644,11 +652,14 @@ pub fn step(ledger: &mut Ledger, obs: &Observation, policy: &Policy) -> Vec<Effe
     let groups = group::group(obs);
     let present: BTreeMap<Uuid, &Transition> =
         obs.transitions.iter().map(|t| (finding_id(t), t)).collect();
-    let mut roots = BTreeSet::new();
+    let mut root_for = BTreeMap::new();
     let mut opened = Vec::new();
     for g in &groups {
         let id = finding_id(g.root);
-        roots.insert(id);
+        root_for.insert(id, id);
+        for symptom in &g.symptoms {
+            root_for.insert(finding_id(symptom), id);
+        }
         if obs.terminal.contains(&g.root.task)
             && ledger
                 .findings
@@ -692,18 +703,39 @@ pub fn step(ledger: &mut Ledger, obs: &Observation, policy: &Policy) -> Vec<Effe
             opened.push(id);
         }
     }
+    let mut inherited_waiters = Vec::new();
     for (id, f) in ledger.findings.iter_mut() {
-        if roots.contains(id) {
+        // Older ledgers only have affected. Preserve those identities before
+        // dropping stale entries, including after the cause's edges disappear.
+        for (&task, a) in &f.affected {
+            f.tracked_waiters
+                .entry(task)
+                .and_modify(|project| *project = project.or(a.project))
+                .or_insert(a.project);
+        }
+        if root_for.get(id) == Some(id) || matches!(f.status, Status::Resolved { .. }) {
             continue;
         }
-        let holder = holding(f, obs).map(finding_id);
+        let holder = holding(f, obs);
         match (&f.status, present.get(id)) {
-            // The same result still blocks under another stage: the cause
-            // has not cleared, it follows that transition's finding.
-            (Status::Recovering | Status::Escalated | Status::Grouped { .. }, None)
-                if holder.is_some() =>
+            // A new hold can follow a brief gap. Give its group the old
+            // pickup watch, including waiters whose edges already disappeared.
+            (_, None)
+                if holds::reviewing(f)
+                    && let Some(t) = holder
+                    && holds::applies(t)
+                    && let Some(&into) = root_for.get(&finding_id(t)) =>
             {
-                let into = holder.expect("checked above");
+                inherited_waiters.push((into, std::mem::take(&mut f.tracked_waiters)));
+                f.affected.clear();
+                f.status = Status::Grouped { into };
+                f.next_action = format!("follow finding {into}");
+            }
+            // The same result still blocks under another stage.
+            (Status::Recovering | Status::Escalated | Status::Grouped { .. }, None)
+                if let Some(t) = holder =>
+            {
+                let into = finding_id(t);
                 f.status = Status::Grouped { into };
                 f.next_action = format!("follow finding {into}");
             }
@@ -713,10 +745,7 @@ pub fn step(ledger: &mut Ledger, obs: &Observation, policy: &Policy) -> Vec<Effe
                 f.next_action = "verify the waiting tasks become ready and are picked up".into();
             }
             (Status::Recovering | Status::Escalated, Some(t)) if now >= t.expected_by_ms => {
-                let into = groups
-                    .iter()
-                    .find(|g| g.symptoms.iter().any(|s| finding_id(s) == *id))
-                    .map_or(*id, |g| finding_id(g.root));
+                let into = root_for.get(id).copied().unwrap_or(*id);
                 f.status = Status::Grouped { into };
                 f.next_action = format!("follow finding {into}");
             }
@@ -730,15 +759,23 @@ pub fn step(ledger: &mut Ledger, obs: &Observation, policy: &Policy) -> Vec<Effe
             _ => {}
         }
     }
+    for (root, waiters) in inherited_waiters {
+        let f = ledger.findings.get_mut(&root).expect("opened group root");
+        for (task, project) in waiters {
+            if task != f.cause.task {
+                let current = f.tracked_waiters.entry(task).or_default();
+                *current = current.or(project);
+            }
+        }
+    }
     let states: BTreeMap<Uuid, TaskState> = obs.tasks.iter().map(|v| (v.task, v.state)).collect();
     for f in ledger.findings.values_mut() {
-        // Older ledgers only have affected. Preserve those identities before
-        // dropping stale entries, including after the cause's edges disappear.
-        for (&task, a) in &f.affected {
-            f.tracked_waiters
-                .entry(task)
-                .and_modify(|project| *project = project.or(a.project))
-                .or_insert(a.project);
+        // An escalated review stays with Global through pickup verification.
+        // Older ledgers can still name Project after the handoff.
+        if holds::reviewing(f) && f.escalations > 0 {
+            f.owner = Actor::GlobalSupervisor;
+        } else if matches!(f.status, Status::Recovering | Status::Escalated) {
+            f.owner = owner_for(f.cause.project, &obs.supervised);
         }
         let settled = !obs.unsettled.contains(&f.cause.task) && holding(f, obs).is_none();
         let pickup = matches!(f.status, Status::Verifying { .. } | Status::Resolved { .. });
@@ -747,18 +784,23 @@ pub fn step(ledger: &mut Ledger, obs: &Observation, policy: &Policy) -> Vec<Effe
             match a.state {
                 Some(TaskState::Completed | TaskState::Canceled | TaskState::PickedUp) => false,
                 Some(TaskState::Ready) => true,
+                Some(TaskState::Waiting) if obs.awaiting_start.contains(task) => true,
                 _ => !pickup || !settled,
             }
         });
         for (&task, &project) in &f.tracked_waiters {
-            if states.get(&task) == Some(&TaskState::Ready) {
+            let state = states.get(&task).copied();
+            let preparing = state == Some(TaskState::Waiting) && obs.awaiting_start.contains(&task);
+            if state == Some(TaskState::Ready) || preparing {
                 let a = f.affected.entry(task).or_insert(Affected {
                     project,
-                    state: Some(TaskState::Ready),
+                    state,
                     ready_at_ms: None,
                     picked_up_at_ms: None,
                 });
-                a.ready_at_ms.get_or_insert(now);
+                if !preparing {
+                    a.ready_at_ms.get_or_insert(now);
+                }
                 a.picked_up_at_ms = None;
             }
         }
@@ -778,8 +820,12 @@ pub fn step(ledger: &mut Ledger, obs: &Observation, policy: &Policy) -> Vec<Effe
                 {
                     continue;
                 }
-                // A project supervisor can be approved after the finding opened.
-                f.owner = owner_for(t.project, &obs.supervised);
+                if holds::applies(t) {
+                    if now >= f.next_check_ms {
+                        holds::advance(f, t, now, &mut out);
+                    }
+                    continue;
+                }
                 // A permission or a new fact can make an escalated finding
                 // actionable between scheduled checks. Normal retries keep
                 // their backoff and an outstanding action keeps its identity.
@@ -871,6 +917,10 @@ fn recover(
                         path_actor(*actor)
                     )
                 }
+                Missing::Decision { .. } if t.mechanism == "delivery_admission" => format!(
+                    "Review the current result with task.delivery.show and resolve the admission hold before queueing. {}",
+                    t.evidence.join(" ")
+                ),
                 Missing::Decision { .. } if t.stage == Stage::Merge => format!(
                     "inspect the merge queue and required checks: {}; follow delivery's merge outcome before retrying",
                     t.evidence.join("; ")
@@ -929,7 +979,14 @@ fn action_text(action: &ActionRecord, path: &catalog::Path) -> String {
 fn holding<'a>(f: &Finding, obs: &'a Observation) -> Option<&'a Transition> {
     obs.transitions
         .iter()
-        .filter(|t| t.task == f.cause.task && t.subject == f.cause.subject)
+        .filter(|t| {
+            t.task == f.cause.task
+                && (t.subject == f.cause.subject
+                    // A new verified refusal on the same gate replaces the generic
+                    // review. Only the current review should monitor pickup.
+                    || (holds::reviewing(f) && holds::applies(t)
+                        && t.project == f.cause.project && t.expected_by_ms <= obs.now_ms))
+        })
         .min_by_key(|t| (t.expected_by_ms, finding_id(t)))
 }
 
@@ -946,6 +1003,9 @@ fn verify(f: &mut Finding, obs: &Observation, policy: &Policy, out: &mut Vec<Eff
             f.next_action = next;
             f.next_check_ms = now.saturating_add(policy.pickup_ms);
         }
+        return;
+    }
+    if holds::reviewing(f) && !holds::pickup_verified(f, obs, policy, out) {
         return;
     }
     if f.affected.is_empty() {
@@ -974,7 +1034,7 @@ fn verify(f: &mut Finding, obs: &Observation, policy: &Policy, out: &mut Vec<Eff
         return;
     }
     f.next_check_ms = now.saturating_add(policy.pickup_ms);
-    // Reconciliation retained only currently ready and unplaced waiters.
+    // Unplaced tasks and live offers without a start receipt both need follow-up.
     let late: Vec<(Uuid, Option<Uuid>)> = f
         .affected
         .iter()
@@ -982,7 +1042,13 @@ fn verify(f: &mut Finding, obs: &Observation, policy: &Policy, out: &mut Vec<Eff
         .collect();
     let names: Vec<String> = late
         .iter()
-        .map(|(task, _)| format!("{task} (Ready)"))
+        .map(|(task, _)| {
+            if obs.awaiting_start.contains(task) {
+                format!("{task} (claimed, awaiting start receipt)")
+            } else {
+                format!("{task} (Ready)")
+            }
+        })
         .collect();
     f.next_action = format!("check why tasks are not picked up: {}", names.join(", "));
     // Not picked up in time: tell whoever owns each newly late task's

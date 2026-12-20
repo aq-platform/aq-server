@@ -123,6 +123,9 @@ impl QueueRecovery<'_> {
                 MergeAttempt::InvalidMergeCommit(_) => Ok(gate(
                     "the merge wait ended after an invalid merge-group commit",
                 )),
+                MergeAttempt::EnqueueDeferred => Ok(retry(
+                    "waiting for an earlier migration to leave the merge queue",
+                )),
                 attempt => Ok(attempt),
             };
         };

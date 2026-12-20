@@ -34,6 +34,7 @@ pub(super) fn candidate(h: &Harness, receipt: Uuid) -> CandidateRequest {
             email: "coordinator@example.test".into(),
             message: "central candidate".into(),
         },
+        pin_update: None,
     }
 }
 pub(super) async fn retain(h: &Harness) -> Uuid {

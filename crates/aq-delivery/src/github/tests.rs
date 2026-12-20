@@ -17,6 +17,7 @@ const APP_ID: u64 = 4242;
 mod commands;
 mod pulls;
 mod release_checks;
+mod transport;
 
 /// (private PKCS#1 PEM, public SPKI PEM), generated once per test process.
 fn keys() -> &'static (String, String) {
@@ -114,6 +115,11 @@ async fn handle(State(mock): State<Mock>, request: Request) -> Response {
     }
     response
 }
+fn live_base() -> Value {
+    json!({"name":"main","prefix":"refs/heads/","repository":{"nameWithOwner":"Acme/widgets"},
+           "target":{"oid":"d".repeat(40)}})
+}
+
 /// GraphQL's look at pull request 7's merge queue: whether its base has one,
 /// its entry, and its last queue event (`[typename, reason, createdAt]`).
 fn queue_look(enabled: bool, entry: Option<&str>, last: Option<(&str, &str, &str)>) -> Value {
@@ -123,6 +129,7 @@ fn queue_look(enabled: bool, entry: Option<&str>, last: Option<(&str, &str, &str
         .collect();
     json!({"data": {"repository": {"pullRequest": {
         "id": "PR_7", "isDraft": false, "isMergeQueueEnabled": enabled,
+        "baseRefName":"main", "baseRefOid":"c".repeat(40), "baseRef":live_base(),
         "mergeQueueEntry": entry.map(|state| json!({"state": state})),
         "timelineItems": {"nodes": nodes}
     }}}})
@@ -564,3 +571,46 @@ fn delivery_task_allowlist_narrows_enrolled_projects() {
 }
 
 mod rest_quota;
+
+#[tokio::test]
+async fn central_git_grant_rejects_other_repositories_excess_permissions_and_expiry() {
+    let (app, mock) = app().await;
+    let good = json!({
+        "token":"synthetic",
+        "expires_at":(Utc::now()+Span::hours(1)).to_rfc3339(),
+        "repositories":[{"id":45,"full_name":"acme/widgets"}],
+        "permissions":{"contents":"write","workflows":"write","metadata":"read"}
+    });
+    mock.reply(201, vec![], good.clone());
+    assert!(app.central_git_token("acme", "widgets", 45).await.is_ok());
+    assert_eq!(
+        mock.seen()[0].body,
+        json!({"repository_ids":[45],"permissions":{"contents":"write","workflows":"write"}})
+    );
+    for (field, invalid) in [
+        ("token", json!("not\nprintable")),
+        ("expires_at", json!(Utc::now().to_rfc3339())),
+        (
+            "repositories",
+            json!([{"id":46,"full_name":"acme/widgets"}]),
+        ),
+        ("repositories", json!([{"id":45,"full_name":"acme/other"}])),
+        (
+            "repositories",
+            json!([{"id":45,"full_name":"acme/widgets"},{"id":46,"full_name":"acme/other"}]),
+        ),
+        (
+            "permissions",
+            json!({"contents":"write","administration":"read"}),
+        ),
+        ("permissions", json!({"contents":"read"})),
+    ] {
+        let mut invalid_response = good.clone();
+        invalid_response[field] = invalid;
+        mock.reply(201, vec![], invalid_response);
+        assert!(
+            app.central_git_token("acme", "widgets", 45).await.is_err(),
+            "{field}"
+        );
+    }
+}

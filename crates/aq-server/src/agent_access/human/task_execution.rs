@@ -7,7 +7,7 @@ use crate::dashboard_api::{
     contract::Scope,
     errors::ApiError,
 };
-use crate::profiled_execution::{policy_retry, replacement};
+use crate::profiled_execution::replacement;
 use aq_human_work::TaskRetry as Retry;
 use aq_machine_control::{holds, owner_retry};
 use aq_profiled_state::replacement_sql as sql;
@@ -83,7 +83,16 @@ async fn authorize(
             )
             .with_message(&holds::retry_refusal("stall_quarantined")));
         }
-        let fresh = p.fresh && !stale_base(state, p.project_id, task, held).await?;
+        let abandoned = if p.fresh && matches!(assessment, replacement::Assessment::Fresh) {
+            let mut conn = state.store.pool.acquire().await.map_err(crate::error::db)?;
+            let latest = holds::latest_attempt(&mut conn, task)
+                .await
+                .map_err(|_| AppError::Internal)?;
+            abandoned_attempt(&mut conn, task, latest).await?.is_some()
+        } else {
+            false
+        };
+        let fresh = p.fresh && !abandoned && !stale_base(state, p.project_id, task, held).await?;
         if let Some((code, message)) = aq_machine_control::fresh::refusal(fresh, held) {
             let status = axum::http::StatusCode::UNPROCESSABLE_ENTITY;
             return Err(ApiError::new(status, code, "").with_message(&message));
@@ -93,6 +102,49 @@ async fn authorize(
         project_id: p.project_id,
     })
 }
+
+/// The result of `task` that delivery holds while its attempt keeps the
+/// task, marked to be announced again: its hold digest is cleared, so the
+/// next delivery pass sees its facts as moved (within `decision_repeat_ms`).
+/// The owner's retry starts the task's repair-return count again.
+async fn rerun_held_delivery(state: &AppState, task: Uuid) -> Result<Option<Uuid>> {
+    sqlx::query_scalar(
+        "WITH held AS (
+           UPDATE delivery_decisions d SET facts_digest='' FROM profiled_result_heads h
+           JOIN execution_attempts a ON a.attempt_id=h.attempt_id
+           WHERE d.task_id=$1 AND d.decision='held' AND h.report_id=d.result_id
+             AND a.task_id=d.task_id AND a.holds_task
+           RETURNING d.result_id
+         ), reset AS (
+           UPDATE delivery_tasks SET returns=0 WHERE task_id=$1 AND EXISTS(SELECT FROM held)
+         )
+         SELECT result_id FROM held",
+    )
+    .bind(task)
+    .fetch_optional(&state.store.pool)
+    .await
+    .map_err(crate::error::db)
+}
+
+/// A disposition ends the lineage. The boolean identifies an expired result
+/// whose prior retry hold also needs an owner release receipt.
+async fn abandoned_attempt(
+    conn: &mut sqlx::PgConnection,
+    task: Uuid,
+    attempt: Option<Uuid>,
+) -> Result<Option<bool>> {
+    sqlx::query_scalar(
+        "SELECT receipt->>'reason'='hold_expired'
+           AND EXISTS(SELECT 1 FROM profiled_result_heads WHERE attempt_id=$1)
+         FROM profiled_stopped_dispositions WHERE attempt_id=$1 AND task_id=$2",
+    )
+    .bind(attempt)
+    .bind(task)
+    .fetch_optional(conn)
+    .await
+    .map_err(crate::error::db)
+}
+
 /// A fresh retry without a hold requiring new source, whose latest attempt's replacement
 /// leaves its retained base for the moving ref ([`replacement::fresh_base`]): it is then a plain
 /// retry, and that replacement starts on the project's current source.
@@ -120,7 +172,7 @@ async fn stale_base(
     let context = rt.scheduling_context_latest(&revision, state);
     let context = context.await.map_err(|_| unavailable())?;
     let mut conn = state.store.pool.acquire().await.map_err(crate::error::db)?;
-    let latest = holds::latest_attempt(&mut conn, task).await;
+    let latest = owner_retry::predecessor(&mut conn, task).await;
     match latest.map_err(|_| AppError::Internal)? {
         Some(attempt) => replacement::fresh_base(state, task, attempt, &context.context).await,
         None => Ok(false),
@@ -204,9 +256,7 @@ async fn fresh_start(
         recorded_at_ms: i64::try_from(now).map_err(|_| AppError::Internal)?,
         project_revision: revision,
     };
-    let created =
-        replacement::release_with_policy_input(state, task, &r, Some(&f), owner_operation, None)
-            .await?;
+    let created = replacement::release_counted(state, task, &r, Some(&f), owner_operation).await?;
     fresh::post(
         &state.store.pool,
         aq_task_comments::Thread {
@@ -608,6 +658,16 @@ async fn execute(
         {
             return Ok(stale_or_overridden(task, prior_override));
         }
+        // A result delivery holds goes back to delivery, which decides again
+        // from its current facts. No agent starts (self-repair P25).
+        if !p.fresh
+            && let Some(result) = rerun_held_delivery(state, task).await?
+        {
+            return Ok(Outcome::confirmed(
+                vec![existing::entity("delivery_rerun", result, None)],
+                vec![],
+            ));
+        }
         let owner_operation = anchor.as_ref().map(|_| p.operation_id);
         // B4 checks stop, source and effects for the same predecessor as the scheduler.
         let now = now(state)?;
@@ -621,7 +681,16 @@ async fn execute(
         if quarantine && !explicit_reason(request) {
             return Ok(Outcome::refused("stall_quarantined"));
         }
-        let fresh = p.fresh && !stale_base(state, p.project_id, task, held).await?;
+        let predecessor = anchor.as_ref().and_then(|a| a.predecessor);
+        let abandoned =
+            if matches!(assessment, replacement::Assessment::Fresh) && predecessor.is_some() {
+                let mut conn = state.store.pool.acquire().await.map_err(crate::error::db)?;
+                abandoned_attempt(&mut conn, task, predecessor).await?
+            } else {
+                None
+            };
+        let fresh =
+            p.fresh && abandoned.is_none() && !stale_base(state, p.project_id, task, held).await?;
         // The exact proof a failed checkpoint's recovery still misses, if that is the case.
         let mut missing = None;
         // Quarantine masks these same proof gaps. Recover before the override,
@@ -667,21 +736,13 @@ async fn execute(
         } else {
             limit
         };
-        let policy_input = match (owner_operation, anchor.as_ref().and_then(|a| a.predecessor)) {
-            (Some(operation), Some(predecessor))
-                if limit.is_some() || assessment.replacement().is_some() =>
-            {
-                Box::pin(policy_retry::prepare(state, task, predecessor, operation)).await?
-            }
-            _ => None,
-        };
         if let Some(code) = limit {
             let reason = request.reason.as_deref().map(str::trim);
             let reason = reason.filter(|r| !r.is_empty()).unwrap_or(NO_REASON);
             let predecessor = anchor.as_ref().and_then(|a| a.predecessor);
             let o = (p.operation_id, predecessor.unwrap_or_default(), reason, now);
             let at = (p.project_id, workspace, task, revision);
-            assessment = override_limit(state, user, o, at, code).await?;
+            assessment = Box::pin(override_limit(state, user, o, at, code)).await?;
         }
         // Startup text can exceed its limit before the first attempt or after
         // a delivery return adds comments. Override it whenever retry is allowed.
@@ -721,35 +782,22 @@ async fn execute(
                 }
                 // Abandonment ends the old lineage. Retry acknowledges the fresh
                 // start without releasing anything or manufacturing an attempt.
-                if let Some(predecessor) = anchor.as_ref().and_then(|a| a.predecessor) {
-                    let abandoned: Option<bool> = sqlx::query_scalar(
-                        "SELECT receipt->>'reason'='hold_expired'
-                           AND EXISTS(SELECT 1 FROM profiled_result_heads WHERE attempt_id=$1)
-                         FROM profiled_stopped_dispositions WHERE attempt_id=$1 AND task_id=$2",
-                    )
-                    .bind(predecessor)
-                    .bind(task)
-                    .fetch_optional(&state.store.pool)
-                    .await
-                    .map_err(crate::error::db)?;
-                    if let Some(expired_result) = abandoned {
-                        if expired_result && let Some(operation) = owner_operation {
-                            let mut tx =
-                                state.store.pool.begin().await.map_err(crate::error::db)?;
-                            let created = record_retry_release(
-                                &mut tx,
-                                operation,
-                                task,
-                                predecessor,
-                                false,
-                                (state.clock)(),
-                            )
-                            .await?;
-                            tx.commit().await.map_err(crate::error::db)?;
-                            return Ok(released(predecessor, created));
-                        }
-                        return Ok(override_confirmed(task));
+                if let (Some(predecessor), Some(expired_result)) = (predecessor, abandoned) {
+                    if expired_result && let Some(operation) = owner_operation {
+                        let mut tx = state.store.pool.begin().await.map_err(crate::error::db)?;
+                        let created = record_retry_release(
+                            &mut tx,
+                            operation,
+                            task,
+                            predecessor,
+                            false,
+                            (state.clock)(),
+                        )
+                        .await?;
+                        tx.commit().await.map_err(crate::error::db)?;
+                        return Ok(released(predecessor, created));
                     }
+                    return Ok(override_confirmed(task));
                 }
                 return Ok(Outcome::refused("task_has_no_attempt"));
             }
@@ -759,25 +807,14 @@ async fn execute(
         {
             return Ok(stale_or_overridden(task, prior_override));
         }
-        let created = replacement::release_with_policy_input(
-            state,
-            task,
-            r,
-            None,
-            owner_operation,
-            policy_input.as_ref(),
-        )
-        .await?;
+        let created = replacement::release_counted(state, task, r, None, owner_operation).await?;
         Ok::<_, AppError>(released(r.predecessor, created))
     };
     run.await.unwrap_or_else(|error| {
-        if let AppError::Conflict(reason) = &error {
-            if reason == replacement::OWNER_QUESTION_PENDING {
-                return Outcome::refused(replacement::OWNER_QUESTION_PENDING);
-            }
-            if let Some(code) = policy_retry::refusal_code(reason) {
-                return Outcome::refused(code);
-            }
+        if let AppError::Conflict(reason) = &error
+            && reason == replacement::OWNER_QUESTION_PENDING
+        {
+            return Outcome::refused(replacement::OWNER_QUESTION_PENDING);
         }
         existing::failure(error)
     })

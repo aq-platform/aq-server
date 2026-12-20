@@ -64,6 +64,7 @@ fn default_execution_profile_pins_the_sandbox_and_limits() {
             process_limit: 512,
             startup_context_bytes: 262_144,
             max_output_tokens: 32_000,
+            worker_absence_ms: 0,
         }
     );
 }
@@ -171,6 +172,7 @@ fn every_harness_has_an_explicit_set_of_reasoning_levels() {
 }
 fn candidate(provider: &str, reasoning: &str, harnesses: &[&str]) -> Candidate {
     Candidate {
+        routing: None,
         provider: provider.into(),
         model: "m".into(),
         reasoning: reasoning.into(),
@@ -407,7 +409,8 @@ fn byte_limits_come_from_the_caller() {
     );
     assert_has(
         &from_source,
-        "role `developer`: name: is over the limit of 3 bytes",
+        // The longest document reports only its size, so check a shorter one.
+        "role `reviewer`: name: is over the limit of 3 bytes",
     );
     assert_has(
         &from_source,
@@ -444,7 +447,7 @@ fn compile_collects_parse_and_validation_problems() {
     };
     assert!(
         parse.starts_with(
-            "role document `roles/developer.md`: line 21: unknown heading `## Rulez`;"
+            "role document `roles/developer.md`: line 26: unknown heading `## Rulez`;"
         ),
         "{found:#?}"
     );
@@ -590,4 +593,57 @@ fn stored_retired_models_are_readable_and_reported_on_recompile() {
             harness: "antigravity".into(),
         })
     );
+}
+
+#[test]
+fn local_opencode_keeps_the_full_magnitude_model_through_profile_roundtrip() {
+    let model = "magnitude/hf:magnitudedev/Qwen4-35B-A3B-GGUF/NVFP4/Qwen4-35B-A3B-NVFP4-00001-of-00002.gguf";
+    let source = INTELLIGENCE.replace(
+        "openai | gpt-6 | default | codex, opencode",
+        &format!("ollama | {model} | default | opencode"),
+    );
+    let profile = parse_intelligence(&source).unwrap();
+    assert_eq!(profile.candidates[2].model, model);
+    assert_eq!(parse_intelligence(&profile.to_markdown()).unwrap(), profile);
+    let mut documents = set();
+    documents.execution[0].harnesses.push("opencode".into());
+    let index = documents
+        .intelligence
+        .iter()
+        .position(|p| p.id == profile.id)
+        .unwrap();
+    documents.intelligence[index] = profile;
+    validate(documents, &defaults(), &limits()).unwrap();
+}
+
+#[test]
+fn magnitude_profiles_reject_aliases_and_unroutable_names() {
+    for (provider, model) in [
+        ("openai", "magnitude/hf:magnitudedev/model.gguf"),
+        ("ollama", "hf:magnitudedev/model.gguf"),
+        ("ollama", "ollama/magnitude/hf:magnitudedev/model.gguf"),
+        ("ollama", "magnitude/hf:magnitudedev/../file"),
+        ("ollama", "magnitude/hf:magnitudedev/a//file"),
+        ("ollama", "magnitude/hf:magnitudedev/"),
+        ("ollama", "magnitude/hf:magnitudedev/."),
+        ("ollama", "magnitude/hf:magnitudedev/a:b"),
+        (
+            "ollama",
+            &format!("magnitude/hf:magnitudedev/{}", "a".repeat(256)),
+        ),
+    ] {
+        let mut documents = set();
+        documents.execution[0].harnesses.push("opencode".into());
+        let c = &mut documents.intelligence[0].candidates[0];
+        c.provider = provider.into();
+        c.model = model.into();
+        c.reasoning = "default".into();
+        c.harnesses = vec!["opencode".into()];
+        assert!(
+            problems(documents)
+                .iter()
+                .any(|p| p.contains("not allowed for harness `opencode`")),
+            "{provider}/{model}"
+        );
+    }
 }

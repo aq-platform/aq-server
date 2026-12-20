@@ -13,7 +13,7 @@ pub(super) fn key(row: &sqlx::postgres::PgRow) -> Option<Key> {
 }
 
 pub(crate) async fn complete(state: &AppState, key: Key, report: Uuid) -> Result<()> {
-    let (mut tx, r, existing, fenced) = playbook_locked(state, report, false).await?;
+    let (mut tx, r, existing, fenced) = playbook_locked(state, report, false, false, None).await?;
     if let Some(row) = &existing {
         let prior = status(row)?;
         if prior.disposition == AutoDisposition::Possible && self::key(row) == Some(key) {
@@ -79,7 +79,7 @@ pub(super) async fn evidence(
     let authority =
         authority::load_locked(state, tx, &r.report.binding.session, Policy::IdentityOnly).await?;
     if !r.is_current_report_head
-        || r.report.platform_interrupted()
+        || r.launch_failed
         || !authority.holds_task
         || !authority.stopped
         || authority.revoked
@@ -124,7 +124,7 @@ pub(super) async fn evidence(
         || reviewed_revision::receipt(tx, r.report.report_id)
             .await?
             .is_some()
-        || deliverable::refusal(tx, r, false).await?.is_some()
+        || deliverable::refusal(state, tx, r, false).await?.is_some()
         || !crate::task_workspace_delivery::gate(state, tx, r, false).await?
     {
         return Ok(None);

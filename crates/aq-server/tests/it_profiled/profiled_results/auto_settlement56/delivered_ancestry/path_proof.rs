@@ -25,10 +25,11 @@ pub(super) enum LaterPath {
     Retyped,
 }
 
-/// How aq-git answers the exact-entry reads on published main.
+/// How aq-git answers the path inventory and exact-entry reads.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Evidence {
     Complete,
+    TruncatedDiff,
     Truncated,
     /// Replies without an entry list.
     Missing,
@@ -40,6 +41,10 @@ const COMPONENTS: [&str; 10] = [
 ];
 
 pub(super) fn history(held: &Held, later: LaterPath, evidence: Evidence) {
+    history_at(held, &held.head, later, evidence);
+}
+
+pub(super) fn history_at(held: &Held, wire_head: &str, later: LaterPath, evidence: Evidence) {
     let repo = Repo::new();
     let dir = repo.0.path();
     std::fs::create_dir(dir.join("sub")).unwrap();
@@ -90,7 +95,12 @@ pub(super) fn history(held: &Held, later: LaterPath, evidence: Evidence) {
     assert!(patches.1.len() > 4_194_304);
     let listing = repo.git(&["ls-tree", &format!("{main}:sub")]);
     assert!(listing.len() > 64 * 1024);
-    held.history(patches);
+    {
+        let (original, later) = patches;
+        let mut patches = held.git.patches.lock().unwrap();
+        patches.insert((held.base.clone(), wire_head.into()), original);
+        patches.insert((wire_head.into(), MAIN.into()), later);
+    }
     let mut reads = held.git.path_reads.lock().unwrap();
     let diff =
         String::from_utf8(repo.git(&["diff", "--no-renames", "--name-status", &base, &head]))
@@ -112,11 +122,11 @@ pub(super) fn history(held: &Held, later: LaterPath, evidence: Evidence) {
     reads.insert(
         (
             "diff".into(),
-            json!({"base":oid(&held.base),"target":oid(&held.head),"limit":128}).to_string(),
+            json!({"base":oid(&held.base),"target":oid(wire_head),"limit":128}).to_string(),
         ),
-        json!({"truncated":false,"entries":paths}),
+        json!({"truncated":evidence == Evidence::TruncatedDiff,"entries":paths}),
     );
-    let mut todo = vec![(head, held.head.clone()), (main, MAIN.into())];
+    let mut todo = vec![(head, wire_head.to_owned()), (main, MAIN.into())];
     while let Some((real, wire)) = todo.pop() {
         let out = String::from_utf8(repo.git(&["ls-tree", &real])).unwrap();
         let mut entries = vec![];
