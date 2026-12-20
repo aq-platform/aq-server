@@ -82,6 +82,9 @@ pub struct SwarmMachine {
     pub cost: Option<MachineCost>,
     /// Present only for a service machine (a server-held key); None for legacy and `node:` machines.
     pub control: Option<MachineControl>,
+    /// Latest authenticated bundle phases; empty when no reports or requests exist.
+    #[serde(default)]
+    pub cli_fetch_progress: Vec<CliFetchProgress>,
     pub nodes: Vec<SwarmNode>,
 }
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -397,6 +400,31 @@ pub struct HoldReason {
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remedy: Option<String>,
+}
+
+/// Coarse fetch status. Workers currently report installed/waiting, not byte counters.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CliFetchState {
+    Pending,
+    Installed,
+    Failed,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CliFetchProgress {
+    pub cli: String,
+    pub version: String,
+    pub state: CliFetchState,
+    pub bundle_digest: Option<String>,
+    /// requested, awaiting_report, installed, or waiting; never inferred download percent.
+    pub phase: String,
+    /// Server request start; null for an unsolicited worker report.
+    pub started_at: Option<Timestamp>,
+    pub updated_at: Timestamp,
+    pub last_error: Option<String>,
+    /// Whether the worker report is within the inventory freshness interval.
+    pub fresh: bool,
 }
 
 #[cfg(test)]

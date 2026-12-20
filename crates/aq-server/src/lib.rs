@@ -25,6 +25,7 @@ pub use internal_work::InternalWork;
 pub mod lifecycle_artifacts;
 pub mod machine_actions;
 pub mod machine_api;
+pub mod machine_cli;
 mod manual_agents;
 pub mod node_storage;
 pub mod notifications;
@@ -350,6 +351,7 @@ pub fn build_admin_router_with_optional_owners(
         .merge(profiled_execution::disposition::routes(state.clone()))
         .merge(results_feedback::routes())
         .merge(provider_accounts::routes())
+        .merge(machine_cli::routes())
         .merge(credential_reload::routes())
         .merge(provider_record_routes())
         .merge(pull_request_interventions::routes())
