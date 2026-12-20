@@ -43,6 +43,13 @@ python3 scripts/ci-feature-run.py cargo nextest run --locked --profile ci -p aq-
     -E 'test(/^native_initial_grant::published::actual_git::lfs_assets::lfs_asset_reaches_node_exactly_offline_and_refuses_wrong_scope$/)
      | test(/^native_initial_grant::published::actual_git::lfs_assets::lfs_backups_keep_exact_bytes_until_the_final_reference_across_restart$/)'
 
+# Git LFS L9b: a checkpoint range with a reverted intermediate revision is
+# staged, verified by aq-git's candidate exchange, pushed under its scope and
+# restored offline. Its own invocation fails when the filter selects no test.
+python3 scripts/ci-feature-run.py cargo nextest run --locked --profile ci -p aq-server \
+    --features project_environments --test it_native --run-ignored only --no-tests=fail \
+    -E 'test(/^native_initial_grant::published::actual_git::lfs_assets::checkpoint::lfs_checkpoint_range_is_staged_verified_pushed_and_restored_offline$/)'
+
 # Git LFS L9d: a cold central store fetches the tracked bytes from a loopback
 # HTTPS Git LFS remote before the first export, then serves them offline.
 # The remote is aq-git's own qualification fixture from the pinned source.
