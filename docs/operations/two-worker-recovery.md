@@ -60,7 +60,11 @@ It does the following:
    template. Before recreating the server it creates the private 0700
    result-media root named by the generated `[result_media]` section, as
    `demo.sh media` does: the server opens that root at startup, never creates
-   it, and exits without it. It imports a disposable login generated at run
+   it, and exits without it. It also creates the private 0700 state directory
+   that the generated native template names (`node/state` in the stack), as
+   `scripts/node-run.py` does. Every node registration validates the enrolled
+   template, and that check requires the directory before the service points
+   each slot at its own state. It imports a disposable login generated at run
    time and passed only on stdin, which the fixture never uses.
 7. Enrolls two service machines (`aq-worker service enroll`, one node each,
    distinct machine keys, configuration, state and runtime roots) and runs
@@ -142,14 +146,17 @@ The plain handoff's image result is pending. Its first packaged merge-group
 run (50654662070) stopped in setup when the server recreated with the
 generated `[result_media]` section exited. The root that section names did not
 exist, and the server requires it at startup. Setup step 6 now creates it.
-The second run (50662773108, group on main 006b407e) completed setup. It then
-failed inside `checkpoint-handoff` about six minutes into the case, which
-points at the graceful stop. Its cause could not be read without repository
-access: the job log and the artifact both need credentials, and that run
-printed no annotations. Two driver defects are fixed. The driver used to add
-`shutdown_grace_ms` only when `service.toml` lacked it, but enrollment always
-writes it, so the edit never applied. The driver then killed a stopping node
-after 120 s, the same as its grace. Also, a timed-out wait now names the
+The second run (50662773108, group on main 006b407e) and the third
+(50672101443, group on main 0d227fa3) completed setup. Both then timed out
+after 600 s in `checkpoint-handoff`, waiting for the task to run on worker-one,
+with no attempt and no offer refusal. Worker-one's log showed the cause. Its
+enrolled native template names the state directory `node/state` in the stack,
+which nothing had created, so every registration failed validation. The node
+never registered, so it was never offered the task, and the server refused its
+transport observations (403, no registered boot). Setup step 6 now creates the
+directory. The pickup timeout also reports whether the node registered. Earlier
+driver fixes still apply. The stop waits out the `shutdown_grace_ms` that
+enrollment always writes, plus the stop margin. A timed-out wait names the
 missing evidence in a public annotation.
 Read the hosted run's
 `two-worker-recovery` artifact for the image scenario outcome. The driver

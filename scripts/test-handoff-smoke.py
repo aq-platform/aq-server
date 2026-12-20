@@ -531,6 +531,46 @@ class ImageBackendTest(unittest.TestCase):
         configure = inspect.getsource(stack.ImageBackend.configure_execution)
         self.assertLess(configure.index('label="result-media-root"'), configure.index('label="server-with-execution"'))
 
+    def test_template_state_dir_exists_before_the_nodes_register(self):
+        # Each node registration validates the enrolled native template: its state_dir must be an
+        # existing private 0700 directory. Only node-run.py made it, so in CI (runs 50662773108
+        # and 50672101443) neither service node registered and the task was never offered.
+        generated = (ROOT / "scripts/profiled.py").read_text()
+        self.assertIn('state_dir = NODE / "state"', generated)
+        base = (self.root / "stack").resolve()
+        native = self.root / "native.json"
+        state = base / "node/state"
+        native.write_text(json.dumps({"schema_version": 1, "state_dir": str(state)}))
+        for existing in (False, True):
+            if existing:
+                state.chmod(0o755)
+            self.assertEqual(stack.template_state_dir(native, base), state)
+            self.assertTrue(state.is_dir())
+            self.assertEqual(state.stat().st_mode & 0o7777, 0o700)
+            self.assertEqual(state.stat().st_uid, os.geteuid())
+        for outside in ("relative/state", str(self.root / "elsewhere"), str(base / "node/../../escape")):
+            native.write_text(json.dumps({"state_dir": outside}))
+            with self.assertRaisesRegex(hs.ScenarioError, "is not inside the stack"):
+                stack.template_state_dir(native, base)
+        (self.root / "real").mkdir()
+        (base / "link").symlink_to(self.root / "real")
+        native.write_text(json.dumps({"state_dir": str(base / "link/state")}))
+        with self.assertRaisesRegex(hs.ScenarioError, "not a canonical path"):
+            stack.template_state_dir(native, base)
+        configure = inspect.getsource(stack.ImageBackend.configure_execution)
+        self.assertLess(configure.index('self.profiled("configure")'), configure.index("template_state_dir("))
+        self.assertLess(configure.index("template_state_dir("), configure.index('self.profiled("apply")'))
+
+    def test_pickup_timeout_names_the_node_registration(self):
+        backend = stack.ImageBackend()
+        backend.wait = lambda title, check, seconds: check()
+        backend.attempt_rows = lambda task: []
+        node = {"name": "worker-one", "node_id": "worker-one-id"}
+        for rows, shown in (([False], "false"), ([], "null")):
+            backend.rows = lambda query, *params, label="sql", rows=rows: rows if label == "node-registered" else []
+            with self.assertRaisesRegex(hs.ScenarioError, f"worker-one registered: {shown}$"):
+                backend.wait_running("task", node)
+
     def test_pickup_uses_durable_grant_for_a_fast_attempt(self):
         backend = stack.ImageBackend()
         node = {"name": "worker-two", "node_id": "worker-two-id"}

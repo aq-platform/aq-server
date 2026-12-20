@@ -142,6 +142,25 @@ def stop_wait_s(grace_ms):
     return grace_ms / 1000 + STOP_MARGIN_S + 30
 
 
+def template_state_dir(native, base):
+    """Create the state directory the generated native template names (scripts/profiled.py:
+    $AQ_STACK_HOME/node/state). Each node registration loads the enrolled template and validates
+    it first (aq-worker NativeConfig::validate_storage). The directory must exist, have a canonical
+    path, belong to the worker's user and have mode 0700. Only then does the service point each
+    slot at its own state. scripts/node-run.py creates it for a run-native node. A service node
+    never creates it, and without it no node registered or polled (CI runs 50662773108 and
+    50672101443)."""
+    state = Path(json.loads(Path(native).read_text())["state_dir"])
+    base = Path(base)
+    if not state.is_absolute() or base not in state.parents or ".." in state.parts:
+        raise hs.ScenarioError(f"the native template's state directory {state} is not inside the stack {base}")
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(state, 0o700)
+    if state.resolve() != state:
+        raise hs.ScenarioError(f"the native template's state directory {state} is not a canonical path")
+    return state
+
+
 def export_base(request_bytes):
     """The base commit of a launch source export request (profiled_source_exports.request_bytes)."""
     request = json.loads(request_bytes)
@@ -435,6 +454,7 @@ class ImageBackend:
         (config / "worker.toml").write_text(f'node_id = "{self.seeded["node_id"]}"\n')
         self.profiled("source")
         self.profiled("configure")
+        self.ids["template_state_dir"] = str(template_state_dir(config / "native.json", self.base))
         os.environ.update(AQ_DEV_INTELLIGENCE_FILE=str(self.base / "intelligence.toml"),
                           AQ_DEV_REPLACE_OPERATOR_SECTION="1")
         self.prepared = self.dev.prepare()
@@ -604,7 +624,11 @@ class ImageBackend:
                      "exported": bool(r["base"])} for r in rows]
             refusals = self.rows("SELECT refusal FROM task_offer_refusals WHERE task_id = :'p0'", task,
                                  label="task-refusals")
-            raise hs.ScenarioError(f"attempts so far: {json.dumps(seen)}; offer refusals: {json.dumps(refusals)}")
+            # A node that never registered gets no offers (its log names the cause).
+            registered = self.rows("SELECT to_json(state -> 'identity' IS NOT NULL) FROM execution_nodes "
+                                   "WHERE node_id = :'p0'", worker["node_id"], label="node-registered")
+            raise hs.ScenarioError(f"attempts so far: {json.dumps(seen)}; offer refusals: {json.dumps(refusals)}; "
+                                   f"{worker['name']} registered: {json.dumps(registered[0] if registered else None)}")
         return self.wait(f"task {task} running on {worker['name']}", running, RUNNING_S)
 
     def eligible(self, task):
