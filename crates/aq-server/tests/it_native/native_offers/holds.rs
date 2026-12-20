@@ -2126,6 +2126,41 @@ async fn owner_budget_override_after_closed_offers_names_the_released_attempt() 
     assert_eq!(attempts(&c).await, 3);
 }
 
+/// The removed hold timer left results whose claim an expiry released with a
+/// `hold_expired` disposition and no delivery decision. Nothing would wake such
+/// a hold, so the released result counts as returned: the task is offered again
+/// without an owner retry.
+#[tokio::test]
+async fn a_result_released_by_an_old_hold_expiry_is_offered_again_without_an_owner_retry() {
+    let (c, _git, predecessor, report) = delivery_retry_case("checks_failed").await;
+    let (pool, task) = (c.env.env.pool.clone(), c.env.lineage.task_id);
+    // The historical shape, written past the guards as the expiry left it.
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL session_replication_role=replica")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM delivery_decisions WHERE result_id=$1")
+        .bind(report)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO profiled_stopped_dispositions(attempt_id,task_id,operation_id,actor_id,receipt) VALUES($1,$2,$3,$4,'{\"reason\":\"hold_expired\"}')")
+        .bind(predecessor).bind(task).bind(Uuid::new_v4()).bind(c.env.actor)
+        .execute(&mut *tx).await.unwrap();
+    sqlx::query("UPDATE execution_attempts SET holds_task=false WHERE attempt_id=$1")
+        .bind(predecessor)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(attempts(&c).await, 1);
+    let next = super::node_slots::offered(&c, 2).await;
+    assert_eq!(next.offered.lifecycle_binding.task_id, task);
+    assert_ne!(next.offered.lifecycle_binding.attempt_id, predecessor);
+    assert_eq!(attempts(&c).await, 2);
+}
+
 /// An old expiry return lacks the evidence required for automatic retry today.
 /// Its last offer closed without a grant after the result's claim was released.
 #[tokio::test]

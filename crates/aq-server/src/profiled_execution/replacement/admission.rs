@@ -53,9 +53,10 @@ pub(crate) async fn result_hold(
                AND o.recorded_at_ms>=COALESCE((extract(epoch FROM q.created_at)*1000)::bigint,0)
            ) OR EXISTS(
              SELECT 1 FROM task_fresh_starts f WHERE f.task_id=$1 AND f.attempt_id=p.attempt_id
-           ) OR x.receipt->>'reason'<>'hold_expired' THEN NULL
+           ) OR x.attempt_id IS NOT NULL THEN NULL
+           -- Any disposition ends the lineage, an old hold expiry too: nothing
+           -- else would wake its released result.
            WHEN d.decision='held' THEN 'held'
-           WHEN x.attempt_id IS NOT NULL AND h.report_id IS NOT NULL THEN 'held'
            -- Delivery can project an earlier return after redispatch. Only the
            -- settlement establishes when policy authorized the retry.
            WHEN q.created_at IS NOT NULL AND
