@@ -11,8 +11,11 @@
 //! any ref but the grant's task ref, from any old head but the lease or a head
 //! the same attempt pushed there before, or that is larger than Settings
 //! `delivery-limits.max_push_bytes`. It decides nothing
-//! about the result. With `environment_try` (spec 0017 §6.2), a push may
-//! instead update the attempt's own try ref from any old head; aq-git gets it
+//! about the result. A fetch under a live grant reads any branch of the
+//! grant's repository (aq-git advertises `main` and the `aq/*` task branches),
+//! so a running agent can fetch current main or another task's branch of its
+//! own project; another repository has no grant and is refused. With
+//! `environment_try` (spec 0017 §6.2), a push may instead update the attempt's own try ref from any old head; aq-git gets it
 //! as `AQ-Try-Ref`, and the push is recorded so the ref is deleted when the
 //! attempt ends. [`serve_read`] forwards a supervisor's fetch, which the
 //! caller has authorized, under a fixed read grant.
