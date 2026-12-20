@@ -1,4 +1,4 @@
-    Finished `test` profile [unoptimized] target(s) in 26m 24s
+    Finished `test` profile [unoptimized] target(s) in 0.63s
      Running tests/it_profiled/main.rs (/tmp/aq-target/debug/deps/it_profiled-e861d8b5206b8668)
 
 running 5 tests
@@ -8,4 +8,4 @@ test profiled_results::auto_settlement56::local_integration::integration_ci_neve
 test profiled_results::auto_settlement56::local_integration::recovered_result_requires_exact_ci_then_publishes_and_settles_once ... ok
 test profiled_results::auto_settlement56::local_integration::red_integration_ci_stays_unpublished_and_a_second_attempt_is_refused ... ok
 
-test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 548 filtered out; finished in 15.12s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 548 filtered out; finished in 7.93s
