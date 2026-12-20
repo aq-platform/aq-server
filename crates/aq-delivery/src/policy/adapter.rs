@@ -335,6 +335,15 @@ pub enum RemovalProvenance {
     Unknown,
 }
 
+/// What [`GitHubAdapter::rerun_failed_jobs`] did for a head (P36).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rerun {
+    /// The failed workflow runs of the head were asked to run again.
+    Requested,
+    /// No workflow run of the head failed: nothing to rerun.
+    NothingToRerun,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum BranchDeletion {
@@ -371,6 +380,30 @@ pub trait GitHubAdapter: Send + Sync {
         let _ = retired;
         self.open_or_find(repo, head_branch, base_branch, title, body)
             .await
+    }
+    /// [`Self::open_or_find_after`], opening a new pull request as a draft
+    /// (a task agent's check run, P34). An open pull request is found as is.
+    async fn open_draft_or_find(
+        &self,
+        repo: &GitHubRepository,
+        branches: (&str, &str),
+        text: (&str, &str),
+        retired: &[u64],
+    ) -> GitHubResult<PullRequest> {
+        self.open_or_find_after(repo, branches, text, retired).await
+    }
+    /// Mark a draft pull request ready for review; a ready one stays ready.
+    async fn ready_for_review(&self, _repo: &GitHubRepository, _pr: u64) -> GitHubResult<()> {
+        Err(GitHubApiError::Unconfigured)
+    }
+    /// Rerun the failed GitHub Actions workflow runs of commit `head_sha`
+    /// (`rerun-failed-jobs`, P36). GitHub queues the new attempt when it answers.
+    async fn rerun_failed_jobs(
+        &self,
+        _repo: &GitHubRepository,
+        _head_sha: &str,
+    ) -> GitHubResult<Rerun> {
+        Err(GitHubApiError::Unconfigured)
     }
     /// One read of the PR: its state and head. Safe to poll.
     async fn pull_request(&self, repo: &GitHubRepository, pr: u64) -> GitHubResult<PullRequest>;

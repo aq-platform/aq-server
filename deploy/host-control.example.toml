@@ -1,7 +1,7 @@
 # aq-host-control: the host side of server.restart and server.deploy.
 # See docs/operations/host-control.md. Commands are argument vectors (no shell)
-# and get AQ_HOST_OPERATION_ID, AQ_HOST_KIND, AQ_HOST_COMMIT and
-# AQ_HOST_PREVIOUS_COMMIT in their environment.
+# and get AQ_HOST_OPERATION_ID, AQ_HOST_KIND, AQ_HOST_COMMIT,
+# AQ_HOST_PREVIOUS_COMMIT and AQ_HOST_STEP in their environment.
 
 # The server's [host_control] spool_dir.
 spool_dir = "/var/lib/aq/host-control"
@@ -16,6 +16,9 @@ build    = ["/usr/local/bin/aq-host-build"]
 activate = ["/usr/local/bin/aq-host-activate"]   # ln -sfn /opt/aq/builds/$AQ_HOST_COMMIT /opt/aq/current && systemctl --user restart aq-server
 restart  = ["systemctl", "--user", "restart", "aq-server"]
 rollback = ["/usr/local/bin/aq-host-rollback"]   # same, with $AQ_HOST_PREVIOUS_COMMIT
+# Optional: after a failed step ($AQ_HOST_STEP) or health check (health), print
+# the probe result and log tail for the receipt.
+# logs   = ["journalctl", "--user", "-u", "aq-server", "-n", "40", "--no-pager"]
 
 # Optional for the separate aq-host-exec.service. Keep the deploy configuration
 # under its existing service account. See docs/operations/host-exec.md.

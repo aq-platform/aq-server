@@ -607,6 +607,7 @@ async fn verify_retained_parking_handoff(wait_deadline_reached: bool) {
     // The predecessor's original result: suspended, neither success nor failure.
     let source = retain_checkpoint(&p.c, &p.start.binding, &"5".repeat(40)).await;
     let report = ResultReport {
+        agent_turns: None,
         schema_version: 1,
         operation_id: Uuid::new_v4(),
         report_id: Uuid::new_v4(),

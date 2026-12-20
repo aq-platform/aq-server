@@ -192,6 +192,45 @@ impl Receipt {
     }
 }
 
+pub const PROGRESS_SCHEMA: &str = "aq-host-progress-1";
+/// The most phases a progress file lists; a deploy that rolls back has six.
+pub const PROGRESS_MAX_PHASES: usize = 16;
+
+/// A step of the host's sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    Build,
+    Migrate,
+    Activate,
+    Restart,
+    Health,
+    Rollback,
+}
+
+/// A phase and when the host started it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Mark {
+    pub phase: Phase,
+    pub at_ms: i64,
+}
+
+/// The phases the host has started, oldest first:
+/// `<spool>/progress/<operation_id>.json`, rewritten as each one starts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Progress {
+    pub schema: String,
+    pub operation_id: Uuid,
+    pub phases: Vec<Mark>,
+}
+impl Progress {
+    pub fn well_formed(&self) -> bool {
+        self.schema == PROGRESS_SCHEMA && self.phases.len() <= PROGRESS_MAX_PHASES
+    }
+}
+
 /// A full, lowercase object name. Anything shorter or with other characters is
 /// refused, so a commit can never be read as an option or a revision expression.
 pub fn valid_commit(text: &str) -> bool {

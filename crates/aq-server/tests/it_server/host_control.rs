@@ -4,6 +4,7 @@
 use aq_host_control::{
     ErrorCode, Kind, Outcome, Receipt,
     executor::{Steps, execute},
+    protocol::{Mark, PROGRESS_SCHEMA, Phase, Progress},
     spool::Spool,
 };
 use aq_role_settings::{self as settings, supervisor::SupervisorLimits};
@@ -213,7 +214,7 @@ impl Fixture {
             .unwrap_or(Value::Null)
     }
     async fn control(&self, boot: &server_control::Boot) -> Value {
-        server_control::status(&self.state, boot).await
+        server_control::status(&self.state, boot, true).await
     }
     /// The host's receipt for a request it has claimed, then the server's settle.
     async fn host_answers(
@@ -465,6 +466,7 @@ async fn a_deploy_updates_the_deployed_commit_when_the_host_reports_it() {
 /// The host's steps for a build that never becomes healthy.
 struct Unhealthy {
     previous: String,
+    spool: Spool,
 }
 #[async_trait]
 impl Steps for Unhealthy {
@@ -483,8 +485,25 @@ impl Steps for Unhealthy {
     async fn rollback(&self, _: &aq_host_control::Request) -> Result<(), String> {
         Ok(())
     }
-    async fn healthy(&self, expect: Option<&str>, _: Duration) -> bool {
-        expect == Some(self.previous.as_str())
+    async fn healthy(&self, expect: Option<&str>, _: Duration) -> Result<(), String> {
+        match expect == Some(self.previous.as_str()) {
+            true => Ok(()),
+            false => Err(
+                "GET http://127.0.0.1:8080/readyz: HTTP 503 Service Unavailable, database \"down\""
+                    .into(),
+            ),
+        }
+    }
+    fn progress(&self, request: &aq_host_control::Request, phases: &[Mark]) {
+        let progress = Progress {
+            schema: PROGRESS_SCHEMA.into(),
+            operation_id: request.operation_id,
+            phases: phases.to_vec(),
+        };
+        self.spool.write_progress(&progress).unwrap();
+    }
+    async fn logs(&self, _: &aq_host_control::Request, step: &str) -> String {
+        format!("{step}: canary out of credits")
     }
 }
 
@@ -505,6 +524,8 @@ async fn a_failing_health_check_rolls_the_deploy_back_with_a_typed_error() {
         &["commit", "--quiet", "--allow-empty", "-m", "two"],
     );
     let next = git(f.forge.path(), &["rev-parse", "HEAD"]);
+    // Requested after the first, so it is the last operation whatever its id.
+    f.now.store(T0 + 1_000, Ordering::SeqCst);
     assert_eq!(
         git(f.checkout.path(), &["rev-parse", "origin/main"]),
         f.main
@@ -516,9 +537,31 @@ async fn a_failing_health_check_rolls_the_deploy_back_with_a_typed_error() {
     assert_eq!(accepted["previous_commit"], json!(f.main));
     let request = f.request_of(op);
     assert!(f.spool().claim(op).unwrap());
+    // The host has started building: the open operation shows it before any receipt.
+    let building = Progress {
+        schema: PROGRESS_SCHEMA.into(),
+        operation_id: op,
+        phases: vec![Mark {
+            phase: Phase::Build,
+            at_ms: T0 + 7,
+        }],
+    };
+    f.spool().write_progress(&building).unwrap();
+    let boot = restarted();
+    assert_eq!(
+        server_control::settle_open(&f.state, &boot).await.unwrap(),
+        None
+    );
+    let open = &f.control(&boot).await["open_operation"];
+    assert_eq!(open["state"], "requested");
+    assert_eq!(
+        open["progress"],
+        json!([{"phase": "build", "at_ms": T0 + 7}])
+    );
     let receipt = execute(
         &Unhealthy {
             previous: f.main.clone(),
+            spool: f.spool(),
         },
         &request,
         &|| T0,
@@ -527,7 +570,6 @@ async fn a_failing_health_check_rolls_the_deploy_back_with_a_typed_error() {
     assert_eq!(receipt.outcome, Outcome::RolledBack);
     f.spool().write_receipt(&receipt).unwrap();
 
-    let boot = restarted();
     assert_eq!(
         server_control::settle_open(&f.state, &boot).await.unwrap(),
         Some(op)
@@ -541,6 +583,36 @@ async fn a_failing_health_check_rolls_the_deploy_back_with_a_typed_error() {
         f.control(&boot).await["deployed_commit"],
         json!(f.main),
         "the failed commit is not deployed"
+    );
+    // The detail keeps the probe and the host's logs, and server.status shows
+    // it to the owner, with every phase the host went through.
+    let detail = format!(
+        "the server was not healthy as {next} within 30 s; last probe: GET http://127.0.0.1:8080/readyz: HTTP 503 Service Unavailable, database \"down\"\n--- host logs (last lines) ---\nhealth: canary out of credits"
+    );
+    assert_eq!(row["detail"], json!(detail));
+    let (status, whole) = f.call("GET", "/api/status", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let last = &whole["control"]["last_operation"];
+    assert_eq!(last["detail"], json!(detail));
+    let phases: Vec<&str> = last["progress"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["phase"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        phases,
+        [
+            "build", "migrate", "activate", "health", "rollback", "health"
+        ]
+    );
+    // Anyone but the owner sees the state without the reason or detail.
+    let brief = &server_control::status(&f.state, &boot, false).await["last_operation"];
+    assert_eq!(brief["state"], "rolled_back");
+    assert_eq!(brief["progress"], last["progress"]);
+    assert!(
+        brief.get("detail").is_none() && brief.get("reason").is_none(),
+        "{brief}"
     );
 }
 

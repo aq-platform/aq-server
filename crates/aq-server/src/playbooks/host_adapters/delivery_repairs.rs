@@ -752,6 +752,32 @@ pub(crate) async fn original_task(
     .map_err(crate::error::db)
 }
 
+/// P9: `task` is a repair task, whose grant leases another task's branch, and `node`'s
+/// runtime registered under `boot` does not advertise `leased_branch_v1`.
+pub(crate) async fn node_lacks_leased_branch(
+    state: &crate::AppState,
+    task: Uuid,
+    (node, boot): (Uuid, Uuid),
+) -> std::result::Result<bool, crate::error::AppError> {
+    use crate::profiled_execution::git_grant::workspaces::extensions::LEASED_BRANCH;
+    if !supported(state) {
+        return Ok(false);
+    }
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM delivery_repairs WHERE repair_task=$1)
+            AND NOT COALESCE((SELECT state#>'{native,request,capabilities}'
+                 @> jsonb_build_array(jsonb_build_object('id',$4::text,'version',1))
+               FROM execution_nodes WHERE node_id=$2 AND state#>>'{identity,boot_id}'=$3::text),false)",
+    )
+    .bind(task)
+    .bind(node)
+    .bind(boot)
+    .bind(LEASED_BRANCH)
+    .fetch_one(&state.store.pool)
+    .await
+    .map_err(crate::error::db)
+}
+
 /// Only the stored repair task can acquire the original task's branch lease.
 pub(crate) async fn grant(
     state: &crate::AppState,

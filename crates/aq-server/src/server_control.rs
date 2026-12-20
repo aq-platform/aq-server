@@ -65,7 +65,7 @@ pub fn routes() -> Router<AppState> {
         )
 }
 
-const COLUMNS: &str = "operation_id,kind,commit_sha,previous_commit,reason,requested_by,requested_via,requested_at_ms,deadline_ms,boot_id,state,error_code,detail,finished_at_ms,settled_boot_id";
+const COLUMNS: &str = "operation_id,kind,commit_sha,previous_commit,reason,requested_by,requested_via,requested_at_ms,deadline_ms,boot_id,state,error_code,detail,finished_at_ms,settled_boot_id,progress";
 
 fn view(row: &PgRow) -> Value {
     json!({
@@ -84,11 +84,12 @@ fn view(row: &PgRow) -> Value {
         "detail": row.get::<String, _>("detail"),
         "finished_at_ms": row.get::<Option<i64>, _>("finished_at_ms"),
         "settled_boot_id": row.get::<Option<Uuid>, _>("settled_boot_id"),
+        "progress": row.get::<Value, _>("progress"),
     })
 }
 
-/// An operation as `/api/status` shows it to any signed-in user: no reason,
-/// requester or detail (the owner reads those from the audit log).
+/// An operation as `/api/status` shows it to a viewer and `server.deployment`
+/// to an agent: no reason, requester or detail.
 fn brief(full: &Value) -> Value {
     let keep = [
         "operation_id",
@@ -99,6 +100,7 @@ fn brief(full: &Value) -> Value {
         "requested_via",
         "requested_at_ms",
         "finished_at_ms",
+        "progress",
     ];
     Value::Object(
         keep.iter()
@@ -370,7 +372,7 @@ async fn submit(state: &AppState, call: Call) -> Result<(StatusCode, Json<Value>
     }
     let deadline = now_ms
         .saturating_add(i64::try_from(settings.server_control_timeout_ms).unwrap_or(i64::MAX));
-    let inserted = sqlx::query("INSERT INTO server_operations(operation_id,kind,commit_sha,previous_commit,reason,requested_by,requested_via,requested_at_ms,deadline_ms,boot_id,state) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'requested') ON CONFLICT (operation_id) DO UPDATE SET kind=EXCLUDED.kind,commit_sha=EXCLUDED.commit_sha,previous_commit=EXCLUDED.previous_commit,reason=EXCLUDED.reason,requested_by=EXCLUDED.requested_by,requested_via=EXCLUDED.requested_via,requested_at_ms=EXCLUDED.requested_at_ms,deadline_ms=EXCLUDED.deadline_ms,boot_id=EXCLUDED.boot_id,state='requested',error_code=NULL,detail='',finished_at_ms=NULL,settled_boot_id=NULL WHERE server_operations.state='refused'")
+    let inserted = sqlx::query("INSERT INTO server_operations(operation_id,kind,commit_sha,previous_commit,reason,requested_by,requested_via,requested_at_ms,deadline_ms,boot_id,state) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'requested') ON CONFLICT (operation_id) DO UPDATE SET kind=EXCLUDED.kind,commit_sha=EXCLUDED.commit_sha,previous_commit=EXCLUDED.previous_commit,reason=EXCLUDED.reason,requested_by=EXCLUDED.requested_by,requested_via=EXCLUDED.requested_via,requested_at_ms=EXCLUDED.requested_at_ms,deadline_ms=EXCLUDED.deadline_ms,boot_id=EXCLUDED.boot_id,state='requested',error_code=NULL,detail='',finished_at_ms=NULL,settled_boot_id=NULL,progress='[]' WHERE server_operations.state='refused'")
         .bind(call.operation_id)
         .bind(call.kind.as_str())
         .bind(call.commit.as_deref())
@@ -479,6 +481,11 @@ pub async fn settle_open(state: &AppState, boot: &Boot) -> Result<Option<Uuid>, 
         Some(spool) => spool.receipt(operation),
         None => Ok(None),
     };
+    // After the receipt: the host writes its last phase before the receipt,
+    // so a receipt seen here comes with its complete progress.
+    if let Some(spool) = &spool {
+        record_progress(pool, spool, operation).await?;
+    }
     let outcome = match receipt {
         Ok(Some(receipt)) => settle::from_receipt(kind, commit.as_deref(), &receipt),
         Ok(None) if late => timeout(spool.as_ref(), operation),
@@ -506,6 +513,23 @@ pub async fn settle_open(state: &AppState, boot: &Boot) -> Result<Option<Uuid>, 
     }
     notify(state, pool, operation).await;
     Ok(Some(operation))
+}
+/// Copies the host's phases to the open operation.
+async fn record_progress(pool: &PgPool, spool: &Spool, operation: Uuid) -> Result<(), sqlx::Error> {
+    let phases = match spool.progress(operation) {
+        Ok(Some(progress)) => progress.phases,
+        Ok(None) => return Ok(()),
+        Err(error) => {
+            tracing::warn!(%operation, %error, "unreadable host progress");
+            return Ok(());
+        }
+    };
+    sqlx::query("UPDATE server_operations SET progress=$2 WHERE operation_id=$1 AND state='requested' AND progress<>$2")
+        .bind(operation)
+        .bind(sqlx::types::Json(phases))
+        .execute(pool)
+        .await?;
+    Ok(())
 }
 fn timeout(spool: Option<&Spool>, operation: Uuid) -> settle::Settlement {
     // A request the host never claimed must not run later.
@@ -551,8 +575,13 @@ async fn notify(state: &AppState, pool: &PgPool, operation: Uuid) {
 }
 
 /// `/api/status`'s `control` member: this boot, the deployed commit, the
-/// Settings and the newest operations.
-pub async fn status(state: &AppState, boot: &Boot) -> Value {
+/// Settings and the newest operations. `full` (the owner) shows the whole
+/// row, with the reason and the detail; otherwise [`brief`].
+pub async fn status(state: &AppState, boot: &Boot, full: bool) -> Value {
+    let show = |row: &PgRow| match full {
+        true => view(row),
+        false => brief(&view(row)),
+    };
     let pool = &state.store.pool;
     let built = version_info().source_revision;
     let run = async {
@@ -575,8 +604,8 @@ pub async fn status(state: &AppState, boot: &Boot) -> Value {
             "restart_enabled": settings.server_restart_enabled == 1,
             "deploy_enabled": settings.server_deploy_enabled == 1,
             "cooldown_ms": settings.server_control_cooldown_ms,
-            "open_operation": open.as_ref().map(|row| brief(&view(row))),
-            "last_operation": last.as_ref().map(|row| brief(&view(row))),
+            "open_operation": open.as_ref().map(show),
+            "last_operation": last.as_ref().map(show),
         }))
     };
     let mut out = run.await.unwrap_or_else(|()| json!({"unavailable": true}));

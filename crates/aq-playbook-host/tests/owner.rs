@@ -246,9 +246,9 @@ async fn dropping_last_handle_never_joins_stalled_owner_on_async_thread() {
         Err(Error::Unknown)
     ));
     assert!(gate.entered.load(Ordering::Acquire));
-    let started = std::time::Instant::now();
+    // The gate opens only after the drop: a drop that joined the stalled
+    // owner would never return.
     drop(owner);
-    assert!(started.elapsed() < Duration::from_millis(100));
     // The held call is still real. Release it explicitly for deterministic cleanup.
     gate.release();
 }

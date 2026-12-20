@@ -3,17 +3,12 @@
 /// `$exempt` is the spec 0007 Q1 handoff exemption, `FALSE` before format 101. `$forgiven` is
 /// "offered before the owner's latest override of a budget hold", `FALSE` before format 151.
 /// `$fresh` is an extra condition of the history: the attempts an owner's fresh start left out.
+/// `$launch` says whether the current report `rr` is a launch failure, `FALSE` before format 157.
 macro_rules! priors {
-    ($exempt:literal) => {
-        priors!($exempt, "FALSE")
-    };
-    ($exempt:literal, $forgiven:literal) => {
-        priors!($exempt, $forgiven, "")
-    };
-    ($exempt:literal, $forgiven:literal, $fresh:expr) => {
+    ($exempt:literal, $forgiven:literal, $fresh:expr, $launch:expr) => {
         concat!("SELECT a.attempt_id,a.holds_task,h.state AS hot,", $exempt, " AS exempt,", $forgiven, " AS forgiven,\
  (SELECT (convert_from(rr.receipt_bytes,'UTF8')::jsonb->>'recorded_at_ms')::BIGINT FROM profiled_result_heads rh JOIN profiled_result_reports rr ON (rr.attempt_id,rr.report_id)=(rh.attempt_id,rh.report_id) WHERE rh.attempt_id=a.attempt_id AND ",
- aq_machine_control::platform_interruption_sql!("rr.report_bytes"), ") AS platform_interrupted_at_ms,\
+ $launch, ") AS launch_failed_at_ms,\
  (l.graph_task_observation#>>'{native_offer,offered,clock,server_time_ms}')::BIGINT AS offered_at_ms,\
  (SELECT r.recorded_at_ms FROM profiled_replacement_releases r WHERE r.attempt_id=a.attempt_id) AS released_at_ms,\
  EXISTS(SELECT 1 FROM profiled_settlement_evaluations e WHERE e.attempt_id=a.attempt_id AND e.disposition='accepted') AS accepted,\
@@ -24,6 +19,15 @@ macro_rules! priors {
  FROM execution_attempts a JOIN profiled_authority_hot h USING(attempt_id) LEFT JOIN profiled_launches l USING(attempt_id) \
  WHERE a.task_id=$1 AND a.kind='profiled_v1' AND NOT (NOT a.holds_task AND profiled_never_granted_valid(a.attempt_id))", $fresh, " \
  ORDER BY a.attempt_id")
+    };
+    ($exempt:literal) => {
+        priors!($exempt, "FALSE")
+    };
+    ($exempt:literal, $forgiven:literal) => {
+        priors!($exempt, $forgiven, "")
+    };
+    ($exempt:literal, $forgiven:literal, $fresh:expr) => {
+        priors!($exempt, $forgiven, $fresh, "FALSE")
     };
 }
 pub const PRIORS: &str = priors!(
@@ -45,7 +49,8 @@ pub const PRIORS_151: &str = priors!(
 pub const PRIORS_157: &str = priors!(
     "EXISTS(SELECT 1 FROM attempt_handoffs x WHERE x.attempt_id=a.attempt_id AND x.reason IN ('owner_stop','service_stop','workspace_expansion')) OR EXISTS(SELECT 1 FROM lost_attempt_releases l WHERE l.attempt_id=a.attempt_id AND NOT l.charged)",
     "COALESCE((l.graph_task_observation#>>'{native_offer,offered,clock,server_time_ms}')::BIGINT<=(SELECT max(o.recorded_at_ms) FROM task_limit_overrides o WHERE o.task_id=a.task_id),FALSE)",
-    aq_machine_control::current_lineage_sql!()
+    aq_machine_control::current_lineage_sql!(),
+    aq_machine_control::launch_failure_sql!("rr")
 );
 
 fn decode(
@@ -54,15 +59,13 @@ fn decode(
     use sqlx::Row;
     let hot: crate::hot::HotState = serde_json::from_value(row.get("hot"))
         .map_err(|_| aq_machine_control::Error::Invalid("hot state"))?;
-    let released_at_ms = row.get::<Option<i64>, _>("released_at_ms");
     Ok(crate::replacement::Prior {
         attempt_id: row.get("attempt_id"),
         offered_at_ms: row
             .get::<Option<i64>, _>("offered_at_ms")
             .and_then(|v| u64::try_from(v).ok()),
         holds_task: row.get("holds_task"),
-        released: released_at_ms.is_some(),
-        released_at_ms: released_at_ms.and_then(|ms| u64::try_from(ms).ok()),
+        released: row.get::<Option<i64>, _>("released_at_ms").is_some(),
         status: hot.status,
         execution_deadline_ms: hot.execution_deadline_ms,
         stop: hot.stop,
@@ -74,8 +77,8 @@ fn decode(
         cancelled_settled: row.get("cancelled"),
         completion: row.get("completion"),
         exempt: row.get("exempt"),
-        platform_interrupted_at_ms: row
-            .get::<Option<i64>, _>("platform_interrupted_at_ms")
+        launch_failed_at_ms: row
+            .get::<Option<i64>, _>("launch_failed_at_ms")
             .and_then(|ms| u64::try_from(ms).ok()),
         forgiven: row.get("forgiven"),
     })
@@ -291,6 +294,40 @@ pub async fn predecessor_project_revision<'e>(
 /// generation of the attempt's launch binding: the value an owner or supervisor names in
 /// `result.delivery.ancestry` and `result.delivery.merged` for this attempt's result.
 /// `slot_recovery_candidate` is an inventory observation for an unreleased cancelling claim.
+/// Format 322: a no-grant closure can be a worker's decline, with its detail.
+const LAUNCH_FAILURE_FORMAT: u32 = 322;
+
+/// How `attempt`, or the latest of `task`'s attempts that did, ended before
+/// its agent's first turn: its no-grant closure (the reason, and the declining
+/// worker's stage and error as `detail`) or a stop with no agent turn
+/// (`launch_failed`, the worker's stop text as `detail`).
+pub async fn early_closure(
+    conn: &mut sqlx::PgConnection,
+    (attempt, task): (Option<uuid::Uuid>, Option<uuid::Uuid>),
+) -> Result<Option<serde_json::Value>, aq_machine_control::Error> {
+    if format(conn).await? < LAUNCH_FAILURE_FORMAT {
+        return Ok(None);
+    }
+    Ok(sqlx::query_scalar(concat!(
+        "SELECT f FROM execution_attempts a CROSS JOIN LATERAL (",
+        "SELECT jsonb_build_object('attempt_id',c.attempt_id,'reason',c.reason,'detail',c.detail,'at_ms',c.closed_at_ms) f ",
+        "FROM profiled_never_granted_closures c WHERE c.attempt_id=a.attempt_id ",
+        "UNION ALL SELECT jsonb_build_object('attempt_id',r.attempt_id,'reason',$3::text,",
+        "'detail',convert_from(r.report_bytes,'UTF8')::jsonb->>'conclusion',",
+        "'at_ms',(convert_from(r.receipt_bytes,'UTF8')::jsonb->>'recorded_at_ms')::BIGINT) ",
+        "FROM profiled_result_heads h JOIN profiled_result_reports r ON (r.attempt_id,r.report_id)=(h.attempt_id,h.report_id) ",
+        "WHERE h.attempt_id=a.attempt_id AND ",
+        aq_machine_control::launch_failure_sql!("r"),
+        ") x WHERE a.kind='profiled_v1' AND ($1::uuid IS NULL OR a.attempt_id=$1) AND ($2::uuid IS NULL OR a.task_id=$2) ",
+        "ORDER BY (f->>'at_ms')::BIGINT DESC LIMIT 1"
+    ))
+    .bind(attempt)
+    .bind(task)
+    .bind(aq_machine_control::launch_failure::REASON)
+    .fetch_optional(conn)
+    .await?)
+}
+
 pub async fn inspect(
     conn: &mut sqlx::PgConnection,
     attempt: uuid::Uuid,
@@ -299,6 +336,9 @@ pub async fn inspect(
     let Some(mut view) = inspect_replacement(conn, attempt, now).await? else {
         return Ok(None);
     };
+    if let Some(closure) = early_closure(conn, (Some(attempt), None)).await? {
+        view["closure"] = closure;
+    }
     const PHASE_PREPARE_FAILURE_FORMAT: u32 = 243;
     if format(conn).await? >= PHASE_PREPARE_FAILURE_FORMAT
         && let Some(failure) = sqlx::query_scalar::<_, serde_json::Value>(

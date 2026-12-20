@@ -14,14 +14,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-mod extension;
-
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
-        .route(
-            "/api/projects/{project_id}/tasks/{task_id}/delivery-holds/extend",
-            post(extension::extend),
-        )
         .route(
             "/api/projects/{project_id}/tasks/{task_id}/delivery-holds",
             get(show).post(record),

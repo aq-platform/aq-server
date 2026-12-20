@@ -100,12 +100,13 @@ impl TaskWork<'_> {
         h: &mut aq_machine_control::holds::Current,
     ) -> Result<()> {
         let current = self.record.revision;
-        let pinned = aq_profiled_state::replacement_sql::predecessor_project_revision(
-            self.pool,
-            h.attempt_id,
-        )
-        .await
-        .map_err(|_| unavailable())?;
+        let Some(attempt) = h.attempt_id else {
+            return Ok(());
+        };
+        let pinned =
+            aq_profiled_state::replacement_sql::predecessor_project_revision(self.pool, attempt)
+                .await
+                .map_err(|_| unavailable())?;
         if pinned == Some(current) {
             return Ok(());
         }
@@ -131,12 +132,8 @@ impl TaskWork<'_> {
         }
     }
     async fn offer_hold(&self, open: bool, execution: &Value, raw: &Value) -> Option<Value> {
-        if !open || !crate::role_settings::tables(self.state) {
+        if !open || !execution.is_null() || !crate::role_settings::tables(self.state) {
             return None;
-        }
-        if !execution.is_null() {
-            let reason = aq_role_settings::refusals::shown(self.pool, self.id).await?;
-            return (reason["code"] == "policy_retry_input_missing").then_some(reason);
         }
         if let Err(error) =
             super::offer_waits::refresh(self.state, &self.record.binding, self.id, raw).await
@@ -394,12 +391,6 @@ impl TaskWork<'_> {
         let owner_retry_operation = owner_retry
             .as_ref()
             .and_then(|reason| reason["operation_id"].as_str()?.parse::<Uuid>().ok());
-        let retry_custody = if open && hold.is_none() {
-            crate::profiled_execution::policy_retry::work_reason(pool, self.record, id, &raw)
-                .await?
-        } else {
-            None
-        };
         let delivery_holds = crate::delivery_holds::inspect(s, p, id).await?;
         let admission = delivery_holds
             .iter()
@@ -428,8 +419,6 @@ impl TaskWork<'_> {
             .chain(role_hold)
             .chain(offer_hold)
             .chain(graph_wait)
-            .chain(retry_custody)
-            .chain(aq_human_work::launch_retry_wait(pool, id, (s.clock)().timestamp_millis()).await)
             .chain(owner_retry.filter(|reason| {
                 !supervised_recovery_available
                     || reason["code"] != "owner_retry_evidence_wait_expired"
@@ -461,25 +450,6 @@ impl TaskWork<'_> {
                 readiness["state"] = json!("waiting");
             }
             readiness["blocker_counts"] = summary.counts();
-        }
-        if readiness["state"] == "ready"
-            && let Some((attempt, report)) = crate::profiled_execution::replacement::retry_review(
-                pool,
-                p,
-                id,
-                now_ms.max(0) as u64,
-            )
-            .await?
-        {
-            readiness["state"] = json!("held");
-            readiness["reasons"] = json!([{
-                "code": "task_held",
-                "hold_reason": crate::profiled_execution::replacement::RETRY_REQUIRED,
-                "attempt_id": attempt,
-                "result_id": report,
-                "status": "stopped",
-                "message": "Review the retained result and any existing pull request. Starting another attempt requires a new retry authorization."
-            }]);
         }
         let route_policy = aq_routing::CompactRoute::from_metadata(&raw["node"]["metadata"])
             .ok()
@@ -518,6 +488,9 @@ impl TaskWork<'_> {
                     json!("held")
                 };
             readiness["reasons"] = json!([reason]);
+        }
+        if open && let Some(decision) = super::admission::latest_decision(s, pool, id).await? {
+            readiness["poll_decision"] = json!(decision);
         }
         if open
             && supervised_recovery_available
@@ -572,27 +545,15 @@ pub(super) async fn work(
     let capture_policy = crate::milestones::policy(&r.pool, p, id).await?;
     data["milestone"] = json!(capture_policy.is_some());
     data["capture_policy"] = json!(capture_policy);
-    if let Some(attempt) = data["execution"]["attempt_id"]
-        .as_str()
-        .and_then(|id| id.parse::<Uuid>().ok())
-        && let Some(extension) = sqlx::query_scalar::<_, Value>(
-            "SELECT to_jsonb(x) || jsonb_build_object('active',a.holds_task AND x.expires_at_ms>$4)
-             FROM task_hold_extensions x JOIN execution_attempts a USING(attempt_id)
-             WHERE x.project_id=$1 AND x.task_id=$2 AND x.attempt_id=$3",
-        )
-        .bind(p)
-        .bind(id)
-        .bind(attempt)
-        .bind((s.clock)().timestamp_millis())
-        .fetch_optional(&r.pool)
-        .await
-        .map_err(crate::error::db)?
-    {
-        data["hold_extension"] = extension;
-    }
     if !delivery_holds.is_empty() {
         data["delivery_holds"] = json!(delivery_holds);
     }
+    let mut conn = r.pool.acquire().await.map_err(crate::error::db)?;
+    let closure = aq_profiled_state::replacement_sql::early_closure(&mut conn, (None, Some(id)));
+    if let Some(closure) = closure.await.map_err(|_| AppError::Internal)? {
+        data["last_closure"] = closure;
+    }
+    drop(conn);
     data["workspace_services"] = crate::task_workspace_resume::service_status(&s, p, id).await?;
     crate::role_settings::show(&mut data, &raw["node"], &a.record.binding.default_role);
     aq_human_work::show_no_change_settlement(&mut data, &r.pool, id).await;

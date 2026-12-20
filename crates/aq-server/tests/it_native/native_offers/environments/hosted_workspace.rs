@@ -67,10 +67,7 @@ async fn standard_worker() -> Case {
 async fn setup() -> Case {
     let mut c = native_offer::setup_hosted_workspace().await;
     on_web(&mut c).await;
-    let (node, boot) = (c.request.identity.node_id, c.request.identity.boot_id);
     opt_in(&mut c);
-    let config = Arc::make_mut(&mut c.env.env.state.config);
-    config.projects.hosted_git_postgres_nodes.insert(node, boot);
     enroll(&mut c);
     let env = &mut c.env.env;
     env.body["allowed_environments"] = json!([roles::ENVIRONMENT, ENVIRONMENT]);
@@ -377,15 +374,23 @@ async fn ineligible_hosted_polls_preserve_missing_capability_until_review() {
     assert_eq!(original["missing"], json!(["python"]), "{original}");
     assert_eq!(original["recorded_at_ms"], since, "{original}");
 
-    Arc::make_mut(&mut c.env.env.state.config)
-        .projects
-        .hosted_git_postgres_nodes
-        .remove(&node);
+    // The node polls without workspace bind paths: it is not admitted.
     let mut decisions = aq_server::test_support::scheduling_decisions(&mut c.env.env.state);
     for elapsed in [1_000, 2_000] {
         clock.store(since + elapsed, Ordering::SeqCst);
-        let reason = workspace_refused(&mut c, MISSING).await;
-        let decision = (Some(task), "hosted_workspace_node_not_qualified".to_owned());
+        c.request.operation_id = Uuid::new_v4();
+        let (status, body) = native_offer::poll(&c).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["body"]["offers"], json!([]), "{body}");
+        native_offer::assembled(&c).await;
+        let work = super::full_work(&c, task).await;
+        let reasons = work["readiness"]["reasons"].as_array().cloned();
+        let reason = (reasons.into_iter().flatten().find(|r| r["code"] == MISSING))
+            .unwrap_or_else(|| panic!("{work}"));
+        let decision = (
+            Some(task),
+            "hosted_workspace_bind_paths_unadvertised".to_owned(),
+        );
         assert!(decisions().contains(&decision));
         let persisted = refusals::shown(&pool, task).await;
         assert_eq!(persisted.as_ref(), Some(&original));
@@ -414,13 +419,20 @@ async fn ineligible_hosted_polls_preserve_missing_capability_until_review() {
     );
     assert!(recovery["next_check_at"].is_string(), "{work}");
 
-    // The worker can serve the edited task once its qualified boot and current
-    // reports are available. Eligibility changes without another offer poll.
+    // The worker can serve the edited task once its runtime with bind paths
+    // and current reports are available. Eligibility changes without another
+    // offer poll.
     needs(&c, &[]);
-    Arc::make_mut(&mut c.env.env.state.config)
-        .projects
-        .hosted_git_postgres_nodes
-        .insert(node, boot);
+    aq_machine_control::worker_runtime::observe(
+        node,
+        aq_machine_control::worker_runtime::Observed {
+            boot,
+            docker_local: true,
+            container: true,
+            workspace_bind_paths: true,
+            observed_at_ms: due,
+        },
+    );
     let response = native_offer::post(
         &c.env.env.state,
         &c.env.env.credential,
@@ -947,7 +959,7 @@ fn hosted_exclusion(missing: &[&str]) -> Value {
 }
 
 #[tokio::test]
-async fn admission_inspection_names_each_hosted_component_and_admits_a_qualified_node() {
+async fn admission_inspection_names_each_hosted_component_and_admits_a_ready_node() {
     let mut c = setup().await;
     ready(&c, json!([TEMPLATE])).await;
     republish(&c).await;
@@ -963,10 +975,9 @@ async fn admission_inspection_names_each_hosted_component_and_admits_a_qualified
     );
     let node = hosted_node(&before, &c);
     assert_eq!(node["boot_id"], json!(boot), "{node}");
-    assert_eq!(node["qualified_boot_id"], json!(boot), "{node}");
     assert_eq!(node["fresh"], true, "{node}");
     assert!(node["inventory_expires_at_ms"].as_i64() > node["inventory_observed_at_ms"].as_i64());
-    for ready in ["inventory", "qualified_boot", "postgres_template"] {
+    for ready in ["inventory", "postgres_template"] {
         assert_eq!(
             component(&node, ready),
             json!({"component":ready,"state":"ready"})
@@ -983,7 +994,7 @@ async fn admission_inspection_names_each_hosted_component_and_admits_a_qualified
         hosted_exclusion(&["docker_local_bind_paths"])
     );
 
-    // The qualified node polls with its DockerLocal runtime and bind paths.
+    // The node polls with its DockerLocal runtime and bind paths.
     workspace_successor(&mut c).await;
     let after = inspect(&c).await;
     let node = hosted_node(&after, &c);
@@ -1023,54 +1034,11 @@ async fn missing_git_home_is_reported_and_admits_no_node() {
 }
 
 #[tokio::test]
-async fn an_unqualified_or_bind_pathless_docker_local_node_is_not_admitted() {
+async fn a_bind_pathless_docker_local_node_is_not_admitted() {
     let mut c = setup().await;
     ready(&c, json!([TEMPLATE])).await;
     republish(&c).await;
-    let node_id = c.request.identity.node_id;
-    let boot = c.request.identity.boot_id;
-    let qualify = |c: &mut Case, boot: Option<Uuid>| {
-        let nodes = &mut Arc::make_mut(&mut c.env.env.state.config)
-            .projects
-            .hosted_git_postgres_nodes;
-        match boot {
-            Some(boot) => nodes.insert(node_id, boot),
-            None => nodes.remove(&node_id),
-        };
-    };
-
-    // Not qualified for multi-UID rootless hosted workspaces.
-    qualify(&mut c, None);
-    workspace_refused(&mut c, HOLD).await;
-    let inspection = inspect(&c).await;
-    let node = hosted_node(&inspection, &c);
-    assert!(node.get("qualified_boot_id").is_none(), "{node}");
-    assert_eq!(
-        component(&node, "qualified_boot"),
-        json!({"component":"qualified_boot","state":"excluded","evidence":"node_not_qualified"})
-    );
-    // Its DockerLocal runtime and bind paths alone do not admit it.
-    assert_eq!(
-        component(&node, "docker_local_bind_paths")["state"],
-        "ready"
-    );
-    assert_eq!(node["admitted"], false);
-    assert_eq!(
-        inspection["admission"],
-        hosted_exclusion(&["qualified_boot"])
-    );
-
-    // Qualified for an earlier boot only.
-    qualify(&mut c, Some(Uuid::new_v4()));
-    let node = hosted_node(&inspect(&c).await, &c);
-    assert_eq!(
-        component(&node, "qualified_boot"),
-        json!({"component":"qualified_boot","state":"excluded","evidence":"qualified_boot_differs"})
-    );
-    assert_eq!(node["admitted"], false);
-
-    // Qualified, but the current boot polls without workspace bind paths.
-    qualify(&mut c, Some(boot));
+    // The current boot polls without workspace bind paths.
     c.request.operation_id = Uuid::new_v4();
     let (status, body) = native_offer::poll(&c).await;
     assert_eq!(status, 200, "{body}");
@@ -1109,7 +1077,7 @@ async fn a_postgres_template_not_ready_on_the_current_boot_admits_no_node() {
         json!({"component":"postgres_template","state":"excluded",
             "evidence":"template_not_ready_on_boot"})
     );
-    for ready in ["inventory", "qualified_boot", "docker_local_bind_paths"] {
+    for ready in ["inventory", "docker_local_bind_paths"] {
         assert_eq!(component(&node, ready)["state"], "ready", "{node}");
     }
     assert_eq!(node["admitted"], false);
@@ -1119,24 +1087,13 @@ async fn a_postgres_template_not_ready_on_the_current_boot_admits_no_node() {
     );
 }
 
-/// Qualify the case's node for `boot`, or remove its qualification.
-fn qualify(c: &mut Case, node: Uuid, boot: Option<Uuid>) {
-    let nodes = &mut Arc::make_mut(&mut c.env.env.state.config)
-        .projects
-        .hosted_git_postgres_nodes;
-    match boot {
-        Some(boot) => nodes.insert(node, boot),
-        None => nodes.remove(&node),
-    };
-}
-
 /// A second node eligible for the project with every hosted component
 /// ready: its registered boot, fresh inventory listing the admitted
-/// definition, the template ready on that boot, the operator's
-/// qualification, and a DockerLocal poll with bind paths and `slots` idle.
+/// definition, the template ready on that boot, and a DockerLocal poll with
+/// bind paths and `slots` idle.
 /// It never polls here; it is the fleet evidence a poll of the case's node
 /// sees.
-async fn admitted_peer(c: &mut Case, slots: u32) -> Uuid {
+async fn admitted_peer(c: &mut Case, slots: u32) -> (Uuid, Uuid) {
     use aq_machine_control::worker_runtime;
     let (node, peer, boot) = (c.env.env.node, Uuid::new_v4(), Uuid::new_v4());
     let mut tx = c.env.env.pool.begin().await.unwrap();
@@ -1171,7 +1128,6 @@ async fn admitted_peer(c: &mut Case, slots: u32) -> Uuid {
     }
     tx.commit().await.unwrap();
     let config = Arc::make_mut(&mut c.env.env.state.config);
-    config.projects.hosted_git_postgres_nodes.insert(peer, boot);
     for members in config.projects.worker_groups.values_mut() {
         if members.contains(&node) {
             members.push(peer);
@@ -1189,7 +1145,7 @@ async fn admitted_peer(c: &mut Case, slots: u32) -> Uuid {
         },
     );
     peer_polled(peer, boot, slots, now);
-    peer
+    (peer, boot)
 }
 
 fn peer_polled(peer: Uuid, boot: Uuid, available: u32, at: i64) {
@@ -1222,8 +1178,8 @@ fn node_evidence(inspection: &Value, node: Uuid) -> Value {
 /// hosted component recorded the task-wide hold, although another node was
 /// admitted. A node-local shortfall now leaves the task to the admitted
 /// node and names its cause in the poll decision. The hold is still
-/// recorded once no node is admitted (stale qualification), and the retry
-/// is granted only on a qualified node with an idle slot.
+/// recorded once no node is admitted (templates not ready on their boots),
+/// and the retry is granted only on an admitted node with an idle slot.
 #[tokio::test]
 async fn a_retry_waits_for_an_admitted_node_instead_of_holding_on_another_nodes_poll() {
     use aq_role_settings::refusals;
@@ -1235,20 +1191,20 @@ async fn a_retry_waits_for_an_admitted_node_instead_of_holding_on_another_nodes_
     let first = workspace_successor(&mut c).await;
     let predecessor = first.native.offered.offer.binding.attempt_id;
     native_offer::fail_and_release(&c, predecessor).await;
-    let peer = admitted_peer(&mut c, 1).await;
+    let (peer, peer_boot) = admitted_peer(&mut c, 1).await;
 
-    // The polling node's qualification is for an earlier boot. The peer is
+    // The polling node polls without workspace bind paths. The peer is
     // admitted with an idle slot, so the retry is not held.
-    qualify(&mut c, node, Some(Uuid::new_v4()));
     let mut decisions = aq_server::test_support::scheduling_decisions(&mut c.env.env.state);
     c.request.operation_id = Uuid::new_v4();
-    let body = workspace_poll_with_history(&c, false).await;
+    let (status, body) = native_offer::poll(&c).await;
+    assert_eq!(status, 200, "{body}");
     assert_eq!(body["body"]["offers"], json!([]), "{body}");
     native_offer::assembled(&c).await;
     let seen = decisions();
     let local = (
         Some(task),
-        "hosted_workspace_qualified_boot_differs".to_owned(),
+        "hosted_workspace_bind_paths_unadvertised".to_owned(),
     );
     assert!(seen.contains(&local), "{seen:?}");
     assert!(!seen.contains(&(Some(task), HOLD.to_owned())), "{seen:?}");
@@ -1266,7 +1222,6 @@ async fn a_retry_waits_for_an_admitted_node_instead_of_holding_on_another_nodes_
 
     // Admission reserves no slot: the peer's slot is busy, and the
     // inspection names that instead of the admitted node alone.
-    let peer_boot = c.env.env.state.config.projects.hosted_git_postgres_nodes[&peer];
     let now = (c.env.env.state.clock)().timestamp_millis();
     peer_polled(peer, peer_boot, 0, now);
     let inspection = inspect(&c).await;
@@ -1276,20 +1231,27 @@ async fn a_retry_waits_for_an_admitted_node_instead_of_holding_on_another_nodes_
         json!({"state":"excluded","reason":{"code":"hosted_workspace_no_idle_slot","nodes":[peer]}})
     );
 
-    // Stale qualification: the peer rebooted after its qualification. No
-    // node is admitted, so the retry is held as before.
-    qualify(&mut c, peer, Some(Uuid::new_v4()));
+    // Neither node has the template ready on its current boot. No node is
+    // admitted, so the retry is held as before.
+    let ready_on = |node: Uuid, boot: Uuid| {
+        sqlx::query("UPDATE environment_ready SET boot_id=$2 WHERE node_id=$1")
+            .bind(node)
+            .bind(boot)
+            .execute(&pool)
+    };
+    ready_on(peer, Uuid::new_v4()).await.unwrap();
+    ready_on(node, Uuid::new_v4()).await.unwrap();
     workspace_refused(&mut c, HOLD).await;
     assert_eq!(refusals::shown(&pool, task).await.unwrap()["code"], HOLD);
     let attempts: i64 = sqlx::query_scalar("SELECT count(*) FROM execution_attempts")
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(attempts, 1, "no attempt on an unqualified boot");
+    assert_eq!(attempts, 1, "no attempt without a ready template");
 
-    // The polling node is qualified for its current boot with an idle
-    // slot: the retry is granted there, once, and the hold clears.
-    qualify(&mut c, node, Some(boot));
+    // The polling node's template is ready on its current boot and it has
+    // an idle slot: the retry is granted there, once, and the hold clears.
+    ready_on(node, boot).await.unwrap();
     let retry = workspace_successor(&mut c).await;
     let attempt = retry.native.offered.offer.binding.attempt_id;
     assert_ne!(attempt, predecessor);

@@ -125,10 +125,8 @@ apply. Include the task's explicit environment needs in that request if
 they should continue to apply.
 
 Use a container execution profile, enable Git delivery for the project,
-and allow `postgres17-canary@2` in the project binding. In
-`[projects.hosted_git_postgres_nodes]`, map each verified node UUID to its
-registered boot UUID after qualifying the rootless multi-UID daemon and
-deploying an aq-worker revision that supports `read_only_git`.
+and allow `postgres17-canary@2` in the project binding. Deploy an aq-worker
+revision that supports `read_only_git` on a rootless multi-UID daemon.
 The operator admits the reviewed PostgreSQL 17 template, configures the
 node's Git Home and `workspace_bind_paths`, and qualifies the runtime as
 `docker_local`. The worker must advertise Git workspace support, list the
@@ -137,14 +135,24 @@ same boot.
 AQ holds tasks with `hosted_workspace_capacity_unavailable` while these
 requirements cannot be met.
 
+Nodes qualify themselves; no operator list of node boots exists (the
+retired `[projects.hosted_git_postgres_nodes]` section is read and
+ignored). Set the project's `project.<id>.sandbox_check` Setting to the
+commands a node must pass, for example a PostgreSQL check. After a new boot,
+a new worker build or a changed command list, the node runs them in a
+sandbox set up as the attempt's would be. Until they pass, its polls record
+`node_not_qualified` for the project's tasks; a failure shows the last
+4 KiB of output and tells the project's supervisor once when no node is
+qualified. A failure runs again when the project's main head or the
+attempt's sandbox setup changes. An empty list qualifies every node.
+
 A poll from a node lacking one of these components records a poll decision
-naming it, for example `hosted_workspace_node_not_qualified` or
+naming it, for example `hosted_workspace_bind_paths_unadvertised` or
 `hosted_workspace_template_not_ready_on_boot`. For a retried task, that poll
 records the hold only when no other node is admitted. Admission reserves no
 slot. `task.admission.inspect` reports each node's `available_slots` from its
 latest polls. It reports `hosted_workspace_no_idle_slot` when every admitted
-node is busy. In that case, wait for a slot or add a qualified node instead of
-changing qualification. See
+node is busy. In that case, wait for a slot or add a node. See
 `docs/investigations/hosted-workspace-placement-refusal.md`.
 
 ### Resolve a PostgreSQL environment identity conflict
@@ -194,8 +202,8 @@ queue hold `8ebdf093` and owner review in place throughout the verification.
 Run the following as the authorized installation owner. Use the existing
 authenticated owner HTTP configuration in `AQ_OWNER_CURL_CONFIG` and the
 installation's read-only database access in `AQ_READONLY_DB`. Set `AQ_ORIGIN`
-to the admin origin. Set `BOOT` to the current boot UUID for the approved node in
-`projects.hosted_git_postgres_nodes`. Keep these receipts in the owner
+to the admin origin. Set `BOOT` to the approved node's current registered boot UUID
+(`execution_nodes.state->'identity'->>'boot_id'`). Keep these receipts in the owner
 incident record.
 
 ```sh

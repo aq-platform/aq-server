@@ -525,6 +525,12 @@ pub struct ResultReport {
     pub source_receipt_ids: Vec<Uuid>,
     pub pending_effect_ids: Vec<Uuid>,
     pub conclusion: Label,
+    /// Completed model responses before the stop; absent means unknown, never zero.
+    /// Kept out of the published schema: the phase-terminal contract digest is
+    /// computed from it and must match the worker's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub agent_turns: Option<u32>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

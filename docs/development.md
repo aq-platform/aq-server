@@ -378,9 +378,10 @@ python3 scripts/check-test-targets.py
 Install nextest once with `cargo install --locked cargo-nextest` (or the
 prebuilt binary from <https://nexte.st>). `cargo test` still works; it runs the
 test binaries one after another, so a full run is much slower. Test groups
-(tests that must not run concurrently) and per-test timeouts live in
-`.config/nextest.toml`. The build rules (incremental builds, a private target
-directory per worktree, where new tests go, size and CI-time budgets) are in
+(tests that must not run concurrently) and slow-test reporting live in
+`.config/nextest.toml`. A slow test is reported, never stopped. The build
+rules (incremental builds, a private target directory per worktree, where new
+tests go, size and CI-time budgets) are in
 the "Build health" section of [`AGENTS.md`](../AGENTS.md).
 
 ## Database migrations

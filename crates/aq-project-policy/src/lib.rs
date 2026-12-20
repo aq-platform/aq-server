@@ -17,8 +17,10 @@ pub const USE_WORKSPACE_DEFAULTS: &str = "aq:use_workspace_defaults";
 pub struct ProjectConfig {
     pub worker_groups: BTreeMap<String, Vec<Uuid>>,
     pub hosted_git_postgres_projects: Vec<Uuid>,
-    /// Node and boot pairs qualified by the operator for multi-UID rootless DockerLocal.
-    pub hosted_git_postgres_nodes: BTreeMap<Uuid, Uuid>,
+    /// Retired: nodes now qualify themselves (`project.<id>.sandbox_check`).
+    /// A config that still has the section loads and ignores it.
+    #[serde(rename = "hosted_git_postgres_nodes", skip_serializing)]
+    pub retired_hosted_git_postgres_nodes: serde::de::IgnoredAny,
 }
 
 impl Default for ProjectConfig {
@@ -26,7 +28,7 @@ impl Default for ProjectConfig {
         Self {
             worker_groups: BTreeMap::new(),
             hosted_git_postgres_projects: vec![uuid::uuid!("a22afccc-d61a-5f77-aef8-9fd73311c68a")],
-            hosted_git_postgres_nodes: BTreeMap::new(),
+            retired_hosted_git_postgres_nodes: serde::de::IgnoredAny,
         }
     }
 }
@@ -258,6 +260,23 @@ pub(crate) mod tests {
             observed_at_ms: 1000,
             expires_at_ms: 31000,
         }
+    }
+    /// The live server config still has the retired qualification map.
+    #[test]
+    fn a_config_with_the_retired_node_map_loads_and_ignores_it() {
+        let config: ProjectConfig = serde_json::from_value(serde_json::json!({
+            "worker_groups": {},
+            "hosted_git_postgres_nodes": {
+                "00000000-0000-0000-0000-000000000004": "00000000-0000-0000-0000-000000000005"
+            },
+        }))
+        .unwrap();
+        config.validate().unwrap();
+        let written = serde_json::to_value(&config).unwrap();
+        assert!(
+            written.get("hosted_git_postgres_nodes").is_none(),
+            "{written}"
+        );
     }
     #[test]
     fn pure_gate_freezes_exact_revision_and_never_rewrites_old_snapshots() {

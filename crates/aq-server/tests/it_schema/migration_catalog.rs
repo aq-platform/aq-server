@@ -55,6 +55,11 @@ fn canonical_names_preserve_generated_source_bytes() {
             "];\n",
             "pub const STATE_FORMAT_VERSION: u32 = 2;\n",
             "pub const READABLE_STATE_FORMATS: &[u32] = &[1,2,];\n",
+            "#[allow(dead_code)]\n",
+            "pub(crate) const MIGRATION_NAMES: &[(u32, &str)] = &[\n",
+            "    (1, \"a_2\"),\n",
+            "    (2, \"_\"),\n",
+            "];\n",
         )
     );
 }
@@ -187,18 +192,19 @@ async fn latest_observation_event_has_an_unfiltered_ordered_index() {
 }
 
 #[tokio::test]
-async fn delivery_holds_upgrade_from_migration_285() {
-    use aq_server::test_support::{TestDb, migrate_profile};
+async fn delivery_holds_upgrade_from_the_previous_migration() {
+    use aq_server::test_support::{TestDb, migrate_profile, migration};
+    let before = migration("delivery_holds") - 1;
     let db = TestDb::create().await;
     let pool = db.pool().await;
-    migrate_profile(&pool, 285).await.unwrap();
+    migrate_profile(&pool, before).await.unwrap();
     async fn version(pool: &sqlx::PgPool) -> String {
         sqlx::query_scalar("SELECT value FROM meta WHERE key='state_format_version'")
             .fetch_one(pool)
             .await
             .unwrap()
     }
-    assert_eq!(version(&pool).await, "285");
+    assert_eq!(version(&pool).await, before.to_string());
     assert!(
         !sqlx::query_scalar::<_, bool>(
             "SELECT to_regclass('delivery_admission_holds') IS NOT NULL",
@@ -228,12 +234,13 @@ async fn delivery_holds_upgrade_from_migration_285() {
 }
 
 #[tokio::test]
-async fn stall_settings_292_upgrade_leaves_the_toml_seed_to_the_application() {
-    use aq_server::test_support::{TestDb, migrate_profile};
+async fn stall_settings_upgrade_leaves_the_toml_seed_to_the_application() {
+    use aq_server::test_support::{TestDb, migrate_profile, migration};
+    let stall = migration("stall_settings");
     let db = TestDb::create().await;
     let pool = db.pool().await;
-    migrate_profile(&pool, 291).await.unwrap();
-    migrate_profile(&pool, 292).await.unwrap();
+    migrate_profile(&pool, stall - 1).await.unwrap();
+    migrate_profile(&pool, stall).await.unwrap();
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM stall_settings")
         .fetch_one(&pool)
         .await
@@ -242,7 +249,7 @@ async fn stall_settings_292_upgrade_leaves_the_toml_seed_to_the_application() {
     let store = aq_server::stall::settings::Store(pool.clone());
     store.seed(21600).await.unwrap();
     store.seed(3600).await.unwrap();
-    migrate_profile(&pool, 292).await.unwrap();
+    migrate_profile(&pool, stall).await.unwrap();
     let (value, revision): (serde_json::Value, i64) =
         sqlx::query_as("SELECT value,revision FROM stall_settings WHERE singleton")
             .fetch_one(&pool)
@@ -255,18 +262,43 @@ async fn stall_settings_292_upgrade_leaves_the_toml_seed_to_the_application() {
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert_eq!(version, "292");
+    assert_eq!(version, stall.to_string());
+}
+
+#[tokio::test]
+async fn stall_replacement_ceiling_upgrade_adds_the_default_and_keeps_the_silence_limit() {
+    use aq_server::test_support::{TestDb, migrate_profile, migration};
+    let ceiling = migration("stall_replacement_ceiling");
+    let db = TestDb::create().await;
+    let pool = db.pool().await;
+    migrate_profile(&pool, ceiling - 1).await.unwrap();
+    sqlx::query("INSERT INTO stall_settings(singleton,value) VALUES(true,'{\"harness_silence_secs\":21600}')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    migrate_profile(&pool, ceiling).await.unwrap();
+    let (value, revision): (serde_json::Value, i64) =
+        sqlx::query_as("SELECT value,revision FROM stall_settings WHERE singleton")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        value,
+        serde_json::json!({"harness_silence_secs": 21600, "replacement_ceiling": 1})
+    );
+    assert_eq!(revision, 1);
 }
 
 #[tokio::test]
 async fn scoped_upgrade_keeps_all_changes_in_the_store_transaction() {
-    use aq_server::test_support::{TestDb, migrate_profile};
+    use aq_server::test_support::{TestDb, migrate_profile, migration};
+    let before = migration("stall_settings") - 1;
     let db = TestDb::create().await;
     let pool = db.pool().await;
-    migrate_profile(&pool, 291).await.unwrap();
+    migrate_profile(&pool, before).await.unwrap();
     let mut tx = pool.begin().await.unwrap();
     for (version, sql) in MIGRATIONS {
-        if *version > 291 {
+        if *version as u32 > before {
             sqlx::raw_sql(sql).execute(&mut *tx).await.unwrap();
         }
     }
@@ -281,7 +313,7 @@ async fn scoped_upgrade_keeps_all_changes_in_the_store_transaction() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(state, ("291".into(), true, true, true));
+    assert_eq!(state, (before.to_string(), true, true, true));
     migrate_profile(&pool, STATE_FORMAT_VERSION).await.unwrap();
     let last: i32 = sqlx::query_scalar("SELECT max(version) FROM schema_migrations")
         .fetch_one(&pool)

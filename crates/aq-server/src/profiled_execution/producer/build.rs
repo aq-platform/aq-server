@@ -43,7 +43,6 @@ pub struct Built {
     pub workspace: crate::task_workspace_resume::Scope,
     /// Spec 0016 §5.2: recorded with the attempt and served by `/v1/git/grants`.
     pub git: Option<aq_delivery::git_grant::GitGrant>,
-    pub policy_retry_pin: Option<Digest>,
 }
 fn scope(p: &aq_session_api::Permission) -> Result<wire::Scope, AppError> {
     Ok(wire::Scope {
@@ -334,6 +333,9 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         .iter()
         .position(|p| p.launch.digest == selected.choice.launch_digest)
         .ok_or_else(|| refused("selected launch missing from prepared set"))?;
+    // 0 in the profile is omitted from the manifest: until the grant deadline.
+    let worker_absence_ms =
+        Some(compiled.launch()?.execution.limits.worker_absence_ms).filter(|ms| *ms != 0);
     let prepared = compiled.prepared.swap_remove(index);
     let policy = prepared.policy.clone();
     #[cfg_attr(feature = "project_environments", allow(unused_variables))]
@@ -430,19 +432,6 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         }
     };
     workspace.history.optional_history = optional_history;
-    let policy_retry_pin = if let Some((input, pin)) = &compiled.policy_retry {
-        if git
-            .as_ref()
-            .is_some_and(|grant| !input.accepts_checkout(grant.lease.as_deref(), &grant.base))
-        {
-            return Err(AppError::Conflict(
-                super::super::policy_retry::MISMATCH.into(),
-            ));
-        }
-        Some(pin.clone())
-    } else {
-        None
-    };
     #[cfg(feature = "project_environments")]
     let catalog = super::super::definitions::catalog(state, &state.store.pool).await?;
     #[cfg(feature = "project_environments")]
@@ -519,11 +508,6 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         role: &compiled.role,
         task: compiled.projection.artifact.id.as_str(),
         thread: compiled.thread_identity.as_deref(),
-        retry_evidence: if policy_retry_pin.is_some() {
-            super::super::policy_retry::PROVENANCE
-        } else {
-            "aq.previous-delivery-check"
-        },
     };
     let startup = on_heap(|| {
         startup::retain(
@@ -868,6 +852,7 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
             process_limit: selected.choice.resources.process_limit,
             wall_time_ms: selected.choice.resources.wall_time_ms,
             stop_grace_ms: 5000.min(selected.choice.resources.wall_time_ms),
+            worker_absence_ms,
         },
         terminal: wire::TerminalPolicy {
             host: wire::TerminalHost::Tmux,
@@ -902,8 +887,11 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
             aq_role_settings::refusals::SourceFailure::BindingExpired,
         ));
     }
+    let windows = compiled.snapshot.selection_defaults();
+    let (offer_window_ms, preparation_window_ms) =
+        (windows.offer_window_ms, windows.preparation_window_ms);
     let deadline = [
-        time.checked_add(30000)
+        time.checked_add(offer_window_ms)
             .ok_or_else(|| refused("offer deadline overflow"))?,
         source.admission.expires_at_ms,
         decision.project.binding_observation.expires_at_ms,
@@ -921,7 +909,7 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
             offer: offer.clone(),
             clock: DeliveryClock::new(time, deadline)
                 .map_err(|_| refused("offer delivery clock"))?,
-            reservation_ttl_ms: 120000,
+            reservation_ttl_ms: preparation_window_ms,
             required_features: vec![
                 Feature::ArtifactTransferV1,
                 Feature::ServerMaterialV1,
@@ -998,7 +986,6 @@ pub async fn assemble(input: Assembly<'_>) -> Result<Built, AppError> {
         supports_git_author,
         workspace,
         git,
-        policy_retry_pin,
     })
 }
 

@@ -1,14 +1,14 @@
 {
   "source_repository": "aq-worker",
-  "source_revision": "71b222ab034622b0fd5c32a22747ef0d9204431d",
+  "source_revision": "bb6bbc09e3cf36969770d98e64cc393e49d4f72d",
   "package": "aq-session-protocol",
   "version": "0.1.0",
   "archive": "aq-session-protocol-0.1.0.crate",
-  "archive_sha256": "f33933c64a6d396192e7db03163ec9ee62f81bfdb0af48d81c54914a079c0381",
+  "archive_sha256": "ba7bef82dfcadd1cab9c9136412eefd301367e2dfa206eea151e7866447f0584",
   "files": [
     {
       "path": ".cargo_vcs_info.json",
-      "sha256": "a8767a7a90b3bd24ccedf453e91a30f79fd6656d0300293d380b08205995c554"
+      "sha256": "3a9912c85cea9baa2fe13fde23e979c093f49d876007e5f6efe399697b54789a"
     },
     {
       "path": "Cargo.lock",
@@ -39,8 +39,32 @@
       "sha256": "68cbc46af6cc396ed6ea1b39d304874bbcbb7431afc3241cb9e585b25affc6dd"
     },
     {
+      "path": "src/conformance.rs",
+      "sha256": "734f4549a87b65ceeed5d8e7fea121f7baa948718facbce63b7cff49e35c23d3"
+    },
+    {
+      "path": "src/keyboard.rs",
+      "sha256": "78df5ad2296cf99805ea29c5076e9852acaab2b0bcee7ce19c7bba96191535fa"
+    },
+    {
+      "path": "src/launch.rs",
+      "sha256": "3f99c019e88db0cd528ac30aba958599cc018a52afe62d2900b07ef5cdf881ac"
+    },
+    {
       "path": "src/lib.rs",
-      "sha256": "8fae1d3793800abf4586dc00303a3b14d895b90c58ec09aed98c3934cbd3c6a3"
+      "sha256": "c903db37e1ea375073e84980b27f3784263f99b31d771eafe4365f6af5e8bc9e"
+    },
+    {
+      "path": "src/manifest.rs",
+      "sha256": "b4325545171dedd3405bf1f7e2864e10671b071cff62620cc26868008d5c12ce"
+    },
+    {
+      "path": "src/schema.rs",
+      "sha256": "2d97995c41a36148553086df0fe919e52021c171a6c0d2c55b73055893329055"
+    },
+    {
+      "path": "src/terminal.rs",
+      "sha256": "fddac51512185105a172e0e34f23e53172d88805278dc88adb27882b4cf248c6"
     },
     {
       "path": "tests/conformance.rs",

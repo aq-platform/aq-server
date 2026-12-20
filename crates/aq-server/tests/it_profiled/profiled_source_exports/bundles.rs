@@ -256,7 +256,11 @@ type RetentionRequests = Arc<std::sync::Mutex<Vec<Value>>>;
 
 #[tokio::test]
 async fn migrated_transfer_retention_backlog_releases_with_the_same_guards() {
-    let (mut f, request, _dir) = aq_server::test_support::with_store_profile(310, setup()).await;
+    let (mut f, request, _dir) = aq_server::test_support::with_store_profile(
+        aq_server::test_support::migration("source_export_retention_releases") - 1,
+        setup(),
+    )
+    .await;
     let operation = request.operation_id;
     let (peer, requests) = retention_peer(&f, &request).await;
     source_exports::reserve(&f.state, request).await.unwrap();
@@ -474,7 +478,11 @@ async fn retention_peer_with(
 
 #[tokio::test]
 async fn migrated_release_backlog_surfaces_failures_and_retries() {
-    let (mut f, request, _dir) = aq_server::test_support::with_store_profile(279, setup()).await;
+    let (mut f, request, _dir) = aq_server::test_support::with_store_profile(
+        aq_server::test_support::migration("profiled_source_bundle_deletions") - 1,
+        setup(),
+    )
+    .await;
     let operation = request.operation_id;
     source_exports::reserve(&f.state, request).await.unwrap();
     let path = bundle(&f, operation);

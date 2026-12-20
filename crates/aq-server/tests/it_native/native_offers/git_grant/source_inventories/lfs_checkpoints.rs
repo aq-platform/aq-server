@@ -385,6 +385,7 @@ impl Fixture {
     /// operation IDs (not the checkpoint operation's).
     pub(super) fn report(&self, stopped: &Stopped, outcome: ProcessOutcome) -> ResultReport {
         ResultReport {
+            agent_turns: None,
             schema_version: 1,
             operation_id: Uuid::new_v4(),
             report_id: Uuid::new_v4(),
