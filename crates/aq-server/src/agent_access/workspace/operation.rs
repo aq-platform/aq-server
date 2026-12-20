@@ -66,11 +66,7 @@ impl Operation {
         let id = request
             .operation_id
             .or_else(|| request.params.get("operation_id")?.as_str()?.parse().ok())?;
-        let mut params = request.params.clone();
-        if params.get("operation_id") == Some(&json!(id)) {
-            params.remove("operation_id");
-        }
-        Some(Self::from_payload(attempt, id, json!(params), ""))
+        Some(Self::from_payload(attempt, id, json!(request.params), ""))
     }
 
     pub(crate) fn malformed(attempt: Uuid, payload: Value) -> Option<Self> {

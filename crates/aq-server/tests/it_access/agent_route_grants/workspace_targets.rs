@@ -4,6 +4,7 @@ use aq_server::{
     profiled_execution::config::{ProfiledConfig, ProjectPolicy},
     source_retention::{Runtime, SourceRetentionConfig},
 };
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -576,16 +577,6 @@ async fn documented_request_shapes_pass_the_command_dispatcher() {
                     structured(&e, route, &request).await,
                     (status, body.clone())
                 );
-                let mut relocated = request.clone();
-                relocated["operation_id"] = json!(op);
-                relocated["params"]
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("operation_id");
-                assert_eq!(
-                    structured(&e, route, &relocated).await,
-                    (status, body.clone())
-                );
                 let changed =
                     json!({"operation_id":op,"params":{"service":"postgres","extra":true}});
                 assert_eq!(
@@ -677,6 +668,28 @@ async fn documented_request_shapes_pass_the_command_dispatcher() {
             "a different body with the same operation ID conflicts"
         );
     }
+
+    // Before this fix, outer + params operation IDs could retain a refusal.
+    // Keep the original params digest so those receipts still replay exactly.
+    let operation_id = Uuid::new_v4();
+    let mut params = json!({"service":"postgres","operation_id":operation_id});
+    params.sort_all_objects();
+    let digest = format!("{:x}", Sha256::digest(serde_json::to_vec(&params).unwrap()));
+    let legacy = json!({"error":"invalid_request","message":"Invalid workspace request body"});
+    let attempt: Uuid = serde_json::from_value(e.binding["attempt_id"].clone()).unwrap();
+    sqlx::query("INSERT INTO task_workspace_request_operations(attempt_id,operation_id,request_digest,http_status,response) VALUES($1,$2,$3,422,$4)")
+        .bind(attempt).bind(operation_id).bind(digest).bind(&legacy)
+        .execute(&e.pool).await.unwrap();
+    let request = json!({"operation_id":operation_id,"params":params});
+    assert_eq!(
+        structured(&e, route, &request).await,
+        (StatusCode::UNPROCESSABLE_ENTITY, legacy)
+    );
+    let changed = json!({"operation_id":operation_id,"params":{"service":"postgres"}});
+    assert_eq!(
+        structured(&e, route, &changed).await.0,
+        StatusCode::CONFLICT
+    );
 
     // Parameters at the top level are not a CommandRequest; say which field.
     let (status, refusal) = structured(
