@@ -783,6 +783,11 @@ async fn setup_with(
             capabilities.push(capability.clone());
             env.input.node.harnesses[0].capabilities.push(capability);
         }
+        // A worker with node Git also starts repair tasks on a leased branch (P9).
+        capabilities.push(aq_session_protocol::Capability {
+            id: aq_admission::Text::new("leased_branch_v1").unwrap(),
+            version: 1,
+        });
         sqlx::query("UPDATE intelligence_node_snapshots SET snapshot=$2 WHERE node_id=$1")
             .bind(env.env.node)
             .bind(serde_json::to_value(&env.input.node).unwrap())

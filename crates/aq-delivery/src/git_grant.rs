@@ -8,10 +8,14 @@
 //! one git smart-HTTP request to aq-git's git socket with the grant headers
 //! the server sets. Client headers are never forwarded, except the few that
 //! describe the request body. The server itself refuses a push that updates
-//! any ref but the grant's task ref, from any old head but the lease, or that
-//! is larger than Settings `delivery-limits.max_push_bytes`. It decides nothing
-//! about the result. With `environment_try` (spec 0017 §6.2), a push may
-//! instead update the attempt's own try ref from any old head; aq-git gets it
+//! any ref but the grant's task ref, from any old head but the lease or a head
+//! the same attempt pushed there before, or that is larger than Settings
+//! `delivery-limits.max_push_bytes`. It decides nothing
+//! about the result. A fetch under a live grant reads any branch of the
+//! grant's repository (aq-git advertises `main` and the `aq/*` task branches),
+//! so a running agent can fetch current main or another task's branch of its
+//! own project; another repository has no grant and is refused. With
+//! `environment_try` (spec 0017 §6.2), a push may instead update the attempt's own try ref from any old head; aq-git gets it
 //! as `AQ-Try-Ref`, and the push is recorded so the ref is deleted when the
 //! attempt ends. [`serve_read`] forwards a supervisor's fetch, which the
 //! caller has authorized, under a fixed read grant.
@@ -20,7 +24,7 @@ pub mod fake;
 pub mod prepared;
 mod unchanged;
 pub(crate) use unchanged::repaired_base;
-pub use unchanged::{recover_unchanged, reports_no_changes};
+pub use unchanged::{changed_nothing, recover_unchanged, reports_no_changes};
 #[cfg(test)]
 mod tests;
 
@@ -115,7 +119,8 @@ pub enum Refusal {
     /// No live grant of this attempt for this node and repository, or a push
     /// of another ref or a deletion.
     Forbidden(&'static str),
-    /// A push whose old head is not the grant's lease.
+    /// A push whose old head is neither the grant's lease nor a head the
+    /// attempt pushed before.
     StaleLease,
     /// A push larger than Settings `max_push_bytes`.
     TooLarge,
@@ -465,7 +470,9 @@ pub async fn lookup(pool: &PgPool, attempt: Uuid, node: Uuid) -> sqlx::Result<Lo
 }
 
 /// Smart HTTP authority expires when the attempt releases its hold or
-/// records a result. Discovery via `lookup` is independent of this fence.
+/// records a result, unless its task is held `source_push_owed`: the owed push
+/// may still land, which ends that hold. Discovery via `lookup` is independent
+/// of this fence.
 pub async fn live<'e>(
     db: impl sqlx::PgExecutor<'e>,
     attempt: Uuid,
@@ -475,7 +482,9 @@ pub async fn live<'e>(
         "SELECT g.repository_id,g.base,g.task_ref,g.lease,g.update_from_main \
          FROM delivery_git_grants g JOIN execution_attempts a USING(attempt_id) \
          WHERE g.attempt_id=$1 AND a.node_id=$2 AND a.holds_task \
-         AND NOT EXISTS(SELECT 1 FROM profiled_result_reports r WHERE r.attempt_id=g.attempt_id)",
+         AND (NOT EXISTS(SELECT 1 FROM profiled_result_reports r WHERE r.attempt_id=g.attempt_id) \
+              OR EXISTS(SELECT 1 FROM task_holds h WHERE h.attempt_id=g.attempt_id \
+                        AND h.reason='source_push_owed' AND h.cleared_at IS NULL))",
     )
     .bind(attempt)
     .bind(node)
@@ -723,7 +732,8 @@ where
 /// Forwards one `/v1/git/<repository>/<path>` request to aq-git's git socket
 /// under `grant`, which the caller found live for the node and repository.
 /// A push may update only the grant's task ref from its lease, or, for an
-/// `attempt` (not a builder's job), that attempt's [`try_ref`] from any head.
+/// `attempt` (not a builder's job), from a head the attempt pushed there
+/// before, or that attempt's [`try_ref`] from any head.
 pub async fn forward<B>(
     pool: &PgPool,
     socket: &Path,
@@ -791,24 +801,29 @@ where
                 "an encoded push body cannot be checked",
             ));
         }
-        let commands = commands(&mut body, grant, try_ref.as_deref());
+        let pushed = match attempt {
+            Some(attempt) => pushed_heads(pool, attempt).await?,
+            None => Vec::new(),
+        };
+        let commands = commands(&mut body, grant, &pushed, try_ref.as_deref());
         let (read, update) = (tokio::time::timeout_at(deadline, commands).await)
             .map_err(|_| Refusal::Unavailable)??;
         body.prefix = Some(read);
-        let tried = update.as_ref().is_some_and(|u| u.tried);
-        if let Some(attempt) = attempt.filter(|_| tried) {
-            record_try(pool, attempt, repository).await?;
+        match (attempt, &update) {
+            (Some(attempt), Update::Try(_)) => record_try(pool, attempt, repository).await?,
+            (Some(attempt), Update::Task(new)) => record_head(pool, attempt, new).await?,
+            _ => {}
         }
         // Git LFS L9b: a head an accepted candidate exchange of this attempt
         // covers is pushed under that exchange's operation, attempt, binding
         // generation and base, so aq-git's hook admits exactly that commit.
-        if let (Some(attempt), Some(update)) = (attempt, update) {
+        if let (Some(attempt), Some(head)) = (attempt, update.head()) {
             let key = source_exchange::PushKey {
                 attempt,
                 repository,
                 task_ref: &grant.task_ref,
                 try_ref: try_ref.as_deref(),
-                head: &update.new,
+                head,
             };
             if let Some(scope) = source_exchange::accepted(pool, &key).await? {
                 let grant = (scope.base.as_str(), grant.task_ref.as_str());
@@ -980,28 +995,75 @@ async fn record_try(pool: &PgPool, attempt: Uuid, repository: Uuid) -> Result<()
     }
 }
 
-/// The one ref update of a receive-pack request.
-struct Update {
-    /// The pushed commit.
-    new: String,
-    /// Whether the update is of the try ref.
-    tried: bool,
+/// The heads `attempt` pushed to its task ref so far (see [`record_head`]).
+async fn pushed_heads(pool: &PgPool, attempt: Uuid) -> Result<Vec<String>, Refusal> {
+    sqlx::query_scalar("SELECT pushed_heads FROM delivery_git_grants WHERE attempt_id=$1")
+        .bind(attempt)
+        .fetch_optional(pool)
+        .await
+        .map(Option::unwrap_or_default)
+        .map_err(|_| Refusal::Unavailable)
+}
+
+/// Records, before it reaches aq-git, that `attempt` pushes its task ref to
+/// `new`, so its next push may name `new` as its old head. Git still checks
+/// the old head atomically, so a push aq-git then refuses leaves a head the
+/// ref is not at, which no later push can name. Only while the attempt holds
+/// its task, like [`record_try`].
+async fn record_head(pool: &PgPool, attempt: Uuid, new: &str) -> Result<(), Refusal> {
+    let recorded = sqlx::query(
+        "UPDATE delivery_git_grants g \
+         SET pushed_heads=array_append(array_remove(g.pushed_heads,$2),$2) \
+         FROM execution_attempts a WHERE a.attempt_id=g.attempt_id AND g.attempt_id=$1 \
+         AND a.holds_task",
+    )
+    .bind(attempt)
+    .bind(new)
+    .execute(pool)
+    .await
+    .map_err(|_| Refusal::Unavailable)?;
+    match recorded.rows_affected() {
+        0 => Err(Refusal::Forbidden("no live git grant for this request")),
+        _ => Ok(()),
+    }
+}
+
+/// What a checked receive-pack command list updates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Update {
+    /// No command: git's probe of a large push.
+    Nothing,
+    /// The attempt's try ref, to this commit.
+    Try(String),
+    /// The task ref, to this commit.
+    Task(String),
+}
+
+impl Update {
+    /// The pushed commit, if any.
+    fn head(&self) -> Option<&str> {
+        match self {
+            Update::Nothing => None,
+            Update::Try(new) | Update::Task(new) => Some(new),
+        }
+    }
 }
 
 /// Reads a receive-pack request's command list (pkt-lines up to the first
 /// flush) and checks it against `grant`: no command (git's probe), or one
-/// update of the task ref from the lease, or of `try_ref` from any head, to a
-/// commit. Returns the bytes read and the update, if any.
+/// update of the task ref from the lease or a `pushed` head, or of `try_ref`
+/// from any head, to a commit. Returns the bytes read and the update.
 async fn commands<B>(
     body: &mut B,
     grant: &GitGrant,
+    pushed: &[String],
     try_ref: Option<&str>,
-) -> Result<(Bytes, Option<Update>), Refusal>
+) -> Result<(Bytes, Update), Refusal>
 where
     B: Body<Data = Bytes> + Unpin,
 {
     let malformed = Refusal::BadRequest("malformed receive-pack commands");
-    let (mut read, mut at, mut seen, mut update) = (BytesMut::new(), 0, 0, None);
+    let (mut read, mut at, mut seen, mut update) = (BytesMut::new(), 0, 0, Update::Nothing);
     loop {
         while let Some(length) = read.get(at..at + 4) {
             let length = std::str::from_utf8(length).ok();
@@ -1015,7 +1077,7 @@ where
                     if seen > 1 {
                         return Err(Refusal::Forbidden("a push may update only the task ref"));
                     }
-                    update = Some(check_command(&read[at + 4..at + length], grant, try_ref)?);
+                    update = check_command(&read[at + 4..at + length], grant, pushed, try_ref)?;
                     at += length;
                 }
             }
@@ -1028,9 +1090,14 @@ where
     }
 }
 
-/// `<old> <new> <ref>[\0<capabilities>]\n`; the pushed commit and whether
-/// it updates `try_ref`.
-fn check_command(line: &[u8], grant: &GitGrant, try_ref: Option<&str>) -> Result<Update, Refusal> {
+/// `<old> <new> <ref>[\0<capabilities>]\n`: an update of `try_ref` from any
+/// head, or of the task ref from the lease or a `pushed` head.
+fn check_command(
+    line: &[u8],
+    grant: &GitGrant,
+    pushed: &[String],
+    try_ref: Option<&str>,
+) -> Result<Update, Refusal> {
     let malformed = Refusal::BadRequest("malformed receive-pack command");
     let line = line.split(|b| *b == 0).next().unwrap_or_default();
     let line = std::str::from_utf8(line).map_err(|_| malformed)?;
@@ -1052,13 +1119,13 @@ fn check_command(line: &[u8], grant: &GitGrant, try_ref: Option<&str>) -> Result
         return Err(Refusal::Forbidden("deleting the task ref is not allowed"));
     }
     // A try ref moves from any head: tries are siblings, not a chain.
-    if !tried && old != grant.lease.as_deref().unwrap_or(ZERO_OID) {
+    if tried {
+        return Ok(Update::Try(new.to_owned()));
+    }
+    if old != grant.lease.as_deref().unwrap_or(ZERO_OID) && !pushed.iter().any(|h| h == old) {
         return Err(Refusal::StaleLease);
     }
-    Ok(Update {
-        new: new.to_owned(),
-        tried,
-    })
+    Ok(Update::Task(new.to_owned()))
 }
 
 /// The request body: the bytes [`commands`] already read, then the rest,

@@ -134,6 +134,13 @@ struct QueueEntrySnapshot {
     position: Option<i64>,
 }
 impl QueueEntrySnapshot {
+    /// The merge group commit the queue is testing for this entry: its head
+    /// commit once that is no longer the pull request head itself.
+    fn group(&self, head: &str) -> Option<&str> {
+        let commit = self.head_commit.as_ref()?.oid.as_str();
+        (commit != head).then_some(commit)
+    }
+
     fn at_head(&self, head: &str) -> Option<QueueEntry> {
         self.head_commit
             .as_ref()
@@ -486,8 +493,10 @@ impl MergeTarget<'_> {
                 queued.merge_queue_entry.is_some(),
                 queued.since(&self.queue),
             ) {
-                // A live entry stays in the queue past the deadline.
-                (true, _) | (false, Since::Added) => MergeOutcome::Queued,
+                // A live entry stays in the queue past the deadline, unless its
+                // merge group's required checks already failed (P37).
+                (true, _) => self.failed_group(s, queued).await?,
+                (false, Since::Added) => MergeOutcome::Queued,
                 (false, Since::Removed(event)) => self.removed(s, event).await?,
                 (false, Since::Nothing) if self.queue.give_up => MergeOutcome::NotMergeable {
                     message: "the merge queue wait ended before it was enqueued".into(),
@@ -503,6 +512,26 @@ impl MergeTarget<'_> {
             observation.queue_membership = queued.membership(self.head, self.base);
         }
         Ok(Some(outcome))
+    }
+    /// A live entry whose merge group has a failed required check: the
+    /// queue cannot merge it, so take it out now instead of waiting for
+    /// GitHub to, and answer as a `failed_checks` removal does.
+    async fn failed_group(
+        &self,
+        s: &Session<'_>,
+        queued: &QueuedPull,
+    ) -> GitHubResult<MergeOutcome> {
+        let group = queued
+            .merge_queue_entry
+            .as_ref()
+            .and_then(|entry| entry.group(self.head));
+        let (names, merge_group) = s.merge_group_failures(self.base, group).await?;
+        if names.is_empty() {
+            return Ok(MergeOutcome::Queued);
+        }
+        s.graphql::<Value>(DEQUEUE, json!({"id": queued.id}))
+            .await?;
+        Ok(MergeOutcome::ChecksFailed { names, merge_group })
     }
     /// GitHub's enqueue time for the entry it made at exactly the expected
     /// head; without one the entry is waited on but nothing is recorded.

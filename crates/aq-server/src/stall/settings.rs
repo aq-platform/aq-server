@@ -13,8 +13,10 @@ pub static PATTERNS: &[Pattern] = &[Pattern {
     fields: true,
     class: Class::Global,
     value_type: "object",
-    summary: "Harness silence limit used by each stall sweep",
-    grammar: "harness_silence_secs: integer seconds from 1 through 604800 (one week).",
+    summary: "Harness silence limit and replacement ceiling used by each stall sweep",
+    grammar: "harness_silence_secs: integer seconds from 1 through 604800 (one week). \
+replacement_ceiling: stall replacements per task lineage, a non-negative integer; 0 means no ceiling.",
+
     replaces: None,
 }];
 pub struct Store(pub PgPool);
@@ -22,27 +24,48 @@ pub struct Store(pub PgPool);
 impl Store {
     /// Seed once from the legacy TOML; later starts never overwrite an operator edit.
     pub async fn seed(&self, seconds: u64) -> Result<(), Error> {
-        validate(&json!({"harness_silence_secs": seconds}))?;
+        let value = defaults(seconds);
+        validate(&value)?;
         sqlx::query("INSERT INTO stall_settings(singleton,value) VALUES(true,$1) ON CONFLICT(singleton) DO NOTHING")
-            .bind(json!({"harness_silence_secs": seconds}))
+            .bind(value)
             .execute(&self.0).await?;
         Ok(())
     }
 }
 
+fn defaults(seconds: u64) -> Value {
+    json!({
+        "harness_silence_secs": seconds,
+        "replacement_ceiling": aq_stall_ladder::policy::DEFAULT_REPLACEMENT_CEILING,
+    })
+}
+
 fn validate(value: &Value) -> Result<(), Error> {
-    if value.as_object().is_some_and(|v| v.len() == 1)
-        && value["harness_silence_secs"]
-            .as_u64()
-            .is_some_and(|v| (1..=604800).contains(&v))
+    if !value["harness_silence_secs"]
+        .as_u64()
+        .is_some_and(|v| (1..=604800).contains(&v))
     {
-        Ok(())
-    } else {
-        Err(Error::invalid(
+        return Err(Error::invalid(
             "global.stall_limits.harness_silence_secs",
             "Supply integer seconds from 1 through 604800.",
-        ))
+        ));
     }
+    if value["replacement_ceiling"]
+        .as_u64()
+        .is_none_or(|v| u32::try_from(v).is_err())
+    {
+        return Err(Error::invalid(
+            "global.stall_limits.replacement_ceiling",
+            "Supply a non-negative integer; 0 means no ceiling.",
+        ));
+    }
+    if value.as_object().is_none_or(|v| v.len() != 2) {
+        return Err(Error::invalid(
+            "global.stall_limits",
+            "Supply harness_silence_secs and replacement_ceiling only.",
+        ));
+    }
+    Ok(())
 }
 
 /// Read the current setting at the sweep boundary, without caching it at startup.
@@ -60,6 +83,10 @@ pub(crate) async fn policy(state: &AppState) -> Result<super::policy::ExecutionP
             .as_u64()
             .ok_or(Error::Internal)?
             * 1000,
+        replacement_ceiling: value["replacement_ceiling"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or(Error::Internal)?,
         ..super::policy::ExecutionPolicy::v1()
     })
 }
@@ -83,9 +110,9 @@ impl Backend for Store {
         Ok(Some(Read {
             value,
             revision: revision.to_string(),
-            default: Some(
-                json!({"harness_silence_secs": aq_stall_ladder::policy::DEFAULT_SILENCE_BOUND_SECS}),
-            ),
+            default: Some(defaults(
+                aq_stall_ladder::policy::DEFAULT_SILENCE_BOUND_SECS,
+            )),
             ..Read::default()
         }))
     }
@@ -135,27 +162,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn silence_seconds_require_one_bounded_integer_field() {
+    fn limits_require_both_bounded_integer_fields() {
+        let with = |field: &str, value: Value| {
+            let mut v = defaults(3600);
+            v[field] = value;
+            v
+        };
         for seconds in [1, 3600, 21600, 604800] {
-            assert!(validate(&json!({"harness_silence_secs": seconds})).is_ok());
+            assert!(validate(&with("harness_silence_secs", json!(seconds))).is_ok());
         }
-        for seconds in [
-            json!(0),
-            json!(604801),
-            json!(-1),
-            json!(1.5),
-            json!("120"),
-            Value::Null,
-        ] {
-            assert!(validate(&json!({"harness_silence_secs": seconds})).is_err());
+        for ceiling in [0, 1, 2, u64::from(u32::MAX)] {
+            assert!(validate(&with("replacement_ceiling", json!(ceiling))).is_ok());
         }
+        for invalid in [json!(-1), json!(1.5), json!("120"), Value::Null] {
+            assert!(validate(&with("harness_silence_secs", invalid.clone())).is_err());
+            assert!(validate(&with("replacement_ceiling", invalid)).is_err());
+        }
+        for seconds in [json!(0), json!(604801)] {
+            assert!(validate(&with("harness_silence_secs", seconds)).is_err());
+        }
+        assert!(validate(&with("replacement_ceiling", json!(u64::from(u32::MAX) + 1))).is_err());
         for value in [
             json!({}),
-            json!({"harness_silence_secs": 120, "unknown": 1}),
+            json!({"harness_silence_secs": 120}),
+            with("unknown", json!(1)),
             json!([]),
         ] {
             assert!(validate(&value).is_err());
         }
         assert_eq!(aq_stall_ladder::policy::DEFAULT_SILENCE_BOUND_SECS, 3600);
+        assert_eq!(aq_stall_ladder::policy::DEFAULT_REPLACEMENT_CEILING, 1);
     }
 }

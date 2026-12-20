@@ -265,7 +265,7 @@ async fn locked(
     let old = original(tx, request).await?;
     if old.is_none() {
         // Exact replay reads its existing grant; this fence is for new issuance.
-        if aq_machine_control::holds::owner_gate(tx, view.task_id)
+        if aq_machine_control::holds::gate(tx, view.task_id)
             .await
             .map_err(crate::machine_api::mapped)?
             .is_some()

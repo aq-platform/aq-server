@@ -32,15 +32,11 @@ impl Body for Bytewise {
     }
 }
 async fn check(grant: &GitGrant, body: &str) -> Result<Bytes, Refusal> {
-    let read = commands(&mut Bytewise(body.bytes().collect()), grant, None).await;
+    let read = commands(&mut Bytewise(body.bytes().collect()), grant, &[], None).await;
     read.map(|(read, update)| {
-        assert!(!update.is_some_and(|u| u.tried));
+        assert!(!matches!(update, Update::Try(_)));
         read
     })
-}
-/// Whether the one checked update is of the try ref.
-fn check_command(line: &[u8], grant: &GitGrant, try_ref: Option<&str>) -> Result<bool, Refusal> {
-    super::check_command(line, grant, try_ref).map(|update| update.tried)
 }
 
 #[tokio::test]
@@ -51,15 +47,15 @@ async fn the_checked_update_names_the_pushed_commit() {
         "{}0000PACK",
         pkt(&format!("{old} {new} {}\0report-status\n", g.task_ref))
     );
-    let (_, update) = commands(&mut Bytewise(body.bytes().collect()), &g, None)
+    let (_, update) = commands(&mut Bytewise(body.bytes().collect()), &g, &[], None)
         .await
         .unwrap();
-    let update = update.expect("one update");
-    assert_eq!((update.new.as_str(), update.tried), (new.as_str(), false));
-    let (_, probe) = commands(&mut Bytewise("0000PACK".bytes().collect()), &g, None)
+    assert_eq!(update, Update::Task(new.clone()));
+    assert_eq!(update.head(), Some(new.as_str()));
+    let (_, probe) = commands(&mut Bytewise("0000PACK".bytes().collect()), &g, &[], None)
         .await
         .unwrap();
-    assert!(probe.is_none());
+    assert_eq!((probe.clone(), probe.head()), (Update::Nothing, None));
 }
 
 #[test]
@@ -92,27 +88,58 @@ fn a_push_command_must_update_the_task_ref_from_the_lease() {
     let created = grant(None);
     let leased = grant(Some(&old));
     let line = |old: &str, new: &str, r: &str| format!("{old} {new} {r}\0report-status\n");
-    let ok =
-        |g: &GitGrant, old: &str| check_command(line(old, &new, &g.task_ref).as_bytes(), g, None);
-    assert_eq!(ok(&created, ZERO_OID), Ok(false));
-    assert_eq!(ok(&leased, &old), Ok(false));
+    let ok = |g: &GitGrant, old: &str| {
+        check_command(line(old, &new, &g.task_ref).as_bytes(), g, &[], None)
+    };
+    let task = Ok(Update::Task(new.clone()));
+    assert_eq!(ok(&created, ZERO_OID), task);
+    assert_eq!(ok(&leased, &old), task);
     assert_eq!(ok(&created, &old), Err(Refusal::StaleLease));
     assert_eq!(ok(&leased, ZERO_OID), Err(Refusal::StaleLease));
     assert_eq!(ok(&leased, &new), Err(Refusal::StaleLease));
     for other in ["refs/heads/main", "refs/heads/aq/other", "refs/tags/x"] {
-        let refused = check_command(line(&old, &new, other).as_bytes(), &leased, None);
+        let refused = check_command(line(&old, &new, other).as_bytes(), &leased, &[], None);
         assert!(matches!(refused, Err(Refusal::Forbidden(_))), "{other}");
     }
     let delete = check_command(
         line(&old, ZERO_OID, &leased.task_ref).as_bytes(),
         &leased,
+        &[],
         None,
     );
     assert!(matches!(delete, Err(Refusal::Forbidden(_))));
     for bad in ["", "shallow aaaa", "x y z", &format!("{old} {new}")] {
-        let refused = check_command(bad.as_bytes(), &leased, None);
+        let refused = check_command(bad.as_bytes(), &leased, &[], None);
         assert!(matches!(refused, Err(Refusal::BadRequest(_))), "{bad}");
     }
+}
+
+#[test]
+fn a_push_may_continue_from_a_head_the_attempt_pushed_before() {
+    let (lease, first, second) = ("b".repeat(40), "c".repeat(40), "d".repeat(40));
+    let g = grant(Some(&lease));
+    let line = |old: &str, new: &str| format!("{old} {new} {}\0report-status\n", g.task_ref);
+    let check = |old: &str, new: &str, pushed: &[String]| {
+        check_command(line(old, new).as_bytes(), &g, pushed, None)
+    };
+    // The first push moves from the lease; the next from the first's head.
+    assert_eq!(check(&lease, &first, &[]), Ok(Update::Task(first.clone())));
+    let pushed = [first.clone()];
+    assert_eq!(
+        check(&first, &second, &pushed),
+        Ok(Update::Task(second.clone()))
+    );
+    assert_eq!(
+        check(&lease, &second, &pushed),
+        Ok(Update::Task(second.clone()))
+    );
+    // A head this attempt never pushed, such as another attempt's, is stale.
+    let theirs = "e".repeat(40);
+    assert_eq!(check(&theirs, &second, &pushed), Err(Refusal::StaleLease));
+    assert_eq!(check(&second, &theirs, &pushed), Err(Refusal::StaleLease));
+    // A recorded head never relaxes the delete refusal.
+    let delete = check(&first, ZERO_OID, &pushed);
+    assert!(matches!(delete, Err(Refusal::Forbidden(_))));
 }
 
 #[test]
@@ -122,10 +149,14 @@ fn only_the_attempts_own_try_ref_moves_from_any_head() {
     let mine = format!("{TRY_PREFIX}{}", Uuid::new_v4());
     let line = |old: &str, new: &str, r: &str| format!("{old} {new} {r}\0report-status\n");
     let check = |old: &str, new: &str, r: &str| {
-        check_command(line(old, new, r).as_bytes(), &leased, Some(&mine))
+        check_command(line(old, new, r).as_bytes(), &leased, &[], Some(&mine))
     };
     for from in [ZERO_OID, old.as_str(), new.as_str()] {
-        assert_eq!(check(from, &new, &mine), Ok(true), "from {from}");
+        assert_eq!(
+            check(from, &new, &mine),
+            Ok(Update::Try(new.clone())),
+            "from {from}"
+        );
     }
     assert!(matches!(
         check(&old, ZERO_OID, &mine),
@@ -139,7 +170,10 @@ fn only_the_attempts_own_try_ref_moves_from_any_head() {
         );
     }
     // The task ref keeps its lease and its delete refusal.
-    assert_eq!(check(&old, &new, &leased.task_ref), Ok(false));
+    assert_eq!(
+        check(&old, &new, &leased.task_ref),
+        Ok(Update::Task(new.clone()))
+    );
     assert_eq!(
         check(&new, &new, &leased.task_ref),
         Err(Refusal::StaleLease)
@@ -149,7 +183,7 @@ fn only_the_attempts_own_try_ref_moves_from_any_head() {
         Err(Refusal::Forbidden(_))
     ));
     // Without a try ref granted, none moves.
-    let unrelated = check_command(line(ZERO_OID, &new, &mine).as_bytes(), &leased, None);
+    let unrelated = check_command(line(ZERO_OID, &new, &mine).as_bytes(), &leased, &[], None);
     assert!(matches!(unrelated, Err(Refusal::Forbidden(_))));
 }
 

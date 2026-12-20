@@ -127,11 +127,7 @@ async fn exhausted_general_pool_does_not_consume_terminal_authorization_connecti
         .unwrap();
     let first = general.acquire().await.unwrap();
     let second = general.acquire().await.unwrap();
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(50), general.acquire())
-            .await
-            .is_err()
-    );
+    assert!(general.try_acquire().is_none());
     let info = tokio::time::timeout(
         std::time::Duration::from_secs(2),
         service::inspect(&f.state, f.actor, r.terminal.terminal_id),
@@ -406,11 +402,7 @@ async fn exhaust_data_pool(f: &Fixture) -> Vec<sqlx::pool::PoolConnection<sqlx::
     for _ in 0..data.options().get_max_connections() {
         held.push(data.acquire().await.unwrap());
     }
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(50), data.acquire())
-            .await
-            .is_err()
-    );
+    assert!(data.try_acquire().is_none());
     held
 }
 

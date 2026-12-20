@@ -653,8 +653,10 @@ async fn released_nonstart(x: &Fixture, offered: i64, released: i64) -> (Uuid, U
     (attempt, session)
 }
 
+/// P5: repeated nonstarts put no launch backoff on their task (that is the node's and
+/// harness's); a budget hold still shows as a stalled recovery.
 #[tokio::test]
-async fn owner_reads_actual_launch_backoff_then_clears_it_without_scheduling() {
+async fn repeated_nonstarts_show_no_task_backoff_and_a_budget_hold_shows_stalled() {
     let x = setup().await;
     let pool = x.pool().await;
     let attempt = x.f.profiled.offer.binding.attempt_id;
@@ -667,23 +669,15 @@ async fn owner_reads_actual_launch_backoff_then_clears_it_without_scheduling() {
         .unwrap();
     aq_role_settings::startup(&pool, READ).await.unwrap();
     released_nonstart(&x, READ - 300, READ - 250).await;
-    let (latest, session) = released_nonstart(&x, READ - 200, READ - 100).await;
+    let (latest, _) = released_nonstart(&x, READ - 200, READ - 100).await;
     let work = x.work(x.held()).await;
-    let fact = &work["hold_observation"];
-    assert_eq!(fact["code"], "recovery_retry_scheduled", "{work}");
-    assert_eq!(fact["recovery_session_id"], json!(session));
-    assert_eq!(fact["observed_at_ms"], READ - 100);
-    assert_eq!(fact["next_retry_at_ms"], READ + 29_900);
+    assert!(work.get("hold_observation").is_none(), "{work}");
     assert!(
-        work["readiness"]["reasons"]
+        !work["readiness"]["reasons"]
             .as_array()
-            .unwrap()
-            .iter()
-            .any(|r| r["code"] == "launch_retry_backoff" && r["attempt_id"] == json!(latest))
+            .is_some_and(|reasons| reasons.iter().any(|r| r["code"] == "launch_retry_backoff"))
     );
 
-    at(&x, READ + 29_900);
-    assert!(x.work(x.held()).await.get("hold_observation").is_none());
     budget_hold(&x, latest, READ + 30_000).await;
     at(&x, READ + 30_001);
     let stalled = x.work(x.held()).await;

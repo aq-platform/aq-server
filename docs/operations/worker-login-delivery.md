@@ -275,15 +275,10 @@ receipt replay.
 | `X-AQ-Receiver-ID` | `hosted` or `local_diagnosis` |
 | `X-AQ-Receiver-Features` | Comma-separated job kind names the receiver supports |
 
-Hosted receivers may advertise all four owner job kinds,
-`held_slot_diagnosis_v1`, `receipt_recovery_v1` and `receipt_recovery_cached_v1`.
-A receiver that compares new terminal acknowledgments to the exact sealed
-request also advertises `receipt_recovery_ack_v1` as a capability.
-A `local_diagnosis` receiver can advertise `held_slot_diagnosis_v1` and
-`slot_release_v1`. A local receiver with a capable pinned worker can also
-advertise the same receipt recovery features as a hosted receiver. The server
-ignores other features from the local receiver. A diagnosis-only installation
-cannot claim receipt recovery jobs.
+Hosted receivers may advertise all four owner job kinds and
+`held_slot_diagnosis_v1`. A `local_diagnosis` receiver can advertise
+`held_slot_diagnosis_v1` and `slot_release_v1`. The server ignores other
+features from the local receiver.
 Each scoped job requires the matching feature. An ineligible poll returns HTTP 200 with
 `{"operation_id":null}` and the job stays queued until an eligible receiver
 polls. Owner jobs and held-slot diagnoses are assigned to the claiming
@@ -298,10 +293,9 @@ including distinct `unsupported` and `identity_mismatch` outcomes.
 The `legacy` receiver ID in readback covers requests without a receiver ID.
 Version 1 receivers with no capability headers can still run
 `sandbox_startup_v1`. A receiver with no ID can advertise `slot_release_v1`,
-or the held-slot diagnosis and receipt recovery features with version 2.
+or the held-slot diagnosis feature with version 2.
 Legacy slot release and held-slot diagnosis accept headerless receipt replays
-for claims made with no ID. Receipt recovery requires a v2 advertisement
-naming `receipt_recovery_v1` on both polls and receipts.
+for claims made with no ID.
 Legacy receivers advertise no installer or restart capability. An operator
 can bootstrap a legacy hosted node by running the hosted installer on the
 machine. The remote deployer needs a fresh hosted receiver that advertises
@@ -374,168 +368,21 @@ prior service invocation. Only then can it submit an external stop proof to
 the existing POST route with the same current registration parameter.
 The server rechecks the reservation before applying the ordinary lost-attempt
 rules. Success frees compute. The task may still be held by its retry policy.
-Workers with a sealed journal continue to use normal receipt recovery.
+Workers with a sealed journal replay their own receipts through ordinary recovery.
 
-### Recover sealed receipts for a held attempt
+### Source custody of a stopped attempt
 
-When a matched worker journal has stopped but the server lost its terminal
-receipts, a project or global supervisor with the `enqueue` scope calls
-`worker.receipt_recovery.request` with the held-slot `target`, a new
-`operation_id` and an audit `reason` (1 to 512 characters). The server resolves
-the project from the sealed launch and slot assignment, as for diagnosis. It
-then requires a current worker hold for that slot, a cancelling unreleased
-claim, or a recorded stop with released compute and a retained task claim.
-A recorded stop with released compute is addressed by its own attempt,
-generation and boot even after another claim reuses its slot: neither the
-request nor the receipt inventory refuses it with `slot_reassigned`, and the
-new occupant is never read or changed. An unreleased claim whose slot another
-claim uses is still refused.
-Migration 254 keeps these operations in `worker_receipt_recoveries`, apart from
-the read-only diagnosis queue. The reason stays in the server audit.
+A stopped attempt with a git grant keeps its task until its source custody is
+known. Custody is one read of the task branch in aq-git, taken on each
+settlement pass:
 
-Re-read `worker.receipt_recovery.show` before acting on a failure. The status
-and blocker describe the original request. The separate `current_attempt`
-field checks the exact original assignment. When `receipts_reconciled` is true,
-the server has a stop, a result, released compute, retained source and
-quiescent effects. A recorded Git push can establish source custody even
-when the report has no transfer receipt IDs. Check the report and delivery
-decision. An earlier receiver failure alone gives no reason to restart the
-worker or cancel a successor. A null observation means the assignment could
-not be matched. `slot_reassigned` in `current_attempt` reports that another
-claim now uses the original slot; it does not block recovery of a stopped,
-released attempt. This read grants no permission to release or retry work.
+- The branch moved from the grant's lease: the source is retained at that head.
+- The report says nothing changed, or the agent took no turn: there is nothing
+  to keep.
+- The report says something changed and the branch is still at the lease: the
+  task is held `source_push_owed`. The hold ends by itself when a later read
+  sees the branch move.
 
-While `receipts_reconciled` is false, `current_attempt.custody_blocker` names
-the first missing central evidence: `compute_not_released`, `result_missing`,
-`stop_unproven`, `source_not_pushed` (AQ Git holds no pushed head for the
-report), `source_unrecorded` (the head is pushed but retention is not yet
-recorded), `effects_unreconciled` or `attempt_unfinished`. An accepted
-`recovered` or `already_complete` acknowledgment whose delivered handoff names
-the current report also triggers the completed-facts sweep while delivery is
-still pending. The sweep records retained source from the pushed task ref or a
-confirmed import receipt, and quiescent effects from a final ledger. It replays
-nothing and decides, releases or retries nothing.
-
-The job goes out on the diagnostics poll only to a receiver that sends
-`X-AQ-Receiver-Version: 2` and names `receipt_recovery_v1` in
-`X-AQ-Receiver-Features`. It has the held-slot job's shape: `operation_id`,
-`kind` `receipt_recovery_v1`, `node_id`, the original `boot_id`, `slot`,
-`expected_attempt_id` and `expected_generation`. It never carries `machine_id`
-or the reason. The worker checks its sealed outbox and identity and queries the
-receipt-inventory-v2 endpoint. It replays only the missing items through the
-unchanged `profiled-v2/stopped` and `profiled/results` routes, using the
-original bytes and push headers. This operation writes no execution state.
-
-A matching inventory item can include `stopped` alongside `started`. Both carry
-`request_digest`, `ack_digest` and `ack_body_b64` over the original protocol
-wire encoding. The server validates the stored acknowledgment against the
-paired request before returning it. A refusal discloses neither acknowledgment.
-
-A stopped claim can still occupy compute when its original result is missing.
-One automatic continuation is possible after an earlier automatic recovery
-recorded the exact stop during its dispatch window and returned a conflict
-with no inventory refusal or reported replay. The server requires the verified
-diagnosis, matching cancellation and phase stop, original assignment, fresh
-available slot, a new receiver boot and `receipt_recovery_ack_v1`. It reuses the
-normal recovery job and the original assignment boot. Redelivery preserves
-the new operation ID. A further refusal ends automatic recovery. A recorded
-result, stale report or changed scope prevents this continuation. Neither the
-diagnosis nor the continuation releases compute or declares success.
-
-The acknowledgment uses the existing `{operation_id, report}` envelope with
-phase `receipt_recovery`. Its `details` are `status`, `refusal` (an inventory
-refusal code or null), `replayed`, `release`, `handoff` and
-`inventory_contract` (`receipt-inventory-v2`). `ok` is true only for
-`recovered` or `already_complete`. A success also needs a delivered handoff for
-the current central report with delivery facts, the recorded stop on that node
-and released compute. Otherwise the acknowledgment is refused. A repeated
-identical acknowledgment is accepted, and a changed one gets 409.
-
-Read `worker.receipt_recovery.show` with the operation ID. `status` is
-`queued`, `running`, `completed`, `refused` (the receiver's typed blocker is in
-`result.details`) or `unavailable` (the server-side `blocker`, for example
-`receiver_unsupported`, `slot_reassigned`, `stale_boot` or `recovery_expired`).
-Repeat the same request after a lost response. The receiver must claim the job
-within 60 seconds, and then has five minutes to report. If the hold clears
-after dispatch and the acknowledgment is lost, a receiver that also names
-`receipt_recovery_cached_v1` is handed the job again with that kind, and it
-returns its saved report without replaying again. Task completion, effects and
-source retention still settle through their ordinary owners.
-
-### Resolve a digest_mismatch refusal
-
-A receipt recovery refused with `digest_mismatch` means the worker's sealed
-outbox disagrees with what the server recorded for the attempt. Replaying
-cannot fix it, so the attempt keeps its stopped claim with source custody
-pending. `task.work` then names the next action `inspect_source_handoff`.
-
-When `task.work` suggests `attempt.source_handoff.show` in `recovery.inspection`,
-check the live report and Git heads before taking action. This also applies
-when the worker returned `already_complete` but source custody is still pending.
-A new matching recovery can produce the same status. AQ includes its operation
-ID in the supervisor notice so the supervisor can review the latest evidence.
-
-When the receipt inventory refuses with `digest_mismatch`, it keeps both
-sides for that attempt and node in `receipt_inventory_mismatches` (migration
-315). This is evidence only and never replaces a central receipt.
-
-`attempt.source_handoff.show` (`project_id`, `attempt_id`) is read-only. It
-returns:
-
-- the newest receipt recovery for the exact assignment, with its refusal and
-  the worker's `handoff`;
-- `digests.expected`, the server's current started and stopped request digests
-  and report body digest, plus the report ID, pushed and prepared refs and
-  whether the report says no changes;
-- `digests.inventory`, the worker's observed digests from its last refused
-  comparison, with `expected` and `differs` as recorded then;
-- the task ref head in AQ Git;
-- any recorded disposition;
-- `blockers` and the `eligible` dispositions.
-
-The owner, the global supervisor or the attempt's project supervisor can then
-use `attempt.source_handoff.dispose` with a new `operation_id`, the refused
-`recovery_operation_id`, the current `report_id`, a `reason` and one of these
-dispositions:
-
-- `no_changes`: the current report says the checkout is unchanged.
-- `retained_source` with `git_head`: AQ Git must confirm that the attempt's
-  task ref holds this head when the command runs.
-
-The command is refused unless the recovery is the assignment's newest one and
-was refused with `digest_mismatch`, the attempt still holds its task, its stop
-is verified, compute is released, effects are quiescent and ordinary
-reconciliation has not already retained the source.
-
-### Settle a no-change attempt after a completed recovery
-
-A no-change attempt never pushes source, so no source receipt arrives for it
-even when its receipt recovery completed (`recovered` or `already_complete`,
-no refusal). `task.work` still names `inspect_source_handoff`. For this case
-`attempt.source_handoff.dispose` also accepts `no_changes`, with the completed
-recovery as `recovery_operation_id`, when all of these hold:
-
-- the recovery is the assignment's newest one and completed without refusal;
-- the current report says the checkout is unchanged;
-- AQ Git shows the attempt's task ref at the grant's prepared head (its lease,
-  or else its base). `attempt.source_handoff.show` reports both heads under
-  `git`;
-- the claim is held, the stop is verified, compute is released and effects
-  are quiescent.
-
-`retained_source` is refused after a completed recovery. Otherwise the typed
-blockers are `no_eligible_recovery`, `task_ref_unconfirmed`,
-`task_ref_not_at_prepared_head`, `report_not_unchanged`, `compute_held`,
-`effects_not_quiescent`, `stop_unverified`, `no_report`, `claim_released` and
-`source_already_retained`. The recorded evidence names the completed recovery,
-the prepared head and the task ref head.
-
-When the command succeeds, the disposition becomes the attempt's
-retained-source receipt (`aq.source-handoff-disposition/<operation_id>`). The
-audit row in `source_handoff_dispositions` records the actor, reason and
-recorded evidence. The report, stop and effect receipts are unchanged, and
-the attempt is not abandoned. The ordinary replacement owner then releases
-the claim. The response's `release` is `released`, or `held` with the hold
-that still applies, such as a delivery policy hold. Resolve that hold with its
-own command. Repeating the same operation returns the same receipt and retries
-the release.
+An aq-git read error changes nothing; the next pass reads again. The worker's
+ordinary recovery resends an undelivered stopped or result report after a
+restart. No person or supervisor command settles custody.

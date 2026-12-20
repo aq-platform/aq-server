@@ -184,7 +184,7 @@ async fn basis(
             r.report.outcome,
             aq_admission::transport::ProcessOutcome::Success
         )
-        || r.report.platform_interrupted()
+        || r.launch_failed
     {
         return Err(refused(
             "the stopped attempt no longer holds an eligible task",
