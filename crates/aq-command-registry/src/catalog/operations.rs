@@ -92,16 +92,6 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         ),
     ),
     owner_write(
-        "task.hold.extend",
-        "project.admin",
-        "While actively resolving a stopped task, defer automatic expiry once by one configured hold interval. Give the concrete reason and next action. Read task.work for the deadline. Does not change budgets, approvals, delivery or explicit retries.",
-        post_route(
-            "/api/projects/{project_id}/tasks/{task_id}/delivery-holds/extend",
-            &[],
-            r#"{"type":"object","additionalProperties":false,"required":["project_id","task_id","attempt_id","operation_id","reason","next_action"],"properties":{"project_id":{"type":"string","format":"uuid"},"task_id":{"type":"string","format":"uuid"},"attempt_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid"},"reason":{"type":"string","minLength":1,"maxLength":2048},"next_action":{"type":"string","minLength":1,"maxLength":512}}}"#,
-        ),
-    ),
-    owner_write(
         "task.delivery.hold",
         "project.admin",
         "Hold a task before delivery. Publish mode retains the result without publishing it. Queue mode permits a reviewable pull request and requires separate approval before enqueue.",
@@ -246,26 +236,6 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             r#"{"type":"object","additionalProperties":false,"required":["project_id","attempt_id","operation_id","reason"],"properties":{"project_id":{"type":"string","format":"uuid","description":"The attempt's project"},"attempt_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"reason":{"type":"string","minLength":1,"maxLength":4096,"description":"Why the launch is over, recorded with your identity"}}}"#,
         ),
     ),
-    read(
-        "attempt.source_handoff.show",
-        "dashboard.read",
-        TargetRule::Own,
-        "For a stopped attempt whose worker.receipt_recovery was refused with digest_mismatch, or completed while a no-change attempt's source receipt is still missing (task.work next action inspect_source_handoff): the newest recovery and its handoff, the server's expected digests and the worker's observed sealed digests with the fields that differ, the task ref head in AQ Git and the prepared head, any recorded disposition, and which dispositions are open. Read only",
-    )
-    .with_owner(Some(Route::get(
-        "/api/execution/projects/{project}/attempts/{id}/source-handoff",
-        &[("project", "project_id"), ("id", "attempt_id")],
-    ))),
-    owner_write(
-        "attempt.source_handoff.dispose",
-        "attempt.control",
-        "Record a verified source disposition for a stopped attempt whose newest worker.receipt_recovery was refused with digest_mismatch, after attempt.source_handoff.show: no_changes when its report says the checkout is unchanged, or retained_source when AQ Git holds git_head on its task ref. After a recovery that completed without refusal, only no_changes is accepted, and only while AQ Git shows the task ref at the prepared head. Needs a held claim, released compute and quiescent effects. The report and receipts are kept, the disposition becomes the retained-source receipt with your identity and reason, and the task claim is released through ordinary replacement; a remaining hold is returned. Never abandons the attempt",
-        post_route(
-            "/api/execution/projects/{project}/attempts/{id}/source-handoff",
-            &[("project", "project_id"), ("id", "attempt_id")],
-            r#"{"type":"object","additionalProperties":false,"required":["project_id","attempt_id","operation_id","recovery_operation_id","report_id","disposition","reason"],"properties":{"project_id":{"type":"string","format":"uuid","description":"The attempt's project"},"attempt_id":{"type":"string","format":"uuid"},"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"recovery_operation_id":{"type":"string","format":"uuid","description":"The newest receipt recovery (refused with digest_mismatch, or completed), as attempt.source_handoff.show names it"},"report_id":{"type":"string","format":"uuid","description":"The attempt's current report, as attempt.source_handoff.show names it"},"disposition":{"enum":["no_changes","retained_source"]},"git_head":{"type":"string","pattern":"^[0-9a-f]{40}$","description":"Required for retained_source and refused for no_changes: the head the task ref holds"},"reason":{"type":"string","minLength":1,"maxLength":4096,"description":"What you verified, recorded with your identity"}}}"#,
-        ),
-    ),
     owner_write(
         "server.restart",
         "server.admin",
@@ -398,31 +368,6 @@ pub(super) fn held_slot_diagnostics() -> [CommandSpec; 2] {
     );
     show.supervisor = Some(Route::get(
         "/v1/supervisor/held-slot-diagnostics/{operation_id}",
-        &[],
-    ));
-    [request, show]
-}
-
-pub(super) fn receipt_recoveries() -> [CommandSpec; 2] {
-    let mut request = mutation(
-        "worker.receipt_recovery.request",
-        "enqueue",
-        TargetRule::Own,
-        "Request enrolled-worker receipt recovery for one held attempt in the supervisor’s project. Give an audit reason and reuse the operation ID when retrying",
-    );
-    request.supervisor = Some(post_route(
-        "/v1/supervisor/receipt-recoveries",
-        &[],
-        r#"{"type":"object","additionalProperties":false,"required":["operation_id","reason","target"],"properties":{"reason":{"type":"string","minLength":1,"maxLength":512},"operation_id":{"type":"string","format":"uuid"},"target":{"type":"object","additionalProperties":false,"required":["machine_id","node_id","boot_id","slot","expected_attempt_id","expected_generation"],"properties":{"machine_id":{"type":"string","pattern":"^[a-z0-9][a-z0-9-]{0,62}$"},"node_id":{"type":"string","format":"uuid"},"boot_id":{"type":"string","format":"uuid"},"slot":{"type":"integer","minimum":1,"maximum":1024},"expected_attempt_id":{"type":"string","format":"uuid"},"expected_generation":{"type":"integer","minimum":1}}}}}"#,
-    ));
-    let mut show = read(
-        "worker.receipt_recovery.show",
-        "graph.read",
-        TargetRule::Own,
-        "Read the verified outcome or blocker for a supervised receipt recovery",
-    );
-    show.supervisor = Some(Route::get(
-        "/v1/supervisor/receipt-recoveries/{operation_id}",
         &[],
     ));
     [request, show]

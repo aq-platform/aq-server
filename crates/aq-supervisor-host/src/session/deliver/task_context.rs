@@ -49,9 +49,6 @@ pub(super) fn project_work(project: Uuid, work: &Value, latest: Value) -> Value 
             "hierarchy_pending":readiness.get("hierarchy").is_some(),
         });
     }
-    if let Some(extension) = work.get("hold_extension") {
-        snapshot["hold_extension"] = extension.clone();
-    }
     snapshot
 }
 

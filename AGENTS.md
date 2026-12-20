@@ -116,6 +116,9 @@ matters.
 Numbers in `crates/aq-server/migrations/` must be unique and gap-free. Use
 a provisional number while developing. Follow the
 [database migration conventions](docs/development.md#database-migrations).
+Tests name a migration by its description, never its number:
+`aq_server::test_support::migration("stall_settings")` returns the number, so
+a renumbered migration needs no test edit.
 
 1. Finish the change. In a branch you can update, run `git fetch origin`
    and merge `origin/main`. Resolve conflicts within scope, preserving both

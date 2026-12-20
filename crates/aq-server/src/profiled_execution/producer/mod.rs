@@ -9,6 +9,8 @@ pub(crate) mod fairness;
 use super::native_offer::observation;
 
 mod publication;
+#[cfg(feature = "project_environments")]
+mod qualification;
 mod redelivery;
 mod result_startup;
 mod startup;

@@ -331,6 +331,7 @@ impl<'a> Observer<'a> {
                         assembly.poll_operation_id,
                         Some(claim.task_id()),
                         reason.code(),
+                        None,
                         (state.clock)().timestamp_millis(),
                         Some(Box::new(assembly)),
                     );

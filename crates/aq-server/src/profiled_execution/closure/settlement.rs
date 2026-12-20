@@ -195,10 +195,15 @@ pub async fn settle(
         .await
         .map_err(database)?;
     tx.commit().await.map_err(database)?;
+    let error = match closure {
+        Some(_) => "launch_closed: the worker closed the launch before the agent started",
+        None => "granted_never_started: the agent did not start before its launch deadline",
+    };
+    crate::profiled_execution::launch_health::failed(state, attempt, error).await;
     Ok(ClosureSettlement::Settled)
 }
 
-async fn source_receipt_locked(
+pub(crate) async fn source_receipt_locked(
     tx: &mut Transaction<'_, Postgres>,
     attempt: Uuid,
 ) -> Result<ArtifactRef, AppError> {

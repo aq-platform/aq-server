@@ -42,10 +42,7 @@ enum Reason {
     },
     ProjectNodeIneligible,
     InventoryUnavailable,
-    PollDecision {
-        decision: String,
-        observed_at_ms: i64,
-    },
+    PollDecision(PollDecision),
     NoRecentPollDecision,
     /// The task needs the hosted Git and PostgreSQL workspace and no node
     /// has every component ready; `missing` names the components no node has
@@ -116,7 +113,9 @@ pub(super) async fn read(
         // Polling is bounded and the diagnostic stream is best effort. A
         // missing decision cannot establish current worker eligibility.
         match latest_decision(&state, &runtime.pool, task).await? {
-            Some(reason) => Admission::Excluded { reason },
+            Some(decision) => Admission::Excluded {
+                reason: Reason::PollDecision(decision),
+            },
             None => Admission::Unobserved {
                 reason: Reason::NoRecentPollDecision,
             },
@@ -264,7 +263,22 @@ async fn current_exclusion(
     Ok(None)
 }
 
-async fn latest_decision(state: &AppState, pool: &PgPool, task: Uuid) -> Result<Option<Reason>> {
+/// A worker poll's latest decision about a task, also shown by `task.work`.
+#[derive(Serialize)]
+pub(super) struct PollDecision {
+    decision: String,
+    /// The refusal code behind the decision, such as `composition_refused`'s.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cause: Option<String>,
+    observed_at_ms: i64,
+}
+
+/// The task's latest poll decision in the last five minutes.
+pub(super) async fn latest_decision(
+    state: &AppState,
+    pool: &PgPool,
+    task: Uuid,
+) -> Result<Option<PollDecision>> {
     #[cfg(feature = "test-support")]
     if state
         .store
@@ -274,10 +288,10 @@ async fn latest_decision(state: &AppState, pool: &PgPool, task: Uuid) -> Result<
         return Ok(None);
     }
     let now = stamp(state);
-    let decision: Option<(String, i64)> = sqlx::query_as(
-        "SELECT reason,observed_at_ms FROM performance_scheduling_decisions
-         WHERE task_id=$1 AND observed_at_ms BETWEEN $2 AND $3
-         ORDER BY observed_at_ms DESC,operation_id DESC,reason LIMIT 1",
+    let decision: Option<(String, String, i64)> = sqlx::query_as(
+        "SELECT reason,cause,last_seen_at_ms FROM performance_scheduling_decisions
+         WHERE task_id=$1 AND last_seen_at_ms BETWEEN $2 AND $3
+         ORDER BY last_seen_at_ms DESC,reason,cause LIMIT 1",
     )
     .bind(task)
     .bind(now.saturating_sub(300_000))
@@ -286,8 +300,9 @@ async fn latest_decision(state: &AppState, pool: &PgPool, task: Uuid) -> Result<
     .await
     .map_err(db)?;
     Ok(
-        decision.map(|(decision, observed_at_ms)| Reason::PollDecision {
+        decision.map(|(decision, cause, observed_at_ms)| PollDecision {
             decision,
+            cause: (!cause.is_empty()).then_some(cause),
             observed_at_ms,
         }),
     )

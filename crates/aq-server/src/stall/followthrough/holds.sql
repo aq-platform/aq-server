@@ -22,38 +22,6 @@ WITH gates AS MATERIALIZED (
            CASE WHEN f.refusal->>'code'='node_opencode_route_unavailable' THEN 5 ELSE 2 END
     FROM task_offer_refusals f
     WHERE NOT EXISTS(SELECT FROM execution_attempts a WHERE a.task_id=f.task_id AND a.holds_task)
-    UNION ALL
-    -- Candidate only. A past failure never establishes a current gate.
-    -- Prefer a live hold and never borrow a newer attempt's receipts.
-    (SELECT DISTINCT ON (w.project_id,a.task_id) w.project_id,a.task_id,w.operation_id,
-           'reconciled_receipts_draft_dependency',w.requested_at_ms,a.attempt_id,3
-    FROM worker_receipt_recoveries w
-    JOIN execution_attempts a ON a.attempt_id=(w.target->>'expected_attempt_id')::uuid
-    JOIN profiled_result_heads rh USING (attempt_id)
-    JOIN delivery_pushed_results p USING (attempt_id,report_id)
-    WHERE w.unavailable_reason IS NOT NULL AND w.result IS NULL
-      AND NOT EXISTS(SELECT FROM execution_attempts x WHERE x.task_id=a.task_id AND x.holds_task)
-    ORDER BY w.project_id,a.task_id,w.requested_at_ms DESC,w.operation_id)
-    UNION ALL
-    -- A released result can still require consent. Exclude superseded runs,
-    -- but never let an unstarted reservation hide its predecessor. The reader
-    -- rechecks admission before reporting any of these historical candidates.
-    SELECT (l.execution_spec#>>'{lifecycle,project_id}')::uuid, a.task_id,
-           r.report_id, 'replacement_result_retry_required',
-           coalesce(rel.recorded_at_ms,(expired.receipt->>'recorded_at_ms')::bigint), a.attempt_id, 4
-    FROM execution_attempts a
-    JOIN profiled_launches l USING(attempt_id)
-    JOIN profiled_result_heads r USING(attempt_id)
-    LEFT JOIN profiled_replacement_releases rel USING(attempt_id)
-    LEFT JOIN profiled_stopped_dispositions expired ON expired.attempt_id=a.attempt_id
-        AND expired.receipt->>'reason'='hold_expired'
-    WHERE (rel.attempt_id IS NOT NULL OR expired.attempt_id IS NOT NULL)
-      AND NOT EXISTS(SELECT FROM execution_attempts x WHERE x.task_id=a.task_id AND x.holds_task)
-      AND NOT EXISTS(
-        SELECT FROM execution_attempts x JOIN profiled_started_receipts started USING(attempt_id)
-        WHERE x.task_id=a.task_id
-          AND coalesce(x.state#>>'{offer,binding,assignment_generation}',x.state#>>'{offer,attempt,generation}')::bigint
-            > coalesce(a.state#>>'{offer,binding,assignment_generation}',a.state#>>'{offer,attempt,generation}')::bigint)
 )
 -- The caller selects the first validated candidate per task in priority order.
 SELECT g.project_id, g.task_id, g.identity, g.since_ms,

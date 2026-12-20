@@ -128,6 +128,22 @@ pub struct ResultFacts {
     /// How many times delivery sent the task back to its agent.
     pub returns: u32,
     pub pull_request: Option<PullRequestFacts>,
+    /// Catalog 2.13.0: the agent's last `Outcome:` line ([`stated_outcome`]),
+    /// `""` (read as `none`) without a result.
+    pub stated_outcome: &'static str,
+    /// The turns the agent took, `None` when its worker did not count them.
+    pub agent_turns: Option<u32>,
+    /// [`crate::delivery_input`]: the task's input now, and when the
+    /// result's attempt was offered (`""` when not recorded).
+    pub input_revision: String,
+    pub attempt_input_revision: String,
+    /// An owner question of the task waits for its answer.
+    pub pending_question: bool,
+    /// Catalog 2.14.0: the check waits runs started by the task's agent made.
+    pub check_runs: u32,
+    /// Catalog 2.14.0: the failed jobs' log excerpt of the pull request's
+    /// failed head (`failed_checks_head`), `""` otherwise.
+    pub checks_log: String,
 }
 
 impl ResultFacts {
@@ -147,7 +163,60 @@ impl ResultFacts {
             "returns": self.returns.min(RETURNS_MAX),
             "pull_request": pull_request.as_ref().map_or(Value::Null, PullRequestFacts::output_2_8),
             "failed_checks_head": pull_request.as_ref().map_or("", PullRequestFacts::failed_checks_head),
+            "stated_outcome": if self.stated_outcome.is_empty() { "none" } else { self.stated_outcome },
+            "agent_turns": self.agent_turns.map_or(-1, |t| i64::from(t.min(TURNS_MAX))),
+            "input_revision": truncate(&self.input_revision, OBJECT_BYTES),
+            "attempt_input_revision": truncate(&self.attempt_input_revision, OBJECT_BYTES),
+            "pending_question": self.pending_question,
+            "check_runs": self.check_runs.min(CHECK_RUNS_MAX),
+            "checks_log": truncate(&self.checks_log, CHECKS_LOG_BYTES),
         })
+    }
+
+    /// What a held result is held under (catalog 2.13.0): its pull request
+    /// and checks, the task's input and whether a question waits. A held
+    /// result whose digest differs from the one stored with its hold is
+    /// announced again. `main_head` is left out: main moving is not news to a
+    /// held result.
+    pub fn hold_digest(&self) -> String {
+        let pull_request = self
+            .pull_request
+            .as_ref()
+            .and_then(PullRequestFacts::normalized);
+        let value = json!({
+            "pull_request": pull_request.as_ref().map_or(Value::Null, PullRequestFacts::output_2_8),
+            "input_revision": self.input_revision,
+            "pending_question": self.pending_question,
+        });
+        aq_playbook_host::model::digest(&value).unwrap_or_default()
+    }
+}
+
+/// The facts catalog 2.13.0 adds to `work.read`.
+const FACTS_2_13: [&str; 5] = [
+    "stated_outcome",
+    "agent_turns",
+    "input_revision",
+    "attempt_input_revision",
+    "pending_question",
+];
+const TURNS_MAX: u32 = 1_000_000;
+/// The facts catalog 2.14.0 adds to `work.read`.
+const FACTS_2_14: [&str; 2] = ["check_runs", "checks_log"];
+const CHECK_RUNS_MAX: u32 = 1_000_000;
+// Within the contract's 32768, so that a whole `work.read` answer stays
+// under its 65536-byte payload with the other facts at their bounds.
+const CHECKS_LOG_BYTES: usize = 16_384;
+
+/// What the agent said in the last `Outcome:` line of its conclusion:
+/// `blocked` when its first word is `blocked`, `done` for any other value,
+/// `none` without such a line (aq-worker's `aq_handoff_note::claim` rules).
+pub fn stated_outcome(conclusion: &str) -> &'static str {
+    use aq_profiled_state::claim::{field, said_blocked};
+    match conclusion.lines().rev().find_map(|l| field(l, "outcome")) {
+        None => "none",
+        Some(value) if said_blocked(value) => "blocked",
+        Some(_) => "done",
     }
 }
 
@@ -155,17 +224,31 @@ impl ResultFacts {
 /// `checks_head` is 2.8.0's and `failed_checks_head` 2.9.0's, so an older
 /// catalog's answer leaves them out.
 pub fn for_catalog(mut output: Value, version: &str) -> Value {
-    if version != "2.12.0"
+    if version != "2.14.0"
+        && let Some(facts) = output["facts"].as_object_mut()
+    {
+        for name in FACTS_2_14 {
+            facts.remove(name);
+        }
+    }
+    if !matches!(version, "2.13.0" | "2.14.0")
+        && let Some(facts) = output["facts"].as_object_mut()
+    {
+        for name in FACTS_2_13 {
+            facts.remove(name);
+        }
+    }
+    if !matches!(version, "2.12.0" | "2.13.0" | "2.14.0")
         && let Some(facts) = output["facts"].as_object_mut()
     {
         facts.remove("milestone_handin_complete");
     }
-    if !matches!(version, "2.9.0" | "2.12.0")
+    if !matches!(version, "2.9.0" | "2.12.0" | "2.13.0" | "2.14.0")
         && let Some(facts) = output["facts"].as_object_mut()
     {
         facts.remove("failed_checks_head");
     }
-    if !matches!(version, "2.8.0" | "2.9.0" | "2.12.0")
+    if !matches!(version, "2.8.0" | "2.9.0" | "2.12.0" | "2.13.0" | "2.14.0")
         && let Some(pull_request) = output["facts"]["pull_request"].as_object_mut()
     {
         pull_request.remove("checks_head");
@@ -687,6 +770,7 @@ mod tests {
             returns: 2,
             pull_request: Some(pull_request()),
             milestone_handin_complete: true,
+            ..Default::default()
         };
         let some = for_catalog(read_output(task, 3, &work, &result), "2.3.0");
         observed.validate(&some).unwrap();
@@ -805,6 +889,108 @@ mod tests {
             facts_digest("m", Some(&moved)),
             facts_digest("m", Some(&pull_request()))
         );
+    }
+
+    /// Catalog 2.13.0 `work.read` reports what the agent said, its turns and
+    /// the task's input; an older catalog's answer leaves them out. Its
+    /// fixtures agree with its registry.
+    #[test]
+    fn work_read_2_13_0_reports_the_stated_outcome_turns_and_input() {
+        let (v2_13, v2_9) = (vendored("2.13.0"), vendored("2.9.0"));
+        let task = Uuid::from_u128(1);
+        let node = json!({"title": "t", "body": "b", "acceptance_criteria": "c", "metadata": {}});
+        let work = WorkFacts::of(&node, false, 0, 0);
+        let read = |result: &ResultFacts, version: &str| {
+            let output = read_output(task, 3, &work, result);
+            let output = with_judgment_facts(output, &node, "Outcome: blocked", version);
+            for_catalog(output, version)
+        };
+        let result = ResultFacts {
+            outcome: "failed".into(),
+            stated_outcome: stated_outcome("Result: no access\nOutcome: blocked on the owner"),
+            agent_turns: Some(12),
+            input_revision: "sha256:b".into(),
+            attempt_input_revision: "sha256:a".into(),
+            pending_question: true,
+            ..Default::default()
+        };
+        let answer = read(&result, "2.13.0");
+        v2_13.commands["work.read"].outcomes["observed"]
+            .validate(&answer)
+            .unwrap();
+        let facts = &answer["facts"];
+        assert_eq!(facts["stated_outcome"], "blocked");
+        assert_eq!(facts["agent_turns"], 12);
+        assert_eq!(facts["input_revision"], "sha256:b");
+        assert_eq!(facts["attempt_input_revision"], "sha256:a");
+        assert_eq!(facts["pending_question"], true);
+        // Without a result: none, unknown turns; readable without a head.
+        let none = read(&ResultFacts::default(), "2.13.0");
+        v2_13.commands["work.read"].outcomes["observed"]
+            .validate(&none)
+            .unwrap();
+        assert_eq!(none["facts"]["stated_outcome"], "none");
+        assert_eq!(none["facts"]["agent_turns"], -1);
+        let older = read(&result, "2.9.0");
+        assert!(older["facts"].get("stated_outcome").is_none());
+        v2_9.commands["work.read"].outcomes["observed"]
+            .validate(&older)
+            .unwrap();
+        let path = format!(
+            "{}/../../vendor/aq-host-catalog-2.13.0/fixtures.json",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let fixtures: Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        for (i, case) in fixtures["cases"].as_array().unwrap().iter().enumerate() {
+            let contract = &v2_13.commands[case["contract"].as_str().unwrap()];
+            let schema = match case["kind"].as_str() {
+                Some("input") => &contract.input,
+                _ => &contract.outcomes[case["outcome"].as_str().unwrap()],
+            };
+            let valid = schema.validate(&case["value"]).is_ok();
+            assert_eq!(valid, case["valid"].as_bool().unwrap(), "case {i}");
+        }
+    }
+
+    #[test]
+    fn the_stated_outcome_is_the_last_outcome_line() {
+        assert_eq!(stated_outcome("Done it.\n**Outcome:** blocked."), "blocked");
+        assert_eq!(stated_outcome("Outcome: blocked\nOutcome: done"), "done");
+        assert_eq!(stated_outcome("Outcome: partially blocked"), "done");
+        assert_eq!(stated_outcome("All good."), "none");
+        assert_eq!(stated_outcome(""), "none");
+    }
+
+    /// A held result's digest moves with its pull request, input and pending
+    /// question, not with main or the result's own facts.
+    #[test]
+    fn the_hold_digest_leaves_main_out() {
+        let base = ResultFacts {
+            main_head: "1".repeat(40),
+            input_revision: "a".into(),
+            ..Default::default()
+        };
+        let main = ResultFacts {
+            main_head: "2".repeat(40),
+            ..base.clone()
+        };
+        assert_eq!(base.hold_digest(), main.hold_digest());
+        let input = ResultFacts {
+            input_revision: "b".into(),
+            ..base.clone()
+        };
+        assert_ne!(base.hold_digest(), input.hold_digest());
+        let question = ResultFacts {
+            pending_question: true,
+            ..base.clone()
+        };
+        assert_ne!(base.hold_digest(), question.hold_digest());
+        let pr = ResultFacts {
+            pull_request: Some(pull_request()),
+            ..base.clone()
+        };
+        assert_ne!(base.hold_digest(), pr.hold_digest());
     }
 
     fn vendored(version: &str) -> aq_playbook_host::model::Registry {

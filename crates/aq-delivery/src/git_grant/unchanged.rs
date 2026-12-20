@@ -20,6 +20,12 @@ pub fn reports_no_changes(report: &ResultReport) -> bool {
     }
 }
 
+/// The result left no source to keep: its report says nothing changed, or the
+/// agent never took a turn. Its source custody is not required (P54).
+pub fn changed_nothing(report: &ResultReport) -> bool {
+    reports_no_changes(report) || report.agent_turns == Some(0)
+}
+
 pub(super) fn eligible(report: &ResultReport) -> bool {
     matches!(report.outcome, ProcessOutcome::Success)
         && report

@@ -211,6 +211,7 @@ async fn exercise(delegated: bool) {
     };
     let receipt = upload.send(&client).await;
     let report = ResultReport {
+        agent_turns: None,
         schema_version: 1,
         operation_id: Uuid::new_v4(),
         identity: WorkerIdentity {

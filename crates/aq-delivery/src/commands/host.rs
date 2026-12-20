@@ -143,11 +143,9 @@ pub struct Accepting<'a> {
     /// `branch.publish`: the task's recorded pull request, when an earlier
     /// result finished it ([`super::retirement`]).
     pub retired: Option<super::RetiredPullRequest>,
-    /// `branch.publish` after an expired hold returned the task: the head the
-    /// forge branch is at now (`Some(None)`: the branch is gone). The
-    /// publication leases on it, so commits pushed to the pull request since
-    /// the last publication are replaced and cannot hold the task again.
-    pub overwrite: Option<Option<String>>,
+    /// The command comes from a playbook run the task's own agent started
+    /// (P34): it acts on the task branch's current head, not on a result.
+    pub checks_run: bool,
 }
 
 /// The request the host freezes when it accepts a command from the playbook's
@@ -176,6 +174,9 @@ pub async fn frozen_request(
         None => None,
     };
     let number = |(n, _): &(i64, String)| u64::try_from(*n).unwrap_or(0);
+    if accepting.checks_run {
+        return checks_run_request(pool, accepting, request, known, input, now_ms).await;
+    }
     match command {
         "branch.publish" => {
             let Some(task) = task.filter(|_| !accepting.head.is_empty()) else {
@@ -200,8 +201,6 @@ pub async fn frozen_request(
                 request["expected_old"] = json!(retired.lease);
                 request["pull_request"] = Value::Null;
                 request["retired_pull_request"] = json!(retired.number);
-            } else if let Some(lease) = &accepting.overwrite {
-                request["expected_old"] = json!(lease);
             }
         }
         "pull_request.open" => {
@@ -266,6 +265,94 @@ pub async fn frozen_request(
         _ => {}
     }
     Ok(Ok(request))
+}
+
+/// The request of a command from a task agent's check run (P34): publish
+/// the task branch, open a draft pull request, or wait for its checks. The
+/// pull request a finished result left is never reused.
+async fn checks_run_request(
+    pool: &PgPool,
+    accepting: Accepting<'_>,
+    mut request: Value,
+    known: Option<(i64, String)>,
+    input: &Value,
+    now_ms: i64,
+) -> Result<Result<Value, &'static str>, DeliveryError> {
+    let Some(task) = accepting.task else {
+        return Ok(Err("unknown_task"));
+    };
+    request["started_by_task"] = json!(task.to_string());
+    let open = known
+        .as_ref()
+        .filter(|(_, state)| state == "open")
+        .and_then(|(n, _)| u64::try_from(*n).ok());
+    request["pull_request"] = json!(open);
+    match accepting.command {
+        "branch.publish" => {
+            if let Some(target) = &accepting.target {
+                request["publication_target"] = serde_json::to_value(target)?;
+            }
+        }
+        "pull_request.open" => {
+            let (title, body) = accepting
+                .text
+                .clone()
+                .ok_or(DeliveryError::InvalidInput("pull request text"))?;
+            request["title"] = json!(title);
+            request["body"] = json!(body);
+            request["draft"] = json!(true);
+            let mut retired = super::retired::retired_numbers(pool, task).await?;
+            if let Some((n, _)) = known.filter(|_| open.is_none()) {
+                retired.extend(u64::try_from(n));
+            }
+            if !retired.is_empty() {
+                request["retired_pull_requests"] = json!(retired);
+            }
+        }
+        "pull_request.await_checks" => {
+            accepting.freeze_wait(&mut request, input, now_ms)?;
+            // Not pinned to a result head or a frozen target: the checks of
+            // the pull request head as it is decide.
+            request["result_head"] = Value::Null;
+            request.as_object_mut().map(|r| r.remove("check_target"));
+        }
+        _ => return Ok(Err("unknown_task")),
+    }
+    Ok(Ok(request))
+}
+
+/// Mark the draft pull request a task agent's check run opened ready for
+/// review before delivery publishes a result over it; `false` while GitHub
+/// has not done so (the step waits).
+async fn ready_checks_draft(
+    db: &mut PgConnection,
+    delivery: &Delivery,
+    target: &DeliveryTarget,
+    task: Uuid,
+) -> Result<bool, DeliveryError> {
+    let draft: Option<i64> = sqlx::query_scalar(
+        "SELECT number FROM delivery_pull_requests WHERE task_id=$1 AND checks_draft",
+    )
+    .bind(task)
+    .fetch_optional(&mut *db)
+    .await?;
+    let Some(number) = draft.and_then(|n| u64::try_from(n).ok()) else {
+        return Ok(true);
+    };
+    if let Err(error) = delivery
+        .forge()
+        .ready_for_review(&target.github, number)
+        .await
+    {
+        tracing::warn!(%task, pull_request = number, %error,
+            "could not mark the check run's draft pull request ready");
+        return Ok(false);
+    }
+    sqlx::query("UPDATE delivery_pull_requests SET checks_draft=FALSE WHERE task_id=$1")
+        .bind(task)
+        .execute(&mut *db)
+        .await?;
+    Ok(true)
 }
 
 impl Accepting<'_> {
@@ -607,6 +694,14 @@ pub async fn run_step(
         (_, None, _) => Some(without_target(command)),
         (_, Some(_), None) => without_delivery(command),
         (_, Some(target), Some(delivery)) => {
+            let checks_run = request["started_by_task"].is_string();
+            if command == "branch.publish"
+                && !checks_run
+                && let Some(task) = task
+                && !ready_checks_draft(db, delivery, target, task).await?
+            {
+                return Ok(None);
+            }
             let report = request_uuid(&request["result_ready"], "result_id");
             let explicit = match (command, report) {
                 ("branch.publish", Some(report)) => {
@@ -647,7 +742,7 @@ pub async fn run_step(
                     return Ok(blocked);
                 }
             }
-            let admitted = if command == "branch.publish" {
+            let admitted = if command == "branch.publish" && !checks_run {
                 if request
                     .get("publication_target")
                     .is_some_and(|p| serde_json::to_value(target).ok().as_ref() != Some(p))
@@ -671,7 +766,7 @@ pub async fn run_step(
                 None
             };
             let refreshing = matches!(command, "pull_request.await_checks" | "branch.publish");
-            let with = match task.filter(|_| refreshing) {
+            let with = match task.filter(|_| refreshing && !checks_run) {
                 Some(task) => {
                     // Waits of one repository decide and record their refreshes one at a time.
                     if !lock_refresh(db, target).await? {
@@ -829,6 +924,13 @@ pub async fn run_step(
     }
     if let (Some(task), Some(seen)) = (task, &completion.pull_request) {
         record_pull_request(pool, task, seen, now_ms, false).await?;
+        if command == "pull_request.open" && request["draft"] == true {
+            sqlx::query("UPDATE delivery_pull_requests SET checks_draft=TRUE WHERE task_id=$1 AND number=$2")
+                .bind(task)
+                .bind(i64::try_from(seen.number).unwrap_or(0))
+                .execute(pool)
+                .await?;
+        }
     }
     // A close or the publication of another head ends the branch's refresh.
     // A merge keeps it, so that a replay still accepts the merged head;

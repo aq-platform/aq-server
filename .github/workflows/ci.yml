@@ -61,6 +61,8 @@ jobs:
         run: |
           python3 scripts/test-migration-catalog.py
           python3 scripts/test-renumber-migrations.py
+      - name: Compose resource limits and host budget (no Docker)
+        run: python3 scripts/test-compose-limits.py
       - name: Supervisor fleet recovery and release preflight fault injection
         run: |
           python3 scripts/test-supervisor-service-manager.py

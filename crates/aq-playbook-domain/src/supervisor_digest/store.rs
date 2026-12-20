@@ -102,12 +102,6 @@ LEFT JOIN profiled_result_reports r ON r.attempt_id=w.attempt_id AND r.report_id
 LEFT JOIN result_revision_pins p ON w.reason='policy' AND p.report_id=r.report_id
  AND p.task_id=w.task_id AND p.project_id=w.project_id AND p.report_revision=r.report_digest
 WHERE w.project_id IS NOT NULL
-UNION ALL
-SELECT f.project_id,f.task_id,(f.refusal->>'predecessor')::uuid,
-       f.refusal->>'code',f.recorded_at_ms,NULL,NULL,NULL,NULL,NULL
-FROM task_offer_refusals f
-WHERE f.refusal->>'code'='retry_patch_exceeds_budget'
- AND NOT EXISTS(SELECT 1 FROM execution_attempts a WHERE a.task_id=f.task_id AND a.holds_task)
 ORDER BY since_ms,task_id LIMIT $1";
 
 /// Attempts whose offer expired by `$1` without a start or a launch closure.
@@ -130,11 +124,12 @@ FROM performance_fleet_minutes f LEFT JOIN performance_machine_minutes m ON m.mi
 WHERE f.minute_ms>=$1 AND f.minute_ms<=$2
 GROUP BY f.minute_ms,f.ready_count,f.ready_by_project ORDER BY f.minute_ms";
 
-/// Poll-decision counts and their distinct task IDs in the same recorded minute.
+/// Poll-decision counts in the latest recorded minute, with the distinct task
+/// IDs whose decision with that reason spans the minute.
 const WAITING: &str = "
 SELECT m.reason,m.count,ARRAY(
  SELECT DISTINCT d.task_id FROM performance_scheduling_decisions d
- WHERE d.reason=m.reason AND d.observed_at_ms>=m.minute_ms AND d.observed_at_ms<m.minute_ms+60000
+ WHERE d.reason=m.reason AND d.last_seen_at_ms>=m.minute_ms AND d.first_seen_at_ms<m.minute_ms+60000
  AND d.task_id<>'00000000-0000-0000-0000-000000000000'::uuid ORDER BY d.task_id)
 FROM performance_scheduling_minute m
 WHERE m.reason<>'dropped_observation'
@@ -385,25 +380,6 @@ pub async fn gather(
     .bind(ROWS)
     .fetch_all(&mut *db)
     .await?;
-    let retry_inputs = sqlx::query_as::<
-        _,
-        (
-            Uuid,
-            Uuid,
-            i64,
-            sqlx::types::Json<aq_role_settings::refusals::OfferRefusal>,
-        ),
-    >(
-        "SELECT project_id,task_id,recorded_at_ms,refusal FROM task_offer_refusals
-         WHERE refusal->>'code'='policy_retry_input_missing'
-         ORDER BY recorded_at_ms,task_id LIMIT $1",
-    )
-    .bind(ROWS)
-    .fetch_all(&mut *db)
-    .await?
-    .into_iter()
-    .map(|(project, task, since, refusal)| (project, task, since, refusal.0))
-    .collect();
     #[cfg(feature = "project_environments")]
     let environments = environment_observations(db, worker_scope, now).await?;
     #[cfg(not(feature = "project_environments"))]
@@ -541,7 +517,6 @@ pub async fn gather(
         environments,
         waiting,
         context_truncated,
-        retry_inputs,
         completions,
         supervisors,
         retries,
