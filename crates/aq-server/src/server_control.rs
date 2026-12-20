@@ -526,6 +526,7 @@ pub async fn settle_open(state: &AppState, boot: &Boot) -> Result<Option<Uuid>, 
     notify(state, pool, operation).await;
     Ok(Some(operation))
 }
+
 /// Corrects the newest deploy when the commit it reports as not deployed is the
 /// one this boot runs, and this boot started after the deploy was requested.
 /// The host's receipt says what its own steps did. Another path on the host can
