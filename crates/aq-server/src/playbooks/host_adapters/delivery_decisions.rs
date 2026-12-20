@@ -370,7 +370,7 @@ impl Service {
 
     /// A single-phase command's retained answer, or `None` for a fresh one.
     /// It never leaves a pending row.
-    fn single_phase(stage: Option<Stage>) -> Result<Option<HostResult>> {
+    pub(super) fn single_phase(stage: Option<Stage>) -> Result<Option<HostResult>> {
         match stage.ok_or(Error::Unknown)? {
             Stage::Retained(result) => Ok(Some(result)),
             Stage::Pending(_) => Err(Error::Unknown),

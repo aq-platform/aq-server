@@ -79,11 +79,11 @@ pub(crate) fn record_for_compiler(
     }
 }
 
-/// The catalog a source is authored against, whole: catalog 2.13.0 for the
-/// built-in `delivery` source (spec 0016 §6), the pinned catalog 2.2.0 for
-/// every other. With spec 0017, 2.5.0 for the routing source and for a
-/// delivery record that asks the environment commands (keeping 2.13.0's
-/// delivery contracts).
+/// The catalog a source is authored against, whole: catalog 2.14.0 for the
+/// built-in `delivery` (spec 0016 §6) and `checks` sources, the pinned
+/// catalog 2.2.0 for every other. With spec 0017, 2.5.0 for the routing source
+/// and for a delivery record that asks the environment commands (keeping
+/// 2.14.0's delivery contracts).
 /// With the feature `research_loops`, catalog 2.11.0 for a source that names
 /// any of its research commands or events ([`research_source`]).
 pub fn pinned_catalog(record: &SourceRecord) -> Result<Registry> {
@@ -106,8 +106,8 @@ fn legacy_pinned_catalog(record: &SourceRecord) -> Result<Registry> {
     if record.id == crate::builtin::ROUTING {
         return catalog_2_5();
     }
-    if record.id == crate::builtin::DELIVERY {
-        return catalog_2_13();
+    if record.id == crate::builtin::DELIVERY || record.id == crate::builtin::CHECKS {
+        return catalog_2_14();
     }
     let _ = record;
     Ok(docs::catalog_registry())
@@ -131,19 +131,19 @@ pub fn catalog_2_9() -> Result<Registry> {
         .map_err(|_| Error::Invalid("catalog 2.9.0 does not parse".into()))
 }
 
-/// Catalog 2.13.0, the delivery source's (blocked is an answer): 2.9.0 with
-/// `branch.renumber_migrations`, the milestone fact and the facts a delivery
-/// playbook needs to tell a blocked result with new input from one without
-/// (`stated_outcome`, `agent_turns`, `input_revision`,
-/// `attempt_input_revision`, `pending_question`), the return reason
-/// `new_input` and holds under any reason code.
-pub const CATALOG_2_13_REGISTRY: &str =
-    include_str!("../../../vendor/aq-host-catalog-2.13.0/registry.json");
-const CATALOG_2_13_NOTES: &str = include_str!("../../../vendor/aq-host-catalog-2.13.0/notes.json");
+/// Catalog 2.14.0, the delivery and `checks` sources' (agent-run checks):
+/// 2.9.0 with `branch.renumber_migrations`, the milestone fact, the facts a
+/// delivery playbook needs to tell a blocked result with new input from one
+/// without, the return reason `new_input` and holds under any reason code
+/// (2.13.0), and `pull_request.rerun_checks` and the `work.read` whose facts add
+/// `check_runs` and `checks_log`.
+pub const CATALOG_2_14_REGISTRY: &str =
+    include_str!("../../../vendor/aq-host-catalog-2.14.0/registry.json");
+const CATALOG_2_14_NOTES: &str = include_str!("../../../vendor/aq-host-catalog-2.14.0/notes.json");
 
-pub fn catalog_2_13() -> Result<Registry> {
-    serde_json::from_str(CATALOG_2_13_REGISTRY)
-        .map_err(|_| Error::Invalid("catalog 2.13.0 does not parse".into()))
+pub fn catalog_2_14() -> Result<Registry> {
+    serde_json::from_str(CATALOG_2_14_REGISTRY)
+        .map_err(|_| Error::Invalid("catalog 2.14.0 does not parse".into()))
 }
 
 /// The catalog a registration names its commands and events in, and its
@@ -224,9 +224,9 @@ fn environment_delivery(record: &SourceRecord) -> bool {
 #[cfg(feature = "project_environments")]
 pub fn catalog_2_5_delivery() -> Result<Registry> {
     let mut catalog = catalog_2_5()?;
-    let mut v2_13 = catalog_2_13()?;
-    for name in DELIVERY_2_13 {
-        let contract = v2_13.commands.remove(name);
+    let mut v2_14 = catalog_2_14()?;
+    for name in DELIVERY_2_14 {
+        let contract = v2_14.commands.remove(name);
         catalog
             .commands
             .extend(contract.map(|c| (name.to_owned(), c)));
@@ -234,13 +234,14 @@ pub fn catalog_2_5_delivery() -> Result<Registry> {
     Ok(catalog)
 }
 
-/// The contracts catalog 2.13.0 adds to or changes for delivery.
+/// The contracts catalogs 2.13.0 and 2.14.0 add to or change for delivery.
 #[cfg(feature = "project_environments")]
-const DELIVERY_2_13: [&str; 4] = [
+const DELIVERY_2_14: [&str; 5] = [
     "work.read",
     "work.return",
     "work.hold",
     "branch.renumber_migrations",
+    "pull_request.rerun_checks",
 ];
 
 /// `CATALOG.md` of the catalog the workspace actually uses.
@@ -251,12 +252,12 @@ fn catalog_notes(record: &SourceRecord, _catalog: &Registry) -> Result<String> {
     }
     #[cfg(feature = "project_environments")]
     if environment_delivery(record) {
-        // 2.5.0's notes, with 2.13.0's on the delivery contracts.
+        // 2.5.0's notes, with 2.14.0's on the delivery contracts.
         let parse = |text: &str| serde_json::from_str::<Value>(text).map_err(|_| Error::Corrupt);
         let mut notes = parse(CATALOG_2_5_NOTES)?;
-        let mut v2_13 = parse(CATALOG_2_13_NOTES)?;
-        for name in DELIVERY_2_13 {
-            notes["commands"][name] = v2_13["commands"][name].take();
+        let mut v2_14 = parse(CATALOG_2_14_NOTES)?;
+        for name in DELIVERY_2_14 {
+            notes["commands"][name] = v2_14["commands"][name].take();
         }
         let mut text = render_notes(record, _catalog, &notes.to_string())?;
         text.push_str(include_str!("delivery_review_contract.md"));
@@ -274,9 +275,12 @@ fn catalog_notes(record: &SourceRecord, _catalog: &Registry) -> Result<String> {
         return render_notes(record, _catalog, CATALOG_2_5_NOTES);
     }
     if record.id == crate::builtin::DELIVERY {
-        let mut text = render_notes(record, _catalog, CATALOG_2_13_NOTES)?;
+        let mut text = render_notes(record, _catalog, CATALOG_2_14_NOTES)?;
         text.push_str(include_str!("delivery_review_contract.md"));
         return Ok(text);
+    }
+    if record.id == crate::builtin::CHECKS {
+        return render_notes(record, _catalog, CATALOG_2_14_NOTES);
     }
     // Routing on a Host10 server: catalog 2.3.0.
     if _catalog

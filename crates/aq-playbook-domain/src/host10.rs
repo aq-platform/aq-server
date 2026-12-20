@@ -139,6 +139,11 @@ pub struct ResultFacts {
     pub attempt_input_revision: String,
     /// An owner question of the task waits for its answer.
     pub pending_question: bool,
+    /// Catalog 2.14.0: the check waits runs started by the task's agent made.
+    pub check_runs: u32,
+    /// Catalog 2.14.0: the failed jobs' log excerpt of the pull request's
+    /// failed head (`failed_checks_head`), `""` otherwise.
+    pub checks_log: String,
 }
 
 impl ResultFacts {
@@ -163,6 +168,8 @@ impl ResultFacts {
             "input_revision": truncate(&self.input_revision, OBJECT_BYTES),
             "attempt_input_revision": truncate(&self.attempt_input_revision, OBJECT_BYTES),
             "pending_question": self.pending_question,
+            "check_runs": self.check_runs.min(CHECK_RUNS_MAX),
+            "checks_log": truncate(&self.checks_log, CHECKS_LOG_BYTES),
         })
     }
 
@@ -194,6 +201,12 @@ const FACTS_2_13: [&str; 5] = [
     "pending_question",
 ];
 const TURNS_MAX: u32 = 1_000_000;
+/// The facts catalog 2.14.0 adds to `work.read`.
+const FACTS_2_14: [&str; 2] = ["check_runs", "checks_log"];
+const CHECK_RUNS_MAX: u32 = 1_000_000;
+// Within the contract's 32768, so that a whole `work.read` answer stays
+// under its 65536-byte payload with the other facts at their bounds.
+const CHECKS_LOG_BYTES: usize = 16_384;
 
 /// What the agent said in the last `Outcome:` line of its conclusion:
 /// `blocked` when its first word is `blocked`, `done` for any other value,
@@ -211,24 +224,31 @@ pub fn stated_outcome(conclusion: &str) -> &'static str {
 /// `checks_head` is 2.8.0's and `failed_checks_head` 2.9.0's, so an older
 /// catalog's answer leaves them out.
 pub fn for_catalog(mut output: Value, version: &str) -> Value {
-    if version != "2.13.0"
+    if version != "2.14.0"
+        && let Some(facts) = output["facts"].as_object_mut()
+    {
+        for name in FACTS_2_14 {
+            facts.remove(name);
+        }
+    }
+    if !matches!(version, "2.13.0" | "2.14.0")
         && let Some(facts) = output["facts"].as_object_mut()
     {
         for name in FACTS_2_13 {
             facts.remove(name);
         }
     }
-    if !matches!(version, "2.12.0" | "2.13.0")
+    if !matches!(version, "2.12.0" | "2.13.0" | "2.14.0")
         && let Some(facts) = output["facts"].as_object_mut()
     {
         facts.remove("milestone_handin_complete");
     }
-    if !matches!(version, "2.9.0" | "2.12.0" | "2.13.0")
+    if !matches!(version, "2.9.0" | "2.12.0" | "2.13.0" | "2.14.0")
         && let Some(facts) = output["facts"].as_object_mut()
     {
         facts.remove("failed_checks_head");
     }
-    if !matches!(version, "2.8.0" | "2.9.0" | "2.12.0" | "2.13.0")
+    if !matches!(version, "2.8.0" | "2.9.0" | "2.12.0" | "2.13.0" | "2.14.0")
         && let Some(pull_request) = output["facts"]["pull_request"].as_object_mut()
     {
         pull_request.remove("checks_head");

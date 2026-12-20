@@ -1942,6 +1942,8 @@ mod delivery {
             CatalogProfile::Host9.commands().iter().copied().collect();
         expected.extend(HOST10_DELIVERY_COMMANDS);
         expected.extend(DELIVERY_COMMANDS);
+        // Catalog 2.14.0's synchronous rerun of failed checks.
+        expected.insert(aq_playbook_host::RERUN_CHECKS);
         assert_eq!(served, expected);
         for name in HOST10_DELIVERY_COMMANDS {
             let contract = &registry.commands[name];
@@ -2080,17 +2082,19 @@ mod delivery {
         assert_eq!(v2_10.commands.len(), v2_9.commands.len() + 1);
         assert_eq!(v2_9.events, v2_10.events);
         // Without environments (spec 0017, see playbook_environments) the
-        // record keeps 2.10.0 with work.read, work.return and work.hold at 2.13.0.
+        // record keeps 2.10.0 with work.read (2.14.0), work.return and
+        // work.hold (2.13.0) and catalog 2.14.0's pull_request.rerun_checks.
         let milestone_catalog = {
             let record = aq_playbook_authoring::builtin::delivery(false);
             let pinned = aq_playbook_authoring::request::pinned_catalog(&record).unwrap();
-            assert_eq!(pinned.commands["work.read"].version, "2.13.0");
+            assert_eq!(pinned.commands["work.read"].version, "2.14.0");
             let mut historical = pinned.clone();
             for name in ["work.read", "work.return", "work.hold"] {
                 historical
                     .commands
                     .insert(name.into(), v2_10.commands[name].clone());
             }
+            historical.commands.remove("pull_request.rerun_checks");
             assert_eq!(historical, v2_10);
             let kept = aq_playbook_authoring::request::catalog_for(&record, &pinned).unwrap();
             assert!(kept.commands.contains_key("judgment.assess"));

@@ -61,7 +61,7 @@ fn host12_is_catalog_2_5_0_and_serves_the_delivery_record() {
     let record = aq_playbook_authoring::builtin::delivery(true);
     let pinned = aq_playbook_authoring::request::pinned_catalog(&record).unwrap();
     let kept = aq_playbook_authoring::request::catalog_for(&record, &pinned).unwrap();
-    assert_eq!(kept.commands["work.read"].version, "2.13.0");
+    assert_eq!(kept.commands["work.read"].version, "2.14.0");
     for contract in kept.commands.values() {
         assert!(
             aq_playbook_host::accepts_command(&registry, contract),

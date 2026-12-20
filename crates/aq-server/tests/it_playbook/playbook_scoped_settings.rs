@@ -257,7 +257,8 @@ async fn postgres_fresh_compiled_defaults() {
          count(r.internal_task_id)
          FROM playbook_sources s JOIN playbook_authoring_runs r ON s.id=r.source_id"
     ).fetch_one(&pool).await.unwrap();
-    assert_eq!(installed, (9, 2, 9, 0));
+    // Delivery and its six children, routing and its child, and `checks`.
+    assert_eq!(installed, (10, 3, 10, 0));
     for role in ["delivery", "routing"] {
         let key = format!("global.playbooks.{role}");
         let member = aq_settings::resolve(PATTERNS, &key).unwrap();
