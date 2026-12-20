@@ -2080,15 +2080,17 @@ mod delivery {
         assert_eq!(v2_10.commands.len(), v2_9.commands.len() + 1);
         assert_eq!(v2_9.events, v2_10.events);
         // Without environments (spec 0017, see playbook_environments) the
-        // record keeps 2.10.0 with only the milestone work.read extended.
+        // record keeps 2.10.0 with work.read, work.return and work.hold at 2.13.0.
         let milestone_catalog = {
             let record = aq_playbook_authoring::builtin::delivery(false);
             let pinned = aq_playbook_authoring::request::pinned_catalog(&record).unwrap();
-            assert_eq!(pinned.commands["work.read"].version, "2.12.0");
+            assert_eq!(pinned.commands["work.read"].version, "2.13.0");
             let mut historical = pinned.clone();
-            historical
-                .commands
-                .insert("work.read".into(), v2_10.commands["work.read"].clone());
+            for name in ["work.read", "work.return", "work.hold"] {
+                historical
+                    .commands
+                    .insert(name.into(), v2_10.commands[name].clone());
+            }
             assert_eq!(historical, v2_10);
             let kept = aq_playbook_authoring::request::catalog_for(&record, &pinned).unwrap();
             assert!(kept.commands.contains_key("judgment.assess"));

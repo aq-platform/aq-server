@@ -106,16 +106,16 @@ async fn native_outcome_blocked_is_the_stated_outcome() {
     let mut conn = pool.acquire().await.unwrap();
     // Catalog 2.13.0: the outcome stays the worker's; what the agent said is
     // its own fact, for the delivery document to weigh.
-    for (at, labels) in [
-        (version, Vec::<&str>::new()),
-        (version, vec!["review-only"]),
-        (version + 1, vec![]),
+    for (at, labels, outcome) in [
+        (version, Vec::<&str>::new(), "failed"),
+        (version, vec!["review-only"], "review_incomplete"),
+        (version + 1, vec![], "failed"),
     ] {
         let node = json!({"version":at,"labels":labels});
         let output = observed(&mut conn, task, scope, Some(&latest), &node, ((false, 0, 1), ""))
             .await
             .unwrap();
-        assert_eq!(output["facts"]["outcome"], "failed");
+        assert_eq!(output["facts"]["outcome"], outcome);
         assert_eq!(output["facts"]["stated_outcome"], "blocked");
     }
 

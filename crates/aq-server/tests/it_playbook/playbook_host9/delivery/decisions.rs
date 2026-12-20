@@ -837,7 +837,7 @@ async fn work_return_sends_the_task_back_and_counts_each_result_once() {
     let receipt = h.refused_return_receipt("return-4").await;
     assert_eq!(
         receipt["return_hold"]["wake_condition"],
-        "owner task.retry authorized"
+        "its facts change or task.retry"
     );
     assert_eq!(
         h.refused_return_receipt("return-5").await,
@@ -863,10 +863,10 @@ async fn work_hold_holds_a_result_until_a_later_decision() {
     assert_eq!(decided, held_for("returns_exhausted"));
     h.later(10_000_000);
     assert_eq!(h.asked().await, 0);
-    // A second hold keeps the first.
+    // A second hold, decided again on new facts, records its own reason.
     let again = h.run("hold-2", "work.hold", hold(task, p.result_id, "policy"));
     assert_eq!(again.await, empty("held"));
-    assert_eq!(h.decision(p.result_id).await, Some(decided));
+    assert_eq!(h.decision(p.result_id).await, Some(held_for("policy")));
     // A later decision ends the hold.
     h.answers(Settled::Returned);
     let input = back(task, p.result_id, "policy");
@@ -1078,7 +1078,7 @@ async fn refused_return_records_one_owner_decision_and_stops_result_ready_dispat
                     "task_id": task,
                     "result_id": failed,
                     "owner_user_id": h.service.namespace.owner_user_id,
-                    "wake_condition": "owner task.retry authorized",
+                    "wake_condition": "its facts change or task.retry",
                 }
             })
         );

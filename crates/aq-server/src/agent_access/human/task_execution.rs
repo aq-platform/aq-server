@@ -116,13 +116,19 @@ async fn authorize(
 /// The result of `task` that delivery holds while its attempt keeps the
 /// task, marked to be announced again: its hold digest is cleared, so the
 /// next delivery pass sees its facts as moved (within `decision_repeat_ms`).
+/// The owner's retry starts the task's repair-return count again.
 async fn rerun_held_delivery(state: &AppState, task: Uuid) -> Result<Option<Uuid>> {
     sqlx::query_scalar(
-        "UPDATE delivery_decisions d SET facts_digest='' FROM profiled_result_heads h
-         JOIN execution_attempts a ON a.attempt_id=h.attempt_id
-         WHERE d.task_id=$1 AND d.decision='held' AND h.report_id=d.result_id
-           AND a.task_id=d.task_id AND a.holds_task
-         RETURNING d.result_id",
+        "WITH held AS (
+           UPDATE delivery_decisions d SET facts_digest='' FROM profiled_result_heads h
+           JOIN execution_attempts a ON a.attempt_id=h.attempt_id
+           WHERE d.task_id=$1 AND d.decision='held' AND h.report_id=d.result_id
+             AND a.task_id=d.task_id AND a.holds_task
+           RETURNING d.result_id
+         ), reset AS (
+           UPDATE delivery_tasks SET returns=0 WHERE task_id=$1 AND EXISTS(SELECT FROM held)
+         )
+         SELECT result_id FROM held",
     )
     .bind(task)
     .fetch_optional(&state.store.pool)

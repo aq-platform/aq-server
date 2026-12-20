@@ -624,7 +624,7 @@ pub async fn plan(
 type Moved = std::collections::BTreeMap<Uuid, (Pending, String)>;
 
 fn moved_pending(moved: &Moved, result: &Uuid) -> Option<Pending> {
-    moved.get(result).map(|(pending, _)| pending.clone())
+    moved.get(result).map(|(pending, _)| *pending)
 }
 
 /// The digest of what a held result of `task` is held under now

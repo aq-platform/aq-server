@@ -1497,7 +1497,7 @@ pub fn accepts_command(registry: &Registry, contract: &CommandContract) -> bool 
         return accepts_command(&registry, &legacy);
     }
     let current = registry.commands.get(&contract.name);
-    if current == Some(contract) || delivery_2_13(contract) {
+    if current == Some(contract) || (delivery_host(registry) && delivery_2_13(contract)) {
         return true;
     }
     #[cfg(feature = "scoped_playbooks")]
@@ -1568,8 +1568,8 @@ pub fn accepts_command(registry: &Registry, contract: &CommandContract) -> bool 
 }
 
 /// Catalog 2.13.0 (blocked is an answer), the delivery source's: its
-/// `work.read`, `work.return` and `work.hold`. Every namespace takes them; the
-/// host serves each under its name. With `scoped_playbooks` the read may ask
+/// `work.read`, `work.return` and `work.hold`. A delivery host's namespace
+/// takes them; the host serves each under its name. With `scoped_playbooks` the read may ask
 /// the project facts and the hold may carry its `detail`.
 pub fn catalog_2_13() -> &'static Registry {
     static CATALOG: OnceLock<Registry> = OnceLock::new();
@@ -1579,6 +1579,16 @@ pub fn catalog_2_13() -> &'static Registry {
         ))
         .expect("vendored AQ host catalog parses")
     })
+}
+
+/// A namespace that serves the delivery source: the same hosts that take the
+/// historical delivery reads below.
+fn delivery_host(registry: &Registry) -> bool {
+    let served = registry
+        .commands
+        .get("work.read")
+        .map(|c| c.version.as_str());
+    served == Some("2.3.0") || (served == Some("2.5.0") && cfg!(feature = "project_environments"))
 }
 
 fn delivery_2_13(contract: &CommandContract) -> bool {

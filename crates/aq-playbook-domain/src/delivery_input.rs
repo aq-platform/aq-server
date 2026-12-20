@@ -10,6 +10,10 @@ use serde_json::{Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
+/// Migration 0323 adds `profiled_launches.input_revision`; an older schema has
+/// no column to record it in.
+pub const INPUT_REVISION_FORMAT: u32 = 323;
+
 /// The tasks `task` depends on in a Graph context (`blocks` edges into it),
 /// each with its state (`""` when the context does not hold the node), sorted.
 /// Reads both a raw Graph context and the startup projection of one.
