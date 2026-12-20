@@ -200,10 +200,15 @@ impl CommandHost {
         let Some(argv) = command else {
             return Err(format!("the host file configures no {name} command"));
         };
-        let (ending, err, out) = self
-            .capture(argv, request, commit, name)
-            .await
-            .map_err(|e| format!("{name}: {e}"))?;
+        let (ending, err, out) = match self.capture(argv, request, commit, name).await {
+            Ok(captured) => captured,
+            // Not started: no exit code and no output, so say so with the argv.
+            Err(e) => (
+                Some(format!("{e} (exit code unavailable)")),
+                Tail::default(),
+                Tail::default(),
+            ),
+        };
         let Some(ending) = ending else { return Ok(()) };
         let logs = self.logs(request, name).await;
         let detail = output::failure(name, argv, &ending, &err, &out, &logs, &self.secrets);
@@ -433,10 +438,40 @@ mod tests {
         let silent = host("build=['sh','-c','exit 1']");
         let receipt = execute(&silent, &request(), &|| 0).await;
         assert_eq!(receipt.error, Some(ErrorCode::BuildFailed));
+        assert!(receipt.well_formed());
+        spool.write_receipt(&receipt).unwrap();
+        let persisted = spool.receipt(req.operation_id).unwrap().unwrap();
+        let settlement = from_receipt(req.kind, req.commit.as_deref(), &persisted);
+        assert_eq!(settlement.state, State::Failed);
+        assert_eq!(settlement.error, Some(ErrorCode::BuildFailed));
         assert_eq!(
-            receipt.detail,
+            settlement.detail,
             "build: `sh -c exit 1` failed: exit code 1; it wrote nothing to stdout or stderr (the build command must print why it failed)"
         );
+    }
+
+    #[tokio::test]
+    async fn a_build_that_cannot_start_records_redacted_argv_and_no_exit_code() {
+        use crate::executor::execute;
+        use crate::protocol::ErrorCode;
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing-build");
+        let secret = ["private", "argument"].concat();
+        let h = host(&format!(
+            "build=['{}','--password={secret}','prepare']",
+            missing.display()
+        ));
+        let receipt = execute(&h, &request(), &|| 0).await;
+        assert_eq!(receipt.error, Some(ErrorCode::BuildFailed));
+        assert!(receipt.well_formed());
+        assert!(receipt.detail.contains("--password=[redacted] prepare"));
+        assert!(
+            receipt.detail.contains("failed: cannot start `")
+                && receipt.detail.contains("(exit code unavailable)"),
+            "{}",
+            receipt.detail
+        );
+        assert!(!receipt.detail.contains(&secret));
     }
 
     #[tokio::test]
