@@ -161,7 +161,7 @@
   {"path": "protocol/dashboard-read/v1/fixtures/search.json", "lines": [26], "filename": false, "reason": "Incidental mixed-case substring in opaque dashboard search cursor fixture; not a deployment name."},
   {"path": "scripts/demo.sh", "lines": [4, 83, 142, 313, 316, 329], "filename": false, "reason": "Historical evidence links and public live-test filters owned by the separate worker repository."},
   {"path": "scripts/ms1-release.py", "lines": [10, 11], "filename": true, "reason": "Legacy release helper entry point and receipt defaults for the unmigrated host."},
-  {"path": "scripts/profiled.py", "lines": [305], "filename": false, "reason": "Public command name of the separately versioned worker; retain until the worker repository delivers its change."},
+  {"path": "scripts/profiled.py", "lines": [306], "filename": false, "reason": "Public command name of the separately versioned worker; retain until the worker repository delivers its change."},
   {"path": "scripts/supervisor-service-manager.py", "lines": [60], "filename": false, "reason": "Accept existing configured fleet container prefixes until the host migration."},
   {"path": "scripts/test-deploy.py", "lines": [737, 738, 739, 747], "filename": false, "reason": "Compatibility regression cases exercise configured old host names, material identities and protected release receipts."},
   {"path": "scripts/test-deployment-names.py", "lines": [13, 42, 43, 45, 46, 73, 88, 89, 93, 96, 105, 106, 127, 133], "filename": false, "reason": "Compatibility regression cases exercise configured old host names, material identities and protected release receipts."},
