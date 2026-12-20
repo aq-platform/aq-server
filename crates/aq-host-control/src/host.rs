@@ -209,13 +209,7 @@ impl CommandHost {
         let Some(argv) = command else {
             return Err(format!("the host file configures no {name} command"));
         };
-<<<<<<< HEAD
         let started = std::time::SystemTime::now();
-        let (ending, err, out) = self
-            .capture(argv, request, commit, name)
-            .await
-            .map_err(|e| format!("{name}: {e}"))?;
-=======
         let (ending, err, out) = match self.capture(argv, request, commit, name).await {
             Ok(captured) => captured,
             // Not started: no exit code and no output, so say so with the argv.
@@ -225,7 +219,6 @@ impl CommandHost {
                 Tail::default(),
             ),
         };
->>>>>>> refs/remotes/central/main
         let Some(ending) = ending else { return Ok(()) };
         let logs = self.logs(request, name).await;
         let mut detail = output::failure(name, argv, &ending, &err, &out, &logs, &self.secrets);
