@@ -1422,7 +1422,7 @@ async fn a_result_aq_git_cannot_pin_is_a_typed_hold_not_a_publication() {
         // Only the task ref holds the head: no handle to fetch it by.
         ("a".repeat(40), false, "result_not_retained_by_handle"),
     ] {
-        let c = standard_worker().await;
+        let mut c = standard_worker().await;
         let (report, _) = held_result(&c, &head, checkpoint).await;
         let published = publication_rows(&c).await;
         c.labels
@@ -1431,6 +1431,7 @@ async fn a_result_aq_git_cannot_pin_is_a_typed_hold_not_a_publication() {
             .push(format!("git-result:{report}"));
         let mut held = None;
         for _ in 0..5 {
+            c.request.operation_id = Uuid::new_v4();
             let body = workspace_poll_with_history(&c, true).await;
             assert_eq!(body["body"]["offers"], json!([]), "{body}");
             native_offer::assembled(&c).await;
@@ -1447,8 +1448,8 @@ async fn a_result_aq_git_cannot_pin_is_a_typed_hold_not_a_publication() {
         let held = held.expect("verification_result_unavailable hold");
         assert_eq!(held["result_id"], json!(report), "{held}");
         assert_eq!(held["reason"], reason, "{held}");
-        let shape = &schema["components"]["schemas"]["HumanWork"]["properties"]["readiness"]
-            ["properties"]["reasons"]["items"];
+        let shape = &schema["components"]["schemas"]["HumanWork"]["properties"]["readiness"]["properties"]
+            ["reasons"]["items"];
         assert!(aq_agent_api::check(&schema, shape, &held), "{held}");
         let launches: i64 = sqlx::query_scalar("SELECT count(*) FROM profiled_launches")
             .fetch_one(&c.env.env.pool)

@@ -114,7 +114,6 @@ pub enum OfferRefusal {
         service: String,
         action: String,
     },
-<<<<<<< HEAD
     /// The task names retained result `result_id` (`git-result:<id>`) as its
     /// verification input, and AQ cannot pin that result's exact head from
     /// central aq-git for the attempt's Git history. `reason` is the server
@@ -123,7 +122,7 @@ pub enum OfferRefusal {
         result_id: Uuid,
         reason: String,
         action: String,
-=======
+    },
     /// Node `node_id` has not passed the project's `sandbox_check` for
     /// `harness` at its current boot and worker build: its qualification job
     /// is queued or running (`output_tail` absent), or the commands failed
@@ -133,7 +132,6 @@ pub enum OfferRefusal {
         harness: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output_tail: Option<String>,
->>>>>>> refs/remotes/central/main
     },
     /// The offer needs more than one slot of node `node_id` provides.
     SlotResourcesShort {
@@ -500,14 +498,13 @@ impl OfferRefusal {
             } => format!(
                 "AQ holds this task: the saved work of handed-off attempt {predecessor} is not ready ({reason}), and its successor does not start from the original base. Responsible: {service}. Next: {action} AQ rechecks on each scheduling pass and starts the successor once from the saved work."
             ),
-<<<<<<< HEAD
             Self::VerificationResultUnavailable {
                 result_id,
                 reason,
                 action,
             } => format!(
                 "AQ holds this task: its verification input, retained result {result_id}, cannot be pinned from central AQ Git ({reason}). AQ does not publish the result to provide it. Next: {action}"
-=======
+            ),
             Self::NodeNotQualified {
                 node_id,
                 harness,
@@ -522,7 +519,6 @@ impl OfferRefusal {
             ),
             Self::NodeLacksCapability { node_id, capability } => format!(
                 "AQ does not offer this task on node {node_id}: its worker does not register {capability}, which this task's start needs. Another node whose worker registers it gets the task; AQ rechecks when the worker registers again."
->>>>>>> refs/remotes/central/main
             ),
             Self::SlotResourcesShort {
                 node_id,
@@ -687,11 +683,7 @@ pub async fn clear_after_compose(pool: &PgPool, task: Uuid) {
 }
 
 async fn clear_matching(pool: &PgPool, task: Uuid, include_ancestry: bool) {
-<<<<<<< HEAD
-    let cleared = sqlx::query("DELETE FROM task_offer_refusals WHERE task_id=$1 AND ($2 OR refusal->>'code' NOT IN ('delivery_ancestry_wait','slot_resources_short','source_observation','hosted_workspace_capacity_unavailable','workspace_source_unavailable','submodule_source','handoff_candidate_not_ready','verification_result_unavailable'))")
-=======
-    let cleared = sqlx::query("DELETE FROM task_offer_refusals WHERE task_id=$1 AND ($2 OR refusal->>'code' NOT IN ('delivery_ancestry_wait','slot_resources_short','node_not_qualified','source_observation','hosted_workspace_capacity_unavailable','workspace_source_unavailable','submodule_source','handoff_candidate_not_ready'))")
->>>>>>> refs/remotes/central/main
+    let cleared = sqlx::query("DELETE FROM task_offer_refusals WHERE task_id=$1 AND ($2 OR refusal->>'code' NOT IN ('delivery_ancestry_wait','slot_resources_short','node_not_qualified','source_observation','hosted_workspace_capacity_unavailable','workspace_source_unavailable','submodule_source','handoff_candidate_not_ready','verification_result_unavailable'))")
         .bind(task)
         .bind(include_ancestry)
         .execute(pool)

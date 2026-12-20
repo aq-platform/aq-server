@@ -112,7 +112,9 @@ pub(crate) async fn offer(
         ..Default::default()
     };
     // Result pins use `requested/results/<id>`; a branch alias must not overlap.
-    let overlaps = names.iter().any(|n| *n == "results" || n.starts_with("results/"));
+    let overlaps = names
+        .iter()
+        .any(|n| *n == "results" || n.starts_with("results/"));
     if overlaps && !results.is_empty() {
         return Err(tool(
             "git-branch labels outside results/ when git-result labels are present".into(),
@@ -189,7 +191,9 @@ async fn result_pin(
         Err(ResultGap::TaskRefOnly { task_ref }) => {
             return Err(gap(
                 "result_not_retained_by_handle",
-                format!("The result's head is held only on the task ref {task_ref}, which AQ cannot pin for another attempt. Record the result with a central checkpoint receipt, or remove the git-result label."),
+                format!(
+                    "The result's head is held only on the task ref {task_ref}, which AQ cannot pin for another attempt. Record the result with a central checkpoint receipt, or remove the git-result label."
+                ),
             ));
         }
         Err(ResultGap::NotRetained) => {
@@ -223,7 +227,10 @@ async fn result_pin(
         tracing::warn!(%result, handle = %pin.retention_handle, head = %pin.head, "retained result not held by central aq-git");
         return Err(gap(
             "retained_source_lost",
-            format!("Central AQ Git no longer holds commit {} under retention handle {}. Recover the exact checkpoint and re-upload it to central AQ Git, or remove the git-result label.", pin.head, pin.retention_handle),
+            format!(
+                "Central AQ Git no longer holds commit {} under retention handle {}. Recover the exact checkpoint and re-upload it to central AQ Git, or remove the git-result label.",
+                pin.head, pin.retention_handle
+            ),
         ));
     }
     Ok(pin)
