@@ -422,11 +422,32 @@ pub(super) async fn provider_usage(
         return Err(AppError::Forbidden("provider account usage requires owner".into()).into());
     }
     let now = stamp(state)?;
-    let inventory = crate::provider_accounts::project(state.intelligence().as_deref(), now);
+    let registry = state.intelligence();
+    let inventory = crate::provider_accounts::project(registry.as_deref(), now);
+    let (antigravity, accounts): (Vec<_>, Vec<_>) = inventory
+        .accounts
+        .into_iter()
+        .partition(|a| a.provider == aq_selection::antigravity_quota::PROVIDER);
     let (mut data, mut partial) = runtime
         .quota
-        .collect(inventory.accounts, &state.config.provider_quota, now)
+        .collect(accounts, &state.config.provider_quota, now)
         .await;
+    if let Some(registry) = registry.as_deref().filter(|_| !antigravity.is_empty()) {
+        let observations = antigravity_observations(runtime, registry)
+            .await
+            .unwrap_or_default();
+        for account in antigravity {
+            let (usage, incomplete) = aq_provider_quota::antigravity_usage(
+                account,
+                &observations,
+                &state.config.provider_quota,
+                now,
+            )
+            .await;
+            data.push(usage);
+            partial |= incomplete;
+        }
+    }
     match aq_swarm_settings::limits(&state.store.pool).await {
         Ok(limits) => {
             for usage in &mut data {
@@ -447,4 +468,21 @@ pub(super) async fn provider_usage(
         data,
         partial.then_some("Some account quota observations are unavailable or stale"),
     )
+}
+
+async fn antigravity_observations(
+    runtime: &Runtime,
+    registry: &crate::intelligence::config::LoadedRegistry,
+) -> Result<Vec<aq_selection::AvailabilityObservation>> {
+    let rows: Vec<sqlx::types::Json<aq_selection::AvailabilityObservation>> = sqlx::query_scalar(
+        "SELECT observation FROM intelligence_observations
+         WHERE observation ? 'antigravity_quota' ORDER BY scope_source_digest LIMIT 1024",
+    )
+    .fetch_all(&runtime.pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| row.0)
+        .filter(|o| crate::intelligence::current_antigravity_quota(registry, o))
+        .collect())
 }

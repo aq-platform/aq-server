@@ -9,6 +9,7 @@ impl ProjectConfig {
             ids(nodes, 256)?;
             require(!nodes.is_empty(), "empty worker group")?;
         }
+        ids(&self.hosted_git_postgres_projects, 256)?;
         Ok(())
     }
 }

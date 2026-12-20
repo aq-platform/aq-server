@@ -20,8 +20,11 @@ use uuid::Uuid;
 
 pub(super) enum Outcome {
     Published(Box<OfferDelivery>),
+    Expired,
     Unavailable,
     NeedsGitAuthor,
+    #[cfg(feature = "project_environments")]
+    HostedWorkspaceUnavailable,
     TaskBlocked(&'static str),
 }
 
@@ -44,7 +47,7 @@ pub(super) async fn publish(
         ));
     }
     if at >= built.deadline {
-        return Ok(Outcome::Unavailable);
+        return Ok(Outcome::Expired);
     }
     let mut digests = built
         .native
@@ -98,7 +101,7 @@ pub(super) async fn publish(
     {
         return Err(refused("runtime qualification changed"));
     }
-    if let Some(code) = aq_machine_control::holds::owner_gate(&mut tx, built.spec.task.task_id)
+    if let Some(code) = aq_machine_control::holds::gate(&mut tx, built.spec.task.task_id)
         .await
         .map_err(crate::machine_api::mapped)?
     {
@@ -111,10 +114,16 @@ pub(super) async fn publish(
         .as_ref()
         .map(|r| r.predecessor_attempt_id);
     if let Some(code) =
-        super::super::replacement::result_retry_hold(&mut tx, built.spec.task.task_id, predecessor)
+        super::super::replacement::result_hold(&mut tx, built.spec.task.task_id, predecessor)
             .await?
     {
         return Ok(Outcome::TaskBlocked(code));
+    }
+    if !aq_human_work::cross_project::lock_task(&mut tx, built.spec.task.task_id)
+        .await
+        .map_err(db)?
+    {
+        return Ok(Outcome::Unavailable);
     }
     // SERIALIZABLE and the common task-claim index arbitrate schedulers.
     let slot_free = super::super::compute::free_locked(&mut tx, node, slot).await?;
@@ -178,12 +187,18 @@ pub(super) async fn publish(
         let shared = retained.token().request_digest() == export.request_digest()
             && retained.fact().canonical_bytes()? == fact.canonical_bytes()?;
         // Spec 0007: a handoff successor's own export of the saved commit, or a re-pin; or an
-        // export of the moving ref, observed for a retained base out of date.
+        // export of the configured source for a changed repository or stale base.
         // A fresh research export is authorized by its batch base evidence.
         let predecessor = replacement.predecessor_attempt_id;
         let reselected = matches!(
             built.source.admission.selection,
             aq_admission::SourceSelection::NamedRef { .. }
+        ) || (
+            export.request().repository_id,
+            export.request().binding_generation,
+        ) != (
+            retained.token().request().repository_id,
+            retained.token().request().binding_generation,
         );
         #[cfg(feature = "research_loops")]
         let reselected = reselected
@@ -210,16 +225,6 @@ pub(super) async fn publish(
     if expected_generation as u64 != binding.assignment_generation {
         return Err(refused("assignment generation changed"));
     }
-    if let Some(replacement) = &built.decision.inputs.replacement {
-        super::super::policy_retry::fence(
-            &mut tx,
-            built.spec.task.task_id,
-            replacement.predecessor_attempt_id,
-            binding.assignment_generation,
-            built.policy_retry_pin.as_ref(),
-        )
-        .await?;
-    }
     let m = &built.state.offer.manifest;
     let (project, workspace, task) = (
         m.bindings.project_id,
@@ -244,6 +249,19 @@ pub(super) async fn publish(
     }
     if scope.evidence != built.workspace.evidence {
         return Ok(Outcome::TaskBlocked(crate::task_workspace_resume::CHANGED));
+    }
+    #[cfg(feature = "project_environments")]
+    if built.workspace.hosted_postgres
+        && !crate::task_workspace_resume::hosted_template_ready(
+            &mut *tx,
+            node,
+            boot,
+            project,
+            &m.harness.environment,
+        )
+        .await?
+    {
+        return Ok(Outcome::HostedWorkspaceUnavailable);
     }
     // Confirmation can land during assembly. Fence it inside publication
     // before recording a task or slot claim.
@@ -315,7 +333,49 @@ pub(super) async fn publish(
         .bind(serde_json::to_value(source).map_err(|_|AppError::Internal)?)
         .bind(source.observed_at_ms as i64).bind(source.expires_at_ms as i64)
         .execute(&mut *tx).await.map_err(db)?;
-    sqlx::query("INSERT INTO profiled_launches(attempt_id,decision_id,source_observation_id,launch_binding,launch_manifest,manifest_digest,execution_spec,execution_spec_digest,graph_task_observation,source_binding,offer_expires_at_ms) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)").bind(binding.attempt_id).bind(built.decision.decision_id).bind(observation_id).bind(serde_json::to_value(binding).map_err(|_|AppError::Internal)?).bind(serde_json::to_value(&built.state.offer.manifest).map_err(|_|AppError::Internal)?).bind(binding.launch_manifest_digest.as_str()).bind(serde_json::to_value(&built.spec).map_err(|_|AppError::Internal)?).bind(binding.execution_spec_digest.as_str()).bind(original).bind(serde_json::to_value(&built.state.source).map_err(|_|AppError::Internal)?).bind(built.deadline as i64).execute(&mut *tx).await.map_err(db)?;
+    // Catalog 2.13.0 `attempt_input_revision`: what the task gave this attempt.
+    let tracked: bool =
+        sqlx::query_scalar("SELECT value::int >= $1 FROM meta WHERE key='state_format_version'")
+            .bind(aq_playbook_domain::delivery_input::INPUT_REVISION_FORMAT as i32)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db)?;
+    let input = if tracked {
+        let task_id = built.spec.task.task_id;
+        let root = (built.context["nodes"].as_array().into_iter().flatten())
+            .find(|n| n["id"] == task_id.to_string())
+            .ok_or_else(|| refused("root task missing from context"))?;
+        let blockers = aq_playbook_domain::delivery_input::blockers(&built.context, task_id);
+        let input = aq_playbook_domain::delivery_input::revision(&mut tx, task_id, root, &blockers);
+        Some(input.await.map_err(|_| AppError::Internal)?)
+    } else {
+        None
+    };
+    let columns = if tracked {
+        ",input_revision) VALUES("
+    } else {
+        ") VALUES("
+    };
+    let values = if tracked { ",$12)" } else { ")" };
+    let insert = format!(
+        "INSERT INTO profiled_launches(attempt_id,decision_id,source_observation_id,launch_binding,launch_manifest,manifest_digest,execution_spec,execution_spec_digest,graph_task_observation,source_binding,offer_expires_at_ms{columns}$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11{values}"
+    );
+    let mut launch = sqlx::query(&insert)
+        .bind(binding.attempt_id)
+        .bind(built.decision.decision_id)
+        .bind(observation_id)
+        .bind(serde_json::to_value(binding).map_err(|_| AppError::Internal)?)
+        .bind(serde_json::to_value(&built.state.offer.manifest).map_err(|_| AppError::Internal)?)
+        .bind(binding.launch_manifest_digest.as_str())
+        .bind(serde_json::to_value(&built.spec).map_err(|_| AppError::Internal)?)
+        .bind(binding.execution_spec_digest.as_str())
+        .bind(original)
+        .bind(serde_json::to_value(&built.state.source).map_err(|_| AppError::Internal)?)
+        .bind(built.deadline as i64);
+    if let Some(input) = input {
+        launch = launch.bind(input);
+    }
+    launch.execute(&mut *tx).await.map_err(db)?;
     let selection = built
         .decision
         .outcome

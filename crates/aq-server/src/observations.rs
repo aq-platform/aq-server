@@ -236,9 +236,14 @@ impl Enrollment<'_> {
         // Ended attempts' sources are released first and no longer count.
         let now = (state.clock)().timestamp_millis();
         let live = sources::in_use_after_release(tx, node, now, grace).await?;
-        limits
-            .admit_source(live, retained_bytes, bytes)
-            .map_err(Error::Limit)?;
+        if limits.admit_source(live, retained_bytes, bytes).is_err() {
+            let released = aq_row_retention::observation_quota::released(tx, node).await?;
+            let used_bytes = (retained_bytes - released.bytes).max(0);
+            if let Err(reason) = limits.admit_source(live, used_bytes, bytes) {
+                state.store.admission.observation_quota_refused(node);
+                return Err(Error::Limit(reason));
+            }
+        }
         Ok(bytes)
     }
 
@@ -525,7 +530,14 @@ async fn ingest_subject(
         retained,
         retention_enabled,
     };
-    let reply = commit.persist(&mut tx, row).await?;
+    let reply = commit.persist(&mut tx, row).await;
+    if matches!(reply, Err(Error::Limit(_))) {
+        state
+            .store
+            .admission
+            .observation_quota_refused(authenticated_node);
+    }
+    let reply = reply?;
     tx.commit().await?;
     Ok(reply)
 }
@@ -594,14 +606,7 @@ impl BatchCommit<'_> {
             events: row.get("event_count"),
             bytes: row.get("retained_bytes"),
         };
-        quota::admit(
-            tx,
-            authenticated_node,
-            used,
-            (events.len(), retained),
-            recorded_at,
-        )
-        .await?;
+        quota::admit(tx, authenticated_node, used, events, retained, recorded_at).await?;
         projections.persist(tx, recorded_at, events).await?;
         sqlx::query("INSERT INTO observation_packets(node_id,message_id,body_digest,receipt,refused) VALUES($1,$2,$3,$4,$5)").bind(authenticated_node).bind(packet.body.message_id).bind(packet.body_digest.as_str()).bind(value(&receipt)?).bind(refused_value).execute(&mut **tx).await?;
         if retention_enabled {

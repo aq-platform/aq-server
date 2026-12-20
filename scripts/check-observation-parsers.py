@@ -9,19 +9,22 @@ enrolled source's records only when its accounting catalog
 otherwise it records a terminal `parser` refusal and drops the source's
 records, and the session looks silent.
 
-  check-observation-parsers.py check --config VAULT/config.toml
+  check-observation-parsers.py --config VAULT/config.toml check
       Compare the immutable worker release selected for deployment (the
       digest-pinned source archive named by vendor/worker-candidate.json, or
-      --manifest) with the effective server catalog, for the claude and codex
-      harnesses. Exit 0 only when every harness's parser is authorized.
+      --manifest) with the configured Codex and Claude sources and any
+      Google/Antigravity or Ollama/OpenCode sources. For the effective runtime
+      catalog, use check --catalog FILE with only the observation_catalog
+      object from GET /api/intelligence/registry. This checks parser authority
+      only. Collection and accepted usage require separate verification.
 
-  check-observation-parsers.py authorize --config ... --qualification FILE
+  check-observation-parsers.py --config ... authorize --qualification FILE
       Given an owner's qualification record of the release's parser against
       the selected real CLI (its own transcript, model attribution, counter
       semantics, missing values), print the versioned catalog change and its
       rollback. Existing parser entries are kept; nothing is written.
 
-  check-observation-parsers.py verify-fresh --config ... --harness codex \
+  check-observation-parsers.py --config ... verify-fresh --harness codex \
       --after-ms MS --events PAGE.json [--events ...]
       After the change and a restart, check `session.events` pages of a fresh
       end-to-end attempt: accepted events under the release's parser, with
@@ -48,6 +51,9 @@ ENGINE = "crates/aq-observation-engine/"
 HARNESS_CATALOG = "crates/aq-harness-catalog/harness-catalog.json"
 PROVIDERS = {"claude": "anthropic", "codex": "openai"}
 HARNESSES = tuple(PROVIDERS)
+# Only the original two formats have qualification checks for real CLI
+# transcripts. Never route the new diagnostic pairs through those checks.
+CHECK_PROVIDERS = {**PROVIDERS, "antigravity": "google", "opencode": "ollama"}
 # Bounds: these are deploy inputs, not data to stream.
 MAX_ARCHIVE = 128 << 20
 MAX_MEMBER = 1 << 20
@@ -187,7 +193,7 @@ def catalog(config_path):
 
 
 def source_for(sources, harness):
-    provider = PROVIDERS[harness]
+    provider = CHECK_PROVIDERS[harness]
     found = [s for s in sources if (s.get("provider"), s.get("harness")) == (provider, harness)]
     if len(found) > 1:
         raise ValueError(f"the catalog has {len(found)} sources for {provider}/{harness}")
@@ -208,11 +214,20 @@ def compare(worker, source):
 
 def check(args):
     rel = release(args.manifest)
-    sources, selected = catalog(args.config)
+    if args.catalog:
+        obj = json.loads(bounded_read(args.catalog, MAX_CONFIG, "runtime observation catalog"))
+        if not isinstance(obj, dict) or not isinstance(obj.get("sources"), list) \
+                or obj.keys() - {"sources", "warnings"}:
+            raise ValueError("provide the observation_catalog object alone")
+        sources, selected = obj["sources"], {}
+    else:
+        sources, selected = catalog(args.config)
     report = {"worker_release": {k: rel[k] for k in ("source_revision", "version", "archive_sha256")},
               "fixture_provenance": rel["fixture_provenance"], "harnesses": {}}
     ok = True
-    for harness in args.harness or HARNESSES:
+    defaults = [h for h in CHECK_PROVIDERS
+                if h in PROVIDERS or h in selected or source_for(sources, h) is not None]
+    for harness in args.harness or defaults:
         if harness not in rel["parsers"]:
             raise ValueError(f"the worker release has no parser for harness {harness}")
         worker = rel["parsers"][harness]["parser"]
@@ -224,14 +239,16 @@ def check(args):
             "status": status,
             "worker_parser": as_ref(worker),
             "catalog_parsers": [as_ref(p) for p, _ in listed],
-            "provider": PROVIDERS[harness],
+            "provider": CHECK_PROVIDERS[harness],
             "selected_cli_versions": sorted(selected.get(harness, ())),
         }
         if status == "parser_drift":
-            entry["consequence"] = (f"the server refuses every {harness} source with reason parser: no accepted "
-                                    "events, no usage, stall detection blind")
+            entry["consequence"] = (f"the server refuses {harness} events under this reference "
+                                    "with reason parser, including usage and progress")
             if same_name:
                 entry["drift"] = f"same parser id and version, different digest ({worker[2][:16]} vs {same_name[0][2][:16]})"
+            elif versions := sorted({p[1] for p, _ in listed if p[0] == worker[0]}):
+                entry["drift"] = f"same parser id, worker version {worker[1]}, catalog versions {', '.join(versions)}"
         if status == "no_source":
             entry["consequence"] = "the offer carries no observation source for this provider and harness"
         report["harnesses"][harness] = entry
@@ -243,24 +260,78 @@ def check(args):
 # ------------------------------------------------------------ qualification
 
 
-def transcript_facts(harness, data):
+def codex_sample(row):
+    if not isinstance(row, dict):
+        raise Refused("missing Codex call counters")
+    fields = ("input_tokens", "output_tokens", "cached_input_tokens", "cache_write_input_tokens",
+              "reasoning_output_tokens", "total_tokens")
+    sample = tuple(row.get(key) for key in fields)
+    if any(type(v) is not int or not 0 <= v < 2**64 for v in sample):
+        raise Refused("invalid Codex call counters")
+    inputs, outputs, cached, _, reasoning, total = sample
+    if not total or inputs + outputs != total or cached > inputs or reasoning > outputs:
+        raise Refused("inconsistent Codex call categories")
+    return sample
+
+
+def codex_call(info, previous):
+    """Match the native-message-call parser, including quota-only repeats."""
+    if not isinstance(info, dict):
+        raise Refused("invalid Codex token count")
+    total = codex_sample(info.get("total_token_usage"))
+    if total == previous:
+        return previous
+    last = codex_sample(info.get("last_token_usage"))
+    expected = last if previous is None else tuple(a + b for a, b in zip(previous, last))
+    if info.get("last_usage_includes_reasoning") is not True or expected != total:
+        raise Refused("Codex last call does not prove the cumulative change")
+    return total
+
+
+def transcript_facts(harness, data, counter_basis=None):
     """CLI versions, models and counter evidence the selected CLI itself wrote."""
     versions, models, cumulative, usage = set(), set(), 0, 0
+    per_call = harness == "codex" and counter_basis == "native_message_call"
+    previous = None
     for line in data.decode().splitlines():
         if not line.strip():
             continue
         row = json.loads(line)
         if not isinstance(row, dict):
+            if per_call:
+                raise Refused("invalid Codex row")
             continue
         payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
         if harness == "codex":
+            if per_call:
+                if row.get("type") == "session_meta":
+                    key = payload.get("id")
+                    if versions or not isinstance(key, str) or not key.strip() \
+                            or not isinstance(payload.get("cli_version"), str) or not payload["cli_version"] \
+                            or any(payload.get(k) is not None for k in ("forked_from_id", "forked_from")):
+                        raise Refused("a single non-forked Codex session is required")
+                elif not versions:
+                    raise Refused("missing Codex session metadata")
             if row.get("type") == "session_meta" and payload.get("cli_version"):
                 versions.add(payload["cli_version"])
-            if row.get("type") == "turn_context" and payload.get("model"):
-                models.add(payload["model"])
-            info = payload.get("info") if isinstance(payload.get("info"), dict) else {}
-            if row.get("type") == "event_msg" and payload.get("type") == "token_count" and info.get("total_token_usage"):
-                cumulative += 1
+            if row.get("type") == "turn_context" and payload.get("model") is not None:
+                model = payload["model"]
+                if per_call and (not isinstance(model, str) or not model.strip() or models and model not in models):
+                    raise Refused("a single Codex model is required")
+                if model:
+                    models.add(model)
+            if row.get("type") == "event_msg" and payload.get("type") == "token_count":
+                info = payload.get("info")
+                if info is None:
+                    continue
+                if per_call:
+                    if not models:
+                        raise Refused("unattributed Codex call")
+                    current = codex_call(info, previous)
+                    usage += current != previous
+                    previous = current
+                if isinstance(info, dict) and isinstance(info.get("total_token_usage"), dict) and info["total_token_usage"]:
+                    cumulative += 1
         else:
             if row.get("version"):
                 versions.add(row["version"])
@@ -275,6 +346,8 @@ def qualify(record, rel, selected, record_dir):
     """Refuse unless the record qualifies exactly this release's parser
     against the selected real CLI. Returns the record's harness."""
     harness = record.get("harness")
+    if harness not in HARNESSES:
+        raise Refused("only Claude and Codex have supported CLI qualification checks")
     if record.get("schema_version") != 1 or harness not in rel["parsers"]:
         raise Refused("qualification record must be schema_version 1 for a harness of the release")
     cap = rel["parsers"][harness]
@@ -295,7 +368,9 @@ def qualify(record, rel, selected, record_dir):
     data = bounded_read(path, MAX_TRANSCRIPT, "CLI transcript")
     if sha256(data) != transcript.get("sha256"):
         raise Refused("the CLI transcript does not match the record's digest")
-    facts = transcript_facts(harness, data)
+    if cap["counter_basis"] not in WIRE_BASIS:
+        raise Refused("unsupported parser counter basis")
+    facts = transcript_facts(harness, data, cap["counter_basis"])
     if facts["cli_versions"] != {cli["version"]}:
         raise Refused(f"the transcript was written by CLI {sorted(facts['cli_versions'])}, not the selected "
                       f"{cli['version']}: a synthetic or other-version fixture does not qualify")
@@ -414,6 +489,8 @@ def verify_fresh(args):
                 continue
             fresh += 1
             kind = body["kind"]
+            if kind.get("kind") == "gap":
+                problems.append("fresh observations include a source gap")
             if kind.get("kind") != "usage":
                 continue
             usage += 1
@@ -446,10 +523,11 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST,
                         help="worker release manifest; its archive sits next to it (default: the pinned candidate)")
-    parser.add_argument("--config", type=Path, required=True, help="the server's effective config.toml")
+    parser.add_argument("--config", type=Path, help="the server's config.toml")
     sub = parser.add_subparsers(dest="command", required=True)
     c = sub.add_parser("check")
-    c.add_argument("--harness", action="append", choices=HARNESSES)
+    c.add_argument("--harness", action="append", choices=tuple(CHECK_PROVIDERS))
+    c.add_argument("--catalog", type=Path, help="effective observation_catalog JSON instead of --config")
     a = sub.add_parser("authorize")
     a.add_argument("--qualification", type=Path, required=True)
     v = sub.add_parser("verify-fresh")
@@ -457,6 +535,8 @@ def main(argv=None):
     v.add_argument("--after-ms", type=int, required=True, help="when the changed catalog took effect")
     v.add_argument("--events", type=Path, action="append", required=True, help="a session.events page (JSON)")
     args = parser.parse_args(argv)
+    if bool(args.config) == bool(getattr(args, "catalog", None)):
+        parser.error("supply --config or use check --catalog")
     run = {"check": check, "authorize": authorize, "verify-fresh": verify_fresh}[args.command]
     try:
         return run(args)

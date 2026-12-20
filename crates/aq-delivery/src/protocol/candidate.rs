@@ -57,6 +57,20 @@ impl WireResult for CandidateResult {
         if !self.matches_request(context, operation, params) || !self.valid_paths() {
             return false;
         }
+        // A pin-update candidate echoes exactly the frozen transition; an
+        // ordinary one carries none.
+        let requested = params
+            .get("pin_update")
+            .filter(|v| !v.is_null())
+            .map(|v| serde_json::from_value::<PinUpdate>(v.clone()));
+        let echoed = match (requested, &self.pin_update) {
+            (None, None) => true,
+            (Some(Ok(requested)), Some(echoed)) => requested == *echoed,
+            _ => operation != "candidate.create" && self.pin_update.is_some(),
+        };
+        if !echoed {
+            return false;
+        }
         match self.state {
             CandidateState::Ready => self.ready(),
             CandidateState::Conflicted => self.conflicted(operation, params),

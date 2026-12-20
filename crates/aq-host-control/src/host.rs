@@ -2,11 +2,13 @@
 //!
 //! Each command is an argument vector from the host file (no shell). It runs
 //! with these variables, which carry values the server has already validated:
-//! `AQ_HOST_OPERATION_ID`, `AQ_HOST_KIND`, `AQ_HOST_COMMIT` and
-//! `AQ_HOST_PREVIOUS_COMMIT` (empty when not known).
+//! `AQ_HOST_OPERATION_ID`, `AQ_HOST_KIND`, `AQ_HOST_COMMIT`,
+//! `AQ_HOST_PREVIOUS_COMMIT` (empty when not known) and `AQ_HOST_STEP` (the
+//! step; for `logs`, the step that failed).
 use crate::executor::Steps;
 use crate::output::{self, Tail};
-use crate::protocol::Request;
+use crate::protocol::{Mark, PROGRESS_SCHEMA, Progress, Request};
+use crate::spool::Spool;
 use async_trait::async_trait;
 use serde::Deserialize;
 use std::{path::PathBuf, process::ExitStatus, sync::Mutex, time::Duration};
@@ -66,6 +68,15 @@ pub struct HostConfig {
     /// Restores `AQ_HOST_PREVIOUS_COMMIT` (or the build before the last
     /// activation) and restarts the service.
     pub rollback: Option<Vec<String>>,
+    /// Prints, for the receipt, what the host knows about the failed
+    /// `AQ_HOST_STEP` (a probe result, the tail of a log the step keeps, the
+    /// server's log after a failed health check). Optional.
+    pub logs: Option<Vec<String>>,
+    /// Opt in to creating private repositories through the host GitHub CLI,
+    /// exclusively under this organization. Separate from the host shell.
+    pub private_repository_owner: Option<String>,
+    /// Optional local socket for the separately isolated host shell.
+    pub exec: Option<crate::exec::Config>,
 }
 fn five() -> u64 {
     5
@@ -83,6 +94,7 @@ impl HostConfig {
             ("activate", &config.activate),
             ("restart", &config.restart),
             ("rollback", &config.rollback),
+            ("logs", &config.logs),
         ] {
             if command
                 .as_ref()
@@ -121,16 +133,15 @@ impl CommandHost {
         })
     }
 
-    async fn run(
+    /// Runs `argv` to its end or the time limit: how it ended when it did not
+    /// succeed, and the tails of its stderr and stdout. Err when it cannot start.
+    async fn capture(
         &self,
-        name: &str,
-        command: &Option<Vec<String>>,
+        argv: &[String],
         request: &Request,
         commit: Option<&str>,
-    ) -> Result<(), String> {
-        let Some(argv) = command else {
-            return Err(format!("the host file configures no {name} command"));
-        };
+        step: &str,
+    ) -> Result<(Option<String>, Tail, Tail), String> {
         let mut child = Command::new(&argv[0]);
         child
             .args(&argv[1..])
@@ -141,6 +152,7 @@ impl CommandHost {
                 "AQ_HOST_PREVIOUS_COMMIT",
                 request.previous_commit.as_deref().unwrap_or_default(),
             )
+            .env("AQ_HOST_STEP", step)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -149,7 +161,7 @@ impl CommandHost {
         child.process_group(0);
         let mut child = child
             .spawn()
-            .map_err(|e| format!("{name}: cannot start `{}`: {e}", argv[0]))?;
+            .map_err(|e| format!("cannot start `{}`: {e}", argv[0]))?;
         #[cfg(unix)]
         let group = child.id().map(|id| nix::unistd::Pid::from_raw(id as i32));
         let stdout = child.stdout.take().expect("piped stdout");
@@ -168,36 +180,66 @@ impl CommandHost {
                     let _ = nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGKILL);
                 }
                 let _ = child.kill().await;
-                format!("no answer in {} s, stopped", limit.as_secs())
+                Some(format!("no answer in {} s, stopped", limit.as_secs()))
             }
-            Ok(Err(e)) => format!("cannot wait for the command: {e}"),
-            Ok(Ok(status)) if status.success() => return Ok(()),
-            Ok(Ok(status)) => ended(status),
+            Ok(Err(e)) => Some(format!("cannot wait for the command: {e}")),
+            Ok(Ok(status)) if status.success() => None,
+            Ok(Ok(status)) => Some(ended(status)),
         };
-        let detail = output::failure(
-            name,
-            argv,
-            &ending,
-            &err.into_inner().unwrap_or_else(|e| e.into_inner()),
-            &out.into_inner().unwrap_or_else(|e| e.into_inner()),
-            &self.secrets,
-        );
+        let tail = |t: Mutex<Tail>| t.into_inner().unwrap_or_else(|e| e.into_inner());
+        Ok((ending, tail(err), tail(out)))
+    }
+
+    async fn run(
+        &self,
+        name: &str,
+        command: &Option<Vec<String>>,
+        request: &Request,
+        commit: Option<&str>,
+    ) -> Result<(), String> {
+        let Some(argv) = command else {
+            return Err(format!("the host file configures no {name} command"));
+        };
+        let (ending, err, out) = match self.capture(argv, request, commit, name).await {
+            Ok(captured) => captured,
+            // Not started: no exit code and no output, so say so with the argv.
+            Err(e) => (
+                Some(format!("{e} (exit code unavailable)")),
+                Tail::default(),
+                Tail::default(),
+            ),
+        };
+        let Some(ending) = ending else { return Ok(()) };
+        let logs = self.logs(request, name).await;
+        let detail = output::failure(name, argv, &ending, &err, &out, &logs, &self.secrets);
         tracing::warn!(operation = %request.operation_id, step = name, %detail, "host command failed");
         Err(detail)
     }
 
-    /// One readiness probe: `database` is `ok`, and the build is `expect` when named.
-    pub async fn probe(&self, expect: Option<&str>) -> bool {
-        let Ok(response) = self.http.get(&self.config.health_url).send().await else {
-            return false;
-        };
-        if !response.status().is_success() {
-            return false;
+    /// One readiness probe: `database` is `ok`, and the build is `expect` when
+    /// named. Otherwise what it saw.
+    pub async fn probe(&self, expect: Option<&str>) -> Result<(), String> {
+        let url = &self.config.health_url;
+        let response = self.http.get(url).send().await.map_err(|e| {
+            // reqwest's own text omits the cause, such as "Connection refused".
+            let mut text = e.to_string();
+            let mut cause = std::error::Error::source(&e);
+            while let Some(c) = cause {
+                text = format!("{text}: {c}");
+                cause = c.source();
+            }
+            format!("GET {url}: {text}")
+        })?;
+        let status = response.status();
+        let body: serde_json::Value = response.json().await.unwrap_or_default();
+        let (database, revision) = (&body["database"], &body["source_revision"]);
+        if status.is_success() && database == "ok" && expect.is_none_or(|c| revision == c) {
+            return Ok(());
         }
-        let Ok(body) = response.json::<serde_json::Value>().await else {
-            return false;
-        };
-        body["database"] == "ok" && expect.is_none_or(|commit| body["source_revision"] == commit)
+        let expected = expect.map_or(String::new(), |c| format!(" (expected {c})"));
+        Err(format!(
+            "GET {url}: HTTP {status}, database {database}, source_revision {revision}{expected}"
+        ))
     }
 }
 
@@ -229,17 +271,47 @@ impl Steps for CommandHost {
         self.run("rollback", &self.config.rollback, request, previous)
             .await
     }
-    async fn healthy(&self, expect: Option<&str>, timeout: Duration) -> bool {
+    async fn healthy(&self, expect: Option<&str>, timeout: Duration) -> Result<(), String> {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            if self.probe(expect).await {
-                return true;
-            }
+            let seen = match self.probe(expect).await {
+                Ok(()) => return Ok(()),
+                Err(seen) => seen,
+            };
             if tokio::time::Instant::now() >= deadline {
-                return false;
+                return Err(output::redact(&seen, &self.secrets));
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
+    }
+    fn progress(&self, request: &Request, phases: &[Mark]) {
+        let progress = Progress {
+            schema: PROGRESS_SCHEMA.into(),
+            operation_id: request.operation_id,
+            phases: phases.to_vec(),
+        };
+        if let Err(error) = Spool::new(&self.config.spool_dir).write_progress(&progress) {
+            tracing::warn!(operation = %request.operation_id, %error, "cannot write the progress");
+        }
+    }
+    async fn logs(&self, request: &Request, step: &str) -> String {
+        let Some(argv) = &self.config.logs else {
+            return String::new();
+        };
+        let text = match self
+            .capture(argv, request, request.commit.as_deref(), step)
+            .await
+        {
+            Ok((ending, err, out)) => {
+                let mut text = format!("{}\n{}", out.text().trim(), err.text().trim());
+                if let Some(ending) = ending {
+                    text.push_str(&format!("\n(the logs command failed: {ending})"));
+                }
+                text
+            }
+            Err(e) => format!("(the logs command failed: {e})"),
+        };
+        output::redact(text.trim(), &self.secrets)
     }
 }
 
@@ -247,6 +319,7 @@ impl Steps for CommandHost {
 mod tests {
     use super::*;
     use crate::protocol::{Kind, REQUEST_SCHEMA};
+    use std::path::Path;
     use uuid::Uuid;
 
     fn request() -> Request {
@@ -262,9 +335,15 @@ mod tests {
             reason: String::new(),
         }
     }
+    /// A host whose spool cannot be created: progress is not written.
     fn host(extra: &str) -> CommandHost {
-        let text =
-            format!("spool_dir = \"/tmp/x\"\nhealth_url = \"http://127.0.0.1:9/readyz\"\n{extra}");
+        host_at(Path::new("/nonexistent/aq-host-control-test"), extra)
+    }
+    fn host_at(spool: &Path, extra: &str) -> CommandHost {
+        let text = format!(
+            "spool_dir = {:?}\nhealth_url = \"http://127.0.0.1:9/readyz\"\n{extra}",
+            spool.display().to_string()
+        );
         CommandHost::new(HostConfig::from_toml(&text).unwrap()).unwrap()
     }
 
@@ -359,10 +438,40 @@ mod tests {
         let silent = host("build=['sh','-c','exit 1']");
         let receipt = execute(&silent, &request(), &|| 0).await;
         assert_eq!(receipt.error, Some(ErrorCode::BuildFailed));
+        assert!(receipt.well_formed());
+        spool.write_receipt(&receipt).unwrap();
+        let persisted = spool.receipt(req.operation_id).unwrap().unwrap();
+        let settlement = from_receipt(req.kind, req.commit.as_deref(), &persisted);
+        assert_eq!(settlement.state, State::Failed);
+        assert_eq!(settlement.error, Some(ErrorCode::BuildFailed));
         assert_eq!(
-            receipt.detail,
+            settlement.detail,
             "build: `sh -c exit 1` failed: exit code 1; it wrote nothing to stdout or stderr (the build command must print why it failed)"
         );
+    }
+
+    #[tokio::test]
+    async fn a_build_that_cannot_start_records_redacted_argv_and_no_exit_code() {
+        use crate::executor::execute;
+        use crate::protocol::ErrorCode;
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing-build");
+        let secret = ["private", "argument"].concat();
+        let h = host(&format!(
+            "build=['{}','--password={secret}','prepare']",
+            missing.display()
+        ));
+        let receipt = execute(&h, &request(), &|| 0).await;
+        assert_eq!(receipt.error, Some(ErrorCode::BuildFailed));
+        assert!(receipt.well_formed());
+        assert!(receipt.detail.contains("--password=[redacted] prepare"));
+        assert!(
+            receipt.detail.contains("failed: cannot start `")
+                && receipt.detail.contains("(exit code unavailable)"),
+            "{}",
+            receipt.detail
+        );
+        assert!(!receipt.detail.contains(&secret));
     }
 
     #[tokio::test]
@@ -390,7 +499,68 @@ mod tests {
     #[tokio::test]
     async fn an_unreachable_server_is_not_healthy() {
         let h = host("");
-        assert!(!h.probe(None).await);
-        assert!(!h.healthy(None, Duration::ZERO).await);
+        let seen = h.probe(None).await.unwrap_err();
+        assert!(
+            seen.starts_with("GET http://127.0.0.1:9/readyz: "),
+            "{seen}"
+        );
+        assert!(h.healthy(None, Duration::ZERO).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_failed_health_check_keeps_the_probe_and_the_host_logs_and_reports_progress() {
+        use crate::executor::execute;
+        use crate::protocol::{ErrorCode, Phase};
+        let dir = tempfile::tempdir().unwrap();
+        let secret = ["hunter", "2", "hunter", "2"].concat();
+        let logs = format!(
+            "echo step=$AQ_HOST_STEP commit=$AQ_HOST_COMMIT; echo canary: no credits API_TOKEN={secret} >&2"
+        );
+        let h = host_at(
+            dir.path(),
+            &format!(
+                "build=['true']\nactivate=['true']\nrollback=['true']\nlogs=['sh','-c','{logs}']"
+            ),
+        );
+        let mut req = request();
+        req.health_timeout_secs = 0;
+        let receipt = execute(&h, &req, &|| 0).await;
+        assert_eq!(receipt.error, Some(ErrorCode::RollbackFailed));
+        let detail = &receipt.detail;
+        let commit = "a".repeat(40);
+        assert!(
+            detail.starts_with(&format!(
+                "the rollback did not restore a healthy server; the server was not healthy as {commit} within 0 s; last probe: GET http://127.0.0.1:9/readyz: "
+            )),
+            "{detail}"
+        );
+        assert!(
+            detail.ends_with(&format!(
+                "--- host logs (last lines) ---\nstep=health commit={commit}\ncanary: no credits API_TOKEN=[redacted]"
+            )),
+            "{detail}"
+        );
+        let progress = Spool::new(dir.path())
+            .progress(req.operation_id)
+            .unwrap()
+            .unwrap();
+        let phases: Vec<Phase> = progress.phases.iter().map(|m| m.phase).collect();
+        use Phase::*;
+        assert_eq!(phases, [Build, Migrate, Activate, Health, Rollback, Health]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_command_ends_with_the_host_logs_for_its_step() {
+        let h = host(
+            "activate=['sh','-c','echo Supervisor rollout exited 1 >&2; exit 1']\nlogs=['sh','-c','echo scope probe for $AQ_HOST_STEP: cursor_advanced=false']",
+        );
+        let error = h.activate(&request(), &"a".repeat(40)).await.unwrap_err();
+        assert!(
+            error.contains("--- stderr (last lines) ---\nSupervisor rollout exited 1")
+                && error.ends_with(
+                    "--- host logs (last lines) ---\nscope probe for activate: cursor_advanced=false"
+                ),
+            "{error}"
+        );
     }
 }

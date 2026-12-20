@@ -33,8 +33,22 @@ startup, such as provider credentials.
 `server.status` (`GET /api/status`) reports, under `control`: `boot_id` and
 `booted_at_ms` (new after a restart), `deployed_commit`, `source_revision` (the
 running build's own revision), whether `[host_control]` is configured, the two
-Settings, and the open and last operation. `GET /api/server/operations` lists
-the audit log.
+Settings, and the open and last operation. For the owner each operation is the
+whole row, with its `reason` and `detail`; a viewer sees it without the
+reason, requester or detail. `GET /api/server/operations` lists the audit log.
+
+Each operation has `progress`: the phases the host has started, oldest first,
+as `[{"phase": "build", "at_ms": ...}, ...]`. A deploy goes `build`,
+`migrate`, `activate`, `health`, and after a failure `rollback`, `health`; a
+restart goes `restart`, `health`. The host writes them to
+`<spool>/progress/<operation_id>.json` as each starts, and the server copies
+them to the open operation every few seconds, so an operation that stays
+`requested` for a long time shows the step it is in.
+
+`server.deployment` (`/v1/agent/server/deployment`) is the same block as a
+viewer sees it, for any task agent and with no grant: the deployed commit,
+`source_revision`, and the open and last operation's state, typed error and
+progress. It never shows a reason or detail.
 
 ## Settings (owner)
 
@@ -59,7 +73,8 @@ A command is refused (HTTP status, `error` in the body) when:
 | `in_progress` | 409 | another restart or deploy has no outcome yet (one at a time, enforced by a unique index) |
 | `cooling_down` | 409 | inside the cool-down; `retry_after_ms` says how long |
 | `invalid_commit` | 400 | not a full 40-digit lowercase commit |
-| `not_on_main` | 403 | not an ancestor of `main_ref` (default `origin/main`) in `repository` |
+| `not_on_main` | 403 | the commit is outside the history of the freshly fetched branch (default `origin/main`) |
+| `fetch_failed` | 503 | Git could not refresh the deploy branch from `origin` |
 | `host_unavailable` | 503 | the spool is not writable |
 
 Every call is a row in `server_operations`: who (`requested_by`, and
@@ -92,18 +107,20 @@ the owner chat.
    ```toml
    [host_control]
    spool_dir  = "/var/lib/aq/host-control"   # absolute; the server writes requests/, reads receipts/
-   repository = "/srv/aq/aq-server.git"      # a checkout the server can read; for the main-ancestry check
+   repository = "/srv/aq/aq-server.git"      # a checkout the server can fetch into
    # main_ref = "origin/main"                # default
-   # fetch    = true                         # git fetch origin before the check (default)
    ```
 
-   In a container, mount `spool_dir` into the server and mount a git checkout
-   (or a bare mirror kept fetched) at `repository`.
+   In a container, mount the spool at `spool_dir` and a writable Git checkout
+   or bare mirror at `repository`. Configure `origin` to point to the forge.
+   The server fetches the branch named by `main_ref` before each ancestry
+   check, even when an older config file sets `fetch = false`.
 
 2. **Host file** for `aq-host-control` (see `deploy/host-control.example.toml`).
    Each command is an argument vector, run without a shell, with
-   `AQ_HOST_OPERATION_ID`, `AQ_HOST_KIND`, `AQ_HOST_COMMIT` and
-   `AQ_HOST_PREVIOUS_COMMIT` (empty when unknown) in its environment:
+   `AQ_HOST_OPERATION_ID`, `AQ_HOST_KIND`, `AQ_HOST_COMMIT`,
+   `AQ_HOST_PREVIOUS_COMMIT` (empty when unknown) and `AQ_HOST_STEP` (the
+   step, or for `logs` the step that failed) in its environment:
 
    | Command | Must |
    | --- | --- |
@@ -112,6 +129,7 @@ the owner chat.
    | `activate` | make `AQ_HOST_COMMIT` the build the service runs and restart the service; return only after the old process stopped |
    | `restart` | restart the service on the build it runs; return only after the old process stopped |
    | `rollback` | make `AQ_HOST_PREVIOUS_COMMIT` (or the build before the last activation) the running build and restart |
+   | `logs` | optional; print what the host knows about the failed `AQ_HOST_STEP`: for `activate`, the result of any probe the step ran and the tail of the log it keeps; for `health`, the tail of the server's own log. It runs after a step fails and after a failed health check, before the rollback |
 
    When a command fails or runs past `command_timeout_secs`, the receipt's
    `detail` (and so the operation, the owner notice and the server log) says
@@ -127,6 +145,20 @@ the owner chat.
    output, print a line naming each stage before it runs (for example
    `stage: pull release`, `stage: docker build`, `stage: migration check`,
    `stage: image tag`), and print why it exits non-zero.
+
+   **A rollout script must put its failing probe and log tail in the
+   receipt.** A step that sends a sub-command's output to a file (a supervisor
+   rollout writing `fleet-activation.log`) leaves only its own exit in the
+   tails above. Either print the probe result and the last lines of that log
+   to stderr before exiting non-zero, or configure `logs` to print them. The
+   `logs` output is redacted the same way, kept after the stderr and stdout
+   tails under `--- host logs (last lines) ---`, and given up to half of the
+   2048 bytes.
+
+   A failed health check's detail names what was expected, the last probe
+   (`GET <health_url>:` and the connection error, or the HTTP status and the
+   `database` and `source_revision` it answered), then the `logs` output for
+   `health`.
 
    `health_url` is the server's loopback `/readyz` as the host reaches it. The
    host waits for `database: ok` and, for a deploy, `source_revision` equal to
@@ -144,6 +176,39 @@ the owner chat.
 
 If the host stops between claiming a request and writing its receipt, the next
 start writes a failed receipt for it rather than running it again.
+
+### Diagnosing `build: exit status: 1: ` with an empty tail
+
+The four reported operations `be2c7732`, `31c3e61e`, `5b0e9a1c` and
+`cb90de48` used this older diagnostic format. The current `CommandHost::run`
+in `crates/aq-host-control/src/host.rs` uses `output::failure`, which names
+the argv and exit code and explicitly explains silent output. `execute`
+copies that error into the receipt; `settle::from_receipt` preserves it as
+the deploy operation detail. Updating the server image alone does not update
+the separately installed host daemon. The observed format is evidence of
+an older daemon or a different host-side adapter, not evidence that the
+current settlement path dropped the output.
+
+`aq-host-build` is an operator-installed command, not a script shipped in
+this repository. The empty historical detail cannot establish which build
+stage failed. `AQ_HOST_COMMIT` is passed explicitly by the current daemon;
+the command environment test exercises it. Server `/readyz` checks the
+running server and database, and the combined database/driver check does not
+execute the host build wrapper. Passing those checks or protected release
+checks does not establish that the host can prepare a release.
+
+The host operator must install the updated `aq-host-control` binary and
+restart its service separately. Inspect the service's actual executable and
+configured build argv, then inspect the retained build logs for these
+operations. Make the build wrapper emit stage diagnostics and mirror any
+private log to stdout/stderr with credentials omitted. Check its prerequisites
+under the service's user and environment: the requested commit, release
+access, build directory permissions and required tools. Any host-managed
+combined readiness command must include that wrapper's non-mutating
+prerequisite checks and fail when they fail. No such wrapper or combined
+probe is available here to modify or verify. Do not infer the original
+build failure's cause from a silent exit, or retry a deploy as a diagnostic;
+the global supervisor owns deployment after merge.
 
 ## Release checks before a deploy (`server.release_checks`)
 
@@ -303,6 +368,9 @@ native-only composition are visible. Rehearse the existing preflight and
 rollback against the retained previous pair before promoting the change.
 
 ## Related
+
+[Global supervisor host execution](host-exec.md) documents the separate
+owner-enabled shell service and its kill switch.
 
 `docs/operations/automated-deploy.md` describes the aq timer that
 deploys `:main` images; use `aq-host-control` instead of, not alongside, such a

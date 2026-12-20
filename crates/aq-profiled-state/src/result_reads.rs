@@ -259,7 +259,7 @@ pub async fn head_report(conn: &mut PgConnection, attempt: Uuid) -> sqlx::Result
         .await
 }
 
-/// Lock the current report. After a platform continuation is settled, a
+/// Lock the current report. After a launch failure is settled, a
 /// different report can no longer own delivery for that attempt.
 pub async fn correction_head(
     db: &mut PgConnection,
@@ -269,7 +269,7 @@ pub async fn correction_head(
         "SELECT h.report_id, EXISTS(SELECT 1 FROM profiled_auto_settlements s \
          JOIN profiled_result_reports r USING(report_id) WHERE s.report_id=h.report_id \
          AND s.attempt_id=h.attempt_id AND s.disposition='rework_required' AND ",
-        aq_machine_control::platform_interruption_sql!("r.report_bytes"),
+        aq_machine_control::launch_failure_sql!("r"),
         ") FROM profiled_result_heads h WHERE h.attempt_id=$1 FOR UPDATE OF h",
     ))
     .bind(attempt)
@@ -331,7 +331,7 @@ pub async fn owner_settled(conn: &mut PgConnection, attempt: Uuid) -> sqlx::Resu
 }
 
 /// Reworked or Graph-version-conflicted attempts, results the delivery playbook held (their facts never release them, see
-/// `aq_delivery::git_grant::held_gate`) or verified platform interruptions awaiting settlement,
+/// `aq_delivery::git_grant::held_gate`) or launch failures awaiting settlement,
 /// in report order after `after`. The cursor carries no authority.
 pub async fn reworked_without_facts(
     pool: &sqlx::PgPool,
@@ -353,7 +353,7 @@ pub async fn reworked_without_facts(
                   AND EXISTS(SELECT 1 FROM delivery_decisions d WHERE d.result_id=r.report_id AND d.task_id=a.task_id \
                              AND d.decision='held' AND d.reason IN ('policy','returns_exhausted'))) \
               OR ((s.disposition IS NULL OR (s.disposition='held' AND s.operation_id IS NULL)) AND ",
-         aq_machine_control::platform_interruption_sql!("r.report_bytes"),
+         aq_machine_control::launch_failure_sql!("r"),
         " AND h.state->>'revoked'='false' AND h.state->>'cancellation_id' IS NULL)) \
           AND ($1::UUID IS NULL OR r.report_id>$1) ORDER BY r.report_id LIMIT $2",
     ))

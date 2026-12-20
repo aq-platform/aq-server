@@ -12,7 +12,8 @@ jsonb_build_object(
         OR EXISTS(SELECT 1 FROM task_offer_refusals r
             WHERE r.task_id=a.task_id AND r.owner_gate_decision IS NOT NULL)),
     'owner_decision', (
-        EXISTS(SELECT 1 FROM question_decisions q WHERE q.task_id=a.task_id AND q.state='pending')
+        EXISTS(SELECT 1 FROM question_decisions q WHERE q.task_id=a.task_id AND q.state='pending'
+            AND q.attempt_id IS NOT NULL)
         OR EXISTS(SELECT 1 FROM review_subjects r JOIN human_decision_requests d USING(subject_digest)
             WHERE r.task_id=a.task_id AND d.state='pending')
         OR EXISTS(SELECT 1 FROM owner_gate_decisions d

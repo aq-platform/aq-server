@@ -13,6 +13,8 @@ use serde_json::{Value, json};
 use std::path::Path;
 use uuid::Uuid;
 
+mod task_context;
+
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Delivery {
     sequence: u64,
@@ -20,6 +22,10 @@ pub(super) struct Delivery {
     inbox_cursor: i64,
     inputs: Vec<u64>,
     last_input: Option<u64>,
+    #[serde(default)]
+    last_event_input: Option<u64>,
+    #[serde(default)]
+    immediate_cursor: i64,
     #[serde(skip)]
     last_throttled: Option<Uuid>,
 }
@@ -59,8 +65,20 @@ impl Delivery {
     /// Whether the unread `mail` waits for the rate limit. One unthrottled
     /// message releases the batch; terminal bounds may deliver only a prefix.
     fn withheld(&mut self, limits: &SupervisorLimits, now: u64, mail: &[&SessionMail]) -> bool {
-        let throttled = self.throttled(limits, now);
+        let throttled = self.throttled(limits, now)
+            || self
+                .last_event_input
+                .is_some_and(|at| now.saturating_sub(at) < limits.event_wake_interval_ms);
         throttled && !mail.iter().copied().any(unthrottled)
+    }
+    fn record_events(&mut self, now: u64, page: &mail_inbox::Page) {
+        if page
+            .messages
+            .iter()
+            .any(|message| !immediate(message["sender"]["kind"] == "owner", &message["sender"]))
+        {
+            self.last_event_input = Some(now);
+        }
     }
     fn throttled(&mut self, limits: &SupervisorLimits, now: u64) -> bool {
         // An hour defines the rolling rate unit, not a configurable limit.
@@ -73,11 +91,15 @@ impl Delivery {
                 .is_some_and(|at| now.saturating_sub(at) < limits.digest_interval_ms)
     }
 }
-/// Owner mail and a central supervisor's reply are the people's and the
-/// escalation path's words: they are pasted at the next idle point, whatever
-/// the input rate. Only system mail and digests wait out the throttle.
+/// Owner mail and escalation replies are pasted at the next idle point,
+/// whatever the event interval or input rate.
 fn unthrottled(mail: &SessionMail) -> bool {
-    mail.owner || mail.sender["kind"] == "central_supervisor"
+    immediate(mail.owner, &mail.sender)
+}
+fn immediate(owner: bool, sender: &Value) -> bool {
+    owner
+        || sender["kind"] == "central_supervisor"
+        || (sender["kind"] == "system" && sender["component"] == "supervisor_question_answer")
 }
 // A canonical terminal line holds 4096 bytes including the newline.
 // tmux adds two six-byte bracketed-paste markers around the UTF-8 payload.
@@ -118,7 +140,7 @@ fn inline_input(conversation: Uuid, page: &mail_inbox::Page, budget: usize) -> S
             end = offset + c.len_utf8();
         }
         let complete = end == body.len();
-        json!({
+        let mut message = json!({
             "message_id": m["message_id"], "cursor": m["cursor"],
             "sender": m["sender"], "body": &body[..end],
             "attachments": m["attachments"].as_array().map(|items| items.iter().map(|a| json!({"id": a["id"]})).collect::<Vec<_>>()).unwrap_or_default(),
@@ -127,7 +149,11 @@ fn inline_input(conversation: Uuid, page: &mail_inbox::Page, budget: usize) -> S
                 json!({"recipient": aq_supervisor_control::wire::recipient(conversation),
                     "message_id": m["message_id"], "offset": end.to_string(), "max_bytes": 16384})
             }
-        })
+        });
+        if let Some(context) = m.get("task_context") {
+            message["task_context"] = context.clone();
+        }
+        message
     }).collect();
     let next = (page.owner_cursor as u128) << 64 | page.inbox_cursor as u128;
     let envelope = json!({"recipient": aq_supervisor_control::wire::recipient(conversation),
@@ -160,6 +186,20 @@ fn prepare_input(
             anyhow::ensure!(line.len() <= INLINE_BODY_BYTES, "inline input bound");
             return Ok(line);
         }
+        // Optional context must not evict mail already selected for this wake,
+        // especially an escalation reply that released the event batch.
+        if let Some(message) = page
+            .messages
+            .iter_mut()
+            .rev()
+            .find(|message| message.get("task_context").is_some())
+        {
+            message
+                .as_object_mut()
+                .context("mail message")?
+                .remove("task_context");
+            continue;
+        }
         page.messages.pop();
         page.has_more = true;
         page.owner_cursor = delivery.delivered_cursor;
@@ -180,6 +220,35 @@ pub(super) fn inbox(conversation: Uuid, after: u128) -> String {
         "message.inbox",
         serde_json::json!({"recipient":aq_supervisor_control::wire::recipient(conversation),"after":after.to_string(),"limit":32,"unread_only":true}),
     )
+}
+/// Preserve normal coalescing when replies fit in the event page. Otherwise
+/// deliver the urgent stream independently so a backlog cannot delay a reply.
+fn prioritize(ordinary: mail_inbox::Page, urgent: mail_inbox::Page) -> (mail_inbox::Page, bool) {
+    if urgent.messages.iter().any(|reply| {
+        !ordinary
+            .messages
+            .iter()
+            .any(|m| m["message_id"] == reply["message_id"])
+    }) {
+        (urgent, true)
+    } else {
+        (ordinary, false)
+    }
+}
+
+/// Silent notices stay unread and available to explicit inbox reads; only
+/// their delivery cursor advances, without terminal input or rate accounting.
+fn discard_delivered(page: &mut mail_inbox::Page, immediate_cursor: i64) {
+    page.messages.retain(|message| {
+        let sender = &message["sender"];
+        let already_delivered = sender["kind"] != "owner"
+            && immediate(false, sender)
+            && message["cursor"]
+                .as_str()
+                .and_then(|c| c.parse::<i64>().ok())
+                .is_some_and(|cursor| cursor <= immediate_cursor);
+        !(already_delivered || sender["kind"] == "system" && sender["component"] == "delivery_wait")
+    });
 }
 fn wake_cause(message: &Value) -> &'static str {
     let sender = &message["sender"];
@@ -220,7 +289,7 @@ impl Controller {
             return Ok(());
         }
         let mut tx = self.pool.begin().await?;
-        let mut page = mail_inbox::page(
+        let mut ordinary = mail_inbox::page(
             &mut tx,
             mail_inbox::Query {
                 conversation: state.conversation,
@@ -232,7 +301,29 @@ impl Controller {
             },
         )
         .await?;
+        // A reply may fit the database page but fall beyond the terminal's
+        // smaller input bound. Detect that backlog before choosing a stream.
+        discard_delivered(&mut ordinary, delivery.immediate_cursor);
+        prepare_input(state.conversation, &mut ordinary, &delivery)?;
+        let (mut page, immediate) = if ordinary.has_more {
+            let urgent = mail_inbox::immediate_page(
+                &mut tx,
+                mail_inbox::Query {
+                    conversation: state.conversation,
+                    owner_after: delivery.delivered_cursor,
+                    inbox_after: delivery.immediate_cursor.max(delivery.inbox_cursor),
+                    thread: None,
+                    limit: 32,
+                    unread_only: true,
+                },
+            )
+            .await?;
+            prioritize(ordinary, urgent)
+        } else {
+            (ordinary, false)
+        };
         tx.commit().await?;
+        discard_delivered(&mut page, delivery.immediate_cursor);
         let mail: Vec<_> = page
             .messages
             .iter()
@@ -248,6 +339,8 @@ impl Controller {
             .collect::<Result<_>>()?;
         let due: Vec<_> = mail.iter().collect();
         let Some(input) = due.first().map(|mail| mail.id) else {
+            delivery.delivered_cursor = page.owner_cursor;
+            delivery.inbox_cursor = page.inbox_cursor;
             delivery.save(&directory, None)?;
             self.delivery = Some(delivery);
             return Ok(());
@@ -266,6 +359,11 @@ impl Controller {
             self.delivery = Some(delivery);
             return Ok(());
         }
+        // First bound the mail page, then spend only the task-context budget on it.
+        prepare_input(state.conversation, &mut page, &delivery)?;
+        if self.add_task_context(&mut page, limits).await.is_err() {
+            eprintln!("supervisor wake task context unavailable");
+        }
         let line = prepare_input(state.conversation, &mut page, &delivery)?;
         let messages: Vec<_> = page
             .messages
@@ -282,9 +380,14 @@ impl Controller {
             detail: json!({"wake_id":input,"messages":messages,"idle_since_ms":state.idle_since}),
         };
         delivery.delivered_cursor = page.owner_cursor;
-        delivery.inbox_cursor = page.inbox_cursor;
+        if immediate {
+            delivery.immediate_cursor = delivery.immediate_cursor.max(page.inbox_cursor);
+        } else {
+            delivery.inbox_cursor = page.inbox_cursor;
+        }
         delivery.inputs.push(now);
         delivery.last_input = Some(now);
+        delivery.record_events(now, &page);
         // Cursors and rate accounting are one durable
         // record before any terminal bytes. A failed paste remains uncertain.
         delivery.save(&directory, Some(input))?;

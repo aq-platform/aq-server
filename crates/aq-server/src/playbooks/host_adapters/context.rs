@@ -27,7 +27,7 @@ impl Service {
             "health_observations" if self.profile.has_findings() => {
                 self.health_observation(&mut tx, intent, &query).await?
             }
-            _ => query.read(&mut tx, self.namespace.project_id, kind).await?,
+            _ => query.read(&mut tx, self.project_id(), kind).await?,
         };
         let result = view.result(&query, now);
         self.settle_fresh(tx, command.retained(&identity), result)
@@ -47,7 +47,7 @@ impl Service {
             return Ok(Observation::refused(subject));
         }
         let reference = format!("{WORK_REF}{task}");
-        match ports.graph.node(self.namespace.workspace_id, task).await? {
+        match ports.graph.node(self.workspace_id(), task).await? {
             Some(node) => {
                 let revision = node_version(&node)?;
                 Ok(Observation::observed(

@@ -25,7 +25,7 @@ const SECRET_NAMES: [&str; 11] = [
     "database_url",
 ];
 /// Prefixes of provider keys; a word with one, 16 bytes or longer, is redacted.
-const KEY_PREFIXES: [&str; 9] = [
+const KEY_PREFIXES: [&str; 14] = [
     "sk-",
     "ghp_",
     "gho_",
@@ -35,6 +35,11 @@ const KEY_PREFIXES: [&str; 9] = [
     "github_pat_",
     "glpat-",
     "xox",
+    "aqa_",
+    "aqsv1_",
+    "aqn_",
+    "aqp_",
+    "aqe_",
 ];
 
 /// The last [`KEEP_BYTES`] of one stream; `cut` when earlier bytes were dropped.
@@ -53,7 +58,7 @@ impl Tail {
         }
     }
     /// The kept text, controls stripped; a first line that was cut is dropped.
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         let text = String::from_utf8_lossy(&self.bytes);
         let text = match self.cut {
             true => text.split_once('\n').map_or("", |(_, rest)| rest),
@@ -79,14 +84,18 @@ fn secret_name(lower: &str) -> bool {
     SECRET_NAMES.iter().any(|name| lower.contains(name))
 }
 
+const LOGS_LABEL: &str = "\n--- host logs (last lines) ---\n";
+
 /// The receipt detail of a failed step: `<step>: `<command>` failed: <ended>`,
-/// then the tails of stderr and stdout, redacted and at most [`DETAIL_MAX_BYTES`].
+/// then the tails of stderr and stdout and the host's `logs` (already
+/// redacted), redacted and at most [`DETAIL_MAX_BYTES`].
 pub fn failure(
     step: &str,
     argv: &[String],
     ended: &str,
     stderr: &Tail,
     stdout: &Tail,
+    logs: &str,
     secrets: &[String],
 ) -> String {
     let command = redact(&argv.join(" "), secrets);
@@ -98,26 +107,48 @@ pub fn failure(
     );
     let (err, out) = (err.trim(), out.trim());
     if err.is_empty() && out.is_empty() {
-        return bounded(&format!(
+        let head = format!(
             "{head}; it wrote nothing to stdout or stderr (the {step} command must print why it failed)"
-        ));
+        );
+        return with_logs(&head, logs);
     }
     const ERR_LABEL: &str = "\n--- stderr (last lines) ---\n";
     const OUT_LABEL: &str = "\n--- stdout (last lines) ---\n";
-    let room = DETAIL_MAX_BYTES.saturating_sub(head.len() + ERR_LABEL.len() + OUT_LABEL.len());
+    let mut room = DETAIL_MAX_BYTES.saturating_sub(head.len() + ERR_LABEL.len() + OUT_LABEL.len());
+    // The host's logs hold the probe and log tail it chose: up to half the room.
+    let logs = match logs.trim() {
+        "" => "",
+        logs => take_tail(logs, room.saturating_sub(LOGS_LABEL.len()) / 2),
+    };
+    if !logs.is_empty() {
+        room -= LOGS_LABEL.len() + logs.len();
+    }
     // Errors are usually on stderr: it gets two thirds unless stdout is empty,
     // and stdout gets what stderr leaves.
     let err_room = if out.is_empty() { room } else { room * 2 / 3 };
     let err = take_tail(err, err_room);
     let out = take_tail(out, room - err.len());
     let mut detail = head;
-    for (label, text) in [(ERR_LABEL, err), (OUT_LABEL, out)] {
+    for (label, text) in [(ERR_LABEL, err), (OUT_LABEL, out), (LOGS_LABEL, logs)] {
         if !text.is_empty() {
             detail.push_str(label);
             detail.push_str(text);
         }
     }
     bounded(&detail)
+}
+
+/// `head`, then as much of the end of the host's `logs` (already redacted) as
+/// fits in [`DETAIL_MAX_BYTES`].
+pub fn with_logs(head: &str, logs: &str) -> String {
+    let logs = take_tail(
+        logs.trim(),
+        DETAIL_MAX_BYTES.saturating_sub(head.len() + LOGS_LABEL.len()),
+    );
+    match logs {
+        "" => bounded(head),
+        logs => bounded(&format!("{head}{LOGS_LABEL}{logs}")),
+    }
 }
 
 /// The end of `text` in at most `max` bytes: whole lines while any fit, else
@@ -149,7 +180,7 @@ fn fit_front(text: &str, max: usize) -> &str {
 
 /// Removes ANSI escape sequences and every control character but newline and
 /// tab; a carriage return only ends a progress line.
-fn strip_controls(text: &str) -> String {
+pub(crate) fn strip_controls(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
@@ -349,7 +380,7 @@ mod tests {
         }
         stderr.push(b"error: could not compile `aq-server`\n");
         let stdout = tail("stage: docker build\n");
-        let detail = failure("build", &argv, "exit code 101", &stderr, &stdout, &[]);
+        let detail = failure("build", &argv, "exit code 101", &stderr, &stdout, "", &[]);
         assert!(detail.len() <= DETAIL_MAX_BYTES, "{}", detail.len());
         assert!(
             detail.starts_with("build: `/usr/local/bin/aq-host-build` failed: exit code 101\n"),
@@ -372,11 +403,56 @@ mod tests {
             "exit code 1",
             &Tail::default(),
             &tail(" \n"),
+            "",
             &[],
         );
         assert_eq!(
             detail,
             "build: `sh -c exit 1` failed: exit code 1; it wrote nothing to stdout or stderr (the build command must print why it failed)"
         );
+    }
+
+    #[test]
+    fn the_host_logs_keep_up_to_half_the_detail_after_the_streams() {
+        let argv = ["release.py".to_string(), "activate".to_string()];
+        let stderr = tail(&"Traceback line\n".repeat(400));
+        let logs = format!(
+            "{}scope probe: cursor_advanced=false fresh_command=false\ncanary: insufficient_quota",
+            "old fleet log line\n".repeat(400)
+        );
+        let detail = failure(
+            "activate",
+            &argv,
+            "exit code 1",
+            &stderr,
+            &Tail::default(),
+            &logs,
+            &[],
+        );
+        assert!(detail.len() <= DETAIL_MAX_BYTES, "{}", detail.len());
+        let (streams, kept) = detail.split_once(LOGS_LABEL).unwrap();
+        assert!(streams.contains("--- stderr (last lines) ---\nTraceback line"));
+        assert!(
+            kept.ends_with("cursor_advanced=false fresh_command=false\ncanary: insufficient_quota"),
+            "{kept}"
+        );
+        assert!(kept.len() <= DETAIL_MAX_BYTES / 2 && streams.len() > DETAIL_MAX_BYTES / 3);
+
+        let silent = failure(
+            "activate",
+            &argv,
+            "exit code 1",
+            &Tail::default(),
+            &Tail::default(),
+            "probe: down",
+            &[],
+        );
+        assert!(
+            silent.ends_with(
+                "must print why it failed)\n--- host logs (last lines) ---\nprobe: down"
+            ),
+            "{silent}"
+        );
+        assert_eq!(with_logs("head", " \n"), "head");
     }
 }

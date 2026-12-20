@@ -118,6 +118,80 @@ async fn handoff_poll_retry_replays_candidate_and_single_comment() {
     assert_eq!(comments(&h).await.len(), 1, "one handoff note");
 }
 
+/// X7b: a conflicted handoff candidate holds the task with its reason, the
+/// responsible service, the next action and the last change. The successor gets
+/// no base (never the original one) and no candidate is recorded; a replay of
+/// the stored receipt keeps the same hold without another aq-git call.
+#[tokio::test]
+async fn conflicted_handoff_candidate_holds_the_task_instead_of_the_original_base() {
+    let h = handed(Some("owner_stop")).await;
+    let pool = h.env.f.db.pool().await;
+    let predecessor = h.env.report.binding.attempt_id;
+    let task = h.env.f.selection.lineage.task_id;
+    let conflicted = json!({"ok":true,"result":{"candidate_id":"OP","state":"conflicted","candidate":null,
+        "clean_prefix":{"algorithm":"sha1","hex":"d".repeat(40)},"retention_handle":"OP","conflict_step":0,
+        "conflicting_paths":[{"encoding":"hex","value":"7372632f6c69622e7273"}],
+        "conflict_path_count":1,"conflict_paths_truncated":false}});
+    let peer = git_peer(pool.clone(), h.socket.clone(), vec![conflicted]).await;
+    let held = |found: Result<Option<handoff::HandoffBase>, aq_server::error::AppError>| match found
+    {
+        Err(aq_server::error::AppError::Conflict(reason)) => reason,
+        Err(error) => panic!("{error:?}"),
+        Ok(_) => panic!("a conflicted candidate is no successor base"),
+    };
+    let reason =
+        held(handoff::successor_base(&h.env.f.state, task, &replacement_of(predecessor)).await);
+    assert!(
+        reason.starts_with("offer_refused handoff_candidate_not_ready"),
+        "{reason}"
+    );
+    assert_eq!(peer.await.unwrap().len(), 1);
+    let recorded = || async {
+        sqlx::query_as::<_, (Value, i64)>(
+            "SELECT refusal,recorded_at_ms FROM task_offer_refusals WHERE task_id=$1",
+        )
+        .bind(task)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let (refusal, changed) = recorded().await;
+    assert_eq!(refusal["code"], "handoff_candidate_not_ready", "{refusal}");
+    assert_eq!(refusal["predecessor"], json!(predecessor), "{refusal}");
+    assert_eq!(refusal["reason"], "candidate_conflicted", "{refusal}");
+    assert_eq!(refusal["service"], "project owner", "{refusal}");
+    assert!(
+        refusal["action"].as_str().unwrap().contains("at step 0"),
+        "{refusal}"
+    );
+    assert!(changed > 0);
+    let row = sqlx::query(
+        "SELECT candidate_oid,note_comment_id FROM attempt_handoffs WHERE attempt_id=$1",
+    )
+    .bind(predecessor)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(row.get::<Option<String>, _>("candidate_oid"), None);
+    assert_eq!(row.get::<Option<Uuid>, _>("note_comment_id"), None);
+    assert!(comments(&h).await.is_empty());
+    // The retry replays the stored receipt: no socket listens now.
+    std::fs::remove_file(&h.socket).unwrap();
+    held(handoff::successor_base(&h.env.f.state, task, &replacement_of(predecessor)).await);
+    assert_eq!(
+        recorded().await,
+        (refusal, changed),
+        "the last change stays"
+    );
+    let intents: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM delivery_intents WHERE operation='candidate.create'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(intents, 1, "one candidate operation");
+}
+
 /// The successor's admission observes the saved commit through the candidate
 /// handle, never the configured source, and the stored body validates.
 #[tokio::test]

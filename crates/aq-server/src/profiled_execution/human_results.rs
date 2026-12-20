@@ -19,7 +19,7 @@ mod independent;
 pub(crate) use correction::alternate_review;
 mod integration;
 mod merged;
-pub(crate) use merged::record_task_branch_merge;
+pub(crate) use merged::workspace::{Basis as WorkspaceBasis, verify_workspace_resend};
 mod publication;
 type Result<T> = std::result::Result<T, AppError>;
 pub use aq_dashboard_contract::result_metadata::{
@@ -216,8 +216,27 @@ async fn read_inner(
     if let Some(pin) = pin {
         pin.fence(&mut tx).await?;
     }
+    let mut found = found.finish(server_time_ms, more);
+    // Enrich only validated, authorized revisions. Historical prefix stores
+    // predate automatic settlement and have no fallback records to expose.
+    if !found.items.is_empty()
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT to_regclass('profiled_auto_settlements') IS NOT NULL",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db)?
+    {
+        let ids: Vec<_> = found.items.iter().map(|item| item.report_id).collect();
+        let fallbacks: std::collections::BTreeMap<Uuid, serde_json::Value> = sqlx::query_as(
+            "SELECT report_id,evidence->'return_fallback' FROM profiled_auto_settlements WHERE report_id=ANY($1) AND reason='return_harness_ineligible'",
+        ).bind(ids).fetch_all(&mut *tx).await.map_err(db)?.into_iter().collect();
+        for item in &mut found.items {
+            item.return_fallback = fallbacks.get(&item.report_id).cloned();
+        }
+    }
     tx.commit().await.map_err(db)?;
-    Ok(found.finish(server_time_ms, more))
+    Ok(found)
 }
 pub fn routes() -> Router<AppState> {
     Router::new()

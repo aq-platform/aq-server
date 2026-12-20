@@ -6,12 +6,16 @@ use crate::{
     host_values::{HostResult, text},
     host10::ResultReady,
 };
+use aq_delivery::admission_holds::{Revision, Task};
 use aq_delivery::commands::{self as delivery, Accepting, Completion, Delivery, DeliveryTarget};
 use aq_delivery::retained_publication::HOST_REFUSAL_HOLD;
 use aq_playbook_host::{model::EventEnvelope, runner::Intent};
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
+
+mod held_merge;
+use held_merge::HeldMerge;
 
 const RESULT_READY: &str = "aq.work.result_ready";
 const BRIDGE: &str = "aq.host.bridge@1";
@@ -71,7 +75,7 @@ pub async fn origin(
     let ready: Option<Value> = sqlx::query_scalar(
         "SELECT engine_receipt->'result_ready' FROM playbook_outbox
          WHERE namespace_id=$1 AND generation=$2 AND producer='aq.host.bridge@1'
-         AND (engine_receipt->'runs') ? $3",
+         AND engine_receipt ? 'result_ready' AND (engine_receipt->'runs') ? $3",
     )
     .bind(namespace.namespace_id)
     .bind(namespace.generation)
@@ -81,6 +85,28 @@ pub async fn origin(
     Ok(Some(serde_json::from_value(
         ready.ok_or(Error::Forbidden)?,
     )?))
+}
+
+/// The sealed event and immutable receipt behind a scheduled external replay.
+async fn external_replay_origin(
+    db: &mut PgConnection,
+    namespace: &Namespace,
+    run: &str,
+) -> Result<Option<(Uuid, ResultReady)>> {
+    let replay = sqlx::query_as::<_, (Uuid, Value)>(
+        "SELECT q.operation_id,o.engine_receipt->'result_ready' FROM playbook_outbox o
+         JOIN delivery_external_merge_replays q USING(event_id)
+         WHERE o.namespace_id=$1 AND o.generation=$2 AND o.producer='aq.host.bridge@1'
+           AND (o.engine_receipt->'runs') ? $3",
+    )
+    .bind(namespace.namespace_id)
+    .bind(namespace.generation)
+    .bind(run)
+    .fetch_optional(db)
+    .await?;
+    replay
+        .map(|(operation, ready)| Ok((operation, serde_json::from_value(ready)?)))
+        .transpose()
 }
 
 pub enum MergeReadiness {
@@ -117,8 +143,21 @@ pub trait DeliveryOps: Send + Sync {
     ) -> Result<MergeReadiness> {
         Ok(MergeReadiness::Proceed)
     }
+    async fn repair_pending(&self, _db: &mut PgConnection, _result: Uuid) -> Result<bool> {
+        Ok(false)
+    }
     /// The title and body of the task's pull request.
     async fn pull_request_text(&self, workspace: Uuid, task: Uuid) -> Result<(String, String)>;
+    /// Catalog 2.13.0 `input_revision` of `task`
+    /// ([`crate::delivery_input`]), `None` where the Graph cannot be read.
+    async fn task_input(
+        &self,
+        _db: &mut PgConnection,
+        _workspace: Uuid,
+        _task: Uuid,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
 }
 
 pub struct DeliveryRuns<'a> {
@@ -148,22 +187,55 @@ impl Prepared {
             request,
         }
     }
+
+    /// The frozen operation request.
+    pub fn request(&self) -> &Value {
+        &self.request
+    }
+
+    /// Freeze the caller's execution project with the operation, just as for
+    /// judgments and checks. The dispatcher's storage namespace may be shared.
+    pub async fn enqueue(
+        self,
+        db: &mut PgConnection,
+        execution: &Namespace,
+        operation: Uuid,
+        intent: &Intent,
+        now: i64,
+    ) -> Result<()> {
+        crate::host_operations::Operations(execution)
+            .record(
+                db,
+                operation,
+                &intent.id,
+                &intent.command.name,
+                &json!({"id": self.subject_id, "revision": 0}),
+                None,
+                &self.request,
+                now,
+            )
+            .await
+    }
 }
 
 impl DeliveryRuns<'_> {
-    /// Bind the refusal to the sealed result-ready event. The event records
-    /// that this run already caused a hold, even after an operator lifts it.
+    /// A permanent refusal can block automatic reannouncement of the result
+    /// that triggered this run. Never hold an unrelated event's result.
+    /// The receipt survives an operator lifting the hold.
     pub async fn hold_refused_publication(
         &self,
         db: &mut Transaction<'_, Postgres>,
         intent: &Intent,
+        root: &str,
         cause: &crate::host_rejection::Rejection,
         now: i64,
     ) -> Result<()> {
-        let Some(event) = origin(db, self.namespace, &intent.run).await? else {
+        let Some(event) = origin(db, self.namespace, root).await? else {
             return Ok(());
         };
-        if (event.project_id != self.namespace.project_id && !self.installation_routing)
+        if intent.input["task"] != event.task_id.to_string()
+            || (event.project_id != self.namespace.project_id
+                && !(self.installation_routing || cfg!(feature = "scoped_playbooks")))
             || !self.results.lock_current(db, &event).await?
         {
             return Ok(());
@@ -176,13 +248,14 @@ impl DeliveryRuns<'_> {
         )
         .bind(self.namespace.namespace_id)
         .bind(self.namespace.generation)
-        .bind(&intent.run)
+        .bind(root)
         .bind(cause.receipt())
         .execute(&mut **db)
         .await?;
         if recorded.rows_affected() == 0 {
             return Ok(());
         }
+        let detail = cause.detail(&intent.command.name);
         delivery_decisions::record(
             db,
             &delivery_decisions::Decision {
@@ -190,7 +263,7 @@ impl DeliveryRuns<'_> {
                 result: event.result_id,
                 decision: "held",
                 reason: Some(HOST_REFUSAL_HOLD),
-                detail: None,
+                detail: Some(&detail),
                 update_from_main: None,
             },
             now,
@@ -199,16 +272,17 @@ impl DeliveryRuns<'_> {
         // Keep the reannouncement blocker with the decision after outbox pruning.
         // Upgrade holds that could otherwise re-enter delivery automatically.
         sqlx::query(
-            "UPDATE delivery_decisions SET reason=$2,reannounced_refusal=$3,decided_at_ms=$4
+            "UPDATE delivery_decisions SET reason=$2,reannounced_refusal=$3,decided_at_ms=$4,detail=$6
              WHERE result_id=$1 AND decision='held'
              AND ((reason=$2 AND reannounced_refusal IS NULL)
-               OR reason IN ('publish_conflict','returns_exhausted','not_mergeable','checks_timed_out',$5))",
+               OR reason IN ('publish_conflict','returns_exhausted','not_mergeable','checks_timed_out','pull_request_closed',$5))",
         )
         .bind(event.result_id)
         .bind(HOST_REFUSAL_HOLD)
         .bind(cause.code)
         .bind(now)
         .bind(delivery::PR_HEAD_HOLD)
+        .bind(detail)
         .execute(&mut **db)
         .await?;
         crate::host_rejection::notify_supervisor(
@@ -221,33 +295,53 @@ impl DeliveryRuns<'_> {
         Ok(())
     }
 
-    /// Resolve the subject, fence it to the initiating event and freeze the operation request.
+    /// Resolve and lock the task's current result before freezing the operation request.
     /// A catalog refusal needs no operation row.
-    pub async fn prepare(
+    pub async fn prepare<F: Future<Output = Result<i64>>>(
         &self,
         db: &mut PgConnection,
         intent: &Intent,
+        root: &str,
+        task_version: impl FnOnce(Uuid, Uuid) -> F,
         now: impl FnOnce() -> Result<i64>,
     ) -> Result<std::result::Result<Prepared, HostResult>> {
         let (name, input) = (intent.command.name.as_str(), &intent.input);
+        // The sealed result event announces the root. A waiting sub-playbook
+        // has its own run ID, absent from the outbox's list of destinations.
+        let replay = if root.starts_with("event-") && name != "main.sync" {
+            external_replay_origin(db, self.namespace, root).await?
+        } else {
+            None
+        };
+        let started_by = started_by_task(db, self.namespace, root).await?;
+        if let Some(task) = started_by {
+            return self
+                .prepare_check_run(db, intent, task, now()?)
+                .await
+                .map(|prepared| prepared.map_err(delivery_decisions::refused));
+        }
         let subject = match self.resolve(name, input).await? {
             Ok(subject) => subject,
             Err(reason) => return Ok(Err(delivery_decisions::refused(reason))),
         };
+        if intent.authority.scope != "project"
+            && (subject.project != self.namespace.project_id
+                || subject.workspace != self.namespace.workspace_id)
+        {
+            return Err(Error::Forbidden);
+        }
         let (task, latest) = subject
             .result
             .as_ref()
             .map(|(task, facts)| (*task, facts))
             .unzip();
-        let origin = match task {
-            Some(task) => {
-                let event = origin(db, self.namespace, &intent.run)
-                    .await?
-                    .ok_or(Error::Forbidden)?;
-                if task != event.task_id
-                    || subject.project != event.project_id
-                    || !self.results.lock_current(db, &event).await?
-                {
+        let current = match &subject.result {
+            Some((task, result)) => {
+                // The branch and PR contracts name a task. Resolve it once, then
+                // retain the exact attempt and report for every operation step.
+                let version = task_version(result.workspace_id, *task).await?;
+                let ready = result.ready(*task, version);
+                if !self.results.lock_current(db, &ready).await? {
                     return Err(Error::Conflict);
                 }
                 if name == "branch.publish"
@@ -255,17 +349,27 @@ impl DeliveryRuns<'_> {
                         "SELECT EXISTS(SELECT 1 FROM delivery_decisions
                          WHERE result_id=$1 AND decision='held' AND reason=$2)",
                     )
-                    .bind(event.result_id)
+                    .bind(ready.result_id)
                     .bind(HOST_REFUSAL_HOLD)
                     .fetch_one(&mut *db)
                     .await?
                 {
                     return Err(Error::PublicationHeld);
                 }
-                Some(event)
+                Some(ready)
             }
             None => None,
         };
+        if let Some((_, announced)) = replay
+            && !current.is_some_and(|r| {
+                r.task_id == announced.task_id
+                    && r.project_id == announced.project_id
+                    && r.attempt_id == announced.attempt_id
+                    && r.result_id == announced.result_id
+            })
+        {
+            return Err(Error::Conflict);
+        }
         let text = match (name, task) {
             ("pull_request.open", Some(task)) => Some(
                 self.operations
@@ -304,33 +408,13 @@ impl DeliveryRuns<'_> {
         // Task 5e6ef613: an earlier result's finished pull request is retired
         // when the publication is frozen, read from the forge.
         let retired = match (name, task, &target) {
-            ("branch.publish", Some(task), Some(target)) => {
+            ("branch.publish", Some(task), Some(target)) if replay.is_none() => {
                 match self.operations.commands().await {
                     Some(commands) => {
                         delivery::retirement(self.pool, &commands, target, task, head)
                             .await
                             .map_err(delivery_error)?
                     }
-                    None => None,
-                }
-            }
-            _ => None,
-        };
-        // The owner's rule for an expired hold: the returned task's next result
-        // replaces whatever the pull request branch holds by then.
-        let overwrite = match (name, task, &target, &retired) {
-            ("branch.publish", Some(task), Some(target), None)
-                if sqlx::query_scalar::<_, bool>(
-                    "SELECT COALESCE((SELECT reason=$2 FROM delivery_decisions WHERE task_id=$1 \
-                     AND decision='returned' ORDER BY decided_at_ms DESC LIMIT 1),false)",
-                )
-                .bind(task)
-                .bind(crate::delivery_decisions::HOLD_EXPIRED)
-                .fetch_one(self.pool)
-                .await? =>
-            {
-                match self.operations.commands().await {
-                    Some(commands) => commands.observe_task_branch(target, task).await.ok(),
                     None => None,
                 }
             }
@@ -350,9 +434,9 @@ impl DeliveryRuns<'_> {
             longest_merge_queue_wait_ms: waits("pull_request.merge")
                 .map(|l| l.longest_merge_queue_wait_ms),
             target,
-            result_ids: origin.map(|event| (event.attempt_id, event.result_id)),
+            result_ids: current.map(|r| (r.attempt_id, r.result_id)),
             retired,
-            overwrite,
+            checks_run: false,
         };
         let mut request = match delivery::frozen_request(self.pool, accepting, input, now()?)
             .await
@@ -361,11 +445,88 @@ impl DeliveryRuns<'_> {
             Ok(request) => request,
             Err(reason) => return Ok(Err(delivery_decisions::refused(reason))),
         };
-        if let Some(origin) = origin {
-            request["result_ready"] = json!(origin);
+        if let Some(ready) = current {
+            request["result_ready"] = json!(ready);
+        }
+        if let Some((operation, _)) = replay {
+            request["external_merge_replay"] = json!(operation);
         }
         Ok(Ok(Prepared {
             subject_id: subject.id,
+            request,
+        }))
+    }
+
+    /// A delivery command of a playbook run the task's own agent started
+    /// (P34, `playbook_admissions.started_by_task`): it may name only that
+    /// task, which has no result yet. `branch.publish` publishes the task
+    /// branch's current head, `pull_request.open` opens a draft and
+    /// `pull_request.await_checks` waits for the checks of the pull request
+    /// head; each accepted wait counts one check run for the task
+    /// (`work.read` `check_runs`). Nothing else is served to such a run.
+    async fn prepare_check_run(
+        &self,
+        db: &mut PgConnection,
+        intent: &Intent,
+        task: Uuid,
+        now: i64,
+    ) -> Result<std::result::Result<Prepared, &'static str>> {
+        let name = intent.command.name.as_str();
+        if Uuid::parse_str(text(&intent.input, "task")?).ok() != Some(task)
+            || !matches!(
+                name,
+                "branch.publish" | "pull_request.open" | "pull_request.await_checks"
+            )
+        {
+            return Ok(Err("unknown_task"));
+        }
+        let (project, workspace) = (self.namespace.project_id, self.namespace.workspace_id);
+        let text = match name {
+            "pull_request.open" => Some(self.operations.pull_request_text(workspace, task).await?),
+            _ => None,
+        };
+        let limits = match name {
+            "pull_request.await_checks" => Some(
+                aq_role_settings::delivery_limits(self.pool)
+                    .await
+                    .map_err(|_| Error::Unknown)?
+                    .0,
+            ),
+            _ => None,
+        };
+        let accepting = Accepting {
+            command: name,
+            project,
+            task: Some(task),
+            head: "",
+            subject: crate::host_values::subject(task.to_string(), 0),
+            text,
+            longest_check_wait_ms: limits.as_ref().map(|l| l.longest_check_wait_ms),
+            pr_head_owner_id: limits.as_ref().and_then(|l| l.pr_head_owner_id),
+            check_log_bytes: limits.as_ref().map(|l| l.check_log_bytes),
+            longest_merge_queue_wait_ms: None,
+            target: self.operations.target(project).await?,
+            result_ids: None,
+            retired: None,
+            checks_run: true,
+        };
+        let request = match delivery::frozen_request(self.pool, accepting, &intent.input, now)
+            .await
+            .map_err(delivery_error)?
+        {
+            Ok(request) => request,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        if name == "pull_request.await_checks" {
+            sqlx::query(
+                "UPDATE delivery_pull_requests SET check_runs=check_runs+1 WHERE task_id=$1",
+            )
+            .bind(task)
+            .execute(&mut *db)
+            .await?;
+        }
+        Ok(Ok(Prepared {
+            subject_id: task.to_string(),
             request,
         }))
     }
@@ -379,7 +540,8 @@ impl DeliveryRuns<'_> {
             let Ok(project) = Uuid::parse_str(text(input, "project")?) else {
                 return Ok(Err("unknown_project"));
             };
-            if (project != self.namespace.project_id && !self.installation_routing)
+            if (project != self.namespace.project_id
+                && !(self.installation_routing || cfg!(feature = "scoped_playbooks")))
                 || self.operations.target(project).await?.is_none()
             {
                 return Ok(Err("unknown_project"));
@@ -394,7 +556,9 @@ impl DeliveryRuns<'_> {
         let id = text(input, "task")?;
         if let Ok(task) = Uuid::parse_str(id)
             && let Some(result) = self.results.latest(task).await?
-            && (result.project_id == self.namespace.project_id || self.installation_routing)
+            && (result.project_id == self.namespace.project_id
+                || self.installation_routing
+                || cfg!(feature = "scoped_playbooks"))
         {
             return Ok(Ok(Subject {
                 id: task.to_string(),
@@ -416,31 +580,24 @@ impl DeliveryRuns<'_> {
         Ok(Err("unknown_task"))
     }
 
-    /// Queue a prepared operation in the same transaction as its accepted intent.
-    pub async fn enqueue(
+    /// Probe an existing queue hold before opening the transaction. Reads
+    /// against GitHub must not block the task, PR or attempt locks.
+    pub async fn dispatch(
         &self,
-        db: &mut PgConnection,
         operation: Uuid,
-        intent: &Intent,
-        prepared: Prepared,
-        now: i64,
-    ) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO playbook_host_operations
-             (operation_id,namespace_id,generation,intent_id,command_name,subject_id,subject_revision,check_id,request,status,created_at_ms)
-             VALUES($1,$2,$3,$4,$5,$6,0,NULL,$7,'running',$8)",
-        )
-        .bind(operation)
-        .bind(self.namespace.namespace_id)
-        .bind(self.namespace.generation)
-        .bind(&intent.id)
-        .bind(&intent.command.name)
-        .bind(prepared.subject_id)
-        .bind(prepared.request)
-        .bind(now)
-        .execute(db)
-        .await?;
-        Ok(())
+        command: &str,
+        request: &Value,
+        now: impl Fn() -> Result<i64>,
+    ) -> Result<Option<Completion>> {
+        let probe = self
+            .observe_held_merge(operation, command, request, now()?)
+            .await?;
+        let mut db = crate::bridge_tx(self.pool).await?;
+        let answer = self
+            .step_probed(&mut db, operation, command, request, probe, now)
+            .await?;
+        db.commit().await?;
+        Ok(answer)
     }
 
     /// Check the frozen provenance under the attempt lock the result writer uses.
@@ -453,10 +610,30 @@ impl DeliveryRuns<'_> {
         request: &Value,
         now: impl FnOnce() -> Result<i64>,
     ) -> Result<Option<Completion>> {
+        self.step_probed(db, operation, command, request, None, now)
+            .await
+    }
+
+    async fn step_probed(
+        &self,
+        db: &mut Transaction<'_, Postgres>,
+        operation: Uuid,
+        command: &str,
+        request: &Value,
+        probe: Option<HeldMerge>,
+        now: impl FnOnce() -> Result<i64>,
+    ) -> Result<Option<Completion>> {
         let project = request["project"]
             .as_str()
             .and_then(|p| Uuid::parse_str(p).ok())
             .ok_or(Error::Unknown)?;
+        let admission = request["task"]
+            .as_str()
+            .and_then(|task| task.parse().ok())
+            .map(|task| Task { project, task });
+        if let Some(task) = admission {
+            task.lock(db).await?;
+        }
         if let Some(number) = request["pull_request"].as_u64()
             && let Some(completion) = aq_delivery::pull_request_interventions::complete_wait(
                 db, project, number, operation, command,
@@ -465,13 +642,21 @@ impl DeliveryRuns<'_> {
         {
             return Ok(Some(completion));
         }
+        if command == "pull_request.merge"
+            && let Some(detail) = request["obsolete_merge_wait"].as_str()
+        {
+            return Ok(Some(held_merge::completion(detail.to_owned())));
+        }
         let target = self.operations.target(project).await?;
         let commands = self.operations.commands().await;
         let now = now()?;
 
         let result_required = command != "main.sync"
+            && request["started_by_task"].is_null()
             && !(request["task"].is_null()
                 && matches!(command, "pull_request.await_checks" | "pull_request.close"));
+        let mut guarded_merge = false;
+        let mut deferred = false;
         if result_required {
             let Ok(origin) = serde_json::from_value::<ResultReady>(request["result_ready"].clone())
             else {
@@ -480,9 +665,131 @@ impl DeliveryRuns<'_> {
             // Task a013e310: a merge whose recorded merge already settled its
             // result has nothing left to do, whatever its cleanup still waits on.
             if command == "pull_request.merge"
-                && delivery_decisions::merge_settled(db, operation, origin.result_id).await?
+                && (delivery_decisions::merge_settled(db, operation, origin.result_id).await?
+                    || delivery_decisions::merged_elsewhere_settled(db, request, origin.result_id)
+                        .await?)
             {
                 return Ok(Some(Completion::new("merged", json!({}))));
+            }
+            let recovered = if command == "pull_request.merge" {
+                self.waiting_child_replay(db, operation, request, target.as_ref())
+                    .await?
+            } else {
+                None
+            };
+            let replay_id = request["external_merge_replay"]
+                .as_str()
+                .or(recovered.as_deref());
+            if let Some(task) = admission {
+                if (task.project, task.task) != (origin.project_id, origin.task_id) {
+                    return Ok(Some(stale_completion(command)));
+                }
+                let merging = command == "pull_request.merge";
+                let mut revision = Revision {
+                    result_id: Some(origin.result_id),
+                    ..Revision::default()
+                };
+                let (mut blocked, queue_hold) = task.gate(db, &revision, merging).await?;
+                if merging && queue_hold {
+                    if let Some((number, head)) =
+                        task.published_revision(db, origin.result_id).await?
+                    {
+                        revision.pull_request = Some(number);
+                        revision.published_head = Some(head);
+                    } else if let Some(replay) = replay_id
+                        && let Some(proof) =
+                            task.external_revision(db, origin.result_id, None).await?
+                        && proof.receipt.merge_operation_id.to_string() == replay
+                    {
+                        // This path can only replay a receipt, never submit a merge.
+                        revision.pull_request = Some(proof.receipt.pull_request);
+                        revision.published_head = Some(proof.identity.head);
+                    }
+                    // A queue approval always pins the exact PR and head the
+                    // operation will submit, including an AQ refresh.
+                    let (active, _) = task.gate(db, &revision, true).await?;
+                    blocked = active || revision.published_head.is_none();
+                    guarded_merge = !blocked;
+                    if guarded_merge
+                        && (revision.pull_request != request["pull_request"].as_i64()
+                            || revision.published_head.as_deref()
+                                != request["pull_request_head"]
+                                    .as_str()
+                                    .or_else(|| request["expected_head_sha"].as_str()))
+                    {
+                        return Ok(Some(stale_completion(command)));
+                    }
+                }
+                if blocked {
+                    if !self.results.lock_current(db, &origin).await? {
+                        return Ok(Some(stale_completion(command)));
+                    }
+                    if merging
+                        && queue_hold
+                        && let Some(probe) = probe
+                        && probe.matches(&revision, target.as_ref())
+                    {
+                        return probe.retire(db, operation, &origin, now).await;
+                    }
+                    if merging
+                        && queue_hold
+                        && revision.published_head.is_none()
+                        && request["delivery_admission_waited"] == true
+                        && let Some(target) = &target
+                    {
+                        return self
+                            .retire_external_wait(db, operation, request, target)
+                            .await;
+                    }
+                    if merging && request["delivery_admission_waited"] != true {
+                        sqlx::query("UPDATE playbook_host_operations
+                                     SET request=request || jsonb_build_object('delivery_admission_waited',true)
+                                     WHERE operation_id=$1 AND status='running'")
+                            .bind(operation).execute(&mut **db).await?;
+                    }
+                    return Ok(None);
+                }
+                deferred = merging
+                    && request["delivery_admission_waited"] == true
+                    && request["delivery_admission_started"].is_null();
+            }
+            if let Some(operation) = replay_id {
+                if !self.results.lock_current(db, &origin).await? {
+                    return Ok(Some(stale_completion(command)));
+                }
+                let Some(target) = &target else {
+                    return Ok(Some(stale_completion(command)));
+                };
+                let ids = (
+                    origin.project_id,
+                    origin.task_id,
+                    origin.attempt_id,
+                    origin.result_id,
+                );
+                let receipt = aq_delivery::external_merge::replay(db, ids, target)
+                    .await
+                    .map_err(delivery_error)?;
+                // A replay is read-only. The verified merge answers even if
+                // the audit still forbids re-enqueueing this head.
+                return Ok(Some(
+                    receipt
+                        .filter(|r| r.operation_id.to_string() == operation)
+                        .and_then(|r| {
+                            if command == "pull_request.merge" {
+                                (request["expected_head_sha"] == r.result_head
+                                    && request["pull_request"].as_u64() == Some(r.pull_request))
+                                .then(|| Completion::new("merged", json!({})))
+                            } else if command == aq_playbook_host::RENUMBER_MIGRATIONS {
+                                // Migration preparation is a pre-merge operation.
+                                // Never rewrite a branch for an already landed result.
+                                (request["result_head"] == r.result_head)
+                                    .then(|| Completion::new("passed", json!({})))
+                            } else {
+                                aq_delivery::external_merge::replay_completion(command, &r)
+                            }
+                        })
+                        .unwrap_or_else(|| stale_completion(command)),
+                ));
             }
             // The workspace port loads retained owner facts under the common
             // node→attempt lock order. Fence below before exposing any answer.
@@ -496,6 +803,9 @@ impl DeliveryRuns<'_> {
             } else {
                 None
             };
+            let enqueue_head = request["pull_request_head"]
+                .as_str()
+                .or_else(|| request["expected_head_sha"].as_str());
             let merge = if command == "pull_request.merge" {
                 if let Some(number) = request["pull_request"].as_u64()
                     && aq_delivery::pull_request_interventions::enqueue_blocked(
@@ -503,7 +813,7 @@ impl DeliveryRuns<'_> {
                         project,
                         number,
                         origin.task_id,
-                        request["expected_head_sha"].as_str(),
+                        enqueue_head,
                     )
                     .await?
                 {
@@ -543,7 +853,7 @@ impl DeliveryRuns<'_> {
                         format!(
                             "{}; head {} stays out of the merge queue until a confirmed task.retry requests enqueue",
                             aq_delivery::pull_request_interventions::DEQUEUE_DETAIL,
-                            request["expected_head_sha"].as_str().unwrap_or("unknown"),
+                            enqueue_head.unwrap_or("unknown"),
                         )
                     });
                     return Ok(Some(Completion {
@@ -558,6 +868,42 @@ impl DeliveryRuns<'_> {
             }
         }
 
+        let mut timing = Value::Null;
+        if deferred
+            && let (Some(since), Some(deadline)) = (
+                request["queued_since_ms"].as_i64(),
+                request["queue_deadline_at_ms"].as_i64(),
+            )
+        {
+            let marker = json!({
+                "delivery_admission_waited": false,
+                "queued_since_ms": now,
+                "queue_deadline_at_ms": now.saturating_add(deadline.saturating_sub(since)),
+            });
+            sqlx::query(
+                "UPDATE playbook_host_operations SET request=request || $2
+                         WHERE operation_id=$1 AND status='running'",
+            )
+            .bind(operation)
+            .bind(&marker)
+            .execute(self.pool)
+            .await?;
+            timing = request.clone();
+            timing["queued_since_ms"] = marker["queued_since_ms"].clone();
+            timing["queue_deadline_at_ms"] = marker["queue_deadline_at_ms"].clone();
+        }
+        if matches!(
+            command,
+            "branch.publish" | "branch.renumber_migrations" | "pull_request.open"
+        ) && request["delivery_admission_started"].is_null()
+        {
+            // Commit before any mutation. The task lock still excludes a hold
+            // writer, including between the forge reply and host completion.
+            sqlx::query("UPDATE playbook_host_operations SET request=request || $2
+                         WHERE operation_id=$1 AND status='running' AND NOT request?'delivery_admission_started'")
+                .bind(operation).bind(json!({"delivery_admission_started": now})).execute(self.pool).await?;
+        }
+        let request = if timing.is_null() { request } else { &timing };
         let completion = delivery::run_step(
             self.pool,
             db,
@@ -565,7 +911,8 @@ impl DeliveryRuns<'_> {
                 service: commands.as_ref(),
                 target: target.as_ref(),
             },
-            delivery::FrozenCommand::new(operation, command, request),
+            delivery::FrozenCommand::new(operation, command, request)
+                .with_hold_approval(guarded_merge),
             now,
         )
         .await
@@ -595,7 +942,7 @@ impl DeliveryRuns<'_> {
                 sqlx::query(
                     "UPDATE delivery_decisions SET reason=$2,decided_at_ms=$3
                      WHERE result_id=$1 AND decision='held'
-                     AND reason IN ('publish_conflict','returns_exhausted','not_mergeable','checks_timed_out')",
+                     AND reason IN ('publish_conflict','returns_exhausted','not_mergeable','checks_timed_out','pull_request_closed')",
                 )
                 .bind(origin.result_id)
                 .bind(delivery::PR_HEAD_HOLD)
@@ -606,6 +953,28 @@ impl DeliveryRuns<'_> {
         }
         Ok(completion)
     }
+}
+
+/// The task whose agent started the playbook run `root` (`None` for an event
+/// or owner run).
+pub async fn started_by_task(
+    db: &mut PgConnection,
+    namespace: &Namespace,
+    root: &str,
+) -> Result<Option<Uuid>> {
+    if root.starts_with("event-") {
+        return Ok(None);
+    }
+    Ok(sqlx::query_scalar::<_, Option<Uuid>>(
+        "SELECT started_by_task FROM playbook_admissions
+         WHERE namespace_id=$1 AND generation=$2 AND receipt->>'run_id'=$3",
+    )
+    .bind(namespace.namespace_id)
+    .bind(namespace.generation)
+    .bind(root)
+    .fetch_optional(db)
+    .await?
+    .flatten())
 }
 
 fn stale_completion(command: &str) -> Completion {

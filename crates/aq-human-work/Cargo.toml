@@ -17,6 +17,7 @@ aq-project-policy = { path = "../aq-project-policy" }
 aq-profiled-state = { path = "../aq-profiled-state" }
 aq-role-settings = { path = "../aq-role-settings" }
 chrono.workspace = true
+futures-util = "0.3"
 sha2.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true

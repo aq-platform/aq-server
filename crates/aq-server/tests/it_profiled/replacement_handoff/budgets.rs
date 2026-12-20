@@ -129,21 +129,19 @@ async fn exempt_handoffs_are_capped_at_five_per_lineage() {
     panic!("the last owner stop leaves `max_attempts` charged attempts");
 }
 
+/// P5: a task is not delayed by its own earlier nonstarts; launch backoff belongs to the
+/// node and harness.
 #[tokio::test]
-async fn launch_backoff_uses_saved_settings_for_scheduling_and_work() {
+async fn repeated_nonstarts_do_not_delay_their_task() {
     use crate::replacement_release::{finish_with_stop, granted_at};
-    use aq_profiles::roles::LaunchRetryBackoff;
-    use aq_server::{
-        execution::profiled::Stop,
-        profiled_execution::replacement::{self, Assessment},
-    };
+    use aq_server::{execution::profiled::Stop, profiled_execution::replacement};
     use std::sync::atomic::Ordering;
 
     let mut f = common::profiled::fixture().await;
     let task = f.selection.lineage.task_id;
     let pool = f.db.pool().await;
     aq_role_settings::startup(&pool, NOW as i64).await.unwrap();
-    for generation in 1..=2 {
+    for generation in 1..=3 {
         if generation > 1 {
             next_attempt(&mut f, generation);
         }
@@ -162,53 +160,10 @@ async fn launch_backoff_uses_saved_settings_for_scheduling_and_work() {
         assert!(r.waiting_for_launch_release());
         assert_eq!(r.exempt_attempts, generation as u32);
         replacement::release(&f.state, task, r).await.unwrap();
-        if generation == 1 {
-            assert!(
-                aq_human_work::launch_retry_wait(&pool, task, at as i64)
-                    .await
-                    .is_none()
-            );
-            let ready = replacement::assess_task(&f.state, task, at).await.unwrap();
-            assert!(!ready.replacement().unwrap().needs_release);
-        }
+        // The successor is admitted in the same instant: no per-task wait.
+        let ready = replacement::assess_task(&f.state, task, at).await.unwrap();
+        let ready = ready.replacement().expect("no launch backoff on the task");
+        assert!(!ready.needs_release);
+        assert_eq!(ready.predecessor, attempt);
     }
-    let last = f.profiled.offer.binding.attempt_id;
-    let released_at = NOW + 2_000;
-    let original = aq_human_work::launch_retry_wait(&pool, task, released_at as i64)
-        .await
-        .unwrap();
-    assert_eq!(original["next_check_at_ms"], released_at + 30_000);
-    let settings = aq_role_settings::settings(&pool).await.unwrap();
-    let mut defaults = settings.selection_defaults;
-    defaults.launch_retry_backoff = LaunchRetryBackoff {
-        initial_delay_ms: 10_000,
-        max_delay_ms: 15_000,
-    };
-    let edit = aq_role_settings::Writer::new(&pool, f.actor, released_at as i64)
-        .edit(settings.selection_defaults_revision, Uuid::new_v4());
-    aq_role_settings::save_selection_defaults(edit, &defaults)
-        .await
-        .unwrap();
-
-    let wake_at = released_at + 10_000;
-    let waiting = aq_human_work::launch_retry_wait(&pool, task, (wake_at - 1) as i64)
-        .await
-        .unwrap();
-    assert_eq!(waiting["attempt_id"], serde_json::json!(last));
-    assert_eq!(waiting["next_check_at_ms"], wake_at);
-    assert_eq!(
-        replacement::assess_task(&f.state, task, wake_at - 1)
-            .await
-            .unwrap(),
-        Assessment::Blocked(replacement::LAUNCH_BACKOFF)
-    );
-    assert!(
-        aq_human_work::launch_retry_wait(&pool, task, wake_at as i64)
-            .await
-            .is_none()
-    );
-    let ready = replacement::assess_task(&f.state, task, wake_at)
-        .await
-        .unwrap();
-    assert_eq!(ready.replacement().unwrap().predecessor, last);
 }

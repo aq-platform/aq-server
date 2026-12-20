@@ -184,7 +184,12 @@ pub fn build(config: &crate::config::Config, records: Vec<Record>) -> Result<Sna
         harnesses: configured.map_or(&[], |c| &c.qualified_harnesses[..]),
         sources: configured.map_or(&[], |c| &c.accounting.sources[..]),
     };
-    let generated = records::generate(&records, &base).map_err(refused)?;
+    let generated = records::generate_with_native_terminal(
+        &records,
+        &base,
+        config.antigravity_native_terminal_for.as_ref(),
+    )
+    .map_err(refused)?;
     let registry = if records.is_empty() {
         None
     } else {

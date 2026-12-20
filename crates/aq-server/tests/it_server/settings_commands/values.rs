@@ -41,14 +41,10 @@ fn leaves(key: &str, value: &Value, out: &mut Vec<String>) {
 }
 
 impl Fixture {
-    async fn legacy(&self, token: Option<&str>, name: &str, params: Value) -> (StatusCode, Value) {
-        self.request(
-            token,
-            "POST",
-            &format!("/api/v1/commands/settings.{name}"),
-            json!({"params": params, "operation_id": Uuid::new_v4()}),
-        )
-        .await
+    async fn dashboard_set(&self, path: &str, mut params: Value) -> (StatusCode, Value) {
+        params["operation_id"] = json!(Uuid::new_v4());
+        self.request(None, "PUT", &format!("/api/settings/{path}"), params)
+            .await
     }
 
     async fn all(&self, prefix: &str) -> Vec<Value> {
@@ -266,7 +262,7 @@ async fn every_bad_field_is_named_with_its_range_and_nothing_is_stored() {
 }
 
 #[tokio::test]
-async fn owner_write_fields_are_the_owners_on_the_new_and_legacy_paths() {
+async fn owner_write_fields_are_the_owners_on_the_command_and_dashboard_paths() {
     let f = Fixture::new().await;
     let token = supervisor_token(&f.state, &f.pool, None).await;
     let unit = f.get(Some(&token), LIMITS).await;
@@ -319,45 +315,16 @@ async fn owner_write_fields_are_the_owners_on_the_new_and_legacy_paths() {
     assert_eq!(status, StatusCode::OK, "{saved}");
     assert_eq!(f.get(None, LIMITS).await["value"]["inputs_per_hour"], 7);
 
-    // The legacy command refuses the supervisor the same field, and only it.
-    let legacy =
-        |limits: Value, revision: &Value| json!({"limits": limits, "expected_revision": revision});
-    let refused = assert_refusal(
-        f.legacy(
-            Some(&token),
-            "supervisor_limits.set",
-            legacy(json!({"server_deploy_enabled": 1}), &saved["revision"]),
-        )
-        .await,
-        StatusCode::FORBIDDEN,
-        "setting_forbidden",
-    );
-    assert_eq!(
-        refused["key"],
-        "global.supervisor_limits.server_deploy_enabled"
-    );
     let (status, body) = f
-        .legacy(
-            Some(&token),
-            "supervisor_limits.set",
-            legacy(json!({"inputs_per_hour": 8}), &saved["revision"]),
+        .dashboard_set(
+            "supervisor-limits",
+            json!({"limits":{"inputs_per_hour":8},"expected_revision":saved["revision"]}),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let revision = json!(body["revision"]);
     let document = f.get(Some(&token), GLOBAL_DOCUMENT).await;
     assert_eq!(document["class"], "owner_write");
-    let refused = assert_refusal(
-        f.legacy(
-            Some(&token),
-            "global_supervisor_document.set",
-            json!({"markdown": "Act alone.", "expected_revision": document["revision"]}),
-        )
-        .await,
-        StatusCode::FORBIDDEN,
-        "setting_forbidden",
-    );
-    assert_eq!(refused["key"], GLOBAL_DOCUMENT);
     assert_refusal(
         f.command(
             Some(&token),
@@ -373,13 +340,14 @@ async fn owner_write_fields_are_the_owners_on_the_new_and_legacy_paths() {
         StatusCode::FORBIDDEN,
         "setting_forbidden",
     );
+    let dashboard =
+        |limits: Value, revision: &Value| json!({"limits":limits,"expected_revision":revision});
 
     // The owner sets them on both paths.
     let (status, body) = f
-        .legacy(
-            None,
-            "supervisor_limits.set",
-            legacy(json!({"server_deploy_enabled": 1}), &revision),
+        .dashboard_set(
+            "supervisor-limits",
+            dashboard(json!({"server_deploy_enabled": 1}), &revision),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");

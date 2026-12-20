@@ -228,7 +228,7 @@ pub(super) async fn release(
 }
 
 impl Controller {
-    pub(super) fn kill_native(&self) -> Result<()> {
+    fn kill_native(&self) -> Result<()> {
         if !self.identity.drop_privileges {
             return Ok(());
         }

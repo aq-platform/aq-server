@@ -65,7 +65,7 @@ pub fn routes() -> Router<AppState> {
         )
 }
 
-const COLUMNS: &str = "operation_id,kind,commit_sha,previous_commit,reason,requested_by,requested_via,requested_at_ms,deadline_ms,boot_id,state,error_code,detail,finished_at_ms,settled_boot_id";
+const COLUMNS: &str = "operation_id,kind,commit_sha,previous_commit,reason,requested_by,requested_via,requested_at_ms,deadline_ms,boot_id,state,error_code,detail,finished_at_ms,settled_boot_id,progress";
 
 fn view(row: &PgRow) -> Value {
     json!({
@@ -84,11 +84,12 @@ fn view(row: &PgRow) -> Value {
         "detail": row.get::<String, _>("detail"),
         "finished_at_ms": row.get::<Option<i64>, _>("finished_at_ms"),
         "settled_boot_id": row.get::<Option<Uuid>, _>("settled_boot_id"),
+        "progress": row.get::<Value, _>("progress"),
     })
 }
 
-/// An operation as `/api/status` shows it to any signed-in user: no reason,
-/// requester or detail (the owner reads those from the audit log).
+/// An operation as `/api/status` shows it to a viewer and `server.deployment`
+/// to an agent: no reason, requester or detail.
 fn brief(full: &Value) -> Value {
     let keep = [
         "operation_id",
@@ -99,6 +100,7 @@ fn brief(full: &Value) -> Value {
         "requested_via",
         "requested_at_ms",
         "finished_at_ms",
+        "progress",
     ];
     Value::Object(
         keep.iter()
@@ -171,47 +173,36 @@ async fn restart(
     RequireOwner(user): RequireOwner,
     parts: Parts,
     crate::admin_api::ApiJson(body): crate::admin_api::ApiJson<RestartBody>,
-) -> Response {
-    let via = via(&parts);
+) -> Result<(StatusCode, Json<Value>), Failure> {
     let call = Call {
         kind: Kind::Restart,
         operation_id: body.operation_id,
         commit: None,
         reason: body.reason,
         actor: user.id,
-        via,
+        via: via(&parts),
     };
-    answer(submit(&state, call).await)
+    submit(&state, call).await
 }
 async fn deploy(
     AxumState(state): AxumState<AppState>,
     RequireOwner(user): RequireOwner,
     parts: Parts,
     crate::admin_api::ApiJson(body): crate::admin_api::ApiJson<DeployBody>,
-) -> Response {
-    let via = via(&parts);
+) -> Result<(StatusCode, Json<Value>), Failure> {
     let call = Call {
         kind: Kind::Deploy,
         operation_id: body.operation_id,
         commit: Some(body.commit),
         reason: body.reason,
         actor: user.id,
-        via,
+        via: via(&parts),
     };
-    answer(submit(&state, call).await)
+    submit(&state, call).await
 }
 /// The owner bridge adds the approving owner as an extension.
 fn via(parts: &Parts) -> &'static str {
-    match aq_supervisor_control::read::delegated(&parts.extensions) {
-        Some(_) => "supervisor",
-        None => "owner",
-    }
-}
-fn answer(result: Result<(StatusCode, Value), Failure>) -> Response {
-    match result {
-        Ok((status, body)) => (status, Json(body)).into_response(),
-        Err(failure) => failure.into_response(),
-    }
+    aq_supervisor_control::read::delegated(&parts.extensions).map_or("owner", |_| "supervisor")
 }
 
 async fn operations(
@@ -230,19 +221,11 @@ async fn operations(
     ))
 }
 
-fn limits_of(settings: &aq_role_settings::supervisor::SupervisorLimits) -> Limits {
-    Limits {
-        restart_enabled: settings.server_restart_enabled == 1,
-        deploy_enabled: settings.server_deploy_enabled == 1,
-        cooldown_ms: settings.server_control_cooldown_ms,
-    }
-}
-
-async fn facts(pool: &PgPool) -> Result<Facts, sqlx::Error> {
+async fn facts(db: impl sqlx::PgExecutor<'_>) -> Result<Facts, sqlx::Error> {
     let (open, last): (Option<Uuid>, Option<i64>) = sqlx::query_as(
         "SELECT (SELECT operation_id FROM server_operations WHERE state='requested'),(SELECT max(requested_at_ms) FROM server_operations WHERE state<>'refused')",
     )
-    .fetch_one(pool)
+    .fetch_one(db)
     .await?;
     Ok(Facts {
         open,
@@ -304,7 +287,7 @@ async fn refuse(
     }
 }
 
-async fn submit(state: &AppState, call: Call) -> Result<(StatusCode, Value), Failure> {
+async fn submit(state: &AppState, call: Call) -> Result<(StatusCode, Json<Value>), Failure> {
     let pool = &state.store.pool;
     let now_ms = (state.clock)().timestamp_millis();
     let reason = call.reason.trim();
@@ -331,7 +314,7 @@ async fn submit(state: &AppState, call: Call) -> Result<(StatusCode, Value), Fai
             && row.get::<Option<String>, _>("commit_sha") == call.commit
             && row.get::<Uuid, _>("requested_by") == call.actor;
         return if same {
-            Ok((StatusCode::OK, view(&row)))
+            Ok((StatusCode::OK, Json(view(&row))))
         } else {
             Err(Failure::App(AppError::Conflict(
                 "the operation_id was used for another request".into(),
@@ -349,7 +332,11 @@ async fn submit(state: &AppState, call: Call) -> Result<(StatusCode, Value), Fai
     let (settings, _) = aq_role_settings::supervisor_limits(pool)
         .await
         .map_err(|_| Failure::App(AppError::Internal))?;
-    let limits = limits_of(&settings);
+    let limits = Limits {
+        restart_enabled: settings.server_restart_enabled == 1,
+        deploy_enabled: settings.server_deploy_enabled == 1,
+        cooldown_ms: settings.server_control_cooldown_ms,
+    };
     let admit = |facts: Facts| guard::admit(call.kind, limits, facts, now_ms);
     if let Err(r) = admit(facts(pool).await.map_err(db)?) {
         return Err(refuse(pool, &call, now_ms, r.code, r.message, r.retry_after_ms).await);
@@ -360,10 +347,13 @@ async fn submit(state: &AppState, call: Call) -> Result<(StatusCode, Value), Fai
                 "[host_control] names no repository to check the commit against".to_string();
             return Err(refuse(pool, &call, now_ms, ErrorCode::NotConfigured, message, None).await);
         };
-        if let Err(code) =
-            ancestry::is_on_main(repository, &host.main_ref, commit, host.fetch).await
-        {
-            let message = format!("{commit} is not an ancestor of {}", host.main_ref);
+        let main_ref = &host.main_ref;
+        if let Err(code) = ancestry::is_on_main(repository, main_ref, commit).await {
+            let message = if code == ErrorCode::FetchFailed {
+                format!("could not refresh {main_ref} from origin")
+            } else {
+                format!("{commit} is not an ancestor of {main_ref}")
+            };
             return Err(refuse(pool, &call, now_ms, code, message, None).await);
         }
     }
@@ -376,23 +366,13 @@ async fn submit(state: &AppState, call: Call) -> Result<(StatusCode, Value), Fai
         .await
         .map_err(db)?;
     // Again under the lock: another request may have been admitted since.
-    let (open, last): (Option<Uuid>, Option<i64>) = sqlx::query_as(
-        "SELECT (SELECT operation_id FROM server_operations WHERE state='requested'),(SELECT max(requested_at_ms) FROM server_operations WHERE state<>'refused')",
-    )
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(db)?;
-    let locked = Facts {
-        open,
-        last_requested_at_ms: last,
-    };
-    if let Err(r) = admit(locked) {
+    if let Err(r) = admit(facts(&mut *tx).await.map_err(db)?) {
         tx.rollback().await.map_err(db)?;
         return Err(refuse(pool, &call, now_ms, r.code, r.message, r.retry_after_ms).await);
     }
     let deadline = now_ms
         .saturating_add(i64::try_from(settings.server_control_timeout_ms).unwrap_or(i64::MAX));
-    let inserted = sqlx::query("INSERT INTO server_operations(operation_id,kind,commit_sha,previous_commit,reason,requested_by,requested_via,requested_at_ms,deadline_ms,boot_id,state) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'requested') ON CONFLICT (operation_id) DO UPDATE SET kind=EXCLUDED.kind,commit_sha=EXCLUDED.commit_sha,previous_commit=EXCLUDED.previous_commit,reason=EXCLUDED.reason,requested_by=EXCLUDED.requested_by,requested_via=EXCLUDED.requested_via,requested_at_ms=EXCLUDED.requested_at_ms,deadline_ms=EXCLUDED.deadline_ms,boot_id=EXCLUDED.boot_id,state='requested',error_code=NULL,detail='',finished_at_ms=NULL,settled_boot_id=NULL WHERE server_operations.state='refused'")
+    let inserted = sqlx::query("INSERT INTO server_operations(operation_id,kind,commit_sha,previous_commit,reason,requested_by,requested_via,requested_at_ms,deadline_ms,boot_id,state) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'requested') ON CONFLICT (operation_id) DO UPDATE SET kind=EXCLUDED.kind,commit_sha=EXCLUDED.commit_sha,previous_commit=EXCLUDED.previous_commit,reason=EXCLUDED.reason,requested_by=EXCLUDED.requested_by,requested_via=EXCLUDED.requested_via,requested_at_ms=EXCLUDED.requested_at_ms,deadline_ms=EXCLUDED.deadline_ms,boot_id=EXCLUDED.boot_id,state='requested',error_code=NULL,detail='',finished_at_ms=NULL,settled_boot_id=NULL,progress='[]' WHERE server_operations.state='refused'")
         .bind(call.operation_id)
         .bind(call.kind.as_str())
         .bind(call.commit.as_deref())
@@ -455,7 +435,7 @@ async fn submit(state: &AppState, call: Call) -> Result<(StatusCode, Value), Fai
         .fetch_one(pool)
         .await
         .map_err(db)?;
-    Ok((StatusCode::ACCEPTED, view(&row)))
+    Ok((StatusCode::ACCEPTED, Json(view(&row))))
 }
 
 /// Gives an open operation its outcome. True when this call did, so exactly
@@ -501,6 +481,11 @@ pub async fn settle_open(state: &AppState, boot: &Boot) -> Result<Option<Uuid>, 
         Some(spool) => spool.receipt(operation),
         None => Ok(None),
     };
+    // After the receipt: the host writes its last phase before the receipt,
+    // so a receipt seen here comes with its complete progress.
+    if let Some(spool) = &spool {
+        record_progress(pool, spool, operation).await?;
+    }
     let outcome = match receipt {
         Ok(Some(receipt)) => settle::from_receipt(kind, commit.as_deref(), &receipt),
         Ok(None) if late => timeout(spool.as_ref(), operation),
@@ -528,6 +513,23 @@ pub async fn settle_open(state: &AppState, boot: &Boot) -> Result<Option<Uuid>, 
     }
     notify(state, pool, operation).await;
     Ok(Some(operation))
+}
+/// Copies the host's phases to the open operation.
+async fn record_progress(pool: &PgPool, spool: &Spool, operation: Uuid) -> Result<(), sqlx::Error> {
+    let phases = match spool.progress(operation) {
+        Ok(Some(progress)) => progress.phases,
+        Ok(None) => return Ok(()),
+        Err(error) => {
+            tracing::warn!(%operation, %error, "unreadable host progress");
+            return Ok(());
+        }
+    };
+    sqlx::query("UPDATE server_operations SET progress=$2 WHERE operation_id=$1 AND state='requested' AND progress<>$2")
+        .bind(operation)
+        .bind(sqlx::types::Json(phases))
+        .execute(pool)
+        .await?;
+    Ok(())
 }
 fn timeout(spool: Option<&Spool>, operation: Uuid) -> settle::Settlement {
     // A request the host never claimed must not run later.
@@ -573,8 +575,13 @@ async fn notify(state: &AppState, pool: &PgPool, operation: Uuid) {
 }
 
 /// `/api/status`'s `control` member: this boot, the deployed commit, the
-/// Settings and the newest operations.
-pub async fn status(state: &AppState, boot: &Boot) -> Value {
+/// Settings and the newest operations. `full` (the owner) shows the whole
+/// row, with the reason and the detail; otherwise [`brief`].
+pub async fn status(state: &AppState, boot: &Boot, full: bool) -> Value {
+    let show = |row: &PgRow| match full {
+        true => view(row),
+        false => brief(&view(row)),
+    };
     let pool = &state.store.pool;
     let built = version_info().source_revision;
     let run = async {
@@ -597,8 +604,8 @@ pub async fn status(state: &AppState, boot: &Boot) -> Value {
             "restart_enabled": settings.server_restart_enabled == 1,
             "deploy_enabled": settings.server_deploy_enabled == 1,
             "cooldown_ms": settings.server_control_cooldown_ms,
-            "open_operation": open.as_ref().map(|row| brief(&view(row))),
-            "last_operation": last.as_ref().map(|row| brief(&view(row))),
+            "open_operation": open.as_ref().map(show),
+            "last_operation": last.as_ref().map(show),
         }))
     };
     let mut out = run.await.unwrap_or_else(|()| json!({"unavailable": true}));
@@ -619,6 +626,15 @@ pub async fn run(state: AppState, mut stop: tokio::sync::watch::Receiver<bool>) 
         }
         if let Err(error) = settle_open(&state, boot()).await {
             tracing::warn!(%error, "cannot settle a server operation");
+        }
+        if state
+            .config
+            .host_control
+            .as_ref()
+            .is_some_and(|c| c.exec_socket.is_some())
+            && let Err(error) = crate::host_exec::settle_expired(&state.store.pool).await
+        {
+            tracing::warn!(%error, "cannot settle expired host.exec calls");
         }
         let trimmed = sqlx::query("DELETE FROM server_operations WHERE state<>'requested' AND operation_id NOT IN (SELECT operation_id FROM server_operations ORDER BY requested_at_ms DESC LIMIT $1)")
             .bind(KEEP)

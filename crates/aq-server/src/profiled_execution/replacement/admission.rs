@@ -1,13 +1,12 @@
-//! Retry authority for a predecessor that produced a result. The B4 receipts
-//! establish that replacing it is safe; delivery or a retry must authorize it.
+//! Release authority for a predecessor that produced a result. The B4 receipts
+//! establish that replacing it is safe; delivery, an owner retry or a fresh
+//! start must authorize it. Until then its result waits on delivery.
 use crate::error::{AppError, db};
 use aq_delivery::result_guard::RECORDED_POLICY_RETRY_SQL;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-pub(crate) const RETRY_REQUIRED: &str = "replacement_result_retry_required";
-
-pub(crate) async fn result_retry_hold(
+pub(crate) async fn result_hold(
     conn: &mut PgConnection,
     task: Uuid,
     predecessor: Option<Uuid>,
@@ -23,14 +22,27 @@ pub(crate) async fn result_retry_hold(
     if !current {
         return Ok(None);
     }
+    let single_start = match predecessor {
+        Some(attempt) => aq_machine_control::owner_retry::single_start_lineage(conn, task, attempt)
+            .await
+            .map_err(db)?,
+        None => false,
+    };
+    let generation = aq_machine_control::current_lineage_sql!(generation "a");
     let block: Option<Option<String>> = sqlx::query_scalar(&format!(
         "WITH prior AS (
-           SELECT a.attempt_id FROM execution_attempts a JOIN profiled_launches l USING(attempt_id)
+           SELECT a.attempt_id,{generation} AS generation
+           FROM execution_attempts a JOIN profiled_launches l USING(attempt_id)
            WHERE a.task_id=$1 AND ($2::uuid IS NULL OR a.attempt_id=$2)
              AND (a.holds_task OR NOT profiled_never_granted_valid(a.attempt_id))
            ORDER BY l.offer_expires_at_ms DESC,a.attempt_id DESC LIMIT 1
          )
          SELECT CASE
+           -- A prepared offer can outlive the start that consumed this release.
+           -- Never-granted offers keep the approval available to one start.
+           WHEN $2::uuid IS NOT NULL AND EXISTS(SELECT 1 FROM execution_attempts a WHERE a.task_id=$1
+             AND a.kind='profiled_v1' AND {generation}>p.generation
+             AND (a.holds_task OR NOT profiled_never_granted_valid(a.attempt_id))) THEN 'held'
            WHEN EXISTS(
              SELECT 1 FROM owner_task_retry_intents i
              WHERE i.task_id=$1 AND i.predecessor=p.attempt_id AND i.released_at IS NOT NULL
@@ -41,9 +53,10 @@ pub(crate) async fn result_retry_hold(
                AND o.recorded_at_ms>=COALESCE((extract(epoch FROM q.created_at)*1000)::bigint,0)
            ) OR EXISTS(
              SELECT 1 FROM task_fresh_starts f WHERE f.task_id=$1 AND f.attempt_id=p.attempt_id
-           ) OR x.receipt->>'reason'<>'hold_expired' THEN NULL
+           ) OR x.attempt_id IS NOT NULL THEN NULL
+           -- Any disposition ends the lineage, an old hold expiry too: nothing
+           -- else would wake its released result.
            WHEN d.decision='held' THEN 'held'
-           WHEN x.attempt_id IS NOT NULL THEN 'retry'
            -- Delivery can project an earlier return after redispatch. Only the
            -- settlement establishes when policy authorized the retry.
            WHEN q.created_at IS NOT NULL AND
@@ -60,10 +73,12 @@ pub(crate) async fn result_retry_hold(
            WHEN EXISTS(SELECT 1 FROM checkpoint_continuation_requests c
                        WHERE c.predecessor=p.attempt_id) THEN NULL
            WHEN EXISTS(SELECT 1 FROM attempt_handoffs f WHERE f.attempt_id=p.attempt_id) THEN NULL
+           WHEN $3 THEN 'held'
            WHEN {RECORDED_POLICY_RETRY_SQL} THEN NULL
-           ELSE 'retry'
+           WHEN h.report_id IS NULL THEN NULL
+           ELSE 'held'
          END
-         FROM prior p JOIN profiled_result_heads h USING(attempt_id)
+         FROM prior p LEFT JOIN profiled_result_heads h USING(attempt_id)
          LEFT JOIN delivery_decisions d ON d.result_id=h.report_id AND d.task_id=$1
          LEFT JOIN profiled_auto_settlements s ON s.report_id=h.report_id AND s.attempt_id=p.attempt_id
          LEFT JOIN profiled_stopped_dispositions x ON x.attempt_id=p.attempt_id
@@ -72,13 +87,13 @@ pub(crate) async fn result_retry_hold(
     ))
     .bind(task)
     .bind(predecessor)
+    .bind(single_start)
     .fetch_optional(conn)
     .await
     .map_err(db)?;
-    Ok(match block.flatten().as_deref() {
-        Some("held") => Some("delivery_result_held"),
-        Some("redispatch") => Some(aq_delivery::git_grant::PUBLICATION_REDISPATCH_PENDING),
-        Some(_) => Some(RETRY_REQUIRED),
-        None => None,
-    })
+    // Without delivery's return or an owner's release the result waits on delivery.
+    Ok(block.flatten().map(|code| match code.as_str() {
+        "redispatch" => aq_delivery::git_grant::PUBLICATION_REDISPATCH_PENDING,
+        _ => "delivery_result_held",
+    }))
 }

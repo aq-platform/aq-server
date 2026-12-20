@@ -31,6 +31,7 @@ fn refuse<T>(line: usize, message: impl Into<String>) -> Parsed<T> {
     })
 }
 
+const APPROVAL_COLUMNS: [&str; 2] = ["max_risk", "capabilities"];
 const CANDIDATE_COLUMNS: [&str; 4] = ["provider", "model", "reasoning", "harnesses"];
 
 /// A bare word in a list or a table cell: no spaces, commas, quotes, brackets
@@ -352,7 +353,14 @@ fn candidates(section: &Section<'_>) -> Parsed<Vec<Candidate>> {
         .iter()
         .filter(|(_, text)| !text.trim().is_empty());
     let starts = rows.next().and_then(|(_, text)| cells(text));
-    if starts.as_deref() != Some(&CANDIDATE_COLUMNS[..]) {
+    let extended = [CANDIDATE_COLUMNS.as_slice(), APPROVAL_COLUMNS.as_slice()].concat();
+    let approved = starts.as_deref() == Some(extended.as_slice());
+    let width = if approved {
+        extended.len()
+    } else {
+        CANDIDATE_COLUMNS.len()
+    };
+    if !approved && starts.as_deref() != Some(&CANDIDATE_COLUMNS[..]) {
         return refuse(
             section.line,
             format!("`## Candidates` expects a table that starts with `{header}`"),
@@ -363,20 +371,29 @@ fn candidates(section: &Section<'_>) -> Parsed<Vec<Candidate>> {
         let dashes = cell.trim_matches(':');
         !dashes.is_empty() && dashes.bytes().all(|b| b == b'-')
     };
-    if !ruled.is_some_and(|cells| cells.len() == 4 && cells.iter().all(rule)) {
+    if !ruled.is_some_and(|cells| cells.len() == width && cells.iter().all(rule)) {
         return refuse(
             section.line,
-            "`## Candidates` expects `|---|---|---|---|` under the table header",
+            format!(
+                "`## Candidates` expects `|{}` under the table header",
+                "---|".repeat(width)
+            ),
         );
     }
     let mut out = Vec::new();
     for (line, text) in rows {
-        out.push(candidate_row(*line, text, &header)?);
+        out.push(candidate_row(*line, text, &header, width)?);
     }
     Ok(out)
 }
-fn candidate_row(line: usize, text: &str, header: &str) -> Parsed<Candidate> {
-    let Some(row) = cells(text).filter(|row| row.len() == 4) else {
+fn candidate_row(line: usize, text: &str, header: &str, width: usize) -> Parsed<Candidate> {
+    let Some(row) = cells(text).filter(|row| row.len() == width) else {
+        if width != 4 {
+            return refuse(
+                line,
+                "expected six candidate cells including max_risk and capabilities",
+            );
+        }
         return refuse(
             line,
             format!("a candidate row has four cells, as `{header}`; found `{text}`"),
@@ -387,15 +404,34 @@ fn candidate_row(line: usize, text: &str, header: &str) -> Parsed<Candidate> {
             return refuse(line, format!("candidate `{column}` is malformed: `{cell}`"));
         }
     }
+    let names = |key, cell: &str| {
+        list(Field {
+            line,
+            key,
+            value: &format!("[{cell}]"),
+        })
+    };
+    let harnesses = names("harnesses", row[3])?;
+    let routing = match &row[4..] {
+        [] | ["", ""] => None,
+        [risk, caps] => {
+            let approval = super::RoutingApproval {
+                max_risk: (*risk).into(),
+                capabilities: names("capabilities", caps)?,
+            };
+            if let Err(msg) = approval.check(&harnesses) {
+                return refuse(line, msg);
+            }
+            Some(approval)
+        }
+        _ => return refuse(line, "expected both routing columns"),
+    };
     Ok(Candidate {
         provider: row[0].into(),
         model: row[1].into(),
         reasoning: row[2].into(),
-        harnesses: list(Field {
-            line,
-            key: "harnesses",
-            value: &format!("[{}]", row[3]),
-        })?,
+        harnesses,
+        routing,
     })
 }
 const SELECTION_KEYS: [&str; 10] = [
@@ -454,7 +490,7 @@ fn selection(section: &Section<'_>) -> Parsed<SelectionOverrides> {
 pub fn parse_intelligence(source: &str) -> Parsed<Intelligence> {
     let document = split(
         source,
-        &["id", "name", "description"],
+        &["id", "name", "description", "automatic_routing"],
         &["Candidates", "Selection"],
     )?;
     let (id, name, description) = identity(&document.front)?;
@@ -462,6 +498,10 @@ pub fn parse_intelligence(source: &str) -> Parsed<Intelligence> {
         id,
         name,
         description,
+        automatic_routing: document
+            .front
+            .optional("automatic_routing", flag)?
+            .unwrap_or(true),
         candidates: candidates(document.section("Candidates")?)?,
         selection: match document.sections.get("Selection") {
             Some(section) => selection(section)?,
@@ -470,13 +510,14 @@ pub fn parse_intelligence(source: &str) -> Parsed<Intelligence> {
     })
 }
 
-const LIMIT_KEYS: [&str; 6] = [
+const LIMIT_KEYS: [&str; 7] = [
     "wall_time_ms",
     "memory_bytes",
     "cpu_millis",
     "process_limit",
     "startup_context_bytes",
     "max_output_tokens",
+    "worker_absence_ms",
 ];
 /// Parse an execution profile document (spec 0014 §5.3).
 pub fn parse_execution(source: &str) -> Parsed<Execution> {
@@ -522,6 +563,7 @@ pub fn parse_execution(source: &str) -> Parsed<Execution> {
             process_limit: limits.required("process_limit", number)?,
             startup_context_bytes: limits.required("startup_context_bytes", number)?,
             max_output_tokens: limits.required("max_output_tokens", number)?,
+            worker_absence_ms: limits.optional("worker_absence_ms", number)?.unwrap_or(0),
         },
     })
 }
@@ -567,13 +609,22 @@ impl Intelligence {
     /// The document [`parse_intelligence`] reads back as this profile.
     pub fn to_markdown(&self) -> String {
         let mut out = front(&self.id, &self.name, &self.description);
+        if !self.automatic_routing {
+            out.push_str("automatic_routing: false\n");
+        }
+        let extended = self.candidates.iter().any(|c| c.routing.is_some());
+        let mut columns = CANDIDATE_COLUMNS.to_vec();
+        if extended {
+            columns.extend(APPROVAL_COLUMNS);
+        }
         let _ = write!(
             out,
-            "---\n## Candidates\n| {} |\n|---|---|---|---|\n",
-            CANDIDATE_COLUMNS.join(" | ")
+            "---\n## Candidates\n| {} |\n|{}\n",
+            columns.join(" | "),
+            "---|".repeat(columns.len())
         );
         for c in &self.candidates {
-            let _ = writeln!(
+            let _ = write!(
                 out,
                 "| {} | {} | {} | {} |",
                 c.provider,
@@ -581,6 +632,17 @@ impl Intelligence {
                 c.reasoning,
                 c.harnesses.join(", ")
             );
+            if let Some(rule) = &c.routing {
+                let _ = write!(
+                    out,
+                    " {} | {} |",
+                    rule.max_risk,
+                    rule.capabilities.join(", ")
+                );
+            } else if extended {
+                out.push_str("  |  |");
+            }
+            out.push('\n');
         }
         let s = &self.selection;
         if s.is_empty() {
@@ -672,6 +734,9 @@ impl Execution {
             l.startup_context_bytes,
             l.max_output_tokens
         );
+        if l.worker_absence_ms != 0 {
+            let _ = writeln!(out, "- worker_absence_ms: {}", l.worker_absence_ms);
+        }
         out
     }
 }

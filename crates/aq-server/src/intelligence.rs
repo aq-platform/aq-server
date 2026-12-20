@@ -68,6 +68,31 @@ fn loaded(state: &AppState) -> Result<std::sync::Arc<config::LoadedRegistry>> {
         .intelligence()
         .ok_or_else(|| AppError::Conflict("intelligence registry not configured".into()))
 }
+pub(crate) fn current_antigravity_quota(
+    registry: &config::LoadedRegistry,
+    observation: &AvailabilityObservation,
+) -> bool {
+    observation.antigravity_quota.is_some()
+        && registry.for_scope(&observation.scope).any(|c| c.enabled)
+}
+
+pub(crate) fn fence_antigravity_quota<'a>(
+    choice: &aq_selection::ConcreteChoice,
+    observations: impl IntoIterator<Item = &'a AvailabilityObservation>,
+    time: u64,
+) -> Result<()> {
+    if let Some(exhausted) = aq_selection::antigravity_quota::exhausted(
+        observations,
+        &choice.harness,
+        &choice.provider,
+        &choice.account_reference,
+        &choice.model,
+        time,
+    ) {
+        return Err(conflict(exhausted.reading.window.exhaustion_reason()));
+    }
+    Ok(())
+}
 /// Installs `registry` in the caller's transaction (provider records).
 #[cfg(feature = "provider_records")]
 pub(crate) async fn install_registry(
@@ -94,6 +119,8 @@ pub struct ManualObservation {
     pub state: Availability,
     pub ttl_ms: u64,
     pub cooldown_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub antigravity_quota: Option<aq_selection::antigravity_quota::Reading>,
 }
 async fn inspect(
     State(state): State<AppState>,

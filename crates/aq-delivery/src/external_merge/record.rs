@@ -159,8 +159,8 @@ pub async fn record(
     .bind(now_ms)
     .execute(&mut *db)
     .await?;
-    // `work.read` shows the merged pull request; its new facts announce the
-    // result again to the delivery playbook.
+    // `work.read` shows the merged pull request. The manual merge command
+    // separately schedules the original result for replay.
     let checks = if merged.required_checks.is_empty() {
         "none"
     } else {

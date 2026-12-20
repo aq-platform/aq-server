@@ -19,11 +19,13 @@
 //! - [`output`]: a failed command's receipt detail: command, exit, redacted output tail.
 pub mod ancestry;
 pub mod config;
+pub mod exec;
 pub mod executor;
 pub mod guard;
 pub mod host;
 pub mod output;
 pub mod protocol;
+pub mod repositories;
 pub mod settle;
 pub mod spool;
 

@@ -18,6 +18,7 @@ pub mod driver;
 pub mod environments;
 pub mod graph;
 pub mod http;
+pub mod project_fields;
 pub use store::settings_backend;
 pub mod node;
 pub mod observation;
@@ -29,7 +30,6 @@ pub mod suggestions;
 
 pub mod supervisor;
 pub mod tasks;
-#[cfg(feature = "research_loops")]
 pub use store::profiled_project_limit;
 pub use store::{
     activate_stored, active_snapshot, apply, apply_referenced, authoring_limits, check_binding,
@@ -38,7 +38,10 @@ pub use store::{
     save_routing_document, save_selection_defaults, save_supervisor_document, selection_defaults,
     settings, snapshot, source_retention_limits, startup, supervisor_document, unpin,
 };
-pub use store::{delivery_document, delivery_limits, save_delivery_document, save_delivery_limits};
+pub use store::{
+    delivery_document, delivery_limits, save_delivery_document, save_delivery_document_in,
+    save_delivery_limits,
+};
 #[cfg(feature = "project_environments")]
 pub use store::{environment_limits, save_environment_limits};
 

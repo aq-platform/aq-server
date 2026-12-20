@@ -10,60 +10,58 @@
 //! AQ observes the task closed or retired in Graph ([`clear_closed`] from the task view, [`sweep`]).
 use crate::Error;
 use chrono::{DateTime, Utc};
+use serde_json::{Value, json};
 use sqlx::{Connection, PgConnection, PgPool, Row};
 use uuid::Uuid;
 
 /// First format with owner gates independent of the attempt's claim.
 pub const OWNER_HOLDS_FORMAT: u32 = 268;
+/// First format whose holds record what ends them (`task_holds.ends_on`).
+pub const SELF_CLEARING_FORMAT: u32 = 326;
 
-/// Holds whose release requires an explicit owner or delivery command. Keep in sync with
-/// migration 0268's claim-release predicate; transient recovery holds still clear normally.
-pub const OWNER_GATED_TASK_HOLDS: [&str; 10] = [
-    "lineage_retry_budget_exhausted",
-    "lineage_cost_budget_exhausted",
-    "never_granted_retry_bound_exhausted",
-    "replacement_policy_retry_budget_exhausted",
-    "replacement_policy_time_budget_exhausted",
-    "returns_exhausted",
-    "delivery_policy_held",
-    "delivery_result_held",
-    "stall_quarantined",
-    "owner_question_pending",
-];
-
-/// A durable owner gate, even after its attempt released its claim. Read on the caller's
-/// transaction so offer publication fences holds recorded after selection.
-pub async fn owner_gate(
-    conn: &mut PgConnection,
-    task: Uuid,
-) -> Result<Option<&'static str>, Error> {
-    let version: String =
-        sqlx::query_scalar("SELECT value FROM meta WHERE key='state_format_version'")
-            .fetch_one(&mut *conn)
-            .await?;
-    let version = version
-        .parse::<u32>()
-        .map_err(|_| Error::Invalid("format"))?;
-    let code: Option<String> = if version >= OWNER_HOLDS_FORMAT {
-        sqlx::query_scalar("SELECT task_owner_hold_reason($1)")
-            .bind(task)
-            .fetch_one(conn)
-            .await?
-    } else if version >= HOLDS_FORMAT {
-        sqlx::query_scalar(
-            "SELECT reason FROM task_holds_current WHERE task_id=$1 AND reason=ANY($2)",
-        )
-        .bind(task)
-        .bind(&OWNER_GATED_TASK_HOLDS[..])
-        .fetch_optional(conn)
-        .await?
-    } else {
-        None
-    };
-    Ok(OWNER_GATED_TASK_HOLDS
-        .into_iter()
-        .find(|c| Some(*c) == code.as_deref()))
+async fn format(conn: &mut PgConnection) -> Result<u32, Error> {
+    let v: String = sqlx::query_scalar("SELECT value FROM meta WHERE key='state_format_version'")
+        .fetch_one(conn)
+        .await?;
+    v.parse::<u32>().map_err(|_| Error::Invalid("format"))
 }
+
+/// The task's gate: a current hold that survives claim release (its `ends_on` is not a new
+/// attempt), or delivery's held result. Read on the caller's transaction so offer publication
+/// fences holds recorded after selection. The scheduler ends a hold whose event has happened
+/// ([`recheck`]) before it reads this.
+pub async fn gate(conn: &mut PgConnection, task: Uuid) -> Result<Option<&'static str>, Error> {
+    if format(conn).await? < OWNER_HOLDS_FORMAT {
+        return Ok(None);
+    }
+    let code: Option<String> = sqlx::query_scalar("SELECT task_owner_hold_reason($1)")
+        .bind(task)
+        .fetch_one(conn)
+        .await?;
+    Ok(code.map(|c| gate_code(&c).unwrap_or("task_held")))
+}
+
+/// A gate's reason as its fixed code.
+pub fn gate_code(code: &str) -> Option<&'static str> {
+    budget_code(code).or_else(|| {
+        [
+            STALL,
+            PAUSED,
+            SOURCE_PUSH_OWED,
+            "delivery_result_held",
+            "owner_question_pending",
+        ]
+        .into_iter()
+        .find(|c| *c == code)
+    })
+}
+const STALL: &str = "stall_quarantined";
+const NEVER_GRANTED: &str = "never_granted_retry_bound_exhausted";
+/// The hold `task.pause` records; only `task.resume` ends it.
+pub const PAUSED: &str = "paused";
+/// A stopped attempt reported changes, but its task branch in aq-git is still at the grant's
+/// lease. It ends when the branch moves ([`push_arrived`]).
+pub const SOURCE_PUSH_OWED: &str = "source_push_owed";
 
 /// First `state_format_version` with `task_holds` and `successor_skips`.
 pub const HOLDS_FORMAT: u32 = 106;
@@ -116,6 +114,10 @@ pub fn phrase(code: &str) -> String {
         "replacement_predecessor_not_failed" => "its last attempt has not failed",
         "task_already_settled_accepted" => "its result is already accepted",
         "stall_quarantined" => "the stall ladder quarantined it",
+        SOURCE_PUSH_OWED => {
+            "its last attempt reported changes that are not on its task branch in aq-git yet"
+        }
+        "paused" => "it is paused",
         "lost_attempt_release_not_admitted" => "the retry of its lost attempt was not admitted",
         "handoff_successor_stuck" => {
             "its handoff successor was refused on every poll for 10 minutes (AQ keeps trying it)"
@@ -230,6 +232,19 @@ pub async fn record_override(
     {
         return Err(Error::Invalid("limit override"));
     }
+    release(conn, task, o, "owner_override", now)
+        .await
+        .map(|_| ())
+}
+/// Records `o` and clears the task's current hold (never a pause) as `cleared_by`. Whether it
+/// recorded anything (a replay records nothing).
+async fn release(
+    conn: &mut PgConnection,
+    task: Uuid,
+    o: &Override,
+    cleared_by: &str,
+    now: DateTime<Utc>,
+) -> Result<bool, Error> {
     let mut tx = conn.begin().await?;
     lock_budget(&mut tx, task).await?;
     // A replay records nothing, even after its owner retry reached a terminal disposition
@@ -241,7 +256,7 @@ pub async fn record_override(
     .fetch_one(&mut *tx)
     .await?;
     if replay {
-        return Ok(());
+        return Ok(false);
     }
     if super::owner_retry::available(&mut tx).await?
         && sqlx::query_scalar::<_, bool>(
@@ -269,13 +284,14 @@ pub async fn record_override(
     .execute(&mut *tx)
     .await?;
     if inserted.rows_affected() == 0 {
-        return Ok(());
+        return Ok(false);
     }
     sqlx::query(
-        "UPDATE task_holds SET cleared_at=$2,cleared_by='owner_override' WHERE task_id=$1 AND cleared_at IS NULL",
+        "UPDATE task_holds SET cleared_at=$2,cleared_by=$3 WHERE task_id=$1 AND cleared_at IS NULL AND reason<>'paused'",
     )
     .bind(task)
     .bind(now)
+    .bind(cleared_by)
     .execute(&mut *tx)
     .await?;
     sqlx::query("UPDATE delivery_tasks SET returns=0 WHERE task_id=$1")
@@ -283,7 +299,7 @@ pub async fn record_override(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    Ok(())
+    Ok(true)
 }
 /// Names a recorded override in the task's history: one system comment whose id is derived
 /// from the operation's, so a replay posts nothing new. The record stands if the post fails
@@ -356,9 +372,9 @@ pub async fn has_overrides(conn: &mut PgConnection) -> Result<bool, Error> {
     Ok(v.parse::<u32>().map_err(|_| Error::Invalid("format"))? >= OVERRIDES_FORMAT)
 }
 
-/// Whether an offer-path refusal is a hold: it stays until an owner acts or the task changes
-/// (H3 quarantine requires an explicit owner retry reason). A wait that clears by
-/// itself (a prior attempt still settling, a history read that failed) is not.
+/// Whether an offer-path refusal is a recorded hold, which stays until the event its `ends_on`
+/// names ([`ends_on`]) or an owner retry. A wait that clears on the next assessment (a prior
+/// attempt still settling, a history read that failed) is not.
 pub fn is_hold(code: &str) -> bool {
     code.ends_with("_budget_exhausted")
         || matches!(
@@ -375,22 +391,443 @@ fn stuck(code: &str) -> bool {
     code.ends_with("_successor_stuck")
 }
 
-/// The system comment of an offer-path hold.
+/// The system comment of an offer-path hold: why, and what ends it.
 pub fn comment_body(code: &str) -> String {
-    let next = match (stuck(code), is_budget_hold(code)) {
-        _ if code == "stall_quarantined" => {
-            "An owner retry with an explicit reason releases the quarantine once safe replacement is possible."
-        }
-        (true, _) => "AQ keeps offering it; an owner can retire the task.",
-        (_, true) => {
-            "It is not offered again until an owner acts; an owner retry starts its budget again, or an owner can retire the task."
-        }
-        _ => "It is not offered again until an owner acts; an owner can retire the task.",
+    let next = match (stuck(code), setting_of(code)) {
+        _ if INPUT_HOLDS.contains(&code) => format!("It is offered again when {}. {}", INPUT_WORDS, "An owner retry with an explicit reason also releases the quarantine once safe replacement is possible."),
+        _ if code == SOURCE_PUSH_OWED => "It is offered again when its task branch moves (the owed push arrives). A supervisor's remedy: retry the task to re-run it from its last pushed head.".into(),
+        _ if code == NEVER_GRANTED => format!("It is offered again when a node's boot or worker build changes, or when {}. An owner retry also releases it.", INPUT_WORDS),
+        (true, _) => "AQ keeps offering it; an owner can retire the task.".into(),
+        (_, Some(setting)) => format!("It is offered again when Setting {setting} changes, or after an owner retry, which starts its budget again."),
+        _ => "It is not offered again until it gets a new attempt or its claim is released; an owner can retire the task.".into(),
     };
     format!(
         "AQ: this task is held: {} (hold reason: {code}). {next}",
         phrase(code)
     )
+}
+
+/// Holds that end when the task's input changes. A pending question's answer is new input.
+/// shortcut: the delivery holds end on new input until delivery re-checks a held result's
+/// facts itself (self-repair unit S4).
+const INPUT_HOLDS: [&str; 5] = [
+    STALL,
+    "owner_question_pending",
+    "delivery_policy_held",
+    "returns_exhausted",
+    "delivery_result_held",
+];
+
+/// What changes a task's input ([`input_fingerprint`]), in words.
+const INPUT_WORDS: &str = "the task's input changes: an edit of its text, criteria or dependencies, a comment by a person or supervisor, an answered question or a workspace grant";
+
+/// The Selection Setting a limit hold is under.
+fn setting_of(code: &str) -> Option<&'static str> {
+    match code {
+        NEVER_GRANTED => None,
+        "lineage_cost_budget_exhausted" => Some("max_cost_microunits"),
+        c if c.ends_with("_budget_exhausted") => Some("max_attempts"),
+        _ => None,
+    }
+}
+
+/// What ends a hold of `code` recorded now (`task_holds.ends_on`).
+async fn ends_on(conn: &mut PgConnection, task: Uuid, code: &str) -> Result<Value, Error> {
+    Ok(if code == PAUSED {
+        json!({"on":"command","command":"task.resume"})
+    } else if code == SOURCE_PUSH_OWED {
+        sqlx::query_scalar(
+            "SELECT jsonb_build_object('on','ref_moved','ref',g.task_ref,'from',g.lease) \
+             FROM delivery_git_grants g JOIN execution_attempts a USING(attempt_id) \
+             WHERE a.task_id=$1 AND a.holds_task",
+        )
+        .bind(task)
+        .fetch_optional(conn)
+        .await?
+        .ok_or(Error::Invalid(
+            "a push-owed hold needs its attempt's git grant",
+        ))?
+    } else if INPUT_HOLDS.contains(&code) {
+        json!({"on":"input","input":input_fingerprint(conn, task).await?,"graph_version":null})
+    } else if code == NEVER_GRANTED {
+        json!({"on":"fleet_or_input","input":input_fingerprint(conn, task).await?,
+            "fleet":fleet_fingerprint(conn).await?,"graph_version":null})
+    } else if let Some(setting) = setting_of(code) {
+        json!({"on":"setting","setting":setting,"value":setting_value(conn, setting).await?})
+    } else {
+        json!({"on":"new_attempt"})
+    })
+}
+
+/// `ends_on` in plain words, as `task.work` shows it.
+pub fn ends_on_words(ends_on: &Value) -> String {
+    let event = match ends_on["on"].as_str() {
+        Some("setting") => format!(
+            "Setting {} changes",
+            ends_on["setting"].as_str().unwrap_or("of its limit")
+        ),
+        Some("input") => INPUT_WORDS.replace("changes:", "changes ("),
+        Some("fleet_or_input") => format!(
+            "a node's boot or worker build changes, or {}",
+            INPUT_WORDS.replace("changes:", "changes (")
+        ),
+        Some("ref_moved") => format!(
+            "its task branch {} moves from {}",
+            ends_on["ref"].as_str().unwrap_or("of the task"),
+            ends_on["from"].as_str().unwrap_or("absent")
+        ),
+        Some("command") => {
+            return format!(
+                "Ends only on {}.",
+                ends_on["command"].as_str().unwrap_or("its command")
+            );
+        }
+        _ => return "Ends when the task gets a new attempt or its claim is released.".into(),
+    };
+    let event = if event.contains('(') {
+        format!("{event})")
+    } else {
+        event
+    };
+    format!("Ends by itself when {event}, or on an owner retry with a reason.")
+}
+
+/// The stored value of Selection Setting `key` (null when the default applies).
+async fn setting_value(conn: &mut PgConnection, key: &str) -> Result<Value, Error> {
+    let exists: bool = sqlx::query_scalar("SELECT to_regclass('role_settings') IS NOT NULL")
+        .fetch_one(&mut *conn)
+        .await?;
+    if !exists {
+        return Ok(Value::Null);
+    }
+    let v: Option<Option<Value>> =
+        sqlx::query_scalar("SELECT selection_defaults->$1 FROM role_settings WHERE singleton")
+            .bind(key)
+            .fetch_optional(conn)
+            .await?;
+    Ok(v.flatten().unwrap_or(Value::Null))
+}
+
+/// The task's input as AQ stores it: comments by a person or supervisor (with their edits),
+/// answered questions and workspace grants. Its Graph version (text, criteria, dependencies)
+/// is the other half, which the scheduler reads from Graph ([`recheck`]).
+pub async fn input_fingerprint(conn: &mut PgConnection, task: Uuid) -> Result<String, Error> {
+    const SQL: &str = "SELECT md5(concat_ws('|',\
+ (SELECT string_agg(comment_id::text||':'||revision,',' ORDER BY comment_id) FROM task_comments WHERE task_id=$1 AND author_kind IN ('owner','supervisor')),\
+ (SELECT string_agg(decision_id::text,',' ORDER BY decision_id) FROM question_decisions WHERE task_id=$1 AND state<>'pending'),\
+ (SELECT string_agg(xmin::text,',' ORDER BY xmin::text) FROM task_workspace_sources WHERE task_id=$1),\
+ (SELECT string_agg(xmin::text,',' ORDER BY xmin::text) FROM task_workspace_services WHERE task_id=$1),\
+ (SELECT string_agg(xmin::text,',' ORDER BY xmin::text) FROM task_workspace_creations WHERE task_id=$1),\
+ (SELECT string_agg(xmin::text,',' ORDER BY xmin::text) FROM task_workspace_git_grants WHERE task_id=$1)))";
+    Ok(sqlx::query_scalar(SQL).bind(task).fetch_one(conn).await?)
+}
+
+/// Each enrolled node's boot and worker build. shortcut: every unrevoked node counts as
+/// eligible; narrow to the task's eligible nodes if fleet churn ends holds too often.
+pub async fn fleet_fingerprint(conn: &mut PgConnection) -> Result<String, Error> {
+    Ok(sqlx::query_scalar(
+        "SELECT md5(COALESCE(string_agg(n.id::text||':'||COALESCE(s.boot_id::text,'')||':'||n.worker_version,',' ORDER BY n.id),'')) \
+         FROM nodes n LEFT JOIN intelligence_node_snapshots s ON s.node_id=n.id WHERE n.revoked_at IS NULL",
+    )
+    .fetch_one(conn)
+    .await?)
+}
+
+/// Ends `task`'s current hold once the event its `ends_on` names has happened, with
+/// `graph_version` the task's version on the Graph ready read. A changed Setting clears a limit
+/// hold: the next assessment decides under the new value. A changed input or fleet releases the
+/// hold as an override recorded by AQ with the event as its reason, which also ends what the
+/// hold stood for (a quarantine, the never-granted count). A hold whose Graph version is not
+/// yet known learns it here. Returns the reason of the hold it ended; a failure is logged.
+pub async fn recheck(
+    pool: &PgPool,
+    task: Uuid,
+    graph_version: u64,
+    now: DateTime<Utc>,
+) -> Option<String> {
+    let ended = async {
+        let mut conn = pool.acquire().await?;
+        if format(&mut conn).await? < SELF_CLEARING_FORMAT {
+            return Ok::<_, Error>(None);
+        }
+        let row: Option<(Uuid, Uuid, String, Option<Uuid>, Value)> = sqlx::query_as(
+            "SELECT comment_id,project_id,reason,attempt_id,ends_on FROM task_holds_current WHERE task_id=$1",
+        )
+        .bind(task)
+        .fetch_optional(&mut *conn)
+        .await?;
+        let Some((comment, project, reason, attempt, ends)) = row else {
+            return Ok(None);
+        };
+        let event = match ends["on"].as_str() {
+            Some("setting") => {
+                let key = ends["setting"].as_str().unwrap_or_default();
+                if setting_value(&mut conn, key).await? == ends["value"] {
+                    return Ok(None);
+                }
+                let cleared = sqlx::query(
+                    "UPDATE task_holds SET cleared_at=$2,cleared_by='ended' WHERE comment_id=$1 AND cleared_at IS NULL",
+                )
+                .bind(comment)
+                .bind(now)
+                .execute(&mut *conn)
+                .await?;
+                if cleared.rows_affected() == 0 {
+                    return Ok(None);
+                }
+                format!("Setting {key} changed; AQ assesses it again under the current Settings")
+            }
+            Some(on @ ("input" | "fleet_or_input")) => {
+                let Some(attempt) = attempt else {
+                    return Ok(None);
+                };
+                let Some(seen) = ends["graph_version"].as_u64() else {
+                    // First visit: what the hold saw, where it did not know it yet.
+                    let mut known = json!({"graph_version": graph_version});
+                    if ends["input"].is_null() {
+                        known["input"] = json!(input_fingerprint(&mut conn, task).await?);
+                    }
+                    if on == "fleet_or_input" && ends["fleet"].is_null() {
+                        known["fleet"] = json!(fleet_fingerprint(&mut conn).await?);
+                    }
+                    sqlx::query("UPDATE task_holds SET ends_on=ends_on||$2 WHERE comment_id=$1")
+                        .bind(comment)
+                        .bind(known)
+                        .execute(&mut *conn)
+                        .await?;
+                    return Ok(None);
+                };
+                let event = if seen != graph_version {
+                    "the task was edited in Graph"
+                } else if input_fingerprint(&mut conn, task).await? != ends["input"] {
+                    "the task got new input"
+                } else if on == "fleet_or_input"
+                    && fleet_fingerprint(&mut conn).await? != ends["fleet"]
+                {
+                    "a node's boot or worker build changed"
+                } else {
+                    return Ok(None);
+                };
+                let o = Override {
+                    operation_id: Uuid::new_v5(&comment, b"aq.hold-ended"),
+                    attempt_id: attempt,
+                    hold_code: reason.clone(),
+                    reason: event.into(),
+                    actor: "aq".into(),
+                    recorded_at_ms: now.timestamp_millis(),
+                    spent_microunits: None,
+                };
+                if !release(&mut conn, task, &o, "ended", now).await? {
+                    return Ok(None);
+                }
+                event.into()
+            }
+            _ => return Ok(None),
+        };
+        let thread = aq_task_comments::Thread {
+            project_id: project,
+            task_id: task,
+        };
+        let body = format!(
+            "AQ: this task's hold ended: {} (hold reason: {reason}), because {event}.",
+            phrase(&reason)
+        );
+        let id = Uuid::new_v5(&task, format!("aq.hold-ended/{comment}").as_bytes());
+        let author = aq_task_comments::Author::System {
+            component: "aq.swarm".into(),
+        };
+        match aq_task_comments::add(pool, id, thread, &author, &body, now).await {
+            Ok(_) | Err(aq_task_comments::Error::IdConflict) => {}
+            Err(e) => tracing::warn!(%task, error = ?e, "ended hold comment not posted"),
+        }
+        tracing::info!(%task, reason, event, "task hold ended by itself");
+        Ok(Some(reason))
+    };
+    ended
+        .await
+        .inspect_err(|e| tracing::warn!(%task, error = ?e, "task hold not rechecked"))
+        .ok()
+        .flatten()
+}
+
+/// Holds `task` with [`SOURCE_PUSH_OWED`] for its stopped `attempt` and names it in its system
+/// comment, in the caller's transaction. Like [`note`], nothing when a hold is already current.
+pub async fn push_owed(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    (project, task, attempt): (Uuid, Uuid, Uuid),
+    now: DateTime<Utc>,
+) -> Result<bool, Error> {
+    let seen = attempts_in(tx, task).await?;
+    let d = Decision {
+        project,
+        task,
+        reason: SOURCE_PUSH_OWED,
+        seen,
+        attempt: Some(attempt),
+    };
+    let Some(noted) = note(tx, &d, None, now).await? else {
+        return Ok(false);
+    };
+    comment_in(tx, (project, task), noted.comment_id, &noted.body, now).await?;
+    sqlx::query("UPDATE task_holds SET commented=TRUE WHERE comment_id=$1")
+        .bind(noted.comment_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(noted.new)
+}
+
+/// Ends `task`'s [`SOURCE_PUSH_OWED`] hold, in the caller's transaction: its branch moved.
+pub async fn push_arrived(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    at: (Uuid, Uuid),
+    now: DateTime<Utc>,
+) -> Result<bool, Error> {
+    end_push_owed(tx, at, now, "its task branch moved").await
+}
+
+/// Ends `task`'s [`SOURCE_PUSH_OWED`] hold, in the caller's transaction: a retry gave up the
+/// owed push and re-runs the task from its last pushed head.
+pub async fn push_given_up(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    at: (Uuid, Uuid),
+    now: DateTime<Utc>,
+) -> Result<bool, Error> {
+    end_push_owed(tx, at, now, "a retry re-runs it from its last pushed head").await
+}
+
+async fn end_push_owed(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    (project, task): (Uuid, Uuid),
+    now: DateTime<Utc>,
+    because: &str,
+) -> Result<bool, Error> {
+    let ended: Option<Uuid> = sqlx::query_scalar(
+        "UPDATE task_holds SET cleared_at=$3,cleared_by='ended' \
+         WHERE task_id=$1 AND reason=$2 AND cleared_at IS NULL RETURNING comment_id",
+    )
+    .bind(task)
+    .bind(SOURCE_PUSH_OWED)
+    .bind(now)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some(comment) = ended else {
+        return Ok(false);
+    };
+    let body = format!(
+        "AQ: this task's hold ended: {} (hold reason: {SOURCE_PUSH_OWED}), because {because}.",
+        phrase(SOURCE_PUSH_OWED)
+    );
+    let id = Uuid::new_v5(&task, format!("aq.hold-ended/{comment}").as_bytes());
+    comment_in(tx, (project, task), id, &body, now).await?;
+    tracing::info!(%task, reason = SOURCE_PUSH_OWED, "task hold ended by itself");
+    Ok(true)
+}
+
+async fn comment_in(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    (project_id, task_id): (Uuid, Uuid),
+    id: Uuid,
+    body: &str,
+    now: DateTime<Utc>,
+) -> Result<(), Error> {
+    let thread = aq_task_comments::Thread {
+        project_id,
+        task_id,
+    };
+    let author = aq_task_comments::Author::System {
+        component: "aq.swarm".into(),
+    };
+    match aq_task_comments::add_in_tx(tx, id, thread, &author, body, now).await {
+        Ok(_) | Err(aq_task_comments::Error::IdConflict) => Ok(()),
+        Err(_) => Err(Error::Invalid("task hold comment")),
+    }
+}
+
+/// Records `task.pause`: hold `paused`, which only `task.resume` ends, superseding any current
+/// hold (the next assessment after the resume records a still-valid one again). A running
+/// attempt continues; the gate keeps any new one from starting. None when the task is already
+/// paused or `operation` was recorded.
+pub async fn pause(
+    conn: &mut PgConnection,
+    (project, task): (Uuid, Uuid),
+    operation: Uuid,
+    (actor, reason): (&str, &str),
+    now: DateTime<Utc>,
+) -> Result<Option<Noted>, Error> {
+    if !valid_owner_reason(reason) {
+        return Err(Error::Invalid("pause reason"));
+    }
+    let mut tx = conn.begin().await?;
+    lock_budget(&mut tx, task).await?;
+    let paused: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM task_holds WHERE task_id=$1 AND cleared_at IS NULL AND reason='paused')",
+    )
+    .bind(task)
+    .fetch_one(&mut *tx)
+    .await?;
+    if paused {
+        return Ok(None);
+    }
+    sqlx::query("UPDATE task_holds SET cleared_at=$2,cleared_by='superseded' WHERE task_id=$1 AND cleared_at IS NULL")
+        .bind(task)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    let attempt = latest_attempt(&mut tx, task).await?;
+    let body = format!(
+        "AQ: {actor} paused this task: {reason}. It is not offered, and no result of it starts an attempt, until task.resume."
+    );
+    let body: String = body.chars().take(2048).collect();
+    let inserted = sqlx::query(
+        "INSERT INTO task_holds(comment_id,task_id,attempts,project_id,reason,attempt_id,comment_body,held_at,ends_on) \
+         SELECT $1,$2,count(*),$3,'paused',$4,$5,$6,$7 FROM execution_attempts WHERE task_id=$2 \
+         ON CONFLICT DO NOTHING RETURNING comment_id,attempt_id,reason,comment_body",
+    )
+    .bind(Uuid::new_v5(&task, format!("aq.task-pause/{operation}").as_bytes()))
+    .bind(task)
+    .bind(project)
+    .bind(attempt)
+    .bind(&body)
+    .bind(now)
+    .bind(ends_on(&mut tx, task, PAUSED).await?)
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(inserted.map(|r| Noted {
+        comment_id: r.get("comment_id"),
+        attempt_id: r.get::<Option<Uuid>, _>("attempt_id").unwrap_or_default(),
+        reason: r.get("reason"),
+        body: r.get("comment_body"),
+        new: true,
+    }))
+}
+
+/// Whether `task` is paused (`task.pause`). A failed read counts as not paused: the gate in
+/// the attempt trigger still refuses a start.
+pub async fn paused(pool: &PgPool, task: Uuid) -> bool {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM task_holds WHERE task_id=$1 AND cleared_at IS NULL AND reason='paused')",
+    )
+    .bind(task)
+    .fetch_one(pool)
+    .await
+    .unwrap_or(false)
+}
+
+/// Records `task.resume`: ends the task's pause. Whether one was current.
+pub async fn resume(
+    conn: &mut PgConnection,
+    task: Uuid,
+    now: DateTime<Utc>,
+) -> Result<bool, Error> {
+    let ended = sqlx::query(
+        "UPDATE task_holds SET cleared_at=$2,cleared_by='ended' WHERE task_id=$1 AND cleared_at IS NULL AND reason='paused'",
+    )
+    .bind(task)
+    .bind(now)
+    .execute(conn)
+    .await?;
+    Ok(ended.rows_affected() > 0)
 }
 
 async fn has_holds(conn: &mut PgConnection) -> Result<bool, Error> {
@@ -536,22 +973,35 @@ pub async fn note(
         Some(custom) => custom,
         None => default_comment(conn, d).await?,
     };
+    let ends = match format(conn).await? >= SELF_CLEARING_FORMAT {
+        true => Some(ends_on(conn, d.task, d.reason).await?),
+        false => None,
+    };
     // Only while the count the decision saw is current, in this one statement.
-    let inserted = sqlx::query(
-        "INSERT INTO task_holds(comment_id,task_id,attempts,project_id,reason,attempt_id,comment_body,held_at) \
+    let sql = match ends {
+        Some(_) => {
+            "INSERT INTO task_holds(comment_id,task_id,attempts,project_id,reason,attempt_id,comment_body,held_at,ends_on) \
+         SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9 WHERE (SELECT count(*) FROM execution_attempts WHERE task_id=$2)=$3 \
+         ON CONFLICT DO NOTHING RETURNING comment_id,attempt_id,reason,comment_body"
+        }
+        None => {
+            "INSERT INTO task_holds(comment_id,task_id,attempts,project_id,reason,attempt_id,comment_body,held_at) \
          SELECT $1,$2,$3,$4,$5,$6,$7,$8 WHERE (SELECT count(*) FROM execution_attempts WHERE task_id=$2)=$3 \
-         ON CONFLICT DO NOTHING RETURNING comment_id,attempt_id,reason,comment_body",
-    )
-    .bind(comment)
-    .bind(d.task)
-    .bind(d.seen)
-    .bind(d.project)
-    .bind(d.reason)
-    .bind(attempt)
-    .bind(body)
-    .bind(now)
-    .fetch_optional(&mut *conn)
-    .await?;
+         ON CONFLICT DO NOTHING RETURNING comment_id,attempt_id,reason,comment_body"
+        }
+    };
+    let inserted = sqlx::query(sql)
+        .bind(comment)
+        .bind(d.task)
+        .bind(d.seen)
+        .bind(d.project)
+        .bind(d.reason)
+        .bind(attempt)
+        .bind(body)
+        .bind(now)
+        .bind(ends)
+        .fetch_optional(&mut *conn)
+        .await?;
     Ok(inserted.map(|r| noted(&r, true)))
 }
 
@@ -688,7 +1138,10 @@ async fn record_hold(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Current {
     pub reason: String,
-    pub attempt_id: Uuid,
+    /// None only for a pause recorded before the task's first attempt.
+    pub attempt_id: Option<Uuid>,
+    /// What ends it ([`ends_on_words`]).
+    pub ends_on: Value,
     /// The attempt's authority status.
     pub status: String,
     pub held_at: DateTime<Utc>,
@@ -717,8 +1170,9 @@ pub async fn current(pool: &PgPool, project: Uuid, task: Uuid) -> Result<Option<
         return Ok(None);
     }
     let row = sqlx::query(
-        "SELECT h.reason,h.attempt_id,h.held_at,COALESCE(p.state->>'status',e.state->>'status','unknown') AS status \
-         FROM task_holds_current h JOIN execution_attempts e ON e.attempt_id=h.attempt_id \
+        "SELECT h.reason,h.attempt_id,h.held_at,COALESCE(p.state->>'status',e.state->>'status','unknown') AS status, \
+         COALESCE(to_jsonb(h)->'ends_on','{\"on\":\"new_attempt\"}') AS ends_on \
+         FROM task_holds_current h LEFT JOIN execution_attempts e ON e.attempt_id=h.attempt_id \
          LEFT JOIN profiled_authority_hot p ON p.attempt_id=h.attempt_id \
          WHERE h.task_id=$1 AND h.project_id=$2",
     )
@@ -729,6 +1183,7 @@ pub async fn current(pool: &PgPool, project: Uuid, task: Uuid) -> Result<Option<
     Ok(row.map(|r| Current {
         reason: r.get("reason"),
         attempt_id: r.get("attempt_id"),
+        ends_on: r.get("ends_on"),
         status: r.get("status"),
         held_at: r.get("held_at"),
     }))
@@ -779,8 +1234,10 @@ pub async fn sweep(
         return Ok(0);
     }
     let held: Vec<(Uuid, Option<String>)> = sqlx::query_as(
-        "SELECT h.task_id,e.state#>>'{offer,manifest,bindings,graph_id}' FROM task_holds_current h \
-         JOIN execution_attempts e ON e.attempt_id=h.attempt_id ORDER BY h.checked_at NULLS FIRST,h.task_id LIMIT $1",
+        "SELECT h.task_id,COALESCE(e.state#>>'{offer,manifest,bindings,graph_id}',b.binding->>'graph_workspace_id') \
+         FROM task_holds_current h LEFT JOIN execution_attempts e ON e.attempt_id=h.attempt_id \
+         LEFT JOIN project_execution_bindings b ON b.project_id=h.project_id \
+         ORDER BY h.checked_at NULLS FIRST,h.task_id LIMIT $1",
     )
     .bind(SWEEP)
     .fetch_all(&mut *conn)
@@ -1051,7 +1508,7 @@ mod tests {
         }
         assert!(
             is_hold("stall_quarantined"),
-            "a quarantine lasts until an owner acts"
+            "a quarantine is a recorded hold"
         );
         for code in [
             "replacement_prior_execution_uncertain",
@@ -1067,9 +1524,13 @@ mod tests {
     fn comments_use_the_phrase_and_never_free_text() {
         let body = comment_body("replacement_policy_retry_budget_exhausted");
         assert!(body.contains("the catalog retry policy's maximum attempts are used up"));
-        assert!(body.contains("not offered again"));
-        assert!(body.contains("an owner retry starts its budget again"));
-        assert!(comment_body("stall_quarantined").contains("owner retry with an explicit reason"));
+        assert!(body.contains("offered again when Setting max_attempts changes"));
+        assert!(body.contains("owner retry, which starts its budget again"));
+        let stall = comment_body("stall_quarantined");
+        assert!(stall.contains("owner retry with an explicit reason"));
+        assert!(stall.contains("offered again when the task's input changes"));
+        assert!(comment_body(NEVER_GRANTED).contains("a node's boot or worker build changes"));
+        assert!(comment_body("replacement_effects_unreconciled").contains("new attempt"));
         assert!(comment_body("handoff_successor_stuck").contains("AQ keeps offering it"));
         assert!(valid_code("handoff_successor_stuck"));
         for bad in ["", "Bad", "has space", "drop;table", "_x"] {
@@ -1093,6 +1554,44 @@ mod tests {
         assert!(budget.contains("lost after a reboot, and its retry budget is exhausted"));
         let unknown = body(LostAfterCrash, "x_y");
         assert!(unknown.contains("and held by the retry policy: x_y (hold reason: x_y)"));
+    }
+    #[test]
+    fn every_hold_names_what_ends_it_in_words() {
+        assert_eq!(
+            setting_of("lineage_retry_budget_exhausted"),
+            Some("max_attempts")
+        );
+        assert_eq!(
+            setting_of("lineage_cost_budget_exhausted"),
+            Some("max_cost_microunits")
+        );
+        assert_eq!(setting_of(NEVER_GRANTED), None);
+        assert_eq!(setting_of("handoff_successor_stuck"), None);
+        let words = |v: Value| ends_on_words(&v);
+        assert_eq!(
+            words(json!({"on":"setting","setting":"max_attempts","value":3})),
+            "Ends by itself when Setting max_attempts changes, or on an owner retry with a reason."
+        );
+        assert!(
+            words(json!({"on":"input"}))
+                .starts_with("Ends by itself when the task's input changes (")
+        );
+        assert!(
+            words(json!({"on":"fleet_or_input"})).contains("a node's boot or worker build changes")
+        );
+        assert_eq!(
+            words(json!({"on":"command","command":"task.resume"})),
+            "Ends only on task.resume."
+        );
+        assert!(words(json!({"on":"new_attempt"})).contains("new attempt"));
+        assert_eq!(
+            words(json!({"on":"ref_moved","ref":"refs/heads/aq/t","from":"ab"})),
+            "Ends by itself when its task branch refs/heads/aq/t moves from ab, or on an owner retry with a reason."
+        );
+        assert_eq!(gate_code(PAUSED), Some(PAUSED));
+        assert_eq!(gate_code(SOURCE_PUSH_OWED), Some(SOURCE_PUSH_OWED));
+        assert_eq!(gate_code("returns_exhausted"), Some("returns_exhausted"));
+        assert_eq!(gate_code("handoff_successor_stuck"), None);
     }
     #[test]
     fn the_skip_warn_is_rate_limited() {

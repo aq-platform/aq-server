@@ -63,6 +63,23 @@ fn register_action(commands: &mut Vec<CommandSpec>, a: &ActionSpec) -> Result<()
 }
 
 fn configure_routes(command: &mut CommandSpec) {
+    // Both supervisor bridges refuse legacy authoring writes in scoped
+    // builds. Preserve the owner's existing route without advertising a
+    // supervisor command that the bridge will always refuse.
+    #[cfg(feature = "scoped_playbooks")]
+    if command.name.starts_with("playbook.source.") && command.kind == Kind::Mutation {
+        return;
+    }
+    #[cfg(all(feature = "scoped_playbooks", not(feature = "supervisor_full_access")))]
+    if command.name.starts_with("playbook.library.")
+        && let Some(owner) = command.owner
+    {
+        let path = format!("/v1/supervisor/admin{}", owner.path);
+        command.supervisor = Some(Route {
+            path: Box::leak(path.into_boxed_str()),
+            ..owner
+        });
+    }
     if matches!(
         command.name,
         "task.edit"
@@ -72,6 +89,8 @@ fn configure_routes(command: &mut CommandSpec) {
             | "task.route.clear"
             | "task.dependency.add"
             | "task.dependency.remove"
+            | "task.dependency.cross_project.add"
+            | "task.dependency.cross_project.remove"
             | "task.parent.set"
     ) {
         command.supervisor = Some(Route::action());
@@ -91,6 +110,7 @@ fn configure_routes(command: &mut CommandSpec) {
         && !matches!(
             command.name,
             "provider.login.import"
+                | "observation.transport.recover"
                 | "task.workspace.show"
                 | "task.workspace.request"
                 | "project.workspace.requests"

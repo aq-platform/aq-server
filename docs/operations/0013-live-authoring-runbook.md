@@ -65,7 +65,7 @@ runbook.
 
 | # | Action | Expected | Rollback |
 | --- | --- | --- | --- |
-| 1.1 | Confirm every plan task is merged: engine A1–A7 and C5, server B1 (final re-vendor at 0.2.0) to D4, dashboard E1 and E2, F1. `ls vendor \| grep aq-playbooks` in the tree to deploy. | One engine tree, pin `aq-playbooks-source-0.2.0-c21c35fe.json`. No `aq-playbooks-e7df379`. `docs/status.md` no longer carries the "Do not deploy" banner. | None needed. |
+| 1.1 | Confirm every plan task is merged: engine A1–A7 and C5, server B1 (final re-vendor at 0.2.0) to D4, dashboard E1 and E2, F1. `ls vendor \| grep aq-playbooks` in the tree to deploy. | One engine tree, pin `aq-playbooks-source-0.2.0-e8b8241f.json`. No `aq-playbooks-e7df379`. `docs/status.md` no longer carries the "Do not deploy" banner. | None needed. |
 | 1.2 | Build deploy branches the way the last rollout did: a local branch that merges the feature branch with what the live stack runs, for aq-server and aq-dashboard. Check the frozen migrations: `sha256sum crates/aq-server/migrations/0119_internal_work.sql crates/aq-server/migrations/0120_routing.sql`. | The two digests recorded in the 0119 runbook (`0f33f8ca…`, `f5678db5…`). A different digest: stop. | Delete the local deploy branch. |
 | 1.3 | Build the images from the deploy tree: the server image, and the internal-work host image (the supervisor host image with the engine CLI, Task C3). Build the dashboard bundle with `pnpm build && node scripts/bundle-manifest.mjs dist --official`. **(command to confirm: the exact image build commands and tags; the last rollout used per-rollout Dockerfiles described in its `PREPARATION-REPORT.md`)** | Two image ids, both labelled with the deploy commit. Put them in `SRV_IMG` and `SUP_IMG`. | Remove the new image tags. |
 | 1.4 | The stack is idle: `curl -fsS "$API/api/v1/swarm" \| python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["server"]["running_agents"])'` | `0`. If not, wait. | None. |
@@ -529,6 +529,11 @@ that reaches a bound with work left is followed after 10 ms, not after
 | `tick_transitions` | 256 | 1–4096 | Run transitions of the one tick, for the whole server. |
 | `tick_budget_ms` | 15 000 | 1 000–120 000 | The tick starts no new transition after this long. |
 | `route_error_retries` | 3 | 0–20 | Routing runs retired and the task asked about again, per task version. |
+
+With the `research_loops` build feature, the driver limits also contain
+`research_chunk_operations` (1–100, default 100) for the Graph mutations in one
+batch chunk and `research_output_max_bytes` (1–1 048 576, default 1 048 576) for
+a task's structured output file.
 
 A command a transition creates is handed to the host in the same tick, before
 the next transition, so its `deadline_ms` is spent in the host call and not

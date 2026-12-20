@@ -166,23 +166,34 @@ fn ollama_fixture() -> (Fx, SelectionInputs) {
     }];
     placement.backend = Some(BackendKind::DockerLocal);
     input.placement = Some(placement);
+    let endpoint = artifact("aq.provider-record/00000000-0000-0000-0000-000000000007");
+    input.credentials[1].profile = endpoint.clone();
+    input.credentials[1].provider = "ollama".into();
+    input.node.credential_bindings[1].credential_profile = endpoint.clone();
+    input.observations[1].scope.credential_profile = endpoint;
+    input.observations[1].scope.provider = "ollama".into();
+    input.observations[1].scope.model = None;
+    credentials::prepared_credentials(&mut input);
     (fx, input)
 }
 
 #[test]
 fn ollama_uses_only_exact_node_route_and_models_without_credentials() {
     let (mut fx, mut input) = ollama_fixture();
-    input.credentials.clear();
-    input.node.credential_bindings.clear();
-    input.observations.clear();
+    input.credentials.remove(0);
+    input.node.credential_bindings.remove(0);
+    input.observations.remove(0);
     for model in ["qwen3.8:27b-96k", "qwen3.5:9b"] {
         fx.intelligence.candidates[0].model = model.into();
         let resolved = select(&fx, &input).unwrap().resolved.unwrap();
         assert_eq!(resolved.choice.model, model);
-        assert!(resolved.choice.credential_delivery.is_none());
+        assert!(resolved.choice.credential_delivery.is_some());
         assert!(resolved.choice.manifest_credentials().is_empty());
-        assert_eq!(resolved.credential_revision, 0);
-        assert!(resolved.traces[0].credential_profile.is_none());
+        assert_eq!(resolved.credential_revision, 1);
+        assert_eq!(
+            resolved.choice.credential_profile,
+            input.credentials.last().unwrap().profile
+        );
     }
     for (provider, model, reason) in [
         (
@@ -218,6 +229,30 @@ fn ollama_uses_only_exact_node_route_and_models_without_credentials() {
     let outcome = select(&fx, &input).unwrap();
     assert!(outcome.resolved.is_none());
     assert_eq!(outcome.traces[0].state, CandidateState::MissingCredentials);
+}
+
+#[test]
+fn ollama_requires_an_authorized_endpoint_and_fresh_delivery() {
+    let (fx, input) = ollama_fixture();
+    for missing in [
+        "owner",
+        "enabled",
+        "provisionable",
+        "binding",
+        "observation",
+        "profile",
+    ] {
+        let mut bad = input.clone();
+        match missing {
+            "owner" => bad.credentials[1].material_owner = None,
+            "enabled" => bad.credentials[1].enabled = false,
+            "provisionable" => bad.credentials[1].provisionable = false,
+            "binding" => bad.node.credential_bindings[1].expires_at_ms = bad.now_ms,
+            "observation" => bad.observations.clear(),
+            _ => bad.credentials[1].profile = artifact("unrelated"),
+        }
+        assert!(select(&fx, &bad).unwrap().resolved.is_none(), "{missing}");
+    }
 }
 
 #[test]
@@ -265,9 +300,12 @@ fn ollama_ignores_configured_openai_credentials() {
         input.credentials[0].kind = kind;
         let resolved = select(&fx, &input).unwrap().resolved.unwrap();
         assert!(resolved.choice.manifest_credentials().is_empty());
-        assert!(resolved.choice.credential_delivery.is_none());
-        assert_eq!(resolved.credential_revision, 0);
-        assert!(resolved.traces[0].credential_profile.is_none());
+        assert!(resolved.choice.credential_delivery.is_some());
+        assert_eq!(resolved.credential_revision, 1);
+        assert_eq!(
+            resolved.choice.credential_profile,
+            input.credentials.last().unwrap().profile
+        );
     }
 }
 
@@ -304,3 +342,136 @@ fn ollama_missing_opencode_harness_has_specific_node_refusal() {
         vec!["node_does_not_advertise_opencode_on_ollama"]
     );
 }
+
+#[test]
+fn ollama_resolves_historical_picker_names_to_exact_reported_models() {
+    let (mut fx, mut input) = ollama_fixture();
+    let qualified = "ollama/qwen3.8:27b-96k";
+    fx.intelligence.candidates[0].model = qualified.into();
+    let selected = select(&fx, &input).unwrap().resolved.unwrap();
+    assert_eq!(selected.choice.model, "qwen3.8:27b-96k");
+    assert_eq!(selected.traces[0].model, selected.choice.model);
+    assert!(selected.choice.profile_candidate_id.contains(qualified));
+    input.node.harnesses[0].ollama_models.push(qualified.into());
+    assert_eq!(
+        select(&fx, &input).unwrap().resolved.unwrap().choice.model,
+        qualified
+    );
+    input.node.harnesses[0].ollama_models.clear();
+    assert!(select(&fx, &input).unwrap().resolved.is_none());
+}
+
+#[test]
+fn local_ollama_uses_the_authenticated_node_sandbox_without_delegated_placement() {
+    let (fx, mut input) = ollama_fixture();
+    input.placement = None;
+    let choice = select(&fx, &input).unwrap().resolved.unwrap().choice;
+    assert!(choice.is_local_ollama());
+    let mut missing = input.clone();
+    missing.node.harnesses[0].bundle = None;
+    assert!(select(&fx, &missing).unwrap().resolved.is_none());
+    let mut missing = input.clone();
+    missing.node.harnesses[0].capabilities.clear();
+    assert!(select(&fx, &missing).unwrap().resolved.is_none());
+    let mut missing = input.clone();
+    missing.node.harnesses[0].ollama_models.clear();
+    assert!(select(&fx, &missing).unwrap().resolved.is_none());
+    let denied = change_confinement(&fx, Confinement::NativeRequired, &mut input);
+    assert!(select(&denied, &input).unwrap().resolved.is_none());
+}
+
+const MAGNITUDE_QWEN4: &str =
+    "magnitude/hf:magnitudedev/Qwen4-35B-A3B-GGUF/NVFP4/Qwen4-35B-A3B-NVFP4-00001-of-00002.gguf";
+
+#[test]
+fn magnitude_requires_its_exact_route_and_model_on_the_same_local_worker() {
+    let (mut fx, mut input) = ollama_fixture();
+    input.placement = None;
+    fx.intelligence.candidates[0].model = MAGNITUDE_QWEN4.into();
+    let magnitude = opencode_magnitude_qualification();
+    assert_eq!(
+        magnitude.digest.as_str(),
+        "d87784a375bcfa1b250dd508ef2ea994e7c0d5330e684de8ebeee75693cabc48"
+    );
+    assert!(
+        resolve_template_qualifications(&[(OPENCODE_MAGNITUDE.into(), magnitude.clone())].into())
+            .is_err()
+    );
+    // An Ollama tag alone must not route this request.
+    input.node.harnesses[0]
+        .ollama_models
+        .push(MAGNITUDE_QWEN4.into());
+    let missing = select(&fx, &input).unwrap();
+    assert!(missing.resolved.is_none());
+    assert_eq!(
+        missing.traces[0].reason_codes,
+        ["node_does_not_advertise_magnitude_model"]
+    );
+    assert!(
+        !opencode_local_models(input.node.harnesses[0].clone())
+            .contains(&MAGNITUDE_QWEN4.to_string())
+    );
+
+    input.node.harnesses[0]
+        .template_harness_qualifications
+        .insert(OPENCODE_MAGNITUDE.into(), magnitude);
+    let installed = &input.node.harnesses[0];
+    resolve_template_qualifications(&installed.template_harness_qualifications).unwrap();
+    assert_eq!(
+        opencode_local_models(installed.clone()),
+        installed.ollama_models
+    );
+    let choice = select(&fx, &input).unwrap().resolved.unwrap().choice;
+    assert_eq!(choice.model, MAGNITUDE_QWEN4);
+    assert_eq!(choice.provider, "ollama");
+    assert!(choice.is_local_ollama());
+    assert!(choice.manifest_credentials().is_empty());
+    assert_eq!(choice.credential_profile, input.credentials[1].profile);
+    assert!(check_opencode_provider(installed, "openai", MAGNITUDE_QWEN4).is_err());
+
+    let mut drift = installed.clone();
+    drift
+        .template_harness_qualifications
+        .get_mut(OPENCODE_MAGNITUDE)
+        .unwrap()
+        .digest = Digest::of(b"changed");
+    assert!(resolve_template_qualifications(&drift.template_harness_qualifications).is_err());
+    assert!(check_opencode_provider(&drift, "ollama", MAGNITUDE_QWEN4).is_err());
+    // A fresh report dropping the exact model closes the grant fence.
+    input.node.harnesses[0].ollama_models.pop();
+    assert!(select(&fx, &input).unwrap().resolved.is_none());
+    assert!(check_opencode_provider(&input.node.harnesses[0], "ollama", MAGNITUDE_QWEN4).is_err());
+    fx.intelligence.candidates[0].model = "qwen3.5:9b".into();
+    assert_eq!(
+        select(&fx, &input).unwrap().resolved.unwrap().choice.model,
+        "qwen3.5:9b"
+    );
+}
+
+#[test]
+fn reserved_aliases_are_never_normalized_to_an_ollama_or_magnitude_route() {
+    let (mut fx, mut input) = ollama_fixture();
+    let h = &mut input.node.harnesses[0];
+    h.template_harness_qualifications.insert(
+        OPENCODE_MAGNITUDE.into(),
+        opencode_magnitude_qualification(),
+    );
+    h.ollama_models.push(MAGNITUDE_QWEN4.into());
+    for alias in [
+        format!("ollama/{MAGNITUDE_QWEN4}"),
+        MAGNITUDE_QWEN4.trim_start_matches("magnitude/").into(),
+        MAGNITUDE_QWEN4.to_ascii_uppercase(),
+        "magnitude/hf:magnitudedev/../other".into(),
+        "magnitude/hf:magnitudedev/".into(),
+        "magnitude/qwen3.5:9b".into(),
+    ] {
+        fx.intelligence.candidates[0].model = alias.clone();
+        assert!(select(&fx, &input).unwrap().resolved.is_none(), "{alias}");
+        input.node.harnesses[0].ollama_models.push(alias.clone());
+        assert!(select(&fx, &input).unwrap().resolved.is_none(), "{alias}");
+        assert!(!opencode_local_models(input.node.harnesses[0].clone()).contains(&alias));
+    }
+}
+
+#[path = "opencode_qualification.rs"]
+mod qualification;

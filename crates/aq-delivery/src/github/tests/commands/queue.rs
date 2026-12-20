@@ -2,6 +2,9 @@
 use super::*;
 use crate::policy::{GitHubAdapter, QueueWait};
 
+mod live_target;
+mod migration_wait;
+
 /// 2026-11-26T00:00:00Z: the merge began here.
 const SINCE_MS: i64 = 1_795_651_200_000;
 const AFTER: &str = "2026-11-26T00:05:00Z";
@@ -54,6 +57,104 @@ fn graphql_bodies(mock: &Mock) -> Vec<Value> {
         .filter(|r| r.path == "/api/graphql")
         .map(|r| r.body.clone())
         .collect()
+}
+
+#[tokio::test]
+async fn a_head_move_between_the_pull_and_queue_reads_is_a_typed_refusal() {
+    let git = FakeGit::start(healthy);
+    let (delivery, mock) = delivery(&git).await;
+    mock.reply(200, vec![], pull(7, json!({})));
+    let mut look = queue_look(true, None, None);
+    look["data"]["repository"]["pullRequest"]["headRefOid"] = json!(sha('e'));
+    mock.reply(200, vec![], look);
+    let refused = done(merge(&delivery, false, 0).await);
+    assert_eq!(
+        (refused.outcome, refused.output),
+        ("refused", json!({"reason":"head_changed"}))
+    );
+    assert_eq!(graphql_bodies(&mock).len(), 1);
+    assert!(git.operations().is_empty());
+}
+
+#[tokio::test]
+async fn a_head_move_at_enqueue_is_a_typed_refusal_after_the_pinned_write() {
+    let git = FakeGit::start(healthy);
+    let (delivery, mock) = delivery(&git).await;
+    queued(&mock, None, None);
+    mock.reply(
+        200,
+        vec![],
+        json!({"data":null,"errors":[{"type":"UNPROCESSABLE","message":"Head changed"}]}),
+    );
+    let mut moved = pull(7, json!({}));
+    moved["head"]["sha"] = json!(sha('e'));
+    mock.reply(200, vec![], moved);
+    let refused = done(merge(&delivery, false, 0).await);
+    assert_eq!(
+        (refused.outcome, refused.output),
+        ("refused", json!({"reason":"head_changed"}))
+    );
+    assert_eq!(graphql_bodies(&mock)[1]["variables"]["head"], sha('a'));
+    assert!(git.operations().is_empty());
+}
+
+#[tokio::test]
+async fn delivery_refuses_migrations_that_collide_with_main_or_break_catalog_order() {
+    for (names, expected) in [
+        (vec!["0285_task.sql"], Some("expected 0290")),
+        (vec!["0291_task.sql"], Some("expected 0290")),
+        (
+            vec!["0290_first.sql", "0290_second.sql"],
+            Some("expected 0291"),
+        ),
+        (vec!["0290_task.sql"], None),
+    ] {
+        let git = FakeGit::start(healthy);
+        let (delivery, mock) = delivery(&git).await;
+        mock.scripted_catalog
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        queued(&mock, None, None);
+        let catalog = |files: &[&str]| {
+            json!(
+                files
+                    .iter()
+                    .map(|name| json!({
+                        "path": format!("crates/aq-server/migrations/{name}")
+                    }))
+                    .collect::<Vec<_>>()
+            )
+        };
+        mock.reply(200, vec![], catalog(&names));
+        mock.reply(200, vec![], catalog(&["0285_main.sql", "0289_latest.sql"]));
+        mock.reply(200, vec![], json!({"merge_base_commit":{"sha":sha('c')}}));
+        mock.reply(200, vec![], catalog(&["0284_common.sql"]));
+
+        if let Some(expected) = expected {
+            let refused = done(merge(&delivery, false, 0).await);
+            assert_eq!(refused.outcome, "conflict");
+            assert_eq!(refused.diagnostic, Some("migration_order_conflict"));
+            assert!(refused.detail.unwrap().contains(expected));
+            assert_eq!(graphql_bodies(&mock).len(), 1, "queue read only");
+            assert!(!paths(&mock).iter().any(|(method, _)| method == "PUT"));
+        } else {
+            mock.reply(
+                200,
+                vec![],
+                json!({"data":{"repository":{"ref":{"target":{"oid":sha('d')}},"mergeQueue":{"entries":{
+                    "nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}
+                }}}}}),
+            );
+            enqueue(&mock);
+            assert!(matches!(merge(&delivery, false, 0).await, Step::Retry(_)));
+            assert!(
+                graphql_bodies(&mock).last().unwrap()["query"]
+                    .as_str()
+                    .unwrap()
+                    .contains("enqueuePullRequest")
+            );
+        }
+        assert!(git.operations().is_empty());
+    }
 }
 
 #[tokio::test]
@@ -136,6 +237,7 @@ async fn a_removal_maps_onto_conflict_not_mergeable_or_a_new_enqueue() {
         vec![],
         json!({"data": null, "errors": [{"type": "UNPROCESSABLE", "message": "Pull request is not mergeable"}]}),
     );
+    mock.reply(200, vec![], pull(7, json!({})));
     assert_eq!(
         done(merge(&delivery, false, 0).await).outcome,
         "not_mergeable"
@@ -235,6 +337,72 @@ async fn failed_merge_group_checks_return_conflict_with_the_names_and_the_log() 
     assert!(git.operations().is_empty());
 }
 
+/// P37: a pull request whose merge group failed a required check can sit at
+/// the head of the queue (X7a, 40 minutes). The wait reads the group's checks
+/// at each look, ends at the first failed one and takes the entry out itself.
+#[tokio::test]
+async fn a_live_entry_whose_merge_group_failed_is_dequeued_at_the_next_look() {
+    for (conclusion, failed) in [("failure", true), ("null", false)] {
+        let git = FakeGit::start(healthy);
+        let (delivery, mock) = delivery(&git).await;
+        mock.reply(200, vec![], pull(7, json!({})));
+        let mut look = queue_look(true, Some("AWAITING_CHECKS"), None);
+        look["data"]["repository"]["pullRequest"]["mergeQueueEntry"]["headCommit"] =
+            json!({"oid": sha('9')});
+        mock.reply(200, vec![], look);
+        let (status, conclusion) = match conclusion {
+            "null" => ("in_progress", Value::Null),
+            done => ("completed", json!(done)),
+        };
+        mock.reply(200, vec![], json!([]));
+        mock.reply(200, vec![], json!({"name": "main", "protected": false}));
+        mock.reply(
+            200,
+            vec![],
+            json!({"total_count": 1, "check_runs": [
+            {"id": 9, "name": "unit", "status": status, "conclusion": conclusion}]}),
+        );
+        mock.reply(200, vec![], no_statuses());
+        if failed {
+            mock.reply(
+                200,
+                vec![],
+                json!({"data": {"dequeuePullRequest": {"mergeQueueEntry": {"state": "QUEUED"}}}}),
+            );
+            let c = done(merge(&delivery, false, 0).await);
+            assert_eq!(
+                (c.outcome, c.diagnostic),
+                ("conflict", Some("merge_group_failed"))
+            );
+            let pr = c.pull_request.unwrap();
+            assert_eq!(
+                (pr.checks_state, pr.checks_failed),
+                ("failed", vec!["unit".to_string()])
+            );
+            let bodies = graphql_bodies(&mock);
+            assert!(
+                bodies.last().unwrap()["query"]
+                    .as_str()
+                    .unwrap()
+                    .contains("dequeuePullRequest")
+            );
+            assert_eq!(bodies.last().unwrap()["variables"]["id"], "PR_7");
+        } else {
+            assert!(matches!(merge(&delivery, false, 0).await, Step::Retry(_)));
+            assert!(
+                !graphql_bodies(&mock)
+                    .iter()
+                    .any(|b| b["query"].as_str().unwrap().contains("dequeuePullRequest"))
+            );
+        }
+        assert!(mock.seen().iter().any(|r| {
+            r.path
+                .ends_with(&format!("/commits/{}/check-runs", sha('9')))
+        }));
+        assert!(git.operations().is_empty());
+    }
+}
+
 #[tokio::test]
 async fn a_merge_past_its_deadline_observes_existing_entries_without_mutating_the_queue() {
     let git = FakeGit::start(healthy);
@@ -273,8 +441,8 @@ fn event(id: &str, at: &str, reason: Option<&str>) -> Value {
 
 fn recovery_look(head: &str, events: &[Value]) -> Value {
     json!({"data": {"repository": {"pullRequest": {
-        "id": "PR_7", "isMergeQueueEnabled": true, "state": "OPEN",
-        "headRefOid": head, "baseRefName": "main", "baseRefOid": sha('c'),
+        "id": "PR_7", "isDraft": false, "isMergeQueueEnabled": true, "state": "OPEN",
+        "headRefOid": head, "baseRefName": "main", "baseRefOid": sha('c'), "baseRef":live_base(),
         "mergeQueueEntry": null, "timelineItems": {"nodes": events}
     }}}})
 }
@@ -689,11 +857,19 @@ async fn queue_observation_requires_a_live_entry_on_the_exact_head() {
         );
         let pr = &mut look["data"]["repository"]["pullRequest"];
         pr["headRefOid"] = json!(head);
+        let group = head == sha('a') && entry_head.as_ref().is_some_and(|e| *e != head);
         if let Some(entry_head) = entry_head {
             pr["mergeQueueEntry"]["position"] = json!(3);
             pr["mergeQueueEntry"]["headCommit"] = json!({"oid": entry_head});
         }
         mock.reply(200, vec![], look);
+        if group {
+            // The entry's group commit is read for failed checks: none yet.
+            mock.reply(200, vec![], json!([]));
+            mock.reply(200, vec![], json!({"name": "main", "protected": false}));
+            mock.reply(200, vec![], json!({"total_count": 0, "check_runs": []}));
+            mock.reply(200, vec![], no_statuses());
+        }
         let mut observation = crate::policy::MergeObservation::default();
         let outcome = app
             .merge_observed(
@@ -754,4 +930,40 @@ async fn an_enqueue_reports_position_and_time_from_the_same_entry() {
             (entry_head == sha('a')).then_some(Some(4))
         );
     }
+}
+
+/// Automatic delivery uses the lower-level GraphQL helper. It must never
+/// dispatch the owner/global-only pull_request.enqueue operator command.
+#[tokio::test]
+async fn automatic_enqueue_never_calls_the_operator_command() {
+    let git = FakeGit::start(healthy);
+    let (delivery, mock) = delivery(&git).await;
+    queued(&mock, None, None);
+    enqueued_at(&mock, AFTER, &sha('a'));
+    assert_eq!(
+        merge(&delivery, false, 0).await,
+        Step::Retry("enqueued in the merge queue".into())
+    );
+    let seen = mock.seen();
+    let calls: Vec<_> = seen
+        .iter()
+        .skip(1)
+        .map(|r| (r.method.as_str(), r.path.as_str()))
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            ("GET", "/api/v3/repos/Acme/widgets/pulls/7"),
+            ("POST", "/api/graphql"),
+            ("POST", "/api/graphql"),
+        ]
+    );
+    assert!(seen.iter().all(
+        |r| !r.path.contains("enqueue") && !r.body.to_string().contains("pull_request.enqueue")
+    ));
+    assert_eq!(
+        seen.last().unwrap().body["variables"],
+        json!({"id": "PR_7", "head": sha('a')})
+    );
+    assert!(git.operations().is_empty());
 }

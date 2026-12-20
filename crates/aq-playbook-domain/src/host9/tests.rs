@@ -445,3 +445,30 @@ fn routing_playbook_balancing_policy_survives_compaction() {
     asked["balancing"]["hard_ceiling_percent"] = json!(101);
     assert!(route_from_input(&asked, &options(), provenance()).is_none());
 }
+
+#[test]
+fn typed_qualification_survives_placement_and_invalid_requirements_do_not_disappear() {
+    let mut asked = input("standard-high", &[], &[]);
+    asked["balancing"] = json!({"qualification":{
+        "risk":"low","capabilities":["checkout_write","git_history"],"locality":"prefer_local"
+    }});
+    let route = route_from_input(&asked, &options(), provenance()).unwrap();
+    let limits = route.compact(1).unwrap().limits();
+    let policy = limits.balancing.unwrap();
+    assert_eq!(
+        serde_json::to_value(policy.qualification.unwrap()).unwrap(),
+        asked["balancing"]["qualification"]
+    );
+    assert!(limits.harnesses.is_empty() && limits.providers.is_empty());
+    for malformed in [
+        Value::Null,
+        json!({"risk":"low","capabilities":["a","a"],"locality":"balanced"}),
+        json!({"risk":"low","capabilities":[],"locality":"sometimes"}),
+        json!({"risk":"unknown","capabilities":[],"locality":"prefer_local"}),
+        json!({"risk":"low","locality":"balanced"}),
+        json!({"risk":"low","capabilities":[],"locality":"balanced","model":"x"}),
+    ] {
+        asked["balancing"]["qualification"] = malformed;
+        assert!(route_from_input(&asked, &options(), provenance()).is_none());
+    }
+}

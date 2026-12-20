@@ -105,7 +105,6 @@ pub async fn install(state: &AppState) -> Result<InstallReport, AppError> {
     let mut tx = begin_install(state).await?;
     let _changed =
         require_installable_owner(&mut tx, config.revision, &configuration_digest).await?;
-    #[cfg(feature = "research_loops")]
     if super::config::effective::tables(state) {
         super::project_execution::check_install(state, &mut tx, config, _changed).await?;
     }
@@ -148,7 +147,7 @@ pub async fn install(state: &AppState) -> Result<InstallReport, AppError> {
 }
 
 /// Bounded installer transaction holding the process-wide installer lock.
-pub(super) async fn begin_install(
+pub(crate) async fn begin_install(
     state: &AppState,
 ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, AppError> {
     let mut tx = state.store.pool.begin().await.map_err(db)?;

@@ -16,21 +16,25 @@ mod head_ancestry;
 pub mod default_branch_checks;
 mod run;
 use checks::Refresh;
-pub use checks::{CheckRequest, Refreshed};
+pub use checks::{CheckRequest, HeldHead, Refreshed};
 pub use head_ancestry::{HeadEvidence, PR_HEAD_HOLD};
 pub use run::FrozenCommand;
 mod git;
 mod host;
 mod renumber;
+pub mod repair;
 mod work_observation;
 pub use renumber::{RENUMBER_TIMEOUT, RenumberScope};
+pub use work_observation::record_queue;
 mod requeue;
 mod retired;
 pub use retired::{REFUSAL_HOLD, RetiredPullRequest, finished_elsewhere, retirement};
 
+pub(crate) use git::empty_push;
 pub use git::{
-    CheckpointCandidate, GitFailure, GitPort, RefDeletion, RefPublication, RetainedRef, SocketGit,
-    TASK_BRANCH_PREFIX, TRY_PREFIX, object_id,
+    CheckpointCandidate, GitFailure, GitPort, RefDeletion, RefPublication, RetainedRef,
+    ReturnCheckout, ReturnOperations, ReturnRequest, SocketGit, TASK_BRANCH_PREFIX, TRY_PREFIX,
+    object_id,
 };
 pub use host::{
     Accepting, DeliveryRuntime, DueOperations, accepted_head, due_operations, frozen_request,
@@ -45,6 +49,16 @@ use crate::policy::{
 use serde_json::{Value, json};
 use std::sync::Arc;
 use uuid::Uuid;
+
+impl Completion {
+    fn merge_head_changed() -> Self {
+        Self {
+            diagnostic: Some(PR_HEAD_HOLD),
+            detail: Some("The PR head differs from the recorded publication head.".into()),
+            ..Self::refused("head_changed")
+        }
+    }
+}
 
 /// The most names `failed` carries and the longest one, as the catalog bounds them.
 const FAILED_NAMES: usize = 64;
@@ -270,6 +284,8 @@ pub struct OpenPullRequest<'a> {
     /// Finished pull requests of the task branch's earlier results, which a
     /// new result's pull request never reuses ([`Delivery::retired_pull_request`]).
     pub retired: &'a [u64],
+    /// A new pull request is opened as a draft (a task agent's check run, P34).
+    pub draft: bool,
 }
 #[derive(Clone, Copy)]
 pub struct MergeGuard<'a> {
@@ -560,19 +576,22 @@ impl Delivery {
             body,
             known_pr,
             retired,
+            draft,
         } = request;
         // Older frozen requests may still name a retired PR as the cached PR.
         let known_pr = known_pr.filter(|number| !retired.contains(number));
+        let branch = task_branch(task);
+        let branches = (short(&branch), target.default_branch.as_str());
         let opened = match known_pr {
             Some(pr) => self.github.pull_request(&target.github, pr).await,
+            None if draft => {
+                self.github
+                    .open_draft_or_find(&target.github, branches, (title, body), retired)
+                    .await
+            }
             None => {
                 self.github
-                    .open_or_find_after(
-                        &target.github,
-                        (short(&task_branch(task)), &target.default_branch),
-                        (title, body),
-                        retired,
-                    )
+                    .open_or_find_after(&target.github, branches, (title, body), retired)
                     .await
             }
         };
@@ -635,6 +654,18 @@ impl Delivery {
             (pr.number == number && pr.head_sha == head && pr.base_branch == target.default_branch)
                 .then_some(pr),
         )
+    }
+
+    /// Read a numbered PR, excluding forks. This is an observation only,
+    /// never a receipt that a retained result was delivered.
+    pub async fn task_pull_request(
+        &self,
+        target: &DeliveryTarget,
+        number: u64,
+    ) -> crate::github::GitHubResult<Option<crate::TaskPullRequest>> {
+        self.github
+            .delivery_pull_request(&target.github, number)
+            .await
     }
 
     /// Read external merge evidence without issuing a merge request.
@@ -705,6 +736,7 @@ impl Delivery {
             ..
         } = guard;
         let done = |completion| MergeAttempt::Unconfirmed(Step::Done(completion));
+        observation.verify_migrations = true;
         let merged = self
             .github
             .merge_observed(
@@ -728,6 +760,11 @@ impl Delivery {
             )),
             Ok(MergeOutcome::Behind) => done(Completion::behind_base()),
             Ok(MergeOutcome::Conflict) => done(Completion::new("conflict", json!({}))),
+            Ok(MergeOutcome::MigrationOrderConflict { message }) => done(Completion {
+                diagnostic: Some("migration_order_conflict"),
+                detail: Some(message),
+                ..Completion::new("conflict", json!({}))
+            }),
             Ok(MergeOutcome::NotMergeable { message })
                 if !matches!(queue.action, crate::policy::QueueAction::Normal) =>
             {
@@ -771,11 +808,16 @@ impl Delivery {
             Ok(MergeOutcome::QueueReady) => MergeAttempt::QueueReady,
             Ok(MergeOutcome::EnqueueDeferred) => MergeAttempt::EnqueueDeferred,
             Ok(MergeOutcome::Refused { reason, .. }) => done(match reason {
-                MergeRefusal::HeadMoved => Completion::refused("head_changed"),
+                MergeRefusal::HeadMoved => Completion::merge_head_changed(),
                 MergeRefusal::Closed => Completion::refused("no_pull_request"),
                 MergeRefusal::Invalid => Completion::new("not_mergeable", json!({})),
             }),
             Err(GitHubApiError::NotFound) => done(Completion::refused("no_pull_request")),
+            Err(GitHubApiError::ChecksUnavailable(detail)) => done(Completion {
+                diagnostic: Some("github_checks_unavailable"),
+                detail: Some(detail.to_string()),
+                ..Completion::new("not_mergeable", json!({}))
+            }),
             // On replay the adapter reads the PR and checks its head before any PUT.
             // A rate limit is transient: it retries (paced) instead of a final `unreachable`.
             Err(
@@ -871,6 +913,47 @@ impl Delivery {
                 checks_log: None,
             }),
         )
+    }
+
+    /// `pull_request.rerun_checks` (P36): reruns the failed GitHub Actions
+    /// jobs of the head pull request `pr` has now. A requested rerun records
+    /// that head's checks as pending again, so `failed_checks_head` clears and
+    /// the next check wait reads the new run.
+    pub async fn rerun_checks(&self, target: &DeliveryTarget, pr: u64) -> Step {
+        let pull = match self.github.pull_request(&target.github, pr).await {
+            Ok(pull) if pull.state == PullRequestState::Open => pull,
+            Ok(_) | Err(GitHubApiError::NotFound) => {
+                return Step::Done(Completion::refused("no_pull_request"));
+            }
+            Err(error) => return Step::Retry(format!("read the pull request: {}", error.code())),
+        };
+        match self
+            .github
+            .rerun_failed_jobs(&target.github, &pull.head_sha)
+            .await
+        {
+            Ok(crate::policy::Rerun::NothingToRerun) => {
+                Step::Done(Completion::new("nothing_to_rerun", json!({})))
+            }
+            Ok(crate::policy::Rerun::Requested) => {
+                let mut seen = PullRequestObserved::from_pull(&pull);
+                seen.checks_state = "pending";
+                seen.checks_head = Some(pull.head_sha.clone());
+                Step::Done(Completion::new("requested", json!({})).with(seen))
+            }
+            Err(
+                error @ (GitHubApiError::Transport(_)
+                | GitHubApiError::Retryable { .. }
+                | GitHubApiError::Status {
+                    status: 500..=599, ..
+                }),
+            ) => Step::Retry(format!("rerun the failed jobs: {}", error.code())),
+            Err(error) => Step::Done(Completion {
+                diagnostic: Some("rerun_refused"),
+                detail: Some(error.to_string()),
+                ..Completion::refused("unreachable")
+            }),
+        }
     }
 
     /// `pull_request.close`: closes the pull request without merging it and

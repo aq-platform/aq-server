@@ -107,9 +107,44 @@ description: Ordinary work that touches several parts or needs careful checking.
 | openai | gpt-6 | high | codex |
 ```
 
-A profile is its candidates and nothing else by default.
+Set `automatic_routing: false` in a level's frontmatter to exclude it from
+automatic routing. Owners can still use **Set route**. An unrouted task
+still uses the project's configured default when routing is off. Worker,
+role and project checks still apply.
 
-`## Candidates` is a table with exactly this header row, a rule row, and one
+New routing playbooks omit excluded levels. Saved playbooks keep their
+original definitions. AQ refuses new automatic assignments to an excluded
+level and blocks stale automatic routes to it before issuing an offer.
+An owner can set a new route or clear the stale one for reassessment.
+
+To undo the exclusion, remove the key or set it to `true` (the default).
+Refresh the playbook through normal review if its saved levels need to
+change. Before downgrading to a server without this field, remove the key
+from each document or remove the unused level after checking for references.
+
+To approve a model for automatic routes with explicit requirements, add
+both optional columns to the same table.
+
+```markdown
+| provider | model | reasoning | harnesses | max_risk | capabilities |
+|---|---|---|---|---|---|
+| anthropic | claude-sonnet-5-5 | high | claude | medium | checkout_write, git_history |
+| openai | gpt-6 | high | codex |  |  |
+```
+
+Approval applies to the exact model, reasoning effort and single harness
+in this level. Leave both cells empty to keep a candidate unapproved. An
+unchanged four-column table also carries no approvals. Existing explicit
+owner routes retain their limits. For automatic routes that request a
+qualification, the candidate needs approval at or above the requested risk,
+plus every listed capability. Project and worker checks still apply.
+
+Use `low`, `medium`, `high` or `very_high` for the maximum risk. Use up to
+12 unique capability names separated by commas. Each starts with a lowercase
+ASCII letter and contains at most 32 lowercase letters, digits or underscores.
+A blank list grants no special capabilities.
+
+`## Candidates` is a table with either header above, a rule row, and one
 row per candidate in preference order. `harnesses` is a comma-separated list.
 `reasoning` is the effort itself and must be one the named harness accepts
 (`roles::harness_supports`):
@@ -118,12 +153,12 @@ row per candidate in preference order. `harnesses` is a comma-separated list.
 |---|---|
 | `claude` | `default`, `off`, `low`, `medium`, `high`, `xhigh`, `max` |
 | `codex`, `opencode` | `default`, `low`, `medium`, `high` |
-| `gemini` | `default` |
+| `gemini`, `antigravity` | `default` |
 
 The table is the worker's: it refuses any other value by name.
 
 `default` is the harness's own setting, so a profile can name a model on any
-of the four harnesses. The `claude` harness takes provider `anthropic` and
+of these harnesses. The `claude` harness takes provider `anthropic` and
 `codex` takes `openai`. A profile cannot list the same provider, model and
 reasoning twice. A candidate has no id to write; `Candidate::derived_id` is
 `provider:model:reasoning`.
@@ -149,7 +184,10 @@ The selection policy has one set of defaults for all profiles
 | `max_wake_attempts` | `3`: launches a task may have spent for a waiting session to still be woken (defaults only) |
 | `max_wake_lineage_elapsed_ms` | `86400000`: time since a task's first offer within which a waiting session is still woken (defaults only) |
 | `max_never_granted_offers` | `8`: offers of a task that may expire without ever being granted before the task is held (defaults only) |
-| `launch_retry_backoff` | `{"initial_delay_ms": 30000, "max_delay_ms": 300000}` (defaults only) |
+| `launch_retry_backoff` | `{"initial_delay_ms": 30000, "max_delay_ms": 300000}`: spacing of the offers to a node and harness past `launch_failure_streak_limit` (defaults only, current Settings apply) |
+| `launch_failure_streak_limit` | `3`: launch failures in a row on one node and harness after which the pair gets one offer at a time; `0` is off (defaults only, current Settings apply) |
+| `offer_window_ms` | `30000`: how long an offer waits for its node; 1 ms to 30 s, the freshness of the reads an offer rests on (defaults only, current Settings apply) |
+| `preparation_window_ms` | `120000`: how long a node may prepare an accepted offer before its grant; 1 ms to 120 s, the worker protocol's ceiling (defaults only, current Settings apply) |
 | `source_export_orphan_age_ms` | `3600000`: pending source reservations without a live attempt or operation are released after this age (1 ms–7 days, current Settings apply) |
 | `launch_deadline_ms` | `300000`: time after its grant within which a granted attempt's agent must start; past it the server ends the attempt as not started and offers its task again (defaults only, current Settings apply) |
 
@@ -159,12 +197,17 @@ earlier attempts' time never counts against a retry. A launch pins them
 with its policy, and the server reads them from the last attempt's pinned
 policy when it decides on a replacement; it has no limits of its own. An
 owner retry of a task a limit holds starts every budget again, the
-never-granted count and the cost budget included. The first verified nonstart
-can be retried as soon as its claim is released. The second consecutive
-nonstart waits `initial_delay_ms`, then each further one doubles the delay
-up to `max_delay_ms`. Both values are positive, and the maximum must be at
-least the initial delay. The scheduler uses the current Selection defaults
-and measures each delay from the latest claim release.
+never-granted count and the cost budget included. A task never waits for its
+own launch failures: a failed launch is ready again at once. Launch health
+belongs to the node and harness instead (`node_harness_launch_health`): a
+worker's launch-failure report, a stop before the agent's first turn and a
+verified nonstart each add one to the pair's streak, and a result with an agent
+turn, a new worker boot or a new worker build ends it. At
+`launch_failure_streak_limit` the pair gets one offer at a time, the first
+`initial_delay_ms` after its latest failure and each further one double that,
+up to `max_delay_ms` (both positive, the maximum at least the initial delay);
+the project supervisor is told once per streak, with the last error. Other
+nodes and harnesses keep getting the task.
 
 A save of the Selection defaults over HTTP keeps every key the request does
 not state.
@@ -225,7 +268,7 @@ confinement: container
 | `environment` | Required. The sandbox environment. |
 | `confinement` | `container` (always in a container), `container-permitted`, `native` (a container is denied) or `native-required`. `Confinement::execution_confinement` gives the worker's `ExecutionConfinement`. |
 | `## Credentials` | One `- harness: credential profile` item for each harness listed, and for no other. |
-| `## Limits` | All six keys are required and positive. `startup_context_bytes` and `max_output_tokens` are each at most 1,048,576. |
+| `## Limits` | The six keys above are required and positive. `startup_context_bytes` and `max_output_tokens` are each at most 1,048,576. `worker_absence_ms` is optional: how long a running agent's session host keeps going while its worker is away (a restart or an outage). 0, the default, means until the attempt's grant deadline. It is sent to the worker in the offer manifest's `resources`, beside `memory_bytes`. |
 
 An execution profile has no permissions and names no project.
 

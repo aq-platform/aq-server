@@ -46,6 +46,49 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         "PUT",
     ),
     owner_write(
+        "playbook.source.test.add",
+        "playbook.author",
+        "Add an owner test and start authoring; duplicate names on the same playbook are refused",
+        post_route(
+            "/api/playbooks/sources/{id}/tests",
+            &[("id", "source_id")],
+            r#"{"type":"object","additionalProperties":false,"required":["source_id","name","situation"],"properties":{"source_id":{"type":"string","minLength":1},"name":{"type":"string","minLength":1},"situation":{"type":"string","minLength":1},"playbook":{"type":"string","minLength":1,"description":"Parent binding or child name/binding; omitted means parent"},"case":{"type":"object","description":"Optional exact aq_playbooks_simulation Case JSON, with the same name and situation"}}}"#,
+        ),
+    ),
+    read(
+        "playbook.source.test.list",
+        "dashboard.read",
+        TargetRule::Own,
+        "List owner tests and their last results",
+    )
+    .with_owner(Some(Route::get(
+        "/api/playbooks/sources/{id}/tests",
+        &[("id", "source_id")],
+    ))),
+    read(
+        "playbook.source.test.show",
+        "dashboard.read",
+        TargetRule::Own,
+        "Show one owner test and its last result",
+    )
+    .with_owner(Some(Route::get(
+        "/api/playbooks/sources/{id}/tests/{test_id}",
+        &[("id", "source_id"), ("test_id", "test_id")],
+    ))),
+    with_method(
+        owner_write(
+            "playbook.source.test.remove",
+            "playbook.author",
+            "Remove an owner test and start authoring; a missing test is refused",
+            post_route(
+                "/api/playbooks/sources/{id}/tests/{test_id}",
+                &[("id", "source_id"), ("test_id", "test_id")],
+                r#"{"type":"object","additionalProperties":false,"required":["source_id","test_id"],"properties":{"source_id":{"type":"string","minLength":1},"test_id":{"type":"string","format":"uuid"}}}"#,
+            ),
+        ),
+        "DELETE",
+    ),
+    owner_write(
         "playbook.source.author",
         "playbook.author",
         "Author a source again from its saved document (does nothing if nothing the agent sees has changed)",
@@ -63,6 +106,16 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             "/api/playbooks/sources/{id}/rollback",
             &[("id", "source_id")],
             r#"{"type":"object","additionalProperties":false,"required":["source_id"],"properties":{"source_id":{"type":"string","minLength":1,"maxLength":128,"description":"The playbook source's ID"}}}"#,
+        ),
+    ),
+    owner_write(
+        "playbook.source.restore",
+        "playbook.author",
+        "Restore the latest rolled-back playbook family from its saved run without authoring again. Refused if already active or the source changed",
+        post_route(
+            "/api/playbooks/sources/{id}/restore",
+            &[("id", "source_id")],
+            r#"{"type":"object","additionalProperties":false,"required":["source_id","run","expected_artifact"],"properties":{"source_id":{"type":"string","minLength":1,"maxLength":128,"description":"The parent source's ID"},"run":{"type":"integer","minimum":1,"description":"The latest authoring run from playbook.source.show"},"expected_artifact":{"type":"string","minLength":1,"description":"The currently active predecessor's artifact from playbook.source.show"}}}"#,
         ),
     ),
     with_method(
@@ -158,32 +211,6 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         ),
     ),
     owner(
-        "internal.settings.show",
-        "dashboard.read",
-        "Which Intelligence profile internal work runs on, by default and per purpose",
-        "/api/settings/internal-work",
-    ),
-    owner_write(
-        "internal.settings.set",
-        "intelligence.admin",
-        "Choose the Intelligence profile internal work runs on, by default and per purpose",
-        post_route(
-            "/api/settings/internal-work",
-            &[],
-            r#"{"type":"object","additionalProperties":false,"required":["operation_id","expected_revision","overrides"],"properties":{"operation_id":{"type":"string","format":"uuid","description":"Your ID for this change; repeat it to retry safely"},"expected_revision":{"type":"string","pattern":"^[0-9]{1,18}$","description":"The settings revision as last read"},"default_profile_id":{"type":["string","null"],"maxLength":128},"overrides":{"type":"object","description":"Purpose to profile ID","propertyNames":{"enum":["routing_classification","playbook_compilation","playbook_call","decision_revision","result_processing"]},"additionalProperties":{"type":"string","minLength":1,"maxLength":128}}}}"#,
-        ),
-    ),
-    read(
-        "internal.settings.operation.show",
-        "dashboard.read",
-        TargetRule::Own,
-        "The recorded result of one internal.settings.set",
-    )
-    .with_owner(Some(Route::get(
-        "/api/settings/internal-work/operations/{id}",
-        &[("id", "operation_id")],
-    ))),
-    owner(
         "internal.run.list",
         "dashboard.read",
         "Internal work runs, newest first, by what they affect, purpose or status",
@@ -227,28 +254,6 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
             "/api/internal-work/runs/{id}/resolve",
             &[("id", "run_id")],
             r#"{"type":"object","additionalProperties":false,"required":["run_id"],"properties":{"run_id":{"type":"string","format":"uuid","description":"The internal work run's ID"}}}"#,
-        ),
-    ),
-    owner(
-        "routing.show",
-        "dashboard.read",
-        "Whether automatic routing is on, and the routing playbook source",
-        "/api/settings/routing",
-    ),
-    owner(
-        "routing.document.show",
-        "dashboard.read",
-        "The routing document: the text the routing playbook is authored from",
-        "/api/settings/routing-document",
-    ),
-    owner_write(
-        "routing.set",
-        "intelligence.admin",
-        "Turn automatic routing on or off (on only while a routing playbook is active)",
-        post_route(
-            "/api/settings/routing",
-            &[],
-            r#"{"type":"object","additionalProperties":false,"required":["enabled"],"properties":{"enabled":{"type":"boolean"}}}"#,
         ),
     ),
     read(

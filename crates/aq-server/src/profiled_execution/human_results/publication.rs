@@ -57,7 +57,8 @@ pub(super) async fn authorize(s: &AppState, user: &User, key: &Key) -> Result<()
 }
 pub(super) async fn identity(s: &AppState, user: &User, key: &Key, repo: Uuid) -> Result<Identity> {
     authorize(s, user, key).await?;
-    publication::identity(&s.store.pool, key.0, key.1, &key.2, repo)
+    let mut conn = s.store.pool.acquire().await.map_err(db)?;
+    publication::identity(&mut conn, key.0, key.1, &key.2, repo)
         .await
         .map_err(error)
 }
@@ -88,6 +89,8 @@ async fn inspect(
     let mut evidence = publication::inspect(&s.store.pool, &id, q.after)
         .await
         .map_err(error)?;
+    evidence["delivery_holds"] =
+        serde_json::json!(crate::delivery_holds::inspect(&s, key.0, id.task_id).await?);
     if let Some(original) = q.publication_operation_id {
         let operations = ServerDelivery::new(s.clone());
         let target = operations
@@ -146,7 +149,10 @@ async fn redispatch(
         )));
     }
     authorize(&s, &user, &key).await?;
-    let load = || publication::identity(&s.store.pool, key.0, key.1, &key.2, q.repository_id);
+    let load = || async {
+        let mut conn = s.store.pool.acquire().await?;
+        publication::identity(&mut conn, key.0, key.1, &key.2, q.repository_id).await
+    };
     let id = match load().await {
         Err(aq_delivery::DeliveryError::InvalidInput(publication::MISSING_RESULT)) => {
             super::super::results::repair(&s, (key.0, key.1, &key.2), q.repository_id).await?;

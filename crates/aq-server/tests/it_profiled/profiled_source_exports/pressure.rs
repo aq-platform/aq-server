@@ -549,3 +549,116 @@ async fn unobservable_uncertain_changed_binding_and_linked_operations_are_preser
     let unknown = another(&request);
     assert_eq!(owner(state, "POST", &reconcile_path(&unknown)).await.0, 404);
 }
+
+// Use the production release transition with its operation and staging locks.
+async fn release(state: &aq_server::AppState, request: &Request) {
+    let mut tx = source_exports::orphans::own_operation(state, request.operation_id)
+        .await
+        .unwrap();
+    aq_history_caps::source_exports::lock_staging(&mut tx)
+        .await
+        .unwrap();
+    assert!(
+        aq_history_caps::source_exports::orphans::release_owned(
+            &mut tx,
+            request.operation_id,
+            request.project_id,
+            common::profiled::NOW as i64,
+            "test-failed-export",
+        )
+        .await
+        .unwrap()
+    );
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn released_failures_do_not_fill_project_quota_or_diagnostics() {
+    let (f, request, _dir) = setup().await;
+    let pool = f.db.pool().await;
+    roomy(&pool).await;
+    // Sixteen unreleased 4 MiB metadata reservations exceed the 64 MiB cap.
+    // All creation, release and diagnostic times stay fixed: no aging or sleeps.
+    for _ in 0..32 {
+        let failed = another(&request);
+        assert!(matches!(
+            source_exports::reserve(&f.state, failed.clone())
+                .await
+                .unwrap(),
+            Reservation::Pending(_)
+        ));
+        release(&f.state, &failed).await;
+        let mut conn = pool.acquire().await.unwrap();
+        let usage = aq_history_caps::usage(
+            &mut conn,
+            aq_history_caps::Kind::SourceExports,
+            Some(request.project_id),
+            common::profiled::NOW,
+        )
+        .await
+        .unwrap();
+        assert_eq!(usage, aq_history_caps::Usage::default());
+    }
+    let view = show(&f.state, &request).await;
+    assert_eq!(view["source_exports"]["rows"], 0);
+    assert_eq!(view["source_exports"]["metadata_bytes"], 0);
+    assert_eq!(view["source_exports"]["pending_metadata_bytes"], 0);
+    assert_eq!(view["settled_operations"].as_array().unwrap().len(), 32);
+    assert!(
+        view["holds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|h| h["kind"] != "source_exports")
+    );
+    assert!(matches!(
+        source_exports::reserve(&f.state, request).await.unwrap(),
+        Reservation::Pending(_)
+    ));
+}
+
+#[tokio::test]
+async fn live_and_verified_exports_keep_their_metadata_charges() {
+    let (f, request, _dir) = setup().await;
+    let pool = f.db.pool().await;
+    roomy(&pool).await;
+    let verified = another(&request);
+    let Reservation::Pending(token) = source_exports::reserve(&f.state, verified.clone())
+        .await
+        .unwrap()
+    else {
+        panic!("expected reservation")
+    };
+    source_exports::finalize(&f.state, &token, &synthetic_fact(&token))
+        .await
+        .unwrap();
+    source_exports::reserve(&f.state, request.clone())
+        .await
+        .unwrap();
+    let expected: i64 = sqlx::query_scalar(
+        "SELECT sum(octet_length(request_bytes)+COALESCE(octet_length(verified_bytes),4194304))::BIGINT FROM profiled_source_exports",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let view = show(&f.state, &request).await;
+    assert_eq!(view["source_exports"]["rows"], 2);
+    assert_eq!(view["source_exports"]["metadata_bytes"], expected);
+    let pending_bytes = view["source_exports"]["pending_metadata_bytes"]
+        .as_i64()
+        .unwrap();
+    assert!(pending_bytes > 4_194_304);
+    assert!(expected > pending_bytes);
+    release(&f.state, &request).await;
+    let view = show(&f.state, &request).await;
+    assert_eq!(view["source_exports"]["rows"], 1);
+    assert_eq!(
+        view["source_exports"]["metadata_bytes"],
+        expected - pending_bytes
+    );
+    // Releasing a verified export that never acquired a launch link also frees quota.
+    release(&f.state, &verified).await;
+    let view = show(&f.state, &request).await;
+    assert_eq!(view["source_exports"]["rows"], 0);
+    assert_eq!(view["source_exports"]["metadata_bytes"], 0);
+}

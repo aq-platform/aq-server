@@ -5,7 +5,9 @@
 //! again, and a class with no level document holds the task. The actual mounted poll,
 //! selection and publication run; the Graph peer and the routing switch are synthetic owner
 //! facts (no routing policy is compiled and no provider is called).
-use crate::common::native_offer::{Case, assembled, fail_and_release, poll, poll_offered, setup};
+use crate::common::native_offer::{
+    Case, READY_WITHOUT_BLOCKERS, assembled, fail_and_release, poll, poll_offered, setup,
+};
 use crate::common::roles;
 use aq_admission::control::{ControlReply, decode_reply};
 use aq_profiles::roles::Kind;
@@ -306,6 +308,64 @@ async fn waiting(c: &Case) -> i64 {
         .fetch_one(&c.env.env.pool)
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn changed_router_inputs_refresh_once_before_the_first_attempt() {
+    let mut c = setup().await;
+    on_the_router(&mut c).await;
+    routing(&c, true).await;
+    route(&c, "standard-high", &[]);
+    let edit: aq_human_work::TaskEdit = serde_json::from_value(json!({
+        "operation_id":Uuid::new_v4(), "project_id":c.env.lineage.project_id,
+        "expected_version":"3", "body":"Use the current checkout alone"
+    }))
+    .unwrap();
+    let node =
+        json!({"body":"Compare earlier commits", "metadata":c.metadata.lock().unwrap().clone()});
+    let patch = edit.patch(&node).unwrap();
+    *c.metadata.lock().unwrap() = patch["metadata"].clone();
+    assert_eq!(not_offered(&c).await, 0);
+    assert_eq!(attempts(&c).await, 0);
+    assert_eq!(history(&c).await, [None]);
+    assert_eq!(waiting(&c).await, 1);
+    route(&c, "standard-high", &[]);
+    assert_eq!(offered_task(&c).await, c.env.lineage.task_id);
+    assert_eq!(attempts(&c).await, 1);
+    assert_eq!(history(&c).await, [None]);
+}
+
+/// Slot two's own replacement assessment releases the predecessor after placement.
+/// Publishing the first route would let the next poll invalidate a live offer.
+#[tokio::test]
+async fn a_replacement_waits_for_rerouting_after_releasing_its_predecessor() {
+    use super::node_slots;
+    use crate::common::native_offer::{assembled_in_slot, fail};
+
+    let mut c = setup().await;
+    on_the_router(&mut c).await;
+    routing(&c, true).await;
+    route(&c, "standard-high", &[]);
+    node_slots::register(&c, 2, None).await;
+    let first = node_slots::offered(&c, 1).await;
+    fail(&c, first.offered.offer.binding.attempt_id).await;
+
+    assert!(node_slots::poll_slot(&c, 2).await.is_empty());
+    assembled_in_slot(&c, 2).await;
+    assert_eq!(attempts(&c).await, 1);
+    assert_eq!(history(&c).await, [None]);
+    assert_eq!(stored_route(&c), None);
+    assert_eq!((skips(&c).await, holds(&c).await), (0, 0));
+
+    route(&c, "standard-high", &[]);
+    c.metadata.lock().unwrap()["aq:route"]["a"] = json!(1);
+    let next = node_slots::offered(&c, 2).await;
+    assert_eq!(
+        next.offered.offer.manifest.bindings.task_id,
+        c.env.lineage.task_id
+    );
+    assert_eq!(attempts(&c).await, 2);
+    assert_eq!(history(&c).await, [None]);
 }
 
 /// A router route is for the attempts the task had when it was written. After a later
@@ -640,6 +700,126 @@ async fn provider_capacity_keeps_the_preferred_choice_when_both_cells_are_open()
 }
 
 #[tokio::test]
+async fn provider_capacity_wait_ignores_an_excluded_opencode_refusal() {
+    use aq_role_settings::refusals::{self, OfferRefusal, RefusedTask};
+
+    let mut c = two_provider_capacity_case().await;
+    let mut decisions = aq_server::test_support::scheduling_decisions(&mut c.env.env.state);
+    let (project, task) = (c.env.lineage.project_id, c.env.lineage.task_id);
+    let pool = &c.env.env.pool;
+    let execution = roles::execution(8192).replace(
+        &format!("harnesses: [claude, {}]", roles::HARNESS),
+        &format!("harnesses: [claude, {}, opencode]", roles::HARNESS),
+    );
+    roles::save(pool, c.env.actor, Kind::Execution, "sandbox", &execution).await;
+    let owner_route = json!({"aq:route":{
+        "c":"standard-high","h":[roles::HARNESS],"p":["fixture-a"],"pf":[],
+        "l":null,"i":"any","d":null,"s":"owner","n":1
+    }});
+    *c.metadata.lock().unwrap() = owner_route.clone();
+    let level = |candidates: &[(&str, &str, &str)]| {
+        format!(
+            "{}| ollama | local-model | default | opencode |\n",
+            roles::level("standard-high", candidates)
+        )
+    };
+    // With no capacity wait, the excluded candidate still explains the node's
+    // skip. Its missing inventory cannot establish a refusal for this route.
+    roles::save(
+        pool,
+        c.env.actor,
+        Kind::Intelligence,
+        "standard-high",
+        &level(&[("fixture-a", "unobserved-model", "high")]),
+    )
+    .await;
+    limits(&c, 1, 1).await;
+    let (status, body) = poll(&c).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(offered(&body).is_empty(), "{body}");
+    assembled(&c).await;
+    assert!(decisions().contains(&(Some(task), "node_opencode_route_unavailable".into())));
+    let waiting: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM swarm_waiting WHERE task_id=$1)")
+            .bind(task)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert!(!waiting);
+    let refusal = refusals::shown(pool, task).await;
+    assert!(
+        refusal.is_none(),
+        "excluded candidate persisted a refusal: {refusal:?}"
+    );
+
+    roles::save(
+        pool,
+        c.env.actor,
+        Kind::Intelligence,
+        "standard-high",
+        &level(&[("fixture-a", "model-a", "high")]),
+    )
+    .await;
+    c.request.operation_id = Uuid::new_v4();
+    limits(&c, 0, 1).await;
+    assert_capacity_wait(&c).await;
+    let refusal = refusals::shown(pool, task).await;
+    assert!(
+        refusal.is_none(),
+        "excluded candidate persisted a refusal: {refusal:?}"
+    );
+    let work = format!("/api/human/projects/{project}/tasks/{task}/work");
+    let read = async || {
+        let (status, body) =
+            crate::common::selection::call(&c.env.env.app, &work, None, "owner@localhost").await;
+        assert_eq!(status, 200, "{body}");
+        body["data"]["readiness"].clone()
+    };
+    let first = read().await;
+    assert_eq!(first["state"], "waiting", "{first}");
+    assert_eq!(
+        first["reasons"][0]["code"],
+        aq_swarm_settings::admission::CEILING
+    );
+
+    // A refusal recorded before the fix may outlive the poll that wrote it.
+    refusals::record(
+        pool,
+        RefusedTask { task, project },
+        &OfferRefusal::NodeOpenCodeRouteUnavailable {
+            node_id: c.env.env.node,
+            provider: "ollama".into(),
+            model: "local-model".into(),
+        },
+        (c.env.env.state.clock)().timestamp_millis(),
+    )
+    .await;
+    let stored = refusals::shown(pool, task).await.unwrap();
+    assert_eq!(stored["code"], "node_opencode_route_unavailable");
+    let with_legacy_refusal = read().await;
+    assert_eq!(with_legacy_refusal, first);
+
+    sqlx::query("DELETE FROM swarm_waiting WHERE task_id=$1")
+        .bind(task)
+        .execute(pool)
+        .await
+        .unwrap();
+    {
+        let mut metadata = c.metadata.lock().unwrap();
+        metadata["aq:route"]["h"] = json!(["opencode"]);
+        metadata["aq:route"]["p"] = json!(["ollama"]);
+    }
+    let opencode_only = super::holds::work(&c, task).await;
+    assert_eq!(opencode_only["state"], "held", "{opencode_only}");
+    assert_eq!(opencode_only["reasons"], json!([stored]));
+    *c.metadata.lock().unwrap() = owner_route;
+    limits(&c, 1, 1).await;
+    c.request.operation_id = Uuid::new_v4();
+    provider_offer(&c, "fixture-a", "model-a").await;
+    assert!(refusals::shown(&c.env.env.pool, task).await.is_none());
+}
+
+#[tokio::test]
 async fn provider_capacity_waits_for_the_secondary_without_consuming_attempts() {
     use crate::common::native_offer::prepare_request;
     use aq_server::{profiled_execution::initial_grant, worker_api};
@@ -753,6 +933,7 @@ async fn provider_capacity_honors_a_current_owner_harness_route() {
     let (project, task) = (c.env.lineage.project_id, c.env.lineage.task_id);
     let pool = &c.env.env.pool;
     let work = format!("/api/human/projects/{project}/tasks/{task}/work");
+    let admission = format!("/api/human/projects/{project}/tasks/{task}/admission");
     let capacity = format!("/api/projects/{project}/admission-capacity");
     let read = async |path: &str| {
         let (status, body) =
@@ -771,6 +952,14 @@ async fn provider_capacity_honors_a_current_owner_harness_route() {
         .execute(pool).await.unwrap();
 
     *c.metadata.lock().unwrap() = json!({"aq:route": owner(&["opencode", "antigravity"])});
+    #[cfg(feature = "project_environments")]
+    {
+        let before = read(&work).await;
+        let ready = &before["data"]["readiness"];
+        assert_eq!(ready["state"], "waiting", "{ready}");
+        assert_eq!(ready["reasons"][0]["code"], HARNESS_UNAVAILABLE);
+        assert_eq!(ready["reasons"][0]["intelligence_class"], "standard-high");
+    }
     let (status, body) = poll(&c).await;
     assert_eq!(status, 200, "{body}");
     assert!(offered(&body).is_empty(), "{body}");
@@ -786,6 +975,40 @@ async fn provider_capacity_honors_a_current_owner_harness_route() {
     assert_eq!(reason["harnesses"], json!(["antigravity", "opencode"]));
     assert_eq!(read(&capacity).await["candidate_count"], 0);
     assert!(decisions().contains(&(Some(task), "route_all_excluded".into())));
+    c.mode.store(READY_WITHOUT_BLOCKERS, Ordering::SeqCst);
+    let inspection = read(&admission).await;
+    let schema: Value = serde_json::from_str(include_str!(
+        "../../../../../protocol/human-graph/v1/schema.json"
+    ))
+    .unwrap();
+    assert!(
+        aq_agent_api::check(&schema, &schema, &inspection),
+        "{inspection}"
+    );
+    assert_eq!(inspection["data"]["graph_ready"], true, "{inspection}");
+    assert_eq!(
+        inspection["data"]["admission"],
+        json!({"state":"excluded","reason":{"code":HARNESS_UNAVAILABLE,
+            "harnesses":["antigravity","opencode"]}}),
+    );
+    let machine = aq_server::build_worker_router_with_owner_app(
+        c.env.env.state.clone(),
+        c.env.env.app.clone(),
+    );
+    use crate::common::supervisor::{supervised, supervisor_token};
+    for scope in [Some(project), None] {
+        let token = supervisor_token(&c.env.env.state, pool, scope).await;
+        let (status, view) = supervised(
+            &machine,
+            &token,
+            "task.admission.inspect",
+            json!({"project_id":project,"task_id":task}),
+        )
+        .await;
+        assert_eq!(status, 200, "{view}");
+        assert_eq!(view["data"]["admission"], inspection["data"]["admission"]);
+    }
+    c.mode.store(0, Ordering::SeqCst);
 
     let wait = async || {
         sqlx::query_as::<_, (i64, i64)>(
@@ -805,9 +1028,7 @@ async fn provider_capacity_honors_a_current_owner_harness_route() {
         assert!(offered(&body).is_empty(), "{body}");
         assembled(&c).await;
         assert_eq!(wait().await, parked);
-        let polled = decisions();
-        assert!(!polled.is_empty(), "the scheduler ran");
-        assert!(polled.iter().all(|(id, _)| *id != Some(task)), "{polled:?}");
+        assert_eq!(decisions(), [(Some(task), HARNESS_UNAVAILABLE.into())]);
     }
 
     *c.metadata.lock().unwrap() = json!({"aq:route": owner(&[roles::HARNESS])});
@@ -975,6 +1196,61 @@ async fn provider_capacity_lost_at_publication_leaves_the_rest_of_the_poll_eligi
         .await
         .unwrap();
     assert_eq!(claimed, [c.second_task]);
+    let exports: i64 = sqlx::query_scalar("SELECT count(*) FROM profiled_source_exports")
+        .fetch_one(&c.env.env.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        exports, 1,
+        "the second task adopted the first task's verified export"
+    );
     assert_eq!(holds(&c).await, 0);
     assert_eq!(skips(&c).await, 0);
+}
+
+/// The saved automatic route predates the opt-out. An owner can explicitly
+/// choose the same class while the automatic router remains enabled.
+#[tokio::test]
+async fn automatic_opt_out_rejects_an_old_router_route_and_allows_an_owner_route() {
+    let mut c = setup().await;
+    let level = roles::open_level("standard-high", &[("fixture-a", CLASS_MODEL, "high")]).replace(
+        "---\n## Candidates",
+        "automatic_routing: false\n---\n## Candidates",
+    );
+    let pool = &c.env.env.pool;
+    roles::save(
+        pool,
+        c.env.actor,
+        Kind::Intelligence,
+        "standard-high",
+        &level,
+    )
+    .await;
+    c.env.snapshot = roles::active(pool).await;
+    routing(&c, true).await;
+    let state = &c.env.env.state;
+    let class = "standard-high".parse().unwrap();
+    assert!(
+        aq_server::routing::class_assigned(state, class)
+            .await
+            .unwrap()
+    );
+    let options = aq_server::routing::options(state).await.unwrap();
+    assert!(!options.classes.contains_key(&class));
+    assert!(!options.described.contains_key(&class));
+    route(&c, "standard-high", &[]);
+    not_offered(&c).await;
+    let refusal: String =
+        sqlx::query_scalar("SELECT refusal->>'code' FROM task_offer_refusals WHERE task_id=$1")
+            .bind(c.env.lineage.task_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(refusal, "route_approval_missing");
+    c.metadata.lock().unwrap()["aq:route"]["s"] = json!("owner");
+    c.request.operation_id = Uuid::new_v4();
+    let offered = tokio::time::timeout(std::time::Duration::from_secs(30), offered_on(&c))
+        .await
+        .expect("the explicit owner route must be admitted");
+    assert_eq!(offered, LEVEL);
 }

@@ -35,6 +35,7 @@ struct Journal {
     /// One field of an `intent` journal that names something else.
     forged: Mutex<Option<(&'static str, Value)>>,
     checkpoint: Mutex<Option<(Uuid, Uuid)>>,
+    publish_barriers: Mutex<Option<(Arc<tokio::sync::Barrier>, Arc<tokio::sync::Barrier>)>>,
 }
 impl Journal {
     fn set(&self, operation: Uuid, journal: &'static str) {
@@ -192,6 +193,11 @@ impl GitPort for Journal {
                 "recovery must never publish or force"
             );
         }
+        let barriers = self.publish_barriers.lock().unwrap().clone();
+        if let Some((entered, resume)) = barriers {
+            entered.wait().await;
+            resume.wait().await;
+        }
         self.pushes.lock().unwrap().push((
             operation,
             expected_old.map(str::to_owned),
@@ -229,6 +235,10 @@ struct Forge {
     ancestry: Mutex<Option<(String, String)>>,
     /// The head branch of each pull request the forge created.
     opened: Mutex<Vec<String>>,
+    green_queue: AtomicBool,
+    merge_observation: Mutex<Option<aq_delivery::TaskPullRequest>>,
+    merge_reads: AtomicUsize,
+    enqueues: Mutex<Vec<String>>,
 }
 impl Forge {
     fn pull_request(number: u64, head: &str) -> PullRequest {
@@ -248,6 +258,15 @@ fn unread<T>() -> GitHubResult<T> {
 }
 #[async_trait::async_trait]
 impl GitHubAdapter for Forge {
+    async fn delivery_pull_request(
+        &self,
+        _: &GitHubRepository,
+        _: u64,
+    ) -> GitHubResult<Option<aq_delivery::TaskPullRequest>> {
+        self.merge_reads.fetch_add(1, Ordering::SeqCst);
+        Ok(self.merge_observation.lock().unwrap().clone())
+    }
+
     async fn branch_has_draft(&self, _: &GitHubRepository, _: &str) -> GitHubResult<bool> {
         Ok(false)
     }
@@ -285,22 +304,39 @@ impl GitHubAdapter for Forge {
     }
     async fn checks(
         &self,
-        _: &GitHubRepository,
-        _: u64,
+        repo: &GitHubRepository,
+        number: u64,
         _: Option<&[String]>,
     ) -> GitHubResult<Checks> {
-        unread()
+        if !self.green_queue.load(Ordering::SeqCst) {
+            return unread();
+        }
+        let mut pull = self.pull_request(repo, number).await?;
+        pull.mergeability = aq_delivery::Mergeability::Clean;
+        Ok(Checks {
+            state: aq_delivery::ChecksState::Passed,
+            failed: vec![],
+            required: vec!["checks".into()],
+            pull_request: pull,
+            merge_queue: true,
+            required_progress: None,
+        })
     }
     async fn merge(
         &self,
-        _: &GitHubRepository,
-        _: u64,
+        repo: &GitHubRepository,
+        number: u64,
         _: MergeMethod,
-        _: &str,
+        head: &str,
         _: &str,
         _: QueueWait<'_>,
     ) -> GitHubResult<MergeOutcome> {
-        unread()
+        let checks = self.checks(repo, number, None).await?;
+        assert_eq!(checks.pull_request.head_sha, head);
+        self.enqueues.lock().unwrap().push(head.into());
+        Ok(MergeOutcome::Enqueued {
+            enqueued_at_ms: NOW as i64,
+        })
     }
     async fn close(&self, _: &GitHubRepository, _: u64) -> GitHubResult<PullRequest> {
         unread()
@@ -377,9 +413,15 @@ impl Case {
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-        let id = publication::identity(&pool, project, report, &revision, repo)
-            .await
-            .unwrap();
+        let id = publication::identity(
+            &mut pool.acquire().await.unwrap(),
+            project,
+            report,
+            &revision,
+            repo,
+        )
+        .await
+        .unwrap();
         let target = DeliveryTarget {
             git: GitTarget {
                 repository_id: repo,
@@ -404,6 +446,7 @@ impl Case {
             absent_by_default: AtomicBool::new(false),
             forged: Mutex::new(None),
             checkpoint: Mutex::new(None),
+            publish_barriers: Mutex::default(),
         });
         let forge = Arc::new(Forge::default());
         let delivery = Delivery::new(journal.clone(), forge.clone());
@@ -788,9 +831,15 @@ async fn wrong_project_repository_result_revision_binding_and_cancelled_claim_ar
         ),
     ] {
         assert!(
-            publication::identity(&c.pool, project, report, &revision, repo)
-                .await
-                .is_err()
+            publication::identity(
+                &mut c.pool.acquire().await.unwrap(),
+                project,
+                report,
+                &revision,
+                repo
+            )
+            .await
+            .is_err()
         );
     }
     let mut wrong = c.target.clone();
@@ -1405,6 +1454,239 @@ mod followthrough;
 mod intent;
 
 #[tokio::test]
+async fn abandoned_attempt_leaves_result_ready_dispatch() {
+    use aq_playbook_domain::{delivery_store, host10::DELIVERY_BINDING};
+    use aq_server::playbooks::host_adapters::ServerDelivery;
+    use tower::ServiceExt;
+
+    let c = Box::pin(Case::new()).await;
+    sqlx::query("INSERT INTO playbook_engine_bindings VALUES($1,1,$2,'fixture',$3)")
+        .bind(c.ns)
+        .bind(DELIVERY_BINDING)
+        .bind(NOW as i64)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    let state = &c.env.f.state;
+    let port = delivery_store::PgDelivery(c.env.f.db.pool().await);
+    let operations = ServerDelivery::new(state.clone());
+    let limits = aq_role_settings::delivery::DeliveryLimits::default();
+    let plan = async |db: &mut sqlx::PgConnection, now| {
+        let plan = delivery_store::plan(
+            db,
+            (c.ns, 1),
+            (&port, &operations),
+            Some(c.id.project_id),
+            1,
+            now,
+            &limits,
+        )
+        .await
+        .unwrap();
+        assert!(plan.failed.is_empty(), "{plan:?}");
+        plan.due
+    };
+    let mut db = c.pool.begin().await.unwrap();
+    let due = plan(&mut db, NOW as i64).await.pop().unwrap();
+    let attempt = due.pending.attempt_id;
+    assert_eq!(due.pending.result_id, c.id.report_id);
+    delivery_store::sent(&mut db, &due, NOW as i64, Uuid::new_v4())
+        .await
+        .unwrap();
+    db.commit().await.unwrap();
+
+    let later = NOW as i64 + limits.decision_repeat_ms as i64 + 1;
+    let mut db = c.pool.begin().await.unwrap();
+    assert_eq!(plan(&mut db, later).await.len(), 1);
+    db.rollback().await.unwrap();
+
+    // An abandon holding the attempt lock can win before a redispatch claims it.
+    let mut locking = c.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM execution_attempts WHERE attempt_id=$1 FOR UPDATE")
+        .bind(attempt)
+        .execute(&mut *locking)
+        .await
+        .unwrap();
+    let mut db = c.pool.begin().await.unwrap();
+    assert!(plan(&mut db, later).await.is_empty());
+    db.commit().await.unwrap();
+    locking.rollback().await.unwrap();
+
+    let response = aq_server::build_admin_router(state.clone())
+        .oneshot(
+            axum::http::Request::post(format!("/api/execution/attempts/{attempt}/disposition"))
+                .header("x-aq-dev-email", "owner@localhost")
+                .header("x-aq-request", "1")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    json!({
+                        "operation_id":Uuid::new_v4(), "reason":"retire stopped result"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 16384)
+        .await
+        .unwrap();
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    for now in [later, later + limits.decision_repeat_ms as i64] {
+        let mut db = c.pool.begin().await.unwrap();
+        assert!(plan(&mut db, now).await.is_empty());
+        db.commit().await.unwrap();
+    }
+}
+
+/// Catalog 2.13.0: a held result is announced again when what it is held
+/// under moves (here an owner comment on its task), once, and not again until
+/// it moves once more. An agent's own comment is not new input; there is no
+/// timer.
+#[tokio::test]
+async fn a_held_result_is_announced_again_when_its_input_changes() {
+    use aq_playbook_domain::{
+        delivery_decisions, delivery_input, delivery_runs::DeliveryOps, delivery_store,
+        host10::DELIVERY_BINDING,
+    };
+    use aq_server::playbooks::host_adapters::ServerDelivery;
+
+    /// The server's operations with a fixed Graph node: the task's input is
+    /// what the server records of it.
+    struct Inputs(ServerDelivery);
+    #[async_trait::async_trait]
+    impl DeliveryOps for Inputs {
+        async fn target(&self, p: Uuid) -> aq_playbook_domain::Result<Option<DeliveryTarget>> {
+            self.0.target(p).await
+        }
+        async fn commands(&self) -> Option<Delivery> {
+            self.0.commands().await
+        }
+        async fn pull_request_text(
+            &self,
+            w: Uuid,
+            t: Uuid,
+        ) -> aq_playbook_domain::Result<(String, String)> {
+            self.0.pull_request_text(w, t).await
+        }
+        async fn task_input(
+            &self,
+            db: &mut sqlx::PgConnection,
+            _: Uuid,
+            task: Uuid,
+        ) -> aq_playbook_domain::Result<Option<String>> {
+            let node = json!({"title": "T", "body": "B"});
+            delivery_input::revision(db, task, &node, &[])
+                .await
+                .map(Some)
+        }
+    }
+
+    let c = Box::pin(Case::new()).await;
+    sqlx::query("INSERT INTO playbook_engine_bindings VALUES($1,1,$2,'fixture',$3)")
+        .bind(c.ns)
+        .bind(DELIVERY_BINDING)
+        .bind(NOW as i64)
+        .execute(&c.pool)
+        .await
+        .unwrap();
+    let port = delivery_store::PgDelivery(c.pool.clone());
+    let operations = Inputs(ServerDelivery::new(c.env.f.state.clone()));
+    let limits = aq_role_settings::delivery::DeliveryLimits::default();
+    let repeat = limits.decision_repeat_ms as i64;
+    let plan = async |db: &mut sqlx::PgConnection, now| {
+        let plan = delivery_store::plan(
+            db,
+            (c.ns, 1),
+            (&port, &operations),
+            Some(c.id.project_id),
+            4,
+            now,
+            &limits,
+        )
+        .await
+        .unwrap();
+        assert!(plan.failed.is_empty(), "{plan:?}");
+        plan.due
+    };
+    let mut db = c.pool.acquire().await.unwrap();
+    let first = plan(&mut db, NOW as i64).await.pop().unwrap();
+    assert_eq!(first.hold_digest, None);
+    delivery_store::sent(&mut db, &first, NOW as i64, Uuid::new_v4())
+        .await
+        .unwrap();
+    let (workspace, project, task) = (first.pending.workspace_id, c.id.project_id, c.id.task_id);
+    let facts = delivery_store::hold_digest(&mut db, &operations, (workspace, project, task))
+        .await
+        .unwrap();
+    assert!(!facts.is_empty());
+    delivery_decisions::hold(
+        &mut db,
+        (task, c.id.report_id),
+        (&json!({"reason": "needs_input"}), &facts),
+        Some("blocked"),
+        NOW as i64,
+    )
+    .await
+    .unwrap();
+    // Nothing moved: no announcement, however long it is held.
+    let mut now = NOW as i64;
+    for _ in 0..3 {
+        now += 10 * repeat;
+        assert!(plan(&mut db, now).await.is_empty());
+    }
+    let thread = aq_task_comments::Thread {
+        project_id: project,
+        task_id: task,
+    };
+    let comment = async |author: aq_task_comments::Author| {
+        aq_task_comments::add(
+            &c.pool,
+            Uuid::new_v4(),
+            thread,
+            &author,
+            "Use v2.",
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
+    };
+    comment(aq_task_comments::Author::Agent {
+        session_id: Uuid::new_v4(),
+        attempt_id: c.id.attempt_id,
+    })
+    .await;
+    now += repeat;
+    assert!(
+        plan(&mut db, now).await.is_empty(),
+        "an agent comment is not input"
+    );
+    comment(aq_task_comments::Author::Owner {
+        user_id: c.env.f.actor,
+    })
+    .await;
+    now += repeat;
+    let again = plan(&mut db, now).await.pop().unwrap();
+    assert_eq!(again.pending, first.pending);
+    let moved = again.hold_digest.clone().unwrap();
+    assert_ne!(moved, facts);
+    assert_ne!(again.facts, first.facts, "a fresh event");
+    delivery_store::sent(&mut db, &again, now, Uuid::new_v4())
+        .await
+        .unwrap();
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT facts_digest FROM delivery_decisions WHERE result_id=$1")
+            .bind(c.id.report_id)
+            .fetch_one(&c.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, Some(moved));
+    now += 10 * repeat;
+    assert!(plan(&mut db, now).await.is_empty(), "announced once");
+}
+
+#[tokio::test]
 async fn redispatch_requeues_a_result_with_no_publication_and_pushes_once() {
     use aq_playbook_domain::{delivery_store, host10::DELIVERY_BINDING};
     use aq_server::playbooks::host_adapters::ServerDelivery;
@@ -1530,3 +1812,6 @@ async fn project_supervisor_publication_recovery_is_scoped_to_its_own_result() {
     }
     assert!(c.pushes().is_empty());
 }
+
+#[path = "publication_recovery/admission_holds.rs"]
+mod admission_holds;

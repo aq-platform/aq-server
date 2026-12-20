@@ -1,5 +1,6 @@
 //! Native dispatch intent survives both response loss and process restarts.
 use super::*;
+use crate::project_bindings::workspace::{Selected, creation};
 use sqlx::Row;
 
 pub(super) struct Intent {
@@ -11,6 +12,7 @@ pub(super) struct Intent {
     pub body: Vec<u8>,
     pub operations: Vec<Value>,
     pub guards: usize,
+    pub cross_dependency: bool,
 }
 
 impl Intent {
@@ -34,6 +36,7 @@ pub(super) struct Admission<'a> {
     pub service: &'a Value,
     pub body: &'a [u8],
     pub recovery: Option<Reopen<'a>>,
+    pub workspace: &'a [Selected],
     #[cfg(feature = "project_environments")]
     pub needs_task: Option<(Uuid, bool)>,
 }
@@ -57,6 +60,7 @@ impl Admission<'_> {
             service,
             body,
             recovery,
+            workspace,
             #[cfg(feature = "project_environments")]
             needs_task,
         } = *self;
@@ -114,9 +118,43 @@ impl Admission<'_> {
         if inserted != 1 {
             return Err(unavailable());
         }
+        creation::stage(&mut tx, record, id, workspace, creation::Journal::Dashboard).await?;
         tx.commit().await.map_err(|_| unavailable())?;
         Ok(None)
     }
+}
+pub(super) async fn settle_workspace(
+    state: &AppState,
+    project: Uuid,
+    operation: Uuid,
+    outcome: Outcome,
+) -> Result<Outcome> {
+    let confirmed = match outcome.disposition {
+        Disposition::Confirmed => true,
+        Disposition::Conflict | Disposition::Rejected => false,
+        Disposition::Unknown | Disposition::Pending => return Ok(outcome),
+    };
+    let task = operation.to_string();
+    if confirmed
+        && !outcome
+            .affected_entities
+            .iter()
+            .any(|entity| entity.entity_type == "task" && entity.id == task)
+    {
+        return Ok(Outcome::unknown());
+    }
+    let mut tx = state.store.pool.begin().await.map_err(|_| unavailable())?;
+    creation::finish(
+        &mut tx,
+        project,
+        operation,
+        confirmed,
+        creation::Journal::Dashboard,
+    )
+    .await
+    .map_err(|_| unavailable())?;
+    tx.commit().await.map_err(|_| unavailable())?;
+    Ok(outcome)
 }
 pub(super) async fn load(
     state: &AppState,
@@ -141,11 +179,28 @@ pub(super) async fn load(
     let raw = super::super::super::scheduling::parse::parse(&body).map_err(|_| unavailable())?;
     let key: String = row.get("idempotency_key");
     let key_matches = key == format!("aq-dashboard-action:{id}") && raw["idempotency_key"] == key;
-    if !key_matches || !contract::upstream_valid("MutationRequest", &raw) {
+    let cross = matches!(
+        kind,
+        "task.dependency.cross_project.add" | "task.dependency.cross_project.remove"
+    );
+    if !key_matches
+        || if cross {
+            !cross_project::valid_intent(&raw, id)
+        } else {
+            !contract::upstream_valid("MutationRequest", &raw)
+        }
+    {
         return Err(unavailable());
     }
-    let operations = raw["operations"].as_array().ok_or_else(unavailable)?;
-    let guards = aq_human_work::task_graph::leading_guards(operations);
+    let operations = if cross {
+        vec![]
+    } else {
+        raw["operations"]
+            .as_array()
+            .ok_or_else(unavailable)?
+            .clone()
+    };
+    let guards = aq_human_work::task_graph::leading_guards(&operations);
     Ok(Some(Intent {
         project: row.get("project_id"),
         revision: row.get::<i64, _>("project_revision") as u64,
@@ -153,7 +208,8 @@ pub(super) async fn load(
         workspace: row.get("workspace_id"),
         service: row.get("service_identity"),
         body,
-        operations: operations.clone(),
+        operations,
         guards,
+        cross_dependency: cross,
     }))
 }

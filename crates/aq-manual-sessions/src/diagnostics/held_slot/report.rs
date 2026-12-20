@@ -20,6 +20,8 @@ pub(super) struct Details {
     pub(super) status: ReportStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     diagnosis: Option<Diagnosis>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    missing_evidence: Option<UnavailableReason>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -46,6 +48,18 @@ impl Details {
         if ok != (self.status == ReportStatus::Observed) {
             return Err(bad("Inconsistent held-slot diagnostic status"));
         }
+        if let Some(reason) = &self.missing_evidence {
+            if self.status != ReportStatus::Unavailable {
+                return Err(bad("Unexpected unavailable reason"));
+            }
+            // Cached legacy reports can acquire a receiver-side label on replay.
+            if let Some(d) = &self.diagnosis
+                && !matches!(reason, UnavailableReason::LegacyDiagnosisUnavailable)
+                && !matches!(reason, UnavailableReason::Gap(gap) if Some(gap) == d.missing_evidence.as_ref())
+            {
+                return Err(bad("Conflicting held-slot evidence"));
+            }
+        }
         let diagnosis = match (self.status, &self.diagnosis) {
             (ReportStatus::Observed | ReportStatus::Unavailable, Some(diagnosis)) => diagnosis,
             (ReportStatus::Observed, None) | (_, Some(_)) => {
@@ -65,6 +79,15 @@ impl Details {
                 .is_some_and(|id| id != target.expected_attempt_id)
         {
             return Err(conflict("Held-slot diagnostic target changed"));
+        }
+        if let Some(failures) = &diagnosis.recovery_failures
+            && (diagnosis.hold_attempt_id.is_none()
+                || matches!(
+                    failures.last_cause,
+                    FailureCause::Hold(HoldCode::LocalRecovery)
+                ))
+        {
+            return Err(bad("Invalid held-slot recovery history"));
         }
         if let Some(evidence) = &diagnosis.available_slot {
             if !available
@@ -108,6 +131,18 @@ impl Details {
         Ok(())
     }
 
+    // A newer receiver labels a cached unavailable report from an older worker.
+    // A lost acknowledgment may therefore replay the same evidence with this
+    // one extra marker. Keep the original receipt and compare every other field.
+    pub(super) fn replays(mut self, previous: Self) -> bool {
+        if previous.missing_evidence.is_none()
+            && self.missing_evidence == Some(UnavailableReason::LegacyDiagnosisUnavailable)
+        {
+            self.missing_evidence = None;
+        }
+        self == previous
+    }
+
     pub(super) fn observed_at(&self) -> Option<u64> {
         self.diagnosis.as_ref().map(|d| d.observed_at_ms)
     }
@@ -145,6 +180,42 @@ struct Diagnosis {
     available_slot: Option<AvailableSlot>,
     missing_evidence: Option<EvidenceGap>,
     recovery_owner: RecoveryOwner,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recovery_failures: Option<RecoveryFailures>,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryFailures {
+    count: u32,
+    last_cause: FailureCause,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum FailureCause {
+    LastPassInterrupted,
+    SourceTransportUnconfirmed,
+    SourceAccessRefused,
+    SourceRecoveryFailed,
+    #[serde(untagged)]
+    Hold(HoldCode),
+}
+
+// Receiver failures are not journal evidence or physical stop proofs.
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum UnavailableReason {
+    DiagnosisCommandFailed,
+    DiagnosisCommandTimedOut,
+    DiagnosisCommandUnavailable,
+    DiagnosisEvidenceInvalid,
+    DiagnosisOutputInvalid,
+    DiagnosisOutputTooLarge,
+    LegacyDiagnosisUnavailable,
+    ProfileScopeInvalid,
+    #[serde(untagged)]
+    Gap(EvidenceGap),
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -254,6 +325,9 @@ enum HoldCode {
     TerminalDetachFailed,
     TerminalRetentionJournaled,
     TerminalRetentionPending,
+    ResultSourceRetentionFailed,
+    ResultSourceWorkspaceChanged,
+    ResultSourceWorkspaceMissing,
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -281,6 +355,17 @@ enum EvidenceGap {
     ResultScopeMissing,
     ConsistentRecoveryHistoryMissing,
     SandboxExecutorMissing,
+    ExactOutputRetentionReceiptMissing,
+    InvalidDiagnosticScope,
+    NativeTemplateUnavailable,
+    NodeEnrollmentUnavailable,
+    NodeIdentityMismatch,
+    NodeNotEnrolled,
+    ProfileUnavailable,
+    RecoveryFailuresInvalid,
+    RecoveryFailuresUnreadable,
+    RecoveryInProgress,
+    ServiceConfigurationUnavailable,
     UniqueSandboxIdentityMissing,
     SandboxStagingProofMissing,
     JournalFormat,
@@ -317,6 +402,20 @@ mod available_tests {
                 "generation":2,"journal_revision":17,"stop_proof_digest":"a".repeat(64),
                 "reused_by_attempt_id":Uuid::from_u128(4),"inventory_stale":null}
         }})
+    }
+
+    #[test]
+    fn an_unavailable_receiver_can_report_a_reason_without_journal_evidence() {
+        let raw = json!({"status":"unavailable","missing_evidence":"diagnosis_command_timed_out"});
+        let details: Details = serde_json::from_value(raw.clone()).unwrap();
+        assert!(details.verify(false, &target(), Uuid::nil(), false).is_ok());
+        assert!(!details.proves_stop());
+        assert_eq!(json!(details), raw);
+
+        let mut observed = receipt(&target());
+        observed["missing_evidence"] = raw["missing_evidence"].clone();
+        let details: Details = serde_json::from_value(observed).unwrap();
+        assert!(details.verify(true, &target(), Uuid::nil(), true).is_err());
     }
 
     #[test]

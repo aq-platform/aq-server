@@ -307,7 +307,7 @@ def append_gemini(choices, previous):
 def append_ollama(choices, previous):
     for model in previous.get("ollama", {}).get("data", []):
         caps = model["details"].get("capabilities", [])
-        if "completion" not in caps:
+        if "completion" not in caps or "tools" not in caps:
             continue
         source = CatalogSource("ollama", "opencode", "Local Ollama API", previous["ollama"]["observed_at"])
         values = model["details"].get("thinking", {}).get("values", [])
@@ -315,7 +315,7 @@ def append_ollama(choices, previous):
         if not levels:
             levels = [("Provider default (levels not reported)", {})]
         for level, options in levels:
-            choices.append(source.choice("ollama/" + model["name"], level, options))
+            choices.append(source.choice(model["name"], level, options))
 
 
 if __name__ == "__main__":

@@ -32,7 +32,8 @@ pub(super) async fn definition_graph(
     Query(query): Query<super::definitions::DefinitionsQuery>,
 ) -> Result<Json<DefinitionGraph>> {
     let service = &driver.service;
-    query.validate(&service.namespace)?;
+    let namespace = service.inspection_namespace(query.project_id).await?;
+    query.validate(&namespace)?;
     validate_artifact_id(&artifact)?;
     service.authorize_inspection(actor.id).await?;
     let mut tx = service.tx().await?;
@@ -50,7 +51,7 @@ pub(super) async fn definition_graph(
         graph.attach_call_artifacts(artifact);
     }
     service.authorize_inspection(actor.id).await?;
-    let response = DefinitionGraph::new(&service.namespace, artifact, graph, details);
+    let response = DefinitionGraph::new(&namespace, artifact, graph, details);
     let extra = limits
         .inspection_description_bytes
         .saturating_sub(aq_role_settings::authoring::BASE_DESCRIPTION_BYTES);

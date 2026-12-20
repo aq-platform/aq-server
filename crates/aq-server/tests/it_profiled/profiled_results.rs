@@ -115,9 +115,37 @@ async fn prepare_on(
 }
 #[allow(clippy::too_many_arguments)]
 async fn prepare_on_checks(
-    mut f: Fixture,
+    f: Fixture,
     pin: bool,
     stop_now: bool,
+    graph_profile: Option<serde_json::Value>,
+    pilot: bool,
+    policy_actor: Option<aq_server::profiled_execution::definitions::Definition>,
+    keep_checks: bool,
+    checks: Option<(Vec<aq_admission::outcome::RequiredCheck>, bool)>,
+) -> (Fixture, aq_admission::started::Request, ResultReport) {
+    let (f, start, report) = Box::pin(prepare_before_start(
+        f,
+        pin,
+        graph_profile,
+        pilot,
+        policy_actor,
+        keep_checks,
+        checks,
+    ))
+    .await;
+    let auth = context(&f).await;
+    started::record(&f.state, &auth, &start).await.unwrap();
+    let stop = native_started::stop_request(&start);
+    if stop_now {
+        stopped::record(&f.state, &auth, &stop).await.unwrap();
+    }
+    (f, start, report)
+}
+
+async fn prepare_before_start(
+    mut f: Fixture,
+    pin: bool,
     graph_profile: Option<serde_json::Value>,
     pilot: bool,
     policy_actor: Option<aq_server::profiled_execution::definitions::Definition>,
@@ -367,13 +395,9 @@ async fn prepare_on_checks(
         .await;
         tx.commit().await.unwrap();
     }
-    let auth = context(&f).await;
-    started::record(&f.state, &auth, &start).await.unwrap();
     let stop = native_started::stop_request(&start);
-    if stop_now {
-        stopped::record(&f.state, &auth, &stop).await.unwrap();
-    }
     let report = ResultReport {
+        agent_turns: None,
         schema_version: 1,
         operation_id: Uuid::new_v4(),
         identity: transport::WorkerIdentity {
@@ -1364,15 +1388,22 @@ async fn review_env_for_outcome(
     let inspection = json!({"version":1,"id":artifact_id,"repository_id":manifest.source.repository_id,"binding_generation":manifest.source.binding_generation,"generation":1,"state":"active","resource":"transfer","release_operation":null,"release_reason":null,"refs":[{"name":format!("refs/aq-git/transfers/{artifact_id}"),"oid":receipt.source.hex}]});
     let peer = tokio::spawn(async move {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-        for _ in 0..peer_count {
+        let mut inspections = 0;
+        while inspections < peer_count {
             let (socket, _) = listener.accept().await.unwrap();
             let mut reader = tokio::io::BufReader::new(socket);
             let mut line = String::new();
             reader.read_line(&mut line).await.unwrap();
             let request: serde_json::Value = serde_json::from_str(&line).unwrap();
-            assert_eq!(request["operation"], "retention.inspect");
-            assert_eq!(request["params"]["handle_id"], artifact_id.to_string());
-            let reply = json!({"protocol_version":1,"request_id":request["request_id"],"ok":true,"result":inspection});
+            let result = if request["operation"] == "capabilities" {
+                json!({})
+            } else {
+                assert_eq!(request["operation"], "retention.inspect");
+                assert_eq!(request["params"]["handle_id"], artifact_id.to_string());
+                inspections += 1;
+                inspection.clone()
+            };
+            let reply = json!({"protocol_version":1,"request_id":request["request_id"],"ok":true,"result":result});
             let mut bytes = serde_json::to_vec(&reply).unwrap();
             bytes.push(b'\n');
             reader.get_mut().write_all(&bytes).await.unwrap();

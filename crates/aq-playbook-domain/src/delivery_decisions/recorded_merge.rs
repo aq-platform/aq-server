@@ -14,15 +14,15 @@ use crate::Result;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
-/// How long a playbook merge operation may still run after it recorded its
-/// merge (it only deletes the task branch then) before the result is settled
-/// from the recorded merge without it.
+/// Grace for an already running merge operation or announced delivery replay
+/// before reconciliation settles directly from its recorded merge.
 pub const RECORDED_MERGE_GRACE_MS: i64 = 10 * 60 * 1000;
 
 /// Settles `result` of `task` from its recorded merge as `work.complete`
 /// does: the server's settlement (with all of its fences) and then the
 /// `completed` decision. Idempotent: a result with a decision is not settled
-/// again, and its decision is answered. Returns the decision on the result
+/// again, and its decision is answered. Exact merge evidence supersedes delivery
+/// holds. Returns the decision on the result
 /// afterwards: `None` when no merge of it is recorded or the settlement is
 /// still pending (a later call replays it).
 pub async fn settle_recorded_merge(
@@ -32,17 +32,39 @@ pub async fn settle_recorded_merge(
     (task, result): (Uuid, Uuid),
 ) -> Result<Option<String>> {
     let mut tx = crate::bridge_tx(pool).await?;
-    let merged: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM delivery_merge_evidence WHERE result_id=$1 AND task_id=$2)",
-    )
-    .bind(result)
-    .bind(task)
-    .fetch_one(&mut *tx)
-    .await?;
+    let merged = verified_merge(&mut tx, task, result).await?;
     let decided = decision(&mut tx, result).await?;
     tx.commit().await?;
-    if !merged || decided.is_some() {
-        return Ok(decided.filter(|_| merged));
+    let Some(merged) = merged else {
+        return Ok(None);
+    };
+    if decided.as_deref().is_some_and(|d| d != "held") {
+        return Ok(decided);
+    }
+    let mut tx = crate::bridge_tx(pool).await?;
+    let allowed = merge_holds_allow(&mut tx, task, result).await?;
+    let mut original_hold: Option<serde_json::Value> = sqlx::query_scalar(
+        "SELECT to_jsonb(d) FROM delivery_decisions d WHERE result_id=$1 AND decision='held'",
+    )
+    .bind(result)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let original_task_hold: Option<serde_json::Value> =
+        sqlx::query_scalar("SELECT to_jsonb(h) FROM task_holds_current h WHERE task_id=$1")
+            .bind(task)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let native_hold: Option<serde_json::Value> = sqlx::query_scalar(
+        "SELECT to_jsonb(s) FROM profiled_auto_settlements s WHERE report_id=$1 AND disposition='held'",
+    ).bind(result).fetch_optional(&mut *tx).await?;
+    if let Some(native_hold) = native_hold {
+        original_hold.get_or_insert_with(|| serde_json::json!({}))["native_settlement"] =
+            native_hold;
+    }
+    tx.commit().await?;
+    if !allowed {
+        port.unsettled_merge(task, result, now_ms).await?;
+        return Ok(decided);
     }
     if port.complete(result).await? == Settled::Completed {
         let d = Decision {
@@ -54,18 +76,28 @@ pub async fn settle_recorded_merge(
             update_from_main: None,
         };
         let mut tx = crate::bridge_tx(pool).await?;
+        sqlx::query("INSERT INTO delivery_merge_resolutions(result_id,original_hold,original_task_hold,merge_evidence,reason,resolved_at_ms)
+            VALUES($1,$3,$4,$5,'superseded by verified merge receipt '||($5->>'operation_id'),$2)
+            ON CONFLICT(result_id) DO NOTHING")
+            .bind(result).bind(now_ms).bind(original_hold).bind(original_task_hold).bind(merged).execute(&mut *tx).await?;
         record(&mut tx, &d, now_ms).await?;
+        sqlx::query("UPDATE task_holds SET cleared_at=to_timestamp($2::double precision/1000),cleared_by='task_closed'
+            WHERE task_id=$1 AND cleared_at IS NULL AND reason IN ('returns_exhausted','delivery_policy_held','delivery_result_held')")
+            .bind(task).bind(now_ms).execute(&mut *tx).await?;
         tx.commit().await?;
     }
     let mut tx = crate::bridge_tx(pool).await?;
     let decided = decision(&mut tx, result).await?;
     tx.commit().await?;
+    if decided.as_deref() != Some("completed") {
+        port.unsettled_merge(task, result, now_ms).await?;
+    }
     Ok(decided)
 }
 
-/// Settles the results whose merge a playbook `pull_request.merge` recorded
-/// at or before `recorded_before_ms`, while that operation still runs, the
-/// result has no decision and its attempt still holds the task
+/// Reconciles current results with recorded external or queue merges, including
+/// held and released attempts with stale delivery decisions. Running merge
+/// operations and newly announced replays retain their grace period
 /// ([`settle_recorded_merge`]). At most 16 per call, oldest merge first.
 /// Returns the tasks completed.
 pub async fn settle_recorded_merges(
@@ -77,13 +109,17 @@ pub async fn settle_recorded_merges(
     let mut tx = crate::bridge_tx(pool).await?;
     let stuck: Vec<(Uuid, Uuid)> = sqlx::query_as(
         "SELECT m.task_id,m.result_id FROM delivery_merge_evidence m
-         JOIN playbook_host_operations o ON o.operation_id=m.operation_id
+         LEFT JOIN playbook_host_operations o ON o.operation_id=m.operation_id
          JOIN profiled_result_reports r ON r.report_id=m.result_id
          JOIN execution_attempts a ON a.attempt_id=r.attempt_id
-         WHERE o.command_name='pull_request.merge' AND o.status='running' AND a.holds_task
-           AND m.observed_at_ms<=$1
-           AND NOT EXISTS(SELECT 1 FROM delivery_decisions d WHERE d.result_id=m.result_id)
-         ORDER BY m.observed_at_ms,m.result_id LIMIT 16",
+         JOIN profiled_result_heads h ON h.attempt_id=a.attempt_id AND h.report_id=m.result_id
+         LEFT JOIN delivery_tasks t ON t.task_id=m.task_id
+         WHERE (o.operation_id IS NULL OR o.status<>'running' OR m.observed_at_ms<=$1)
+           AND NOT EXISTS(SELECT 1 FROM delivery_external_merge_replays q
+               WHERE q.operation_id=m.operation_id AND q.event_id IS NOT NULL
+                 AND t.emitted_at_ms>$1)
+           AND NOT EXISTS(SELECT 1 FROM delivery_decisions d WHERE d.result_id=m.result_id AND d.decision<>'held')
+         ORDER BY GREATEST(m.observed_at_ms,COALESCE(t.checked_at_ms,0)),m.result_id LIMIT 16",
     )
     .bind(recorded_before_ms)
     .fetch_all(&mut *tx)
@@ -94,10 +130,19 @@ pub async fn settle_recorded_merges(
         if completed.contains(&task) {
             continue;
         }
+        sqlx::query(
+            "INSERT INTO delivery_tasks(task_id,checked_at_ms) VALUES($1,$2)
+            ON CONFLICT(task_id) DO UPDATE SET checked_at_ms=EXCLUDED.checked_at_ms",
+        )
+        .bind(task)
+        .bind(now_ms)
+        .execute(pool)
+        .await?;
         match settle_recorded_merge(port, pool, now_ms, (task, result)).await {
             Ok(Some(d)) if d == "completed" => completed.push(task),
-            Ok(_) => {}
+            Ok(_) => port.unsettled_merge(task, result, now_ms).await?,
             Err(error) => {
+                port.unsettled_merge(task, result, now_ms).await?;
                 tracing::warn!(%task, %result, %error, "recorded merge not settled yet")
             }
         }
@@ -112,10 +157,95 @@ pub async fn merge_settled(db: &mut PgConnection, operation: Uuid, result: Uuid)
     Ok(sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM delivery_merge_evidence m
            JOIN delivery_decisions d ON d.result_id=m.result_id
-         WHERE m.operation_id=$1 AND m.result_id=$2 AND d.decision='completed')",
+         WHERE m.operation_id=$1 AND m.result_id=$2 AND d.decision IN ('completed','evidence_only'))",
     )
     .bind(operation)
     .bind(result)
     .fetch_one(db)
     .await?)
+}
+
+/// Task 44e974bc: whether a merge of `request`'s exact pull request and head
+/// recorded under another operation (an external merge receipt) has
+/// completed `result`. A merge wait left running for that PR has nothing
+/// left to dispatch and answers `merged`, as [`merge_settled`] does.
+pub async fn merged_elsewhere_settled(
+    db: &mut PgConnection,
+    request: &serde_json::Value,
+    result: Uuid,
+) -> Result<bool> {
+    let number = request["pull_request"].as_i64();
+    let head = request["pull_request_head"]
+        .as_str()
+        .or_else(|| request["expected_head_sha"].as_str());
+    let (Some(number), Some(head)) = (number, head) else {
+        return Ok(false);
+    };
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM delivery_merge_evidence m
+           JOIN delivery_decisions d ON d.result_id=m.result_id
+         WHERE m.result_id=$1 AND m.pull_request=$2 AND m.expected_head_sha=$3
+           AND d.decision IN ('completed','evidence_only'))",
+    )
+    .bind(result)
+    .bind(number)
+    .bind(head)
+    .fetch_one(db)
+    .await?)
+}
+
+/// Delivery failures superseded by proof of delivery. Scope and owner gates are excluded.
+pub const MERGE_SUPERSEDES: [&str; 14] = [
+    "policy",
+    "returns_exhausted",
+    "not_mergeable",
+    "publish_conflict",
+    "checks_timed_out",
+    "checks_failed",
+    "merge_conflict",
+    "pull_request_closed",
+    "publication_stuck",
+    "publication_refused",
+    aq_delivery::retained_publication::HOST_REFUSAL_HOLD,
+    aq_delivery::commands::PR_HEAD_HOLD,
+    "supervisor_dequeued",
+    "delivery_result_not_deliverable",
+];
+
+/// Owner gates remain binding when exact merge evidence supersedes delivery policy.
+/// The native settlement repeats this read under its result and authority locks.
+pub async fn merge_holds_allow(db: &mut PgConnection, task: Uuid, result: Uuid) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT NOT EXISTS(SELECT 1 FROM delivery_decisions WHERE result_id=$1 AND decision='held'
+             AND (reason=ANY($2)) IS NOT TRUE)
+         AND NOT EXISTS(SELECT 1 FROM review_subjects s JOIN human_decision_requests r USING(subject_digest)
+             WHERE s.report_id=$1 AND r.state='pending')
+         AND NOT EXISTS(SELECT 1 FROM task_holds_current h
+             WHERE h.task_id=$3 AND h.reason NOT IN ('returns_exhausted','delivery_policy_held','delivery_result_held'))
+         AND NOT EXISTS(SELECT 1 FROM delivery_admission_holds h WHERE h.task_id=$3
+             AND NOT EXISTS(SELECT 1 FROM delivery_admission_releases r
+                 WHERE r.hold_id=h.hold_id AND r.result_id=$1
+                   AND (h.mode='publish' OR EXISTS(SELECT 1 FROM delivery_merge_evidence m
+                       WHERE m.result_id=$1 AND r.pull_request=m.pull_request
+                         AND r.published_head=COALESCE((
+                            SELECT x.published_head FROM delivery_approved_merge_dispatches x
+                            WHERE x.operation_id=m.operation_id AND x.result_id=m.result_id
+                              AND x.task_id=m.task_id AND x.pull_request=m.pull_request
+                            LIMIT 1
+                         ),m.expected_head_sha)))))",
+    ).bind(result).bind(&MERGE_SUPERSEDES[..])
+    .bind(task).fetch_one(db).await?)
+}
+
+/// The protected-branch merge of exactly this retained result, with its evidence.
+pub async fn verified_merge(
+    db: &mut PgConnection,
+    task: Uuid,
+    result: Uuid,
+) -> Result<Option<serde_json::Value>> {
+    Ok(sqlx::query_scalar(include_str!("verified_merge.sql"))
+        .bind(result)
+        .bind(task)
+        .fetch_optional(db)
+        .await?)
 }

@@ -22,7 +22,8 @@ To read an older protected run directly with `release-pair.py`, set
 
 Renaming repository files does not migrate the host's units, directories,
 volumes, images, admitted definitions or installed helper files. Keep the
-existing host configuration until the separate host migration runs. In particular:
+existing host configuration until the separate host migration runs
+([host-name-migration.md](host-name-migration.md), pending owner approval). In particular:
 
 - `python3 scripts/deploy.py --config ~/.config/agent-q/ms1-deploy.toml status`
   reads the existing file. Keep its `[compose] project_name = "aq-ms1"`,

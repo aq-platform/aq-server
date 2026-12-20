@@ -714,3 +714,7 @@ async fn prepare_then_publish_records_receipts() {
     assert_eq!(h.run("pub-2", "candidate.publish", input).await, r);
     assert_eq!(port.reconciles.lock().unwrap().len(), 2);
 }
+
+#[cfg(feature = "scoped_playbooks")]
+#[path = "playbook_host_integration/scoped_projects.rs"]
+mod scoped_projects;

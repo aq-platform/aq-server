@@ -52,6 +52,7 @@ pub async fn fingerprint(pool: &PgPool, task: Uuid, project: Uuid) -> Option<Str
  (SELECT string_agg(xmin::text,',' ORDER BY xmin::text) FROM lost_attempt_releases WHERE attempt_id IN (SELECT attempt_id FROM a)),\
  (SELECT string_agg(xmin::text,',' ORDER BY xmin::text) FROM task_fresh_starts WHERE attempt_id IN (SELECT attempt_id FROM a)),\
  (SELECT string_agg(xmin::text,',' ORDER BY xmin::text) FROM task_limit_overrides WHERE task_id=$1),\
+ (SELECT string_agg(xmin::text,',' ORDER BY xmin::text) FROM task_holds WHERE task_id=$1 AND cleared_at IS NULL),\
  (SELECT string_agg(xmin::text,',' ORDER BY xmin::text) FROM owner_task_retry_intents WHERE task_id=$1),\
  (SELECT string_agg(q.xmin::text,',' ORDER BY q.xmin::text) FROM retained_publication_redispatch_requests q \
   JOIN profiled_result_heads h USING(report_id) WHERE h.attempt_id IN (SELECT attempt_id FROM a)),\

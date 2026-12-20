@@ -93,13 +93,14 @@ impl Service {
         let mut tx = self.tx().await?;
         let ns = self.namespace_locked(&mut tx).await?;
         self.runtime(&ns, owner)?;
-        let (Some(artifact), _) = self.routing_artifact(&mut tx).await? else {
+        let (artifact, _) = self.routing_artifact(&mut tx).await?;
+        if !cfg!(feature = "scoped_playbooks") && artifact.is_none() {
             return Ok(0);
-        };
+        }
         let rows = route_store::candidates(
             &mut tx,
             &self.namespace,
-            self.installation_routing,
+            self.installation_routing || cfg!(feature = "scoped_playbooks"),
             now,
             limit,
         )
@@ -121,6 +122,15 @@ impl Service {
         let contract = self.registry().events["aq.work.route_needed"].clone();
         let mut count = 0;
         for row in rows {
+            let project = row.project.unwrap_or(self.namespace.project_id);
+            let artifact = if cfg!(feature = "scoped_playbooks") {
+                self.routing_artifact_for(&mut tx, project).await?.0
+            } else {
+                artifact.clone()
+            };
+            let Some(artifact) = artifact else {
+                continue;
+            };
             // Raise waiting tasks once per version before deciding whether to ask again.
             if let Some(at) = row.escalation(now) {
                 self.routing_failure(aq_playbook_domain::route_effect::RoutingFailure {
@@ -163,8 +173,11 @@ impl Service {
         let (Some(host), true) = (self.host.as_deref(), self.profile.is_delivery()) else {
             return Ok(0);
         };
+        if let Err(error) = self.collect_delivery_repairs(owner).await {
+            tracing::warn!(target: DISPATCH_TARGET, %error, "delivery repair pass deferred");
+        }
         let pass = self.announce_results(host, owner, limit).await;
-        self.expire_hold().await;
+        self.reconcile_held().await;
         if let Err(error) = &pass
             && *error != Error::Overloaded
         {
@@ -173,51 +186,20 @@ impl Service {
         }
         pass
     }
-    /// A delivery hold ends after `hold_followup_interval_ms` held while this service
-    /// watched it: its merged pull request is recorded, or its task returns to an agent.
-    /// The watch is persisted, so a restart within `hold_watch_restart_gap_ms` of the
-    /// last pass continues it; after a longer absence a new watch begins.
-    async fn expire_hold(&self) {
-        use aq_playbook_domain::delivery_decisions::{
-            expire_hold, hold_expiry_cutoff, hold_watch_start, record_hold_watch,
-        };
-        let Ok((limits, _)) = aq_role_settings::delivery_limits(&self.pool).await else {
-            return;
-        };
+    /// Source custody and recorded merges are reconciled every pass. A
+    /// delivery hold has no timer: it ends when its facts move and the
+    /// delivery document decides again (catalog 2.13.0).
+    async fn reconcile_held(&self) {
+        // Source custody has its own bounded window, preserved across restarts.
+        if let Err(error) = self
+            .settlement
+            .release_unavailable_source(self.namespace.owner_user_id)
+            .await
+        {
+            tracing::warn!(target: DISPATCH_TARGET, %error, "source custody reconciliation deferred");
+        }
         let Ok(now) = self.now() else { return };
-        let (namespace, gap) = (
-            self.namespace.namespace_id,
-            limits.hold_watch_restart_gap_ms as i64,
-        );
-        let start = || hold_watch_start(&self.pool, namespace, now, gap);
-        let since = match self.holds_watched_since.get_or_try_init(start).await {
-            Ok(since) => *since,
-            Err(error) => {
-                tracing::warn!(target: DISPATCH_TARGET, %error, "hold watch not read; no hold expires this pass");
-                return;
-            }
-        };
-        if let Err(error) = record_hold_watch(&self.pool, namespace, since, now).await {
-            tracing::warn!(target: DISPATCH_TARGET, %error, "hold watch not recorded");
-        }
-        let after = limits.hold_followup_interval_ms as i64;
-        let owner = self.namespace.owner_user_id;
-        match expire_hold(&*self.settlement, &self.pool, owner, now, (after, since)).await {
-            Ok(Some(task)) => {
-                tracing::info!(target: DISPATCH_TARGET, %task, "delivery hold expired; its merged pull request was recorded or the task returned to an agent")
-            }
-            Ok(None) => {}
-            Err(error) => {
-                tracing::warn!(target: DISPATCH_TARGET, %error, "expired delivery hold not ended")
-            }
-        }
         self.settle_recorded_merges(now).await;
-        let Some(cutoff) = hold_expiry_cutoff(now, after, since) else {
-            return;
-        };
-        for task in (self.settlement.release_stopped(owner, cutoff).await).unwrap_or_default() {
-            tracing::info!(target: DISPATCH_TARGET, %task, "stopped attempt's hold expired; its task was released to run again")
-        }
     }
     /// Task a013e310: a result whose merge a still running playbook merge
     /// recorded is settled from that merge, and the operation then closes.
@@ -247,7 +229,8 @@ impl Service {
         );
         let mut tx = self.tx().await?;
         self.runtime(&self.namespace_locked(&mut tx).await?, owner)?;
-        let project = (!self.installation_routing).then_some(self.namespace.project_id);
+        let project = (!(self.installation_routing || cfg!(feature = "scoped_playbooks")))
+            .then_some(self.namespace.project_id);
         let planned = store::plan(
             &mut tx,
             ns_key,
@@ -277,11 +260,16 @@ impl Service {
             let p = d.pending;
             match self.result_event(host, &d, ns_key, now, &contract).await {
                 Ok(Some((id, event))) => {
+                    if !self.delivery.lock_announcement(&mut tx, &p).await? {
+                        store::checked(&mut tx, p.task_id, now).await?;
+                        skipped += 1;
+                        continue;
+                    }
                     self.queue_occurrence(&mut tx, id, &event).await?;
                     store::sent(&mut tx, &d, now, id).await?;
                     tracing::info!(target: DISPATCH_TARGET, %namespace, task = %p.task_id,
                         result = %p.result_id, attempt = %p.attempt_id, project = %p.project_id,
-                        event = %id, redispatch = ?d.redispatch,
+                        event = %id, redispatch = ?d.redispatch, external_merge = ?d.external_merge,
                         "delivery dispatch claimed a result: aq.work.result_ready queued");
                     count += 1;
                 }
@@ -341,7 +329,8 @@ impl Service {
         let (now, ns) = (self.now()?, &self.namespace);
         let mut tx = self.tx().await?;
         self.runtime(&self.namespace_locked(&mut tx).await?, owner)?;
-        let only = (!self.installation_routing).then_some(ns.project_id);
+        let only = (!(self.installation_routing || cfg!(feature = "scoped_playbooks")))
+            .then_some(ns.project_id);
         let due = environments::base_changes(&mut tx, only, limit).await?;
         let contract = self.registry().events["aq.environment.base_changed"].clone();
         for (project, base) in &due {
@@ -361,13 +350,59 @@ impl Service {
         tx.commit().await?;
         Ok(due.len())
     }
+    /// Epic research-loops: one `aq.research.round_started` for each round
+    /// a loop started since the last pass (`research.loop.start`,
+    /// `research.round.start`), for the loops of this namespace's project, or
+    /// of every project when it serves the installation.
+    #[cfg(feature = "research_loops")]
+    pub async fn collect_round_started(&self, owner: &RuntimeOwner, limit: u32) -> Result<usize> {
+        use aq_research::rounds;
+        let name = aq_playbook_host::RESEARCH_ROUND_STARTED;
+        let Some(contract) = aq_playbook_host::served_event(self.registry(), name).cloned() else {
+            return Ok(0);
+        };
+        if self.host.is_none() {
+            return Ok(0);
+        }
+        let (now, ns) = (self.now()?, &self.namespace);
+        let mut tx = self.tx().await?;
+        self.runtime(&self.namespace_locked(&mut tx).await?, owner)?;
+        let only = (!(self.installation_routing || cfg!(feature = "scoped_playbooks")))
+            .then_some(ns.project_id);
+        let due = rounds::due(&mut tx, only, limit).await?;
+        for round in &due {
+            let key = format!("{}/{}", round.loop_id, round.round);
+            let id = aq_playbook_domain::stable_id(name, ns.namespace_id, ns.generation, &key)?;
+            let event = EventEnvelope {
+                producer: "aq.host.bridge@1".into(),
+                event_id: id.to_string(),
+                contract: ContractRef {
+                    name: contract.name.clone(),
+                    fingerprint: contract.fingerprint().map_err(|_| Error::Invalid)?,
+                },
+                scope: "project".into(),
+                correlation: Default::default(),
+                subject: None,
+                revision: None,
+                causation: None,
+                occurred_at_ms: Some(now),
+                observed_at_ms: Some(now),
+                payload: round.payload(),
+            };
+            self.queue_occurrence(&mut tx, id, &event).await?;
+            let at = chrono::DateTime::from_timestamp_millis(now).ok_or(Error::Invalid)?;
+            rounds::announced(&mut tx, round.loop_id, round.round, at).await?;
+        }
+        tx.commit().await?;
+        Ok(due.len())
+    }
     async fn queue_occurrence(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         id: Uuid,
         event: &EventEnvelope,
     ) -> Result<()> {
-        aq_playbook_host::model::validate_event(event, self.registry())
+        aq_playbook_host::validate_served_event(event, self.registry())
             .map_err(|_| Error::Invalid)?;
         self.seal_outbox(
             tx,

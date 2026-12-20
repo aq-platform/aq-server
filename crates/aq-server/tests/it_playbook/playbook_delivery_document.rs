@@ -47,7 +47,7 @@ const READS_THE_TASK: &str = include_str!("fixtures/delivery_reads_the_task.draf
 struct Port(Pending, Latest);
 #[async_trait::async_trait]
 impl DeliveryPort for Port {
-    async fn pending(&self, _: Option<Uuid>, _: u32) -> DomainResult<Vec<Pending>> {
+    async fn pending(&self, _: Option<&[Uuid]>, _: u32) -> DomainResult<Vec<Pending>> {
         Ok(vec![self.0])
     }
     async fn latest(&self, _: Uuid) -> DomainResult<Option<Latest>> {
@@ -154,7 +154,7 @@ async fn assert_delivery_authoring_request(pool: &sqlx::PgPool, environments: bo
     };
     assert_eq!(record["events"], events);
     let catalog: Value = serde_json::from_str(&files["catalog.json"]).unwrap();
-    assert_eq!(catalog["commands"]["work.read"]["version"], "2.12.0");
+    assert_eq!(catalog["commands"]["work.read"]["version"], "2.14.0");
     for command in [
         "judgment.assess",
         "work.complete",

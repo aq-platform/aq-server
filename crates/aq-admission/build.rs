@@ -15,11 +15,15 @@ fn main() {
     )
     .unwrap();
     for h in &catalog.harnesses {
+        let native = h
+            .native_terminal_recipe
+            .as_ref()
+            .map(|r| (&r.id, &r.version, &r.digest));
         writeln!(
             out,
-            "    DockerLocalProfile {{ harness: {:?}, cli_version: {:?}, adapter: {:?}, profile: {:?}, recipe_id: {:?}, recipe_digest: Some({:?}), bundle_recipe: ({:?}, {:?}, {:?}) }},",
+            "    DockerLocalProfile {{ harness: {:?}, cli_version: {:?}, adapter: {:?}, profile: {:?}, recipe_id: {:?}, recipe_digest: Some({:?}), bundle_recipe: ({:?}, {:?}, {:?}), native_terminal_recipe: {:?} }},",
             h.name, h.cli_version, h.adapter_id, h.result_profile, h.recipe.id, h.recipe.digest,
-            h.bundle_recipe.id, h.bundle_recipe.version, h.bundle_recipe.digest
+            h.bundle_recipe.id, h.bundle_recipe.version, h.bundle_recipe.digest, native
         )
         .unwrap();
     }
