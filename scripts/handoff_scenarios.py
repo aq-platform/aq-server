@@ -211,12 +211,13 @@ class Runner:
     def run(self, requested):
         status = 1
         backend_teardown = []
+        setup_started = False
         try:
             selected = select(self.cases, requested, require_all=self.require_all)
             self.record["selected"] = [case.name for case in selected]
             self.record["fixtures"] = preflight(selected, self.fixtures)
+            setup_started = True
             self.backend.setup(backend_teardown.append)
-            self.record["backend_identities"] = sanitize(self.backend.identities())
             failed = [case.name for case in selected if not self.run_case(case)]
             if failed:
                 raise ScenarioError("failed cases: " + ", ".join(failed))
@@ -232,6 +233,8 @@ class Runner:
                 status = 1
                 if self.record["outcome"] == "passed":
                     self.record.update(outcome="failed", error="teardown failed")
+            if setup_started:
+                self.record["backend_identities"] = sanitize(self.backend.identities())
             self.record["finished_at"] = utc()
             self.record["assertions"] = sum(case.get("assertions", 0) for case in self.record["cases"])
             self.write()

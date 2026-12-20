@@ -44,9 +44,10 @@ TEMPLATE_VERSION = "2.1.318 (deterministic AQ handoff fixture)"
 PROGRAMS = {"aq-worker": "/usr/local/bin/aq-worker", "aq-session-host": "/usr/local/bin/aq-session-host",
             "aq-agent": "/usr/local/bin/aq-agent", "tmux": "/usr/local/bin/tmux", "aq-git": "/usr/local/bin/aq-git"}
 GIT_RUNTIME = "/opt/aq-git-runtime"
+COPIED_PROGRAMS = {**{name: name for name in PROGRAMS},
+                   "git": "git-runtime/bin/git", "git-lfs": "git-runtime/bin/git-lfs"}
 OBSERVATION = "/tmp/aq-handoff-fixture.json"
-# The disposable upstream: a bare repository in central aq-git's own volume, the
-# only local remote dev-stack.py lets D1 delivery push to (/fixture is read-only).
+# The disposable upstream lives in central aq-git's writable volume.
 UPSTREAM = "/var/lib/aq/remotes/handoff.git"
 GIT_IDENTITY = ("-c user.name='AQ Recovery Fixture' -c user.email=fixture@invalid -c core.hooksPath=/dev/null")
 # Bounds for one CI run; each wait records its duration in the case evidence.
@@ -75,11 +76,11 @@ def verify_programs(identity, directory):
     """The copied programs are byte for byte the ones the runtime image recorded."""
     rows = {row["name"]: row for row in identity.get("programs", [])}
     verified = {}
-    for name in PROGRAMS:
+    for name, relative_path in COPIED_PROGRAMS.items():
         row = rows.get(name)
         if row is None:
             raise hs.ScenarioError(f"the runtime identity records no {name}")
-        found = sha_file(Path(directory) / name)
+        found = sha_file(Path(directory) / relative_path)
         if found != row["sha256"]:
             raise hs.ScenarioError(f"{name} copied from the runtime differs from its recorded identity")
         verified[name] = found
@@ -171,6 +172,7 @@ class ImageBackend:
         self.session = None
         self.project = "aq-handoff-" + uuid.uuid4().hex[:10]
         self.nodes = {}
+        self.runtime_roots = []
         self.seen = {}
         self.ids = {}
         self.last_sync = 0.0
@@ -188,7 +190,7 @@ class ImageBackend:
         result = subprocess.run(argv, cwd=ROOT, input=input, capture_output=True, text=True, timeout=timeout,
                                 env={**os.environ, **self.prepared, **(env or {})})
         if not secret:
-            (self.logs / f"{label}.log").write_text(result.stdout + result.stderr)
+            (self.logs / f"{label}.log").write_text(hs.sanitize(result.stdout + result.stderr))
         if not quiet or result.returncode:
             self.commands.append({"label": label, "command": hs.sanitize([str(a) for a in argv]),
                                   "exit_code": result.returncode, "started_at": started, "finished_at": hs.utc()})
@@ -202,7 +204,7 @@ class ImageBackend:
                 "AQ_DEV_STATE_DIR": str(self.base / "state"), "AQ_SECRETS_DIR": str(self.base / "secrets"),
                 "AQ_STACK_D1": "1", "AQ_STACK_WORKER_SRC": str(self.work / "worker-source"),
                 "AQ_STACK_TMUX": str(self.base / "runtime/tmux"),
-                "AQ_SERVER_IMAGE": self.env.get("AQ_SERVER_IMAGE") or self.project + "-server:candidate",
+                "AQ_SERVER_IMAGE": self.project + "-server:candidate",
                 **self.ports}
 
     def compose(self, *args, label, **kwargs):
@@ -279,8 +281,7 @@ class ImageBackend:
         self.start_stack()
         self.seed()
         self.configure_execution()
-        self.ids["stack"] = {"project": self.project, "images": self.compose("images", "--format", "json",
-                                                                               label="stack-images")}
+        self.ids["stack"]["images"] = self.compose("images", "--format", "json", label="stack-images")
 
     def require_tools(self):
         for tool in ("docker", "git"):
@@ -296,6 +297,7 @@ class ImageBackend:
         self.session.socket = self.socket
         context = self.runtime.snapshot(self.work / "context")
         images = {}
+        self.ids["images"] = images
         for target in (RUNTIME_TARGET, TEMPLATE_TARGET):
             tag = f"{self.project}-{target}:candidate"
             self.session.host_images.append(tag)
@@ -310,8 +312,8 @@ class ImageBackend:
                                                         "--version"), label="template-version").strip()
         if version != TEMPLATE_VERSION:
             raise hs.ScenarioError(f"the sandbox template reports {version!r}, not the handoff fixture")
-        self.ids["images"] = images
         self.ids["sandbox_template"] = self.template
+        self.ids["handoff_fixture_sha256"] = sha_file(ROOT / "scripts/handoff-fixture-agent.py")
 
     def extract_runtime(self):
         """Copy the node programs out of the runtime image and check them against its record."""
@@ -327,8 +329,8 @@ class ImageBackend:
         self.session.run(["docker", "cp", f"{container}:{self.runtime.IDENTITY}", str(runtime / "identity.json")],
                          label="copy-identity")
         identity = json.loads((runtime / "identity.json").read_text())
-        if identity.get("worker", {}).get("source_revision") != self.ids["worker_candidate"]["source_revision"]:
-            raise hs.ScenarioError("the runtime image records another worker revision")
+        if identity.get("worker") != self.ids["worker_candidate"]:
+            raise hs.ScenarioError("the runtime image records another worker candidate")
         self.ids["runtime_identity"] = identity
         self.ids["programs"] = verify_programs(identity, runtime)
         # profiled.py reads the result-local contract bodies from the pinned worker source.
@@ -341,8 +343,17 @@ class ImageBackend:
         # This process drives one disposable stack: dev-stack.py reads the same environment.
         os.environ.update(self.stack_env())
         self.prepared = self.dev.prepare()
-        builds = ["server"] + ([] if self.env.get("AQ_DEV_GRAPH_IMAGE") else ["aq-graph"])
-        self.compose("build", *builds, label="stack-build", timeout=2400)
+        revision = self.run(["git", "rev-parse", "--verify", "HEAD"], label="server-revision").strip()
+        profile = self.env.get("AQ_IMAGE_CARGO_PROFILE", "ci-image")
+        self.ids["stack"] = {"project": self.project, "source_revision": revision, "cargo_profile": profile}
+        server_image = self.prepared["AQ_SERVER_IMAGE"]
+        self.session.host_images.append(server_image)
+        self.compose("build", "--build-arg", f"CARGO_PROFILE={profile}", "--build-arg",
+                     f"AQ_SOURCE_REVISION={revision}", "server", label="server-build", timeout=None)
+        self.ids["stack"]["server_image_id"] = self.run(
+            ["docker", "image", "inspect", "--format", "{{.Id}}", server_image], label="server-image-id").strip()
+        if not self.env.get("AQ_DEV_GRAPH_IMAGE"):
+            self.compose("build", "aq-graph", label="graph-build", timeout=None)
         self.compose("up", "-d", "--no-build", "--wait", "--wait-timeout", "300", "postgres", "graph-db-init",
                      "aq-graph", "aq-git", "server", label="stack-up", timeout=600)
 
@@ -360,7 +371,7 @@ class ImageBackend:
 
     def seed(self):
         """The disposable upstream with the plain base, the E0 seed and settlement."""
-        self.upstream_base(hs.BASES["plain"], "Recovery fixture base (plain)", create=True)
+        self.seed_base = self.upstream_base(hs.BASES["plain"], "Recovery fixture base (plain)", create=True)
         os.environ.update(DEV_SCRATCH_REPO_URL=UPSTREAM, DEV_SCRATCH_LOCAL_REMOTE="1", DEV_SCRATCH_BASE_BRANCH="main",
                           DEV_SCRATCH_CREDENTIAL_REF="none")
         self.seeded = self.dev.seed()
@@ -381,7 +392,6 @@ class ImageBackend:
 
     def configure_execution(self):
         """scripts/profiled.py with the copied runtime, then import the disposable login."""
-        state = self.base / "state"
         worker = self.base / "worker"
         worker.mkdir(parents=True, exist_ok=True)
         (worker / "node.json").write_text(json.dumps(node_document(self.socket, self.template_tag,
@@ -458,7 +468,9 @@ class ImageBackend:
 
     def repository(self, kind):
         """The upstream's main replaced by a base of `kind`, then fetched centrally."""
-        oid = self.upstream_base(hs.BASES[kind], f"Recovery fixture base ({kind})")
+        oid = self.seed_base if kind == "plain" and self.seed_base else self.upstream_base(
+            hs.BASES[kind], f"Recovery fixture base ({kind})")
+        self.seed_base = None
         self.last_sync = 0.0
         self.refresh_sources()
         return hs.Repository(UPSTREAM, None, {"base": oid},
@@ -469,6 +481,7 @@ class ImageBackend:
             return self.nodes[name].record
         home = self.work / "nodes" / name
         runtime_root = Path(tempfile.mkdtemp(prefix="aqh-"))
+        self.runtime_roots.append(runtime_root)
         home.mkdir(parents=True, mode=0o700)
         node = Node(name, home, runtime_root)
         code = self.http(self.server + "/api/enrollments", {})[1]["code"]
@@ -531,7 +544,8 @@ class ImageBackend:
 
     def attempt_rows(self, task):
         return self.rows("SELECT json_build_object('attempt_id', a.attempt_id, 'node', a.node_id, "
-                         "'holds_task', a.holds_task, 'base', (SELECT convert_from(e.request_bytes, 'UTF8') "
+                         "'started', EXISTS(SELECT 1 FROM profiled_phase_execution_grants g "
+                         "WHERE g.attempt_id = a.attempt_id), 'base', (SELECT convert_from(e.request_bytes, 'UTF8') "
                          "FROM profiled_launch_source_exports l JOIN profiled_source_exports e USING (operation_id) "
                          "WHERE l.attempt_id = a.attempt_id)) FROM execution_attempts a WHERE a.task_id = :'p0'",
                          task, label="attempts")
@@ -547,7 +561,7 @@ class ImageBackend:
     def wait_running(self, task, worker):
         def running():
             for row in self.observe_attempts(task):
-                if row["node"] == worker["node_id"] and row["holds_task"] and row["base"]:
+                if row["node"] == worker["node_id"] and row["started"] and row["base"]:
                     return {"attempt_id": row["attempt_id"], "node": row["node"], "task": task,
                             "base": export_base(row["base"])}
         return self.wait(f"task {task} running on {worker['name']}", running, RUNNING_S)
@@ -580,13 +594,20 @@ class ImageBackend:
         self.stop(worker)
 
         def recorded():
-            rows = self.rows("SELECT json_build_object('reason', h.reason, 'node_id', h.node_id, 'result', "
-                             "EXISTS(SELECT 1 FROM profiled_result_heads r WHERE r.attempt_id = h.attempt_id)) "
-                             "FROM attempt_handoffs h WHERE h.attempt_id = :'p0'", attempt["attempt_id"],
-                             label="handoff-row")
-            return rows[0] if rows and rows[0]["result"] else None
-        row = self.wait("the handoff row and the predecessor's recorded result", recorded, HANDOFF_S)
-        return {"reason": row["reason"], "node_id": row["node_id"]}
+            rows = self.rows(
+                "SELECT json_build_object('reason', h.reason, 'node_id', h.node_id, "
+                "'report_id', r.report_id, 'checkpoint_oid', t.manifest #>> '{checkpoint,hex}') "
+                "FROM attempt_handoffs h JOIN profiled_result_heads r USING (attempt_id) "
+                "JOIN profiled_result_reports p USING (attempt_id, report_id) "
+                "CROSS JOIN LATERAL jsonb_array_elements_text("
+                "convert_from(p.report_bytes, 'UTF8')::jsonb -> 'source_receipt_ids') "
+                "WITH ORDINALITY AS source(id, position) "
+                "JOIN source_transfers t ON t.import_operation_id = source.id::uuid "
+                "WHERE h.attempt_id = :'p0' AND t.attempt_id = h.attempt_id AND t.node_id = h.node_id "
+                "AND t.state = 'retained' AND t.central_receipt IS NOT NULL "
+                "ORDER BY source.position LIMIT 1", attempt["attempt_id"], label="handoff-row")
+            return rows[0] if rows else None
+        return self.wait("the handoff and the predecessor's retained result checkpoint", recorded, HANDOFF_S)
 
     def handoff(self, attempt):
         rows = self.rows("SELECT row_to_json(h) FROM (SELECT reason, node_id, candidate_oid, candidate_operation_id, "
@@ -617,11 +638,15 @@ class ImageBackend:
 
     def settlements(self, task):
         rows = self.rows("SELECT json_build_object('report_id', s.report_id, 'attempt_id', s.attempt_id, "
-                         "'disposition', s.disposition) FROM profiled_auto_settlements s JOIN execution_attempts a "
-                         "USING (attempt_id) WHERE a.task_id = :'p0' AND s.disposition = 'confirmed' "
+                         "'disposition', s.disposition, 'oid', d.evidence #>> '{source_head,oid}') "
+                         "FROM profiled_auto_settlements s JOIN execution_attempts a USING (attempt_id) "
+                         "LEFT JOIN profiled_delivery_evidence d ON d.attempt_id = s.attempt_id AND d.state = 'published' "
+                         "WHERE a.task_id = :'p0' AND s.disposition = 'confirmed' "
                          "ORDER BY s.report_id", task, label="settlements")
-        head = self.upstream("rev-parse", "main", label="upstream-head").strip()
-        return [dict(row, oid=head) for row in rows]
+        for row in rows:
+            if not re.fullmatch(r"[0-9a-f]{40}", row["oid"] or ""):
+                raise hs.ScenarioError("confirmed settlement has no recorded publication head")
+        return rows
 
     def attempts(self, task):
         self.observe_attempts(task)
@@ -691,7 +716,7 @@ class ImageBackend:
     # Evidence and teardown ----------------------------------------------
 
     def identities(self):
-        return {**self.ids, "commands": self.commands}
+        return {**self.ids, "commands": self.commands, "image_commands": self.session.commands if self.session else []}
 
     def diagnostics(self, case):
         found = {"nodes": {}}
@@ -719,7 +744,10 @@ class ImageBackend:
                 node.log.close()
         if self.prepared:
             self.compose("logs", "--no-color", "--tail", "400", label="stack-logs", check=False)
-            self.compose("down", "-v", "--remove-orphans", label="stack-down", check=False)
+            try:
+                self.compose("down", "-v", "--remove-orphans", label="stack-down")
+            except (hs.ScenarioError, OSError, subprocess.SubprocessError) as error:
+                errors.append(str(error))
             left = self.run(["docker", "ps", "-aq", "--filter", "label=com.docker.compose.project=" + self.project],
                             label="stack-left", check=False).split()
             if left:
@@ -730,7 +758,7 @@ class ImageBackend:
             if report.get("sandbox_containers_remaining"):
                 errors.append(f"{report['sandbox_containers_remaining']} sandbox containers remain")
         shutil.rmtree(self.work, ignore_errors=True)
-        for node in self.nodes.values():
-            shutil.rmtree(node.runtime_root, ignore_errors=True)
+        for root in self.runtime_roots:
+            shutil.rmtree(root, ignore_errors=True)
         if errors:
             raise hs.ScenarioError("; ".join(errors))

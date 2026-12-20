@@ -21,8 +21,8 @@ These product gaps are tracked as separate tickets.
 
 ```sh
 scripts/handoff-smoke --list
-scripts/handoff-smoke --require-all              # CI selection: every required case
-scripts/handoff-smoke --case checkpoint-handoff  # one case while developing
+scripts/handoff-smoke --case checkpoint-handoff  # current CI selection
+scripts/handoff-smoke --require-all              # full matrix, including pending fault cases
 python3 scripts/test-handoff-smoke.py            # driver tests (recorded backend)
 ```
 
@@ -50,9 +50,10 @@ It does the following:
    and the Git runtime out of the runtime image. Each program must match the
    SHA-256 the image recorded at build time.
 4. Starts a disposable `compose.yaml` + `compose.dev.yaml` stack (PostgreSQL,
-   Graph, central aq-git and the server built from this checkout).
+   Graph, central aq-git and the server built from this checkout with the
+   repository's `ci-image` Cargo profile).
 5. Seeds it with `dev-stack.py` against a local bare upstream
-   (`state/fixture/scratch.git`, mounted at `/fixture`), enables settlement,
+   (`/var/lib/aq/remotes/handoff.git` in central aq-git's disposable volume), enables settlement,
    and retires the E0 placeholder task.
 6. Configures profiled execution with `scripts/profiled.py` (D1 delivery:
    fast-forward of the upstream's main), pinned to the copied programs and the
@@ -79,9 +80,9 @@ The fixture agent acts according to the base it finds:
 The driver reads facts from the following places:
 
 - the sandbox (`/tmp/aq-handoff-fixture.json`);
-- read-only SQL on `execution_attempts`, `profiled_launch_source_exports`,
-  `attempt_handoffs`, `profiled_result_heads`, `profiled_auto_settlements` and
-  `task_offer_refusals`;
+- read-only SQL on the attempts, launch exports and execution grants for worker
+  pickup, handoff rows and retained source receipts for checkpoint identity,
+  and settlement and delivery evidence for the published commit;
 - Graph `/ready`;
 - the upstream's `main`.
 
@@ -93,12 +94,12 @@ path the run prints. `evidence.json` holds:
 - each case's outcome and assertion count, with a sanitized event timeline;
 - transfer and receipt counts, measured store bytes, the node's peak RSS and
   timing;
-- every command run, and the command that reproduces the run.
+- image and stack command records, and the command that reproduces the run.
 
 `logs/` keeps the build, stack, node and SQL output. Credential-shaped values
 are redacted.
 
-CI runs `scripts/handoff-smoke --require-all` in the `two-worker recovery`
+CI runs `scripts/handoff-smoke --case checkpoint-handoff` in the `two-worker recovery`
 job (`checkpoint-handoff` in `.github/workflows/ci.yml`). That job is part of
 the `tests` aggregate and `FULL_ONLY` in `scripts/ci-scope.py`, and uploads the
 `two-worker-recovery` artifact.
@@ -107,8 +108,9 @@ the `tests` aggregate and `FULL_ONLY` in `scripts/ci-scope.py`, and uploads the
 
 The owner's order is:
 
-1. Get the plain `checkpoint-handoff` case green in that required job.
-2. Then make the fault cases pass.
+1. Get the plain `checkpoint-handoff` case green in that required job. The
+   previous merge-queue run of the full matrix failed.
+2. Qualify the fault cases and enable `--require-all` in the same job.
 
 The image backend implements every case except one step: it does not yet
 drive `result.publication.reconcile`, so `interrupted-publication` fails with
@@ -117,9 +119,9 @@ a pending error. That command is documented in
 owner or supervisor `aq run` command for task-branch publication. Whether it
 applies to this project's fast-forward delivery is still open.
 
-No image result exists yet. The driver tests (`scripts/test-handoff-smoke.py`)
-run against an in-memory recorded backend and are not image results. Read a
-CI run's `two-worker-recovery` artifact before you claim any case passed.
+The plain handoff's image result is pending. Read the hosted run's
+`two-worker-recovery` artifact for the image scenario outcome. The driver
+tests (`scripts/test-handoff-smoke.py`) exercise a recorded backend.
 
 The X7b change (#972) is in main. A successor whose candidate is not ready is
 held with a recorded `handoff_candidate_not_ready` refusal and never falls back

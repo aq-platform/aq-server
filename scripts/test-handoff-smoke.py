@@ -152,8 +152,9 @@ class RecordedBackend:
         self.running.pop(attempt["task"], None)
         self.tasks[attempt["task"]]["predecessor"] = attempt
         reason = "restart" if "wrong_handoff_reason" in self.faults else "service_stop"
+        checkpoint = attempt["base"] if "wrong_retained_checkpoint" in self.faults else self.saved
         self.handoffs[attempt["attempt_id"]] = {"reason": reason, "node_id": worker["node_id"],
-                                                "candidate_oid": None}
+                                                "candidate_oid": None, "checkpoint_oid": checkpoint}
         return dict(self.handoffs[attempt["attempt_id"]])
 
     def handoff(self, attempt):
@@ -163,7 +164,7 @@ class RecordedBackend:
         found = {}
         for name in files:
             try:
-                found[name] = hs.git(self.repo.checkout, "show", f"{self.saved}:{name}") + "\n"
+                found[name] = hs.git(self.repo.checkout, "show", f"{attempt['base']}:{name}") + "\n"
             except hs.ScenarioError:
                 found[name] = ""
         return hs.tree_digest(found)
@@ -179,7 +180,9 @@ class RecordedBackend:
     def _settle(self, task, attempt):
         state = self.tasks[task]
         if not state["settlements"] or "duplicate_settlement" in self.faults:
-            state["settlements"].append({"oid": hs.commit(self.repo.checkout, "settled " + task)})
+            owner = state["attempts"][0] if "predecessor_settlement" in self.faults else attempt["attempt_id"]
+            state["settlements"].append({"oid": hs.commit(self.repo.checkout, "settled " + task),
+                                         "attempt_id": owner})
             if "duplicate_settlement" in self.faults:
                 state["settlements"].append(dict(state["settlements"][-1]))
 
@@ -289,6 +292,8 @@ class DriverTest(unittest.TestCase):
                             ("dependent_from_base", "checkpoint-handoff"),
                             ("shared_store", "checkpoint-handoff"), ("shared_identity", "checkpoint-handoff"),
                             ("wrong_handoff_reason", "checkpoint-handoff"),
+                            ("wrong_retained_checkpoint", "checkpoint-handoff"),
+                            ("predecessor_settlement", "checkpoint-handoff"),
                             ("duplicate_attempt", "checkpoint-handoff"),
                             ("successor_from_base", "failed-handoff"),
                             ("duplicate_attempt", "failed-handoff"),
@@ -419,11 +424,17 @@ class ImageBackendTest(unittest.TestCase):
 
     def test_copied_programs_must_match_the_runtime_identity(self):
         rows = []
-        for name in stack.PROGRAMS:
-            (self.root / name).write_bytes(name.encode())
+        for name, relative_path in stack.COPIED_PROGRAMS.items():
+            program = self.root / relative_path
+            program.parent.mkdir(parents=True, exist_ok=True)
+            program.write_bytes(name.encode())
             rows.append({"name": name, "sha256": hs.sha256(name.encode())})
         identity = {"programs": rows}
-        self.assertEqual(set(stack.verify_programs(identity, self.root)), set(stack.PROGRAMS))
+        self.assertEqual(set(stack.verify_programs(identity, self.root)), set(stack.COPIED_PROGRAMS))
+        (self.root / stack.COPIED_PROGRAMS["git-lfs"]).write_bytes(b"altered")
+        with self.assertRaisesRegex(hs.ScenarioError, "git-lfs copied from the runtime differs"):
+            stack.verify_programs(identity, self.root)
+        (self.root / stack.COPIED_PROGRAMS["git-lfs"]).write_bytes(b"git-lfs")
         (self.root / "aq-worker").write_bytes(b"altered")
         with self.assertRaisesRegex(hs.ScenarioError, "aq-worker copied from the runtime differs"):
             stack.verify_programs(identity, self.root)
@@ -463,6 +474,16 @@ class ImageBackendTest(unittest.TestCase):
         self.assertEqual(document["docker_local"]["templates"], [{"image": "t:candidate", "digest": "sha256:" + "b" * 64}])
         self.assertTrue(document["docker_local"]["shared_root_fs"])
 
+    def test_pickup_uses_durable_grant_for_a_fast_attempt(self):
+        backend = stack.ImageBackend()
+        node = {"name": "worker-two", "node_id": "worker-two-id"}
+        source = json.dumps({"base": {"hex": "a" * 40}})
+        offered = {"attempt_id": "offer-only", "node": node["node_id"], "started": False, "base": source}
+        started = {**offered, "attempt_id": "executed", "started": True, "holds_task": False}
+        backend.attempt_rows = lambda task: [offered, started]
+        backend.wait = lambda title, check, seconds: check()
+        self.assertEqual(backend.wait_running("task", node)["attempt_id"], "executed")
+
     def test_fixture_agent_makes_the_edit_the_cases_expect(self):
         spec = importlib.util.spec_from_file_location("handoff_fixture_agent", ROOT / "scripts/handoff-fixture-agent.py")
         agent = importlib.util.module_from_spec(spec)
@@ -481,7 +502,8 @@ class ImageBackendTest(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
         job = workflow.split("\n  checkpoint-handoff:\n", 1)[1].split("\n\n  ", 1)[0]
         self.assertIn("scripts/ci-sandbox-socket", job)
-        self.assertIn("scripts/handoff-smoke --require-all", job)
+        self.assertIn("run: scripts/handoff-smoke --case checkpoint-handoff", job)
+        self.assertIn("checkpoint-handoff", workflow.split("\n  tests:\n", 1)[1].split("\n\n  ", 1)[0])
         self.assertIn("name: two-worker recovery", job)
 
 

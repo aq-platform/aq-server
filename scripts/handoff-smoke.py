@@ -32,9 +32,10 @@ disconnects and the revoke-driven resume of its edits, aq-worker checkpoint
 salvage, and any new publication-interrupt API. No case uses a server fault
 hook; there is none.
 
-`--list` prints the cases. CI runs every required case (`--require-all`); a
-missing fixture, an empty or partial selection, a case without assertions or a
-failed teardown fails the run. Evidence (release identities, outcomes,
+`--list` prints the cases. CI selects the plain handoff before qualifying
+the fault matrix. For the full matrix, `--require-all` refuses partial
+selections. Missing fixtures, an empty selection, a case without assertions
+and failed teardown all fail the run. Evidence (release identities, outcomes,
 sanitized timelines, transfer counts, measured storage, memory and timing, and
 the reproducing command) is written to $AQ_HANDOFF_EVIDENCE_DIR or a printed
 temporary directory.
@@ -72,6 +73,7 @@ def checkpoint_handoff(ctx):
     ctx.defer("stop worker-one", lambda: b.stop(first))
     attempt = b.wait_running(parent, first)
     ctx.event("running", task=parent, attempt=attempt["attempt_id"], node=first["node_id"], base=attempt["base"])
+    ctx.equal(attempt["base"], repo.commits["base"], "worker one starts from the fixture base")
     ctx.equal(b.eligible(dependent), False, "dependent is not eligible before its blocker settles")
     with hs.measured(ctx, "checkpoint"):
         saved = b.checkpoint(attempt, repo.facts["edit"])
@@ -79,9 +81,11 @@ def checkpoint_handoff(ctx):
     ctx.check(len(saved["oid"]) == 40, "the checkpoint names a commit")
     with hs.measured(ctx, "graceful_stop"):
         handoff = b.graceful_stop(first, attempt)
-    ctx.event("handed_off", attempt=attempt["attempt_id"], reason=handoff.get("reason"))
+    ctx.event("handed_off", attempt=attempt["attempt_id"], reason=handoff.get("reason"),
+              report=handoff.get("report_id"), retained_checkpoint=handoff.get("checkpoint_oid"))
     ctx.equal(handoff.get("reason"), HANDOFF_REASON, "the graceful stop records a service-stop handoff")
     ctx.equal(handoff.get("node_id"), first["node_id"], "the handoff belongs to worker one")
+    ctx.equal(handoff.get("checkpoint_oid"), saved["oid"], "the predecessor's result retained the saved checkpoint")
     b.start(second)
     ctx.defer("stop worker-two", lambda: b.stop(second))
     with hs.measured(ctx, "successor_pickup"):
@@ -98,11 +102,14 @@ def checkpoint_handoff(ctx):
     b.finish(successor)
     settlements = b.settlements(parent)
     ctx.equal(len(settlements), 1, "one settlement")
-    ctx.equal(b.attempts(parent), [attempt["attempt_id"], successor["attempt_id"]], "no duplicate attempt")
+    ctx.equal(settlements[0]["attempt_id"], successor["attempt_id"], "the successor owns the settlement")
     picked = b.wait_running(dependent, second)
-    ctx.event("dependent_picked_up", attempt=picked["attempt_id"])
+    ctx.event("dependent_picked_up", attempt=picked["attempt_id"], node=second["node_id"],
+              base=picked["base"], settlement=settlements[0]["oid"])
     ctx.equal(picked["base"], settlements[0]["oid"], "the dependent starts from the settled result")
     b.finish(picked)
+    ctx.equal(b.settlements(parent), settlements, "the parent settlement remains unique after the dependent runs")
+    ctx.equal(b.attempts(parent), [attempt["attempt_id"], successor["attempt_id"]], "no duplicate attempt")
     record_costs(ctx, b, parent, (first, second))
 
 
@@ -278,6 +285,9 @@ def main(argv=None, backend=None, fixtures=None, cases=None):
     record = runner.record
     print(f"handoff: {record['outcome']}" + (f": {record['error']}" if record.get("error") else ""),
           file=sys.stderr if status else sys.stdout)
+    for case in record["cases"]:
+        if case["status"] == "failed":
+            print(f"{case['id']}: {case['error']}", file=sys.stderr)
     print(f"handoff: evidence {evidence}", flush=True)
     return status
 

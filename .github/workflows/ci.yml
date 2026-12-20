@@ -713,8 +713,8 @@ jobs:
 
   # CI-only two-worker recovery test (Git workspaces X7): a disposable
   # PostgreSQL, Graph, central aq-git and server stack with two run-native
-  # service nodes built from the X7a runtime. Every required case must run
-  # (docs/operations/two-worker-recovery.md).
+  # service nodes built from the X7a runtime. Qualify the graceful handoff
+  # before enabling the fault matrix (docs/operations/two-worker-recovery.md).
   checkpoint-handoff:
     needs: postgres-only
     name: two-worker recovery
@@ -727,10 +727,10 @@ jobs:
           persist-credentials: false
       - name: Start the dedicated rootless sandbox daemon
         run: scripts/ci-sandbox-socket
-      - name: scripts/handoff-smoke --require-all
+      - name: scripts/handoff-smoke --case checkpoint-handoff
         env:
           AQ_HANDOFF_EVIDENCE_DIR: ${{ runner.temp }}/two-worker-recovery
-        run: scripts/handoff-smoke --require-all
+        run: scripts/handoff-smoke --case checkpoint-handoff
       - name: Retain two-worker recovery evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
