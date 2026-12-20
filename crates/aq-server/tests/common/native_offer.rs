@@ -188,6 +188,9 @@ pub struct LfsPeer {
     pub upstream_offline: std::sync::atomic::AtomicBool,
     /// Upstream objects by SHA-256 besides the fixture asset.
     pub upstream: Mutex<BTreeMap<String, Vec<u8>>>,
+    /// Advertise aq-git's verified candidate exchange (Git LFS L9b); its Git
+    /// HTTP routes are then served by the test's own scripted socket.
+    pub source_exchange: std::sync::atomic::AtomicBool,
 }
 
 /// The refusal aq-git 0.2.0 gives an operation it does not register.
@@ -1027,6 +1030,8 @@ async fn setup_with(
         let child_repo = requested_repo.filter(|repo| *repo != repository
             && inventories.lock().unwrap().keys().any(|(id,_)| id == repo));
         let result=match r["operation"].as_str().unwrap(){
+            "capabilities" if lfs.source_exchange.load(Ordering::SeqCst) =>
+                json!({"git":{"lfs":{"source_exchange":"verified_range_v1"}}}),
             "capabilities" => json!({}),
             "repo.show"=>json!({"repository_id":child_repo.unwrap_or(repository),"binding_generation":1,"identity":"synthetic-native-repository","mode":"central","object_format":"sha1"}),
             "repo.retain_ref"=>json!({"ref":r["params"]["ref"],"head":{"algorithm":"sha1","hex":"a".repeat(40)},"retention_handle":handle,"synced_at_ms":export_clock.load(Ordering::SeqCst)}),
