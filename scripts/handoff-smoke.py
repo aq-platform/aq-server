@@ -46,6 +46,7 @@ service nodes. The mocked driver tests (scripts/test-handoff-smoke.py) run the
 same cases against a recorded in-memory backend; they are not image results.
 """
 import argparse
+import json
 import os
 from pathlib import Path
 import shutil
@@ -259,6 +260,52 @@ def image_fixtures(env):
 IMAGE_FIXTURE_NAMES = ("docker", "sandbox-socket", "runtime-inputs")
 
 
+# GitHub Actions reads `::error` lines as annotations. Unlike the job log and the
+# evidence artifact, a check run's annotations are readable without repository
+# access, so a failed CI run states its cause where any reader can see it.
+ANNOTATION_BYTES = 6000
+
+
+def annotation_escape(text):
+    return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def annotation(title, text):
+    text = text if len(text) <= ANNOTATION_BYTES else "..." + text[-ANNOTATION_BYTES:]
+    return f"::error title={annotation_escape(title).replace(',', '%2C').replace(':', '%3A')}::{annotation_escape(text)}"
+
+
+def failure_annotations(record):
+    """Annotations for a failed run, at most eight (GitHub keeps ten errors per step); already sanitized."""
+    lines = []
+    if record.get("outcome") == "passed":
+        return lines
+    for case in record.get("cases", []):
+        if case.get("status") != "failed":
+            continue
+        steps = [entry.get("event", "") for entry in case.get("timeline", [])]
+        failed = [f"{c.get('label')} exited {c.get('exit_code')}"
+                  for c in (record.get("backend_identities") or {}).get("commands", []) if c.get("exit_code")]
+        lines.append(annotation(f"{case['id']} failed", f"{case.get('error', '')}\n"
+                                f"events: {', '.join(steps) or 'none'}\n"
+                                f"measured: {', '.join(sorted(case.get('measurements') or {})) or 'none'}\n"
+                                f"failed commands: {', '.join(failed[-10:]) or 'none'}"))
+        found = case.get("diagnostics") or {}
+        for name, node in sorted((found.get("nodes") or {}).items()):
+            lines.append(annotation(f"{case['id']}: node {name} (running={node.get('running')})",
+                                    node.get("log_tail") or "no log"))
+        if found.get("server_log_tail"):
+            lines.append(annotation(f"{case['id']}: server log", found["server_log_tail"]))
+        state = {key: found[key] for key in ("handoffs", "refusals", "error") if found.get(key)}
+        if state or case.get("diagnostics_error"):
+            lines.append(annotation(f"{case['id']}: handoffs and refusals",
+                                    json.dumps({**state, "diagnostics_error": case.get("diagnostics_error")},
+                                               sort_keys=True)))
+    if not lines or record.get("traceback"):
+        lines.append(annotation("handoff run failed", f"{record.get('error', '')}\n{record.get('traceback', '')}"))
+    return lines[:8]
+
+
 def main(argv=None, backend=None, fixtures=None, cases=None):
     argv = sys.argv if argv is None else argv
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -288,6 +335,9 @@ def main(argv=None, backend=None, fixtures=None, cases=None):
     for case in record["cases"]:
         if case["status"] == "failed":
             print(f"{case['id']}: {case['error']}", file=sys.stderr)
+    if status and os.environ.get("GITHUB_ACTIONS") == "true":
+        for line in failure_annotations(record):
+            print(line, flush=True)
     print(f"handoff: evidence {evidence}", flush=True)
     return status
 

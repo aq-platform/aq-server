@@ -396,6 +396,37 @@ class DriverTest(unittest.TestCase):
         self.assertNotIn(token, text)
         self.assertEqual(record["cases"][0]["timeline"][0]["authorization"], hs.REDACTED)
 
+    def test_failed_ci_run_states_its_cause_in_public_annotations(self):
+        saved = os.environ.get("GITHUB_ACTIONS")
+        os.environ["GITHUB_ACTIONS"] = "true"
+        try:
+            status, record, _, output = run(self.directory, ["--case", "checkpoint-handoff"], faults=["lost_edit"])
+            with tempfile.TemporaryDirectory() as directory:
+                passed, _, _, quiet = run(directory, ["--case", "wrong-grant"])
+        finally:
+            os.environ.pop("GITHUB_ACTIONS") if saved is None else os.environ.update(GITHUB_ACTIONS=saved)
+        self.assertEqual((status, passed), (1, 0))
+        self.assertNotIn("::error", quiet, "a passing run adds no annotation")
+        lines = [line for line in output.splitlines() if line.startswith("::error ")]
+        self.assertTrue(lines[0].startswith("::error title=checkpoint-handoff failed::"), lines)
+        self.assertIn(record["cases"][0]["error"].replace("\n", "%0A"), lines[0])
+        self.assertIn("events: running, checkpoint, handed_off", lines[0])
+        record = {"outcome": "failed", "cases": [{
+            "id": "checkpoint-handoff", "status": "failed", "error": "timed out: 100% stuck\nnext",
+            "timeline": [], "diagnostics": {
+                "nodes": {"worker-one": {"running": True, "log_tail": "x" * 9000 + "\nend"}},
+                "server_log_tail": "server, line: 1", "handoffs": [{"reason": "service_stop"}]}}],
+            "backend_identities": {"commands": [{"label": "sql", "exit_code": 2}]}}
+        lines = smoke.failure_annotations(record)
+        self.assertEqual(len(lines), 4)
+        self.assertIn("timed out: 100%25 stuck%0Anext", lines[0])
+        self.assertIn("failed commands: sql exited 2", lines[0])
+        self.assertTrue(lines[1].startswith("::error title=checkpoint-handoff%3A node worker-one (running=True)::..."))
+        self.assertLess(len(lines[1]), smoke.ANNOTATION_BYTES + 200)
+        self.assertTrue(all("\n" not in line for line in lines))
+        self.assertEqual(smoke.failure_annotations({"outcome": "failed", "cases": [], "error": "setup failed"}),
+                         ["::error title=handoff run failed::setup failed%0A"])
+
     def test_list_and_image_backend_preflight(self):
         out = io.StringIO()
         with redirect_stdout(out):
