@@ -735,3 +735,51 @@ async fn queued_feedback_survives_restart_and_concurrent_answers_record_one() {
         .unwrap()
     );
 }
+
+/// Task 500022fb: a project supervisor comments on a result in its own
+/// project through the owner bridge; another project's supervisor is refused.
+#[cfg(feature = "supervisor_full_access")]
+#[tokio::test]
+async fn project_supervisor_comments_on_its_own_projects_result_only() {
+    use crate::common::supervisor::{supervised, supervisor_token};
+    let e = env().await;
+    let state = &e.f().state;
+    let owner = aq_server::build_admin_router(state.clone());
+    let machine = aq_server::build_worker_router_with_owner_app(state.clone(), owner);
+    let version: i64 =
+        sqlx::query_scalar("SELECT version FROM result_aggregates WHERE result_id=$1")
+            .bind(e.result)
+            .fetch_one(&e.pool)
+            .await
+            .unwrap();
+    let params = |body: &str| {
+        json!({"operation_id":Uuid::new_v4(),"expected_version":version.to_string(),
+            "body":body,"anchor":{"kind":"result"},"follow":false,
+            "result_id":e.result,"revision":e.revision})
+    };
+    // A second bound project with its own supervisor.
+    let other = Uuid::new_v4();
+    sqlx::query("INSERT INTO project_execution_bindings(project_id,revision,binding,validated_at_ms,binding_observation)
+        SELECT $1,1,jsonb_set(binding,'{project_id}',to_jsonb($1::text)),validated_at_ms,binding_observation
+        FROM project_execution_bindings WHERE project_id=$2")
+        .bind(other).bind(e.project()).execute(&e.pool).await.unwrap();
+    let foreign = supervisor_token(state, &e.pool, Some(other)).await;
+    let (status, out) = supervised(&machine, &foreign, "result.comment", params("Not mine")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{out}");
+    assert_eq!(out["message"], "Result belongs to another project", "{out}");
+
+    let token = supervisor_token(state, &e.pool, Some(e.project())).await;
+    let (status, out) = supervised(&machine, &token, "result.comment", params("Reviewed")).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!(out["data"]["disposition"], "confirmed", "{out}");
+    let bodies: Vec<String> = sqlx::query_scalar("SELECT r.body FROM result_comment_revisions r JOIN result_comments c ON c.id=r.comment_id JOIN result_threads t ON t.id=c.thread_id WHERE t.report_id=$1 ORDER BY r.recorded_at_ms")
+        .bind(e.report())
+        .fetch_all(&e.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        bodies,
+        ["Reviewed"],
+        "only the own project's comment is recorded"
+    );
+}
