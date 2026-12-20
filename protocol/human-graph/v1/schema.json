@@ -1718,7 +1718,6 @@
               "owner_approval",
               "task_dependency",
               "recovery_running",
-              "recovery_retry_scheduled",
               "recovery_stalled",
               "result_capture",
               "delivery_pending"
@@ -1890,28 +1889,6 @@
               "required": [
                 "dependency_task_id"
               ]
-            }
-          },
-          {
-            "if": {
-              "properties": {
-                "code": {
-                  "enum": [
-                    "recovery_retry_scheduled"
-                  ]
-                }
-              }
-            },
-            "then": {
-              "required": [
-                "next_retry_at_ms"
-              ],
-              "properties": {
-                "next_retry_at_ms": {
-                  "type": "integer",
-                  "minimum": 1
-                }
-              }
             }
           },
           {
@@ -3493,14 +3470,13 @@
       },
       "HumanAttemptRecoveryWait": {
         "type": "object",
-        "description": "The recovery a stopped or closed holding attempt waits for, the backoff before AQ reoffers a task after repeated verified launch failures, or a granted attempt whose agent did not start within its launch deadline (launch_overdue: AQ ends it as not started and reoffers the task; node_id is the node it was granted to).",
+        "description": "The recovery a stopped or closed holding attempt waits for, or a granted attempt whose agent did not start within its launch deadline (launch_overdue: AQ ends it as not started and reoffers the task; node_id is the node it was granted to).",
         "properties": {
           "code": {
             "enum": [
               "closure_does_not_prove_nonstart",
               "closed_launch_settlement_pending",
               "stopped_result_recovery_pending",
-              "launch_retry_backoff",
               "launch_overdue"
             ]
           },
@@ -3524,7 +3500,6 @@
               "original_launch_evidence_reconciled",
               "closed_launch_settlement",
               "stopped_result_reconciled",
-              "launch_retry_backoff_elapsed",
               "launch_overdue_settlement"
             ]
           },
@@ -4458,6 +4433,38 @@
               "code",
               "node_id",
               "harness",
+              "message",
+              "recorded_at_ms"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "description": "Node `node_id`'s worker does not register `capability`, which the task's start needs (`leased_branch_v1` for a repair task that starts on another task's branch). Other nodes still get the task.",
+            "properties": {
+              "code": {
+                "const": "node_lacks_capability"
+              },
+              "node_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "capability": {
+                "type": "string",
+                "maxLength": 64
+              },
+              "message": {
+                "type": "string",
+                "maxLength": 512
+              },
+              "recorded_at_ms": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "code",
+              "node_id",
+              "capability",
               "message",
               "recorded_at_ms"
             ],

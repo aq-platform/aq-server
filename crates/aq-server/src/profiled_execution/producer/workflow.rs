@@ -1541,6 +1541,23 @@ async fn offers(
         let node = &item.node;
         let metadata = node["metadata"].clone();
         let requested_branches = super::super::git_grant::history::requests_branches(node);
+        // P9: a repair task starts on another task's branch; a node whose worker does not
+        // register leased_branch_v1 skips it, so another worker can pick it up.
+        let pair = (auth.id(), request.identity.boot_id);
+        use crate::playbooks::host_adapters::delivery_repairs::node_lacks_leased_branch;
+        if node_lacks_leased_branch(state, task.task_id, pair).await? {
+            let refusal = OfferRefusal::NodeLacksCapability {
+                node_id: auth.id(),
+                capability:
+                    crate::profiled_execution::git_grant::workspaces::extensions::LEASED_BRANCH
+                        .into(),
+            };
+            let at = now(state)? as i64;
+            aq_role_settings::refusals::record(&state.store.pool, refused_task, &refusal, at).await;
+            diagnostics.record(Some(task.task_id), refusal.code());
+            skipped.insert(task.task_id);
+            continue;
+        }
         // A legacy poll is a local skip, so another worker can pick up the task.
         if !supports_history && requested_branches {
             diagnostics.record(Some(task.task_id), "git_history_unsupported");
@@ -1741,6 +1758,25 @@ async fn offers(
             .iter()
             .find(|p| p.launch.digest == selected.choice.launch_digest)
             .ok_or_else(|| refused("selected launch missing"))?;
+        // P5: a node and harness past its launch failure streak gets one offer at a time,
+        // spaced by the backoff; the task stays free for every other pair.
+        let pair = (
+            auth.id(),
+            selected.choice.harness.as_str(),
+            request.identity.boot_id,
+        );
+        let defaults = compiled.snapshot.selection_defaults();
+        let failing = super::super::launch_health::backing_off(state, pair, task.task_id, defaults);
+        if let Some(error) = failing.await? {
+            tracing::info!(task_id = %task.task_id, node_id = %auth.id(), harness = %selected.choice.harness, %error,
+                "node and harness past the launch failure streak; task left to other pairs");
+            diagnostics.record(
+                Some(task.task_id),
+                aq_machine_control::launch_health::FAILING,
+            );
+            skipped.insert(task.task_id);
+            continue;
+        }
         // Self-repair P46: the node must have passed the project's sandbox_check
         // for the selected harness, in a sandbox set up as this attempt's.
         #[cfg(feature = "project_environments")]

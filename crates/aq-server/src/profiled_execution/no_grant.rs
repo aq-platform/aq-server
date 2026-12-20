@@ -190,6 +190,7 @@ pub async fn decline(
     tx.commit().await.map_err(crate::error::db)?;
     if closure.changed {
         tracing::warn!(attempt_id = %request.attempt_id, node_id = %node.id(), %stage, %error, "worker declined the launch");
+        super::launch_health::failed(state, request.attempt_id, &format!("{stage}: {error}")).await;
     }
     Ok(closure)
 }

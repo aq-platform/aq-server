@@ -94,6 +94,14 @@ pub async fn record(
         aq_machine_control::launch_failure::report_failed(&mut conn, report.report_id);
     let launch_failed = launch_failed.await.map_err(db)?;
     drop(conn);
+    if launch_failed {
+        let reason = serde_json::json!(report.stop.reason);
+        let reason = reason.as_str().unwrap_or("stopped");
+        let error = format!("{reason}: {}", report.conclusion.as_str());
+        super::launch_health::failed(state, attempt, &error).await;
+    } else {
+        super::launch_health::succeeded(state, attempt).await;
+    }
     if launch_failed
         && let Err(error) =
             super::settlement::record_replacement_facts(state, report.report_id).await

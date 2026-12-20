@@ -30,6 +30,7 @@ pub use owner_availability::{
 pub mod lapse;
 pub mod launch;
 pub mod launch_failure;
+pub mod launch_health;
 pub mod limits;
 pub mod lost;
 pub mod management;

@@ -59,15 +59,13 @@ fn decode(
     use sqlx::Row;
     let hot: crate::hot::HotState = serde_json::from_value(row.get("hot"))
         .map_err(|_| aq_machine_control::Error::Invalid("hot state"))?;
-    let released_at_ms = row.get::<Option<i64>, _>("released_at_ms");
     Ok(crate::replacement::Prior {
         attempt_id: row.get("attempt_id"),
         offered_at_ms: row
             .get::<Option<i64>, _>("offered_at_ms")
             .and_then(|v| u64::try_from(v).ok()),
         holds_task: row.get("holds_task"),
-        released: released_at_ms.is_some(),
-        released_at_ms: released_at_ms.and_then(|ms| u64::try_from(ms).ok()),
+        released: row.get::<Option<i64>, _>("released_at_ms").is_some(),
         status: hot.status,
         execution_deadline_ms: hot.execution_deadline_ms,
         stop: hot.stop,
