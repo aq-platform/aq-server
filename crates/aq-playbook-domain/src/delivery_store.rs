@@ -381,23 +381,31 @@ pub async fn result_facts(
             .bind(project)
             .fetch_optional(&mut *db)
             .await?;
-    let pull_request = sqlx::query("SELECT number,url,state,mergeable,checks_state,checks_failed,checks_head FROM delivery_pull_requests WHERE task_id=$1")
+    let row = sqlx::query("SELECT number,url,state,mergeable,checks_state,checks_failed,checks_head,check_runs,CASE WHEN checks_state='failed' AND checks_log_head=checks_head THEN checks_log_tail END AS checks_log FROM delivery_pull_requests WHERE task_id=$1")
         .bind(task)
         .fetch_optional(&mut *db)
-        .await?
-        .map(|r| PullRequestFacts {
-            number: u64::try_from(r.get::<i64, _>("number")).unwrap_or(0),
-            url: r.get("url"),
-            state: r.get("state"),
-            mergeable: r.get("mergeable"),
-            checks_state: r.get("checks_state"),
-            checks_failed: serde_json::from_value(r.get("checks_failed")).unwrap_or_default(),
-            checks_head: r.get("checks_head"),
-        });
+        .await?;
+    let (check_runs, checks_log) = row.as_ref().map_or((0, None), |r| {
+        (
+            r.get::<i32, _>("check_runs"),
+            r.get::<Option<String>, _>("checks_log"),
+        )
+    });
+    let pull_request = row.map(|r| PullRequestFacts {
+        number: u64::try_from(r.get::<i64, _>("number")).unwrap_or(0),
+        url: r.get("url"),
+        state: r.get("state"),
+        mergeable: r.get("mergeable"),
+        checks_state: r.get("checks_state"),
+        checks_failed: serde_json::from_value(r.get("checks_failed")).unwrap_or_default(),
+        checks_head: r.get("checks_head"),
+    });
     let mut facts = ResultFacts {
         returns: u32::try_from(returns.unwrap_or(0)).unwrap_or(0),
         main_head: main_head.unwrap_or_default(),
         pull_request,
+        check_runs: u32::try_from(check_runs).unwrap_or(0),
+        checks_log: checks_log.unwrap_or_default(),
         ..Default::default()
     };
     facts.pending_question = crate::delivery_input::pending_question(db, task).await?;

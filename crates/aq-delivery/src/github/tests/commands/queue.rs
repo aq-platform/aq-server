@@ -356,8 +356,12 @@ async fn a_live_entry_whose_merge_group_failed_is_dequeued_at_the_next_look() {
         };
         mock.reply(200, vec![], json!([]));
         mock.reply(200, vec![], json!({"name": "main", "protected": false}));
-        mock.reply(200, vec![], json!({"total_count": 1, "check_runs": [
-            {"id": 9, "name": "unit", "status": status, "conclusion": conclusion}]}));
+        mock.reply(
+            200,
+            vec![],
+            json!({"total_count": 1, "check_runs": [
+            {"id": 9, "name": "unit", "status": status, "conclusion": conclusion}]}),
+        );
         mock.reply(200, vec![], no_statuses());
         if failed {
             mock.reply(

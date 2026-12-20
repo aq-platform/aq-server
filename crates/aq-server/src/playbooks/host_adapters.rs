@@ -333,6 +333,9 @@ impl Service {
             "candidate.publish" => self.candidate_publish(owner, command).await,
             "message.send" => self.host_message_send(owner, command).await,
             "decision.request" => self.host_decision_request(owner, command).await,
+            aq_playbook_host::RERUN_CHECKS if self.profile.is_delivery() => {
+                self.rerun_checks(owner, command).await
+            }
             "branch.publish" if self.profile.is_delivery() => {
                 self.publish_branch(owner, command).await
             }

@@ -393,7 +393,7 @@ impl Service {
         let output = store::observed(tx, task, at, latest.as_ref(), &node, (facts, &input)).await?;
         let output = host10::for_catalog(output, version);
         let output = match version {
-            "2.6.0" | "2.7.0" | "2.8.0" | "2.9.0" | "2.12.0" | "2.13.0" => {
+            "2.6.0" | "2.7.0" | "2.8.0" | "2.9.0" | "2.12.0" | "2.13.0" | "2.14.0" => {
                 let conclusion = match &latest {
                     Some(l) => self.final_message(&l.ready(task, asked)).await?,
                     None => None,

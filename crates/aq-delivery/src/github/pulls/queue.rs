@@ -529,7 +529,8 @@ impl MergeTarget<'_> {
         if names.is_empty() {
             return Ok(MergeOutcome::Queued);
         }
-        s.graphql::<Value>(DEQUEUE, json!({"id": queued.id})).await?;
+        s.graphql::<Value>(DEQUEUE, json!({"id": queued.id}))
+            .await?;
         Ok(MergeOutcome::ChecksFailed { names, merge_group })
     }
     /// GitHub's enqueue time for the entry it made at exactly the expected

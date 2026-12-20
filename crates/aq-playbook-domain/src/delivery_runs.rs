@@ -188,6 +188,11 @@ impl Prepared {
         }
     }
 
+    /// The frozen operation request.
+    pub fn request(&self) -> &Value {
+        &self.request
+    }
+
     /// Freeze the caller's execution project with the operation, just as for
     /// judgments and checks. The dispatcher's storage namespace may be shared.
     pub async fn enqueue(
@@ -308,6 +313,13 @@ impl DeliveryRuns<'_> {
         } else {
             None
         };
+        let started_by = started_by_task(db, self.namespace, root).await?;
+        if let Some(task) = started_by {
+            return self
+                .prepare_check_run(db, intent, task, now()?)
+                .await
+                .map(|prepared| prepared.map_err(delivery_decisions::refused));
+        }
         let subject = match self.resolve(name, input).await? {
             Ok(subject) => subject,
             Err(reason) => return Ok(Err(delivery_decisions::refused(reason))),
@@ -424,6 +436,7 @@ impl DeliveryRuns<'_> {
             target,
             result_ids: current.map(|r| (r.attempt_id, r.result_id)),
             retired,
+            checks_run: false,
         };
         let mut request = match delivery::frozen_request(self.pool, accepting, input, now()?)
             .await
@@ -440,6 +453,80 @@ impl DeliveryRuns<'_> {
         }
         Ok(Ok(Prepared {
             subject_id: subject.id,
+            request,
+        }))
+    }
+
+    /// A delivery command of a playbook run the task's own agent started
+    /// (P34, `playbook_admissions.started_by_task`): it may name only that
+    /// task, which has no result yet. `branch.publish` publishes the task
+    /// branch's current head, `pull_request.open` opens a draft and
+    /// `pull_request.await_checks` waits for the checks of the pull request
+    /// head; each accepted wait counts one check run for the task
+    /// (`work.read` `check_runs`). Nothing else is served to such a run.
+    async fn prepare_check_run(
+        &self,
+        db: &mut PgConnection,
+        intent: &Intent,
+        task: Uuid,
+        now: i64,
+    ) -> Result<std::result::Result<Prepared, &'static str>> {
+        let name = intent.command.name.as_str();
+        if Uuid::parse_str(text(&intent.input, "task")?).ok() != Some(task)
+            || !matches!(
+                name,
+                "branch.publish" | "pull_request.open" | "pull_request.await_checks"
+            )
+        {
+            return Ok(Err("unknown_task"));
+        }
+        let (project, workspace) = (self.namespace.project_id, self.namespace.workspace_id);
+        let text = match name {
+            "pull_request.open" => Some(self.operations.pull_request_text(workspace, task).await?),
+            _ => None,
+        };
+        let limits = match name {
+            "pull_request.await_checks" => Some(
+                aq_role_settings::delivery_limits(self.pool)
+                    .await
+                    .map_err(|_| Error::Unknown)?
+                    .0,
+            ),
+            _ => None,
+        };
+        let accepting = Accepting {
+            command: name,
+            project,
+            task: Some(task),
+            head: "",
+            subject: crate::host_values::subject(task.to_string(), 0),
+            text,
+            longest_check_wait_ms: limits.as_ref().map(|l| l.longest_check_wait_ms),
+            pr_head_owner_id: limits.as_ref().and_then(|l| l.pr_head_owner_id),
+            check_log_bytes: limits.as_ref().map(|l| l.check_log_bytes),
+            longest_merge_queue_wait_ms: None,
+            target: self.operations.target(project).await?,
+            result_ids: None,
+            retired: None,
+            checks_run: true,
+        };
+        let request = match delivery::frozen_request(self.pool, accepting, &intent.input, now)
+            .await
+            .map_err(delivery_error)?
+        {
+            Ok(request) => request,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        if name == "pull_request.await_checks" {
+            sqlx::query(
+                "UPDATE delivery_pull_requests SET check_runs=check_runs+1 WHERE task_id=$1",
+            )
+            .bind(task)
+            .execute(&mut *db)
+            .await?;
+        }
+        Ok(Ok(Prepared {
+            subject_id: task.to_string(),
             request,
         }))
     }
@@ -565,6 +652,7 @@ impl DeliveryRuns<'_> {
         let now = now()?;
 
         let result_required = command != "main.sync"
+            && request["started_by_task"].is_null()
             && !(request["task"].is_null()
                 && matches!(command, "pull_request.await_checks" | "pull_request.close"));
         let mut guarded_merge = false;
@@ -865,6 +953,28 @@ impl DeliveryRuns<'_> {
         }
         Ok(completion)
     }
+}
+
+/// The task whose agent started the playbook run `root` (`None` for an event
+/// or owner run).
+pub async fn started_by_task(
+    db: &mut PgConnection,
+    namespace: &Namespace,
+    root: &str,
+) -> Result<Option<Uuid>> {
+    if root.starts_with("event-") {
+        return Ok(None);
+    }
+    Ok(sqlx::query_scalar::<_, Option<Uuid>>(
+        "SELECT started_by_task FROM playbook_admissions
+         WHERE namespace_id=$1 AND generation=$2 AND receipt->>'run_id'=$3",
+    )
+    .bind(namespace.namespace_id)
+    .bind(namespace.generation)
+    .bind(root)
+    .fetch_optional(db)
+    .await?
+    .flatten())
 }
 
 fn stale_completion(command: &str) -> Completion {
