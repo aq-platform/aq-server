@@ -33,7 +33,7 @@ pub async fn existing(
     )
     .await
     .map_err(AppError::from)?;
-    if aq_machine_control::holds::owner_gate(&mut tx, view.task_id)
+    if aq_machine_control::holds::gate(&mut tx, view.task_id)
         .await
         .map_err(mapped)?
         .is_some()

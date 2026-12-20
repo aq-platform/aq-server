@@ -8,14 +8,18 @@ use tower::ServiceExt;
 
 async fn refused_after(limits: LaunchLimits, path: &'static str, allowed: usize) {
     let admission = Arc::new(Admission::new(&limits));
-    let release = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let (entered, mut inside) = tokio::sync::mpsc::unbounded_channel();
     let held = release.clone();
     let app = Router::new()
         .route(
             path,
             post(move || {
-                let held = held.clone();
-                async move { held.notified().await }
+                let (held, entered) = (held.clone(), entered.clone());
+                async move {
+                    entered.send(()).unwrap();
+                    held.acquire().await.unwrap().forget();
+                }
             }),
         )
         .layer(middleware::from_fn_with_state(admission, gate));
@@ -27,9 +31,12 @@ async fn refused_after(limits: LaunchLimits, path: &'static str, allowed: usize)
         })
     };
     let held: Vec<_> = (0..allowed).map(|_| call()).collect();
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Every held call is inside the handler, so each holds its lane permit.
+    for _ in 0..allowed {
+        inside.recv().await.unwrap();
+    }
     assert_eq!(call().await.unwrap(), StatusCode::SERVICE_UNAVAILABLE);
-    release.notify_waiters();
+    release.add_permits(allowed);
     for task in held {
         assert_eq!(task.await.unwrap(), StatusCode::OK);
     }

@@ -153,9 +153,12 @@ removed (G2d).
   (`AQ-Repository`, `AQ-Base`, `AQ-Task-Ref`, `AQ-Max-Push-Bytes`,
   `AQ-Operation`); client `AQ-*` headers are dropped.
 - **The push check, in the server.** A receive-pack request may carry no
-  command (git's probe) or exactly one: `<lease or 40 zeros> <new> <task_ref>`
-  with `new` not zero. Any other ref, a deletion or a second command is 403; an
-  old head other than the lease is 409; a body over Settings
+  command (git's probe) or exactly one: `<old> <new> <task_ref>` with `new` not
+  zero, and `old` the lease (40 zeros when absent) or a head this attempt
+  pushed to the task ref before (`delivery_git_grants.pushed_heads`, recorded
+  before the push is forwarded), so a node can push each recorded commit during
+  the attempt. Any other ref, a deletion or a second command is 403; any other
+  old head, such as another attempt's, is 409; a body over Settings
   `delivery-limits.max_push_bytes` is 413 (or the transfer is cut off); an
   encoded body or a malformed command list is 400. History is not checked: a
   task branch that merged a newer `main` than `base` is accepted. aq-git then

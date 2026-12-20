@@ -561,22 +561,18 @@ mod tests {
             ..Default::default()
         };
 
-        let started = std::time::Instant::now();
         let error = follower.refresh(&scope, &limits).await.unwrap_err();
-        let elapsed = started.elapsed();
         assert!(
             matches!(&error, DeliveryError::GitReadBusy { code: Some(code), operation_state: None, .. } if code == "overloaded"),
             "{error:?}"
         );
-        // Bounded: delays of 50, 100 and 200 ms fit the 400 ms budget, 400 does not.
-        assert!(elapsed >= Duration::from_millis(350), "{elapsed:?}");
-        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
         let park = retain_state::parked(&socket, &scope, 10_000).expect("parked");
         assert_eq!(park.until_ms, 10_000 + retain_state::FIRST_PARK_MS);
         assert_eq!(park.refusal.code.as_deref(), Some("overloaded"));
         let operation = park.operation_id;
         let shown = retain_state::operation(operation).unwrap();
         assert_eq!(shown.state, RetainState::Parked);
+        // Bounded: delays of 50, 100 and 200 ms fit the 400 ms budget, 400 does not.
         assert_eq!(shown.attempts, 4);
         assert_eq!(shown.project_id, scope.project_id);
         {

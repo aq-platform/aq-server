@@ -261,9 +261,8 @@ async fn work_return_retries_a_contended_settlement_for_the_same_result() {
 }
 
 #[tokio::test]
-async fn delivery_return_rechecks_hold_and_redispatch_after_expiry_selection() {
+async fn delivery_return_leaves_a_host_refusal_and_a_moved_head_held() {
     use aq_delivery::retained_publication::HOST_REFUSAL_HOLD;
-    use aq_playbook_domain::delivery_decisions::HOLD_EXPIRED;
 
     let env = auto_env("not_required", axum::http::StatusCode::OK).await;
     let pool = env.f.db.pool().await;
@@ -281,31 +280,13 @@ async fn delivery_return_rechecks_hold_and_redispatch_after_expiry_selection() {
     .await
     .unwrap();
     assert_eq!(send_back(&env, "checks_failed").await, Settled::Stale);
-
-    sqlx::query("UPDATE delivery_decisions SET reason='not_mergeable' WHERE result_id=$1")
+    sqlx::query("UPDATE delivery_decisions SET reason=$2 WHERE result_id=$1")
         .bind(report)
+        .bind(aq_delivery::commands::PR_HEAD_HOLD)
         .execute(&pool)
         .await
         .unwrap();
-    assert_eq!(send_back(&env, HOLD_EXPIRED).await, Settled::Stale);
-
-    // The expiry sweep already selected the result when redispatch cleared its hold.
-    sqlx::query("DELETE FROM delivery_decisions WHERE result_id=$1")
-        .bind(report)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query(
-        "INSERT INTO retained_publication_redispatch_requests(operation_id,report_id,actor_id,request)
-         VALUES($1,$2,$3,'{}')",
-    )
-    .bind(Uuid::new_v4())
-    .bind(report)
-    .bind(env.f.actor)
-    .execute(&pool)
-    .await
-    .unwrap();
-    assert_eq!(send_back(&env, HOLD_EXPIRED).await, Settled::Stale);
+    assert_eq!(send_back(&env, "checks_failed").await, Settled::Stale);
     assert!(env.holds_task().await);
 }
 
@@ -388,7 +369,6 @@ async fn delivery_return_cannot_release_a_predecessor_with_an_exhausted_retry_bu
 #[tokio::test]
 async fn delivery_return_leaves_a_legacy_actorless_result_and_owner_draft_held() {
     use aq_delivery::result_guard::{ACTORLESS_LINEAGE, OWNER_DRAFT};
-    use aq_playbook_domain::delivery_decisions::HOLD_EXPIRED;
 
     let env = auto_env("not_required", axum::http::StatusCode::OK).await;
     let pool = env.f.db.pool().await;
@@ -429,7 +409,7 @@ async fn delivery_return_leaves_a_legacy_actorless_result_and_owner_draft_held()
         .await
         .unwrap();
     drop(db);
-    for reason in ["checks_failed", "merge_conflict", HOLD_EXPIRED] {
+    for reason in ["checks_failed", "merge_conflict"] {
         assert_eq!(send_back(&env, reason).await, Settled::Stale);
     }
     let attempts: i64 =

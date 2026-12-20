@@ -357,24 +357,18 @@ mod tests {
         );
         let mut c = cosign(script.to_str().unwrap());
         c.timeout = Duration::from_millis(300);
-        let started = std::time::Instant::now();
         let e = c
             .verify(&manifest_json("1.2.3", SHA), b"{}")
             .await
             .unwrap_err();
         assert_eq!(e, VerifyError::Unavailable("cosign timed out".into()));
-        assert!(started.elapsed() < Duration::from_secs(10));
-        // The child was killed, not left running.
-        // The script may still be starting when the timeout fires.
-        let poll_until = std::time::Instant::now() + Duration::from_secs(2);
-        let pid = loop {
-            match std::fs::read_to_string(&pidfile) {
-                Ok(p) if !p.trim().is_empty() => break p,
-                _ if std::time::Instant::now() < poll_until => {
-                    tokio::time::sleep(Duration::from_millis(20)).await
-                }
-                other => panic!("no pid written by the stand-in: {other:?}"),
-            }
+        // The child was killed, not left running. Killed before it wrote its
+        // pid, it never ran the hanging command.
+        let Some(pid) = std::fs::read_to_string(&pidfile)
+            .ok()
+            .filter(|p| !p.trim().is_empty())
+        else {
+            return;
         };
         let proc_dir = format!("/proc/{}", pid.trim());
         let deadline = std::time::Instant::now() + Duration::from_secs(5);

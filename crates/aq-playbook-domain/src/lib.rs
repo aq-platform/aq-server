@@ -19,6 +19,7 @@ pub mod context_reads;
 pub mod daily_schedules;
 pub mod decision_effects;
 pub mod delivery_decisions;
+pub mod delivery_input;
 mod delivery_review;
 pub mod delivery_runs;
 pub mod delivery_store;

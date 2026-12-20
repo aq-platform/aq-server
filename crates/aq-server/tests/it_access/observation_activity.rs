@@ -239,7 +239,7 @@ async fn harness_silence_holds_a_heartbeating_attempt_without_releasing_its_clai
         .unwrap();
     assert_eq!(
         (hold.attempt_id, hold.reason.as_str()),
-        (c.attempt, "stall_quarantined")
+        (Some(c.attempt), "stall_quarantined")
     );
     let reason =
         aq_human_work::recorded_hold(&c.pool, c.project, c.task, Some(&hold), &work_before_stop)

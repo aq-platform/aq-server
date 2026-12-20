@@ -135,6 +135,39 @@ async fn a_legacy_route_and_its_command_share_one_receipt() {
     assert_eq!(page["items"].as_array().unwrap().len(), 1, "{page}");
 }
 
+/// P51: any task agent reads the deployed commit and whether a restart or
+/// deploy is open, never its reason or detail; server.status stays the owner's.
+#[tokio::test]
+async fn an_agent_reads_the_deployment_but_not_an_operation_detail() {
+    let e = setup_with(Some(json!([]))).await;
+    let op = Uuid::new_v4();
+    sqlx::query("INSERT INTO server_operations(operation_id,kind,commit_sha,reason,requested_by,requested_via,requested_at_ms,deadline_ms,boot_id,state,detail,progress) VALUES($1,'deploy',$2,'owner reason',$3,'owner',1,2,$3,'requested','secret detail','[{\"phase\":\"activate\",\"at_ms\":5}]')")
+        .bind(op)
+        .bind("a".repeat(40))
+        .bind(Uuid::new_v4())
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    let (status, body) = invoke(&e, "server.deployment", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, direct) = send(&e.app, "/v1/agent/server/deployment", Some(&e.token), None).await;
+    assert_eq!(direct["open_operation"], body["open_operation"]);
+    assert!(body.get("deployed_commit").is_some(), "{body}");
+    let open = &body["open_operation"];
+    assert_eq!(open["operation_id"], json!(op));
+    assert_eq!(open["state"], "requested");
+    assert_eq!(open["progress"], json!([{"phase":"activate","at_ms":5}]));
+    assert!(
+        !body.to_string().contains("secret detail") && !body.to_string().contains("owner reason")
+    );
+    let (status, refused) = invoke(&e, "server.status", json!({})).await;
+    assert_eq!(
+        (status, refused["code"].clone()),
+        (StatusCode::FORBIDDEN, json!("owner_only")),
+        "{refused}"
+    );
+}
+
 #[tokio::test]
 async fn owner_commands_reach_the_same_handlers() {
     let e = setup_with(Some(grants())).await;

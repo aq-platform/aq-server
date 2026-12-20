@@ -162,7 +162,7 @@ impl AuthorityView {
         clock: impl Fn() -> Result<u64>,
     ) -> Result<()> {
         if matches!(policy, Policy::GraphActive | Policy::TerminalActive) {
-            require_current_boot(tx, &self.identity).await?;
+            require_current_boot(tx, &self.identity, self.attempt.attempt_id).await?;
             self.active_at(clock()?)?;
         }
         if matches!(policy, Policy::TerminalActive)
@@ -422,9 +422,12 @@ fn project_legacy(
     })
 }
 
+/// The attempt's boot is the node's current one, or the current boot re-adopted
+/// the attempt's live host after a worker restart (WS2).
 async fn require_current_boot(
     tx: &mut Transaction<'_, Postgres>,
     identity: &NodeIdentity,
+    attempt: Uuid,
 ) -> Result<()> {
     let registered: Option<Value> =
         sqlx::query_scalar("SELECT state->'identity' FROM execution_nodes WHERE node_id=$1")
@@ -432,6 +435,9 @@ async fn require_current_boot(
             .fetch_optional(&mut **tx)
             .await?;
     if registered != Some(serde_json::to_value(identity).map_err(|_| AuthorityError::InvalidState)?)
+        && aq_machine_control::readoption::boot(tx, identity.node_id, attempt)
+            .await?
+            .is_none()
     {
         return Err(AuthorityError::StaleBoot);
     }

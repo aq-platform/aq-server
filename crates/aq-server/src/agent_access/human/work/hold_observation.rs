@@ -17,8 +17,6 @@ pub(super) async fn read(
     let attempt = id(&data["execution"]["attempt_id"]);
     let readiness = &data["readiness"];
     let reasons = readiness["reasons"].as_array()?;
-    let launch_retry = reasons.iter().find(|r| r["code"] == "launch_retry_backoff");
-    let retry_attempt = launch_retry.and_then(|r| id(&r["attempt_id"]));
     let result = tokio::time::timeout(
         Duration::from_millis(500),
         sqlx::query(EVIDENCE)
@@ -30,7 +28,6 @@ pub(super) async fn read(
             .bind(i64::try_from(binding.repository_binding_generation).ok()?)
             .bind(data["version"].as_str()?.parse::<i64>().ok()?)
             .bind(now)
-            .bind(retry_attempt)
             .bind(actor)
             .bind(owner_retry)
             .fetch_one(task.pool),
@@ -69,7 +66,7 @@ pub(super) async fn read(
             finished,
         ));
     }
-    let recovery = recovery(&row, launch_retry, now);
+    let recovery = recovery(&row, now);
     let facts = match (forge, recovery) {
         (Some(forge), Some(recovery))
             if forge["freshness"] == "stale" && recovery["freshness"] == "current" =>
@@ -79,10 +76,7 @@ pub(super) async fn read(
         (forge, recovery) => forge.or(recovery),
     };
     let observed = facts
-        .filter(|fact| {
-            dependency.is_none()
-                || (fact["freshness"] == "current" && fact["code"] != "recovery_retry_scheduled")
-        })
+        .filter(|fact| dependency.is_none() || fact["freshness"] == "current")
         .or(dependency)
         .or_else(|| result_wait(&row, readiness, reasons, now))?;
     Some(with_time(

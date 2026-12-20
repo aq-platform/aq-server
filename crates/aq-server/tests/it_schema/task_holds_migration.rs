@@ -122,10 +122,16 @@ async fn owner_holds_keep_their_start_time_on_claim_release_and_refuse_new_attem
     // Supply it before testing an ordinary new-attempt INSERT with all triggers enabled.
     sqlx::query("INSERT INTO nodes(id,name,credential_hash,worker_version,protocol_version,enrolled_at) SELECT node_id,'held-task-fixture','fixture-hash','test',1,now() FROM execution_attempts WHERE attempt_id=$1")
         .bind(attempt).execute(&pool).await.unwrap();
-    for reason in holds::OWNER_GATED_TASK_HOLDS {
-        sqlx::query("UPDATE task_holds SET reason=$2 WHERE task_id=$1")
+    // Every hold that names an event other than a new attempt survives claim release.
+    for reason in [
+        json!({"on":"setting","setting":"max_attempts","value":null}),
+        json!({"on":"input","input":null,"graph_version":null}),
+        json!({"on":"fleet_or_input","input":null,"fleet":null,"graph_version":null}),
+        json!({"on":"command","command":"task.resume"}),
+    ] {
+        sqlx::query("UPDATE task_holds SET ends_on=$2 WHERE task_id=$1")
             .bind(task)
-            .bind(reason)
+            .bind(&reason)
             .execute(&pool)
             .await
             .unwrap();
@@ -180,7 +186,7 @@ async fn owner_holds_keep_their_start_time_on_claim_release_and_refuse_new_attem
             .unwrap();
     }
     // A transient hold continues to clear, preserving legitimate automatic recovery.
-    sqlx::query("UPDATE task_holds SET reason='replacement_successor_stuck' WHERE task_id=$1")
+    sqlx::query("UPDATE task_holds SET reason='replacement_successor_stuck',ends_on='{\"on\":\"new_attempt\"}' WHERE task_id=$1")
         .bind(task)
         .execute(&pool)
         .await
@@ -223,7 +229,7 @@ async fn owner_holds_keep_their_start_time_on_claim_release_and_refuse_new_attem
         .bind(result).bind(task).execute(&pool).await.unwrap();
     let mut conn = pool.acquire().await.unwrap();
     assert_eq!(
-        holds::owner_gate(&mut conn, task).await.unwrap(),
+        holds::gate(&mut conn, task).await.unwrap(),
         None,
         "ordinary merge-readiness holds can still expire"
     );
@@ -244,7 +250,7 @@ async fn owner_holds_keep_their_start_time_on_claim_release_and_refuse_new_attem
         .bind(operation).bind(Uuid::new_v4().to_string()).execute(&pool).await.unwrap();
     let mut conn = pool.acquire().await.unwrap();
     assert_eq!(
-        holds::owner_gate(&mut conn, task).await.unwrap(),
+        holds::gate(&mut conn, task).await.unwrap(),
         None,
         "a dequeue of another report must not fence this result"
     );
@@ -263,10 +269,7 @@ async fn owner_holds_keep_their_start_time_on_claim_release_and_refuse_new_attem
         sqlx::query("INSERT INTO delivery_decisions(result_id,task_id,decision,reason,decided_at_ms) VALUES($1,$2,'held',$3,1) ON CONFLICT(result_id) DO UPDATE SET decision='held',reason=EXCLUDED.reason,update_from_main=NULL")
             .bind(result).bind(task).bind(reason).execute(&pool).await.unwrap();
         let mut conn = pool.acquire().await.unwrap();
-        assert_eq!(
-            holds::owner_gate(&mut conn, task).await.unwrap(),
-            Some(expected)
-        );
+        assert_eq!(holds::gate(&mut conn, task).await.unwrap(), Some(expected));
         let insert = sqlx::query("INSERT INTO execution_attempts(attempt_id,task_id,node_id,offer_id,session_id,holds_task,state) SELECT gen_random_uuid(),task_id,node_id,gen_random_uuid(),gen_random_uuid(),false,state FROM execution_attempts WHERE attempt_id=$1")
             .bind(attempt).execute(&mut *conn).await;
         assert!(
@@ -279,7 +282,7 @@ async fn owner_holds_keep_their_start_time_on_claim_release_and_refuse_new_attem
             .execute(&mut *conn)
             .await
             .unwrap();
-        assert_eq!(holds::owner_gate(&mut conn, task).await.unwrap(), None);
+        assert_eq!(holds::gate(&mut conn, task).await.unwrap(), None);
     }
     sqlx::query("UPDATE delivery_decisions SET decision='held',reason='policy',update_from_main=NULL WHERE result_id=$1")
         .bind(result)
@@ -296,7 +299,7 @@ async fn owner_holds_keep_their_start_time_on_claim_release_and_refuse_new_attem
         .bind(attempt).bind("owner explicitly releases this held task").execute(&mut *tx).await.unwrap();
     tx.commit().await.unwrap();
     let mut conn = pool.acquire().await.unwrap();
-    assert_eq!(holds::owner_gate(&mut conn, task).await.unwrap(), None);
+    assert_eq!(holds::gate(&mut conn, task).await.unwrap(), None);
     drop(conn);
     // Starting fresh is another explicit retry command, not an automatic recovery.
     let mut tx = pool.begin().await.unwrap();
@@ -309,12 +312,12 @@ async fn owner_holds_keep_their_start_time_on_claim_release_and_refuse_new_attem
     tx.commit().await.unwrap();
     let mut conn = pool.acquire().await.unwrap();
     assert_eq!(
-        holds::owner_gate(&mut conn, task).await.unwrap(),
+        holds::gate(&mut conn, task).await.unwrap(),
         Some("delivery_policy_held")
     );
     sqlx::query("INSERT INTO task_fresh_starts(attempt_id,task_id,operation_id,released_attempt_id,hold_code,reason,actor,recorded_at_ms,project_revision) VALUES($1,$2,$3,$1,'replacement_after_unpublished_delivery_needs_new_source','owner starts fresh','owner@localhost',2,1)")
         .bind(attempt).bind(task).bind(Uuid::new_v4()).execute(&mut *conn).await.unwrap();
-    assert_eq!(holds::owner_gate(&mut conn, task).await.unwrap(), None);
+    assert_eq!(holds::gate(&mut conn, task).await.unwrap(), None);
 }
 
 #[tokio::test]

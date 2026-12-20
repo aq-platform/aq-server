@@ -4,7 +4,7 @@ The reported attempt stopped, but Graph refused completion with
 `graph_version_conflict` after edges changed. The code preserves this as a
 terminal `held` settlement: `settle_after_record` never redispatches that stale
 completion. `replacement_facts` only writes retention and effects proofs for
-rework, platform interruption, or eligible publication recovery. A held Graph
+rework, launch failure, or eligible publication recovery. A held Graph
 version conflict satisfies none of these conditions. Consequently the exact
 owner retry recovery can find the report but return unchanged facts on every
 check, leaving `effects_unknown` and `source_not_retained`. This is a policy
