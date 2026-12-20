@@ -23,12 +23,11 @@ use serde_json::{Value, json};
 use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
 pub(crate) mod creation;
+mod request_body;
 mod source;
 mod store;
 
 pub(crate) use aq_project_policy::workspace::{Requirement, Service};
-#[derive(Deserialize)]
-#[serde(untagged, deny_unknown_fields)]
 pub(crate) enum RequestBody {
     One(Requirement),
     Batch { workspace: Vec<Requirement> },
