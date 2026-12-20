@@ -6,4 +6,4 @@
 -- Additive: one nullable column.
 SET LOCAL lock_timeout = '5s';
 ALTER TABLE server_operations ADD COLUMN rollout JSONB;
-UPDATE meta SET value='335' WHERE key='state_format_version';
+UPDATE meta SET value='336' WHERE key='state_format_version';
