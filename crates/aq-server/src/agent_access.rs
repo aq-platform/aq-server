@@ -452,6 +452,7 @@ pub fn machine_routes(state: AppState) -> Router<AppState> {
         .merge(agent_tasks::machine_routes())
         .merge(workspace::routes())
         .route("/v1/agent/context", get(context))
+        .route("/v1/agent/server/deployment", get(server_deployment))
         .route("/v1/agent/graph/read", post(read))
         .with_state(state.clone())
         .merge(
@@ -807,6 +808,13 @@ async fn authenticate_locked(
 async fn context(State(state): State<AppState>, headers: HeaderMap) -> Result<Response> {
     let p = authenticate(&state, &headers).await?;
     Ok(ok(p.bounded_context_response()?))
+}
+/// `server.deployment`: the deployed commit and whether a restart or deploy is
+/// open, as `server.status` shows them to a viewer: no reason or detail.
+async fn server_deployment(State(state): State<AppState>, headers: HeaderMap) -> Result<Response> {
+    authenticate(&state, &headers).await?;
+    let boot = crate::server_control::boot();
+    Ok(ok(crate::server_control::status(&state, boot, false).await))
 }
 async fn read(
     State(state): State<AppState>,
