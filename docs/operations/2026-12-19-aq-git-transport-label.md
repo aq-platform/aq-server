@@ -75,6 +75,12 @@ could not be applied. The peaks below are compared against it instead.
 | aq-dashboard | 38 MiB | 7 MiB | 8 MiB | 4.7 | 13 s | 118 MB |
 | aq-graph | 39 MiB | 9 MiB | 12 MiB | 0.4 | 2 s | 7 MB |
 
+Repeated on 2026-12-20 against aq-server main 448bdcf18 (the commit then
+deployed), with the same aq-git 71a9f7bd build and Git 2.56.0: the first retain
+of aq-server peaked at 262 MiB tree RSS and 245 MiB anonymous memory (`git`
+248 MiB). It took 46 s wall time and left a 442 MB pool. Main at that commit
+still capped aq-git at 256 MiB, so the cause was unchanged by that deploy.
+
 `git pack-objects` serving a full aq-server clone from that pool, with aq-git's
 pack settings, peaked at 494 MiB RSS but only 53 MiB anonymous; the rest is the
 mapped pack, which the kernel can reclaim.
