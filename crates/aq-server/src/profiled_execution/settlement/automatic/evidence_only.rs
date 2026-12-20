@@ -24,7 +24,7 @@ pub(super) async fn record(
     let publication = deliverable::merged_locked(tx, r).await?.ok_or_else(|| {
         AppError::Conflict("evidence-only settlement requires verified merged publication".into())
     })?;
-    let facts = refresh_stopped_facts_locked(tx, r).await?;
+    let facts = refresh_stopped_facts_locked(state, tx, r).await?;
     if !facts.source_retained || !facts.effects_quiescent {
         return Err(AppError::Conflict(
             "evidence-only retention is not proven".into(),

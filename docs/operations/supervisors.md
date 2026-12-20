@@ -387,7 +387,7 @@ Each attempt carries:
 - `replacement`: for an attempt that no longer holds its task, the attempt
   that holds it or started after it, with its `started_at_ms`.
 - `session_id`, `assignment_generation` and `mailbox`, which `session.nudge`
-  needs. For a worker diagnosis or receipt recovery, use the attempt's
+  needs. For a worker diagnosis, use the attempt's
   `worker.node_id`, `worker.machine_key`, assigned `worker.slot` and
   original launch `worker.boot_id`. A missing slot assignment is null.
   The worker's last contact is reported separately.

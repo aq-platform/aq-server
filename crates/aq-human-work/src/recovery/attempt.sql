@@ -1,13 +1,6 @@
 -- Use the current binding and current claim only. Status reads and periodic
 -- evidence checks must never make a long-stalled task look newly productive.
 SELECT r.owner,r.action,r.blocker,d.reason AS delivery_reason,
-       CASE WHEN r.action='inspect_source_handoff'
-                 AND r.evidence_checked->>'report_id'=head.report_id::text
-                 AND r.evidence_checked->>'report_revision' IS NOT DISTINCT FROM pin.report_revision
-                 AND r.evidence_checked->>'source_handoff' IN
-                    ('no_matching_request','receiver_unavailable','digest_mismatch','receipt_refused',
-                     'receipt_still_missing','request_expired','awaiting_receiver')
-            THEN r.evidence_checked->>'source_handoff' END AS source_handoff,
        COALESCE(h.comment_id,head.report_id,r.attempt_id) AS identity,
        COALESCE(h.reason,d.reason,'stopped_claim') AS reason,
        r.next_check_at_ms,r.last_checked_at_ms,

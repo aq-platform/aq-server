@@ -16,8 +16,6 @@ fn stamp(value: &mut Value, key: &str, ms: Option<i64>) {
     }
 }
 
-const DRAFT_REVIEW: &str = "reconciled_receipts_draft_dependency";
-
 fn review_subject(project: Uuid, identity: Uuid, reason: &str) -> String {
     Uuid::new_v5(
         &identity,
@@ -26,24 +24,8 @@ fn review_subject(project: Uuid, identity: Uuid, reason: &str) -> String {
     .to_string()
 }
 
-// Match the observer's first visible, unsatisfied local draft. A replacement
-// gate must never inherit an escalation against the old one.
-fn draft_subject(project: Uuid, readiness: &Value) -> Option<String> {
-    if readiness["state"] != "waiting" {
-        return None;
-    }
-    let gate = readiness["blockers"]
-        .as_array()?
-        .iter()
-        .filter(|b| b["satisfied"] == false && b["task_state"] == "draft")
-        .filter_map(|b| b["id"].as_str()?.parse::<Uuid>().ok())
-        .min()?;
-    Some(review_subject(project, gate, DRAFT_REVIEW))
-}
-
 fn action(reason: &str) -> &'static str {
     match reason {
-        DRAFT_REVIEW => "review_draft_after_receipt_reconciliation",
         "upstream" => "review_prerequisite",
         "pickup" => "verify_pickup",
         "merged_graph_version_conflict" => "review_merged_work_against_current_task_version",
@@ -103,12 +85,6 @@ pub async fn read(
                 action("delivery_policy_held")
             });
         }
-        if let Some(status) = r.get::<Option<&str>, _>("source_handoff") {
-            value["source_handoff"] = json!(status);
-            if notice::inspect_handoff(status) && value.get("owner_decision").is_none() {
-                value["inspection"] = json!("attempt.source_handoff.show");
-            }
-        }
         stamp(&mut value, "last_progress_at", r.get("progress"));
         stamp(&mut value, "last_checked_at", r.get("last_checked_at_ms"));
         stamp(&mut value, "blocked_since", r.get("blocked_since"));
@@ -143,7 +119,7 @@ pub async fn read(
             (review_subject(project, identity, reason), reason)
         })
     } else {
-        draft_subject(project, readiness).map(|id| (id, DRAFT_REVIEW))
+        None
     };
     if !held && review_key.is_none() && !ready_for_pickup {
         return Ok(attempt);

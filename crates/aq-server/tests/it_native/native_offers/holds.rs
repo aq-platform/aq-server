@@ -2709,38 +2709,4 @@ async fn grouped_review_only_exposes_the_waiting_tasks_schedule() {
     assert_eq!(recovery["action"], "review_project_revision");
     assert!(recovery["last_checked_at"].is_string());
     assert!(recovery.get("last_progress_at").is_none());
-
-    let reason = aq_stall_ladder::followthrough::holds::DRAFT_REVIEW;
-    let subject = aq_stall_ladder::followthrough::holds::review(
-        project,
-        task,
-        root,
-        reason.into(),
-        1,
-        String::new(),
-    )
-    .subject;
-    direct["cause"]["state"] = json!(reason);
-    direct["cause"]["subject"] = json!(subject);
-    sqlx::query("UPDATE supervisor_followthrough SET ledger=$1 WHERE singleton")
-        .bind(json!({"findings":{(root.to_string()):direct}}))
-        .execute(pool)
-        .await
-        .unwrap();
-    for (gate, satisfied, state, expected) in [
-        (root, false, "draft", true),
-        (other, false, "draft", false),
-        (root, true, "draft", false),
-        (root, false, "active", false),
-    ] {
-        let waiting = json!({"state":"waiting","blockers":[{"id":gate,"satisfied":satisfied,"task_state":state}]});
-        let review = aq_human_work::recovery::read(pool, project, task, now, &waiting)
-            .await
-            .unwrap();
-        assert_eq!(review.is_some(), expected);
-        if let Some(view) = review {
-            assert_eq!(view["owner"], "global_supervisor");
-            assert_eq!(view["action"], "review_draft_after_receipt_reconciliation");
-        }
-    }
 }

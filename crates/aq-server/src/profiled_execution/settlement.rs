@@ -49,7 +49,6 @@ pub(crate) fn review_requirement(policy_body: &str) -> aq_admission::outcome::Re
 }
 pub use completion::{CompletionReceipt, CompletionStatus};
 /// A retained-evidence reference over canonical JSON, as settlement records them.
-pub(crate) use owner::reference as evidence_reference;
 pub use owner::{EvaluateRequest, EvaluationDisposition, EvaluationReceipt, Service};
 
 #[cfg(test)]

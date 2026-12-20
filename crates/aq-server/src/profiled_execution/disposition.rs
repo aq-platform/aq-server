@@ -90,9 +90,8 @@ pub async fn abandon(
         })
 }
 
-mod source_unavailable;
+pub(crate) mod source_unavailable;
 pub use source_unavailable::{SOURCE_RECONCILE_MS, expire_unavailable};
-pub mod source_handoff;
 
 // Facts only: the portable playbook condition owns the ordinary expiry policy.
 pub(crate) const EXPIRY_FACTS: &str = include_str!("disposition_expiry_facts.sql");
@@ -284,10 +283,6 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route(
             "/api/execution/projects/{project}/attempts/{id}/closed-launch-settlement",
             axum::routing::post(settle_closed),
-        )
-        .route(
-            "/api/execution/projects/{project}/attempts/{id}/source-handoff",
-            get(source_handoff::read).post(source_handoff::write),
         )
         .layer(DefaultBodyLimit::max(8192))
         .with_state(state.control_view())

@@ -5,20 +5,6 @@ use super::*;
 
 const REVIEW: &str = "hold_review";
 
-pub const DRAFT_REVIEW: &str = "reconciled_receipts_draft_dependency";
-
-/// Distribute historical failures over five scans. Never sample an active
-/// finding: missing an observation would look like a cleared dependency.
-pub fn inspect_candidate(ledger: &Ledger, task: Uuid, reason: &str, now: u64) -> bool {
-    reason != DRAFT_REVIEW
-        || task.as_u128() % 5 == u128::from(now / MINUTE % 5)
-        || ledger.findings.values().any(|f| {
-            f.cause.task == task
-                && f.cause.state == reason
-                && !matches!(f.status, Status::Resolved { .. })
-        })
-}
-
 /// Shared identity for joining a digest to the same live review.
 pub fn review_subject(project: Uuid, identity: Uuid, reason: &str) -> Uuid {
     Uuid::new_v5(
@@ -80,9 +66,6 @@ fn action(reason: &str) -> &'static str {
         }
         "owner_draft" | "supervisor_dequeued" | "owner_question_pending" => {
             "Review the current report and any existing decision. Apply a matching answer, or surface the exact outstanding review or missing evidence once."
-        }
-        DRAFT_REVIEW => {
-            "Check worker.receipt_recovery.show for the exact assignment. The original receiver failure is historical. Check whether the draft still protects a separate owner decision or pending delivery. Preserve the gate until authorized, verify the current result and avoid a duplicate attempt or unnecessary worker restart."
         }
         "stall_quarantined" => {
             "Check the stopped attempt, terminal disposition, retained Git head and protected delivery evidence. Reconcile independently delivered work against the task criteria. Keep missing receipts explicit. A new attempt requires an owner decision."

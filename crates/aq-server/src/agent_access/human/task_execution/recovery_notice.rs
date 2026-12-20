@@ -216,7 +216,7 @@ pub(crate) async fn deliver(state: &AppState) -> Result<(), AppError> {
             });
     let source_expired = source_overdue && row.get::<bool, _>("source_interrupted");
     let revision = row.get::<Option<String>, _>("report_revision");
-    let mut evidence = json!({
+    let evidence = json!({
         "report_id": report, "report_revision": revision,
         "source_disposition": source_expired.then_some("source_unavailable"),
         "authority_revision": row.get::<Option<i64>, _>("authority_revision"),
@@ -225,36 +225,9 @@ pub(crate) async fn deliver(state: &AppState) -> Result<(), AppError> {
         "effects_receipt": row.get::<Option<String>, _>("effects_receipt"),
         "delivery_pending": row.get::<bool, _>("delivery_pending"),
     });
-    // Escalate only the handoff. A timeout does not expire custody,
-    // settle the claim or grant any authority to retry.
-    let missed = source_overdue
-        && !source_expired
-        && blocker == Some("replacement_source_retention_unknown");
-    if missed {
-        let recovery = aq_manual_sessions::receipt_recovery::source_handoff(
-            pool,
-            check.attempt,
-            check.project,
-            now_ms,
-        )
-        .await
-        .map_err(crate::error::db)?;
-        if let Some((status, operation)) = recovery {
-            // A new replay may return the same status. Its operation is the
-            // one a supervisor must inspect before resolving the handoff.
-            if aq_human_work::recovery::notice::inspect_handoff(&status) {
-                evidence["recovery_operation_id"] = json!(operation);
-            }
-            evidence["source_handoff"] = json!(status);
-        } else {
-            evidence["source_handoff"] = json!("no_matching_request");
-        }
-    }
     let plan = blocker.and_then(|code| {
         let owner_action = if source_expired {
             "source_unavailable"
-        } else if missed {
-            "missed_source_handoff"
         } else {
             code
         };
