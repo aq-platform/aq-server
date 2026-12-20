@@ -9,6 +9,7 @@ must catch. They are not image results: the image backend is exercised only
 where a packaged native runtime exists (see scripts/handoff-smoke.py).
 """
 import importlib.util
+import inspect
 import io
 import json
 import os
@@ -473,6 +474,29 @@ class ImageBackendTest(unittest.TestCase):
         document = stack.node_document("/run/user/1/aq-sandbox/podman.sock", "t:candidate", "sha256:" + "b" * 64)
         self.assertEqual(document["docker_local"]["templates"], [{"image": "t:candidate", "digest": "sha256:" + "b" * 64}])
         self.assertTrue(document["docker_local"]["shared_root_fs"])
+
+    def test_result_media_root_exists_before_the_server_restarts(self):
+        # profiled.py configure writes [result_media]; the server opens that root at startup
+        # and never creates it, so the driver makes it first (the 2026-12-20 CI failure).
+        generated = (ROOT / "scripts/profiled.py").read_text()
+        self.assertIn('toml += \'root = "/var/lib/aq/result-media"\\n\'', generated)
+        section = self.root / "intelligence.toml"
+        section.write_text('[intelligence]\nrevision = 1\n[result_media]\nroot = "/var/lib/aq/result-media"\n')
+        self.assertEqual(stack.media_root(section), "/var/lib/aq/result-media")
+        for root in ("", "/tmp/media", "/var/lib/aq/../media"):
+            section.write_text(f'[result_media]\nroot = "{root}"\n')
+            with self.assertRaisesRegex(hs.ScenarioError, "not on the server's /var/lib/aq volume"):
+                stack.media_root(section)
+        target = self.root / "var lib/aq/result-media"
+        for existing in (False, True):
+            if existing:
+                target.chmod(0o755)
+            done = subprocess.run(["sh", "-eu"], input=stack.media_root_script(str(target)), text=True,
+                                  capture_output=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(target.stat().st_mode & 0o777, 0o700)
+        configure = inspect.getsource(stack.ImageBackend.configure_execution)
+        self.assertLess(configure.index('label="result-media-root"'), configure.index('label="server-with-execution"'))
 
     def test_pickup_uses_durable_grant_for_a_fast_attempt(self):
         backend = stack.ImageBackend()

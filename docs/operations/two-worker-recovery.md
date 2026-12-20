@@ -57,8 +57,11 @@ It does the following:
    and retires the E0 placeholder task.
 6. Configures profiled execution with `scripts/profiled.py` (D1 delivery:
    fast-forward of the upstream's main), pinned to the copied programs and the
-   template. It imports a disposable login generated at run time and passed
-   only on stdin, which the fixture never uses.
+   template. Before recreating the server it creates the private 0700
+   result-media root named by the generated `[result_media]` section, as
+   `demo.sh media` does: the server opens that root at startup, never creates
+   it, and exits without it. It imports a disposable login generated at run
+   time and passed only on stdin, which the fixture never uses.
 7. Enrolls two service machines (`aq-worker service enroll`, one node each,
    distinct machine keys, configuration, state and runtime roots) and runs
    them as processes on the runner.
@@ -119,7 +122,11 @@ a pending error. That command is documented in
 owner or supervisor `aq run` command for task-branch publication. Whether it
 applies to this project's fast-forward delivery is still open.
 
-The plain handoff's image result is pending. Read the hosted run's
+The plain handoff's image result is pending. Its first packaged merge-group
+run (50654662070) stopped in setup when the server recreated with the
+generated `[result_media]` section exited. The root that section names did not
+exist, and the server requires it at startup. Setup step 6 now creates it.
+Read the hosted run's
 `two-worker-recovery` artifact for the image scenario outcome. The driver
 tests (`scripts/test-handoff-smoke.py`) exercise a recorded backend.
 

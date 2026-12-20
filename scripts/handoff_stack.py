@@ -110,6 +110,21 @@ def base_script(files, message, *, create=False):
     return "\n".join(lines) + "\n"
 
 
+def media_root(intelligence):
+    """The private result-media root the generated [result_media] section names (scripts/profiled.py)."""
+    import tomllib
+    root = tomllib.loads(Path(intelligence).read_text()).get("result_media", {}).get("root", "")
+    if not root.startswith("/var/lib/aq/") or ".." in root.split("/"):
+        raise hs.ScenarioError(f"the generated [result_media] root {root!r} is not on the server's /var/lib/aq volume")
+    return root
+
+
+def media_root_script(root):
+    """Shell run as the server user: the root the server opens at startup but never creates (demo.sh media)."""
+    quoted = shell_quote(root)
+    return f"mkdir -p {quoted}\nchmod 0700 {quoted}\ntest -O {quoted}\n"
+
+
 def export_base(request_bytes):
     """The base commit of a launch source export request (profiled_source_exports.request_bytes)."""
     request = json.loads(request_bytes)
@@ -405,6 +420,10 @@ class ImageBackend:
         os.environ.update(AQ_DEV_INTELLIGENCE_FILE=str(self.base / "intelligence.toml"),
                           AQ_DEV_REPLACE_OPERATOR_SECTION="1")
         self.prepared = self.dev.prepare()
+        # The [result_media] section names a private 0700 root that the server opens at startup and
+        # never creates; without it the recreated server exits (demo.sh profiled runs `media` first).
+        self.compose("exec", "-T", "server", "sh", "-eu", label="result-media-root",
+                     input=media_root_script(media_root(self.base / "intelligence.toml")))
         self.compose("up", "-d", "--no-build", "--force-recreate", "--wait", "--wait-timeout", "300", "server",
                      label="server-with-execution")
         self.import_login()
