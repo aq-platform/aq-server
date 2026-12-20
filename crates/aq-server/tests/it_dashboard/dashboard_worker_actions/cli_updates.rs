@@ -152,7 +152,7 @@ async fn request_reaches_only_its_machine_and_reports_phases_errors_and_completi
             local_endpoints: vec![],
         };
         aq_provider_records::store::insert(
-            &mut *pool.acquire().await.unwrap(),
+            &mut pool.acquire().await.unwrap(),
             Uuid::new_v4(),
             &spec,
             None,
@@ -201,7 +201,7 @@ async fn request_reaches_only_its_machine_and_reports_phases_errors_and_completi
     )
     .await;
     mc::claim_key(
-        &mut *pool.acquire().await.unwrap(),
+        &mut pool.acquire().await.unwrap(),
         other.node.node_id,
         "other",
     )

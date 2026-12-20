@@ -38,8 +38,8 @@ receipt containing `operation_id`, `machine`, `cli`, `version`, `bundle_digest`,
 `requested_by`, and `requested_at_ms`. It confirms acceptance, not installation.
 Retry the exact operation id/body/machine as the same owner to recover the same
 receipt, including after a restart or catalog change. Reuse with another payload,
-machine or actor returns 409. Unknown CLI/invalid key returns 422; unknown or
-revoked machine returns 404; authorization/CSRF refusals use the existing errors.
+machine or actor returns 409. Unknown CLI/invalid key returns 422; a new request for an
+unknown or revoked machine returns 404; authorization/CSRF refusals use the existing errors.
 
 The receipt is committed with the machine's desired bundle request. The next
 schema-3 `/v1/worker/control` reply for that machine includes the pin using the
