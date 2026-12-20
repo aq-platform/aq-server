@@ -19,4 +19,4 @@ CREATE TABLE handoff_nonstart_receipts (
   CHECK ((outcome = 'owner_settled') = (owner_operation_id IS NOT NULL))
 );
 CREATE INDEX handoff_nonstart_receipts_task ON handoff_nonstart_receipts(task_id);
-UPDATE meta SET value='334' WHERE key='state_format_version';
+UPDATE meta SET value='335' WHERE key='state_format_version';
