@@ -14,7 +14,7 @@ pub(super) fn routes() -> Router<AppState> {
 async fn request(
     State(s): State<AppState>,
     headers: HeaderMap,
-    body: Result<Json<RequestBody>, axum::extract::rejection::JsonRejection>,
+    body: std::result::Result<Json<RequestBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     let caller = match checked_caller(&s, &headers, "task.workspace.request").await {
         Ok(caller) => caller,
