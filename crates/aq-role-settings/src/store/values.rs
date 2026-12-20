@@ -124,7 +124,7 @@ pub(crate) const GROUPS: &[Spec] = &[
     spec(
         Group::SourceRetention,
         "global.source_retention_limits",
-        "Source-retention byte limits",
+        "Source-retention byte limits and GC socket deadline",
         Some("settings.source_retention_limits.show"),
         Some("/api/settings/source-retention-limits"),
     ),
