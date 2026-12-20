@@ -646,7 +646,10 @@ async fn documented_request_shapes_pass_the_command_dispatcher() {
         let request = json!({"operation_id":operation_id,"params":params});
         let (status, refusal) = structured(&e, route, &request).await;
         assert!(status.is_client_error(), "{request}: {status} {refusal}");
-        assert_eq!(refusal["error"], "invalid_request", "{request}: {refusal}");
+        assert!(
+            refusal["error"] == "invalid_request" || refusal["code"] == "invalid_request",
+            "{request}: {refusal}"
+        );
         let message = refusal["message"].as_str().unwrap();
         assert!(message.contains(problem), "{request}: {refusal}");
         let (_, receipt) = structured(

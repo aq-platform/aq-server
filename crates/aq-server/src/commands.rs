@@ -454,13 +454,6 @@ async fn dispatch(
     let f = match spec.forward(route, &request, agent) {
         Ok(f) => f,
         Err(e) => {
-            if spec.name == "task.workspace.request" {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({"error":"invalid_request","message":e.0})),
-                )
-                    .into_response();
-            }
             if aq_settings::transport::is_settings(spec.name) {
                 record(
                     None,
