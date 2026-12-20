@@ -493,7 +493,12 @@ impl OfferRefusal {
                 service,
                 action,
             } => format!(
-                "AQ holds this task: the saved work of handed-off attempt {predecessor} is not ready ({reason}), and its successor does not start from the original base. Responsible: {service}. Next: {action} AQ rechecks on each scheduling pass and starts the successor once from the saved work."
+                "AQ holds this task: the saved work of handed-off attempt {predecessor} is not ready ({reason}), and its successor does not start from the original base. Responsible: {service}. Next: {action} {}",
+                if HANDOFF_TERMINAL_REASONS.contains(&reason.as_str()) {
+                    "AQ then holds the task as handoff_saved_work_unavailable until an owner retries it with fresh=true."
+                } else {
+                    "AQ rechecks on each scheduling pass and starts the successor once from the saved work."
+                }
             ),
             Self::SlotResourcesShort {
                 node_id,
@@ -516,7 +521,35 @@ impl OfferRefusal {
         if matches!(self, Self::StartupOverLimit { .. }) {
             shown["limiting"] = json!(self.limiting());
         }
+        if let Self::HandoffCandidateNotReady { reason, .. } = self {
+            let (owner, wake) = handoff_wake(reason);
+            shown["blocker_owner"] = json!(owner);
+            shown["wake_condition"] = json!(wake);
+        }
         shown
+    }
+}
+
+/// Reasons of a handoff hold that can never produce a candidate: the predecessor ended without
+/// its saved work, or the candidate operation's stored outcome is final. The replacement
+/// assessment turns such a hold into the owner hold `handoff_saved_work_unavailable`.
+pub const HANDOFF_TERMINAL_REASONS: [&str; 4] = [
+    "predecessor_ended_without_result",
+    "saved_source_rejected",
+    "candidate_conflicted",
+    "candidate_refused",
+];
+
+/// Who clears a handoff hold with `reason`, and the event that clears it
+/// (`blocker_owner`, `wake_condition`), as task.work names them.
+pub fn handoff_wake(reason: &str) -> (&'static str, &'static str) {
+    match reason {
+        "predecessor_result_missing" => ("aq_worker", "predecessor_result_recorded"),
+        "saved_source_unconfirmed" => ("aq_worker", "saved_source_retained"),
+        "candidate_service_unavailable" => ("aq_git", "candidate_service_restored"),
+        r if HANDOFF_TERMINAL_REASONS.contains(&r) => ("project_owner", "owner_retry_authorized"),
+        // saved_source_task_mismatch, candidate_receipt_invalid and any later code.
+        _ => ("aq_operator", "handoff_evidence_repaired"),
     }
 }
 
@@ -772,6 +805,8 @@ mod tests {
         assert_eq!(shown["reason"], "saved_source_unconfirmed");
         assert_eq!(shown["service"], "aq-server source retention");
         assert_eq!(shown["recorded_at_ms"], 42);
+        assert_eq!(shown["blocker_owner"], "aq_worker");
+        assert_eq!(shown["wake_condition"], "saved_source_retained");
         let message = shown["message"].as_str().unwrap();
         assert!(
             message.contains("not start from the original base"),
@@ -784,6 +819,70 @@ mod tests {
                 .unwrap(),
             hold
         );
+    }
+
+    #[test]
+    fn every_handoff_hold_names_its_owner_and_clearing_event() {
+        for (reason, owner, wake) in [
+            (
+                "predecessor_result_missing",
+                "aq_worker",
+                "predecessor_result_recorded",
+            ),
+            (
+                "saved_source_unconfirmed",
+                "aq_worker",
+                "saved_source_retained",
+            ),
+            (
+                "candidate_service_unavailable",
+                "aq_git",
+                "candidate_service_restored",
+            ),
+            (
+                "saved_source_task_mismatch",
+                "aq_operator",
+                "handoff_evidence_repaired",
+            ),
+            (
+                "candidate_receipt_invalid",
+                "aq_operator",
+                "handoff_evidence_repaired",
+            ),
+            (
+                "predecessor_ended_without_result",
+                "project_owner",
+                "owner_retry_authorized",
+            ),
+            (
+                "saved_source_rejected",
+                "project_owner",
+                "owner_retry_authorized",
+            ),
+            (
+                "candidate_conflicted",
+                "project_owner",
+                "owner_retry_authorized",
+            ),
+            (
+                "candidate_refused",
+                "project_owner",
+                "owner_retry_authorized",
+            ),
+        ] {
+            let hold = super::OfferRefusal::HandoffCandidateNotReady {
+                predecessor: uuid::Uuid::nil(),
+                reason: reason.into(),
+                service: "s".into(),
+                action: "a.".into(),
+            };
+            let shown = hold.shown(1);
+            assert_eq!(shown["blocker_owner"], owner, "{reason}");
+            assert_eq!(shown["wake_condition"], wake, "{reason}");
+            let message = shown["message"].as_str().unwrap();
+            let terminal = super::HANDOFF_TERMINAL_REASONS.contains(&reason);
+            assert_eq!(message.contains("fresh=true"), terminal, "{message}");
+        }
     }
 
     use super::{OfferRefusal, SourceBytes};

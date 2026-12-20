@@ -4476,7 +4476,7 @@
           },
           {
             "type": "object",
-            "description": "The successor of handed-off attempt `predecessor` is held because the candidate built from its saved work is not ready; no attempt starts from the original base. `reason` is the server reason code, `service` who acts and `action` the next action; `recorded_at_ms` is the last change. Cleared once the candidate is ready.",
+            "description": "The successor of handed-off attempt `predecessor` is held because the candidate built from its saved work is not ready; no attempt starts from the original base. `reason` is the server reason code, `service` who acts and `action` the next action; `blocker_owner` and `wake_condition` name who clears the hold and the event that clears it; `recorded_at_ms` is the last change. Cleared once the candidate is ready. A terminal reason (`predecessor_ended_without_result`, `saved_source_rejected`, `candidate_conflicted`, `candidate_refused`) is cleared by an owner fresh retry: the task is then held as `task_held` with hold reason `handoff_saved_work_unavailable`.",
             "properties": {
               "code": {
                 "const": "handoff_candidate_not_ready"
@@ -4500,6 +4500,23 @@
                 "minLength": 1,
                 "maxLength": 512
               },
+              "blocker_owner": {
+                "enum": [
+                  "aq_worker",
+                  "aq_git",
+                  "aq_operator",
+                  "project_owner"
+                ]
+              },
+              "wake_condition": {
+                "enum": [
+                  "predecessor_result_recorded",
+                  "saved_source_retained",
+                  "candidate_service_restored",
+                  "handoff_evidence_repaired",
+                  "owner_retry_authorized"
+                ]
+              },
               "message": {
                 "type": "string",
                 "maxLength": 1024
@@ -4514,6 +4531,8 @@
               "reason",
               "service",
               "action",
+              "blocker_owner",
+              "wake_condition",
               "message",
               "recorded_at_ms"
             ],

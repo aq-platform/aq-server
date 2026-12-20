@@ -3,8 +3,11 @@
 //! checkpoint becomes an aq-git candidate on the predecessor's admitted base;
 //! the successor gets a fresh export of that commit, never the predecessor's
 //! export. The handoff note goes on the task thread once. Until that candidate
-//! is ready the task is held with a recorded reason; the successor never falls
-//! back to the original base.
+//! is ready the task is held with a recorded reason, which names who clears it
+//! and the event that does; the successor never falls back to the original base.
+//! A predecessor that can never produce the candidate (it ended without its saved
+//! work, or the candidate's outcome is final) moves the task to the owner hold
+//! [`aq_machine_control::fresh::HANDOFF_HOLD`], which an owner fresh retry releases.
 use super::{replacement::Replacement, results::RecordedResult};
 use crate::{
     AppState,
@@ -104,6 +107,98 @@ impl NotReady {
     }
 }
 const START_OVER: &str = "If the saved work cannot be recovered, cancel this task and create a new one to start from the current source.";
+/// A hold that clears by itself names what happens if it never does.
+const IF_NEVER: &str =
+    "If the predecessor ends without it, AQ holds the task for an owner's fresh retry instead.";
+/// The exit from a hold that can never clear by itself.
+const FRESH: &str = "Retry the task with fresh=true to start a new attempt from the project's current source; the saved work is not recovered.";
+const OWNER: &str = "project owner";
+
+/// The predecessor holds no result and never will: it never started, only its launch export is
+/// retained (a lost or closed launch, whose worker cannot report any more), or an owner disposed
+/// of it, and no checkpoint upload of it is in flight.
+const ENDED_WITHOUT_RESULT: &str = "SELECT NOT EXISTS(SELECT 1 FROM profiled_result_heads r WHERE r.attempt_id=e.attempt_id)
+  AND NOT EXISTS(SELECT 1 FROM source_transfers t WHERE t.attempt_id=e.attempt_id AND t.state IN ('uploading','import_pending'))
+  AND (s.state->'stop'->>'kind'='not_started'
+    OR s.state#>>'{retention,receipt,id}' LIKE 'aq.source-export/%'
+    OR EXISTS(SELECT 1 FROM profiled_stopped_dispositions d WHERE d.attempt_id=e.attempt_id))
+  FROM execution_attempts e LEFT JOIN profiled_authority_hot h USING(attempt_id)
+  CROSS JOIN LATERAL (SELECT COALESCE(h.state,e.state) AS state) s WHERE e.attempt_id=$1";
+/// The predecessor's recorded result has no checkpoint upload that could still be confirmed:
+/// every transfer of it was rejected, or there is none.
+const SOURCE_REJECTED: &str = "SELECT EXISTS(SELECT 1 FROM profiled_result_heads WHERE attempt_id=$1)
+  AND NOT EXISTS(SELECT 1 FROM source_transfers WHERE attempt_id=$1 AND state IN ('uploading','import_pending','retained'))";
+
+async fn holds_true(
+    conn: &mut sqlx::PgConnection,
+    sql: &'static str,
+    predecessor: Uuid,
+) -> Result<bool, AppError> {
+    // A missing stop or retention field makes the predicate NULL: not proven.
+    let found: Option<Option<bool>> = sqlx::query_scalar(sql)
+        .bind(predecessor)
+        .fetch_optional(conn)
+        .await
+        .map_err(internal)?;
+    Ok(found.flatten() == Some(true))
+}
+
+/// Whether the handoff successor of `predecessor` can never get its candidate: the last
+/// recorded hold of `task` names a terminal reason
+/// ([`aq_role_settings::refusals::HANDOFF_TERMINAL_REASONS`]) that the predecessor's current
+/// facts still confirm. The replacement assessment then holds the task as
+/// [`aq_machine_control::fresh::HANDOFF_HOLD`]. A new checkpoint upload or result reopens the
+/// ordinary hold, which the next poll rechecks.
+pub async fn saved_work_unavailable(
+    conn: &mut sqlx::PgConnection,
+    task: Uuid,
+    predecessor: Uuid,
+) -> Result<bool, AppError> {
+    // task_offer_refusals arrived with migration 0134, after attempt_handoffs.
+    let version: String =
+        sqlx::query_scalar("SELECT value FROM meta WHERE key='state_format_version'")
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(internal)?;
+    if version.parse::<u32>().map_err(internal)? < 134 {
+        return Ok(false);
+    }
+    let reason: Option<String> = sqlx::query_scalar(
+        "SELECT f.refusal->>'reason' FROM attempt_handoffs h JOIN task_offer_refusals f
+           ON f.task_id=$1 AND f.refusal->>'code'='handoff_candidate_not_ready'
+          AND f.refusal->>'predecessor'=h.attempt_id::text
+         WHERE h.attempt_id=$2 AND h.candidate_oid IS NULL",
+    )
+    .bind(task)
+    .bind(predecessor)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(internal)?;
+    match reason.as_deref() {
+        Some("predecessor_ended_without_result") => {
+            holds_true(conn, ENDED_WITHOUT_RESULT, predecessor).await
+        }
+        Some("saved_source_rejected") => holds_true(conn, SOURCE_REJECTED, predecessor).await,
+        // A candidate operation's stored outcome replays unchanged.
+        Some(r) => Ok(aq_role_settings::refusals::HANDOFF_TERMINAL_REASONS.contains(&r)),
+        None => Ok(false),
+    }
+}
+
+/// An owner's fresh start ends the handoff: its hold no longer applies.
+pub(crate) async fn clear_hold_in(
+    conn: &mut sqlx::PgConnection,
+    task: Uuid,
+) -> Result<(), AppError> {
+    sqlx::query(
+        "DELETE FROM task_offer_refusals WHERE task_id=$1 AND refusal->>'code'='handoff_candidate_not_ready'",
+    )
+    .bind(task)
+    .execute(conn)
+    .await
+    .map_err(internal)?;
+    Ok(())
+}
 
 /// Record the hold for the task's work read and refuse this offer of it. The
 /// project is the recorded result's, else the predecessor's offer's.
@@ -196,13 +291,24 @@ async fn saved_source(
             .await
             .map_err(internal)?;
     let Some(report) = report else {
-        let why = NotReady::new(
-            "predecessor_result_missing",
-            "aq-worker",
-            format!(
-                "The predecessor's worker records its result with the saved checkpoint. {START_OVER}"
-            ),
-        );
+        let mut conn = pool.acquire().await.map_err(internal)?;
+        let why = if holds_true(&mut conn, ENDED_WITHOUT_RESULT, predecessor).await? {
+            NotReady::new(
+                "predecessor_ended_without_result",
+                OWNER,
+                format!(
+                    "The predecessor ended without recording a result, so its saved work cannot be recovered. {FRESH}"
+                ),
+            )
+        } else {
+            NotReady::new(
+                "predecessor_result_missing",
+                "aq-worker",
+                format!(
+                    "The predecessor's worker records its result with the saved checkpoint. {IF_NEVER}"
+                ),
+            )
+        };
         return Ok(Err((why, None)));
     };
     let mut tx = pool.begin().await.map_err(internal)?;
@@ -224,13 +330,24 @@ async fn saved_source(
         return Ok(Err((why, None)));
     }
     let Some(source) = source else {
-        let why = NotReady::new(
-            "saved_source_unconfirmed",
-            "aq-worker checkpoint upload and aq-git source retention",
-            format!(
-                "The worker uploads the saved checkpoint and AQ confirms its central retention. {START_OVER}"
-            ),
-        );
+        let mut conn = pool.acquire().await.map_err(internal)?;
+        let why = if holds_true(&mut conn, SOURCE_REJECTED, predecessor).await? {
+            NotReady::new(
+                "saved_source_rejected",
+                OWNER,
+                format!(
+                    "No checkpoint upload of the predecessor's recorded result can still be retained. {FRESH}"
+                ),
+            )
+        } else {
+            NotReady::new(
+                "saved_source_unconfirmed",
+                "aq-worker checkpoint upload and aq-git source retention",
+                format!(
+                    "The worker uploads the saved checkpoint and AQ confirms its central retention. {IF_NEVER}"
+                ),
+            )
+        };
         return Ok(Err((why, project)));
     };
     Ok(Ok(SavedSource { record, source }))
@@ -313,14 +430,16 @@ async fn ready_candidate(
         ),
         Ok(Err(_)) => NotReady::new(
             "candidate_refused",
-            "aq-git",
-            format!("Check aq-git's refusal of candidate operation {operation}. {START_OVER}"),
+            OWNER,
+            format!(
+                "aq-git refused candidate operation {operation}, whose outcome is final. {FRESH}"
+            ),
         ),
         Ok(Ok(c)) if c.state == CandidateState::Conflicted => NotReady::new(
             "candidate_conflicted",
-            "project owner",
+            OWNER,
             format!(
-                "The saved work conflicts with its admitted base{} in candidate operation {operation}. {START_OVER}",
+                "The saved work conflicts with its admitted base{} in candidate operation {operation}. {FRESH}",
                 c.conflict_step
                     .map(|step| format!(" at step {step}"))
                     .unwrap_or_default()

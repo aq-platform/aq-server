@@ -91,6 +91,13 @@ pub(crate) async fn assess_checkpoint_continuation(
     {
         return Ok(Assessment::Blocked(held));
     }
+    // X7c: a handoff successor whose candidate can never be ready is an owner hold, never a
+    // start from the original base.
+    if let Assessment::Replace(r) = &assessment
+        && super::handoff::saved_work_unavailable(conn, task, r.predecessor).await?
+    {
+        return Ok(Assessment::Blocked(aq_machine_control::fresh::HANDOFF_HOLD));
+    }
     Ok(assessment)
 }
 
@@ -470,6 +477,11 @@ async fn release_in(
             "unpublished delivery hold changed".into(),
         ));
     }
+    if fresh.is_some_and(|f| f.hold_code == aq_machine_control::fresh::HANDOFF_HOLD)
+        && !super::handoff::saved_work_unavailable(&mut tx, task, locked.predecessor).await?
+    {
+        return Err(AppError::Conflict("handoff hold changed".into()));
+    }
     if fresh.is_some_and(|f| f.hold_code == aq_machine_control::fresh::RETRY_PATCH_HOLD)
         && super::policy_retry::retry_assessment(&mut tx, task, Assessment::Replace(locked.clone()))
             .await?
@@ -542,6 +554,9 @@ async fn release_in(
         if f.hold_code == aq_machine_control::fresh::RETRY_PATCH_HOLD {
             sqlx::query("DELETE FROM task_offer_refusals WHERE task_id=$1 AND refusal->>'code'='retry_patch_exceeds_budget'")
                 .bind(task).execute(&mut *tx).await.map_err(db)?;
+        }
+        if f.hold_code == aq_machine_control::fresh::HANDOFF_HOLD {
+            super::handoff::clear_hold_in(&mut tx, task).await?;
         }
     }
     let created = if let Some(operation) = owner_operation {

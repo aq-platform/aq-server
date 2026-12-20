@@ -638,6 +638,10 @@ async fn a_handoff_successor_is_held_until_its_candidate_is_ready_then_starts_on
         "{held}"
     );
     assert!(!held["action"].as_str().unwrap().is_empty(), "{held}");
+    // X7c: the hold names who clears it and the event that does.
+    assert_eq!(held["blocker_owner"], "aq_worker", "{held}");
+    assert_eq!(held["wake_condition"], "saved_source_retained", "{held}");
+    assert_eq!(held_task(&super::holds::work(&c, task).await), None);
     let changed = held["recorded_at_ms"].as_i64().expect("the last change");
     assert!(changed > 0, "{held}");
     // Repeated reconciliation of the unchanged hold keeps it, and its last change, as it was.
@@ -683,6 +687,137 @@ async fn a_handoff_successor_is_held_until_its_candidate_is_ready_then_starts_on
     }
     assert_eq!(count(ATTEMPTS).await, 2, "exactly one successor");
     assert_eq!(count(CANDIDATES).await, 1, "one candidate operation");
+}
+
+/// The `task_held` reason of a work view's readiness, if any.
+fn held_task(readiness: &Value) -> Option<Value> {
+    (readiness["reasons"].as_array().unwrap().iter())
+        .find(|r| r["code"] == "task_held")
+        .cloned()
+}
+
+/// X7c: a predecessor whose saved work can never become the candidate (here: every checkpoint
+/// upload of its result was rejected) does not keep its successor waiting forever. The first
+/// poll records the terminal reason with the project owner and the owner's retry as its clearing
+/// event; the next poll holds the task as `handoff_saved_work_unavailable`. Nothing starts or is
+/// exported meanwhile, and never from the original base. A plain retry is refused; the owner's
+/// fresh retry starts the task fresh, exactly once, and both reasons clear.
+#[tokio::test]
+async fn a_handoff_whose_saved_work_is_gone_is_held_for_an_owner_fresh_retry() {
+    use aq_machine_control::fresh::HANDOFF_HOLD;
+    let (mut c, predecessor) = handed_off().await;
+    let pool = c.env.env.pool.clone();
+    let task = c.env.lineage.task_id;
+    let count = |sql: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(sql)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    const ATTEMPTS: &str = "SELECT count(*) FROM execution_attempts";
+    const EXPORTS: &str = "SELECT count(*) FROM profiled_source_exports";
+    const CANDIDATES: &str =
+        "SELECT count(*) FROM delivery_intents WHERE operation='candidate.create'";
+    let rejected = sqlx::query("UPDATE source_transfers SET state='rejected' WHERE attempt_id=$1")
+        .bind(predecessor)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rejected.rows_affected(), 1);
+    let exports = count(EXPORTS).await;
+    refused_poll(&c).await;
+    let readiness = super::holds::work(&c, task).await;
+    assert_eq!(readiness["state"], "held", "{readiness}");
+    let held = (readiness["reasons"].as_array().unwrap().iter())
+        .find(|r| r["code"] == "handoff_candidate_not_ready")
+        .cloned()
+        .unwrap_or_else(|| panic!("{readiness}"));
+    assert_eq!(held["reason"], "saved_source_rejected", "{held}");
+    assert_eq!(held["blocker_owner"], "project_owner", "{held}");
+    assert_eq!(held["wake_condition"], "owner_retry_authorized", "{held}");
+    assert!(
+        held["action"].as_str().unwrap().contains("fresh=true"),
+        "{held}"
+    );
+    let mut conn = pool.acquire().await.unwrap();
+    assert!(
+        handoff::saved_work_unavailable(&mut conn, task, predecessor)
+            .await
+            .unwrap()
+    );
+    drop(conn);
+
+    // The next poll moves the task to the named owner hold, recorded once.
+    refused_poll(&c).await;
+    let readiness = super::holds::work(&c, task).await;
+    assert_eq!(readiness["state"], "held", "{readiness}");
+    let hold = held_task(&readiness).unwrap_or_else(|| panic!("{readiness}"));
+    assert_eq!(hold["hold_reason"], HANDOFF_HOLD, "{hold}");
+    assert_eq!(hold["blocker_owner"], "project_owner", "{hold}");
+    assert_eq!(hold["wake_condition"], "owner_retry_authorized", "{hold}");
+    assert!(
+        hold["message"].as_str().unwrap().contains("fresh=true"),
+        "{hold}"
+    );
+    let rows = super::holds::hold_rows(&c, task).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].0, HANDOFF_HOLD);
+    refused_poll(&c).await;
+    assert_eq!(super::holds::hold_rows(&c, task).await.len(), 1);
+    assert_eq!(count(ATTEMPTS).await, 1, "no attempt is spent");
+    assert_eq!(
+        count(EXPORTS).await,
+        exports,
+        "nothing from the original base"
+    );
+    assert_eq!(count(CANDIDATES).await, 0);
+
+    // A plain retry cannot release it; the owner's fresh retry does.
+    super::holds::owner_actions(&mut c).await;
+    let (status, body) = super::holds::retry_with(&c, Uuid::new_v4(), None, false).await;
+    assert_eq!(status, 422, "{body}");
+    assert_eq!(body["code"], HANDOFF_HOLD, "{body}");
+    assert!(
+        body["message"].as_str().unwrap().contains("fresh=true"),
+        "{body}"
+    );
+    let (status, body) =
+        super::holds::retry_with(&c, Uuid::new_v4(), Some("start over"), true).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["data"]["disposition"], "confirmed", "{body}");
+    let fresh: (i64, i64) = sqlx::query_as(
+        "SELECT count(*),count(*) FILTER (WHERE hold_code=$2) FROM task_fresh_starts WHERE task_id=$1",
+    )
+    .bind(task)
+    .bind(HANDOFF_HOLD)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(fresh.0, fresh.1);
+    assert!(fresh.0 > 0, "the fresh start is recorded");
+    let refusals: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM task_offer_refusals WHERE task_id=$1")
+            .bind(task)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(refusals, 0, "the handoff hold is cleared");
+    let (status, body) = native_offer::poll_offered(&c).await;
+    assert_eq!(status, 200, "{body}");
+    let next = sole_offer(&body).offered.offer.binding.attempt_id;
+    assert_ne!(next, predecessor);
+    let (_, request) = export_of(&c, next).await;
+    assert_ne!(request["base"]["hex"], HANDOFF_CANDIDATE, "{request}");
+    assert_ne!(
+        request["source_retention_handle"],
+        json!(handoff::candidate_operation(predecessor))
+    );
+    assert_eq!(held_task(&super::holds::work(&c, task).await), None);
+    assert_eq!(count(ATTEMPTS).await, 2, "exactly one fresh attempt");
+    assert_eq!(count(CANDIDATES).await, 0);
 }
 
 async fn workspace_poll(c: &Case) -> Value {

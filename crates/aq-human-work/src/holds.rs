@@ -204,6 +204,12 @@ pub fn task_hold(attempt_id: Uuid, status: &str, code: &str, phrase: &str) -> Va
         reason["message"] = json!(format!(
             "{message} The project owner can authorize a retry."
         ));
+    } else if code == aq_machine_control::fresh::HANDOFF_HOLD {
+        reason["blocker_owner"] = json!("project_owner");
+        reason["wake_condition"] = json!("owner_retry_authorized");
+        reason["message"] = json!(format!(
+            "{message} The project owner can retry it with fresh=true; its next attempt then starts from the project's current source."
+        ));
     }
     reason
 }
