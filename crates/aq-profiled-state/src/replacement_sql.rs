@@ -408,7 +408,34 @@ async fn inspect_replacement(
     {
         view["slot_recovery_candidate"] = candidate;
     }
+    if let Some(settled) = stopped_settlement(conn, attempt).await? {
+        view["stopped_settlement"] = settled;
+    }
     Ok(Some(view))
+}
+
+/// State format that records the server's settlement of a stopped attempt
+/// without a result (`stopped_attempt_settlements`).
+pub const STOPPED_SETTLEMENT_FORMAT: u32 = 337;
+
+/// How the server settled a stopped attempt that reported no result: its
+/// trigger, the effects and source dispositions and their evidence.
+pub async fn stopped_settlement(
+    conn: &mut sqlx::PgConnection,
+    attempt: uuid::Uuid,
+) -> Result<Option<serde_json::Value>, aq_machine_control::Error> {
+    if format(conn).await? < STOPPED_SETTLEMENT_FORMAT {
+        return Ok(None);
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT jsonb_build_object('trigger',trigger,'effects_disposition',effects_disposition,
+            'source_disposition',source_disposition,'evidence',evidence,
+            'recorded_at_ms',recorded_at_ms,'updated_at_ms',updated_at_ms)
+         FROM stopped_attempt_settlements WHERE attempt_id=$1",
+    )
+    .bind(attempt)
+    .fetch_optional(conn)
+    .await?)
 }
 
 async fn slot_recovery_candidate(

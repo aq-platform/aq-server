@@ -4,6 +4,7 @@ use super::*;
 use aq_machine_control::{allocation, slot_availability};
 use sqlx::{PgConnection, types::Json as DbJson};
 
+mod freed;
 mod report;
 pub(super) mod restart;
 pub(super) use report::Report;
@@ -278,17 +279,24 @@ impl Job {
                  WHERE a.attempt_id=$1",
             )
             .bind(self.target.expected_attempt_id)
-            .fetch_one(conn)
+            .fetch_one(&mut *conn)
             .await?;
             visible_result["compute_settlement"] =
                 json!({"released": released, "blockers": blockers});
         }
-        Ok(json!({
+        let mut shown = json!({
             "operation_id":self.operation_id, "target":self.target, "project_id":self.project_id,
             "status":status, "reason":reason, "result":visible_result,
             "requested_at_ms":self.requested_at, "expires_at_ms":self.expires_at,
             "received_at_ms":self.received_at,
-        }))
+        });
+        // A freed slot cannot be diagnosed; name the attempt's last evidence
+        // and its next action instead of the bare reason.
+        if reason == Some("slot_not_reported_held") && self.project_id.is_some() {
+            shown["attempt_evidence"] =
+                freed::evidence(conn, &self.target, self.operation_id).await?;
+        }
+        Ok(shown)
     }
 }
 
