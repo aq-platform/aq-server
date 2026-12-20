@@ -1,5 +1,14 @@
 //! Node-outbound relay. Correlation IDs do not authorize effects; each enclosed
 //! receipt/fence/capture is checked against the encrypted canonical ledger.
+/// SQL over `terminal_sessions s`: the node serves the terminal from its current
+/// boot, which launched it or re-adopted its attempt (WS2).
+macro_rules! served {
+    () => {
+        "(s.boot_id=(SELECT (e.state->'identity'->>'boot_id')::uuid FROM execution_nodes e WHERE e.node_id=s.node_id) \
+         OR EXISTS(SELECT 1 FROM slot_readoptions r JOIN execution_nodes e USING(node_id) \
+         WHERE r.attempt_id=s.attempt_id AND e.state->'identity'->>'boot_id'=r.boot_id::text))"
+    };
+}
 mod dispatch;
 use dispatch::dispatch_next;
 mod outbox;
@@ -67,10 +76,59 @@ pub(super) async fn peer_rows(
     .fetch_optional(&mut **tx)
     .await
     .map_err(|_| AppError::Internal)?;
-    if current != Some(*boot_id) {
+    if current != Some(*boot_id) && !readopted_peer(tx, node.id(), *boot_id).await? {
         return Err(AppError::Conflict("stale terminal peer boot".into()));
     }
     Ok(())
+}
+/// WS2: the host of a re-adopted attempt relays as its launch boot, which is
+/// current only for the attempts the node's current boot re-adopted.
+async fn readopted_peer(
+    tx: &mut Transaction<'_, Postgres>,
+    node: Uuid,
+    boot: Uuid,
+) -> Result<bool> {
+    sqlx::query_scalar(concat!(
+        "SELECT EXISTS(SELECT 1 FROM terminal_sessions s WHERE s.node_id=$1 AND s.boot_id=$2 AND ",
+        served!(),
+        ")"
+    ))
+    .bind(node)
+    .bind(boot)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|_| AppError::Internal)
+}
+/// A terminal of an older boot is reachable only while the node's current boot
+/// re-adopted its attempt.
+pub(super) async fn require_served(
+    tx: &mut Transaction<'_, Postgres>,
+    node: Uuid,
+    t: &TerminalIdentity,
+) -> Result<()> {
+    let aq_session_protocol::SessionIdentity::Remote {
+        boot_id,
+        attempt_id,
+        ..
+    } = &t.session
+    else {
+        return Ok(());
+    };
+    let current: Option<Uuid> = sqlx::query_scalar(
+        "SELECT (state->'identity'->>'boot_id')::uuid FROM execution_nodes WHERE node_id=$1",
+    )
+    .bind(node)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|_| AppError::Internal)?;
+    if current == Some(*boot_id) {
+        return Ok(());
+    }
+    aq_machine_control::readoption::boot(tx, node, *attempt_id)
+        .await
+        .map_err(|_| AppError::Internal)?
+        .map(drop)
+        .ok_or_else(|| AppError::Conflict("stale terminal peer boot".into()))
 }
 /// A poll cursor is only a transport watermark for replayable outbox entries.
 /// Claimed input is excluded regardless of cursor, including a lost HTTP response.
@@ -89,7 +147,7 @@ pub async fn poll(
     if r.hold_ms > 0 {
         let mut tx = super::persistence::begin(&state).await?;
         peer_rows(&mut tx, node, &r.peer, Rows::Lock).await?;
-        let work:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM terminal_subscriptions w JOIN terminal_sessions s ON s.terminal_id=w.terminal_id WHERE w.node_id=$1 AND s.boot_id=$3 AND ($4::uuid IS NULL OR s.attempt_id=$4) AND w.expires_at_ms>$2) OR EXISTS(SELECT 1 FROM terminal_outbox o JOIN terminal_sessions s ON s.terminal_id=o.terminal_id WHERE s.node_id=$1 AND s.boot_id=$3 AND ($4::uuid IS NULL OR s.attempt_id=$4) AND o.kind='fence' AND o.controller_generation=s.controller_generation AND(o.expires_at_ms>$2 OR(o.expires_at_ms IS NULL AND NOT o.acknowledged)))").bind(node.id()).bind(dbtime(now(&state))?).bind(remote_boot(&r.peer)?).bind(node.permitted_attempt()).fetch_one(&mut *tx).await.map_err(|_|AppError::Internal)?;
+        let work:bool=sqlx::query_scalar(concat!("SELECT EXISTS(SELECT 1 FROM terminal_subscriptions w JOIN terminal_sessions s ON s.terminal_id=w.terminal_id WHERE w.node_id=$1 AND s.boot_id=$3 AND ",served!()," AND ($4::uuid IS NULL OR s.attempt_id=$4) AND w.expires_at_ms>$2) OR EXISTS(SELECT 1 FROM terminal_outbox o JOIN terminal_sessions s ON s.terminal_id=o.terminal_id WHERE s.node_id=$1 AND s.boot_id=$3 AND ",served!()," AND ($4::uuid IS NULL OR s.attempt_id=$4) AND o.kind='fence' AND o.controller_generation=s.controller_generation AND(o.expires_at_ms>$2 OR(o.expires_at_ms IS NULL AND NOT o.acknowledged)))")).bind(node.id()).bind(dbtime(now(&state))?).bind(remote_boot(&r.peer)?).bind(node.permitted_attempt()).fetch_one(&mut *tx).await.map_err(|_|AppError::Internal)?;
         tx.commit().await.map_err(|_| AppError::Internal)?;
         if !work {
             return Err(AppError::Conflict(

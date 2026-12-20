@@ -9,10 +9,6 @@ pub struct Action {
     pub request: &'static str,
 }
 
-pub fn inspect_handoff(status: &str) -> bool {
-    matches!(status, "receipt_still_missing" | "digest_mismatch")
-}
-
 pub fn action(blocker: &str, delivery: bool) -> Option<Action> {
     let (owner, name, request) = match blocker {
         "replacement_effects_unreconciled" | "failed_checkpoint_effects_outstanding"
@@ -37,11 +33,6 @@ pub fn action(blocker: &str, delivery: bool) -> Option<Action> {
             "review_project_revision",
             "Check the current project binding against the original source and delivery evidence. Reconcile existing work first. A fresh start requires an explicit decision under the new binding. Never reuse old approval.",
         ),
-        "missed_source_handoff" => (
-            "project_supervisor",
-            "inspect_source_handoff",
-            "Check worker.receipt_recovery.show for the exact assignment. If recovery completed (including already_complete) or refused with digest_mismatch, read attempt.source_handoff.show now. Compare the current report, digests and Git heads. A completed recovery can still lack a receipt for unchanged work. Resolve verified source with attempt.source_handoff.dispose only when authorized and eligible. It can release the claim. Use no_changes for verified unchanged work or retained_source for a verified retained head after digest_mismatch. Otherwise recover the missing evidence. Preserve the branch, report and any pending owner decision. This notice does not authorize retry or abandonment.",
-        ),
         "source_unavailable" => (
             "project_supervisor",
             "inspect_unavailable_source",
@@ -55,7 +46,7 @@ pub fn action(blocker: &str, delivery: bool) -> Option<Action> {
         "replacement_source_retention_unknown" => (
             "aq_worker",
             "verify_retained_source",
-            "Ask the worker to locate the original retained workspace and verify its source receipt.",
+            "AQ reads the task branch in aq-git again on each pass to settle its source custody. Check that aq-git is reachable and the attempt's git grant names the branch.",
         ),
         "replacement_lineage_history_unknown" => (
             "aq_operator",
@@ -107,7 +98,6 @@ mod tests {
         assert_eq!(policy.name, "review_delivery_policy");
         assert!(policy.request.contains("task.retry"));
         for blocker in [
-            "missed_source_handoff",
             "replacement_effects_unreconciled",
             "replacement_delivery_effects_pending",
         ] {

@@ -65,6 +65,9 @@ pub struct CheckRequest<'a> {
     owner_id: Option<u64>,
     moved_detail: Option<&'static str>,
     unavailable: Option<&'static str>,
+    /// A task agent's check run (P34): only the checks decide; a head behind
+    /// the base is no reason to wait or refresh.
+    checks_only: bool,
 }
 impl<'a> CheckRequest<'a> {
     pub fn new(number: u64, required: Option<&'a [String]>, log_bytes: u64) -> Self {
@@ -80,7 +83,12 @@ impl<'a> CheckRequest<'a> {
             owner_id: None,
             moved_detail: None,
             unavailable: None,
+            checks_only: false,
         }
+    }
+    pub(super) fn checks_only(mut self, checks_only: bool) -> Self {
+        self.checks_only = checks_only;
+        self
     }
     pub(super) fn for_head(mut self, head: Option<&'a str>, frozen_target: bool) -> Self {
         self.expected_head = head;
@@ -116,6 +124,7 @@ impl<'a> CheckRequest<'a> {
                 seen.mergeable = "conflicting";
                 Break(Some(Completion::new("conflict", json!({}))))
             }
+            Mergeability::Behind if self.checks_only => Continue(()),
             Mergeability::Behind if !self.repair_behind => Break(None),
             _ => Continue(()),
         }
@@ -541,6 +550,7 @@ impl Delivery {
         if checks.state == ChecksState::Passed
             && pr.state == PullRequestState::Open
             && !checks.merge_queue
+            && !request.checks_only
         {
             match pr.mergeability {
                 // A check may verify an external descendant for reporting.

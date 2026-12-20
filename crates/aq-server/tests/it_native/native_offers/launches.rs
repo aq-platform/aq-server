@@ -780,3 +780,39 @@ async fn control_pins_no_qualification_and_no_measurement_route_exists() {
     assert_eq!(status, 404);
     offered(&c).await;
 }
+
+/// WS2: the execution profile's `worker_absence_ms` reaches the worker in the
+/// offer manifest's resources, beside `memory_bytes`; 0 or absent, the manifest
+/// omits it (until the grant deadline).
+#[tokio::test]
+async fn the_offer_manifest_carries_the_profiles_worker_absence() {
+    let c = setup().await;
+    roles::save(
+        &c.env.env.pool,
+        c.env.actor,
+        Kind::Execution,
+        "sandbox",
+        &format!("{}- worker_absence_ms: 900000\n", roles::execution(8192)),
+    )
+    .await;
+    let native = offered(&c).await;
+    let resources = &native.offered.offer.manifest.resources;
+    assert_eq!(resources.worker_absence_ms, Some(900_000));
+    let wire = serde_json::to_value(&native.offered.offer.manifest).unwrap();
+    assert_eq!(wire["resources"]["worker_absence_ms"], 900_000);
+}
+
+#[tokio::test]
+async fn an_offer_without_a_worker_absence_omits_it() {
+    let c = setup().await;
+    let native = offered(&c).await;
+    assert_eq!(
+        native.offered.offer.manifest.resources.worker_absence_ms,
+        None
+    );
+    let wire = serde_json::to_value(&native.offered.offer.manifest).unwrap();
+    assert!(
+        wire["resources"].get("worker_absence_ms").is_none(),
+        "{wire}"
+    );
+}

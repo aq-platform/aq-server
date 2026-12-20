@@ -4,6 +4,7 @@ mod commands;
 pub(crate) mod comments;
 mod cross_project;
 pub(crate) mod milestones;
+pub(crate) mod pause;
 use aq_human_work::graph_page::{self as cursor, Page};
 pub(crate) use commands::action::TaskCreate;
 pub(crate) mod enqueue;

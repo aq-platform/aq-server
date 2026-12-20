@@ -83,6 +83,7 @@ fn reports<S: Host<E>, E: IntoResponse + Send + 'static>(projects: &ProjectConfi
             post(complete::<S, E>).layer(DefaultBodyLimit::disable()),
         )
         .layer(Extension(builders))
+        .merge(crate::qualify::routes::<S, E>())
 }
 type Builders = Arc<[Uuid]>;
 

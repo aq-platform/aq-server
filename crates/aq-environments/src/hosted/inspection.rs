@@ -1,17 +1,18 @@
 //! Per-node evidence for a hosted Git and PostgreSQL workspace, as the task
 //! admission inspection reports it. Each component names its own exclusion or
 //! the evidence that is unavailable, with the node, its boot and the
-//! observation times, so an unqualified node is visibly not admitted.
+//! observation times, so a node lacking one is visibly not admitted.
 //!
-//! The components follow the offer path's own checks: the node's qualified
-//! boot (the operator's multi-UID rootless qualification), the DockerLocal
+//! The components follow the offer path's own checks: the DockerLocal
 //! runtime with container confinement and workspace bind paths advertised by
 //! the node's latest poll on that boot, and the admitted PostgreSQL 17
 //! template ready on that boot.
 //!
 //! Admission does not reserve a slot. Each node also reports the slots its
-//! latest polls on that boot advertised, so a qualified node with no idle
-//! slot is visible next to its admission.
+//! latest polls on that boot advertised, so an admitted node with no idle
+//! slot is visible next to its admission. Whether the node passed the
+//! project's `sandbox_check` is the offer path's own decision
+//! (`node_not_qualified`), not a component here.
 use super::{Catalog, PgPool, Uuid, WorkerScope, hosted_template_ready};
 use aq_machine_control::worker_runtime;
 use serde::Serialize;
@@ -65,9 +66,6 @@ pub struct NodeEvidence {
     /// The boot of the node's latest inventory report.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub boot_id: Option<Uuid>,
-    /// The boot the operator qualified for hosted workspaces.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub qualified_boot_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inventory_observed_at_ms: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -132,7 +130,6 @@ pub async fn inspect(
         if !scope.binding.eligible_node(scope.projects, node) {
             continue;
         }
-        let qualified = scope.projects.hosted_git_postgres_nodes.get(&node).copied();
         let fresh = matches!((observed, expires), (Some(o), Some(e)) if o <= now_ms && now_ms < e);
         let held = aq_machine_control::offer_hold(&mut db, node)
             .await
@@ -148,14 +145,6 @@ pub async fn inspect(
             Some(_) if !online => Component::not("inventory", Unavailable, "node_offline"),
             Some(_) if held => Component::not("inventory", Excluded, "node_offer_hold"),
             Some(_) => Component::ready("inventory", observed),
-        };
-        let qualification = match (qualified, boot) {
-            (None, _) => Component::not("qualified_boot", Excluded, "node_not_qualified"),
-            (Some(_), None) => Component::not("qualified_boot", Unavailable, "boot_unknown"),
-            (Some(q), Some(b)) if q != b => {
-                Component::not("qualified_boot", Excluded, "qualified_boot_differs")
-            }
-            (Some(_), Some(_)) => Component::ready("qualified_boot", None),
         };
         let runtime = worker_runtime::recall(node).filter(|r| Some(r.boot) == boot);
         let docker = match runtime {
@@ -194,7 +183,7 @@ pub async fn inspect(
             harnesses.as_ref(),
         )
         .await?;
-        let components = vec![inventory, qualification, docker, template];
+        let components = vec![inventory, docker, template];
         let polls: Vec<_> = worker_runtime::slot_polls(node)
             .into_iter()
             .filter(|p| Some(p.boot) == boot && p.observed_at_ms >= online_after)
@@ -204,7 +193,6 @@ pub async fn inspect(
             slots_observed_at_ms: polls.iter().map(|p| p.observed_at_ms).max(),
             node_id: node,
             boot_id: boot,
-            qualified_boot_id: qualified,
             inventory_observed_at_ms: observed,
             inventory_expires_at_ms: expires,
             fresh,

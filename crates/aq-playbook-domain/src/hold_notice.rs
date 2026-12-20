@@ -23,7 +23,7 @@ pub fn actionable(reason: &str) -> bool {
 
 /// The commands a supervisor can answer a hold with. Names only: each
 /// command's own contract is in the command registry.
-pub const COMMANDS: &str = "Own resolution of this hold. Check task.work and task.history, take the next authorized action and verify progress. For an active investigation of an expiring hold, use task.hold.extend once with the attempt ID, reason and next_action. Read the deadline in task.work. For a lasting fix, reuse or create an active repair with task.create and link real prerequisites with task.dependency.add. Use task.dependency.add with \"resume_held\": true only for eligible, authorized overrides. Verify any required task.retry and actual pickup. Other options when authorized include task.edit, task.cancel and attempt.abandon. Use supervisor.escalate only for a specific decision outside your authority.";
+pub const COMMANDS: &str = "Own resolution of this hold. Check task.work and task.history, take the next authorized action and verify progress. A delivery hold has no deadline: delivery decides again when its pull request, checks, task text, dependencies, grants, comments or answers change, or on task.retry. For a lasting fix, reuse or create an active repair with task.create and link real prerequisites with task.dependency.add. Use task.dependency.add with \"resume_held\": true only for eligible, authorized overrides. Verify any required task.retry and actual pickup. Other options when authorized include task.edit, task.cancel and attempt.abandon. Use supervisor.escalate only for a specific decision outside your authority.";
 
 /// One attempt of the task, newest first, as a line of the notice.
 fn attempt_line((attempt, outcome, stopped, holds): (Uuid, Option<String>, bool, bool)) -> String {
@@ -160,7 +160,6 @@ mod tests {
         for name in [
             "task.work",
             "task.history",
-            "task.hold.extend",
             "task.retry",
             "task.create",
             "task.dependency.add with \"resume_held\": true",

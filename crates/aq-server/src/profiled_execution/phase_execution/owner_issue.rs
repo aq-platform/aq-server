@@ -76,7 +76,7 @@ async fn issue_prepared_grant(
     {
         return Err(refused());
     }
-    if aq_machine_control::holds::owner_gate(&mut tx, after.input.spec.task.task_id)
+    if aq_machine_control::holds::gate(&mut tx, after.input.spec.task.task_id)
         .await
         .map_err(crate::machine_api::mapped)?
         .is_some()
