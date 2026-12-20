@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "source_repository": "aq-playbooks",
-  "source_revision": "b1beecf9ce451321780f37f34694d78ec03c85a5",
-  "publication_profile": "Exact AQ host catalog 2.13.0 data bundle (contracts/aq-host-2.13.0 of aq-playbooks, branch sr/p21-catalog). The delivery lineage of 2.9.0 with the server's branch.renumber_migrations (its 2.10.0) and milestone fact (its work.read 2.12.0); work.read 2.13.0 adds stated_outcome, agent_turns, input_revision, attempt_input_revision and pending_question, work.return 2.13.0 adds the reason new_input and work.hold 2.13.0 takes any reason code; supersedes 2.10.0.",
+  "source_revision": "2779457e3540c0d41d72f648fcd5036ec5e367a5",
+  "publication_profile": "Exact AQ host catalog 2.13.0 data bundle (contracts/aq-host-2.13.0 of aq-playbooks main). The delivery lineage of 2.9.0 with the server's branch.renumber_migrations (its 2.10.0) and milestone fact (its work.read 2.12.0); work.read 2.13.0 adds stated_outcome, agent_turns, input_revision, attempt_input_revision and pending_question, work.return 2.13.0 adds the reason new_input and work.hold 2.13.0 takes any reason code; supersedes 2.10.0.",
   "catalog_version": "2.13.0",
   "catalog_fingerprint": "sha256:897432d966f24a1ce5df892b476226d347b67dfc07227ec61964aa1009d5e459",
   "vendor_root": "vendor/aq-host-catalog-2.13.0",
