@@ -14,10 +14,7 @@ async fn diagnostics(worker: &Router, credential: &str, body: Value) -> (StatusC
                 .header("authorization", format!("Bearer {credential}"))
                 .header("content-type", "application/json")
                 .header("X-AQ-Receiver-Version", "2")
-                .header(
-                    "X-AQ-Receiver-Features",
-                    "held_slot_diagnosis_v1,receipt_recovery_v1",
-                )
+                .header("X-AQ-Receiver-Features", "held_slot_diagnosis_v1")
                 .body(Body::from(body.to_string()))
                 .unwrap(),
         )
@@ -244,25 +241,7 @@ async fn available_diagnosis_releases_only_the_exact_stopped_claim_after_both_ga
     let observed = show(stop_id).await;
     let evidence = &observed["result"]["diagnosis"]["available_slot"];
     assert_eq!(evidence["state"], "stopped");
-    let (status, replay) = post(json!({})).await;
-    assert_eq!(status, StatusCode::OK, "{replay}");
-    assert_eq!(replay["kind"], "receipt_recovery_v1");
-    for key in [
-        "boot_id",
-        "node_id",
-        "slot",
-        "expected_attempt_id",
-        "expected_generation",
-    ] {
-        assert_eq!(replay[key], auto[key]);
-    }
-    assert_eq!(post(json!({})).await.1, replay);
-    let refused = json!({"operation_id":replay["operation_id"],"report":{"ok":false,"phase":"receipt_recovery",
-        "details":{"status":"release_held","refusal":null,
-        "replayed":{"stopped":false,"result":false,"outbox_kinds":[]},"release":{"state":"none","at_ms":null},
-        "handoff":{"state":"none","report_id":null},"inventory_contract":"receipt-inventory-v2"}}});
-    let (status, response) = post(refused).await;
-    assert_eq!(status, StatusCode::OK, "{response}");
+    // Receipt recovery is gone (P56): nothing is replayed after the stop proof.
     assert!(post(json!({})).await.1["operation_id"].is_null());
     assert_eq!(evidence["slot_reused"], true);
     assert!(evidence.get("reused_by_attempt_id").is_none());

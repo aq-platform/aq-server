@@ -87,9 +87,10 @@ pub(super) async fn record_locked(
     {
         return Err(conflict());
     }
-    // Receipt recovery wins over source loss. This also inspects the complete
-    // original effect ledger, even for a cancellation with no delivery verdict.
-    let facts = settlement::refresh_stopped_facts_locked(tx, &r).await?;
+    // Retained source (the task branch in aq-git) wins over source loss. This
+    // also inspects the complete original effect ledger, even for a
+    // cancellation with no delivery verdict.
+    let facts = settlement::refresh_stopped_facts_locked(state, tx, &r).await?;
     if facts.source_retained || !facts.effects_quiescent {
         return Err(conflict());
     }
@@ -141,7 +142,7 @@ pub(super) async fn record_locked(
 
 /// A typed interruption on the authenticated, exact stopped receipt (the
 /// candidate query's `guardian_failure`). Claims and tool text do not establish this.
-fn node_interrupted(report: &aq_admission::transport::ResultReport) -> bool {
+pub(crate) fn node_interrupted(report: &aq_admission::transport::ResultReport) -> bool {
     use aq_admission::transport::{ProcessOutcome, StopReason};
     matches!(report.outcome, ProcessOutcome::Failed)
         && matches!(report.stop.reason, StopReason::GuardianFailure)

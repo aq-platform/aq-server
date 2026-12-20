@@ -47,6 +47,7 @@ pub fn gate_code(code: &str) -> Option<&'static str> {
         [
             STALL,
             PAUSED,
+            SOURCE_PUSH_OWED,
             "delivery_result_held",
             "owner_question_pending",
         ]
@@ -58,6 +59,9 @@ const STALL: &str = "stall_quarantined";
 const NEVER_GRANTED: &str = "never_granted_retry_bound_exhausted";
 /// The hold `task.pause` records; only `task.resume` ends it.
 pub const PAUSED: &str = "paused";
+/// A stopped attempt reported changes, but its task branch in aq-git is still at the grant's
+/// lease. It ends when the branch moves ([`push_arrived`]).
+pub const SOURCE_PUSH_OWED: &str = "source_push_owed";
 
 /// First `state_format_version` with `task_holds` and `successor_skips`.
 pub const HOLDS_FORMAT: u32 = 106;
@@ -110,6 +114,9 @@ pub fn phrase(code: &str) -> String {
         "replacement_predecessor_not_failed" => "its last attempt has not failed",
         "task_already_settled_accepted" => "its result is already accepted",
         "stall_quarantined" => "the stall ladder quarantined it",
+        SOURCE_PUSH_OWED => {
+            "its last attempt reported changes that are not on its task branch in aq-git yet"
+        }
         "paused" => "it is paused",
         "lost_attempt_release_not_admitted" => "the retry of its lost attempt was not admitted",
         "handoff_successor_stuck" => {
@@ -388,6 +395,7 @@ fn stuck(code: &str) -> bool {
 pub fn comment_body(code: &str) -> String {
     let next = match (stuck(code), setting_of(code)) {
         _ if INPUT_HOLDS.contains(&code) => format!("It is offered again when {}. {}", INPUT_WORDS, "An owner retry with an explicit reason also releases the quarantine once safe replacement is possible."),
+        _ if code == SOURCE_PUSH_OWED => "It is offered again when its task branch moves (the owed push arrives). A supervisor's remedy: retry the task to re-run it from its last pushed head.".into(),
         _ if code == NEVER_GRANTED => format!("It is offered again when a node's boot or worker build changes, or when {}. An owner retry also releases it.", INPUT_WORDS),
         (true, _) => "AQ keeps offering it; an owner can retire the task.".into(),
         (_, Some(setting)) => format!("It is offered again when Setting {setting} changes, or after an owner retry, which starts its budget again."),
@@ -427,6 +435,18 @@ fn setting_of(code: &str) -> Option<&'static str> {
 async fn ends_on(conn: &mut PgConnection, task: Uuid, code: &str) -> Result<Value, Error> {
     Ok(if code == PAUSED {
         json!({"on":"command","command":"task.resume"})
+    } else if code == SOURCE_PUSH_OWED {
+        sqlx::query_scalar(
+            "SELECT jsonb_build_object('on','ref_moved','ref',g.task_ref,'from',g.lease) \
+             FROM delivery_git_grants g JOIN execution_attempts a USING(attempt_id) \
+             WHERE a.task_id=$1 AND a.holds_task",
+        )
+        .bind(task)
+        .fetch_optional(conn)
+        .await?
+        .ok_or(Error::Invalid(
+            "a push-owed hold needs its attempt's git grant",
+        ))?
     } else if INPUT_HOLDS.contains(&code) {
         json!({"on":"input","input":input_fingerprint(conn, task).await?,"graph_version":null})
     } else if code == NEVER_GRANTED {
@@ -450,6 +470,11 @@ pub fn ends_on_words(ends_on: &Value) -> String {
         Some("fleet_or_input") => format!(
             "a node's boot or worker build changes, or {}",
             INPUT_WORDS.replace("changes:", "changes (")
+        ),
+        Some("ref_moved") => format!(
+            "its task branch {} moves from {}",
+            ends_on["ref"].as_str().unwrap_or("of the task"),
+            ends_on["from"].as_str().unwrap_or("absent")
         ),
         Some("command") => {
             return format!(
@@ -623,6 +648,99 @@ pub async fn recheck(
         .inspect_err(|e| tracing::warn!(%task, error = ?e, "task hold not rechecked"))
         .ok()
         .flatten()
+}
+
+/// Holds `task` with [`SOURCE_PUSH_OWED`] for its stopped `attempt` and names it in its system
+/// comment, in the caller's transaction. Like [`note`], nothing when a hold is already current.
+pub async fn push_owed(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    (project, task, attempt): (Uuid, Uuid, Uuid),
+    now: DateTime<Utc>,
+) -> Result<bool, Error> {
+    let seen = attempts_in(tx, task).await?;
+    let d = Decision {
+        project,
+        task,
+        reason: SOURCE_PUSH_OWED,
+        seen,
+        attempt: Some(attempt),
+    };
+    let Some(noted) = note(tx, &d, None, now).await? else {
+        return Ok(false);
+    };
+    comment_in(tx, (project, task), noted.comment_id, &noted.body, now).await?;
+    sqlx::query("UPDATE task_holds SET commented=TRUE WHERE comment_id=$1")
+        .bind(noted.comment_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(noted.new)
+}
+
+/// Ends `task`'s [`SOURCE_PUSH_OWED`] hold, in the caller's transaction: its branch moved.
+pub async fn push_arrived(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    at: (Uuid, Uuid),
+    now: DateTime<Utc>,
+) -> Result<bool, Error> {
+    end_push_owed(tx, at, now, "its task branch moved").await
+}
+
+/// Ends `task`'s [`SOURCE_PUSH_OWED`] hold, in the caller's transaction: a retry gave up the
+/// owed push and re-runs the task from its last pushed head.
+pub async fn push_given_up(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    at: (Uuid, Uuid),
+    now: DateTime<Utc>,
+) -> Result<bool, Error> {
+    end_push_owed(tx, at, now, "a retry re-runs it from its last pushed head").await
+}
+
+async fn end_push_owed(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    (project, task): (Uuid, Uuid),
+    now: DateTime<Utc>,
+    because: &str,
+) -> Result<bool, Error> {
+    let ended: Option<Uuid> = sqlx::query_scalar(
+        "UPDATE task_holds SET cleared_at=$3,cleared_by='ended' \
+         WHERE task_id=$1 AND reason=$2 AND cleared_at IS NULL RETURNING comment_id",
+    )
+    .bind(task)
+    .bind(SOURCE_PUSH_OWED)
+    .bind(now)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some(comment) = ended else {
+        return Ok(false);
+    };
+    let body = format!(
+        "AQ: this task's hold ended: {} (hold reason: {SOURCE_PUSH_OWED}), because {because}.",
+        phrase(SOURCE_PUSH_OWED)
+    );
+    let id = Uuid::new_v5(&task, format!("aq.hold-ended/{comment}").as_bytes());
+    comment_in(tx, (project, task), id, &body, now).await?;
+    tracing::info!(%task, reason = SOURCE_PUSH_OWED, "task hold ended by itself");
+    Ok(true)
+}
+
+async fn comment_in(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    (project_id, task_id): (Uuid, Uuid),
+    id: Uuid,
+    body: &str,
+    now: DateTime<Utc>,
+) -> Result<(), Error> {
+    let thread = aq_task_comments::Thread {
+        project_id,
+        task_id,
+    };
+    let author = aq_task_comments::Author::System {
+        component: "aq.swarm".into(),
+    };
+    match aq_task_comments::add_in_tx(tx, id, thread, &author, body, now).await {
+        Ok(_) | Err(aq_task_comments::Error::IdConflict) => Ok(()),
+        Err(_) => Err(Error::Invalid("task hold comment")),
+    }
 }
 
 /// Records `task.pause`: hold `paused`, which only `task.resume` ends, superseding any current
@@ -1466,7 +1584,12 @@ mod tests {
             "Ends only on task.resume."
         );
         assert!(words(json!({"on":"new_attempt"})).contains("new attempt"));
+        assert_eq!(
+            words(json!({"on":"ref_moved","ref":"refs/heads/aq/t","from":"ab"})),
+            "Ends by itself when its task branch refs/heads/aq/t moves from ab, or on an owner retry with a reason."
+        );
         assert_eq!(gate_code(PAUSED), Some(PAUSED));
+        assert_eq!(gate_code(SOURCE_PUSH_OWED), Some(SOURCE_PUSH_OWED));
         assert_eq!(gate_code("returns_exhausted"), Some("returns_exhausted"));
         assert_eq!(gate_code("handoff_successor_stuck"), None);
     }

@@ -6,13 +6,17 @@ use super::{super::has_delivery_grant, facts};
 use super::{completion, owner::*};
 use crate::execution::{
     authority::{self, Policy, hot::HotState},
-    profiled::{Effects, Retention},
+    profiled::{Effects, Retention, Stop},
 };
 use crate::profiled_execution::managed_review;
 use crate::{AppState, error::AppError, profiled_execution::results};
 use aq_admission::transport::ProcessOutcome;
-use aq_delivery::git_grant::{cancelled_retry_report, held_report, is_retry_report};
+use aq_delivery::commands::{GitTarget, SocketGit};
+use aq_delivery::git_grant::{
+    cancelled_retry_report, changed_nothing, held_report, is_retry_report,
+};
 use aq_machine_control::failed_checkpoint::Gap;
+use aq_machine_control::holds;
 use aq_playbook_domain::delivery_decisions::Settled;
 use aq_profiled_state::default_policy::{self as policy, Acceptance, Delivery, Verdict};
 use aq_profiled_state::graph_completion::{
@@ -27,7 +31,6 @@ use serde_json::{Value, json};
 use sqlx::{PgConnection, Postgres, Row, Transaction};
 use uuid::Uuid;
 
-pub(super) mod blocked_unchanged;
 pub(super) mod cancelled_retry;
 pub(super) mod checkpoint;
 pub(super) mod deliverable;
@@ -343,12 +346,6 @@ pub async fn record_replacement_facts(
 /// its effects' quiescence, so `attempt.show` does not keep reporting them
 /// pending and unknown. Facts only: nothing is released, decided or retried
 /// here, and an unfinished effect ledger leaves the effects unknown.
-///
-/// Task a36fb034: an accepted exact-binding receipt recovery whose delivered
-/// handoff names this current report (`already_complete` included) is the same
-/// trigger while delivery is still pending. Without it the stopped attempt kept
-/// its source pending: no other owner records facts for a result in delivery.
-/// Nothing is replayed; source custody comes only from central Git evidence.
 pub(crate) async fn record_delivered_facts(
     state: &AppState,
     report_id: Uuid,
@@ -357,28 +354,11 @@ pub(crate) async fn record_delivered_facts(
     let r = results::load_locked(state, &mut tx, report_id).await?;
     lock_settlement(&mut tx, report_id).await.map_err(db)?;
     locked_identity(state, &mut tx, &r).await?;
-    let confirmed: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM profiled_auto_settlements WHERE report_id=$1 AND disposition='confirmed')",
-    )
-    .bind(report_id)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(db)?;
+    let confirmed = delivered(&mut tx, report_id).await?;
     let attempt = r.report.binding.attempt_id;
     let hot = lock_hot_state(&mut tx, attempt).await.map_err(db)?;
-    let recovered = !confirmed
-        && !aq_manual_sessions::receipt_recovery::delivered_handoffs(
-            &mut tx,
-            None,
-            1,
-            Some(report_id),
-        )
-        .await
-        .map_err(db)?
-        .is_empty();
-    let facts = if (confirmed || recovered) && r.is_current_report_head && hot.stop.known_stopped()
-    {
-        let mut facts = refresh_stopped_facts_locked(&mut tx, &r).await?;
+    let facts = if confirmed && r.is_current_report_head && hot.stop.known_stopped() {
+        let mut facts = refresh_stopped_facts_locked(state, &mut tx, &r).await?;
         if !facts.source_retained
             && let Some(merge) = deliverable::merged_locked(&mut tx, &r).await?
         {
@@ -401,12 +381,7 @@ pub(crate) async fn delivered_without_facts(
     after: Option<Uuid>,
     limit: i64,
 ) -> Result<Vec<Uuid>> {
-    let mut conn = state.store.pool.acquire().await.map_err(db)?;
-    let recovered =
-        aq_manual_sessions::receipt_recovery::delivered_handoffs(&mut conn, after, limit, None)
-            .await
-            .map_err(db)?;
-    let confirmed: Vec<Uuid> = sqlx::query_scalar(
+    sqlx::query_scalar(
         "SELECT s.report_id FROM profiled_auto_settlements s
          JOIN profiled_result_heads h USING(attempt_id,report_id)
          JOIN profiled_authority_hot a USING(attempt_id)
@@ -418,24 +393,26 @@ pub(crate) async fn delivered_without_facts(
     )
     .bind(after)
     .bind(limit)
-    .fetch_all(&mut *conn)
+    .fetch_all(&state.store.pool)
     .await
-    .map_err(db)?;
-    // One keyset cursor over both triggers: the smallest reports first.
-    let mut reports = [confirmed, recovered].concat();
-    reports.sort_unstable();
-    reports.dedup();
-    reports.truncate(usize::try_from(limit).unwrap_or(0));
-    Ok(reports)
+    .map_err(db)
+}
+
+/// aq-git, when this server has source retention configured.
+fn git(state: &AppState) -> Option<SocketGit> {
+    let retention = state.source_retention.as_ref()?;
+    Some(SocketGit::new(&retention.config.git_socket))
 }
 
 pub(crate) async fn refresh_stopped_facts_locked(
+    state: &AppState,
     tx: &mut Transaction<'_, Postgres>,
     r: &results::RecordedResult,
 ) -> Result<ReplacementFacts> {
     let attempt = r.report.binding.attempt_id;
     let mut hot = lock_hot_state(tx, attempt).await.map_err(db)?;
-    let mut changed = retain_replacement_source_locked(tx, r, &mut hot).await?;
+    let mut changed =
+        retain_replacement_source_locked(tx, git(state).as_ref(), r, &mut hot, false).await?;
     // An unreadable effect ledger leaves the effects unknown without undoing
     // the retained source: its reads run under their own savepoint.
     if !matches!(hot.effects, Effects::Quiescent { .. }) {
@@ -615,23 +592,10 @@ async fn replacement_facts(
         tx.commit().await.map_err(db)?;
         return Ok((facts, gap));
     }
-    let mut changed = retain_replacement_source_locked(&mut tx, &r, &mut hot).await?;
+    let mut changed =
+        retain_replacement_source_locked(&mut tx, git(state).as_ref(), &r, &mut hot, owner_retry)
+            .await?;
     changed |= settle_replacement_effects_locked(&mut tx, &r, &mut hot).await?;
-    // A periodic evidence check can repair custody alone. Never turn this
-    // proof into an owner override, rework decision or delivery publication.
-    if !owner_retry
-        && reworked
-        && settlement.is_none()
-        && !launch_failed
-        && !view.revoked
-        && view.cancellation_id.is_none()
-        && matches!(hot.retention, Retention::Pending)
-        && matches!(hot.effects, Effects::Quiescent { .. })
-        && let Some(receipt) = blocked_unchanged::receipt(state, &mut tx, &r, &view).await?
-    {
-        hot.retention = Retention::Retained { receipt };
-        changed = true;
-    }
     let facts = save_facts(&mut tx, &r, &hot, changed).await?;
     // Only a checkpoint retry reports which replacement proof is still missing.
     let gap = match checkpoint_retry {
@@ -669,8 +633,10 @@ async fn replacement_facts(
 
 async fn retain_replacement_source_locked(
     tx: &mut Transaction<'_, Postgres>,
+    git: Option<&SocketGit>,
     r: &results::RecordedResult,
     hot: &mut HotState,
+    retry: bool,
 ) -> Result<bool> {
     let attempt = r.report.binding.attempt_id;
     let report_id = r.report.report_id;
@@ -723,7 +689,115 @@ async fn retain_replacement_source_locked(
             return Ok(true);
         }
     }
-    Ok(false)
+    match git {
+        Some(git) if enrolled && matches!(hot.stop, Stop::Stopped { .. }) => {
+            branch_custody(tx, git, r, hot, retry).await
+        }
+        _ => Ok(false),
+    }
+}
+
+/// P54: a stopped Git-granted attempt's source custody is its task branch in
+/// aq-git. Moved from the grant's lease: retained at that head. A result that
+/// changed nothing ([`changed_nothing`]): nothing to keep, recorded as the
+/// branch where the lease left it. Otherwise the push is owed: the task is
+/// held [`holds::SOURCE_PUSH_OWED`] until a later read sees the branch move.
+/// An aq-git read error changes nothing; the next pass reads again.
+async fn branch_custody(
+    tx: &mut Transaction<'_, Postgres>,
+    git: &SocketGit,
+    r: &results::RecordedResult,
+    hot: &mut HotState,
+    retry: bool,
+) -> Result<bool> {
+    let (attempt, report_id) = (r.report.binding.attempt_id, r.report.report_id);
+    let Some(row) = sqlx::query(
+        "SELECT g.repository_id,g.task_ref,g.lease,
+                (l.execution_spec#>>'{source,repository_binding_generation}')::bigint AS generation
+         FROM delivery_git_grants g JOIN profiled_launches l USING(attempt_id) WHERE g.attempt_id=$1",
+    )
+    .bind(attempt)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db)?
+    else {
+        return Ok(false);
+    };
+    let (task_ref, lease): (String, Option<String>) = (row.get("task_ref"), row.get("lease"));
+    let Some(generation) = row
+        .get::<Option<i64>, _>("generation")
+        .and_then(|g| u64::try_from(g).ok())
+    else {
+        return Ok(false);
+    };
+    let target = GitTarget {
+        repository_id: row.get("repository_id"),
+        binding_generation: generation,
+    };
+    let head = match git.show_ref(&target, &task_ref).await {
+        Ok(head) => head,
+        Err(error) => {
+            tracing::debug!(%report_id, %attempt, ?error, "task branch unread; custody read again next pass");
+            return Ok(false);
+        }
+    };
+    let (project, task, now) = (
+        r.spec.lifecycle.project_id,
+        r.spec.task.task_id,
+        chrono::Utc::now(),
+    );
+    let fact = if head != lease {
+        holds::push_arrived(tx, (project, task), now)
+            .await
+            .map_err(hold_error)?;
+        json!({"ref": task_ref, "head": head})
+    } else if changed_nothing(&r.report) {
+        json!({"ref": task_ref, "head": head, "changed": false})
+    } else if hot.cancellation_id.is_some()
+        || crate::profiled_execution::disposition::source_unavailable::node_interrupted(&r.report)
+    {
+        // An interrupted run's uncommitted work is lost: the source-unavailable
+        // deadline ends it, so no push is owed.
+        return Ok(false);
+    } else if delivered(tx, report_id).await? {
+        // A delivered result's custody comes from its merge, not a later push.
+        return Ok(false);
+    } else if retry {
+        // A retry gives up the owed push and re-runs from the last pushed head.
+        holds::push_given_up(tx, (project, task), now)
+            .await
+            .map_err(hold_error)?;
+        json!({"ref": task_ref, "head": head, "owed_push_given_up": true})
+    } else {
+        if holds::push_owed(tx, (project, task, attempt), now)
+            .await
+            .map_err(hold_error)?
+        {
+            tracing::info!(%report_id, %attempt, %task, "result reported changes its task branch does not show; push owed");
+        }
+        return Ok(false);
+    };
+    hot.retention = Retention::Retained {
+        receipt: reference(format!("aq.git-task-ref/{report_id}"), &fact)?,
+    };
+    Ok(true)
+}
+
+async fn delivered(tx: &mut Transaction<'_, Postgres>, report_id: Uuid) -> Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM profiled_auto_settlements WHERE report_id=$1 AND disposition='confirmed')",
+    )
+    .bind(report_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(db)
+}
+
+fn hold_error(error: aq_machine_control::Error) -> AppError {
+    match error {
+        aq_machine_control::Error::Db(e) => db(e),
+        _ => AppError::Internal,
+    }
 }
 async fn settle_replacement_effects_locked(
     tx: &mut Transaction<'_, Postgres>,
@@ -803,7 +877,10 @@ async fn evaluate_locked(
     if let Some(landing) = g.landing {
         evidence["delivery"]["landing"] = landing;
     }
-    if verdict == Verdict::Complete && !refresh_stopped_facts_locked(tx, r).await?.effects_quiescent
+    if verdict == Verdict::Complete
+        && !refresh_stopped_facts_locked(state, tx, r)
+            .await?
+            .effects_quiescent
     {
         verdict = Verdict::Hold("effects_unknown");
     }
@@ -1015,7 +1092,7 @@ async fn dispatch(
                 {
                     return status(&current);
                 }
-                deliverable::refusal(&mut tx, &r, false)
+                deliverable::refusal(state, &mut tx, &r, false)
                     .await?
                     .map(|why| why.as_str())
             } else if decided_by == independent::DECIDED_BY {
@@ -1026,7 +1103,7 @@ async fn dispatch(
                 .is_none()
             {
                 Some("source_not_retained")
-            } else if !refresh_stopped_facts_locked(&mut tx, &r)
+            } else if !refresh_stopped_facts_locked(state, &mut tx, &r)
                 .await?
                 .effects_quiescent
             {
@@ -1499,7 +1576,7 @@ pub(super) async fn complete_at(
     }
     if !workspace_receipt_pending
         && deliverable::guards(prior.as_ref(), fenced)
-        && let Some(cause) = deliverable::refusal(&mut tx, &r, correction.is_some()).await?
+        && let Some(cause) = deliverable::refusal(state, &mut tx, &r, correction.is_some()).await?
     {
         return deliverable::hold(state, tx, &r, prior.as_ref(), cause).await;
     }

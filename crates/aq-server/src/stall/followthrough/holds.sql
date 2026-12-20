@@ -22,18 +22,6 @@ WITH gates AS MATERIALIZED (
            CASE WHEN f.refusal->>'code'='node_opencode_route_unavailable' THEN 5 ELSE 2 END
     FROM task_offer_refusals f
     WHERE NOT EXISTS(SELECT FROM execution_attempts a WHERE a.task_id=f.task_id AND a.holds_task)
-    UNION ALL
-    -- Candidate only. A past failure never establishes a current gate.
-    -- Prefer a live hold and never borrow a newer attempt's receipts.
-    (SELECT DISTINCT ON (w.project_id,a.task_id) w.project_id,a.task_id,w.operation_id,
-           'reconciled_receipts_draft_dependency',w.requested_at_ms,a.attempt_id,3
-    FROM worker_receipt_recoveries w
-    JOIN execution_attempts a ON a.attempt_id=(w.target->>'expected_attempt_id')::uuid
-    JOIN profiled_result_heads rh USING (attempt_id)
-    JOIN delivery_pushed_results p USING (attempt_id,report_id)
-    WHERE w.unavailable_reason IS NOT NULL AND w.result IS NULL
-      AND NOT EXISTS(SELECT FROM execution_attempts x WHERE x.task_id=a.task_id AND x.holds_task)
-    ORDER BY w.project_id,a.task_id,w.requested_at_ms DESC,w.operation_id)
 )
 -- The caller selects the first validated candidate per task in priority order.
 SELECT g.project_id, g.task_id, g.identity, g.since_ms,

@@ -4,8 +4,6 @@ use axum::{Router, body::Body, http::Request};
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
-mod recovery;
-
 const REQUEST: &str = "worker.hold_diagnosis.request";
 const SHOW: &str = "worker.hold_diagnosis.show";
 const POLL: &str = "/v1/worker/diagnostics";
@@ -295,9 +293,6 @@ async fn supervisor_held_slot_diagnosis_uses_the_enrolled_receiver_wire() {
     let verified = read(&supervisor, show.clone()).await;
     assert_eq!(verified.0, StatusCode::OK, "{}", verified.1);
     assert_eq!(verified.1["status"], "completed");
-    recovery::exercise(&worker, &f.credential, &supervisor, &outside, &target).await;
-    recovery::cleared_hold(&worker, &f.credential, &supervisor, &target, &pool, &report).await;
-    recovery::reused_slot(&worker, &supervisor, &target, &pool, project).await;
     assert_eq!(verified.1["result"]["diagnosis"], diagnosis);
     let stop: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT FROM held_slot_stop_proofs WHERE operation_id=$1)",
@@ -449,13 +444,7 @@ fn held_slot_commands_match_the_registry_contract() {
     ))
     .unwrap();
     let registry = aq_server::commands::document();
-    for name in [
-        REQUEST,
-        SHOW,
-        "worker.slot.release",
-        "worker.receipt_recovery.request",
-        "worker.receipt_recovery.show",
-    ] {
+    for name in [REQUEST, SHOW, "worker.slot.release"] {
         let command = |doc: &Value| {
             doc["commands"]
                 .as_array()

@@ -24,7 +24,7 @@ pub mod fake;
 pub mod prepared;
 mod unchanged;
 pub(crate) use unchanged::repaired_base;
-pub use unchanged::{recover_unchanged, reports_no_changes};
+pub use unchanged::{changed_nothing, recover_unchanged, reports_no_changes};
 #[cfg(test)]
 mod tests;
 
@@ -469,7 +469,9 @@ pub async fn lookup(pool: &PgPool, attempt: Uuid, node: Uuid) -> sqlx::Result<Lo
 }
 
 /// Smart HTTP authority expires when the attempt releases its hold or
-/// records a result. Discovery via `lookup` is independent of this fence.
+/// records a result, unless its task is held `source_push_owed`: the owed push
+/// may still land, which ends that hold. Discovery via `lookup` is independent
+/// of this fence.
 pub async fn live<'e>(
     db: impl sqlx::PgExecutor<'e>,
     attempt: Uuid,
@@ -479,7 +481,9 @@ pub async fn live<'e>(
         "SELECT g.repository_id,g.base,g.task_ref,g.lease,g.update_from_main \
          FROM delivery_git_grants g JOIN execution_attempts a USING(attempt_id) \
          WHERE g.attempt_id=$1 AND a.node_id=$2 AND a.holds_task \
-         AND NOT EXISTS(SELECT 1 FROM profiled_result_reports r WHERE r.attempt_id=g.attempt_id)",
+         AND (NOT EXISTS(SELECT 1 FROM profiled_result_reports r WHERE r.attempt_id=g.attempt_id) \
+              OR EXISTS(SELECT 1 FROM task_holds h WHERE h.attempt_id=g.attempt_id \
+                        AND h.reason='source_push_owed' AND h.cleared_at IS NULL))",
     )
     .bind(attempt)
     .bind(node)

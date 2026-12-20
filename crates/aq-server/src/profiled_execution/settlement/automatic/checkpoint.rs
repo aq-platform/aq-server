@@ -124,7 +124,7 @@ pub(super) async fn evidence(
         || reviewed_revision::receipt(tx, r.report.report_id)
             .await?
             .is_some()
-        || deliverable::refusal(tx, r, false).await?.is_some()
+        || deliverable::refusal(state, tx, r, false).await?.is_some()
         || !crate::task_workspace_delivery::gate(state, tx, r, false).await?
     {
         return Ok(None);
